@@ -44,6 +44,9 @@ pub enum ApiErrorCode {
     LaunchIndeterminate,
     ManagedResumeRefused(ManagedResumeCause),
     StartFailed,
+    SandboxLoginRequired,
+    SandboxLoginUnsupported,
+    BeforeStartHookFailed,
     SandboxMigrationDeferred,
     SandboxMigrationFailed,
     PurgeFailed,
@@ -163,6 +166,9 @@ impl ApiErrorCode {
             Self::WorkerNotReady => "worker_not_ready",
             Self::LaunchIndeterminate => "launch_indeterminate",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
+            Self::SandboxLoginRequired => "sandbox_login_required",
+            Self::SandboxLoginUnsupported => "sandbox_login_unsupported",
+            Self::BeforeStartHookFailed => "before_start_hook_failed",
             Self::NoRevive => "no_revive",
             Self::CreationTrustChanged => "creation_trust_changed",
             Self::CreationCancelled => "creation_cancelled",
@@ -280,6 +286,8 @@ impl ApiErrorCode {
             | Self::HostOnlyAgentWorkerStopped
             | Self::ModelPinned
             | Self::PullReplaced
+            | Self::SandboxLoginRequired
+            | Self::SandboxLoginUnsupported
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
@@ -320,6 +328,7 @@ impl ApiErrorCode {
             | Self::PluginReservedNamespace
             | Self::PluginVersionUnpinned
             | Self::PluginTreeHashMismatch
+            | Self::BeforeStartHookFailed
             | Self::McpAuthFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed | Self::SandboxMigrationFailed | Self::QueueClearNotSaved => {
@@ -400,6 +409,9 @@ impl ApiErrorCode {
             b"creation_trust_changed" => Self::CreationTrustChanged,
             b"creation_cancelled" => Self::CreationCancelled,
             b"start_failed" => Self::StartFailed,
+            b"sandbox_login_required" => Self::SandboxLoginRequired,
+            b"sandbox_login_unsupported" => Self::SandboxLoginUnsupported,
+            b"before_start_hook_failed" => Self::BeforeStartHookFailed,
             b"sandbox_migration_deferred" => Self::SandboxMigrationDeferred,
             b"sandbox_migration_failed" => Self::SandboxMigrationFailed,
             b"purge_failed" => Self::PurgeFailed,
@@ -479,6 +491,7 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
             b"unsupported_managed_arguments" => ManagedResumeCause::UnsupportedManagedArguments,
             b"opencode_schema_unattested" => ManagedResumeCause::OpenCodeSchemaUnattested,
             b"pi_transcript_binding_required" => ManagedResumeCause::PiTranscriptBindingRequired,
+            b"pi_pinned_fork_unsupported" => ManagedResumeCause::PiPinnedForkUnsupported,
             b"omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
             b"codex_conversation_unverified" => ManagedResumeCause::CodexConversationUnverified,
             _ => ManagedResumeCause::ExecutionContextUnattested,
@@ -540,6 +553,8 @@ pub enum ManagedResumeCause {
     OpenCodeSchemaUnattested,
     #[error("Pi exact transcript binding is missing")]
     PiTranscriptBindingRequired,
+    #[error("Pi fork needs a host pi on PATH that supports --fork and --session-id")]
+    PiPinnedForkUnsupported,
     #[error("OMP exact transcript binding is missing")]
     OmpTranscriptBindingRequired,
     #[error("Codex conversation cannot be verified in this context")]
@@ -555,6 +570,7 @@ impl ManagedResumeCause {
             Self::UnsupportedManagedArguments => "unsupported_managed_arguments",
             Self::OpenCodeSchemaUnattested => "opencode_schema_unattested",
             Self::PiTranscriptBindingRequired => "pi_transcript_binding_required",
+            Self::PiPinnedForkUnsupported => "pi_pinned_fork_unsupported",
             Self::OmpTranscriptBindingRequired => "omp_transcript_binding_required",
             Self::CodexConversationUnverified => "codex_conversation_unverified",
             Self::ExecutionContextUnattested => "execution_context_unattested",
@@ -578,6 +594,9 @@ impl ManagedResumeCause {
                  Restore a verified release/build and its original database."
             ),
             Self::PiTranscriptBindingRequired => transcript_recovery_message!("Pi"),
+            Self::PiPinnedForkUnsupported => {
+                "Pi fork needs a host pi on PATH that supports --fork and --session-id"
+            }
             Self::OmpTranscriptBindingRequired => transcript_recovery_message!("OMP"),
             Self::CodexConversationUnverified => concat!(
                 "Managed resume refused: cannot verify this Codex conversation here.\n",
@@ -692,6 +711,7 @@ mod tests {
                 "omp_transcript_binding_required",
                 OmpTranscriptBindingRequired,
             ),
+            ("pi_pinned_fork_unsupported", PiPinnedForkUnsupported),
             ("codex_conversation_unverified", CodexConversationUnverified),
             ("execution_context_unattested", ExecutionContextUnattested),
             ("secret-token", ExecutionContextUnattested),
@@ -776,6 +796,9 @@ mod tests {
             ProfileMismatch,
             PendingTargetGone,
             StartFailed,
+            SandboxLoginRequired,
+            SandboxLoginUnsupported,
+            BeforeStartHookFailed,
             SandboxMigrationDeferred,
             SandboxMigrationFailed,
             PurgeFailed,
