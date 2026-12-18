@@ -2821,6 +2821,7 @@ fn retained_trash_context_menu_keeps_opening_epoch() {
                 op: LifecycleOperation::Trash,
                 generation: 4,
                 at: crate::time::Timestamp::now() - crate::time::Duration::hours(1),
+                owner: None,
             });
         });
         env.view.trashed_section_collapsed = false;

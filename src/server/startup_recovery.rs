@@ -575,6 +575,7 @@ mod migrated_tui_ownership_tests {
                 op: LifecycleOperation::Launch,
                 generation: 1,
                 at,
+                owner: None,
             });
             source
                 .update(|rows, _| {
