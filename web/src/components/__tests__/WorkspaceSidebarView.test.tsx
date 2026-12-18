@@ -99,3 +99,38 @@ describe("the Needs you filter", () => {
     expect(titles()).toHaveLength(3);
   });
 });
+
+describe("the Hidden section", () => {
+  it("folds hidden rows above the footer with their waiting count, and a filter opens it", () => {
+    const old = { group_path: "old", hidden: true, hidden_group: "old" };
+    const PAST = "2026-01-01T00:00:00Z";
+    renderSidebar([
+      ws("kept"),
+      ws("quiet", { hidden: true, hidden_at: PAST }),
+      ws("asks", { status: "Waiting", ...old }),
+      ws("done", { hidden: true, hidden_at: PAST, archived_at: PAST }),
+    ]);
+    const section = screen.getByTestId("sidebar-hidden-section");
+    const toggle = screen.getByTestId("sidebar-hidden-toggle");
+    expect(titles().map((t) => t.match(/kept|quiet|asks|done/)?.[0])).toEqual(["kept"]);
+    expect(toggle.textContent).toContain("Hidden (2)");
+    expect(screen.getByTestId("sidebar-hidden-waiting").textContent).toBe("· 1 waiting");
+    const sunk = screen.getByTestId("sidebar-sunk-section");
+    expect(section.compareDocumentPosition(sunk) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // Needs you lists the waiting hidden row, under its Group's header in the section.
+    toggleFilter();
+    fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
+    expect(within(section).getAllByTestId("sidebar-session-row").map((r) => r.textContent)).toEqual([
+      expect.stringContaining("asks"),
+    ]);
+    expect(within(section).getByTestId("sidebar-group-header").textContent).toContain("old");
+    toggleFilter();
+
+    fireEvent.click(toggle);
+    expect(within(section).getAllByTestId("sidebar-session-row").map((r) => r.textContent)).toEqual([
+      expect.stringContaining("asks"),
+      expect.stringContaining("quiet"),
+    ]);
+  });
+});

@@ -9,6 +9,7 @@ const SIDEBAR = '[role="navigation"][aria-label="Sessions sidebar"]';
 const GROUP_HEADER = '[data-testid="sidebar-group-header"]';
 const SESSION_ROW = '[data-testid="sidebar-session-row"]';
 const SUNK_SECTION = '[data-testid="sidebar-sunk-section"]';
+const HIDDEN_SECTION = '[data-testid="sidebar-hidden-section"]';
 
 /** A valid HTML id for the element wrapping `key`'s rows; group keys are paths and may hold spaces. */
 export function rowsId(key: string): string {
@@ -102,7 +103,7 @@ export function refocusNearbyWhenRemoved(header: HTMLElement, timeoutMs = 10_000
     if (left || (active && active !== document.body)) return;
     const target =
       candidates.find((el) => el.isConnected) ??
-      navItems(sidebar).find((el) => el.matches(SESSION_ROW) && !el.closest(SUNK_SECTION));
+      navItems(sidebar).find((el) => el.matches(SESSION_ROW) && !el.closest(`${SUNK_SECTION}, ${HIDDEN_SECTION}`));
     target?.focus();
   });
   observer.observe(sidebar, { childList: true, subtree: true });

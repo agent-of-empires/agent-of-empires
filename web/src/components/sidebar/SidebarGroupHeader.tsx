@@ -40,6 +40,9 @@ interface Props {
   onUnpin?: (group: SidebarGroup) => void;
   /** Opens project settings, registering the repo first if needed; omitted hides it. */
   onEditProject?: (group: SidebarGroup) => void;
+  /** Hides the Group, or unhides it when `hidden`; omitted hides the item. */
+  onToggleHidden?: () => void;
+  hidden?: boolean;
   offline: boolean;
   dragHandle?: DragHandleProps;
   /** Id of the element wrapping this Group's rows, for `aria-controls`. */
@@ -56,7 +59,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   const canEditProject =
     !!props.onEditProject &&
     (group.id === SCRATCH_GROUP_ID || (group.capabilities.create === "repo" && !!group.repoPath));
-  const hasMenu = archivableCount > 0 || canPin || canUnpin || canEditProject;
+  const hasMenu = archivableCount > 0 || canPin || canUnpin || canEditProject || !!props.onToggleHidden;
   const rowRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>();
@@ -275,6 +278,15 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
                 if (header) refocusNearbyWhenRemoved(header);
               })
             }
+            // Hide and Unhide move the header between the list and the Hidden section.
+            onToggleHidden={
+              props.onToggleHidden &&
+              (() => {
+                const header = buttonRef.current;
+                props.onToggleHidden?.();
+                if (header) refocusNearbyWhenRemoved(header);
+              })
+            }
             archivableCount={archivableCount}
             canPin={canPin}
             canUnpin={canUnpin}
@@ -297,6 +309,8 @@ function GroupMenuItems({
   onPin,
   onUnpin,
   onEditProject,
+  onToggleHidden,
+  hidden,
   archivableCount,
   canPin,
   canUnpin,
@@ -344,6 +358,11 @@ function GroupMenuItems({
       {archivableCount > 0 && (
         <MenuItem onClick={act(() => onArchiveAll?.())} testId="sidebar-group-context-menu-archive-all">
           {`Archive all (${archivableCount})`}
+        </MenuItem>
+      )}
+      {onToggleHidden && (
+        <MenuItem onClick={act(onToggleHidden)} testId="sidebar-group-context-menu-hide">
+          {hidden ? "Unhide group" : "Hide group"}
         </MenuItem>
       )}
     </>

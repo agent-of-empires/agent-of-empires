@@ -1,6 +1,6 @@
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace, WorkspaceStatus } from "./types";
 import { isSessionActive } from "./session";
-import { compareNames, descending, headerTimeMs, workspaceIsSunk, type HeaderTimeSort } from "./sidebarSort";
+import { compareNames, descending, headerTimeMs, workspaceIsListed, type HeaderTimeSort } from "./sidebarSort";
 import { MULTI_REPO_GROUP_ID, SCRATCH_GROUP_ID } from "../hooks/useRepoGroups";
 
 // Bucket for sessions with no `group_path`; also a localStorage collapse key.
@@ -75,7 +75,7 @@ function normalizeGroupPath(path: string | null | undefined): string {
   return trimmed.replace(/^\/+|\/+$/g, "");
 }
 
-function groupDisplayName(path: string): string {
+export function groupDisplayName(path: string): string {
   if (path === "") return "Ungrouped";
   // Flat rendering shows the full path, since sibling groups can share a leaf name.
   return path.split("/").join(" / ");
@@ -219,7 +219,7 @@ export function buildSessionGroups(
 }
 
 export function sidebarGroupHasLiveWorkspace(group: SidebarGroup): boolean {
-  return group.workspaces.some((v) => !workspaceIsSunk(v.workspace));
+  return group.workspaces.some((v) => workspaceIsListed(v.workspace));
 }
 
 // A pinned-but-empty project still renders its header.

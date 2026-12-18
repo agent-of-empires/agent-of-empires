@@ -10,7 +10,7 @@ import {
   type SidebarGroup,
   type SidebarWorkspaceView,
 } from "../../lib/sidebarGroups";
-import { workspaceIsPinned, workspaceIsSunk } from "../../lib/sidebarSort";
+import { workspaceIsHidden, workspaceIsListed, workspaceIsPinned } from "../../lib/sidebarSort";
 import { isSyntheticGroup, SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { dragEnded, dragStarted, typedClosestCenter, useReleaseDragOnUnmount, type DragClickGuard } from "./dnd";
 import { SessionRow } from "./SessionRow";
@@ -34,12 +34,14 @@ export interface ListContext {
   onUnpinProject?: (group: SidebarGroup) => void;
   onEditProjectSettings?: (group: SidebarGroup) => void;
   onArchiveGroup: (group: SidebarGroup) => void;
+  /** Hides or unhides the Group at `path` in each of `profiles`. */
+  onHideGroup: (path: string, profiles: string[], hidden: boolean) => void;
   rowProps: (v: SidebarWorkspaceView) => RowProps;
   /** Which Sessions a header counts, the same test as the filter's result line; every Session when unset. */
   countSession?: SessionTest;
 }
 
-const liveViews = (group: SidebarGroup) => group.workspaces.filter((v) => !workspaceIsSunk(v.workspace));
+const liveViews = (group: SidebarGroup) => group.workspaces.filter((v) => workspaceIsListed(v.workspace));
 // A Group slice holds only that Group's sessions, so the workspace id alone would mark every slice.
 const containsActive = (views: SidebarWorkspaceView[], id: string | null, sessionId: string | null) =>
   views.some(
@@ -55,8 +57,11 @@ function GroupRows({ id, children }: { id: string; children: ReactNode }) {
   );
 }
 
-/** Header for any group level. `full` is the unfiltered group so "Archive all" covers hidden members. */
-function GroupHeader({
+const profilesOf = (group: SidebarGroup) => group.workspaces.flatMap((v) => v.workspace.sessions.map((s) => s.profile));
+
+/** Header for any group level. `full` is the unfiltered group so "Archive all" covers filtered-out members. A
+ *  `hidden` header heads its Group in the Hidden section. */
+export function GroupHeader({
   ctx,
   full,
   visible,
@@ -65,10 +70,12 @@ function GroupHeader({
   createsInRepo = false,
   dragHandle,
   rows,
+  hidden = false,
 }: {
   ctx: ListContext;
   full: SidebarGroup;
   visible: SidebarWorkspaceView[];
+  hidden?: boolean;
   onToggle: () => void;
   pinnable?: boolean;
   createsInRepo?: boolean;
@@ -78,12 +85,17 @@ function GroupHeader({
 }) {
   const expanded = ctx.hasFilter || !full.collapsed;
   const locked = ctx.readOnly || ctx.offline;
+  // Rows the Hidden section lists are not this header's to count.
+  const shown = hidden ? visible : visible.filter((v) => !workspaceIsHidden(v.workspace));
+  const path = full.kind === "sessionGroup" ? full.groupPath : undefined;
   return (
     <SidebarGroupHeader
       group={{ ...full, collapsed: !expanded }}
-      rows={visible}
+      rows={shown}
       countSession={ctx.countSession}
-      hasActiveChild={!expanded && containsActive(visible, ctx.displayedActiveId, ctx.displayedActiveSessionId)}
+      hasActiveChild={!expanded && containsActive(shown, ctx.displayedActiveId, ctx.displayedActiveSessionId)}
+      hidden={hidden}
+      onToggleHidden={locked || !path ? undefined : () => ctx.onHideGroup(path, profilesOf(full), !hidden)}
       onClick={() => !ctx.hasFilter && onToggle()}
       onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(full)}
       onPin={locked || !pinnable ? undefined : ctx.onPinProject}

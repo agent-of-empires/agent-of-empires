@@ -41,6 +41,7 @@ import {
   type SessionTest,
 } from "./sidebar/filterGroups";
 import { FlatGroupList, NestedGroupList, type DragOptions, type ListContext } from "./sidebar/GroupLists";
+import { HiddenSection } from "./sidebar/HiddenSection";
 import { SessionRow } from "./sidebar/SessionRow";
 import { SidebarSuggestions } from "./sidebar/SidebarSuggestions";
 import { SidebarToolbar } from "./sidebar/SidebarToolbar";
@@ -179,6 +180,18 @@ export function WorkspaceSidebar(props: Props) {
   const filterRef = useRef<HTMLInputElement>(null);
   const needsYouRef = useRef<HTMLButtonElement>(null);
   const [sunkExpanded, toggleSunkExpanded] = usePersistedFlag("aoe-sidebar-sunk-expanded", false);
+  // A folded section is this browser's view state, so it stays in localStorage only.
+  const [hiddenExpanded, toggleHiddenExpanded] = usePersistedFlag("aoe-sidebar-hidden-expanded", false);
+  const [hiddenFolded, setHiddenFolded] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleHiddenGroup = useCallback(
+    (path: string) =>
+      setHiddenFolded((prev) => {
+        const next = new Set(prev);
+        if (!next.delete(path)) next.add(path);
+        return next;
+      }),
+    [],
+  );
   // The compact rail has no filter controls, so a query typed earlier stops applying without being cleared.
   const activeFilterQuery = compact ? "" : filterQuery;
   const activeNeedsYou = needsYou && !compact;
@@ -237,10 +250,25 @@ export function WorkspaceSidebar(props: Props) {
     // A collapsed repo hides its children, so a range must skip the rows it hides.
     const rendered = isNested ? visibleSubgroups(filteredNested, hasFilter) : filteredGroups;
     const every = isNested ? nestedGroups.flatMap((ng) => ng.subgroups) : groups;
-    // Needs you hides the footer.
+    // Needs you hides the footer. A filter opens the Hidden section and its Group headers.
     const footer = sunkExpanded && !activeNeedsYou;
-    return [renderedOrder(rendered, hasFilter, footer, filteredAll), every.flatMap((g) => g.workspaces)] as const;
-  }, [isNested, groups, nestedGroups, filteredGroups, filteredNested, hasFilter, sunkExpanded, activeNeedsYou]);
+    const hidden = { expanded: hiddenExpanded || hasFilter, folded: hasFilter ? undefined : hiddenFolded };
+    return [
+      renderedOrder(rendered, hasFilter, footer, filteredAll, hidden),
+      every.flatMap((g) => g.workspaces),
+    ] as const;
+  }, [
+    isNested,
+    groups,
+    nestedGroups,
+    filteredGroups,
+    filteredNested,
+    hasFilter,
+    sunkExpanded,
+    activeNeedsYou,
+    hiddenExpanded,
+    hiddenFolded,
+  ]);
   const selection = useSidebarSelection({
     rows,
     orderedIds,
@@ -277,6 +305,7 @@ export function WorkspaceSidebar(props: Props) {
     onUnpinProject: props.onUnpinProject,
     onEditProjectSettings: props.onEditProjectSettings,
     onArchiveGroup,
+    onHideGroup: triage.groupHiddenToggle,
     rowProps: (v: SidebarWorkspaceView) => ({
       rowKey: v.key,
       workspace: v.workspace,
@@ -304,6 +333,7 @@ export function WorkspaceSidebar(props: Props) {
       onSnooze: triage.snooze,
       onUnreadToggle: triage.unreadToggle,
       onIgnoreToggle: triage.ignoreToggle,
+      onHideToggle: triage.hideToggle,
       onReclaimOwnership: triage.reclaimOwnership,
       bulkApi: selection.rowBulkApi,
     }),
@@ -547,6 +577,16 @@ export function WorkspaceSidebar(props: Props) {
                 onToggleGroup={props.onToggleGroup}
               />
             )}
+
+            <HiddenSection
+              ctx={ctx}
+              groups={isNested ? filteredNested.flatMap((ng) => ng.subgroups) : filteredGroups}
+              fullGroups={everyGroup}
+              expanded={hiddenExpanded}
+              onToggle={toggleHiddenExpanded}
+              folded={hiddenFolded}
+              onToggleGroup={toggleHiddenGroup}
+            />
 
             {sunk.length > 0 && (
               <div data-testid="sidebar-sunk-section">

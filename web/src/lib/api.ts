@@ -3760,6 +3760,28 @@ export async function setSessionIgnored(id: string, ignored: boolean): Promise<S
   }
 }
 
+/** Hide or unhide a Session in the Hidden section. Placement only: it still runs, notifies and takes sends. */
+export async function setSessionHidden(id: string, hidden: boolean): Promise<SessionResponse | null> {
+  try {
+    return await sessionUpdate(id, "hidden", jsonInit("PATCH", { hidden }));
+  } catch {
+    return null;
+  }
+}
+
+/** Hides or unhides the Group `path` in `profile`, with every Session under it. */
+export async function setGroupHidden(profile: string, path: string, hidden: boolean): Promise<boolean> {
+  try {
+    const res = await fetch("/api/groups/hide", {
+      ...jsonInit("PATCH", { group: { profile, path }, hidden }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 /** Take ownership back from a managing session: clears its manager link and ignore marker. */
 export async function reclaimSessionOwnership(id: string): Promise<SessionResponse | null> {
   try {

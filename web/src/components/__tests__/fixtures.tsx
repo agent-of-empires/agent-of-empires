@@ -193,6 +193,7 @@ function Row({
         onSnooze={triage.snooze}
         onUnreadToggle={triage.unreadToggle}
         onIgnoreToggle={triage.ignoreToggle}
+        onHideToggle={triage.hideToggle}
         onReclaimOwnership={triage.reclaimOwnership}
         bulkApi={bulkApi}
         canToggleMcp={canToggleMcp}

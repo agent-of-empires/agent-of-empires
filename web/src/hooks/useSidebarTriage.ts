@@ -2,7 +2,9 @@ import { useCallback, useState } from "react";
 
 import {
   reclaimSessionOwnership,
+  setGroupHidden,
   setSessionArchive,
+  setSessionHidden,
   setSessionIgnored,
   setSessionPin,
   setSessionSnooze,
@@ -19,7 +21,7 @@ import {
   type OptimisticTriage,
   type RowOptimistic,
 } from "../lib/sidebarOptimistic";
-import type { Workspace } from "../lib/types";
+import type { SessionResponse, Workspace } from "../lib/types";
 
 export interface TriageResult {
   workspaceId: string;
@@ -109,6 +111,28 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
     });
   }, []);
 
+  /** Each profile keeps its own Group of that path, so a header spanning profiles hides each. */
+  const groupHiddenToggle = useCallback((path: string, profiles: readonly string[], hidden: boolean) => {
+    void Promise.all([...new Set(profiles)].map((p) => setGroupHidden(p, path, hidden))).then((oks) => {
+      if (oks.includes(false)) reportError(hidden ? "Failed to hide group" : "Failed to unhide group");
+    });
+  }, []);
+
+  /** A Session hidden only by its Group unhides the Group. */
+  const hideToggle = useCallback(
+    (s: SessionResponse) => {
+      if (s.hidden_at == null && s.hidden_group != null) {
+        groupHiddenToggle(s.hidden_group, [s.profile], false);
+        return;
+      }
+      const hidden = s.hidden_at == null;
+      void setSessionHidden(s.id, hidden).then((row) => {
+        if (row == null) reportError(hidden ? "Failed to hide session" : "Failed to unhide session");
+      });
+    },
+    [groupHiddenToggle],
+  );
+
   const reclaimOwnership = useCallback((sessionId: string) => {
     void reclaimSessionOwnership(sessionId).then((row) => {
       if (row == null) reportError("Failed to take ownership");
@@ -176,6 +200,8 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
     snooze: snoozeOne,
     unreadToggle,
     ignoreToggle,
+    hideToggle,
+    groupHiddenToggle,
     reclaimOwnership,
     bulkPin,
     bulkArchive,
