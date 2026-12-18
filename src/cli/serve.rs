@@ -278,6 +278,28 @@ enum LaunchMode {
 }
 
 impl ServeArgs {
+    /// Move the daemon child's env passphrase into `self` and unset it, so
+    /// processes the daemon spawns do not inherit it.
+    ///
+    /// # Safety
+    /// Call before any other thread reads the environment.
+    pub unsafe fn take_daemon_child_passphrase(&mut self) {
+        if self.daemon_child
+            && self.adopt_env_passphrase(std::env::var("AOE_SERVE_PASSPHRASE").ok())
+        {
+            // SAFETY: forwarded to the caller.
+            unsafe { std::env::remove_var("AOE_SERVE_PASSPHRASE") };
+        }
+    }
+
+    fn adopt_env_passphrase(&mut self, env: Option<String>) -> bool {
+        let present = env.is_some();
+        if self.passphrase.is_none() {
+            self.passphrase = env;
+        }
+        present
+    }
+
     /// Consume CLI-only secret inputs before any daemon lock is taken.
     pub fn take_cli_secrets(&mut self) -> Result<()> {
         if self.passphrase_stdin && std::io::stdin().is_terminal() {
@@ -298,7 +320,7 @@ impl ServeArgs {
 
     /// Returns whether the passphrase came from argv and deserves a warning.
     fn take_cli_secrets_from(&mut self, input: impl std::io::BufRead) -> Result<bool> {
-        let from_argv = self.passphrase.is_some();
+        let from_argv = self.passphrase.is_some() && !self.daemon_child;
         if std::mem::take(&mut self.passphrase_stdin) {
             self.passphrase = Some(read_passphrase_line(input)?);
         }
@@ -320,8 +342,14 @@ impl ServeArgs {
         };
         self.core_only = matches!(mode, LaunchMode::CoreOnly);
         if !self.core_only {
+            // A daemon child gets its passphrase from `take_daemon_child_passphrase`.
+            let daemon_child = self.daemon_child;
             self.passphrase = resolve_launch_passphrase(self.passphrase.take(), None, || {
-                std::env::var("AOE_SERVE_PASSPHRASE").ok()
+                if daemon_child {
+                    None
+                } else {
+                    std::env::var("AOE_SERVE_PASSPHRASE").ok()
+                }
             });
             if requested.is_none() {
                 self.fill_tunnel(crate::session::config::ServeConfig::load()?);
@@ -2820,6 +2848,40 @@ pub fn cached_serve_mode_label() -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_child_takes_passphrase_out_of_the_environment() {
+        use clap::Parser;
+        let parse = |argv: &[&str]| match crate::cli::Cli::try_parse_from(
+            ["aoe", "serve"].iter().chain(argv),
+        )
+        .unwrap()
+        .command
+        {
+            Some(crate::cli::Commands::Serve(args)) => args,
+            _ => panic!("not serve"),
+        };
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_SERVE_PASSPHRASE", "env")]);
+        let mut foreground = parse(&[]);
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { foreground.take_daemon_child_passphrase() };
+        assert!(foreground.passphrase.is_none());
+        assert!(std::env::var_os("AOE_SERVE_PASSPHRASE").is_some());
+
+        let mut child = parse(&["--daemon-child"]);
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { child.take_daemon_child_passphrase() };
+        assert_eq!(child.passphrase.as_deref(), Some("env"));
+        assert!(std::env::var_os("AOE_SERVE_PASSPHRASE").is_none());
+        assert!(!child.take_cli_secrets_from(&b""[..]).unwrap());
+
+        let _env = _env.and_set("AOE_SERVE_PASSPHRASE", "env");
+        let mut with_argv = parse(&["--daemon-child", "--passphrase", "argv"]);
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { with_argv.take_daemon_child_passphrase() };
+        assert_eq!(with_argv.passphrase.as_deref(), Some("argv"));
+        assert!(std::env::var_os("AOE_SERVE_PASSPHRASE").is_none());
+    }
+
     #[test]
     fn hooks_are_never_asked_from_the_tui_a_daemon_child_or_foreground() {
         use clap::Parser;
