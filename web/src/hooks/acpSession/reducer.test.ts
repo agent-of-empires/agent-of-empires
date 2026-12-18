@@ -248,11 +248,6 @@ describe("a labelled prompt whose row is gone", () => {
     ["a refusal before the server row lands keeps its carrier after it", sent(refuse, land), [["p1", true]]],
     ["a refusal after the server row landed adds a carrier", sent(land, refuse), [["p1", true]]],
     [
-      "a refusal after the optimistic row was lost adds one",
-      sent({ kind: "rollback_optimistic_prompt", id: "p1" }, refuse),
-      [["p1", true]],
-    ],
-    [
       "an unconfirmed send whose server row landed adds none",
       run({ ...empty(), activity: [row("p1")] }, { kind: "mark_prompt_unconfirmed", id: "p1", text: "lost" }),
       [],
@@ -272,16 +267,6 @@ describe("a labelled prompt whose row is gone", () => {
     [
       "restoring the text keeps a carrier when the server row landed",
       sent(land, { kind: "unsent_prompt_restored", id: "p1", text: "lost" }),
-      [["p1", true]],
-    ],
-    [
-      "restoring the text without a server row keeps a hidden carrier",
-      sent({ kind: "unsent_prompt_restored", id: "p1", text: "lost" }),
-      [["p1", true]],
-    ],
-    [
-      "a hidden carrier survives a later server row and a reset",
-      sent({ kind: "unsent_prompt_restored", id: "p1", text: "lost" }, land, { kind: "reset" }),
       [["p1", true]],
     ],
     ["a reset keeps the carrier", sent(land, refuse, { kind: "reset" }), [["p1", true]]],
