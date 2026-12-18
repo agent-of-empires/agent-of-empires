@@ -60,6 +60,8 @@ export type Action =
   | { kind: "prompt_send_rejected"; id: string }
   | { kind: "settle_inflight_prompt"; id: string }
   | { kind: "rollback_optimistic_prompt"; id: string }
+  /** The text of a refused send went back to the composer: drops its row, or keeps a Not sent one if its server row landed. */
+  | { kind: "unsent_prompt_restored"; id: string; text: string; attachments?: AcpAttachment[]; reason?: string }
   /** Carries the send and why it failed, so a row its view's cache lost meanwhile comes back labelled. */
   | {
       kind: "mark_prompt_not_sent" | "mark_prompt_unconfirmed";
@@ -149,9 +151,6 @@ export function toActivityRows(rows: readonly TranscriptRow[], sessionId: string
   return rows.filter(webRendersServerRow).map((r) => transcriptRowToActivity(r, sessionId));
 }
 
-const isPromptRow = (r: ActivityRow, id: string) =>
-  r.kind === "user_prompt" && (r.id === id || !!r.mergedPromptIds?.includes(id));
-
 function settleInflightPrompt(state: AcpState, id: string): AcpState {
   const inflightPromptIds = state.inflightPromptIds.filter((p) => p !== id);
   if (inflightPromptIds.length === state.inflightPromptIds.length) return state;
@@ -165,11 +164,11 @@ function settleInflightPrompt(state: AcpState, id: string): AcpState {
   };
 }
 
-/** Drop overlay rows whose same-id server row has landed in `activity`. */
+/** Drop overlay rows whose same-id server row has landed in `activity`. A Not sent row stays: the render labels that row. */
 function pruneOptimisticRows(state: AcpState): AcpState {
   if (state.optimisticRows.length === 0) return state;
   const serverIds = new Set(state.activity.map((r) => r.id));
-  const kept = state.optimisticRows.filter((o) => !serverIds.has(o.id));
+  const kept = state.optimisticRows.filter((o) => o.notSent || !serverIds.has(o.id));
   if (kept.length === state.optimisticRows.length) return state;
   return { ...state, optimisticRows: kept };
 }
@@ -207,7 +206,7 @@ function rollbackOptimisticPrompt(state: AcpState, id: string): AcpState {
 // Absence proves nothing (it may have been dispatched), so rows are only ever retired on a match.
 function retireQueuedOptimistics(state: AcpState, serverIds: ReadonlySet<string>): AcpState {
   const queued = state.inflightPromptIds
-    .concat(state.optimisticRows.map((r) => r.id))
+    .concat(state.optimisticRows.filter((r) => !r.notSent).map((r) => r.id))
     .filter((id) => serverIds.has(id));
   return queued.reduce(rollbackOptimisticPrompt, state);
 }
@@ -432,25 +431,30 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return {
         ...state,
         optimisticRows: state.optimisticRows.filter((r) => r.id !== action.id || (!r.notSent && !r.unconfirmed)),
-        activity: state.activity.map((r) =>
-          isPromptRow(r, action.id) && r.notSent ? { ...r, notSent: undefined, sendFailure: undefined } : r,
-        ),
       };
     case "mark_prompt_not_sent":
     case "mark_prompt_unconfirmed": {
       const mark = action.kind === "mark_prompt_not_sent" ? { notSent: true as const } : { unconfirmed: true as const };
-      let { optimisticRows, activity } = state;
-      const failure = action.reason ? { sendFailure: action.reason } : {};
+      let optimisticRows = state.optimisticRows;
       if (optimisticRows.some((r) => r.id === action.id))
-        optimisticRows = optimisticRows.map((r) => (r.id === action.id ? { ...r, ...mark, ...failure } : r));
-      // Gone from the view's cache meanwhile. A landed server row means the Daemon has it: a refusal after publishing
-      // still labels that row, an unconfirmed send needs no label.
-      else if (activity.some((r) => isPromptRow(r, action.id))) {
-        if (action.kind === "mark_prompt_not_sent")
-          activity = activity.map((r) => (isPromptRow(r, action.id) ? { ...r, ...mark, ...failure } : r));
-      } else optimisticRows = optimisticRows.concat(labelledPrompt(state, action, mark));
-      return settleInflightPrompt({ ...state, optimisticRows, activity }, action.id);
+        optimisticRows = optimisticRows.map((r) =>
+          r.id === action.id ? { ...r, ...mark, ...(action.reason ? { sendFailure: action.reason } : {}) } : r,
+        );
+      // Gone from the view's cache meanwhile. A landed server row means the Daemon ran an unconfirmed send, so it needs
+      // no row; a refusal after publishing still needs its Not sent row, which labels the server row at render.
+      else if (
+        action.kind === "mark_prompt_not_sent" ||
+        !state.activity.some(
+          (r) => r.kind === "user_prompt" && (r.id === action.id || r.mergedPromptIds?.includes(action.id)),
+        )
+      )
+        optimisticRows = optimisticRows.concat(labelledPrompt(state, action, mark));
+      return settleInflightPrompt({ ...state, optimisticRows }, action.id);
     }
+    case "unsent_prompt_restored":
+      return state.activity.some((r) => r.kind === "user_prompt" && r.id === action.id)
+        ? reducer(state, { ...action, kind: "mark_prompt_not_sent" })
+        : rollbackOptimisticPrompt(state, action.id);
     case "enqueue_prompt": {
       const alreadyQueued = state.queuedPrompts.some((q) => q.id === action.id);
       if (action.submissionId !== undefined) {

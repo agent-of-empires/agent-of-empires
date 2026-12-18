@@ -252,7 +252,7 @@ export function AcpRuntime({
         owner.attachmentsLoaded.current &&
         owner.attachments.current.length === 0
       ) {
-        if (outcome.rowId) forgetUnsentPrompt(outcome.rowId);
+        if (outcome.rowId) forgetUnsentPrompt(outcome.rowId, outcome.text, outcome.attachments, outcome.reason);
         // No labelled row says why, so the strip does.
         if (outcome.message) showSendFailure(outcome.message);
         field.load(outcome.text);

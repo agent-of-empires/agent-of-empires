@@ -237,31 +237,55 @@ describe("a labelled prompt whose row is gone", () => {
     at: "2026-12-16T10:00:00.000Z",
     ...row,
   });
+  const row = (id: string, ...rest: Partial<ActivityRow>[]) => server({ id, ...Object.assign({}, ...rest) });
+  const sent = (...actions: Action[]) =>
+    run({ ...empty(), activity: [server({})] }, { kind: "user_prompt", id: "p1", text: "lost" }, ...actions);
+  const refuse: Action = { kind: "mark_prompt_not_sent", id: "p1", text: "lost", reason: "403" };
+  const land: Action = { kind: "transcript_append", row: row("p1", { text: "lost" }) };
+  const carriers = (s: AcpState) => s.optimisticRows.map((r) => [r.id, !!r.notSent]);
   it.each([
-    ["is added back after the last row", [server({})], ["p1"]],
-    ["is not added when its server row landed", [server({ id: "p1" })], []],
-    ["is not added when it landed merged into another", [server({ mergedPromptIds: ["p1"] })], []],
-  ] as const)("%s", (_label, activity, ids) => {
-    for (const kind of ["mark_prompt_not_sent", "mark_prompt_unconfirmed"] as const) {
-      const next = reducer({ ...empty(), activity: [...activity] }, { kind, id: "p1", text: "lost" });
-      expect(next.optimisticRows.map((r) => r.id)).toEqual(ids);
-      if (ids.length) expect(next.optimisticRows[0]).toMatchObject({ text: "lost", afterId: "a1" });
-    }
+    ["a refusal before the server row lands keeps its carrier after it", sent(refuse, land), [["p1", true]]],
+    ["a refusal after the server row landed adds a carrier", sent(land, refuse), [["p1", true]]],
+    [
+      "a refusal after the optimistic row was lost adds one",
+      sent({ kind: "rollback_optimistic_prompt", id: "p1" }, refuse),
+      [["p1", true]],
+    ],
+    [
+      "an unconfirmed send whose server row landed adds none",
+      run({ ...empty(), activity: [row("p1")] }, { kind: "mark_prompt_unconfirmed", id: "p1", text: "lost" }),
+      [],
+    ],
+    [
+      "an unconfirmed send whose row landed merged adds none",
+      run(
+        { ...empty(), activity: [row("m", { mergedPromptIds: ["p1"] })] },
+        {
+          kind: "mark_prompt_unconfirmed",
+          id: "p1",
+          text: "lost",
+        },
+      ),
+      [],
+    ],
+    [
+      "restoring the text keeps a carrier when the server row landed",
+      sent(land, { kind: "unsent_prompt_restored", id: "p1", text: "lost" }),
+      [["p1", true]],
+    ],
+    [
+      "restoring the text leaves no row without a server row",
+      sent({ kind: "unsent_prompt_restored", id: "p1", text: "lost" }),
+      [],
+    ],
+    ["a reset keeps the carrier", sent(land, refuse, { kind: "reset" }), [["p1", true]]],
+  ])("%s", (_label, state, want) => {
+    expect(carriers(state)).toEqual(want);
   });
 
-  it.each([
-    ["its own id", server({ id: "p1" })],
-    ["a merged id", server({ mergedPromptIds: ["p1"] })],
-  ])("a refusal after publishing labels the server row with %s, and Dismiss clears it", (_label, row) => {
-    const start = { ...empty(), activity: [row] };
-    const refused = reducer(start, { kind: "mark_prompt_not_sent", id: "p1", text: "lost", reason: "403 refused" });
-    expect(refused.activity[0]).toMatchObject({ notSent: true, sendFailure: "403 refused" });
-    expect(refused.optimisticRows).toEqual([]);
-    const unconfirmed = reducer(start, { kind: "mark_prompt_unconfirmed", id: "p1", text: "lost" });
-    expect(unconfirmed.activity[0].notSent).toBeUndefined();
-    const dismissed = reducer(refused, { kind: "dismiss_labelled_prompt", id: "p1" });
-    expect(dismissed.activity[0].notSent).toBeUndefined();
-    expect(dismissed.activity[0].sendFailure).toBeUndefined();
+  it("is added back after the last row, with its text", () => {
+    const next = sent({ kind: "rollback_optimistic_prompt", id: "p1" }, refuse);
+    expect(next.optimisticRows[0]).toMatchObject({ text: "lost", afterId: "a1", sendFailure: "403" });
   });
 });
 

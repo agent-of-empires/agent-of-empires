@@ -1020,7 +1020,14 @@ export function useAcpSession(
       const outcome = await sendPrompt(prompt.text, attachments.length > 0 ? attachments : undefined);
       // The Rejected entry stays to retry or copy from, so the row goes and the strip says why.
       if (outcome.kind !== "unsent" || !sessionId) return;
-      if (outcome.rowId) dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: outcome.rowId });
+      if (outcome.rowId)
+        dispatchQueueAction(sessionId, {
+          kind: "unsent_prompt_restored",
+          id: outcome.rowId,
+          text: outcome.text,
+          attachments: attachmentPreviews(outcome.attachments),
+          reason: outcome.reason,
+        });
       dispatchQueueAction(sessionId, { kind: "error", message: outcome.message ?? outcome.reason });
     },
     [sendPrompt, sessionId],
@@ -1311,8 +1318,15 @@ export function useAcpSession(
           reason,
         });
       },
-      forgetUnsentPrompt: (id: string) => {
-        if (sessionId) dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id });
+      forgetUnsentPrompt: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
+        if (sessionId)
+          dispatchQueueAction(sessionId, {
+            kind: "unsent_prompt_restored",
+            id,
+            text,
+            attachments: attachmentPreviews(attachments),
+            reason,
+          });
       },
       markPromptNotSent: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
         if (sessionId)

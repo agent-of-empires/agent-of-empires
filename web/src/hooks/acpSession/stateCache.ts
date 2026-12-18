@@ -424,7 +424,7 @@ export function sweepOrphanLabelledRows(sessionIds: ReadonlySet<string>): void {
   }
 }
 
-/** The state with its stored labelled rows back in the transcript, dropping any whose server row has landed. */
+/** The state with its stored labelled rows back in the transcript, dropping any Not confirmed one whose server row has landed. */
 function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
   const rows = readLabelledRows(sessionId);
   const labels = new Map<string, string>();
@@ -436,7 +436,7 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
   const shown = new Set(state.optimisticRows.map((r) => r.id));
   const back: ActivityRow[] = [];
   for (const row of rows) {
-    if (landed.has(row.id)) {
+    if (landed.has(row.id) && !row.notSent) {
       window.localStorage.removeItem(labelledPrefix(sessionId) + row.id);
       continue;
     }

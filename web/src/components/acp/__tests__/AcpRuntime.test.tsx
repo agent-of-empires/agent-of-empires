@@ -280,7 +280,7 @@ describe("AcpRuntime", () => {
       await flush();
       await click(view, "append");
       await release();
-      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-1");
+      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-1", "go", [staged], "Refused (400): too long");
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(view)).toBe("staged.png");
@@ -362,7 +362,7 @@ describe("AcpRuntime", () => {
       await release();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(reopened)).toBe("staged.png");
-      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-r");
+      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-r", "go", [staged], "Refused (400): too long");
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
     });
 
@@ -418,6 +418,13 @@ describe("withOptimisticRows", () => {
       "second",
       "second-reply",
     ]);
+  });
+
+  it("shows a refused message's landed server row once, labelled Not sent", () => {
+    const carrier = { ...sent("hi", "hi", "notSent"), sendFailure: "Refused (403)" };
+    const out = withOptimisticRows(history, history, [carrier]);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ id: "hi", notSent: true, sendFailure: "Refused (403)" });
   });
 
   it.each([

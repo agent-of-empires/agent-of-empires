@@ -1092,7 +1092,7 @@ describe("sendPrompt outcomes", () => {
       return outcome?.kind === "unsent" ? outcome.rowId! : "";
     };
     const dropped = await unsentRow("one");
-    act(() => result.current.forgetUnsentPrompt(dropped));
+    act(() => result.current.forgetUnsentPrompt(dropped, "one"));
     expect(result.current.state.optimisticRows.map((r) => r.id)).not.toContain(dropped);
     const labelled = await unsentRow("two");
     act(() => result.current.markPromptNotSent(labelled, "two"));
