@@ -1433,44 +1433,6 @@ impl SessionService {
                 inst.project_path.clone(),
             )
         };
-        // A plugin session without a stored mode, as after an agent switch, is admitted on
-        // the current agent's initial mode as `sessions.create` admits an omitted mode.
-        let acp_mode_id = match (caller, acp_mode_id) {
-            (
-                SessionCaller::Plugin { plugin_id } | SessionCaller::PluginMessage { plugin_id },
-                None,
-            ) => {
-                let plugin_id = plugin_id.clone();
-                let admitted = tokio::task::spawn_blocking(move || {
-                    let config =
-                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                            &profile,
-                            std::path::Path::new(&project_path),
-                        );
-                    let unattended = crate::plugin::registry().get(&plugin_id).is_some_and(|p| {
-                        p.active()
-                            && p.manifest.capabilities.iter().any(|c| {
-                                c.as_str() == crate::plugin::session_api::CAP_SESSION_UNATTENDED
-                            })
-                    });
-                    crate::plugin::automation_policy::plugin_turn_mode(
-                        &agent_key,
-                        unattended,
-                        &crate::acp::AgentRegistry::with_defaults(),
-                        &config.session,
-                        config.acp.resolved_default_agent(),
-                    )
-                })
-                .await
-                .map_err(|_| SendTurnError::WorkerNotReady)?;
-                admitted.map_err(|reason| {
-                    SendTurnError::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
-                        crate::acp::acp_client::AcpError::ModeNotApplied(reason),
-                    ))
-                })?
-            }
-            (_, mode) => mode,
-        };
         if resume_authority == crate::process::worker_registry::ResumeAuthority::Automatic
             && crate::process::worker_registry::stop_requested(id)
         {
@@ -1587,6 +1549,45 @@ impl SessionService {
                 other => Err(SendTurnError::ResumeFailed(other)),
             };
         }
+        // Classified last, so every other refusal keeps its precedence. A plugin session without
+        // a stored mode, as after an agent switch, is admitted on the current agent's initial
+        // mode as `sessions.create` admits an omitted mode.
+        let acp_mode_id = match (caller, acp_mode_id) {
+            (
+                SessionCaller::Plugin { plugin_id } | SessionCaller::PluginMessage { plugin_id },
+                None,
+            ) => {
+                let plugin_id = plugin_id.clone();
+                let admitted = tokio::task::spawn_blocking(move || {
+                    let config =
+                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                            &profile,
+                            std::path::Path::new(&project_path),
+                        );
+                    let unattended = crate::plugin::registry().get(&plugin_id).is_some_and(|p| {
+                        p.active()
+                            && p.manifest.capabilities.iter().any(|c| {
+                                c.as_str() == crate::plugin::session_api::CAP_SESSION_UNATTENDED
+                            })
+                    });
+                    crate::plugin::automation_policy::plugin_turn_mode(
+                        &agent_key,
+                        unattended,
+                        &crate::acp::AgentRegistry::with_defaults(),
+                        &config.session,
+                        config.acp.resolved_default_agent(),
+                    )
+                })
+                .await
+                .map_err(|_| SendTurnError::WorkerNotReady)?;
+                admitted.map_err(|reason| {
+                    SendTurnError::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
+                        crate::acp::acp_client::AcpError::ModeNotApplied(reason),
+                    ))
+                })?
+            }
+            (_, mode) => mode,
+        };
         // A plugin-delivered turn must run under the session's persisted explicit mode.
         if matches!(
             caller,
