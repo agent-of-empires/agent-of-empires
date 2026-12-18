@@ -3,6 +3,11 @@
 //! Profile configs allow per-profile overrides of global settings.
 //! Fields set to None inherit from the global config.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -226,9 +231,89 @@ thread_local! {
     pub(crate) static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+static CALLS: AtomicU64 = AtomicU64::new(0);
+static PARSES: AtomicU64 = AtomicU64::new(0);
+static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+const LOG_INTERVAL_MS: u64 = 10_000;
+
+fn count_call() {
+    #[cfg(test)]
+    RESOLVES.with(|n| n.set(n.get() + 1));
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(0));
+    let last = LAST_LOG_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= LOG_INTERVAL_MS
+        && LAST_LOG_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::debug!(
+            target: "session.config",
+            calls,
+            parses = PARSES.load(Ordering::Relaxed),
+            "config resolves"
+        );
+    }
+}
+
+/// Global, state and profile config merged, parsed once per file-state change.
+///
+/// One entry per (config path, profile): a stamp change replaces the previous
+/// snapshot rather than accumulating one full `Config` per historical edit.
+pub(crate) fn resolved_config(profile: &str) -> Result<Arc<Config>> {
+    use super::stamp::{settled, stamp, ConfigStamp};
+    type Identity = (PathBuf, String);
+    type Entry = ([ConfigStamp; 3], Arc<Config>);
+    static MEMO: LazyLock<Mutex<HashMap<Identity, Entry>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let started = std::time::SystemTime::now();
+    let path = super::config_path()?;
+    let state = super::state_path()?;
+    let profile_path = crate::session::get_profile_dir_path(profile)?.join("config.toml");
+    let stamps_now = || [stamp(&path), stamp(&state), stamp(&profile_path)];
+    let stamps = stamps_now();
+    let identity = (path.clone(), profile.to_string());
+    if let Some((cached, config)) = MEMO
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&identity)
+    {
+        if *cached == stamps {
+            return Ok(config.clone());
+        }
+    }
+
+    PARSES.fetch_add(1, Ordering::Relaxed);
+    let global = Config::load()?;
+    let profile_config = load_profile_config(profile)?;
+    let mut config = merge_configs(global, &profile_config);
+    apply_cityhall_overrides(&mut config);
+    let config = Arc::new(config);
+    if stamps_now() == stamps && settled(&stamps, started) {
+        MEMO.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(identity, (stamps, config.clone()));
+    }
+    Ok(config)
+}
+
 /// Load effective config for a profile (global + profile overrides merged)
 pub fn resolve_config(profile: &str) -> Result<Config> {
-    resolve_config_via(profile, &super::read_file)
+    count_call();
+    resolve_cached(profile)
+}
+
+fn resolve_cached(profile: &str) -> Result<Config> {
+    let config = resolved_config(profile)?;
+    // (Re)install the declarative status-rule registry from the effective
+    // config. The status poll hot path never loads config, so this resolve,
+    // which every polling surface passes through at startup, is where
+    // `[[agents.<name>.status_rules]]` edits become visible.
+    crate::tmux::status_rules::install_from_config(profile, &config);
+    Ok(Config::clone(&config))
 }
 
 fn resolve_config_via(profile: &str, read: super::ReadFile) -> Result<Config> {
@@ -238,10 +323,6 @@ fn resolve_config_via(profile: &str, read: super::ReadFile) -> Result<Config> {
     let profile_config = load_profile_config_via(profile, read)?;
     let mut config = merge_configs(global, &profile_config);
     apply_cityhall_overrides(&mut config);
-    // (Re)install the declarative status-rule registry from the effective
-    // config. The status poll hot path never loads config, so this resolve,
-    // which every polling surface passes through at startup, is where
-    // `[[agents.<name>.status_rules]]` edits become visible.
     crate::tmux::status_rules::install_from_config(profile, &config);
     Ok(config)
 }
@@ -263,31 +344,32 @@ pub fn mcp_access_for(profile: &str) -> Option<super::McpAccess> {
 /// propagating the error. A broken profile file falls back to the global
 /// config; only a broken global config falls back to defaults.
 pub fn resolve_config_or_warn(profile: &str) -> Config {
-    resolve_config_or_warn_via(profile, &super::read_file)
+    count_call();
+    resolve_cached(profile)
+        .unwrap_or_else(|error| fallback_config(profile, &error, &super::read_file))
 }
 
 pub(crate) fn resolve_config_or_warn_via(profile: &str, read: super::ReadFile) -> Config {
-    match resolve_config_via(profile, read) {
-        Ok(config) => config,
-        Err(e) => {
-            tracing::warn!(target: "session.profile",
-                "Failed to load config for profile '{}', using defaults: {e}",
-                profile
-            );
-            let mut fallback = match Config::load_via(read) {
-                Ok(global) => merge_configs(global, &ProfileConfig::default()),
-                Err(_) => Config::default(),
-            };
-            apply_cityhall_overrides(&mut fallback);
-            // Keep the status-rule registry consistent with the config the
-            // caller proceeds with: a failed resolve must not leave this
-            // profile's rules from an earlier successful resolve installed.
-            // Only this profile's entries are cleared; other profiles' rules
-            // are untouched.
-            crate::tmux::status_rules::install_from_config(profile, &fallback);
-            fallback
-        }
-    }
+    resolve_config_via(profile, read).unwrap_or_else(|error| fallback_config(profile, &error, read))
+}
+
+fn fallback_config(profile: &str, error: &anyhow::Error, read: super::ReadFile) -> Config {
+    tracing::warn!(target: "session.profile",
+        "Failed to load config for profile '{}', using defaults: {error}",
+        profile
+    );
+    let mut fallback = match Config::load_via(read) {
+        Ok(global) => merge_configs(global, &ProfileConfig::default()),
+        Err(_) => Config::default(),
+    };
+    apply_cityhall_overrides(&mut fallback);
+    // Keep the status-rule registry consistent with the config the
+    // caller proceeds with: a failed resolve must not leave this
+    // profile's rules from an earlier successful resolve installed.
+    // Only this profile's entries are cleared; other profiles' rules
+    // are untouched.
+    crate::tmux::status_rules::install_from_config(profile, &fallback);
+    fallback
 }
 
 /// Merge profile overrides, keeping schema-declared global-only fields, and the

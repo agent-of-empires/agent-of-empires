@@ -18,13 +18,7 @@ use aoe_plugin_api::agent_integration::{
     AgentIntegrationSnapshot, AgentIntegrationStatus, IntegrationApprovalChoice,
 };
 
-use crate::{
-    hooks::dir_guard,
-    session::{
-        config::stamp::{stamp, ConfigStamp},
-        Instance,
-    },
-};
+use crate::{hooks::dir_guard, session::Instance};
 
 const MAX_REPORT_BYTES: usize = 64 * 1024;
 const REPORT_MAX_AGE: Duration = Duration::from_secs(15);
@@ -1469,13 +1463,6 @@ fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
     }
 }
 
-/// Global, state and profile config, resolved once per file-state change.
-/// The status poll runs this per session per tick, so an uncached read would
-/// reparse every TOML file each time.
-///
-/// One entry per configuration identity: a stamp change replaces the previous
-/// snapshot rather than accumulating one full `Config` per historical edit.
-///
 /// The repo layer is deliberately absent. Repo `custom_agents` merges to empty,
 /// so it cannot change ownership, while reading it opens a git repository per
 /// call and would let a malformed repo file fail a proven decision closed.
@@ -1484,63 +1471,7 @@ fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session
 }
 
 fn config_for_profile(profile: &str) -> Result<std::sync::Arc<crate::session::Config>, ()> {
-    type Identity = (std::path::PathBuf, String);
-    type CacheKey = (Identity, Vec<ConfigStamp>);
-    static CACHE: std::sync::LazyLock<
-        std::sync::Mutex<
-            std::collections::HashMap<CacheKey, std::sync::Arc<crate::session::Config>>,
-        >,
-    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-    let profile = profile.to_string();
-    let global_path = crate::session::config::config_path().map_err(|_| ())?;
-    let profile_dir = crate::session::get_profile_dir_path(&profile).map_err(|_| ())?;
-    let identity = (global_path.clone(), profile.clone());
-    let stamps = config_stamps(&global_path, &profile_dir);
-    let key = (identity.clone(), stamps.clone());
-
-    {
-        let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(config) = cache.get(&key) {
-            return Ok(config.clone());
-        }
-    }
-
-    let resolved = (|| {
-        let global = crate::session::Config::load().ok()?;
-        let overrides =
-            crate::session::config::profile_config::load_profile_config(&profile).ok()?;
-        Some(crate::session::config::profile_config::merge_configs(
-            global, &overrides,
-        ))
-    })()
-    .ok_or(())?;
-
-    let resolved = std::sync::Arc::new(resolved);
-    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    // A concurrent resolver may have cached this identity against different file
-    // stamps while this call was loading. Compare the stamps again now that the
-    // lock is held: if the files moved, this snapshot is stale, so serve it to
-    // this caller without displacing the newer entry.
-    if config_stamps(&global_path, &profile_dir) != stamps {
-        return Ok(resolved);
-    }
-    if let Some(existing) = cache.get(&key) {
-        return Ok(existing.clone());
-    }
-    cache.retain(|(cached, _), _| cached != &identity);
-    cache.insert(key, resolved.clone());
-    Ok(resolved)
-}
-
-/// The config files ownership actually reads: the global config, the state file
-/// and the profile override.
-fn config_stamps(global_path: &std::path::Path, profile_dir: &std::path::Path) -> Vec<ConfigStamp> {
-    vec![
-        stamp(global_path),
-        stamp(&crate::session::config::state_path().unwrap_or_default()),
-        stamp(&profile_dir.join("config.toml")),
-    ]
+    crate::session::config::profile_config::resolved_config(profile).map_err(|_| ())
 }
 
 /// Whether an approved integration owns replies. Only a readable configuration
