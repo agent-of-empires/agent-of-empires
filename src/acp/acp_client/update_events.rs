@@ -22,7 +22,7 @@ use super::plan::{map_plan_status, plan_from_markdown, plan_status_to_str};
 use super::raw_input::{
     background_agent_launched_from_value, background_command_launched_from_value,
     background_task_started_from_value, background_task_stopped_from_value, monitor_event_from_raw,
-    wakeup_event_from_raw,
+    monitor_task_started_from_value, wakeup_event_from_raw,
 };
 use super::tool_output::{
     extract_diffs_from_content, extract_memory_recall, extract_tool_content_text,
@@ -679,7 +679,6 @@ pub(super) fn map_update_to_events(
                         if profile.supports_wakeup_tools {
                             events.extend(background_command_launched_from_value(&payload));
                             events.extend(background_task_started_from_value(&payload));
-                            events.extend(background_task_stopped_from_value(&payload));
                         }
                         events.push(Event::RawAgentUpdate { payload });
                     }
@@ -693,6 +692,21 @@ pub(super) fn map_update_to_events(
                     &update.tool_call_id.0,
                     is_error,
                 ));
+            }
+            // These results may also complete the call or carry content.
+            if let Some(meta) = update
+                .meta
+                .filter(|_| profile.supports_wakeup_tools && !is_error)
+            {
+                let result = serde_json::Value::Object(serde_json::Map::from_iter([
+                    (
+                        "toolCallId".to_string(),
+                        update.tool_call_id.0.as_ref().into(),
+                    ),
+                    ("_meta".to_string(), serde_json::Value::Object(meta)),
+                ]));
+                events.extend(monitor_task_started_from_value(&result));
+                events.extend(background_task_stopped_from_value(&result));
             }
             events
         }
@@ -1327,6 +1341,10 @@ mod tests {
                 reason: None,
                 tool_call_id: None,
             },
+            Event::MonitorTaskStarted {
+                tool_call_id: "call-1".into(),
+                task_id: "task-1".into(),
+            },
         ] {
             assert!(is_transcript_event(&armed), "{armed:?}");
         }
@@ -1516,22 +1534,22 @@ mod tests {
             .any(|e| matches!(e, Event::MonitorArmed { .. })));
     }
 
-    /// The shapes Claude Code 2.1.351 sends for a monitor and its stop.
+    /// Claude Code 2.1.351 sends both results as metadata alone.
     #[test]
     fn a_stopped_monitor_no_longer_holds_the_worker() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store =
-            crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000).unwrap();
-        let mut seq = 0;
-        let mut waits_after = |update: ToolCallUpdate| {
-            for event in claude(SessionUpdate::ToolCallUpdate(update)) {
-                seq += 1;
-                store.record("s", seq, &event).unwrap();
-            }
-            store.awaits_background_wake("s", 0)
+        let arm = |call: &'static str| {
+            let fields = ToolCallUpdateFields::new().title("Monitor").raw_input(
+                serde_json::json!({"command": "tail -f log", "description": "log", "persistent": true}),
+            );
+            ToolCallUpdate::new(call, fields)
         };
-        let answered = |call: &'static str, tool: &str, response: serde_json::Value| {
-            let mut update = ToolCallUpdate::new(call, ToolCallUpdateFields::new());
+        let answered = |call: &'static str, tool: &str, response: serde_json::Value, complete| {
+            let fields = if complete {
+                completed("done")
+            } else {
+                ToolCallUpdateFields::new()
+            };
+            let mut update = ToolCallUpdate::new(call, fields);
             update.meta = serde_json::json!({
                 "claudeCode": {"toolName": tool, "toolResponse": response}
             })
@@ -1539,27 +1557,53 @@ mod tests {
             .cloned();
             update
         };
-        let fields = ToolCallUpdateFields::new().title("Monitor").raw_input(
-            serde_json::json!({"command": "tail -f log", "description": "log", "persistent": true}),
-        );
-        assert_eq!(
-            waits_after(ToolCallUpdate::new("call-1", fields)),
-            Some(true)
-        );
-        let result =
-            serde_json::json!({"taskId": "bhee4ihjb", "timeoutMs": 300_000, "persistent": true});
-        assert_eq!(
-            waits_after(answered("call-1", "Monitor", result)),
-            Some(true)
-        );
-        let stop = serde_json::json!({
-            "message": "Successfully stopped task: bhee4ihjb (tail -f log)",
-            "task_id": "bhee4ihjb",
-            "task_type": "local_bash",
-        });
-        assert_eq!(
-            waits_after(answered("call-2", "TaskStop", stop)),
-            Some(false)
+        let started = |call, task: &str, complete| {
+            let result =
+                serde_json::json!({"taskId": task, "timeoutMs": 300_000, "persistent": true});
+            answered(call, "Monitor", result, complete)
+        };
+        let stopped = |call, task: &str, complete| {
+            let result = serde_json::json!({
+                "message": format!("Successfully stopped task: {task} (tail -f log)"),
+                "task_id": task,
+                "task_type": "local_bash",
+            });
+            answered(call, "TaskStop", result, complete)
+        };
+        let mut wrong = Vec::new();
+        for (start_completes, stop_completes) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
+                .unwrap();
+            let mut seq = 0;
+            let mut waits_after = |updates: Vec<ToolCallUpdate>| {
+                for update in updates {
+                    for event in claude(SessionUpdate::ToolCallUpdate(update)) {
+                        seq += 1;
+                        store.record("s", seq, &event).unwrap();
+                    }
+                }
+                store.awaits_background_wake("s", 0)
+            };
+            let got = [
+                waits_after(vec![
+                    arm("call-a"),
+                    arm("call-b"),
+                    started("call-a", "task-a", start_completes),
+                    started("call-b", "task-b", start_completes),
+                ]),
+                waits_after(vec![stopped("call-c", "task-a", stop_completes)]),
+                waits_after(vec![stopped("call-d", "task-b", stop_completes)]),
+            ];
+            if got != [Some(true), Some(true), Some(false)] {
+                wrong.push((start_completes, stop_completes, got));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "(start completes, stop completes, waits after start, stop a, stop b): {wrong:?}"
         );
     }
 

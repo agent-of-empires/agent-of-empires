@@ -7,7 +7,6 @@ use tracing::{debug, trace};
 
 use super::turns::BACKGROUND_AGENT_STALE_AFTER_MS;
 use super::{decode_logged, logged, EventStore};
-use crate::acp::acp_client::monitor_task_from_value;
 use crate::acp::state::Event;
 use crate::events;
 
@@ -371,16 +370,16 @@ pub(super) fn track_waits(
                 .map(drop);
         }
         // From here on the wait ends with the monitor's task.
-        Event::RawAgentUpdate { payload } => {
-            let Some((call, task)) = monitor_task_from_value(payload) else {
-                return Ok(());
-            };
+        Event::MonitorTaskStarted {
+            tool_call_id,
+            task_id,
+        } => {
             return conn
                 .execute(
                     &format!(
                         "UPDATE {WAITS_TABLE} SET owner = ?3 WHERE session_id = ?1 AND owner = ?2"
                     ),
-                    params![session_id, call, task],
+                    params![session_id, tool_call_id, task_id],
                 )
                 .map(drop);
         }
@@ -592,11 +591,9 @@ mod tests {
             completed_at: Timestamp::now(),
             async_subagent: false,
         };
-        let started = |call: &str, task: &str| Event::RawAgentUpdate {
-            payload: serde_json::json!({
-                "toolCallId": call,
-                "_meta": {"claudeCode": {"toolName": "Monitor", "toolResponse": {"taskId": task}}},
-            }),
+        let started = |call: &str, task: &str| Event::MonitorTaskStarted {
+            tool_call_id: call.into(),
+            task_id: task.into(),
         };
         // (case, events with their age in minutes, process age in minutes, still waits)
         let cases = [

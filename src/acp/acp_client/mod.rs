@@ -53,7 +53,6 @@ pub use errors::{is_authentication_failure, AcpError, IncompatibleAgentError};
 pub use list::{list_native_sessions, ListSessionsError};
 pub(crate) use pre_assignment::CarriedPrompts;
 pub(crate) use rate_limit::{refine_from_status, Observation, FIVE_HOUR_WINDOW_SECS};
-pub(crate) use raw_input::monitor_task_from_value;
 pub use reset::ResetSessionOutcome;
 #[cfg(test)]
 pub(crate) use resolve_command::skip_fixed_search_dirs;

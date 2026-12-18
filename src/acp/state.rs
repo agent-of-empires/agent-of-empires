@@ -1374,6 +1374,11 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
     },
+    /// The task an armed monitor runs as, which is what ends it.
+    MonitorTaskStarted {
+        tool_call_id: String,
+        task_id: String,
+    },
     /// The conversation was cleared (`/clear` or a driven reset).
     SessionCleared,
     /// `/compact` started; the adapter goes silent while it summarizes.
@@ -1958,6 +1963,7 @@ impl AcpState {
             | Event::ToolCallContent { .. }
             | Event::ModeSwitchFailed { .. }
             | Event::RawAgentUpdate { .. }
+            | Event::MonitorTaskStarted { .. }
             | Event::ConversationSummary { .. }
             | Event::ConversationCompactionSummary { .. } => {}
             Event::TurnStarted {
@@ -2178,6 +2184,7 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::ToolCallContent { .. }
         | Event::ModeSwitchFailed { .. }
         | Event::RawAgentUpdate { .. }
+        | Event::MonitorTaskStarted { .. }
         | Event::ConversationSummary { .. }
         | Event::ConversationCompactionSummary { .. } => false,
         Event::PlanUpdated { .. }

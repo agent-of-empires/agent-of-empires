@@ -505,6 +505,7 @@ export type AcpEvent =
   | { SessionContextReset: { reason: string } }
   | { WakeupScheduled: { at: string; reason: string | null } }
   | { MonitorArmed: { description: string | null } }
+  | { MonitorTaskStarted: { tool_call_id: string; task_id: string } }
   | {
       BackgroundTaskStarted: {
         task_id: string;

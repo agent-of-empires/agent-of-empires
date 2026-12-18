@@ -593,15 +593,14 @@ impl Shared {
         // is a Remote Control message from another client.
         let user_echo =
             prompt_active || !local_prompt_signals || self.is_late_echo(&notification.update);
-        let mut events = if matches!(notification.update, SessionUpdate::UserMessageChunk(_))
-            && user_echo
-            && !self.seed_user_replay.load(Ordering::Relaxed)
+        // The arm goes first: the mapped events may name the task it runs as.
+        let mut events: Vec<Event> = restored_wake_event.into_iter().collect();
+        if !matches!(notification.update, SessionUpdate::UserMessageChunk(_))
+            || !user_echo
+            || self.seed_user_replay.load(Ordering::Relaxed)
         {
-            Vec::new()
-        } else {
-            map_update_to_events(notification.update, self.profile)
-        };
-        events.extend(restored_wake_event);
+            events.extend(map_update_to_events(notification.update, self.profile));
+        }
         // Signals go first: if the event send backpressures, the watchdog must
         // not evaluate without a suppression-bearing signal.
         forward_lifecycle_signals(

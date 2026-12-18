@@ -176,15 +176,16 @@ pub(super) fn background_task_stopped_from_value(v: &serde_json::Value) -> Optio
     })
 }
 
-/// The call id of a `Monitor` and the id of the task it started, which is what a later
-/// `TaskStop` names.
-pub(crate) fn monitor_task_from_value(v: &serde_json::Value) -> Option<(&str, &str)> {
+/// The task a `Monitor` call started, which is what a later `TaskStop` names.
+pub(super) fn monitor_task_started_from_value(v: &serde_json::Value) -> Option<Event> {
     let cc = v.get("_meta")?.get("claudeCode")?;
     if cc.get("toolName")?.as_str()? != "Monitor" {
         return None;
     }
-    let task_id = cc.get("toolResponse")?.get("taskId")?.as_str()?;
-    Some((v.get("toolCallId")?.as_str()?, task_id))
+    Some(Event::MonitorTaskStarted {
+        tool_call_id: v.get("toolCallId")?.as_str()?.to_string(),
+        task_id: cc.get("toolResponse")?.get("taskId")?.as_str()?.to_string(),
+    })
 }
 
 /// A Claude async sub-agent launch, arriving as `_meta.claudeCode` with
