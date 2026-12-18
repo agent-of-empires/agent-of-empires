@@ -1948,6 +1948,10 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
             "follow_imports_in entries must be in copy_files and not in preserve_files",
         ),
         (
+            "copy_files = [\"rules/main.md\"]\ncopy_dirs = [\"rules\"]\n",
+            "copy_files entries must not equal or sit under a copy_dirs entry",
+        ),
+        (
             "host_process_markers = [\"a/.in_use\"]\n",
             "host_process_markers entries must be a single file name",
         ),

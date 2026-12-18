@@ -1728,6 +1728,15 @@ fn validate_agent_sandbox_mounts(
             }
         }
         check(
+            mount.copy_files.iter().all(|file| {
+                mount
+                    .copy_dirs
+                    .iter()
+                    .all(|dir| file != dir && !file.starts_with(&format!("{dir}/")))
+            }),
+            format!("{at}.copy_files entries must not equal or sit under a copy_dirs entry"),
+        );
+        check(
             mount
                 .host_process_markers
                 .iter()
