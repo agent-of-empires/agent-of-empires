@@ -1,7 +1,9 @@
 //! Structured view render: transcript, approval shelf, queue, composer, and
 //! status line, with pickers floating above the composer.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -1469,6 +1471,9 @@ pub(super) fn wrapped_transcript_rows(
             return (hit.text.clone(), hit.groups.clone());
         }
     }
+    if let ToolOutputMode::Compact = tool_output {
+        state.tool_diffs.borrow_mut().start_projection();
+    }
     let projected = project_transcript_rows(state, theme, width, tool_output);
     // The retained reader builds its own cache over outputs the state does not
     // hold, so only the compact projection is stored here.
@@ -1503,12 +1508,13 @@ fn project_transcript_rows(
     width: u16,
     tool_output: ToolOutputMode,
 ) -> (Text<'static>, Vec<Option<String>>) {
-    let text = transcript_lines(
+    let text = transcript_lines_with(
         &state.transcript,
         theme,
         state.path_roots.as_ref(),
         state.show_full_thinking,
         tool_output,
+        &state.tool_diffs,
     );
     let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(text.lines.len());
     let mut groups: Vec<Option<String>> = Vec::with_capacity(text.lines.len());
@@ -2301,14 +2307,33 @@ fn render_agent_message_lines(text: &str) -> Vec<Line<'static>> {
     body
 }
 
-/// Project the daemon's transcript rows to lines. Approvals are control state
-/// shown in the shelf, not here.
+#[cfg(test)]
 fn transcript_lines(
     transcript: &AcpTranscript,
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
     full_thinking: bool,
     tool_output: ToolOutputMode,
+) -> TranscriptText {
+    transcript_lines_with(
+        transcript,
+        theme,
+        path_roots,
+        full_thinking,
+        tool_output,
+        &RefCell::default(),
+    )
+}
+
+/// Project the daemon's transcript rows to lines. Approvals are control state
+/// shown in the shelf, not here.
+fn transcript_lines_with(
+    transcript: &AcpTranscript,
+    theme: &Theme,
+    path_roots: Option<&SessionPathRoots>,
+    full_thinking: bool,
+    tool_output: ToolOutputMode,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> TranscriptText {
     let rows = transcript.rows();
     // One card per tool call at its start row; the last terminal row wins.
@@ -2344,6 +2369,7 @@ fn transcript_lines(
         theme,
         path_roots,
         tool_output,
+        tool_diffs,
     };
 
     let mut out = TranscriptText::new();
@@ -2504,6 +2530,7 @@ struct ToolBlocks<'a> {
     theme: &'a Theme,
     path_roots: Option<&'a SessionPathRoots>,
     tool_output: ToolOutputMode<'a>,
+    tool_diffs: &'a RefCell<DiffMemo>,
 }
 
 impl ToolBlocks<'_> {
@@ -2551,7 +2578,7 @@ impl ToolBlocks<'_> {
             {
                 card.name = title.clone();
             }
-            render_tool_lines(&card, self.theme, self.path_roots)
+            render_tool_lines(&card, self.theme, self.path_roots, self.tool_diffs)
         };
         if let (Some(record), Some(header)) = (record, lines.first_mut()) {
             header.spans.push(subagent_badge(record.state, self.theme));
@@ -2786,13 +2813,14 @@ fn render_tool_lines(
     tool: &ToolCallRow,
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> Vec<Line<'static>> {
     if tool
         .completed
         .as_ref()
         .is_some_and(|completion| completion.outcome == ToolOutcome::Ok)
     {
-        return vec![compact_tool_line(tool, theme, path_roots)];
+        return vec![compact_tool_line(tool, theme, path_roots, tool_diffs)];
     }
     let mut lines = Vec::new();
     let header = format!(
@@ -2814,13 +2842,18 @@ fn render_tool_lines(
 
     // Structured per-file diffs win over args-derived diffs.
     if !tool.diffs.is_empty() {
-        lines.extend(render_structured_diffs(&tool.diffs, theme, path_roots));
+        lines.extend(render_structured_diffs(
+            &tool.diffs,
+            theme,
+            path_roots,
+            tool_diffs,
+        ));
         return lines;
     }
 
     let args = parse_args_object(&tool.args);
     let body = match tool.kind.as_str() {
-        "edit" | "write" => render_edit_body(args.as_ref(), theme, path_roots),
+        "edit" | "write" => render_edit_body(args.as_ref(), theme, path_roots, tool_diffs),
         "execute" => render_execute_body(args.as_ref(), tool),
         "read" => render_read_body(args.as_ref(), tool, path_roots),
         "delete" => render_delete_body(args.as_ref(), path_roots),
@@ -2834,6 +2867,7 @@ fn compact_tool_line(
     tool: &ToolCallRow,
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> Line<'static> {
     let args = parse_args_object(&tool.args);
     let target = if let Some(diff) = tool.diffs.first() {
@@ -2854,7 +2888,7 @@ fn compact_tool_line(
             Style::default().fg(theme.hint),
         ));
     }
-    let (added, removed) = tool_diff_counts(tool, args.as_ref());
+    let (added, removed) = tool_diff_counts(tool, args.as_ref(), tool_diffs);
     if added > 0 || removed > 0 {
         spans.push(Span::styled(
             format!(" · +{added} -{removed}"),
@@ -2864,47 +2898,98 @@ fn compact_tool_line(
     Line::from(spans)
 }
 
-#[derive(Default)]
-pub struct ToolDiff {
-    pub added: usize,
-    pub removed: usize,
-    pub shown: Vec<(bool, String)>,
-    pub hidden: usize,
+struct ToolDiff {
+    added: usize,
+    removed: usize,
+    shown: Vec<(bool, String)>,
+    hidden: usize,
 }
 
+impl ToolDiff {
+    fn compute(old: &str, new: &str) -> Self {
+        let mut diff = Self {
+            added: 0,
+            removed: 0,
+            shown: Vec::new(),
+            hidden: 0,
+        };
+        for change in TextDiff::from_lines(old, new).iter_all_changes() {
+            let inserted = match change.tag() {
+                ChangeTag::Insert => {
+                    diff.added += 1;
+                    true
+                }
+                ChangeTag::Delete => {
+                    diff.removed += 1;
+                    false
+                }
+                ChangeTag::Equal => continue,
+            };
+            if diff.shown.len() >= TOOL_DIFF_MAX_LINES {
+                diff.hidden += 1;
+                continue;
+            }
+            let text = change.value();
+            let text = text.strip_suffix('\n').unwrap_or(text);
+            diff.shown.push((inserted, text.to_string()));
+        }
+        diff
+    }
+}
+
+type DiffKey = (u64, usize, usize);
+
+/// Line diffs keyed by edit text. Entries not looked up between two
+/// `start_projection` calls are dropped at the second.
 #[derive(Default)]
 pub struct DiffMemo {
+    current: HashMap<DiffKey, ToolDiff>,
+    previous: HashMap<DiffKey, ToolDiff>,
     #[cfg(test)]
-    pub misses: usize,
-    empty: ToolDiff,
+    misses: usize,
 }
 
 impl DiffMemo {
-    pub fn len(&self) -> usize {
-        0
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.current.len()
     }
 
-    pub fn start_projection(&mut self) {}
+    pub(super) fn start_projection(&mut self) {
+        self.previous = std::mem::take(&mut self.current);
+    }
 
-    pub fn get(&mut self, _old: &str, _new: &str) -> &ToolDiff {
-        &self.empty
+    fn get(&mut self, old: &str, new: &str) -> &ToolDiff {
+        let mut hasher = DefaultHasher::new();
+        old.hash(&mut hasher);
+        new.hash(&mut hasher);
+        let key = (hasher.finish(), old.len(), new.len());
+        if !self.current.contains_key(&key) {
+            let diff = self.previous.remove(&key).unwrap_or_else(|| {
+                #[cfg(test)]
+                {
+                    self.misses += 1;
+                }
+                ToolDiff::compute(old, new)
+            });
+            self.current.insert(key, diff);
+        }
+        &self.current[&key]
     }
 }
 
 fn tool_diff_counts(
     tool: &ToolCallRow,
     args: Option<&serde_json::Map<String, serde_json::Value>>,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> (usize, usize) {
     let mut added = 0;
     let mut removed = 0;
     let mut count = |old: &str, new: &str| {
-        for change in TextDiff::from_lines(old, new).iter_all_changes() {
-            match change.tag() {
-                ChangeTag::Insert => added += 1,
-                ChangeTag::Delete => removed += 1,
-                ChangeTag::Equal => {}
-            }
-        }
+        let mut memo = tool_diffs.borrow_mut();
+        let diff = memo.get(old, new);
+        added += diff.added;
+        removed += diff.removed;
     };
     if tool.diffs.is_empty() {
         if let Some(new) = pick_str(args, NEW_KEYS) {
@@ -2925,6 +3010,7 @@ fn render_structured_diffs(
     diffs: &[crate::acp::state::DiffPreview],
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for diff in diffs {
@@ -2934,6 +3020,7 @@ fn render_structured_diffs(
             diff.old_text.as_deref().unwrap_or(""),
             diff.new_text.as_deref().unwrap_or(""),
             theme,
+            tool_diffs,
         ));
     }
     out
@@ -2963,6 +3050,7 @@ fn render_edit_body(
     args: Option<&serde_json::Map<String, serde_json::Value>>,
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> Option<Vec<Line<'static>>> {
     let new = pick_str(args, NEW_KEYS)?;
     let old = pick_str(args, OLD_KEYS).unwrap_or("");
@@ -2974,32 +3062,37 @@ fn render_edit_body(
         path_roots,
     );
     let mut lines = vec![Line::from(format!("  {path}"))];
-    lines.extend(diff_lines(old, new, theme));
+    lines.extend(diff_lines(old, new, theme, tool_diffs));
     Some(lines)
 }
 
 /// Only changed lines, capped at `TOOL_DIFF_MAX_LINES`.
-fn diff_lines(old: &str, new: &str, theme: &Theme) -> Vec<Line<'static>> {
-    let diff = TextDiff::from_lines(old, new);
-    let mut out = Vec::new();
-    let mut hidden = 0usize;
-    for change in diff.iter_all_changes() {
-        let (sign, style) = match change.tag() {
-            ChangeTag::Delete => ("-", Style::default().fg(theme.diff_delete)),
-            ChangeTag::Insert => ("+", Style::default().fg(theme.diff_add)),
-            ChangeTag::Equal => continue,
-        };
-        if out.len() >= TOOL_DIFF_MAX_LINES {
-            hidden += 1;
-            continue;
-        }
-        let text = change.value();
-        let text = text.strip_suffix('\n').unwrap_or(text);
-        out.push(Line::from(Span::styled(format!("  {sign} {text}"), style)));
-    }
-    if hidden > 0 {
+fn diff_lines(
+    old: &str,
+    new: &str,
+    theme: &Theme,
+    tool_diffs: &RefCell<DiffMemo>,
+) -> Vec<Line<'static>> {
+    let mut memo = tool_diffs.borrow_mut();
+    let diff = memo.get(old, new);
+    let mut out: Vec<Line<'static>> = diff
+        .shown
+        .iter()
+        .map(|(inserted, text)| {
+            let (sign, color) = if *inserted {
+                ("+", theme.diff_add)
+            } else {
+                ("-", theme.diff_delete)
+            };
+            Line::from(Span::styled(
+                format!("  {sign} {text}"),
+                Style::default().fg(color),
+            ))
+        })
+        .collect();
+    if diff.hidden > 0 {
         out.push(Line::from(Span::styled(
-            format!("  … +{hidden} more diff lines; press `o` for full"),
+            format!("  … +{} more diff lines; press `o` for full", diff.hidden),
             Style::default().fg(theme.dimmed),
         )));
     }
