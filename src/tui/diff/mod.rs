@@ -330,7 +330,6 @@ impl DiffView {
             return false;
         };
         Self::is_markdown_path(&file.path)
-            && !self.selected_diff_is_placeholder()
             && self
                 .file_contents_cache
                 .get(&file.path)
@@ -657,20 +656,5 @@ mod tests {
         assert!(view.get_current_file_contents().is_none());
         assert!(view.file_contents_cache.is_empty());
         assert!(view.error_message.is_none());
-
-        view.file_contents_cache.insert(
-            "a.md".into(),
-            FileContents {
-                path: "a.md".into(),
-                old_path: None,
-                status: FileStatus::Modified,
-                old_content: String::new(),
-                new_content: "# Preview".into(),
-                patch: String::new(),
-                is_binary: false,
-            },
-        );
-        assert!(!view.markdown_available());
-        assert!(view.current_markdown_source().is_none());
     }
 }
