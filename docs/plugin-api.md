@@ -340,6 +340,7 @@ Current limits of a takeover's rows, which core does not yet apply:
 - `retains_native_resume` is ignored. The resume check reads only the bundled fallback's rows.
 - The first fill of a new store uses the fallback's copy lists. An explicit array replaces the lists for later refreshes, but cannot leave a fallback file out of a new store's first fill.
 - The managed environment check reads only the fallback's rows, so a differing `config_dir_env_var` is not enforced.
+- Imports named in `follow_imports_in` are followed from the sandbox store copy, so a file the sandbox wrote survives while the host file is absent, as for the bundled agents.
 
 The install and update consent prompt lists each row a launch applies: its source, its destination and the files copied.
 
