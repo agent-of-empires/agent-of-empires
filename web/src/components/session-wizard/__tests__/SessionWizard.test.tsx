@@ -891,11 +891,13 @@ describe("SessionWizard served-profile authority", () => {
 
   // What Alpha left on the form must not reach a create that says Beta.
   it.each([
-    ["drops a default Agent Beta's list does not offer", { default_tool: "opencode" }, { tool: "claude" }, false],
-    ["clears Alpha's project override when Beta has none", {}, { worktree_enabled: true }, false],
-    ["clears it when Beta comes before Alpha's defaults", {}, { worktree_enabled: true }, true],
-    ["holds Launch when Beta's defaults fail to load, also on retry", null, null, false],
-  ])("after the served Profile changes from Alpha to Beta, %s", async (_, beta, sent, alphaPending) => {
+    ["drops a default Agent Beta's list does not offer", { default_tool: "opencode" }, { tool: "claude" }, ""],
+    ["clears Alpha's project override when Beta has none", {}, { worktree_enabled: true }, ""],
+    ["clears it when Beta comes before Alpha's defaults", {}, { worktree_enabled: true }, "alphaPending"],
+    ["seeds Beta's Yolo after an edit to Worktree alone", {}, { yolo_mode: true, worktree_enabled: true }, "edit"],
+    ["holds Launch when Beta's defaults fail to load, also on retry", null, null, ""],
+  ])("after the served Profile changes from Alpha to Beta, %s", async (_, beta, sent, step) => {
+    const alphaPending = step === "alphaPending";
     let served = "Alpha";
     vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
     // An implicit form asks for the served Profile's agents without naming it.
@@ -929,6 +931,8 @@ describe("SessionWizard served-profile authority", () => {
       await waitFor(() => expect(fetchProjects).toHaveBeenCalledWith(expect.objectContaining({ profile: "Alpha" })));
       await act(async () => {});
     } else await waitFor(() => expect(launchButton().disabled).toBe(false));
+    // Alpha's project turns Worktree off; turning it on marks the form edited.
+    if (step === "edit") fireEvent.click(screen.getByRole("switch", { name: "Create a worktree" }));
     served = "Beta";
     rerender(view());
     if (!sent) {
