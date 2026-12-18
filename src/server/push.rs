@@ -629,7 +629,7 @@ fn select_subscriptions_for_device(
     };
     let targeted: Vec<Subscription> = subs
         .iter()
-        .filter(|s| s.client == Some(client))
+        .filter(|s| s.client == Some(client) && !s.origin.is_empty())
         .cloned()
         .collect();
     if targeted.is_empty() {
@@ -1828,6 +1828,20 @@ mod tests {
             endpoints(select_subscriptions_for_device(all(), None)).len(),
             3,
             "no active dashboard device notifies every subscriber"
+        );
+
+        let mut with_originless_match = all();
+        let mut originless = sub("https://p/originless", Some([4u8; 32]));
+        originless.origin.clear();
+        with_originless_match.push(originless);
+        assert_eq!(
+            endpoints(select_subscriptions_for_device(
+                with_originless_match,
+                Some([4u8; 32])
+            ))
+            .len(),
+            4,
+            "a subscription without an origin cannot select itself alone"
         );
     }
 
