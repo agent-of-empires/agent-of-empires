@@ -102,8 +102,8 @@ pub(crate) use last_error::TmuxAbsence;
 pub use polling::PollerStart;
 pub use ready::{EnsureReadyError, EnsureReadyOutcome, SessionGone};
 pub(crate) use resume::{
-    LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, ResumeAttemptPolicy,
-    ResumeLaunchOptions,
+    LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, PinnedLaunchExited,
+    ResumeAttemptPolicy, ResumeLaunchOptions,
 };
 pub use resume::{LaunchIndeterminateCause, ManagedResumeCause};
 pub(crate) use sid_persist::{

@@ -948,7 +948,7 @@ async fn run_queued_command(
         .or_else(|error| match error {
             error @ crate::daemon::DaemonClientError::Committed { .. } => {
                 let message = error.to_string();
-                let crate::daemon::DaemonClientError::Committed { cursor, code } = error else {
+                let crate::daemon::DaemonClientError::Committed { cursor, code, .. } = error else {
                     unreachable!();
                 };
                 let failure = if matches!(

@@ -1428,7 +1428,7 @@ pub(super) enum LifecycleTargetError {
     #[error("session is not in structured view")]
     NotStructured,
     #[error("the selected Terminal session changed")]
-    TerminalStopStale,
+    TerminalTargetStale,
     /// A requested account swap that would not keep the conversation.
     #[error("{0}")]
     AccountSwapRefused(String),
@@ -1465,7 +1465,7 @@ pub(crate) fn lifecycle_rejection(
                 "Switch the session to structured view before stopping an ACP worker",
             ))
         }
-        Some(LifecycleTargetError::TerminalStopStale) => {
+        Some(LifecycleTargetError::TerminalTargetStale) => {
             return Some(crate::server::api::api_error_with_code_header(
                 ApiErrorCode::StaleTarget,
                 "The selected Terminal session changed",
@@ -2243,7 +2243,7 @@ fn check_terminal_stop_target(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         !row.is_structured() && profile == expected.expected_profile,
-        LifecycleTargetError::TerminalStopStale
+        LifecycleTargetError::TerminalTargetStale
     );
     Ok(())
 }
@@ -2452,15 +2452,56 @@ async fn stop_session_request(
     response
 }
 
-/// Resume a stopped session; structured workers restart through reconciliation.
+/// Resume a session; structured workers restart through reconciliation.
 pub async fn start_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
+    principal: Option<axum::Extension<crate::server::principal::Principal>>,
     body: Result<
-        Option<Json<crate::daemon::StartSessionBody>>,
+        Option<Json<crate::daemon::StartSessionRequest>>,
         axum::extract::rejection::JsonRejection,
     >,
 ) -> impl IntoResponse {
+    let body = match body {
+        Ok(Some(Json(request))) => {
+            if let Some(profile) = request.expected_terminal_profile {
+                if !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER) {
+                    return crate::server::api::api_error_with_code_header(
+                        ApiErrorCode::RuntimeEpochMismatch,
+                        "An epoch is required for guarded Terminal start",
+                    );
+                }
+                let guarded_start = GuardedStart {
+                    profile,
+                    local_owner: crate::server::principal::authorize(
+                        principal.as_deref(),
+                        crate::server::principal::Capability::OwnerDiagnostics,
+                    ),
+                };
+                return Box::pin(prepare_agent_session_inner(
+                    state,
+                    id,
+                    Ok(Some(Json(request.start))),
+                    Some(guarded_start),
+                    AgentPreparation::Start,
+                    None,
+                    None,
+                    RestartOrigin::Explicit,
+                    None,
+                    None,
+                ))
+                .await;
+            }
+            Some(Json(request.start))
+        }
+        Ok(None) => None,
+        Err(rejection) => {
+            // Lifecycle admission takes precedence over JSON rejection.
+            return prepare_agent_session(state, id, Err(rejection), AgentPreparation::Start, None)
+                .await;
+        }
+    };
     let asleep_generation = crate::server::api::find_instance(&state, &id)
         .await
         .filter(is_asleep)
@@ -2470,19 +2511,12 @@ pub async fn start_session(
             .await
             .filter(|(_, generation)| *generation == asleep_generation)
         {
-            let size = match body {
-                Ok(Some(Json(body))) => body.size,
-                Ok(None) => None,
-                Err(rejection) => return rejection.into_response(),
-            };
+            let size = body.as_ref().and_then(|Json(body)| body.size);
             let response = restart_on_account(
                 state.clone(),
                 id.clone(),
                 tool.clone(),
-                size.as_ref().map(|size| crate::daemon::TerminalSize {
-                    cols: size.cols,
-                    rows: size.rows,
-                }),
+                size,
                 Some(generation),
             )
             .await;
@@ -2490,11 +2524,9 @@ pub async fn start_session(
                 return response;
             }
             tracing::warn!(target: "http.api.sessions", session = %id, to = %tool, status = %response.status(), "could not move a starting session to its preferred account");
-            let body = Ok(Some(Json(crate::daemon::StartSessionBody { size })));
-            return prepare_agent_session(state, id, body, AgentPreparation::Start, None).await;
         }
     }
-    prepare_agent_session(state, id, body, AgentPreparation::Start, None).await
+    prepare_agent_session(state, id, Ok(body), AgentPreparation::Start, None).await
 }
 
 /// `expected_generation` makes the restart stand down when another lifecycle operation moved
@@ -2538,6 +2570,7 @@ async fn explicit_restart(
         state.clone(),
         id.clone(),
         Ok(None),
+        None,
         AgentPreparation::Restart,
         Some(Arc::new(body)),
         expected_generation,
@@ -3816,6 +3849,7 @@ pub(super) async fn prepare_agent_session(
         state,
         id,
         body,
+        None,
         preparation,
         restart,
         None,
@@ -3835,6 +3869,7 @@ pub(super) async fn prepare_agent_session_for_send(
         state,
         id,
         Ok(None),
+        None,
         AgentPreparation::Ensure,
         None,
         None,
@@ -3926,6 +3961,7 @@ pub(super) async fn failover_account_swap_with(
         state.clone(),
         id.to_owned(),
         Ok(None),
+        None,
         AgentPreparation::Restart,
         Some(Arc::new(crate::daemon::RestartSessionBody {
             tool: Some(tool.to_owned()),
@@ -4070,6 +4106,7 @@ pub(crate) async fn recovery_restart(
         state,
         id,
         Ok(None),
+        None,
         AgentPreparation::Restart,
         Some(Arc::new(crate::daemon::RestartSessionBody {
             bound_hooks: true,
@@ -4083,6 +4120,52 @@ pub(crate) async fn recovery_restart(
     .await
 }
 
+fn check_agent_preparation_row(
+    row: &Instance,
+    now: crate::time::Timestamp,
+) -> Result<(), LifecycleTargetError> {
+    row.ensure_startable()
+        .map_err(LifecycleTargetError::Blocked)?;
+    if matches!(row.status, Status::Creating | Status::Deleting)
+        || row.has_fresh_lifecycle_reservation(now)
+    {
+        return Err(LifecycleTargetError::Busy);
+    }
+    Ok(())
+}
+
+fn check_preparation_observation(row: &Instance, snapshot: &Instance) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        row.created_at == snapshot.created_at
+            && row.lifecycle_generation == snapshot.lifecycle_generation
+            && row.title == snapshot.title
+            && row.tool == snapshot.tool
+            && row.command == snapshot.command
+            && row.terminal_handoff.is_some() == snapshot.terminal_handoff.is_some()
+            && row.unproven_native_birth_generation == snapshot.unproven_native_birth_generation
+            && row.active_execution == snapshot.active_execution
+            && snapshot.conversation_state().matches(row),
+        crate::session::LifecycleReservationError::Superseded
+    );
+    Ok(())
+}
+
+fn check_terminal_start_target(
+    row: &Instance,
+    profile: &str,
+    expected_profile: Option<&str>,
+) -> Result<(), LifecycleTargetError> {
+    if expected_profile.is_some_and(|expected| row.is_structured() || profile != expected) {
+        return Err(LifecycleTargetError::TerminalTargetStale);
+    }
+    Ok(())
+}
+
+struct GuardedStart {
+    profile: String,
+    local_owner: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_agent_session_inner(
     state: Arc<AppState>,
@@ -4091,6 +4174,7 @@ async fn prepare_agent_session_inner(
         Option<Json<crate::daemon::StartSessionBody>>,
         axum::extract::rejection::JsonRejection,
     >,
+    guarded_start: Option<GuardedStart>,
     preparation: AgentPreparation,
     restart: Option<Arc<crate::daemon::RestartSessionBody>>,
     expected_generation: Option<u64>,
@@ -4098,6 +4182,11 @@ async fn prepare_agent_session_inner(
     failover_claim: Option<Arc<FailoverClaim>>,
     send_admission: Option<Arc<super::send::SendAdmission>>,
 ) -> axum::response::Response {
+    let report_start = guarded_start.is_some();
+    let local_start_owner = guarded_start
+        .as_ref()
+        .is_some_and(|start| start.local_owner);
+    let expected_terminal_profile = guarded_start.map(|start| start.profile);
     if preparation == AgentPreparation::Ensure && state.cityhall_mode {
         return crate::server::api::cityhall_response();
     }
@@ -4222,6 +4311,14 @@ async fn prepare_agent_session_inner(
         Ok(body) => body.map(|Json(body)| body).unwrap_or_default(),
         Err(rejection) => return rejection.into_response(),
     };
+    if let Err(error) = check_terminal_start_target(
+        &instance,
+        &instance.source_profile,
+        expected_terminal_profile.as_deref(),
+    ) {
+        return lifecycle_rejection(&state, &error.into())
+            .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
+    }
     if let Some(target) = restart.as_ref().and_then(|body| body.profile.as_deref()) {
         if !state
             .canonical_metadata
@@ -4574,6 +4671,8 @@ async fn prepare_agent_session_inner(
             moved
         } else {
             let store: &dyn crate::session::SessionStore = &native;
+            let terminal_start =
+                preparation == AgentPreparation::Start && !instance.is_structured();
             let observation = if worker_restart.is_none() {
                 let snapshot = store
                     .load()?
@@ -4583,35 +4682,69 @@ async fn prepare_agent_session_inner(
                 if let Some(admission) = &worker_send {
                     admission.check(&native, &snapshot)?;
                 }
+                if expected_terminal_profile.is_some() {
+                    snapshot.ensure_startable()?;
+                    check_terminal_start_target(
+                        &snapshot,
+                        &profile,
+                        expected_terminal_profile.as_deref(),
+                    )?;
+                }
                 let observed = if !snapshot.is_structured()
                     && !worker_state.cityhall_mode
                     && snapshot.ensure_startable().is_ok()
                     && !matches!(snapshot.status, Status::Creating | Status::Deleting)
                     && !snapshot.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
-                    && (preparation == AgentPreparation::Ensure
+                    && (terminal_start
+                        || preparation == AgentPreparation::Ensure
                         || snapshot.status == Status::Stopped)
                 {
-                    Some(snapshot.capture_revival_target().and_then(|target| {
-                        if let Some(admission) = &worker_send {
+                    if terminal_start {
+                        let outcome = snapshot.capture_terminal_start_target();
+                        if !matches!(&outcome, Ok((_, false))) {
+                            // Validate a no-op or an inconclusive probe without writing the row.
+                            let current = store
+                                .load()?
+                                .into_iter()
+                                .find(|row| row.id == instance.id)
+                                .ok_or(LifecycleTargetError::Missing)?;
+                            check_agent_preparation_row(&current, crate::time::Timestamp::now())?;
+                            check_terminal_start_target(
+                                &current,
+                                &profile,
+                                expected_terminal_profile.as_deref(),
+                            )?;
+                            check_preparation_observation(&current, &snapshot)?;
                             anyhow::ensure!(
-                                target.as_ref().map(|target| target.observation())
-                                    == admission.pane.as_ref(),
+                                !current.is_structured(),
                                 crate::session::LifecycleReservationError::Superseded
                             );
+                            return outcome.map(|_| None);
                         }
-                        if target.as_ref().is_some_and(|target| {
-                            target.state != crate::tmux::utils::PaneProbe::Dead
-                        }) {
-                            if super::ensure::ready_agent_session(&snapshot)?.is_some() {
-                                return Ok((None, true));
+                        Some(outcome)
+                    } else {
+                        Some(snapshot.capture_revival_target().and_then(|target| {
+                            if let Some(admission) = &worker_send {
+                                anyhow::ensure!(
+                                    target.as_ref().map(|target| target.observation())
+                                        == admission.pane.as_ref(),
+                                    crate::session::LifecycleReservationError::Superseded
+                                );
                             }
-                            return Err(
-                                crate::session::LaunchIndeterminateCause::StabilizationExpired
-                                    .into(),
-                            );
-                        }
-                        Ok((target, false))
-                    }))
+                            if target.as_ref().is_some_and(|target| {
+                                target.state != crate::tmux::utils::PaneProbe::Dead
+                            }) {
+                                if super::ensure::ready_agent_session(&snapshot)?.is_some() {
+                                    return Ok((None, true));
+                                }
+                                return Err(
+                                    crate::session::LaunchIndeterminateCause::StabilizationExpired
+                                        .into(),
+                                );
+                            }
+                            Ok((target, false))
+                        }))
+                    }
                 } else {
                     None
                 };
@@ -4643,42 +4776,26 @@ async fn prepare_agent_session_inner(
                         crate::session::LifecycleReservationError::Superseded
                     );
                 }
-                // Re-read from the store under the lifecycle lock, so a peer
-                // that archived or trashed the row while this request waited
-                // is refused with its own code, not a generic busy (#4116).
-                if let Err(blocked) = row.ensure_startable() {
-                    return Err(LifecycleTargetError::Blocked(blocked).into());
-                }
-                if matches!(row.status, Status::Creating | Status::Deleting)
-                    || row.has_fresh_lifecycle_reservation(now)
-                {
-                    return Err(LifecycleTargetError::Busy.into());
+                check_agent_preparation_row(row, now)?;
+                check_terminal_start_target(row, &profile, expected_terminal_profile.as_deref())?;
+                if preparation == AgentPreparation::Start {
+                    anyhow::ensure!(
+                        row.is_structured() == instance.is_structured(),
+                        crate::session::LifecycleReservationError::Superseded
+                    );
                 }
                 if preparation == AgentPreparation::Ensure {
                     anyhow::ensure!(
                         !row.is_structured(),
                         "Structured sessions have no agent pane"
                     );
-                } else if row.status != Status::Stopped {
+                } else if !terminal_start && row.status != Status::Stopped {
                     return Ok(None);
                 }
                 if !row.is_structured() {
                     let (snapshot, observed) =
                         observation.ok_or(crate::session::LifecycleReservationError::Superseded)?;
-                    anyhow::ensure!(
-                        row.created_at == snapshot.created_at
-                            && row.lifecycle_generation == snapshot.lifecycle_generation
-                            && row.title == snapshot.title
-                            && row.tool == snapshot.tool
-                            && row.command == snapshot.command
-                            && row.terminal_handoff.is_some()
-                                == snapshot.terminal_handoff.is_some()
-                            && row.unproven_native_birth_generation
-                                == snapshot.unproven_native_birth_generation
-                            && row.active_execution == snapshot.active_execution
-                            && snapshot.conversation_state().matches(row),
-                        crate::session::LifecycleReservationError::Superseded
-                    );
+                    check_preparation_observation(row, &snapshot)?;
                     let (target, ready) =
                         observed.ok_or(crate::session::LifecycleReservationError::Superseded)??;
                     if ready {
@@ -4867,30 +4984,39 @@ async fn prepare_agent_session_inner(
                 let generation = reservation.generation;
                 let admitted_extra_args = started.extra_args.clone();
                 let admitted_command = started.command.clone();
-                let finalized = started.finish_reserved_launch_with_receipt(
-                &native,
-                size,
-                crate::session::ResumeLaunchOptions {
-                    resume_policy: if preparation == AgentPreparation::Ensure {
-                        crate::session::ResumeAttemptPolicy::Allow
+                use crate::session::ResumeAttemptPolicy;
+                let options = crate::session::ResumeLaunchOptions {
+                    resume_policy: if report_start {
+                        ResumeAttemptPolicy::ExplicitTerminalStart
+                    } else if preparation == AgentPreparation::Ensure {
+                        ResumeAttemptPolicy::Allow
                     } else {
-                        crate::session::ResumeAttemptPolicy::HonorAutoResumeSetting
+                        ResumeAttemptPolicy::HonorAutoResumeSetting
                     },
                     restart: true,
                     discard_sandbox_container: conversation_carry.2,
                     conversation_carry: conversation_carry.1,
-                },
-                reservation,
-                hooks,
-                |row| {
-                    if let Some(admission) = &final_send_admission {
-                        admission.check_after_hooks(&native, row, generation)?;
-                    }
-                    Ok(())
-                },
-            );
+                };
+                let mut prior_session_id = None;
+                let finalized = if let Some(admission) = &final_send_admission {
+                    started.finish_reserved_launch_with_receipt(
+                        &native,
+                        size,
+                        options,
+                        reservation,
+                        hooks,
+                        |row| admission.check_after_hooks(&native, row, generation),
+                    )
+                } else if report_start {
+                    started.finish_reserved_terminal_start(
+                        &native, size, options, reservation, hooks, &mut prior_session_id,
+                    ).map(|outcome| (outcome, None))
+                } else {
+                    started.finish_reserved_launch(&native, size, options, reservation, hooks)
+                        .map(|outcome| (outcome, None))
+                };
                 let (outcome, send_pane) = match finalized {
-                    Ok((outcome, pane)) => (Ok(outcome), pane.filter(|_| final_send_admission.is_some())),
+                    Ok((outcome, pane)) => (Ok(outcome), pane),
                     Err(error) => (Err(error), None),
                 };
                 let pending = outcome.as_ref().err().and_then(
@@ -4970,7 +5096,7 @@ async fn prepare_agent_session_inner(
                         None,
                     );
                 }
-                Ok(Some((generation, started, outcome, (title, lifecycle), panes, send_pane)))
+                Ok(Some((generation, started, outcome, (title, lifecycle), panes, prior_session_id, send_pane)))
             })
             .await
         }
@@ -4980,8 +5106,19 @@ async fn prepare_agent_session_inner(
     };
     #[cfg(all(test, unix))]
     durable_stop_tests::pause_before_adoption(&id).await;
+    let mut launch_failed_before_pane = false;
+    let mut abandoned_session_id = None;
     let outcome = match result {
-        Ok(Ok(Some((generation, started, outcome, ownership, panes, send_pane)))) => {
+        Ok(Ok(Some((
+            generation,
+            started,
+            outcome,
+            ownership,
+            panes,
+            prior_session_id,
+            send_pane,
+        )))) => {
+            let no_pane_created = !started.launch_created_pane;
             let adopted = {
                 let _publication = state.publication.write().await;
                 let metadata = state.canonical_metadata.read().await;
@@ -5025,6 +5162,8 @@ async fn prepare_agent_session_inner(
             drop(ownership);
             if adopted {
                 send_launch_pane = send_pane;
+                launch_failed_before_pane = no_pane_created && outcome.is_err();
+                abandoned_session_id = prior_session_id;
                 outcome.map(Some)
             } else {
                 // Adoption fences runtime replacement, not the migration failure result.
@@ -5053,7 +5192,24 @@ async fn prepare_agent_session_inner(
                 error.downcast_ref::<crate::session::LaunchIndeterminateCause>()
             {
                 super::ensure::indeterminate_launch_response(cause)
-            } else if let Some(response) = lifecycle_rejection(&state, &error) {
+            } else if let Some(mut response) = lifecycle_rejection(&state, &error) {
+                if report_start {
+                    let code = if error.is::<crate::session::SandboxLoginRequired>() {
+                        Some(ApiErrorCode::SandboxLoginRequired)
+                    } else if error.is::<crate::session::SandboxLoginUnsupported>() {
+                        Some(ApiErrorCode::SandboxLoginUnsupported)
+                    } else if error.is::<crate::session::BeforeStartHookError>() {
+                        Some(ApiErrorCode::BeforeStartHookFailed)
+                    } else {
+                        None
+                    };
+                    if let Some(code) = code {
+                        response.headers_mut().insert(
+                            crate::daemon::ERROR_CODE_HEADER,
+                            axum::http::HeaderValue::from_static(code.as_str()),
+                        );
+                    }
+                }
                 response
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()
@@ -5087,11 +5243,27 @@ async fn prepare_agent_session_inner(
                 )
             } else {
                 tracing::warn!(target: "http.api.sessions", session = %id, %error, "session start failed");
-                api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "start_failed",
-                    "Session start failed",
-                )
+                let message = "Session start failed; check the Daemon logs for the cause";
+                if report_start
+                    && (launch_failed_before_pane
+                        || error.is::<crate::session::PinnedLaunchExited>())
+                {
+                    let message = if local_start_owner {
+                        format!("Session start failed: {error:#}")
+                    } else {
+                        message.to_owned()
+                    };
+                    crate::server::api::api_error_with_code_header(
+                        ApiErrorCode::StartFailed,
+                        message,
+                    )
+                } else {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "start_failed",
+                        "Session start failed",
+                    )
+                }
             };
             if restart_identity.is_some() || migration_failure {
                 drop(guard);
@@ -5220,7 +5392,33 @@ async fn prepare_agent_session_inner(
         if outcome.is_some() || structured {
             tracing::info!(target: "session.start", session = %id, ?outcome, "session started");
         }
-        crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+        let outcome = if report_start {
+            use crate::daemon::TerminalStartOutcome;
+            use crate::session::StartOutcome;
+            Some(match outcome {
+                None => TerminalStartOutcome::AlreadyReady,
+                Some(StartOutcome::Resumed) => TerminalStartOutcome::Resumed,
+                Some(StartOutcome::Fresh) => match abandoned_session_id {
+                    Some(prior_session_id) => TerminalStartOutcome::AssociationReplaced {
+                        prior_session_id,
+                        after_failed_resume: false,
+                    },
+                    None => TerminalStartOutcome::Started,
+                },
+                Some(StartOutcome::FreshAfterFailedResume { sid }) => {
+                    TerminalStartOutcome::AssociationReplaced {
+                        prior_session_id: sid,
+                        after_failed_resume: true,
+                    }
+                }
+                Some(StartOutcome::Indeterminate { .. } | StartOutcome::ResumeFailed { .. }) => {
+                    unreachable!("failed launch already returned a refusal")
+                }
+            })
+        } else {
+            None
+        };
+        crate::server::runtime::session_mutation_response(&state, &id, outcome).await
     }
 }
 
@@ -5472,7 +5670,13 @@ mod durable_stop_tests {
                 release: Some(release_tx),
             };
             *ADOPTION_GATE.lock().unwrap() = Some((id.clone(), entered_tx, release_rx));
-            let request = start_session(State(request_state), Path(id), Ok(None));
+            let request = start_session(
+                State(request_state),
+                Path(id),
+                HeaderMap::new(),
+                None,
+                Ok(None),
+            );
             tokio::pin!(request);
             tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 tokio::select! {
@@ -5582,9 +5786,15 @@ mod durable_stop_tests {
                 )
                 .await
                 .into_response(),
-                _ => start_session(State(state.clone()), Path(row.id.clone()), Ok(None))
-                    .await
-                    .into_response(),
+                _ => start_session(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    HeaderMap::new(),
+                    None,
+                    Ok(None),
+                )
+                .await
+                .into_response(),
             };
             let code = if deferred {
                 crate::daemon::ApiErrorCode::SandboxMigrationDeferred

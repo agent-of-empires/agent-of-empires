@@ -32,6 +32,7 @@ pub(crate) struct UnreceiptedTerminalPane;
 pub mod lifecycle;
 pub mod mcp;
 mod move_journal;
+pub(crate) mod orphans;
 pub(crate) mod path_identity;
 pub mod poller;
 pub(crate) mod projection;
@@ -122,7 +123,7 @@ pub(crate) use instance::{
 pub(crate) use instance::{is_terminated, resolved_agent_for, UNBOUND_STORE_HINT};
 pub(crate) use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
-    ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
+    PinnedLaunchExited, ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
     RevivalStateChangedBeforeRemoval, TerminalContextResume,
 };
 pub use instance::{

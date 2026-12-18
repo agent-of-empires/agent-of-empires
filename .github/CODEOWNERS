@@ -16,6 +16,7 @@
 /src/server/api/plugin_settings.rs      @agent-of-empires/web
 /src/server/plugin_session_api.rs       @agent-of-empires/web
 /src/server/plugin_status.rs            @agent-of-empires/web
+/src/server/publication_recovery_tests.rs @agent-of-empires/web
 /src/tui/plugin_ui.rs                   @agent-of-empires/web
 /docs/plugin-api.md                     @agent-of-empires/web
 /docs/plugins.md                        @agent-of-empires/web
