@@ -250,7 +250,16 @@ fn remove_kept_workspace_records(workspace_dir: &Path) -> Result<()> {
 }
 
 /// Records the kept workspace directory and returns `message` with the outcome appended.
-fn kept_workspace_message(session_id: &str, ws_path: &Path, mut message: String) -> String {
+/// A purge with errors keeps its session row, so it records nothing.
+fn kept_workspace_message(
+    session_id: &str,
+    ws_path: &Path,
+    mut message: String,
+    purge_clean: bool,
+) -> String {
+    if !purge_clean {
+        return message;
+    }
     match record_kept_workspace(session_id, ws_path) {
         Ok(record) => message.push_str(&format!("; recorded in {}", record.display())),
         Err(e) => {
@@ -2296,6 +2305,7 @@ fn stage_remove_worktrees_and_branches(
                                     "Workspace directory kept: {} is not empty, so it was not removed",
                                     ws_path.display()
                                 ),
+                                errors.is_empty(),
                             ));
                         }
                         Err(e) => errors.push(format!("Workspace dir: {}", e)),
@@ -2327,6 +2337,7 @@ fn stage_remove_worktrees_and_branches(
                                 "Workspace directory kept: {} still holds a preserved worktree",
                                 ws_path.display()
                             ),
+                            errors.is_empty(),
                         ));
                     }
                 }
@@ -5956,6 +5967,67 @@ mod tests {
                 "the record must go with the directory"
             );
             assert!(!other.exists(), "a sharing session's record must go too");
+        }
+
+        /// A refused purge keeps the session row, so it must not point a user
+        /// at a live session's workspace as a leftover.
+        #[test]
+        fn refused_workspace_purge_writes_no_kept_record() {
+            let _app_guard = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let workspace = tmp.path().join("ws");
+            let main_repo = tmp.path().join("frontend");
+            let worktree = workspace.join("frontend");
+            init_repo(&main_repo);
+            std::fs::create_dir_all(&workspace).unwrap();
+            let wt = worktree.to_str().unwrap();
+            git_in(
+                &main_repo,
+                &["worktree", "add", "-b", "feature/dirty", wt, "HEAD"],
+            );
+            std::fs::write(worktree.join("uncommitted.txt"), "mine").unwrap();
+
+            let mut instance = Instance::new("Workspace", workspace.to_str().unwrap());
+            instance.workspace_info = Some(crate::session::WorkspaceInfo {
+                branch: "feature/dirty".to_string(),
+                workspace_dir: workspace.to_string_lossy().to_string(),
+                repos: vec![crate::session::WorkspaceRepo {
+                    name: "frontend".to_string(),
+                    source_path: main_repo.to_string_lossy().to_string(),
+                    branch: "feature/dirty".to_string(),
+                    worktree_path: worktree.to_string_lossy().to_string(),
+                    main_repo_path: main_repo.to_string_lossy().to_string(),
+                    managed_by_aoe: true,
+                    branch_preexisting: false,
+                    base_branch: None,
+                    base_branch_override: None,
+                    diff_base_generation: 0,
+                }],
+                created_at: crate::time::Timestamp::now(),
+                cleanup_on_delete: true,
+            });
+            let request = DeletionRequest {
+                session_id: instance.id.clone(),
+                instance,
+                delete_worktree: true,
+                delete_branch: false,
+                delete_sandbox: false,
+                force_delete: false,
+                detach_hooks: true,
+                keep_scratch: false,
+            };
+
+            let result = perform_deletion(&request);
+            assert!(
+                !result.errors.is_empty(),
+                "a dirty worktree must be refused"
+            );
+            assert!(worktree.join("uncommitted.txt").exists());
+            assert!(!kept_workspace_record_path(&request.session_id)
+                .unwrap()
+                .exists());
         }
     }
 
