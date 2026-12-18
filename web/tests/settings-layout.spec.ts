@@ -1,6 +1,7 @@
 // Settings layout at 1440px: untitled content keeps the page's 760px, a titled section is two columns (240px heading,
-// 640px rows) 920px wide, and with a mouse the config key never adds a line to a row. Across 768px, focus on the Back
-// that closes Settings moves to the other layout's Back. jsdom can't lay out, so this spec measures in a browser.
+// 640px rows) 920px wide, and with a mouse the config key never adds a line to a row, yet always has room to show its
+// copy button. Across 768px, focus on the Back that closes Settings moves to the other layout's Back. jsdom can't lay
+// out, so this spec measures in a browser.
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
@@ -91,4 +92,26 @@ test("focus on the Back that closes Settings follows it across 768px both ways, 
   await page.setViewportSize({ width: 767, height: 900 });
   await expect(phoneBack).toBeVisible();
   expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+});
+
+test("with a mouse a focused copy button shows whole where its line leaves under 30px, adding no line", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 960 });
+  await open(page, "defaults", "Start in Yolo mode");
+  const r = row(page, "acp.auto_stop_idle_secs");
+  const tag = await box(r.getByText("Structured view only"));
+  expect((await box(r.getByText(IDLE_SUMMARY))).y - (tag.y + tag.height)).toBeLessThanOrEqual(10);
+  const button = r.getByRole("button", { name: "Copy config key" });
+  expect((await box(button.locator("xpath=../.."))).width).toBeLessThan(30);
+  await button.focus();
+  const b = await box(button);
+  const over = await box(button.locator(".."));
+  expect(b.x).toBeGreaterThanOrEqual(over.x - 0.5);
+  expect(b.x + b.width).toBeLessThanOrEqual(over.x + over.width + 0.5);
+  const hit = await page.evaluate(
+    ([x, y]) => document.elementFromPoint(x, y)?.closest("button")?.getAttribute("aria-label"),
+    [b.x + b.width / 2, b.y + b.height / 2],
+  );
+  expect(hit).toBe("Copy config key");
 });

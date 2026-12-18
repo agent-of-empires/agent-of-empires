@@ -7192,9 +7192,9 @@
       "id": "settings.row-key-reveal",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/settings-row.spec.ts"],
+      "specs": ["tests/settings-row.spec.ts", "tests/settings-layout.spec.ts"],
       "components": ["web/src/components/settings/SettingRow.tsx"],
-      "notes": "With a mouse the key sits after the label and its tags in the room left on that line, laid over it so it never adds a line or moves the row, invisible until hover or focus and cut to fit with the full key as its title; Tab reaches its copy button, which copies. At 375 it always shows, on its own line under the summary. #5302, #7044."
+      "notes": "With a mouse the key sits after the label and its tags in the room left on that line, laid over it so it never adds a line or moves the row, invisible until hover or focus and cut to fit with the full key as its title; where under 30px is left it reaches back over the line's end, so its copy button shows whole; Tab reaches the copy button, which copies. At 375 it always shows, on its own line under the summary. #5302, #7044."
     },
     {
       "id": "terminal-switch-command-selector-conflict",
