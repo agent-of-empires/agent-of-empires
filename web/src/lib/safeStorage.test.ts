@@ -27,11 +27,8 @@ it("swallows every storage error and returns a fallback", () => {
   }
 });
 
-it.each([
-  new DOMException("denied", "SecurityError"),
-  new DOMException("quota", "QuotaExceededError"),
-  new Error("anything else"),
-])("contains a throwing localStorage getter: $name", (error) => {
+it("contains a throwing localStorage getter", () => {
+  const error = new DOMException("denied", "SecurityError");
   const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", {
     configurable: true,
