@@ -36,7 +36,8 @@ describe("useLocalDay", () => {
       act(() => vi.advanceTimersByTime(3 * 3_600_000 + 1_000));
       expect(result.current).not.toBe(tokyo);
     } finally {
-      process.env.TZ = zone;
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
     }
   });
 });
