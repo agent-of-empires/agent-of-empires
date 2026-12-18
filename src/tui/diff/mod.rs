@@ -295,6 +295,9 @@ impl DiffView {
         if !Self::is_markdown_path(&file.path) {
             return None;
         }
+        if self.selected_diff_is_placeholder() {
+            return None;
+        }
         let path = file.path.clone();
 
         if !self.file_contents_cache.contains_key(&path) {
@@ -312,6 +315,13 @@ impl DiffView {
         self.file_contents_cache.get(&path)
     }
 
+    /// A placeholder diff (oversized or failed) must not be re-read as Markdown.
+    fn selected_diff_is_placeholder(&self) -> bool {
+        self.selected_file()
+            .and_then(|file| self.diff_cache.get(&file.path))
+            .is_some_and(|diff| diff.placeholder.is_some())
+    }
+
     pub(crate) fn selected_file_is_markdown(&self) -> bool {
         self.selected_file()
             .is_some_and(|file| Self::is_markdown_path(&file.path))
@@ -322,6 +332,7 @@ impl DiffView {
             return false;
         };
         Self::is_markdown_path(&file.path)
+            && !self.selected_diff_is_placeholder()
             && self
                 .file_contents_cache
                 .get(&file.path)
@@ -625,5 +636,39 @@ mod tests {
         assert!(view.get_current_diff().unwrap().placeholder.is_some());
         assert!(view.error_message.is_none());
         assert_eq!(view.diff_cache.len(), 1);
+    }
+
+    #[test]
+    fn placeholder_diff_skips_markdown_contents() {
+        let mut view = DiffView::test_default();
+        view.repo_path = std::path::PathBuf::from("/nonexistent/aoe-diff-test");
+        view.files.push(DiffFile {
+            path: "a.md".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 0,
+            deletions: 0,
+        });
+        assert!(view.get_current_diff().unwrap().placeholder.is_some());
+        view.error_message = None;
+
+        assert!(view.get_current_file_contents().is_none());
+        assert!(view.file_contents_cache.is_empty());
+        assert!(view.error_message.is_none());
+
+        view.file_contents_cache.insert(
+            "a.md".into(),
+            FileContents {
+                path: "a.md".into(),
+                old_path: None,
+                status: FileStatus::Modified,
+                old_content: String::new(),
+                new_content: "# Preview".into(),
+                patch: String::new(),
+                is_binary: false,
+            },
+        );
+        assert!(!view.markdown_available());
+        assert!(view.current_markdown_source().is_none());
     }
 }
