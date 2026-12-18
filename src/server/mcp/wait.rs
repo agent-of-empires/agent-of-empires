@@ -24,7 +24,7 @@ const MAX_WAIT_SECS: u64 = 300;
 
 /// A session status in its HTTP API spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-enum WireStatus {
+pub(super) enum WireStatus {
     Running,
     Waiting,
     Idle,
@@ -48,6 +48,22 @@ impl From<Status> for WireStatus {
             Status::Starting => Self::Starting,
             Status::Deleting => Self::Deleting,
             Status::Creating => Self::Creating,
+        }
+    }
+}
+
+impl From<WireStatus> for Status {
+    fn from(status: WireStatus) -> Self {
+        match status {
+            WireStatus::Running => Self::Running,
+            WireStatus::Waiting => Self::Waiting,
+            WireStatus::Idle => Self::Idle,
+            WireStatus::Unknown => Self::Unknown,
+            WireStatus::Stopped => Self::Stopped,
+            WireStatus::Error => Self::Error,
+            WireStatus::Starting => Self::Starting,
+            WireStatus::Deleting => Self::Deleting,
+            WireStatus::Creating => Self::Creating,
         }
     }
 }

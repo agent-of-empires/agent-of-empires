@@ -138,45 +138,49 @@ impl Reach {
 }
 
 impl McpServer {
-    /// The caller's identity and effective level, read from the live state and configuration.
     pub(super) async fn reach_of(&self, caller: &str) -> Reach {
-        let (own, sandboxed, profile, repo) = {
-            let instances = self.state.instances.read().await;
-            match instances.iter().find(|i| i.id == caller) {
-                Some(i) => (
-                    i.mcp_access,
-                    i.is_sandboxed(),
-                    i.source_profile.clone(),
-                    i.repo_path().to_string(),
-                ),
-                None => (McpAccess::Inherit, true, String::new(), String::new()),
-            }
-        };
-        let caller_profile = profile.clone();
-        let resolved = tokio::task::spawn_blocking(move || {
-            let project =
-                crate::session::projects::find_by_canonical_path_strict(&profile, Path::new(&repo))
-                    .ok()
-                    .map(|found| found.map_or(McpAccess::Inherit, |p| p.overrides.mcp_access));
-            let config = crate::session::config::profile_config::mcp_access_for(&profile);
-            project.zip(config)
-        })
-        .await
-        .ok()
-        .flatten();
-        let unresolved = resolved.is_none();
-        let (project, config) = resolved.unwrap_or((McpAccess::Inherit, McpAccess::Inherit));
-        Reach {
-            caller: caller.to_string(),
-            level: if unresolved {
-                McpAccess::Tree
-            } else {
-                resolve_access(own, project, config, sandboxed)
-            },
-            sandboxed,
-            profile: caller_profile,
-            unresolved,
+        reach_for(&self.state, caller).await
+    }
+}
+
+/// The caller's identity and effective level, read from the live state and configuration.
+pub(super) async fn reach_for(state: &crate::server::state::AppState, caller: &str) -> Reach {
+    let (own, sandboxed, profile, repo) = {
+        let instances = state.instances.read().await;
+        match instances.iter().find(|i| i.id == caller) {
+            Some(i) => (
+                i.mcp_access,
+                i.is_sandboxed(),
+                i.source_profile.clone(),
+                i.repo_path().to_string(),
+            ),
+            None => (McpAccess::Inherit, true, String::new(), String::new()),
         }
+    };
+    let caller_profile = profile.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let project =
+            crate::session::projects::find_by_canonical_path_strict(&profile, Path::new(&repo))
+                .ok()
+                .map(|found| found.map_or(McpAccess::Inherit, |p| p.overrides.mcp_access));
+        let config = crate::session::config::profile_config::mcp_access_for(&profile);
+        project.zip(config)
+    })
+    .await
+    .ok()
+    .flatten();
+    let unresolved = resolved.is_none();
+    let (project, config) = resolved.unwrap_or((McpAccess::Inherit, McpAccess::Inherit));
+    Reach {
+        caller: caller.to_string(),
+        level: if unresolved {
+            McpAccess::Tree
+        } else {
+            resolve_access(own, project, config, sandboxed)
+        },
+        sandboxed,
+        profile: caller_profile,
+        unresolved,
     }
 }
 

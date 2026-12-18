@@ -249,7 +249,8 @@ fn all_tools() -> Vec<rmcp::model::Tool> {
     (super::McpServer::tool_router()
         + super::McpServer::control_router()
         + super::McpServer::wait_router()
-        + super::McpServer::requests_router())
+        + super::McpServer::requests_router()
+        + super::McpServer::watches_router())
     .list_all()
 }
 
@@ -470,6 +471,7 @@ async fn tools_list_advertises_each_tool_with_an_output_schema() {
             "find_session",
             "list_approvals",
             "list_sessions",
+            "list_watches",
             "read_output",
             "request_access",
             "request_adopt",
@@ -477,7 +479,9 @@ async fn tools_list_advertises_each_tool_with_an_output_schema() {
             "send",
             "set_mcp_access",
             "suggest_session",
+            "unwatch_sessions",
             "wait_for",
+            "watch_sessions",
             "whoami"
         ]
     );
@@ -905,6 +909,7 @@ const READ_ONLY_OK: &[&str] = &[
     "read_output",
     "wait_for",
     "list_approvals",
+    "list_watches",
 ];
 
 /// Arguments that satisfy a mutating tool's schema, so a refusal comes from the read-only gate.
@@ -921,6 +926,8 @@ fn mutating_tool_args(tool: &str, id: &str) -> Value {
         "request_link" | "request_adopt" => json!({"session_id": id, "reason": "r"}),
         "suggest_session" => json!({"title": "t", "prompt": "p", "reason": "r"}),
         "approve" => json!({"session_id": id, "nonce": "n", "decision": "allow"}),
+        "watch_sessions" => json!({"session_ids": [id], "statuses": ["Idle"]}),
+        "unwatch_sessions" => json!({"watch_id": 1}),
         other => panic!("{other} is neither in READ_ONLY_OK nor given arguments here"),
     }
 }
@@ -4049,5 +4056,197 @@ async fn a_session_asks_for_a_link_or_a_wider_level_and_only_the_user_can_grant_
         error_code(&now_reached),
         Some("out_of_scope"),
         "{now_reached}"
+    );
+}
+
+fn watch_world() -> Vec<Instance> {
+    let boss = structured_session("w-boss");
+    let mut kid = structured_session("w-kid");
+    kid.parent_session_id = Some("w-boss".into());
+    kid.status = crate::session::Status::Running;
+    let stranger = structured_session("w-stranger");
+    vec![boss, kid, stranger]
+}
+
+/// The three watch tools register, list and remove only the calling session's own watches,
+/// refuse a whole call when one target is out of reach, and are closed to callers that are not
+/// a session.
+#[tokio::test]
+#[serial_test::serial]
+async fn watch_tools_register_list_and_remove_a_sessions_own_watches() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let (app, _state, secret) = seeded_app_with_secret(watch_world(), false).await;
+    let boss = |name: &'static str, args: Value| {
+        let (app, secret) = (app.clone(), secret.clone());
+        async move { scoped_call_as(&app, &secret, "w-boss", name, args).await }
+    };
+
+    let made = boss(
+        "watch_sessions",
+        json!({"session_ids": ["w-kid"], "statuses": ["Idle", "Error"], "fire": "each"}),
+    )
+    .await;
+    assert_eq!(made["structuredContent"]["watch_id"], 1, "{made}");
+    assert_eq!(made["structuredContent"]["targets"][0]["status"], "Running");
+
+    let listed = boss("list_watches", json!({})).await;
+    let watches = &listed["structuredContent"]["watches"];
+    assert_eq!(watches.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(watches[0]["fire"], "each");
+    assert_eq!(watches[0]["targets"][0]["fired"], false);
+
+    let unreachable = boss(
+        "watch_sessions",
+        json!({"session_ids": ["w-kid", "w-stranger"], "statuses": ["Idle"]}),
+    )
+    .await;
+    assert_eq!(
+        error_code(&unreachable),
+        Some("out_of_scope"),
+        "{unreachable}"
+    );
+    let missing = boss(
+        "watch_sessions",
+        json!({"session_ids": ["w-nope"], "statuses": ["Idle"]}),
+    )
+    .await;
+    assert_eq!(
+        unreachable["structuredContent"]["message"], missing["structuredContent"]["message"],
+        "a missing session reads like an unreachable one"
+    );
+    let own = boss(
+        "watch_sessions",
+        json!({"session_ids": ["w-boss"], "statuses": ["Idle"]}),
+    )
+    .await;
+    assert_eq!(error_code(&own), Some("invalid_request"), "{own}");
+    let bad_status = boss(
+        "watch_sessions",
+        json!({"session_ids": ["w-kid"], "statuses": ["Creating"]}),
+    )
+    .await;
+    assert_eq!(
+        error_code(&bad_status),
+        Some("invalid_request"),
+        "{bad_status}"
+    );
+
+    let theirs = scoped_call_as(
+        &app,
+        &secret,
+        "w-kid",
+        "unwatch_sessions",
+        json!({"watch_id": 1}),
+    )
+    .await;
+    assert_eq!(error_code(&theirs), Some("not_found"), "{theirs}");
+    let removed = boss("unwatch_sessions", json!({"watch_id": 1})).await;
+    assert_eq!(removed["structuredContent"]["removed"], true, "{removed}");
+    let again = boss("unwatch_sessions", json!({"watch_id": 1})).await;
+    assert_eq!(error_code(&again), Some("not_found"), "{again}");
+
+    let daemon_wide = call_result(
+        &app,
+        "watch_sessions",
+        json!({"session_ids": ["w-kid"], "statuses": ["Idle"]}),
+    )
+    .await;
+    assert_eq!(
+        error_code(&daemon_wide),
+        Some("invalid_request"),
+        "{daemon_wide}"
+    );
+}
+
+/// A watched child entering Idle wakes its parent with a prompt naming the watch, and a `first`
+/// watch is gone afterwards.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_watched_status_change_wakes_the_watcher_once() {
+    use crate::session::Status;
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let (app, state, secret) = seeded_app_with_secret(watch_world(), false).await;
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording("w-boss")
+        .await;
+    crate::server::mcp::spawn_watch_engine(state.clone());
+    let made = scoped_call_as(
+        &app,
+        &secret,
+        "w-boss",
+        "watch_sessions",
+        json!({"session_ids": ["w-kid"], "statuses": ["Idle"], "fire": "first"}),
+    )
+    .await;
+    assert_eq!(made["structuredContent"]["watch_id"], 1, "{made}");
+
+    move_status(&state, "w-kid", Status::Waiting).await;
+    move_status(&state, "w-kid", Status::Idle).await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let prompt = loop {
+        let found = state
+            .acp_event_store
+            .replay_from("w-boss", 0)
+            .into_iter()
+            .find_map(|(_, e)| match e {
+                crate::acp::Event::UserPromptSent { text, .. }
+                    if text.starts_with("[aoe watch") =>
+                {
+                    Some(text)
+                }
+                _ => None,
+            });
+        if let Some(text) = found {
+            break text;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the watcher was never woken"
+        );
+        tokio::task::yield_now().await;
+    };
+    assert!(
+        prompt.contains("(w-kid) is now Idle (was Waiting)"),
+        "{prompt}"
+    );
+    let listed = scoped_call_as(&app, &secret, "w-boss", "list_watches", json!({})).await;
+    assert_eq!(
+        listed["structuredContent"]["watches"],
+        json!([]),
+        "{listed}"
+    );
+}
+
+/// A watcher that lost reach to a target no longer reads that target's title or status through
+/// `list_watches`; the watch on it is dropped.
+#[tokio::test]
+#[serial_test::serial]
+async fn list_watches_drops_a_target_the_watcher_no_longer_reaches() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let (app, state, secret) = seeded_app_with_secret(watch_world(), false).await;
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording("w-boss")
+        .await;
+    scoped_call_as(
+        &app,
+        &secret,
+        "w-boss",
+        "watch_sessions",
+        json!({"session_ids": ["w-kid"], "statuses": ["Idle"]}),
+    )
+    .await;
+    {
+        let mut instances = state.instances.write().await;
+        let kid = instances.iter_mut().find(|i| i.id == "w-kid").unwrap();
+        kid.parent_session_id = None;
+    }
+    let listed = scoped_call_as(&app, &secret, "w-boss", "list_watches", json!({})).await;
+    assert_eq!(
+        listed["structuredContent"]["watches"],
+        json!([]),
+        "{listed}"
     );
 }

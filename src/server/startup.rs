@@ -1523,11 +1523,9 @@ pub(crate) async fn start_server(
     super::sound_cues::spawn_host_player(state.clone());
 
     // Report this process's own session commits exactly; the disk consumer covers the rest.
-    // Held for the server's lifetime, and only worth running when a plugin host consumes it.
-    let _lifecycle_observer = state
-        .plugin_host
-        .as_ref()
-        .map(|_| state.lifecycle.install_commit_observer());
+    // Held for the server's lifetime; plugin workers and session watches consume it.
+    let _lifecycle_observer = state.lifecycle.install_commit_observer();
+    super::mcp::spawn_watch_engine(state.clone());
 
     // Launch plugin workers for every active plugin that declares a runtime.
     // Non-blocking: each worker runs in its own supervised task. A daemon with

@@ -279,6 +279,8 @@ pub(crate) fn instance() -> Value {
         "resume_probe_failed_sid": "sid",
         "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
         "mcp_links": ["peer"],
+        "status_watches": [{"id": 1, "statuses": ["idle"], "fire": "each", "targets": [{"session_id": "peer", "last_acted": "running", "fired": true}]}],
+        "status_watch_last_id": 1,
         "notify_on_waiting": true,
         "notify_on_idle": true,
         "notify_on_error": true,

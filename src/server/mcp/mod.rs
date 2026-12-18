@@ -36,6 +36,8 @@ pub(crate) mod relink;
 pub(crate) mod requests;
 mod scope;
 mod wait;
+pub(crate) mod watches;
+pub(crate) use watches::spawn as spawn_watch_engine;
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -82,7 +84,8 @@ impl McpServer {
             tool_router: Self::tool_router()
                 + Self::control_router()
                 + Self::wait_router()
-                + Self::requests_router(),
+                + Self::requests_router()
+                + Self::watches_router(),
         }
     }
 

@@ -732,6 +732,12 @@ pub struct Instance {
     /// parent. Both sides hold the link; either side dropping it ends it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_links: Vec<String>,
+    /// Standing requests to be woken when other sessions enter a status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status_watches: Vec<crate::session::status_watch::StatusWatch>,
+    /// Highest watch id ever given out here, so a removed watch's id is not reused.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub status_watch_last_id: u64,
     #[serde(default)]
     pub command: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

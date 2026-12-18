@@ -73,6 +73,8 @@ impl Instance {
             parent_session_id: None,
             mcp_access: aoe_daemon_client::McpAccess::Inherit,
             mcp_links: Vec::new(),
+            status_watches: Vec::new(),
+            status_watch_last_id: 0,
             command: String::new(),
             extra_args: String::new(),
             tool: "claude".to_string(),

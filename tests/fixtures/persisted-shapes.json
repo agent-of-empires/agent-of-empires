@@ -1156,6 +1156,23 @@
       "smart_rename_attempted": "boolean",
       "snoozed_until": "string",
       "status": "string",
+      "status_watch_last_id": "number",
+      "status_watches": [
+        {
+          "fire": "string",
+          "id": "number",
+          "statuses": [
+            "string"
+          ],
+          "targets": [
+            {
+              "fired": "boolean",
+              "last_acted": "string",
+              "session_id": "string"
+            }
+          ]
+        }
+      ],
       "suggestion": {
         "id": "string",
         "profile": "string",

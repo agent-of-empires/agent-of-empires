@@ -205,7 +205,7 @@ pub(super) struct SendOutcome {
     reason: Option<String>,
     /// The queue row holding a queued prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
-    queued_id: Option<String>,
+    pub(super) queued_id: Option<String>,
     /// Structured view only: the event seq the prompt was recorded at, for `read_output`'s
     /// `since`. Absent for a terminal session, for a queued prompt, and for a sent prompt
     /// whose event was not recorded, in which case nothing marks where its turn began.
@@ -678,7 +678,7 @@ impl McpServer {
             })
     }
 
-    async fn send_to(
+    pub(super) async fn send_to(
         &self,
         id: String,
         message: String,

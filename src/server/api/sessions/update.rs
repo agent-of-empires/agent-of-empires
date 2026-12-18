@@ -302,6 +302,38 @@ pub(crate) async fn commit_session_link_locked(
     Ok(())
 }
 
+/// Rewrites `watcher`'s watches; `None` when the session is gone. The caller holds
+/// [`lock_sessions_for_write`] for `watcher`.
+pub(crate) async fn commit_status_watches_locked<R: Send + 'static>(
+    state: &Arc<AppState>,
+    watcher: &str,
+    mutate: impl FnOnce(&mut Vec<crate::session::status_watch::StatusWatch>, &mut u64) -> R
+        + Send
+        + 'static,
+) -> Result<Option<R>, axum::response::Response> {
+    let profile = {
+        let instances = state.instances.read().await;
+        let Some(inst) = instances.iter().find(|i| i.id == watcher) else {
+            return Ok(None);
+        };
+        inst.source_profile.clone()
+    };
+    let id = watcher.to_string();
+    commit_profile_update(
+        state,
+        profile,
+        "mcp watch update",
+        move |instances| {
+            instances
+                .iter_mut()
+                .find(|i| i.id == id)
+                .map(|inst| mutate(&mut inst.status_watches, &mut inst.status_watch_last_id))
+        },
+        None,
+    )
+    .await
+}
+
 fn request_gone() -> axum::response::Response {
     api_error(
         StatusCode::NOT_FOUND,
