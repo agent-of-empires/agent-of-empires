@@ -318,6 +318,8 @@ function AcpChrome({
     hasEverOpened: ctx.hasEverOpened,
     localInflight: state.inflightPromptIds.length > 0,
   });
+  const focusAfterLeaving = () =>
+    focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse);
 
   return (
     <StructuredViewRoot active={view.active}>
@@ -495,13 +497,7 @@ function AcpChrome({
                   recreateContainer={view.recreateContainer}
                   onSwitchToTerminal={view.onSwitchToTerminal}
                   // The composer stays mounted through recovery, so nothing else takes focus when the card goes.
-                  onLeaveWithFocus={() =>
-                    focusAfterCard(
-                      document.getElementById(`conversation-composer-${sessionId}`),
-                      viewportRef.current,
-                      isCoarse,
-                    )
-                  }
+                  onLeaveWithFocus={focusAfterLeaving}
                 />
               )}
               {session.card === "container-gone" && state.startupError && (
@@ -566,6 +562,7 @@ function AcpChrome({
               session={session}
               workerDown={workerDown}
               workerStarting={workerStarting}
+              onQueueEmptiedWithFocus={focusAfterLeaving}
             />
           )}
         </div>
@@ -590,6 +587,7 @@ function ComposerDock({
   session,
   workerDown,
   workerStarting,
+  onQueueEmptiedWithFocus,
 }: {
   view: Props;
   ctx: AcpContext;
@@ -606,6 +604,7 @@ function ComposerDock({
   session: SessionState;
   workerDown: boolean;
   workerStarting: boolean;
+  onQueueEmptiedWithFocus: () => void;
 }) {
   const { sessionId, acpWorkerState, acpAgent, acpProvider } = view;
   const { state, status } = ctx;
@@ -683,6 +682,7 @@ function ComposerDock({
         blockedReason={blockedReason}
         soloAliases={soloAliases}
         agent={agent}
+        onEmptiedWithFocus={onQueueEmptiedWithFocus}
       />
 
       <RejectedPromptsStrip

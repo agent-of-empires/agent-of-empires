@@ -32,16 +32,18 @@ function renderWithProfile(
     reason?: QueuedReason;
     agent?: string;
     blockedReason?: string;
+    onEmptiedWithFocus?: () => void;
   } = {},
 ) {
   const profile = profileFor(toolKey);
-  const view = (rows: QueuedPrompt[]) => (
+  const view = (rows: QueuedPrompt[], clearing = false) => (
     <AgentProfileProvider profile={profile}>
       <QueuedPromptsStrip
         queued={rows}
         onRemove={opts.onRemove ?? (() => {})}
         onEdit={opts.onEdit ?? (() => Promise.resolve(true))}
         onClear={opts.onClear ?? (() => {})}
+        clearing={clearing}
         onSendNow={opts.onSendNow ?? (() => {})}
         canSendNow={opts.canSendNow ?? true}
         onStartAndSend={opts.onStartAndSend}
@@ -50,11 +52,15 @@ function renderWithProfile(
         soloAliases={[...profile.clear_aliases, ...profile.compact_aliases]}
         agent={opts.agent ?? "Claude Code"}
         blockedReason={opts.blockedReason}
+        onEmptiedWithFocus={opts.onEmptiedWithFocus}
       />
     </AgentProfileProvider>
   );
   const mounted = render(view(queued));
-  return { ...mounted, setRows: (rows: QueuedPrompt[]) => mounted.rerender(view(rows)) };
+  return {
+    ...mounted,
+    setRows: (rows: QueuedPrompt[], clearing?: boolean) => mounted.rerender(view(rows, clearing)),
+  };
 }
 
 describe("QueuedPromptsStrip", () => {
@@ -99,6 +105,40 @@ describe("QueuedPromptsStrip", () => {
     expect(paused.textContent).toMatch(/paused.*remove/i);
     expect(paused.querySelector('[data-testid="queued-send-now"]')).toBeNull();
     expect(screen.getAllByTestId("queued-send-now")).toHaveLength(1);
+  });
+
+  const removes = () => screen.getAllByTitle("Drop this queued message");
+  const rows = ["one", "two", "three", "four"].map((text, i) => mk(String(i), text));
+
+  it("hands focus to the header while Clear disables every ×, then to the composer once the queue empties", () => {
+    const onEmptiedWithFocus = vi.fn();
+    const { setRows } = renderWithProfile("claude", rows, { onEmptiedWithFocus });
+    act(() => screen.getByRole("button", { name: /^Clear/ }).focus());
+    setRows(rows, true);
+    expect(document.activeElement).toBe(screen.getByTestId("queued-strip-header"));
+    expect(onEmptiedWithFocus).not.toHaveBeenCalled();
+    setRows([]);
+    expect(onEmptiedWithFocus).toHaveBeenCalledOnce();
+  });
+
+  it("gives focus to the row in the removed one's place after a row above it left", () => {
+    const { setRows } = renderWithProfile("claude", rows);
+    fireEvent.click(screen.getByText("Show 2 more"));
+    act(() => removes()[1]!.focus());
+    setRows(rows.slice(1));
+    setRows(rows.slice(2));
+    expect(document.activeElement).toBe(removes()[0]);
+  });
+
+  it("leaves focus where the user put it when the row leaves later", async () => {
+    const onEmptiedWithFocus = vi.fn();
+    const { setRows } = renderWithProfile("claude", rows.slice(0, 2), { onEmptiedWithFocus });
+    act(() => removes()[0]!.focus());
+    await act(async () => (document.activeElement as HTMLElement).blur());
+    setRows(rows.slice(1, 2));
+    setRows([]);
+    expect(document.activeElement).toBe(document.body);
+    expect(onEmptiedWithFocus).not.toHaveBeenCalled();
   });
 
   it("bounds expanded Clear when a full Daemon queue has a local backlog", () => {
