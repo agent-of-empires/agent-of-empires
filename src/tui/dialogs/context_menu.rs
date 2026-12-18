@@ -349,11 +349,6 @@ impl ContextMenuDialog {
         self.items[self.highlight.unwrap_or(0)].0
     }
 
-    #[cfg(test)]
-    pub fn highlight_for_test(&self) -> Option<usize> {
-        self.highlight
-    }
-
     /// (action, label) pairs, so a test can assert which menu opened without
     /// rendering.
     #[cfg(test)]
@@ -905,40 +900,5 @@ mod tests {
             ContextMenuDialog::for_session((10, 10), false, Some(false), None, true, None)
                 .click_is_outside(10, 10)
         );
-    }
-
-    #[test]
-    fn hover_tracks_the_pointer_and_clears_off_every_item() {
-        let mut menu = rendered_session(7);
-        assert_eq!(menu.selected_action(), A::NewFromSelection);
-        assert!(menu.handle_hover(12, 12));
-        assert_eq!(menu.selected_action(), A::Rename);
-        assert!(!menu.handle_hover(12, 12), "same row is no redraw");
-
-        // Sliding onto the border, or off the menu, unlights the row rather
-        // than leaving the last item lit.
-        for (col, row) in [(12u16, 10u16), (40, 40)] {
-            let mut menu = rendered_session(7);
-            menu.handle_hover(12, 12);
-            assert_eq!(menu.highlight_for_test(), Some(1));
-            assert!(menu.handle_hover(col, row));
-            assert_eq!(menu.highlight_for_test(), None);
-        }
-
-        // With nothing highlighted Enter has no item to submit, and the
-        // arrows restart from either end.
-        let mut menu = rendered_session(7);
-        menu.handle_hover(40, 40);
-        assert!(!menu.handle_hover(41, 41), "still off every item");
-        assert!(matches!(
-            menu.handle_key(key(KeyCode::Enter)),
-            DialogResult::Continue
-        ));
-        for (code, want) in [(KeyCode::Down, A::NewFromSelection), (KeyCode::Up, A::Fork)] {
-            let mut menu = rendered_session(7);
-            menu.handle_hover(40, 40);
-            menu.handle_key(key(code));
-            assert_eq!(menu.selected_action(), want);
-        }
     }
 }

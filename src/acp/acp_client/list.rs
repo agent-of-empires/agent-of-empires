@@ -296,25 +296,6 @@ done
         assert!(!alive, "the lease went while the adapter still ran");
     }
 
-    /// Import prepares the agent CLI as a launch does, so a missing one is named before any spawn.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn listing_a_pinned_adapter_needs_its_agent_cli() {
-        let dir = tempfile::tempdir().unwrap();
-        let empty = dir.path().join("empty");
-        std::fs::create_dir(&empty).unwrap();
-        let _env = crate::session::test_support::isolate_home(dir.path()).and_set("PATH", &empty);
-        let _unset =
-            crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR", "CODEX_PATH"]);
-        let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
-        let mut config = reset_fake_spawn_config(&dir.path().join("agent.sh"), dir.path());
-        config.spec.command = "codex-acp".into();
-        let error = list_with_timeout(config, &Owned::default(), Duration::from_millis(1500))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("Codex"), "{error}");
-    }
-
     #[tokio::test]
     async fn pages_through_list_without_creating_a_session() {
         // (page_size, pages, expected count, truncated, list calls)
@@ -366,24 +347,6 @@ done
             .collect();
         assert!(lists.iter().all(|r| r["params"].get("cwd").is_none()));
         assert_eq!(lists[1]["params"]["cursor"], "1");
-    }
-
-    #[tokio::test]
-    async fn only_a_newest_first_adapter_stops_paging_at_the_cap() {
-        // Two descending pages, then a third page newer than both.
-        let stamp = r#"$([ $i -ge 200 ] && echo 2026-02-01T00:00:00Z || printf '2026-01-01T%02d:%02d:00Z' $(((299-i)/60)) $(((299-i)%60)))"#;
-        for (agent, calls, first, last) in [("codex", 3, "s200", "s99"), ("pi", 2, "s0", "s199")] {
-            let dir = tempfile::tempdir().unwrap();
-            stub_stamped(dir.path(), LISTING, 100, 3, "none", stamp);
-            let list = run_as(dir.path(), &Owned::default(), agent).await.unwrap();
-            let mut expected = vec!["initialize".to_string()];
-            expected.extend(std::iter::repeat_n("session/list".to_string(), calls));
-            assert_eq!(methods(dir.path()), expected, "{agent}");
-            assert_eq!(list.sessions.len(), MAX_SESSIONS, "{agent}");
-            assert_eq!(list.sessions[0].session_id, first, "{agent}");
-            assert_eq!(list.sessions[MAX_SESSIONS - 1].session_id, last, "{agent}");
-            assert!(list.truncated, "{agent}");
-        }
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
   "exempt": [
     {
       "path": "web/src/components/live-terminal/InputTraceOverlay.tsx",
-      "reason": "Diagnostic overlay shown only with ?livedebug=1; not a user flow"
+      "reason": "Diagnostic overlay shown only with the terminal debug overlay on; not a user flow"
     },
     {
       "path": "web/src/components/BackToLiveButton.tsx",

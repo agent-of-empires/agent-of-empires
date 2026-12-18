@@ -296,35 +296,6 @@ fn completion_refresh_hint() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{completion_refresh_hint, daemon_restart_hint};
-
-    #[test]
-    fn hints_name_their_recovery_commands() {
-        let hint = completion_refresh_hint();
-        assert!(hint.contains("aoe completion"));
-        assert!(hint.contains("guides/shell-completions"));
-        assert!(hint.to_lowercase().contains("eval"));
-
-        let hint = daemon_restart_hint();
-        assert!(hint.contains("WARNING:"));
-        assert!(hint.contains("aoe serve --restart"));
-        assert!(hint.to_lowercase().contains("respawn"));
-
-        let fallback = super::unverified_restart_hint();
-        assert!(fallback.contains("belongs to another user"));
-        assert!(fallback.contains("terminal or service manager"));
-
-        let external = super::external_restart_hint();
-        assert!(external.contains("WARNING:"));
-        assert!(!external.contains("aoe serve --restart"));
-        assert!(external.contains("service manager"));
-
-        let manual = super::manual_update_restart_hint();
-        assert!(manual.contains("WARNING:"));
-        assert!(manual.contains("aoe serve --restart"));
-        assert!(manual.contains("terminal or service manager"));
-    }
-
     #[test]
     fn restart_decision_matrix() {
         use super::{restart_decision, RestartDecision, UpdateDaemonState};

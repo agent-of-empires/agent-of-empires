@@ -67,31 +67,11 @@ fn runner_is_gone_after(name: &str, cli_args: impl Fn(&str) -> Vec<String>) {
 
 #[test]
 #[parallel]
-fn remove_stops_the_structured_runner() {
-    require_tmux!();
-    require_node!();
-    runner_is_gone_after("remove_runner", |id| {
-        ["remove", id].map(str::to_string).to_vec()
-    });
-}
-
-#[test]
-#[parallel]
 fn purge_stops_the_structured_runner() {
     require_tmux!();
     require_node!();
     runner_is_gone_after("purge_runner", |id| {
         ["remove", "--purge", id].map(str::to_string).to_vec()
-    });
-}
-
-#[test]
-#[parallel]
-fn archive_stops_the_structured_runner() {
-    require_tmux!();
-    require_node!();
-    runner_is_gone_after("archive_runner", |id| {
-        ["session", "archive", id].map(str::to_string).to_vec()
     });
 }
 

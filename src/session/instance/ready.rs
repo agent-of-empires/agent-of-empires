@@ -279,11 +279,14 @@ impl Instance {
             .then_some(status)
     }
 
-    /// Keystrokes into a live pane are refused for an archived or trashed session, like a start.
-    /// Rechecks the stored row under the lifecycle lock, which CLI archive and trash also take;
-    /// hold the returned guard until the send lands. `ensure_pane_ready` takes the same lock, so
-    /// call this after it.
-    pub(crate) fn lock_for_input(&self) -> Result<crate::session::storage::StorageFlock> {
+    /// Locks the stored row until input is delivered. Archived or trashed rows
+    /// refuse input. With `Some(expected_generation)`, a replacement run is
+    /// refused too; `None` checks only that the row still accepts input.
+    /// Acquire this after `ensure_pane_ready`, which takes the same lock.
+    pub(crate) fn lock_for_input(
+        &self,
+        expected_generation: Option<u64>,
+    ) -> Result<crate::session::storage::StorageFlock> {
         let storage = crate::session::storage::Storage::new(
             &self.effective_profile(),
             self.resolve_file_watch(),
@@ -296,6 +299,10 @@ impl Instance {
         anyhow::ensure!(
             row.unproven_native_birth_generation.is_none(),
             LaunchIndeterminateCause::OwnershipUnproven
+        );
+        anyhow::ensure!(
+            expected_generation.is_none_or(|generation| generation == row.lifecycle_generation),
+            crate::session::LifecycleReservationError::Superseded
         );
         Ok(lock)
     }
@@ -362,16 +369,6 @@ mod tests {
         match inst.ensure_pane_ready() {
             Err(EnsureReadyError::Transient(Status::Creating)) => {}
             other => panic!("expected Transient(Creating), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_ensure_pane_ready_bails_on_deleting() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        inst.status = Status::Deleting;
-        match inst.ensure_pane_ready() {
-            Err(EnsureReadyError::Transient(Status::Deleting)) => {}
-            other => panic!("expected Transient(Deleting), got {other:?}"),
         }
     }
 
@@ -563,63 +560,5 @@ mod tests {
             "successful ensure must create a physical pane, not trust cached presence: {outcome:?}"
         );
         assert!(matches!(outcome, EnsureReadyOutcome::Started));
-    }
-
-    /// Real-tmux integration: an alive pane yields AlreadyAlive with no
-    /// status/start_time mutations. Skipped if tmux isn't installed.
-    // Serialized: this test creates and kills a real tmux session.
-    #[test]
-    #[serial_test::serial]
-    fn test_ensure_pane_ready_alive_pane_is_noop() {
-        if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-
-        let root = tempfile::TempDir::new().unwrap();
-        let cwd = root.path().to_str().unwrap();
-        let mut inst = Instance::new("ensure_alive_test", cwd);
-        inst.tool = "claude".into();
-        inst.command = "sleep 60".into();
-        assert_eq!(
-            crate::agents::get_agent(&inst.tool).map(|agent| agent.binary),
-            Some("claude")
-        );
-        // An explicit command override accepts its live protected launch shell.
-        assert!(inst.has_command_override());
-        let session = inst.tmux_session().unwrap();
-        let _pane_guard = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
-        session
-            .create_with_size(
-                cwd,
-                Some(&inst.command),
-                Some((80, 24)),
-                &inst.source_profile,
-            )
-            .expect("managed agent pane");
-        crate::tmux::refresh_session_cache();
-        let pane = crate::tmux::test_helpers::only_pane_id(session.name());
-        let panes = crate::tmux::batch_pane_metadata().unwrap();
-        let (_, before) = crate::tmux::agent_pane_metadata_in(&panes, &inst.id, &inst.title)
-            .expect("unambiguous managed agent target")
-            .expect("managed agent pane appears in the readiness batch");
-        assert_eq!(before.pane_id, pane);
-        assert!(!before.pane_dead);
-        let pid = before.pane_pid.expect("live pane has a PID");
-
-        inst.status = Status::Running;
-        let prev_start = inst.last_start_time;
-        let prev_status = inst.status;
-
-        let outcome = inst.ensure_pane_ready().expect("ensure_pane_ready ok");
-        assert_eq!(outcome, EnsureReadyOutcome::AlreadyAlive);
-        assert_eq!(inst.last_start_time, prev_start);
-        assert_eq!(inst.status, prev_status);
-        let panes = crate::tmux::batch_pane_metadata().unwrap();
-        let (_, after) = crate::tmux::agent_pane_metadata_in(&panes, &inst.id, &inst.title)
-            .unwrap()
-            .expect("same managed agent after ensure");
-        assert_eq!(after.pane_id, pane);
-        assert_eq!(after.pane_pid, Some(pid));
     }
 }

@@ -7,8 +7,10 @@ export interface SessionStateInput extends Pick<QueuedReasonInput, "agent" | "wa
   containerGone: string | null;
   /** The Daemon refuses every send. */
   readOnly: boolean;
-  /** The Daemon is unreachable, so a send now would be lost. */
+  /** The Daemon is unreachable; a send that fails then is marked in the transcript. */
   serverDown: boolean;
+  /** This view's connection stopped retrying while the Daemon itself answers. */
+  offline: boolean;
   workerStarting: boolean;
   /** No live Worker, none starting, and not one a send merely wakes: a send starts one. */
   workerDown: boolean;
@@ -17,7 +19,7 @@ export interface SessionStateInput extends Pick<QueuedReasonInput, "agent" | "wa
 }
 
 /** The card at the end of the transcript; one at a time. */
-export type StateCardKind = "adapter" | "container-gone" | "stopped";
+export type StateCardKind = "adapter" | "container-gone" | "offline" | "stopped";
 
 export interface ComposerReason {
   text: string;
@@ -29,6 +31,8 @@ export interface SessionState {
   card: StateCardKind | null;
   /** What Send does now, when that isn't simply sending. */
   reason: ComposerReason | null;
+  /** The connection is lost but a card that outranks the offline card shows, so Reconnect goes in the strip. */
+  reconnectInStrip: boolean;
 }
 
 /** The Stopped card's words, kept together so a change of wording is one line. */
@@ -39,27 +43,32 @@ export const STOPPED_COPY = {
   start: "Press Start to start it again.",
 };
 
-/** The card and the line under the composer, from one precedence so they never disagree (#6872). An out-of-date
- *  adapter wins, then a gone container; a start under way shows no card, as its own line covers it. For the line, a
- *  blocking reason wins, a specific one before read-only; then Starting and Stopped. With the Daemon unreachable only
- *  a blocking reason shows: a send that fails then is not kept, so promising it sends later would be untrue. */
+/** The serverDown line: a send that fails while the Daemon is away is marked in the transcript. */
+export const SERVER_DOWN_LINE =
+  "Can't reach the Daemon right now. If a message doesn't go through, it will be marked in the transcript.";
+
+/** Card precedence, first match wins. A start under way shows no Stopped card, as its own line covers it. */
+const CARD_ORDER: ReadonlyArray<[StateCardKind, (input: SessionStateInput, starting: boolean) => boolean]> = [
+  ["adapter", (input) => !!input.incompatible],
+  ["container-gone", (input) => !!input.containerGone],
+  ["offline", (input) => input.offline],
+  ["stopped", (input, starting) => !starting && input.stopped],
+];
+
+/** The card and the line under the composer, from one precedence so they never disagree (#6872). For the line, a
+ *  blocking reason wins, a specific one before read-only; with the Daemon unreachable its line outranks Starting and
+ *  Stopped, whose sends wait on it. */
 export function sessionState(input: SessionStateInput): SessionState {
   const starting = !!input.waitingFor || input.workerStarting;
-  const card: StateCardKind | null = input.incompatible
-    ? "adapter"
-    : input.containerGone
-      ? "container-gone"
-      : !starting && input.stopped
-        ? "stopped"
-        : null;
-  return { card, reason: reasonFor(input) };
+  const card = CARD_ORDER.find(([, applies]) => applies(input, starting))?.[0] ?? null;
+  return { card, reason: reasonFor(input), reconnectInStrip: input.offline && card !== "offline" };
 }
 
 function reasonFor(input: SessionStateInput): ComposerReason | null {
   if (input.incompatible) return { text: input.incompatible, blocking: true };
   if (input.containerGone) return { text: input.containerGone, blocking: true };
   if (input.readOnly) return { text: "This Daemon is read-only, so messages can't be sent.", blocking: true };
-  if (input.serverDown) return null;
+  if (input.serverDown) return { text: SERVER_DOWN_LINE, blocking: false };
   if (input.waitingFor) return { text: `Sends when ${input.waitingFor} is ready.`, blocking: false };
   if (input.workerStarting) return { text: `Sends when ${input.agent} starts.`, blocking: false };
   if (input.workerDown) return { text: `${input.agent} is stopped: Send starts it, then sends.`, blocking: false };

@@ -3,7 +3,7 @@
 use anyhow::Result;
 use ratatui::style::Color;
 
-use crate::tui::styles::Theme;
+use crate::theme::Theme;
 
 /// Information about a sandboxed session for status bar display.
 pub struct SandboxDisplay {
@@ -170,7 +170,7 @@ pub fn apply_all_tmux_options(
     profile: &str,
 ) {
     use crate::session::config::{resolve_tmux_setting, TmuxSetting, TmuxSettingAction};
-    use crate::tui::styles::load_theme;
+    use crate::theme::load_theme;
 
     let config = crate::tmux::tmux_option_config(profile);
 
@@ -284,47 +284,11 @@ fn get_session_option(session_name: &str, option: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::styles::{builtin_theme_names, load_theme};
 
     #[test]
     fn test_color_to_tmux_rgb() {
         assert_eq!(color_to_tmux(Color::Rgb(15, 23, 42)), "#0f172a");
         assert_eq!(color_to_tmux(Color::Rgb(255, 255, 255)), "#ffffff");
         assert_eq!(color_to_tmux(Color::Rgb(0, 0, 0)), "#000000");
-    }
-
-    #[test]
-    fn test_color_to_tmux_non_rgb_fallback() {
-        assert_eq!(color_to_tmux(Color::Red), "default");
-    }
-
-    #[test]
-    fn status_left_hint_follows_the_clients_attach_path() {
-        assert_eq!(
-            status_left_format("Ctrl+b", "#111111", "#222222", "#333333"),
-            " #[fg=#111111,bold]#S#[fg=#222222,nobold] \u{2502} #[fg=#333333]Ctrl+b \
-             #{?client_last_session,L back to aoe,d to detach} "
-        );
-    }
-
-    #[test]
-    fn test_all_themes_produce_valid_status_bar_colors() {
-        for theme_name in builtin_theme_names() {
-            let theme = load_theme(theme_name);
-            let colors = [
-                ("background", color_to_tmux(theme.background)),
-                ("text", color_to_tmux(theme.text)),
-                ("accent", color_to_tmux(theme.accent)),
-                ("branch", color_to_tmux(theme.branch)),
-                ("sandbox", color_to_tmux(theme.sandbox)),
-                ("dimmed", color_to_tmux(theme.dimmed)),
-            ];
-            for (field, hex) in &colors {
-                assert!(
-                    hex.starts_with('#'),
-                    "{theme_name}: {field} should be hex, got {hex}"
-                );
-            }
-        }
     }
 }

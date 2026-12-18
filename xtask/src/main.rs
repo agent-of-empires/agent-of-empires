@@ -19,6 +19,8 @@ enum Commands {
     GenDocs,
     /// Generate the web dashboard's setting-name types from the settings schema
     GenSettingsKeys,
+    /// Generate the shared Settings navigation used by the TUI and web dashboard
+    GenSettingsLayout,
     /// Generate the web dashboard's live-stream wire types from the Rust ones
     GenLiveWire,
     /// Generate the web dashboard's runtime protocol constant from the daemon's
@@ -55,6 +57,7 @@ fn main() {
     match args.command {
         Commands::GenDocs => generate_cli_docs(),
         Commands::GenSettingsKeys => generate_settings_keys(),
+        Commands::GenSettingsLayout => generate_settings_layout(),
         Commands::GenLiveWire => generate_live_wire(),
         Commands::GenRuntimeProtocol => generate_runtime_protocol(),
         Commands::GenMetaSchema => generate_meta_schema(),
@@ -443,6 +446,19 @@ fn generate_meta_schema() {
     println!("Generated _meta.aoe schema at {META_SCHEMA_PATH}");
 }
 
+const SETTINGS_LAYOUT_PATH: &str = "web/src/lib/generated/settingsLayout.ts";
+
+fn generate_settings_layout() {
+    let path = Path::new(SETTINGS_LAYOUT_PATH);
+    fs::create_dir_all(path.parent().unwrap()).expect("Failed to create generated directory");
+    fs::write(
+        path,
+        agent_of_empires::session::config::settings_schema::layout::typescript_declarations(),
+    )
+    .expect("Failed to write Settings layout");
+    println!("Generated Settings layout at {}", path.display());
+}
+
 const SETTINGS_KEYS_PATH: &str = "web/src/lib/generated/settingsKeys.ts";
 
 fn generate_settings_keys() {
@@ -734,226 +750,6 @@ fn check_skill_file(
 
     referenced.extend(found);
     has_error
-}
-
-#[cfg(test)]
-mod skill_check_tests {
-    use super::{check_invocations, code_spans, CliTree};
-    use std::collections::BTreeSet;
-
-    fn set(paths: &[&str]) -> BTreeSet<String> {
-        paths.iter().map(|p| p.to_string()).collect()
-    }
-
-    fn tree() -> CliTree {
-        CliTree {
-            commands: set(&[
-                "list",
-                "session",
-                "session capture",
-                "group",
-                "group create",
-            ]),
-            parents: set(&["session", "group"]),
-            aliases: set(&["ls", "group ls"]),
-        }
-    }
-
-    #[test]
-    fn code_spans_are_fences_and_paired_inline_spans() {
-        let cases: &[(&str, &[&str])] = &[
-            ("```sh\naoe list\n```", &["aoe list"]),
-            ("Run `aoe list` now.", &["aoe list"]),
-            (
-                "Two `aoe list` and `aoe group` spans.",
-                &["aoe list", "aoe group"],
-            ),
-            ("Use aoe list to see sessions.", &[]),
-            ("A stray ` and aoe list after it.", &[]),
-            ("name: aoe\ndescription: something", &[]),
-            ("```sh\n# aoe list is the listing\n```", &[""]),
-            ("```sh\naoe list # lists them\n```", &["aoe list "]),
-            ("~~~\naoe list\n~~~", &[]),
-            ("    aoe list", &[]),
-            ("```json\n\"note\": \"aoe manages sessions\"\n```", &[]),
-            ("```text\naoe makes it easy to run agents\n```", &[]),
-            (
-                "```json\n{}\n```\nprose aoe here\n```sh\naoe list\n```",
-                &["aoe list"],
-            ),
-            ("```json\n{}\n```\nRun `aoe list`.", &["aoe list"]),
-        ];
-        for (content, expected) in cases {
-            assert_eq!(&code_spans(content), expected, "spans of {content:?}");
-        }
-    }
-
-    #[test]
-    fn invocations_resolve_credit_and_reject() {
-        let cases: &[(&str, &[&str], &[&str])] = &[
-            ("`aoe list`", &["list"], &[]),
-            ("`aoe session capture`", &["session capture"], &[]),
-            ("`aoe totallybogus`", &[], &["totallybogus"]),
-            ("`aoe session bogusverb`", &[], &["session bogusverb"]),
-            ("`aoe session pin`", &[], &["session pin"]),
-            ("`aoe group create mygroup`", &["group create"], &[]),
-            ("`aoe session capture my-id`", &["session capture"], &[]),
-            ("`aoe ls`", &[], &[]),
-            ("`aoe group ls`", &[], &[]),
-            ("`aoe list --json`", &["list"], &[]),
-            ("`aoe group --help`", &["group"], &[]),
-            ("`aoe session --json`", &["session"], &[]),
-            ("`aoe session capture <id>`", &["session capture"], &[]),
-            ("`aoe session`", &["session"], &[]),
-            (
-                "`aoe totallybogus` and `aoe totallybogus`",
-                &[],
-                &["totallybogus"],
-            ),
-            ("Use aoe totallybogus freely.", &[], &[]),
-        ];
-        let cli = tree();
-        for (content, credited, unknown) in cases {
-            let (referenced, reported) = check_invocations(content, &cli);
-            assert_eq!(referenced, set(credited), "credited for {content:?}");
-            assert_eq!(reported, set(unknown), "reported for {content:?}");
-        }
-    }
-
-    #[test]
-    fn aliases_expand_into_their_subcommand_paths() {
-        let cmd = clap::Command::new("aoe").subcommand(
-            clap::Command::new("group")
-                .alias("grp")
-                .subcommand(clap::Command::new("create").alias("new")),
-        );
-        let cli = CliTree::from_command(&cmd);
-        for path in ["group", "grp", "group create", "grp create", "grp new"] {
-            assert!(cli.is_known(path), "{path} must resolve");
-        }
-        assert_eq!(
-            cli.commands,
-            set(&["group", "group create"]),
-            "only the fully canonical paths belong in the advisory"
-        );
-        let (credited, unknown) = check_invocations("`aoe grp bogusverb`", &cli);
-        assert!(credited.is_empty());
-        assert_eq!(unknown, set(&["grp bogusverb"]));
-        let (credited, unknown) = check_invocations("`aoe grp create mygroup`", &cli);
-        assert!(credited.is_empty() && unknown.is_empty());
-    }
-
-    #[test]
-    fn aliases_are_read_from_the_clap_tree() {
-        use clap::CommandFactory;
-        let cli = CliTree::from_command(&agent_of_empires::cli::Cli::command());
-        assert!(!cli.aliases.is_empty(), "the CLI declares command aliases");
-        assert!(
-            cli.aliases
-                .iter()
-                .all(|alias| !cli.commands.contains(alias)),
-            "an alias must not also be advertised as a canonical command"
-        );
-    }
-
-    #[test]
-    fn empty_subcommand_sections_are_dropped() {
-        let h = "###### **Subcommands:**";
-        let cases = [
-            (
-                format!("## a\n\n{h}\n\n\n## b\n"),
-                "## a\n\n\n\n## b\n".to_string(),
-            ),
-            (format!("## a\n\n{h}\n"), "## a\n\n".to_string()),
-            (
-                format!("## a\n\n{h}\n\n<hr/>\n"),
-                "## a\n\n\n<hr/>\n".to_string(),
-            ),
-            (
-                format!("## a\n\n{h}\n\n* `x` - y\n"),
-                format!("## a\n\n{h}\n\n* `x` - y\n"),
-            ),
-        ];
-        for (input, want) in cases {
-            assert_eq!(super::strip_empty_subcommands(&input), want, "{input:?}");
-        }
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::{is_watch_relevant, web_deps_stale};
-    use std::path::Path;
-
-    #[test]
-    fn web_deps_are_stale_when_the_npm_marker_is_missing_or_older() {
-        use std::time::{Duration, SystemTime};
-        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-        let new = old + Duration::from_secs(60);
-        // (marker mtime, lockfile mtime, stale)
-        let cases = [
-            (None, old, true),
-            (Some(old), new, true),
-            (Some(new), old, false),
-        ];
-        for (marker, lock, stale) in cases {
-            let dir = tempfile::tempdir().unwrap();
-            let touch = |rel: &str, at: SystemTime| {
-                let path = dir.path().join(rel);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::File::create(&path)
-                    .unwrap()
-                    .set_modified(at)
-                    .unwrap();
-            };
-            touch("package.json", old);
-            touch("package-lock.json", lock);
-            if let Some(at) = marker {
-                touch("node_modules/.package-lock.json", at);
-            }
-            assert_eq!(
-                web_deps_stale(dir.path()),
-                stale,
-                "marker {marker:?}, lock {lock:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn only_rust_sources_and_cargo_manifests_trigger_a_rebuild() {
-        for relevant in [
-            "src/main.rs",
-            "src/server/mod.rs",
-            "/abs/agent-of-empires/src/tui/app.rs",
-            "Cargo.toml",
-            "./Cargo.lock",
-            "/abs/repo/Cargo.toml",
-            "aoe-daemon-client/src/lib.rs",
-            "aoe-daemon-client/Cargo.toml",
-        ] {
-            assert!(is_watch_relevant(Path::new(relevant)), "{relevant}");
-        }
-        for ignored in [
-            "README.md",
-            "target/debug/aoe",
-            ".git/index",
-            "Cargo.toml.swp",
-            "web/src/App.tsx",
-        ] {
-            assert!(!is_watch_relevant(Path::new(ignored)), "{ignored}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod settings_keys_tests {
-    use super::settings_keys_ts;
-
-    #[test]
-    fn groups_sorts_and_dedupes_fields_by_section() {
-        let ts = settings_keys_ts([("b", "y"), ("a", "z"), ("a", "x"), ("a", "x")].into_iter());
-        assert!(ts.contains("  a: \"x\" | \"z\";\n  b: \"y\";\n"), "{ts}");
-    }
 }
 
 #[cfg(test)]

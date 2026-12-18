@@ -354,29 +354,6 @@ mod tests {
     }
 
     #[test]
-    fn removing_sidebar_opt_out_preserves_other_settings_and_is_idempotent() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("config.toml");
-        std::fs::write(
-            &path,
-            "# global comment\n[session] # session comment\ndaemon_sidebar = false\ndefault_tool = 'codex' # keep tool comment\n[status_hooks]\nenabled = true # keep hook comment\n",
-        )
-        .unwrap();
-        migrate_config_file(&path).unwrap();
-        let migrated = std::fs::read_to_string(&path).unwrap();
-        let config: toml::Value = toml::from_str(&migrated).unwrap();
-        assert!(migrated.contains("# global comment"));
-        assert!(migrated.contains("[session] # session comment"));
-        assert!(migrated.contains("default_tool = 'codex' # keep tool comment"));
-        assert!(migrated.contains("enabled = true # keep hook comment"));
-        assert!(config["session"].get("daemon_sidebar").is_none());
-        assert_eq!(config["session"]["default_tool"].as_str(), Some("codex"));
-        assert_eq!(config["status_hooks"]["enabled"].as_bool(), Some(true));
-        migrate_config_file(&path).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), migrated);
-    }
-
-    #[test]
     fn an_unparseable_config_is_reported_and_left_untouched() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("config.toml");

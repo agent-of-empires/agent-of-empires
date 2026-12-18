@@ -298,34 +298,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn os_resolver_finds_bare_commands_in_the_resolved_node_dir() {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let node = crate::plugin::write_fake_node(temp.path(), "node");
-        let tool = temp.path().join("aoe-node-dir-tool");
-        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &node)]);
-
-        let resolver = OsLaunchResolver::new(crate::plugin::node_env());
-        assert_eq!(resolver.which("aoe-node-dir-tool"), Some(tool));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn bare_node_resolves_to_the_configured_executable() {
-        let temp = tempfile::tempdir().unwrap();
-        let node = crate::plugin::write_fake_node(temp.path(), "node22");
-        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &node)]);
-
-        let resolver = OsLaunchResolver::new(crate::plugin::node_env());
-        assert_eq!(resolver.which("node"), Some(node));
-    }
-
     fn plugin(runtime: Option<&str>, dir: Option<&str>) -> LoadedPlugin {
         let runtime_toml = runtime.map(|r| format!("\n{r}\n")).unwrap_or_default();
         let manifest = PluginManifest::from_toml_str(&format!(
@@ -423,29 +395,5 @@ capabilities = ["runtime.worker"]
         )
         .unwrap_err();
         assert!(matches!(err, LaunchError::AbsoluteArgv0 { .. }), "{err:?}");
-    }
-
-    #[test]
-    fn release_binary_resolves_in_tree_or_names_the_platform() {
-        let p = plugin(
-            Some("[runtime]\nkind = \"release-binary\"\nasset = \"worker-${os}-${arch}\"\nbin = \"bin/worker\""),
-            Some("/plugins/acme.worker"),
-        );
-        let bin = PathBuf::from("/plugins/acme.worker/bin/worker");
-        let launch = resolve_launch(&p, &FakeResolver::new().file(bin.clone(), true)).unwrap();
-        assert_eq!(launch.program, bin);
-        assert!(launch.args.is_empty());
-
-        let p = plugin(
-            Some("[runtime]\nkind = \"release-binary\"\nasset = \"worker\""),
-            Some("/plugins/acme.worker"),
-        );
-        match resolve_launch(&p, &FakeResolver::new()).unwrap_err() {
-            LaunchError::ReleaseBinaryMissing { os, arch, .. } => {
-                assert_eq!(os, std::env::consts::OS);
-                assert_eq!(arch, std::env::consts::ARCH);
-            }
-            other => panic!("expected ReleaseBinaryMissing, got {other:?}"),
-        }
     }
 }

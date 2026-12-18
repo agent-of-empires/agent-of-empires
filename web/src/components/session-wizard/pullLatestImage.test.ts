@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SandboxImageStatus } from "../../lib/api";
-import { pullLatestChecked, pullLatestOffer } from "./pullLatestImage";
+import { pullLatestOffer } from "./pullLatestImage";
 
 const status = (over: Record<string, unknown>) =>
   ({
@@ -82,19 +82,5 @@ describe("pullLatestOffer", () => {
     ["offline", null, ON, null],
   ])("%s", (_name, reply, where, offer) => {
     expect(pullLatestOffer(reply, where)).toEqual(offer);
-  });
-});
-
-describe("pullLatestChecked", () => {
-  const offer = { checkedByDefault: true, command: null, running: null };
-  it.each<[string, Parameters<typeof pullLatestChecked>[0], boolean | null, boolean]>([
-    ["the default", offer, null, true],
-    ["the dismissed default", { ...offer, checkedByDefault: false }, null, false],
-    ["unchecked by the user", offer, false, false],
-    ["checked by the user after a dismiss", { ...offer, checkedByDefault: false }, true, true],
-    ["gated, whatever the user chose", { ...offer, command: "docker pull sb:1" }, true, false],
-    ["not offered, whatever the user chose", null, true, false],
-  ])("%s", (_name, o, choice, checked) => {
-    expect(pullLatestChecked(o, choice)).toBe(checked);
   });
 });

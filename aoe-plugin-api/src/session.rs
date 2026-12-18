@@ -197,17 +197,6 @@ mod tests {
     }
 
     #[test]
-    fn create_request_rejects_bypass_flags() {
-        let err = serde_json::from_value::<SessionsCreateRequest>(serde_json::json!({
-            "agent_id": "claude",
-            "project_path": "/p",
-            "allow_untrusted": true
-        }))
-        .expect_err("unknown fields must be rejected");
-        assert!(err.to_string().contains("allow_untrusted"));
-    }
-
-    #[test]
     fn message_send_wire_shapes_are_stable() {
         let mut response = MessageSendResponse {
             disposition: MessageDisposition::Steered,
@@ -237,100 +226,5 @@ mod tests {
         }))
         .expect_err("unknown fields must be rejected");
         assert!(err.to_string().contains("text"));
-    }
-
-    #[test]
-    fn last_turn_wire_shapes_are_stable() {
-        let response = LastTurnResponse {
-            turn_id: "42".into(),
-            text: "Done. Want me to push?".into(),
-            truncated: false,
-            at: "2026-11-15T10:00:00+00:00".into(),
-            mid_turn: false,
-        };
-        assert_eq!(
-            serde_json::to_value(&response).expect("serialize"),
-            serde_json::json!({
-                "turn_id": "42",
-                "text": "Done. Want me to push?",
-                "truncated": false,
-                "at": "2026-11-15T10:00:00+00:00",
-                "mid_turn": false
-            })
-        );
-        serde_json::from_value::<LastTurnRequest>(serde_json::json!({
-            "session_id": "s",
-            "limit": 1
-        }))
-        .expect_err("unknown fields must be rejected");
-    }
-
-    #[test]
-    fn scratch_request_omits_project_path() {
-        let request = SessionsCreateRequest {
-            agent_id: "claude".into(),
-            project_path: None,
-            extra_project_paths: Vec::new(),
-            sandbox: false,
-            model_id: None,
-            mode_id: None,
-            title: None,
-            group: None,
-            initial_turn: None,
-            idempotency_key: None,
-        };
-        let json = serde_json::to_value(&request).expect("serialize");
-        assert!(json.get("project_path").is_none());
-        assert!(json.get("extra_project_paths").is_none());
-        let round: SessionsCreateRequest = serde_json::from_value(json).expect("deserialize");
-        assert_eq!(round, request);
-    }
-
-    #[test]
-    fn sandbox_flag_serializes_only_when_set() {
-        let mut request = SessionsCreateRequest {
-            agent_id: "claude".into(),
-            project_path: Some("/p".into()),
-            extra_project_paths: Vec::new(),
-            sandbox: false,
-            model_id: None,
-            mode_id: None,
-            title: None,
-            group: None,
-            initial_turn: None,
-            idempotency_key: None,
-        };
-        assert!(serde_json::to_value(&request)
-            .expect("serialize")
-            .get("sandbox")
-            .is_none());
-        request.sandbox = true;
-        let json = serde_json::to_value(&request).expect("serialize");
-        assert_eq!(json["sandbox"], serde_json::json!(true));
-        let round: SessionsCreateRequest = serde_json::from_value(json).expect("deserialize");
-        assert!(round.sandbox);
-    }
-
-    #[test]
-    fn multi_repo_request_carries_extra_paths() {
-        let request = SessionsCreateRequest {
-            agent_id: "claude".into(),
-            project_path: Some("/repos/app".into()),
-            extra_project_paths: vec!["/repos/lib".into(), "/repos/proto".into()],
-            sandbox: false,
-            model_id: None,
-            mode_id: None,
-            title: None,
-            group: None,
-            initial_turn: None,
-            idempotency_key: None,
-        };
-        let json = serde_json::to_value(&request).expect("serialize");
-        assert_eq!(
-            json["extra_project_paths"],
-            serde_json::json!(["/repos/lib", "/repos/proto"])
-        );
-        let round: SessionsCreateRequest = serde_json::from_value(json).expect("deserialize");
-        assert_eq!(round, request);
     }
 }

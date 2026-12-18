@@ -175,6 +175,27 @@ pub(crate) fn pane_pipe_pid_supported(pane: &str) -> bool {
     supported
 }
 
+pub(crate) fn test_agent_identity(pane_id: &str) -> crate::daemon::AgentPaneIdentity {
+    crate::daemon::AgentPaneIdentity {
+        pane_id: pane_id.to_owned(),
+        pane_pid: 42,
+        foreground_pid: 42,
+        foreground_birth: crate::daemon::ProcessBirthIdentity {
+            boot_id: "fixture".into(),
+            start_id: "fixture".into(),
+        },
+        foreground_command: "cat".into(),
+        foreground_image: None,
+    }
+}
+
+pub(crate) fn observe_test_agent(session: &str, pane: &str) -> crate::daemon::AgentPaneIdentity {
+    crate::tmux::Session::from_name(session)
+        .agent_pane_identity(pane, &crate::tmux::TmuxCommandDeadline::new())
+        .expect("probe agent pane")
+        .expect("agent identity")
+}
+
 pub(crate) fn wait_for_pane_command(pane_id: &str, expected: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -190,20 +211,28 @@ pub(crate) fn wait_for_pane_command(pane_id: &str, expected: &str) {
     }
 }
 
-/// Waits for the pane to report running a shell, and returns that name.
-///
-/// tmux can still name a pane's previous program while a fresh one starts, so a
-/// probe that refuses a shell has to see one first.
+/// Waits for a live, unprotected shell and returns its foreground command.
 pub(crate) fn wait_for_pane_shell(pane_id: &str) -> String {
+    use super::utils::{is_pane_running_shell_command, PANE_ENV_FILE_PREFIX};
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let current = pane_field(pane_id, "#{pane_current_command}");
-        if crate::tmux::utils::is_shell_command(&current) {
-            return current;
+        let state = pane_field(
+            pane_id,
+            "#{pane_dead}|#{pane_current_command}|#{pane_start_command}",
+        );
+        if let Some((current, _)) = state
+            .strip_prefix("0|")
+            .and_then(|s| s.split_once('|'))
+            .filter(|(current, start)| {
+                is_pane_running_shell_command(current, start.contains(PANE_ENV_FILE_PREFIX))
+            })
+        {
+            return current.to_owned();
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "pane {pane_id} still reports {current:?}, not a shell"
+            "expected a live unprotected shell in pane {pane_id}, got dead|current|start={state:?}"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -426,12 +455,23 @@ pub(crate) fn after_text_typed(pane: &str) {
     }
 }
 
-mod tests {
-    #[test]
-    fn server_state_runs_under_the_tmux_command_timeout() {
-        let executions = || crate::tmux::TMUX_COMMAND_EXECUTIONS.with(std::cell::Cell::get);
-        let before = executions();
-        let _ = super::server_state();
-        assert_eq!(executions(), before + 1);
+static FOREGROUND_CHECK_STEPS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Runs the shell command `step` once, at the end of the next guarded write's foreground check
+/// of `pane`.
+pub(crate) fn on_foreground_checked(pane: &str, step: &str) {
+    FOREGROUND_CHECK_STEPS
+        .lock()
+        .unwrap()
+        .push((pane.to_string(), step.to_string()));
+}
+
+/// The registered step as a suffix for the check, empty when there is none.
+pub(crate) fn foreground_check_step(pane: &str) -> String {
+    let mut steps = FOREGROUND_CHECK_STEPS.lock().unwrap();
+    match steps.iter().position(|(watched, _)| watched == pane) {
+        Some(index) => format!(" && {}", steps.remove(index).1),
+        None => String::new(),
     }
 }

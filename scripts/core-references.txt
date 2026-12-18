@@ -1,0 +1,14 @@
+18 src/acp/client/http.rs
+2 src/acp/event_store/replay.rs
+3 src/migrations/v027_isolate_sandbox_stores.rs
+3 src/migrations/v033_isolate_sandbox_content.rs
+2 src/migrations/v046_reconcile_runtime_lineages.rs
+1 src/plugin/agent_integration.rs
+3 src/plugin/fetch.rs
+2 src/plugin/host_api.rs
+2 src/plugin/install.rs
+2 src/session/deletion.rs
+3 src/session/instance/start.rs
+1 src/session/instance/status.rs
+1 src/status_hooks.rs
+2 src/theme/mod.rs

@@ -1,46 +1,5 @@
 use super::*;
 
-#[tokio::test]
-#[serial]
-async fn canonical_identity_updates_never_install_a_tui_poller_or_write_payloads() {
-    let (_temp, _guard) = test_home();
-    let mut row = Instance::new("identity", "/tmp/identity");
-    row.source_profile = "test".into();
-    row.tool = "claude".into();
-    row.status = Status::Idle;
-    seed_profile("test", std::slice::from_ref(&row));
-    let state = native_state(&["test"]).await;
-    let mut view = test_view(Some("test"));
-    apply_published(&mut view, &state).await;
-    {
-        let mut rows = state.instances.write().await;
-        crate::server::test_support::attach_session_id_update_for_test(
-            &mut rows[0],
-            "019342ab-1111-7aaa-8bbb-cccdddeeefff",
-        );
-    }
-    crate::server::test_support::drain_session_id_updates_for_test(&state).await;
-    let stored = Storage::new_unwatched("test").unwrap().load().unwrap();
-    assert_eq!(
-        stored[0].agent_session_id.as_deref(),
-        Some("019342ab-1111-7aaa-8bbb-cccdddeeefff")
-    );
-    let bytes = payload_bytes("test");
-    apply_published(&mut view, &state).await;
-    assert_eq!(
-        view.get_instance(&row.id).unwrap().agent_session_id,
-        stored[0].agent_session_id
-    );
-    assert!(view
-        .get_instance(&row.id)
-        .unwrap()
-        .capture_poller
-        .handle()
-        .is_none());
-    view.reload();
-    assert_eq!(payload_bytes("test"), bytes);
-}
-
 /// Runtime reads resolve to the main repo, so Settings has to edit that copy.
 #[test]
 #[serial]

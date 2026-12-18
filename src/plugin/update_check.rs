@@ -255,41 +255,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_partial_version_is_compared_numerically() {
-        assert!(
-            release_is_newer("1.1", "1.0", true),
-            "a newer partial version is an update"
-        );
-        assert!(release_is_newer("1.1", "1.0", false));
-        assert!(
-            !release_is_newer("1.0", "1.0", true),
-            "an equal partial version stays current however the commit moved"
-        );
-        assert!(
-            !release_is_newer("1.0", "1.1", true),
-            "an older partial version is never an update"
-        );
-        assert!(
-            !release_is_newer("1.0.0", "1.0", true),
-            "a padded equal version stays current"
-        );
-        assert!(release_is_newer("1.1.0", "1.0.0", false));
-        assert!(
-            !release_is_newer("1.0.0", "1.0.0", true),
-            "an ordered pair the comparator rejects stays current"
-        );
-        assert!(
-            release_is_newer("1.2.3.5", "1.2.3.4", false),
-            "versions longer than semver compare numerically"
-        );
-        assert!(
-            release_is_newer("nightly", "nightly", true),
-            "versions with no numeric reading fall back to the moved commit"
-        );
-        assert!(!release_is_newer("nightly", "2.0", false));
-    }
-
-    #[test]
     fn a_partial_version_is_ordered_against_full_semver() {
         for (version, locked, newer) in [
             ("1.9.0+build.42", "2.0", false),

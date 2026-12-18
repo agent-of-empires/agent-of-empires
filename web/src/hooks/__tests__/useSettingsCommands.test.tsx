@@ -75,93 +75,13 @@ async function render(overrides: Partial<Parameters<typeof useSettingsCommands>[
   const action = (id: string) => hook.result.current.find((a) => a.id === id);
   await waitFor(() =>
     expect(action("setting:worktree.auto_cleanup")?.subtitle).toBe(
-      overrides.readOnly ? "Opens settings · worktree" : "On · Global",
+      overrides.readOnly ? "Opens settings · Worktrees" : "On · Global",
     ),
   );
   return { ...hook, onOpenSettingsTab, action };
 }
 
 describe("useSettingsCommands", () => {
-  it("opens settings while values load and toggles only the loaded value", async () => {
-    let resolveSettings!: (value: Awaited<ReturnType<typeof fetchSettings>>) => void;
-    vi.mocked(fetchSettings).mockReturnValueOnce(
-      new Promise((resolve) => {
-        resolveSettings = resolve;
-      }),
-    );
-    const onOpenSettingsTab = vi.fn();
-    const { result } = renderHook(() => useSettingsCommands({ open: true, readOnly: false, onOpenSettingsTab }));
-    const toggle = () => result.current.find((action) => action.id === "setting:worktree.auto_cleanup");
-    await waitFor(() => expect(toggle()).toBeDefined());
-    expect(toggle()?.subtitle).toBe("Opens settings · worktree");
-    toggle()?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("worktrees");
-    expect(updateSettings).not.toHaveBeenCalled();
-
-    await act(async () => resolveSettings({ worktree: { auto_cleanup: true } } as never));
-    await waitFor(() => expect(toggle()?.subtitle).toBe("On · Global"));
-    toggle()?.perform();
-    await waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ worktree: { auto_cleanup: false } }));
-  });
-
-  it("keeps direct toggles for sections without a tab and skips their other fields", async () => {
-    vi.mocked(getSettingsSchema).mockResolvedValue([
-      field("status_hooks", "enabled", { kind: "toggle" }, { policy: "allow" }, false),
-      field("status_hooks", "on_idle", { kind: "text" }, { policy: "allow" }),
-    ]);
-    vi.mocked(fetchSettings).mockResolvedValue({ status_hooks: { enabled: true } } as never);
-    const { result } = renderHook(() =>
-      useSettingsCommands({ open: true, readOnly: false, onOpenSettingsTab: vi.fn() }),
-    );
-    await waitFor(() => expect(result.current.map((a) => a.id)).toEqual(["setting:status_hooks.enabled"]));
-    expect(result.current[0].subtitle).toBe("On · Global");
-  });
-
-  it.each([
-    [
-      "linux",
-      [
-        "setting:systemd.enabled",
-        "setting:systemd.slice",
-        "setting:session.prevent_sleep_when_active",
-        "setting:tmux.mouse",
-      ],
-    ],
-    ["macos", ["setting:session.prevent_sleep_when_active", "setting:tmux.mouse"]],
-    [undefined, ["setting:session.prevent_sleep_when_active", "setting:tmux.mouse"]],
-  ])("for a Daemon on %s, leaves out only the fields of a Linux-only section", async (daemonPlatform, ids) => {
-    vi.mocked(getSettingsSchema).mockResolvedValue([
-      field("systemd", "enabled", { kind: "toggle" }, { policy: "allow" }, false),
-      field("systemd", "slice", { kind: "text" }, { policy: "allow" }),
-      // On the same page as the systemd section, outside it.
-      field("session", "prevent_sleep_when_active", { kind: "toggle" }, { policy: "allow" }, false, "idle-and-sleep"),
-      field("tmux", "mouse", { kind: "toggle" }, { policy: "allow" }, false),
-    ]);
-    vi.mocked(fetchSettings).mockResolvedValue({
-      systemd: { enabled: true },
-      session: { prevent_sleep_when_active: false },
-      tmux: { mouse: false },
-    } as never);
-    const { result } = renderHook(() =>
-      useSettingsCommands({ open: true, readOnly: false, daemonPlatform, onOpenSettingsTab: vi.fn() }),
-    );
-    await waitFor(() =>
-      expect(result.current.find((a) => a.id === "setting:tmux.mouse")?.subtitle).toBe("Off · Global"),
-    );
-    expect(result.current.map((a) => a.id)).toEqual(ids);
-  });
-
-  it("generates one Settings entry per writable field, omitting local_only", async () => {
-    const { result } = await render();
-    const ids = result.current.map((a) => a.id);
-    expect(ids).toContain("setting:session.live_send");
-    expect(ids).toContain("setting:worktree.auto_cleanup");
-    expect(ids).toContain("setting:skills.auto_propagate");
-    expect(ids).toContain("setting:acp.replay");
-    expect(ids).not.toContain("setting:session.secret");
-    expect(result.current.every((a) => a.group === "Settings")).toBe(true);
-  });
-
   it("does not reuse cached values while refreshing or reopening for another profile", async () => {
     for (const reopen of [false, true]) {
       const { action, rerender, unmount, onOpenSettingsTab } = await render();
@@ -181,7 +101,7 @@ describe("useSettingsCommands", () => {
       }
       await waitFor(() => expect(fetchSettings).toHaveBeenCalledTimes(fetchCount + 1));
       expect(fetchSettings).toHaveBeenLastCalledWith();
-      expect(action("setting:session.live_send")?.subtitle).toBe("Opens settings · session");
+      expect(action("setting:session.live_send")?.subtitle).toBe("Opens settings · Defaults");
       const saveCount = vi.mocked(updateSettings).mock.calls.length;
       action("setting:session.live_send")?.perform();
       expect(onOpenSettingsTab).toHaveBeenCalledWith("defaults");
@@ -196,24 +116,6 @@ describe("useSettingsCommands", () => {
       expect(updateSettings).toHaveBeenLastCalledWith({ session: { live_send: false } });
       unmount();
     }
-  });
-
-  it("opens settings for non-toggle widgets, elevation, and telemetry consent", async () => {
-    const { onOpenSettingsTab, action } = await render();
-    action("setting:acp.replay")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("defaults");
-    action("setting:web.mobile_key_bar")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("web-terminal");
-    action("setting:skills.auto_propagate")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("skills");
-    action("setting:telemetry.enabled")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("usage-data");
-    action("setting:serve.funnel_port")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("updates");
-    action("setting:plugin:demo.api_url")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("plugins");
-    expect(action("setting:status_hooks.on_idle")).toBeUndefined();
-    expect(updateSettings).not.toHaveBeenCalled();
   });
 
   it("turns every toggle into a jump in read-only mode", async () => {

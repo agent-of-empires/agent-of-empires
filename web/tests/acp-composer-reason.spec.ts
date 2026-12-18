@@ -9,6 +9,8 @@ import { mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMoc
 test.use({ ...devices["iPhone 13"] });
 
 const STOPPED = "Claude Code is stopped: Send starts it, then sends.";
+const DAEMON_DOWN =
+  "Can't reach the Daemon right now. If a message doesn't go through, it will be marked in the transcript.";
 const composer = (page: Page) => page.locator("[data-session-composer]");
 
 test("a stopped Session says Send starts it, and Send does", async ({ page }) => {
@@ -101,7 +103,9 @@ test("a running Worker never assigned an Agent session names Send by the wait", 
   await expect(composer(page).getByRole("button", { name: waiting })).toBeVisible();
 });
 
-test("with the Daemon unreachable, neither Send nor the Stopped card promises a send", async ({ page }) => {
+test("with the Daemon unreachable, Send says a failed message is marked, and the Stopped card promises no send", async ({
+  page,
+}) => {
   const mock = await mockAcpSession(page, {
     title: "unreachable",
     workerState: "absent",
@@ -115,12 +119,12 @@ test("with the Daemon unreachable, neither Send nor the Stopped card promises a 
   await expect(card).toContainText("Send a message to start it again");
   // The list poller marks the Daemon unreachable when its read fails.
   await page.route(/\/api\/sessions(\?.*)?$/, (r) => r.fulfill({ status: 503, body: "" }));
-  await expect(page.getByTestId("composer-reason")).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByTestId("composer-reason")).toHaveText(DAEMON_DOWN, { timeout: 15_000 });
   await expect(card).toBeVisible();
   await expect(card).not.toContainText("Send a message");
 
   await composer(page).locator("textarea").fill("pick up where we left off");
-  const send = composer(page).getByRole("button", { name: "Send message" });
-  await expect(send).toHaveAttribute("title", "Can't reach the Daemon right now.");
+  const send = composer(page).getByRole("button", { name: DAEMON_DOWN });
+  await expect(send).toHaveAttribute("title", DAEMON_DOWN);
   await expect(send).toBeEnabled();
 });

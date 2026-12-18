@@ -2,11 +2,16 @@
 
 pub use aoe_daemon_client::*;
 
+pub(crate) mod access_token;
 pub(crate) mod host_transport;
 pub(crate) mod lifecycle;
 pub mod live;
 mod runtime;
 mod runtime_connection;
+pub(crate) mod serve_files;
+pub(crate) mod serve_launch;
+pub(crate) mod serve_lock;
+pub(crate) mod status;
 pub(crate) mod websocket;
 
 pub use host_transport::{local_unix_client, local_unix_endpoint};

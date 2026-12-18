@@ -63,7 +63,7 @@ export function ModalFrame({
   return (
     <div
       {...rootProps}
-      className={`fixed inset-0 ${layer} ${BACKDROP} flex items-end md:items-center md:justify-center md:p-4 animate-fade-in`}
+      className={`fixed inset-0 ${layer} ${BACKDROP} flex items-end md:items-center md:justify-center md:p-4 outline-none animate-fade-in`}
       onClick={dismissOn === "click" ? onBackdropEvent : undefined}
       onMouseDown={dismissOn === "mousedown" ? onBackdropEvent : undefined}
     >

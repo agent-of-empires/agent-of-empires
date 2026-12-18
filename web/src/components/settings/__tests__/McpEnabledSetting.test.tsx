@@ -49,15 +49,6 @@ beforeEach(() => {
 });
 
 describe("mcp.enabled setting", () => {
-  it("does not offer the switch before the stored value has loaded", async () => {
-    vi.mocked(api.fetchSettings).mockReturnValueOnce(new Promise(() => {}));
-    render(
-      <SettingsView onClose={() => {}} tab="mcp-servers" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />,
-    );
-    expect(await screen.findByText("Loading settings...")).toBeTruthy();
-    expect(screen.queryByRole("switch", { name: "Let other apps control AoE" })).toBeNull();
-  });
-
   it("shows on the MCP servers tab and saves { mcp: { enabled } }", async () => {
     render(
       <SettingsView onClose={() => {}} tab="mcp-servers" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />,

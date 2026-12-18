@@ -91,6 +91,13 @@ runs:
         toolchain: ${{ steps.pin.outputs.channel }}
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
+    # Nothing here comes from Microsoft's package server, and `apt-get update`
+    # fails when it refuses a request.
+    - name: Drop Microsoft's apt sources
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        { grep -rlZ packages.microsoft.com /etc/apt/sources.list.d 2>/dev/null || true; } | xargs -0r sudo rm -f
     # xz2 links system liblzma. GitHub-hosted images ship it; RunsOn images do not.
     - name: Install liblzma
       if: runner.os == 'Linux'

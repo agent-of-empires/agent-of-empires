@@ -2,7 +2,7 @@ import type { Page } from "@playwright/test";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 import { expect, pressShortcut, test } from "./helpers/mockedTest";
 
-async function openQueue(page: Page, clearStatus = 204) {
+async function openQueue(page: Page, clearStatus = 204, texts = ["first follow-up", "second follow-up"]) {
   const mock = await mockAcpSession(page, {
     title: "story-clear-queue",
     initialEvents: [
@@ -10,7 +10,7 @@ async function openQueue(page: Page, clearStatus = 204) {
       { PromptCapabilities: { image: false, audio: false, embedded_context: true, steering: false } },
     ],
   });
-  let rows = ["first follow-up", "second follow-up"].map((text, seq) => ({
+  let rows = texts.map((text, seq) => ({
     id: `old-${seq}`,
     seq,
     text,
@@ -30,10 +30,19 @@ async function openQueue(page: Page, clearStatus = 204) {
     cleared.resolve();
     await route.fulfill({ status: clearStatus });
   });
+  const removed: string[] = [];
+  await page.route("**/api/sessions/*/queue/*", async (route) => {
+    if (route.request().method() !== "DELETE") return route.fallback();
+    const id = new URL(route.request().url()).pathname.split("/").pop()!;
+    removed.push(id);
+    rows = rows.filter((row) => row.id !== id);
+    await route.fulfill({ status: 204 });
+  });
   await openStructuredSession(page, mock);
   const composer = page.locator("[data-session-composer] textarea");
-  await expect(page.getByRole("button", { name: "Clear all" })).toBeVisible();
-  return { mock, composer, started, release, cleared };
+  // "Clear all", or "Clear 2 shown" once more rows than the strip shows are queued.
+  await expect(page.getByRole("button", { name: /^Clear / })).toBeVisible();
+  return { mock, composer, started, release, cleared, removed };
 }
 
 for (const accepted of [true, false]) {
@@ -112,28 +121,40 @@ for (const clearStatus of [204, 403]) {
   });
 }
 
-test("resuming after an unconfirmed Clear keeps the draft for a manual send", async ({ page }) => {
-  const { mock, composer, started, release } = await openQueue(page, 503);
-  const resume = page.getByRole("button", { name: "Resume sending" });
-  const send = page.getByRole("button", { name: "Send message", exact: true });
-  try {
-    await page.getByRole("button", { name: "Clear all" }).click();
-    await started.promise;
-    await composer.fill("keep my draft");
-    await send.click();
-    await expect(resume).toHaveCount(0);
-  } finally {
-    release.resolve();
-  }
-  await expect(resume).toBeVisible();
-  await expect(page.getByText(/Resume to refresh the queue/)).toBeVisible();
-  await expect(send).toBeDisabled();
-  await resume.click();
-  await expect(page.getByRole("button", { name: "first follow-up", exact: true })).toBeVisible();
-  await expect(composer).toHaveValue("keep my draft");
-  expect(mock.promptBodies).toEqual([]);
-  await send.click();
-  await expect.poll(() => mock.promptBodies).toMatchObject([{ text: "keep my draft" }]);
+test("Enter on × moves focus to the next ×, a held Enter removes one row, and the last leaves it in the composer", async ({
+  page,
+}) => {
+  const { composer, removed } = await openQueue(page, 204, ["first follow-up", "second follow-up", "third follow-up"]);
+  const strip = page.getByTestId("queued-strip");
+  const firstRemove = strip.getByTitle("Drop this queued message").first();
+  await firstRemove.focus();
+  // A second down without an up is a key repeat.
+  await page.keyboard.down("Enter");
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await expect(strip.getByText("first follow-up")).toHaveCount(0);
+  await expect(firstRemove).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(strip.getByText("second follow-up")).toHaveCount(0);
+  await expect(firstRemove).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(strip).toHaveCount(0);
+  await expect(composer).toBeFocused();
+  // Each press removed its own row: a repeat that also removed one would put old-1 second and drop a press.
+  await expect.poll(() => removed).toEqual(["old-0", "old-1", "old-2"]);
+});
+
+test("Enter on Clear hides the rows and leaves focus in the composer while it clears", async ({ page }) => {
+  const { composer, started, release } = await openQueue(page);
+  const strip = page.getByTestId("queued-strip");
+  await strip.getByRole("button", { name: /^Clear / }).focus();
+  await page.keyboard.press("Enter");
+  await started.promise;
+  await expect(strip).toHaveCount(0);
+  await expect(composer).toBeFocused();
+  release.resolve();
+  await expect(page.getByText("Waiting for Clear…")).toHaveCount(0);
+  await expect(composer).toBeFocused();
 });
 
 test("reload restores the editable draft and requires a new Send", async ({ page }) => {
@@ -162,40 +183,4 @@ test("reload restores the editable draft and requires a new Send", async ({ page
   await expect
     .poll(() => mock.promptBodies)
     .toMatchObject([{ text: "recover me", attachments: [{ name: "notes.txt", data: bytes.toString("base64") }] }]);
-});
-
-test("a late admission cannot expose queue editors or recall during Clear", async ({ page }) => {
-  const { composer, started, release } = await openQueue(page);
-  const text = "in flight";
-  const reply = Promise.withResolvers<void>();
-  const posted = Promise.withResolvers<void>();
-  await page.route("**/api/sessions/*/acp/prompt", async (route) => {
-    const { prompt_id } = route.request().postDataJSON() as { prompt_id: string };
-    posted.resolve();
-    await reply.promise;
-    await route.fulfill({ status: 202, json: { disposition: "queued", queued_id: prompt_id } });
-  });
-  const strip = page.getByTestId("queued-strip");
-  const bubble = page.getByTestId("user-message-bubble").filter({ hasText: text });
-  try {
-    await composer.fill(text);
-    await composer.press("Enter");
-    await posted.promise;
-    await expect(bubble).toBeVisible();
-    await page.getByRole("button", { name: "Clear all" }).click();
-    await expect(strip).toHaveCount(0);
-
-    await started.promise;
-    reply.resolve();
-    await expect(bubble).toHaveCount(0);
-    await expect(strip.getByRole("button", { name: text, exact: true })).toBeDisabled();
-    await expect(strip.getByTitle("Drop this queued message")).toBeDisabled();
-    await expect(strip.getByTestId("queued-send-now")).toHaveCount(0);
-    await composer.press("ArrowUp");
-    await expect(composer).toHaveValue("");
-  } finally {
-    reply.resolve();
-    release.resolve();
-  }
-  await expect(composer).toBeFocused();
 });

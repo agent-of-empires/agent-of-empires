@@ -2,11 +2,12 @@ import { useLayoutEffect, useRef } from "react";
 import type { PluginPage } from "../../lib/api";
 import { countText } from "../../lib/countText";
 import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
-import { inSidebar, pageCount, pageName, pluginPagePath } from "../../lib/pluginPages";
+import { inSidebar, listedPluginPages, pageCount, pageName, pluginPagePath } from "../../lib/pluginPages";
 import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
 import { requestNavigate } from "../../lib/sessionRoute";
 import { CornerCount } from "../CornerCount";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
+import { COUNT_PILL } from "../sidebar/styles";
 
 /** Idle color for a sidebar action row. The open page replaces it with the session row's active fill. */
 export const sidebarRowIdleClass = "text-text-secondary hover:bg-surface-800 hover:text-text-primary";
@@ -23,7 +24,7 @@ function PageIconCount({ page }: { page: PluginPage }) {
   );
 }
 
-/** The page's count at the end of a row. Decorative: the row's name carries it. */
+/** The page's count as an accent pill at the end of a row. Decorative: the row's name carries it. */
 export function PageRowCount({ page }: { page: PluginPage }) {
   const count = pageCount(usePluginUiEntries(), page);
   if (!count) return null;
@@ -31,7 +32,7 @@ export function PageRowCount({ page }: { page: PluginPage }) {
     <span
       aria-hidden="true"
       data-testid="plugin-page-count"
-      className="ml-auto shrink-0 font-mono max-md:text-[14px] md:text-meta tabular-nums text-text-dim"
+      className={`ml-auto ${COUNT_PILL} font-mono bg-brand-600 text-text-on-brand`}
     >
       {countText(count.count)}
     </span>
@@ -172,10 +173,10 @@ export function PluginPageSidebarRows({
   /** False while the sidebar column is collapsed. The key changes, so a focused row remounts and hands focus to its header button. */
   visible?: boolean;
 }) {
-  const pages = usePluginPages()?.filter(inSidebar);
+  const pages = listedPluginPages(usePluginPages()).filter(inSidebar);
   const pathname = window.location.pathname;
 
-  if (!pages?.length) return null;
+  if (!pages.length) return null;
   return pages.map((page) => {
     const path = pluginPagePath(page);
     return (
@@ -216,9 +217,9 @@ function DrawerPageRow({ page }: { page: PluginPage }) {
 
 /** A phone's drawer lists every plugin page above its footer controls. */
 export function PluginPageDrawerRows() {
-  const pages = usePluginPages();
+  const pages = listedPluginPages(usePluginPages());
 
-  if (!pages?.length) return null;
+  if (!pages.length) return null;
   return (
     <nav aria-label="Plugin pages" className="flex w-full flex-col">
       {pages.map((page) => (

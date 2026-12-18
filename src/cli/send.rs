@@ -4,7 +4,8 @@ use anyhow::{bail, Result};
 use clap::Args;
 
 use crate::acp::client::http::PromptDispositionWire;
-use crate::acp::client::{require_daemon, HttpClient, HttpError};
+use crate::acp::client::{HttpClient, HttpError};
+use crate::cli::daemon_start::require_daemon;
 use crate::session::{StartBlocked, View};
 
 #[derive(Args)]

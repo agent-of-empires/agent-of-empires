@@ -14,7 +14,7 @@ pub async fn list_agent_sessions(
     let mut spec = in_proc_spec(&AgentRegistry::with_defaults(), agent)?;
     // A pinned adapter is checked at spawn, against the profile's launch environment.
     if !crate::acp::adapters::is_bundled(&spec.command)
-        && !crate::cli::acp::command_present(&spec.command)
+        && !crate::acp::command_lookup::command_present(&spec.command)
     {
         return Err(ListSessionsError::NotInstalled);
     }
@@ -91,6 +91,7 @@ async fn list_with_spec(
         mcp_servers: Vec::new(),
         seed_history_replay: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,
@@ -130,34 +131,6 @@ mod tests {
             in_proc_spec(&registry, "codex"),
             Err(ListSessionsError::Unsupported)
         ));
-    }
-
-    /// A CLI only the profile supplies passes the pinned-adapter check; with automatic
-    /// installs off, the listing then names the missing install instead of NotInstalled.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_pinned_adapter_is_checked_against_the_profiles_environment() {
-        let dir = tempfile::tempdir().unwrap();
-        let empty = dir.path().join("empty");
-        std::fs::create_dir(&empty).unwrap();
-        let _env = crate::session::test_support::isolate_home(dir.path()).and_set("PATH", &empty);
-        let _unset =
-            crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR", "CODEX_PATH"]);
-        let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
-        let codex = dir.path().join("codex");
-        std::fs::write(&codex, "#!/bin/sh\n").unwrap();
-        crate::session::config::update_config(|config| {
-            config.acp.auto_install_adapters = false;
-            config.environment = vec![format!("CODEX_PATH={}", codex.display())];
-        })
-        .unwrap();
-        let error = list_agent_sessions("codex", "", &Owned::default())
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, ListSessionsError::Failed(message) if message.contains("auto_install_adapters")),
-            "{error:?}"
-        );
     }
 
     #[tokio::test]

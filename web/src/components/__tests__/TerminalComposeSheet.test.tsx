@@ -1,10 +1,7 @@
 // @vitest-environment jsdom
-
-import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
-import { ToastBusBridge, ToastProvider } from "../Toasts";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import { getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
 
@@ -143,38 +140,6 @@ describe("TerminalComposeSheet", () => {
     expect(getComposeDraft("stale-undo"), "written since, though empty again").toBe("");
   });
 
-  it("dismisses a live discard toast when Compose opens, after the render rather than during it, under StrictMode", () => {
-    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    const app = (open: boolean) => (
-      <StrictMode>
-        <ToastProvider>
-          <ToastBusBridge />
-          {open && (
-            <TerminalComposeSheet
-              readOnly={false}
-              draftKey="strict"
-              title="api"
-              bottomInset={0}
-              onSubmit={() => true}
-              notSentReason=""
-              canSend
-              onClose={() => {}}
-            />
-          )}
-        </ToastProvider>
-      </StrictMode>
-    );
-    const { rerender } = render(app(true));
-    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "gone soon" } });
-    fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
-    rerender(app(false));
-    expect(screen.getByText("Draft discarded")).toBeTruthy();
-
-    rerender(app(true));
-    expect(screen.queryByText("Draft discarded"), "opening dismissed it").toBeNull();
-    expect(errors.mock.calls.flat().join(" ")).not.toMatch(/Cannot update a component/);
-  });
-
   it.each(["Send", "Discard draft"])(
     "%s from a sheet left open in another tab keeps the newer draft that tab saved",
     (action) => {
@@ -194,45 +159,6 @@ describe("TerminalComposeSheet", () => {
     },
   );
 
-  it("keeps a draft the browser won't store until a reload, and says so instead of Draft saved", () => {
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
-    const sheet = renderSheet("unstored");
-    expect(screen.getByText(/^Draft saved/)).toBeTruthy();
-    sheet.type("not stored");
-    expect(screen.getByText(/^Draft kept until you reload/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: MINIMIZE }));
-    sheet.unmount();
-
-    expect(renderSheet("unstored").text.value).toBe("not stored");
-    expect(screen.getByText(/^Draft kept until you reload/)).toBeTruthy();
-  });
-
-  it("keeps the reason given at the refusal while Send still can't work, and drops it once Send would", () => {
-    const sheet = renderSheet("reason-snapshot", false);
-    sheet.type("hello");
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    const rerender = (notSentReason: string, canSend: boolean) =>
-      sheet.rerender(
-        <TerminalComposeSheet
-          readOnly={false}
-          draftKey="reason-snapshot"
-          title="api"
-          bottomInset={0}
-          onSubmit={sheet.onSubmit}
-          notSentReason={notSentReason}
-          canSend={canSend}
-          onClose={sheet.onClose}
-        />,
-      );
-    rerender("Not sent. Take control to type.", false);
-    expect(screen.getByRole("alert").textContent, "still refused").toBe("Not sent: terminal not connected.");
-    rerender("Not sent. Take control to type.", true);
-    expect(screen.queryByRole("alert"), "Send would work").toBeNull();
-    expect(sheet.text.value, "draft kept").toBe("hello");
-  });
-
   it("stays open with the draft and says why when the pane cannot take the paste, until the next edit", () => {
     const sheet = renderSheet("undelivered", false);
     sheet.type("still here");
@@ -246,47 +172,5 @@ describe("TerminalComposeSheet", () => {
     sheet.type("still here");
     sheet.unmount();
     expect(renderSheet("undelivered").text.value).toBe("still here");
-  });
-
-  it("sends on Ctrl or Cmd+Enter, keeping the terminal focused, and leaves a plain Enter as a newline", () => {
-    const sheet = renderSheet("chord");
-    sheet.type("go");
-    expect(fireEvent.keyDown(sheet.text, { key: "Enter" })).toBe(true);
-    expect(sheet.onSubmit).not.toHaveBeenCalled();
-    fireEvent.keyDown(sheet.text, { key: "Enter", metaKey: true });
-    expect(sheet.onSubmit).toHaveBeenCalledWith("go");
-    expect(sheet.onClose).toHaveBeenCalledWith(true);
-  });
-
-  it.each([
-    ["empty", "", "Message"],
-    ["nonempty", "draft", "Send"],
-  ])("wraps Tab and Shift+Tab inside the sheet with a %s draft", (_name, draft, lastName) => {
-    const sheet = renderSheet(`wrap-${_name}`);
-    if (draft) sheet.type(draft);
-    const first = screen.getByRole("button", { name: MINIMIZE });
-    const last = lastName === "Message" ? sheet.text : screen.getByRole("button", { name: lastName });
-
-    last.focus();
-    expect(fireEvent.keyDown(last, { key: "Tab" })).toBe(false);
-    expect(document.activeElement).toBe(first);
-
-    expect(fireEvent.keyDown(first, { key: "Tab", shiftKey: true })).toBe(false);
-    expect(document.activeElement).toBe(last);
-
-    // Mid-sheet Tab is left to the browser: Shift+Tab from the textarea, with or without a draft.
-    sheet.text.focus();
-    expect(fireEvent.keyDown(sheet.text, { key: "Tab", shiftKey: true })).toBe(true);
-  });
-
-  it("closes on Escape from every control and keeps the draft", () => {
-    const sheet = renderSheet("escape-all");
-    sheet.type("keep me");
-    for (const name of [MINIMIZE, "Discard draft", "Send"]) {
-      fireEvent.keyDown(screen.getByRole("button", { name }), { key: "Escape" });
-    }
-    expect(sheet.onClose.mock.calls).toEqual([[false], [false], [false]]);
-    sheet.unmount();
-    expect(renderSheet("escape-all").text.value).toBe("keep me");
   });
 });

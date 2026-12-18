@@ -12,6 +12,19 @@ export function parseJsonObject(s: string, exact = false): Record<string, unknow
   }
 }
 
+const CUT_QUESTION = /^\{"questions":\[\{"question":("(?:[^"\\]|\\.)*")/;
+
+/** The first `questions[].question`, also from a preview cut at the ingest cap, which keeps the argument order. */
+export function leadingQuestion(argsPreview: string): string | null {
+  const args = parseJsonObject(argsPreview);
+  if (args) {
+    const first: unknown = Array.isArray(args.questions) ? args.questions[0] : undefined;
+    return first && typeof first === "object" ? pickStr(first as Record<string, unknown>, "question") : null;
+  }
+  const literal = CUT_QUESTION.exec(argsPreview)?.[1];
+  return literal ? (JSON.parse(literal) as string) : null;
+}
+
 /** First string-valued key, since agents name the primary argument differently across versions. */
 export function pickStr(o: Record<string, unknown> | null, ...keys: string[]): string | null {
   if (!o) return null;

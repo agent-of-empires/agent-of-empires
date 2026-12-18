@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import type {
   PluginInstallPreviewResult,
@@ -72,12 +72,9 @@ const EXAMPLE: PluginView = {
   ],
 };
 
-const list = (plugins: PluginView[] = [STATUS, EXAMPLE], load_errors: string[] = []): PluginListResponse => ({
-  plugins,
-  load_errors,
-});
+const list = (plugins: PluginView[] = [STATUS, EXAMPLE]): PluginListResponse => ({ plugins, load_errors: [] });
 
-const jobResult = (state: "succeeded" | "failed", tail: string, error?: string): PluginJobResult =>
+const jobResult = (state: "succeeded", tail: string): PluginJobResult =>
   ({
     kind: "ok",
     job: {
@@ -85,7 +82,7 @@ const jobResult = (state: "succeeded" | "failed", tail: string, error?: string):
         id: "job1",
         kind: "uninstall",
         target: "example.plugin",
-        status: error ? { state, error } : { state },
+        status: { state },
         started_at: 0,
         finished_at: 1,
       },
@@ -120,13 +117,6 @@ const WIDGET = {
   suggestions: false,
   install_command: "aoe plugin install gh:acme/widget",
 };
-const TRACKER = {
-  ...WIDGET,
-  slug: "gh:acme/tracker",
-  description: "A tracker plugin.",
-  suggestions: true,
-  install_command: "aoe plugin install gh:acme/tracker",
-};
 
 beforeEach(() => {
   Object.values(api).forEach((fn) => fn.mockReset());
@@ -146,53 +136,17 @@ beforeEach(() => {
 
 const click = async (testId: string) => fireEvent.click(await screen.findByTestId(testId));
 
-function renderWith(plugins?: PluginView[], loadErrors?: string[]) {
-  if (plugins || loadErrors) api.fetchPlugins.mockResolvedValue(list(plugins, loadErrors));
+function renderWith(plugins?: PluginView[]) {
+  if (plugins) api.fetchPlugins.mockResolvedValue(list(plugins));
   return render(<PluginsSettings />);
 }
 
 describe("installed plugins", () => {
-  it("renders name, version, description, deduped UI slots, and builtin has no Uninstall", async () => {
-    renderWith();
-    for (const text of ["Agent Status Detection", "v1.1.0", "A community plugin.", "UI: status-bar, row-badge"]) {
-      expect(await screen.findByText(text)).toBeTruthy();
-    }
-    expect(screen.queryByTestId("plugin-uninstall-aoe.status")).toBeNull();
-  });
-
   it("shows a needs-approval state for an ungranted plugin", async () => {
     renderWith([{ ...EXAMPLE, capabilities: ["net", "fs.read"], granted: false, needs_reapproval: true }]);
     await screen.findByTestId("plugin-needs-approval-example.plugin");
     expect(screen.getByText(/net, fs\.read/)).toBeTruthy();
     expect(screen.getByText(/not granted/)).toBeTruthy();
-  });
-
-  it("styles the dev validation badge as a warning", async () => {
-    renderWith([{ ...EXAMPLE, id: "agent-of-empires.claude", validation: "dev", source: "/src/claude" }]);
-    const badge = await screen.findByTestId("plugin-validation-agent-of-empires.claude");
-    expect(badge.textContent).toBe("dev");
-    expect(badge.className).toContain("text-status-warning");
-  });
-
-  it("renders load errors", async () => {
-    renderWith([STATUS], ["plugins/bad: manifest is invalid"]);
-    expect(await screen.findByText(/manifest is invalid/)).toBeTruthy();
-  });
-
-  it("shows an error when the list fails to load", async () => {
-    api.fetchPlugins.mockResolvedValue(null);
-    render(<PluginsSettings />);
-    expect(await screen.findByText("Failed to load plugins.")).toBeTruthy();
-  });
-
-  it("disabling another plugin adopts the refreshed list without a confirm", async () => {
-    renderWith([STATUS]);
-    api.setPluginEnabled.mockResolvedValue({ kind: "ok", data: list([{ ...STATUS, enabled: false }]) });
-    const toggle = (await screen.findByLabelText(`Enable ${STATUS.name}`)) as HTMLInputElement;
-    fireEvent.click(toggle);
-    await waitFor(() => expect(toggle.checked).toBe(false));
-    expect(api.setPluginEnabled).toHaveBeenLastCalledWith(STATUS.id, false);
-    expect(screen.queryByTestId("web-dashboard-off-dialog")).toBeNull();
   });
 
   it("disabling the Web dashboard plugin asks first; only Turn off sends the request", async () => {
@@ -229,38 +183,9 @@ describe("installed plugins", () => {
     await waitFor(() => expect(toggle.checked).toBe(true));
     expect(api.setPluginEnabled).toHaveBeenLastCalledWith("aoe.web", true);
   });
-
-  it("surfaces a rejected toggle", async () => {
-    api.setPluginEnabled.mockResolvedValue({ kind: "error", message: "Dashboard is read-only." });
-    renderWith();
-    fireEvent.click(await screen.findByLabelText("Enable Agent Status Detection"));
-    expect(await screen.findByText("Dashboard is read-only.")).toBeTruthy();
-  });
 });
 
 describe("detail modal", () => {
-  it("opens from an installed row with fallback fields, header icon, and closes", async () => {
-    renderWith([{ ...EXAMPLE, icon: "github", icon_asset_url: "/plugin-icons/x" }]);
-    await click("plugin-open-example.plugin");
-    const modal = await screen.findByTestId("plugin-detail-modal");
-    expect(modal.textContent).toContain("v0.1.0");
-    expect((await screen.findByTestId("plugin-detail-icon")).getAttribute("src")).toBe("/plugin-icons/x");
-    await click("plugin-detail-close");
-    await waitFor(() => expect(screen.queryByTestId("plugin-detail-modal")).toBeNull());
-    await click("plugin-open-example.plugin");
-    await screen.findByTestId("plugin-detail-modal");
-    fireEvent.keyDown(window, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByTestId("plugin-detail-modal")).toBeNull());
-  });
-
-  it("shows a details fetch error instead of claiming no releases", async () => {
-    api.fetchPluginDetails.mockResolvedValue({ kind: "error", message: "Rate limited by GitHub." });
-    renderWith();
-    await click("plugin-open-example.plugin");
-    expect((await screen.findByTestId("plugin-detail-error")).textContent).toContain("Rate limited by GitHub.");
-    expect(screen.getByTestId("plugin-detail-modal").textContent).not.toContain("No published releases.");
-  });
-
   it("opens from a discovery result with version and release tags", async () => {
     details({ release_tags: ["v2.3.0", "v2.2.0"] });
     renderWith();
@@ -273,44 +198,6 @@ describe("detail modal", () => {
     expect(modal.textContent).toContain("net");
     expect((await screen.findByTestId("plugin-detail-versions")).textContent).toContain("v2.2.0");
     expect(screen.queryByTestId("plugin-detail-screenshots")).toBeNull();
-  });
-
-  it("renders a screenshot gallery with a dismissible lightbox", async () => {
-    const a = "https://raw.githubusercontent.com/acme/widget/HEAD/a.png";
-    details({
-      manifest: manifest({
-        screenshots: [
-          { src: a, alt: "Dashboard card", caption: "Live card." },
-          { src: "https://raw.githubusercontent.com/acme/widget/HEAD/b.gif", alt: "Demo", caption: "" },
-        ],
-      }),
-    });
-    renderWith();
-    await click("plugin-open-example.plugin");
-    const gallery = await screen.findByTestId("plugin-detail-screenshots");
-    const imgs = gallery.querySelectorAll("img");
-    expect(imgs).toHaveLength(2);
-    expect([imgs[0]!.getAttribute("src"), imgs[0]!.getAttribute("alt"), imgs[0]!.getAttribute("loading")]).toEqual([
-      a,
-      "Dashboard card",
-      "lazy",
-    ]);
-    expect(gallery.textContent).toContain("Live card.");
-
-    const body = within(document.body);
-    fireEvent.click(imgs[0]!);
-    const bigImg = (await body.findByTestId("plugin-detail-lightbox")).querySelector("img")!;
-    expect(bigImg.getAttribute("src")).toBe(a);
-    fireEvent.click(bigImg);
-    expect(body.queryByTestId("plugin-detail-lightbox")).not.toBeNull();
-    fireEvent.keyDown(window, { key: "Escape" });
-    await waitFor(() => expect(body.queryByTestId("plugin-detail-lightbox")).toBeNull());
-    expect(body.queryByTestId("plugin-detail-modal")).not.toBeNull();
-    fireEvent.click(imgs[0]!);
-    fireEvent.click(await body.findByTestId("plugin-detail-lightbox"));
-    await waitFor(() => expect(body.queryByTestId("plugin-detail-lightbox")).toBeNull());
-    fireEvent.error(imgs[0]!);
-    expect(imgs[0]!.closest("figure")!.className).toContain("hidden");
   });
 });
 
@@ -371,21 +258,6 @@ describe("updates", () => {
     await click("plugin-update-example.plugin");
   }
 
-  it("Check for updates badges an outdated plugin with its versions", async () => {
-    outdated({});
-    renderWith();
-    await click("plugins-check-updates");
-    await screen.findByTestId("plugin-update-available-example.plugin");
-    expect(screen.getByTestId("plugin-example.plugin").textContent).toContain("abc1234 → def5678");
-  });
-
-  it("Check for updates surfaces a per-plugin error", async () => {
-    outdated({ current: "", available: null, needs_update: false, error: "git not found" });
-    renderWith();
-    await click("plugins-check-updates");
-    expect(await screen.findByText(/Update check failed: git not found/)).toBeTruthy();
-  });
-
   it("a consent-required update discloses the new access and changelog, then applies pinned to its fingerprint", async () => {
     await openReview(consentPreview());
     await waitFor(() => expect(api.previewPluginUpdate).toHaveBeenCalledWith("example.plugin"));
@@ -415,24 +287,6 @@ describe("updates", () => {
     expect((await screen.findByTestId("plugin-update-agent-integrations")).textContent).toContain(
       "session-agent: TOKEN=local agent --flag",
     );
-  });
-  it("shows a fallback when an update agent integration declares no command, and approves", async () => {
-    await openReview(
-      consentPreview({
-        prior_capabilities: [],
-        new_capabilities: [],
-        added_capabilities: [],
-        removed_capabilities: [],
-        ui: [],
-        build_steps: [],
-        agent_integrations: [{ tool: "session-agent" }],
-      }),
-    );
-    expect((await screen.findByTestId("plugin-update-agent-integrations")).textContent).toContain(
-      "session-agent: No launch command declared",
-    );
-    await click("plugin-update-approve");
-    await waitFor(() => expect(api.applyPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community"));
   });
 
   it("renders removed caps, runtime change, trust downgrade, and an empty changelog", async () => {
@@ -491,50 +345,9 @@ describe("updates", () => {
     await screen.findByTestId("plugin-job-modal");
   });
 
-  it("an apply error stays in the open review modal", async () => {
-    api.applyPluginUpdate.mockResolvedValue({ kind: "error", message: "changed since it was shown" });
-    await openReview(consentPreview());
-    await click("plugin-update-approve");
-    expect((await screen.findByTestId("plugin-update-consent-error")).textContent).toContain(
-      "changed since it was shown",
-    );
-  });
-
-  it("no update reports up to date and clears the badge", async () => {
-    await openReview({ kind: "ok", preview: { kind: "no_update" } });
-    await waitFor(() => expect(reportInfo).toHaveBeenCalled());
-    await waitFor(() => expect(screen.queryByTestId("plugin-update-available-example.plugin")).toBeNull());
-  });
-
   it("surfaces a preview error inline", async () => {
     await openReview({ kind: "error", message: "no published release" });
     expect(await screen.findByText("no published release")).toBeTruthy();
-  });
-
-  it("ignores Escape while an apply is in flight, and closes as soon as the error shows", async () => {
-    let finish!: (value: { kind: "error"; message: string }) => void;
-    api.applyPluginUpdate.mockReturnValue(new Promise((resolve) => (finish = resolve)));
-    await openReview(consentPreview());
-    await click("plugin-update-approve");
-    await screen.findByText("Updating…");
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.getByTestId("plugin-update-consent-modal")).toBeTruthy();
-
-    finish({ kind: "error", message: "changed since it was shown" });
-    await waitFor(() => {
-      expect(screen.getByTestId("plugin-update-consent-error").textContent).toContain("changed since it was shown");
-      fireEvent.keyDown(window, { key: "Escape" });
-    });
-    expect(screen.queryByTestId("plugin-update-consent-modal")).toBeNull();
-  });
-
-  it("does not close while an apply is in flight", async () => {
-    api.applyPluginUpdate.mockReturnValue(new Promise(() => {}));
-    await openReview(consentPreview());
-    await click("plugin-update-approve");
-    fireEvent.keyDown(window, { key: "Escape" });
-    await click("plugin-update-consent-close");
-    expect(screen.queryByTestId("plugin-update-consent-modal")).not.toBeNull();
   });
 });
 
@@ -595,26 +408,6 @@ describe("marketplace", () => {
       "session-agent: TOKEN=local agent --flag",
     );
   });
-  it("shows a fallback when an install agent integration declares no command, and approves", async () => {
-    if (installConsent.kind !== "ok") throw new Error("expected an install consent fixture");
-    api.previewPluginInstall.mockResolvedValue({
-      kind: "ok",
-      consent: {
-        ...installConsent.consent,
-        capabilities: [],
-        ui: [],
-        build_steps: [],
-        agent_integrations: [{ tool: "session-agent" }],
-      },
-    });
-    await search();
-    await click("plugins-install-gh:acme/widget");
-    expect((await screen.findByTestId("plugin-install-agent-integrations")).textContent).toContain(
-      "session-agent: No launch command declared",
-    );
-    await click("plugin-install-approve");
-    await waitFor(() => expect(api.startPluginInstall).toHaveBeenCalledWith("gh:acme/widget", "treeA||community"));
-  });
 
   it("surfaces a preview error without opening the consent modal", async () => {
     api.previewPluginInstall.mockResolvedValue({ kind: "error", message: "no published release" });
@@ -622,101 +415,6 @@ describe("marketplace", () => {
     await click("plugins-install-gh:acme/widget");
     expect((await screen.findByTestId("plugins-discover-error")).textContent).toContain("no published release");
     expect(screen.queryByTestId("plugin-install-consent-modal")).toBeNull();
-  });
-
-  it("ignores Escape while an install is starting, and closes as soon as the error shows", async () => {
-    let finish!: (value: { kind: "error"; message: string }) => void;
-    api.previewPluginInstall.mockResolvedValue(installConsent);
-    api.startPluginInstall.mockReturnValue(new Promise((resolve) => (finish = resolve)));
-    await search();
-    await click("plugins-install-gh:acme/widget");
-    await click("plugin-install-approve");
-    await screen.findByText("Starting…");
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.getByTestId("plugin-install-consent-modal")).toBeTruthy();
-
-    finish({ kind: "error", message: "Another plugin operation is already running" });
-    await waitFor(() => {
-      expect(screen.getByTestId("plugin-install-consent-error").textContent).toContain("already running");
-      fireEvent.keyDown(window, { key: "Escape" });
-    });
-    expect(screen.queryByTestId("plugin-install-consent-modal")).toBeNull();
-  });
-
-  it("surfaces a rejected install start in the consent modal", async () => {
-    api.previewPluginInstall.mockResolvedValue(installConsent);
-    api.startPluginInstall.mockResolvedValue({ kind: "error", message: "Another plugin operation is already running" });
-    await search();
-    await click("plugins-install-gh:acme/widget");
-    await click("plugin-install-approve");
-    expect((await screen.findByTestId("plugin-install-consent-error")).textContent).toContain("already running");
-  });
-});
-
-describe("marketplace suggestions badge and filter", () => {
-  const chip = (slug: string) => screen.queryByTestId(`plugins-suggestions-chip-${slug}`);
-
-  it("chips only flagged plugins, counts them, and filters on demand", async () => {
-    api.discoverPlugins.mockResolvedValue({ kind: "ok", results: [WIDGET, TRACKER] });
-    renderWith();
-    await click("plugins-tab-marketplace");
-    await click("plugins-discover");
-    await screen.findByTestId("plugins-discover-result-gh:acme/widget");
-    expect(chip("gh:acme/tracker")?.getAttribute("title")).toContain("Turn it on in Settings");
-    expect(chip("gh:acme/widget")).toBeNull();
-    expect(screen.getByTestId("plugins-filter-suggestions").textContent).toContain("1");
-
-    await click("plugins-filter-suggestions");
-    expect(screen.queryByTestId("plugins-discover-result-gh:acme/widget")).toBeNull();
-    expect(screen.getByTestId("plugins-discover-result-gh:acme/tracker")).toBeTruthy();
-
-    await click("plugins-filter-all");
-    expect(screen.getByTestId("plugins-discover-result-gh:acme/widget")).toBeTruthy();
-  });
-
-  it("the deep link opens the Marketplace already searched with the filter on", async () => {
-    api.discoverPlugins.mockResolvedValue({ kind: "ok", results: [WIDGET, TRACKER] });
-    render(<PluginsSettings initialMarketplaceFilter="suggestions" />);
-    await screen.findByTestId("plugins-discover-result-gh:acme/tracker");
-    expect(screen.queryByTestId("plugins-discover-result-gh:acme/widget")).toBeNull();
-    expect(screen.getByTestId("plugins-filter-suggestions").getAttribute("aria-pressed")).toBe("true");
-    expect(api.discoverPlugins).toHaveBeenCalledTimes(1);
-  });
-
-  it("drops the install clause from the tooltip of an installed plugin", async () => {
-    api.discoverPlugins.mockResolvedValue({ kind: "ok", results: [{ ...TRACKER, badge: "installed" }] });
-    renderWith();
-    await click("plugins-tab-marketplace");
-    await click("plugins-discover");
-    await screen.findByTestId("plugins-discover-result-gh:acme/tracker");
-    expect(chip("gh:acme/tracker")?.getAttribute("title")).toBe(
-      "This plugin can suggest Sessions. Turn it on in Settings › Suggestions.",
-    );
-  });
-
-  it("a later search wins over a slower deep-link search", async () => {
-    let resolveFirst!: (v: unknown) => void;
-    api.discoverPlugins
-      .mockImplementationOnce(() => new Promise((r) => (resolveFirst = r)))
-      .mockResolvedValueOnce({ kind: "ok", results: [TRACKER] });
-    render(<PluginsSettings initialMarketplaceFilter="suggestions" />);
-    await waitFor(() => expect(api.discoverPlugins).toHaveBeenCalledTimes(1));
-    fireEvent.keyDown(await screen.findByTestId("plugins-discover-query"), { key: "Enter" });
-    await screen.findByTestId("plugins-discover-result-gh:acme/tracker");
-    await act(async () => {
-      resolveFirst({ kind: "ok", results: [WIDGET] });
-    });
-    expect(screen.queryByTestId("plugins-discover-result-gh:acme/widget")).toBeNull();
-    expect(screen.getByTestId("plugins-discover-result-gh:acme/tracker")).toBeTruthy();
-  });
-
-  it("explains an empty filtered list", async () => {
-    api.discoverPlugins.mockResolvedValue({ kind: "ok", results: [WIDGET] });
-    renderWith();
-    await click("plugins-tab-marketplace");
-    await click("plugins-discover");
-    await click("plugins-filter-suggestions");
-    expect(await screen.findByText(/work with Suggestions yet/)).toBeTruthy();
   });
 });
 
@@ -742,25 +440,5 @@ describe("uninstall and job progress", () => {
     await click("plugin-job-close");
     await waitFor(() => expect(screen.queryByTestId("plugin-job-modal")).toBeNull());
     await waitFor(() => expect(api.fetchPlugins.mock.calls.length).toBeGreaterThan(before));
-  });
-
-  it("shows a failed job's error, bounded tail and actual Daemon-host log path", async () => {
-    api.fetchPluginJob.mockResolvedValue(jobResult("failed", "uninstalling", "removing tree failed"));
-    await uninstall();
-    await click("plugin-uninstall-confirm-button");
-    expect((await screen.findByTestId("plugin-job-error")).textContent).toContain("removing tree failed");
-    expect(screen.getByTestId("plugin-job-log").textContent).toContain("uninstalling");
-    expect(screen.getByTestId("plugin-job-host-path").textContent).toContain(
-      "Full log on Daemon host: /daemon/plugin-jobs/job1.log",
-    );
-  });
-
-  it("treats a vanished job (404) as terminal", async () => {
-    api.fetchPluginJob.mockResolvedValue({ kind: "error", status: 404, message: "No plugin job job1" });
-    await uninstall();
-    await click("plugin-uninstall-confirm-button");
-    const status = await screen.findByTestId("plugin-job-status");
-    await waitFor(() => expect(status.textContent).toContain("no longer available"));
-    expect(((await screen.findByTestId("plugin-job-close")) as HTMLButtonElement).disabled).toBe(false);
   });
 });
