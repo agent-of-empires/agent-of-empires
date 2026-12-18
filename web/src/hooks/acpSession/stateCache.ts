@@ -409,19 +409,22 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
   storedLabels.set(sessionId, labels);
 }
 
-/** Removes the labelled rows of Sessions not in `sessionIds`, such as one deleted from another browser or the CLI. */
-export function sweepOrphanLabelledRows(sessionIds: ReadonlySet<string>): void {
+/** Removes the stored state, queued prompts, delivery marks, labelled rows and Clear pauses of Sessions not in
+ *  `sessionIds`, such as one deleted from another browser or the CLI. A Session this page holds in memory is left alone:
+ *  the list the ids came from may predate it. */
+export function sweepOrphanAcpState(sessionIds: ReadonlySet<string>): void {
+  const gone = new Set<string>();
   try {
-    for (const key of keysWithPrefix(UNSENT_KEY_PREFIX)) {
+    for (const key of keysWithPrefix(STORAGE_KEY_PREFIX)) gone.add(key.slice(STORAGE_KEY_PREFIX.length));
+    for (const prefix of [PENDING_KEY_PREFIX, PENDING_DONE_KEY_PREFIX, UNSENT_KEY_PREFIX, QUEUE_CLEAR_PAUSE_KEY_PREFIX])
       // Row ids hold no colon; a Session id may.
-      const sessionId = key.slice(UNSENT_KEY_PREFIX.length, key.lastIndexOf(":"));
-      if (sessionIds.has(sessionId)) continue;
-      window.localStorage.removeItem(key);
-      storedLabels.delete(sessionId);
-    }
+      for (const key of keysWithPrefix(prefix)) gone.add(key.slice(prefix.length, key.lastIndexOf(":")));
   } catch {
-    // Storage unavailable.
+    return;
   }
+  for (const sessionId of gone)
+    if (!sessionIds.has(sessionId) && !stateCache.has(sessionId) && !pendingPersist.has(sessionId))
+      clearAcpCache(sessionId);
 }
 
 /** The state with its stored labelled rows back in the transcript, dropping any whose server row has landed. */
