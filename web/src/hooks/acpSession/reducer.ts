@@ -451,10 +451,15 @@ export function reducer(state: AcpState, action: Action): AcpState {
         optimisticRows = optimisticRows.concat(labelledPrompt(state, action, mark));
       return settleInflightPrompt({ ...state, optimisticRows }, action.id);
     }
-    case "unsent_prompt_restored":
-      return state.activity.some((r) => r.kind === "user_prompt" && r.id === action.id)
-        ? reducer(state, { ...action, kind: "mark_prompt_not_sent" })
-        : rollbackOptimisticPrompt(state, action.id);
+    case "unsent_prompt_restored": {
+      const marked = reducer(state, { ...action, kind: "mark_prompt_not_sent" });
+      if (state.activity.some((r) => r.kind === "user_prompt" && r.id === action.id)) return marked;
+      // ponytail: a carrier for a prompt the Daemon never published lingers until the labelled-rows cap or TTL.
+      return {
+        ...marked,
+        optimisticRows: marked.optimisticRows.map((r) => (r.id === action.id ? { ...r, restored: true } : r)),
+      };
+    }
     case "enqueue_prompt": {
       const alreadyQueued = state.queuedPrompts.some((q) => q.id === action.id);
       if (action.submissionId !== undefined) {

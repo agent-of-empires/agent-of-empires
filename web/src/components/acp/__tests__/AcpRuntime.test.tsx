@@ -427,6 +427,14 @@ describe("withOptimisticRows", () => {
     expect(out[0]).toMatchObject({ id: "hi", notSent: true, sendFailure: "Refused (403)" });
   });
 
+  it("never places a restored carrier as its own row, and labels its landed server row once", () => {
+    const carrier = { ...sent("hi", "hi", "notSent"), restored: true as const };
+    expect(withOptimisticRows([], [], [carrier])).toEqual([]);
+    const out = withOptimisticRows(history, history, [carrier]);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ id: "hi", notSent: true });
+  });
+
   it.each([
     [
       "a message still awaiting its answer goes last",

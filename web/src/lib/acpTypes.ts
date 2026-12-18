@@ -1042,6 +1042,8 @@ export interface ActivityRow {
   originSession?: string;
   /** A `user_prompt` row whose send failed while the composer held newer text: shown, never delivered. */
   notSent?: true;
+  /** On a Not sent row: its text was restored to the composer, so the row is shown only if a same-id server row lands. */
+  restored?: true;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;

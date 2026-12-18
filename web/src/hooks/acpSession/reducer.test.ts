@@ -274,9 +274,14 @@ describe("a labelled prompt whose row is gone", () => {
       [["p1", true]],
     ],
     [
-      "restoring the text leaves no row without a server row",
+      "restoring the text without a server row keeps a hidden carrier",
       sent({ kind: "unsent_prompt_restored", id: "p1", text: "lost" }),
-      [],
+      [["p1", true]],
+    ],
+    [
+      "a hidden carrier survives a later server row and a reset",
+      sent({ kind: "unsent_prompt_restored", id: "p1", text: "lost" }, land, { kind: "reset" }),
+      [["p1", true]],
     ],
     ["a reset keeps the carrier", sent(land, refuse, { kind: "reset" }), [["p1", true]]],
   ])("%s", (_label, state, want) => {
