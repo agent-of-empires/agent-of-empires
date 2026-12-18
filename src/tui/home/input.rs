@@ -4921,6 +4921,7 @@ impl HomeView {
                 Item::Suggested { .. } => {}
             }
         }
+        entries.extend(self.selected_session_source_commands());
 
         // Tool session entries, sorted by name for stable palette ordering
         // (matches the tool picker dialog's alphabetical order).
@@ -5015,6 +5016,14 @@ impl HomeView {
             PaletteAction::ToolSession(tool_name) => self.activate_tool(tool_name, false),
             PaletteAction::OpenLink(url) => {
                 self.open_link(&url);
+                None
+            }
+            PaletteAction::OpenPluginLink { plugin_id, url } => {
+                if self.source_link_is_current(&url, Some(&plugin_id)) {
+                    self.open_record_link(&url);
+                } else {
+                    self.flash_status("That link is no longer available");
+                }
                 None
             }
             PaletteAction::OpenWebDashboard => {
@@ -6043,7 +6052,15 @@ impl HomeView {
                 );
                 match &self.flat_items[idx] {
                     super::Item::Session { id, .. } => match self.get_instance(id) {
-                        Some(inst) => menu.with_mcp_access(id, inst.mcp_access),
+                        Some(inst) => {
+                            let links = self
+                                .session_source_links(inst)
+                                .into_iter()
+                                .map(|link| (link.menu_label(), link.url, link.plugin_id))
+                                .collect::<Vec<_>>();
+                            menu.with_mcp_access(id, inst.mcp_access)
+                                .with_source_links(links)
+                        }
                         None => menu,
                     },
                     _ => menu,
@@ -6110,6 +6127,13 @@ impl HomeView {
             .as_ref()
             .and_then(ContextMenuDialog::reach_target)
             .map(str::to_owned);
+        let source_link = match action {
+            ContextMenuAction::OpenSource(index) => menu.as_ref().and_then(|menu| {
+                menu.source_link(index)
+                    .map(|(url, plugin_id)| (url.to_owned(), plugin_id.map(str::to_owned)))
+            }),
+            _ => None,
+        };
         if let Some(target) = menu.as_ref().and_then(ContextMenuDialog::session_target) {
             let valid = target
                 .epoch
@@ -6195,6 +6219,19 @@ impl HomeView {
                 }
             }
             ContextMenuAction::Fork => self.open_fork_from_selection(),
+            ContextMenuAction::OpenSource(_) => {
+                if let Some((url, plugin_id)) = source_link {
+                    if self.source_link_is_current(&url, plugin_id.as_deref()) {
+                        if plugin_id.is_some() {
+                            self.open_record_link(&url);
+                        } else {
+                            self.open_link(&url);
+                        }
+                    } else {
+                        self.flash_status("That link is no longer available");
+                    }
+                }
+            }
             ContextMenuAction::SwitchView => self.prompt_switch_view_for_selected(),
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
             ContextMenuAction::AddProject => self.open_add_project_for_selected(),

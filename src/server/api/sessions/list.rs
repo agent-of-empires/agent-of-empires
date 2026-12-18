@@ -584,7 +584,7 @@ impl SessionFilter {
 struct ScopedSessions<'a> {
     rows: &'a [SessionResponse],
     filter: &'a SessionFilter,
-    /// The confined caller: other rows hide their pending request and links.
+    /// The confined caller: other rows hide their pending request, links and suggestion source.
     owner: Option<&'a str>,
 }
 
@@ -610,10 +610,15 @@ struct ScopedRow<'a> {
 impl serde::Serialize for ScopedRow<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let foreign = self.owner.is_some_and(|owner| owner != self.row.id);
-        if foreign && (self.row.access_request.is_some() || !self.row.mcp_links.is_empty()) {
+        if foreign
+            && (self.row.access_request.is_some()
+                || !self.row.mcp_links.is_empty()
+                || self.row.suggestion.is_some())
+        {
             let mut row = self.row.clone();
             row.access_request = None;
             row.mcp_links.clear();
+            row.suggestion = None;
             row.serialize(serializer)
         } else {
             self.row.serialize(serializer)
@@ -649,8 +654,8 @@ pub(crate) struct SessionsView {
 impl SessionsView {
     /// Drops everything in the envelope that describes sessions beyond the filtered rows: the
     /// workspace, repository and group orders and the trashed count cover every session. Rows
-    /// other than `caller`'s own hide their pending request and links, which name sessions and
-    /// search keywords the caller may not see.
+    /// other than `caller`'s own hide their pending request, links and suggestion source, which
+    /// name sessions, search keywords or records the caller may not see.
     pub(crate) fn confined(mut self, caller: String) -> Self {
         self.confined = true;
         self.owner = Some(caller);
@@ -1535,6 +1540,7 @@ mod workspace_ordering_tests {
             next_wakeup_reason: None,
             monitor_active: false,
             monitor_description: None,
+            suggestion: None,
             subagents: Vec::new(),
             subagents_total: 0,
             urgent: false,

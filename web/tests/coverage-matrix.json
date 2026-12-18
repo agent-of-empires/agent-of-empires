@@ -1371,6 +1371,29 @@
       "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303. The fallback page in use stays when the remembered page changes (another window's pick), through a Profile switch, until a navigation. An empty /api/suggestions answer moves focus from Suggestions to the fallback page's button. #6997. The page hierarchy, aliases, default section placement, Sleep fields, and Trash fields come from the generated TypeScript projection of the Rust layout also read by the TUI, preventing cross-interface navigation drift."
     },
     {
+      "id": "suggestions.associated-record-links",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/SuggestionsView.test.tsx",
+        "src/components/__tests__/DashboardSuggestions.test.tsx",
+        "src/components/plugin/__tests__/PluginSlots.test.tsx"
+      ],
+      "components": [
+        "web/src/components/sidebar/rowModel.ts",
+        "web/src/components/sidebar/RowBadges.tsx",
+        "web/src/components/sidebar/SessionRowMenu.tsx",
+        "web/src/components/sidebar/SessionActions.tsx",
+        "web/src/lib/pluginUi.ts",
+        "web/src/components/plugin/PluginSlots.tsx",
+        "web/src/components/SuggestionRow.tsx",
+        "web/src/components/DashboardSuggestions.tsx",
+        "web/src/components/SuggestionsView.tsx"
+      ],
+      "notes": "A Session links its provider chip and row menu to a suggestion's associated record, and offers links carried by its row-badge and row-column status entries in the row menu. Web row status badges and columns render safe hrefs as links without activating the row. Suggestion rows link their source reference to the item's source_url. Non-http(s) or disallowed values render no link."
+    },
+    {
       "id": "suggestions.review-and-start",
       "kind": "mocked-playwright",
       "risk": "medium",
