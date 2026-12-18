@@ -4,6 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tempfile::TempDir;
 
+pub(crate) fn backdate_mtime(path: &Path, age_secs: u64) {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(old))
+        .expect("backdate mtime");
+}
+
 pub(crate) fn lock_reporting_contention<'a, T>(
     lock: &'a std::sync::Mutex<T>,
     contended: impl FnOnce(),

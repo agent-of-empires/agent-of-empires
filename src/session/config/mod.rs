@@ -18,6 +18,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOAD_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_profile")]
@@ -4624,6 +4629,8 @@ impl Config {
     }
 
     pub(crate) fn load_via(read: ReadFile) -> Result<Self> {
+        #[cfg(test)]
+        LOAD_PARSES.with(|n| n.set(n.get() + 1));
         let table = Self::load_raw_table_via(read)?;
         let mut config: Config = table.try_into().map_err(|error: toml::de::Error| {
             let error = anyhow::Error::new(error);
@@ -6017,6 +6024,70 @@ mod tests {
             Some("1.0.0"),
             "state.toml external edit lost"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn config_load_memoizes_each_file_and_never_caches_errors() {
+        use crate::session::test_support::{backdate_mtime, isolate_app_dir};
+        type Read = fn(&Config) -> String;
+        let files: [(fn() -> Result<PathBuf>, &str, Read); 2] = [
+            (config_path, "default_profile", |c| {
+                c.default_profile.clone()
+            }),
+            (state_path, "last_seen_version", |c| {
+                c.app_state.last_seen_version.clone().unwrap_or_default()
+            }),
+        ];
+        let parses = || LOAD_PARSES.with(|n| n.get());
+        for (path, key, read) in files {
+            let _home = isolate_app_dir();
+            let put = |path: &Path, text: &str, age: u64| {
+                super::super::atomic_write(path, text.as_bytes()).unwrap();
+                if age > 0 {
+                    backdate_mtime(path, age);
+                }
+            };
+            put(&config_path().unwrap(), "default_profile = \"base\"\n", 60);
+            put(&state_path().unwrap(), "last_seen_version = \"base\"\n", 60);
+            let target = path().unwrap();
+            let put_value =
+                |value: &str, age: u64| put(&target, &format!("{key} = \"{value}\"\n"), age);
+
+            put_value("one", 61);
+            let before = parses();
+            for _ in 0..2 {
+                assert_eq!(read(&Config::load().unwrap()), "one", "{key}");
+            }
+            assert_eq!(parses() - before, 1, "{key}: unchanged files parse once");
+
+            put_value("two", 62);
+            assert_eq!(read(&Config::load().unwrap()), "two", "{key}: edit seen");
+
+            put(&target, &format!("{key} = [broken\n"), 63);
+            for _ in 0..2 {
+                assert!(Config::load().is_err(), "{key}: error is not cached");
+            }
+            put_value("one", 64);
+            assert_eq!(read(&Config::load().unwrap()), "one", "{key}: fix seen");
+
+            let before = parses();
+            put_value("two", 0);
+            for _ in 0..2 {
+                assert_eq!(read(&Config::load().unwrap()), "two", "{key}");
+            }
+            assert_eq!(
+                parses() - before,
+                2,
+                "{key}: a fresh file parses every call"
+            );
+            std::fs::write(&target, format!("{key} = \"one\"\n")).unwrap();
+            assert_eq!(
+                read(&Config::load().unwrap()),
+                "one",
+                "{key}: in-place edit"
+            );
+        }
     }
 
     /// Missing Web entries mean enabled. Refuse effective state changes atomically,
