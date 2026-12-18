@@ -536,7 +536,7 @@ struct RowOrder<'a> {
 /// Sort a slice of session references by `order.sort`, then lift every row of a pinned
 /// workspace with a stable pass, as the dashboard's `workspaceTriageTier` lifts its
 /// workspace rows. Lifted rows keep the sort's order among themselves.
-fn sort_sessions(sessions: &mut [&Instance], RowOrder { sort, pinned }: RowOrder) {
+fn sort_sessions(sessions: &mut [&Instance], RowOrder { sort, pinned, .. }: RowOrder) {
     match sort {
         // Rows never moved sit on top, newest first.
         SortOrder::Custom => sessions.sort_by_key(|i| i.custom_order_key()),
