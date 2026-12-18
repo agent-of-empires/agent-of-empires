@@ -161,7 +161,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     details.push(
       `sandbox mount: copies ~/${mount.host_dir} into the sandbox at /root/${mount.container_dir}${
         parts.length ? ` (${parts.join("; ")})` : ""
-      }`,
+      }; new stores are also seeded from the bundled ${displayAgentText(agent.tool)} defaults`,
     );
   }
   const acp = agent.acp;

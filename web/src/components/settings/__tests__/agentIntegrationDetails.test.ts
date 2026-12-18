@@ -111,8 +111,8 @@ describe("agentIntegrationDetails", () => {
       }),
     ).toEqual([
       "native replies: no",
-      "sandbox mount: copies ~/.agent into the sandbox at /root/.agent (refreshed each launch: hooks.json; seeded when absent: skills\\u{1b}; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json)",
-      "sandbox mount: copies ~/.bare into the sandbox at /root/.bare",
+      "sandbox mount: copies ~/.agent into the sandbox at /root/.agent (refreshed each launch: hooks.json; seeded when absent: skills\\u{1b}; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json); new stores are also seeded from the bundled agent defaults",
+      "sandbox mount: copies ~/.bare into the sandbox at /root/.bare; new stores are also seeded from the bundled agent defaults",
     ]);
   });
 
