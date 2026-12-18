@@ -598,16 +598,19 @@ describe("Not sent and Not confirmed rows", () => {
     expect(kept).toEqual(rows.slice(1).map((r) => r.id));
   });
 
-  it("sweeps a gone Session's keys of each kind, alone or together, and keeps a listed one's", async () => {
-    const kinds = ["acp-state", "acp-pending", "acp-pending-done", "acp-unsent", "acp-queue-clear"];
-    const key = (kind: string, id: string) =>
-      kind === "acp-state" ? `aoe:${kind}:v1:${id}` : `aoe:${kind}:v1:${id}:r1`;
+  it("sweeps a gone Session's keys of each kind, alone or together, and keeps a listed or newer one's", async () => {
+    const kinds = ["acp-state", "acp-scroll", "acp-pending", "acp-pending-done", "acp-unsent", "acp-queue-clear"];
+    const key = (kind: string, id: string) => `aoe:${kind}:v1:${id}${kinds.indexOf(kind) < 2 ? "" : ":r1"}`;
     const kept = kinds.map((k) => key(k, "sweep:kept"));
     // One gone Session per kind, so a sweep that finds Sessions through only some kinds leaves the others.
     const gone = [...kinds.map((k) => key(k, "sweep:all")), ...kinds.map((k) => key(k, `sweep:only-${k}`))];
     for (const k of [...kept, ...gone]) localStorage.setItem(k, "{}");
+    // Another tab's Session created after this page loaded, so possibly after the list: its queued prompt was saved since.
+    const newer = [key("acp-state", "sweep:newer"), key("acp-pending", "sweep:newer")];
+    localStorage.setItem(newer[0], "{}");
+    localStorage.setItem(newer[1], JSON.stringify({ savedAt: Date.now() }));
     (await reload()).sweepOrphanAcpState(new Set(["sweep:kept"]));
-    expect(kept.filter((k) => localStorage.getItem(k) === null)).toEqual([]);
+    expect([...kept, ...newer].filter((k) => localStorage.getItem(k) === null)).toEqual([]);
     expect(gone.filter((k) => localStorage.getItem(k) !== null)).toEqual([]);
   });
 
