@@ -2326,15 +2326,13 @@ fn stage_remove_worktrees_and_branches(
                 Ok(true) => {
                     if ws_info.cleanup_on_delete
                         && !root_cleanup_allowed
-                        && preserved_worktree_paths
-                            .iter()
-                            .any(|p| matches!(p.try_exists(), Ok(true)))
+                        && !preserved_worktree_paths.is_empty()
                     {
                         messages.push(kept_workspace_message(
                             &request.session_id,
                             ws_path,
                             format!(
-                                "Workspace directory kept: {} still holds a preserved worktree",
+                                "Workspace directory kept: {} was not removed",
                                 ws_path.display()
                             ),
                             errors.is_empty(),
