@@ -512,9 +512,8 @@ pub(crate) enum SendTurnError {
     /// (user-created, another plugin's, or a legacy row). Nothing was
     /// published; no side effects ran.
     NotOwner,
-    /// Pre-publish: the session's persisted explicit mode could not be
-    /// re-asserted before a plugin-delivered turn. The prompt is withheld
-    /// rather than run under an unconfirmed approval posture.
+    /// Pre-publish: the adapter did not confirm the session's persisted
+    /// explicit mode before a plugin-delivered turn, so the prompt is withheld.
     ModeApplication(crate::acp::supervisor::SupervisorError),
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
@@ -1536,7 +1535,7 @@ impl SessionService {
             SessionCaller::Plugin { .. } | SessionCaller::PluginMessage { .. }
         ) {
             if let Some(mode_id) = &acp_mode_id {
-                if let Err(e) = self.acp_supervisor.set_mode(id, mode_id).await {
+                if let Err(e) = self.acp_supervisor.set_mode_confirmed(id, mode_id).await {
                     return Err(SendTurnError::ModeApplication(e));
                 }
             }
