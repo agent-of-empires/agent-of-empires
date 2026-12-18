@@ -62,13 +62,15 @@ export type Action =
   | { kind: "rollback_optimistic_prompt"; id: string }
   /** The text of a refused send went back to the composer: its row stays as a Not sent carrier, hidden until a same-id server row lands. */
   | { kind: "unsent_prompt_restored"; id: string; text: string; attachments?: AcpAttachment[]; reason?: string }
-  /** Carries the send and why it failed, so a row its view's cache lost meanwhile comes back labelled. */
+  /** Carries the send and why it failed, so a row its view's cache lost meanwhile comes back labelled.
+   *  `message` is raised as the strip's error when no label is left to say why (the server row landed). */
   | {
       kind: "mark_prompt_not_sent" | "mark_prompt_unconfirmed";
       id: string;
       text: string;
       attachments?: AcpAttachment[];
       reason?: string;
+      message?: string;
     }
   /** A send refused before it had a row (a failed wake, an archived Session): kept as a Not sent row, never sent. */
   | { kind: "keep_not_sent_prompt"; id: string; text: string; attachments?: AcpAttachment[]; reason?: string }
@@ -448,6 +450,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
     case "mark_prompt_unconfirmed": {
       const mark = action.kind === "mark_prompt_not_sent" ? { notSent: true as const } : { unconfirmed: true as const };
       let optimisticRows = state.optimisticRows;
+      let interactionError = state.interactionError;
       if (optimisticRows.some((r) => r.id === action.id))
         optimisticRows = optimisticRows.map((r) =>
           r.id === action.id ? { ...r, ...mark, ...(action.reason ? { sendFailure: action.reason } : {}) } : r,
@@ -461,7 +464,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
         )
       )
         optimisticRows = optimisticRows.concat(labelledPrompt(state, action, mark));
-      return settleInflightPrompt({ ...state, optimisticRows }, action.id);
+      else if (action.message) interactionError = { message: action.message, target: undefined };
+      return settleInflightPrompt({ ...state, optimisticRows, interactionError }, action.id);
     }
     case "unsent_prompt_restored": {
       const marked = reducer(state, { ...action, kind: "mark_prompt_not_sent" });

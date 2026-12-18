@@ -880,7 +880,6 @@ export function useAcpSession(
           }
           if (body.outcome === "delivery_unknown") {
             const message = "The Daemon could not confirm delivery of this prompt.";
-            dispatchQueueAction(sessionId, { kind: "error", message });
             refreshQueue();
             return { kind: "unconfirmed", message, reason: "The Daemon could not confirm delivery" };
           }
@@ -951,6 +950,7 @@ export function useAcpSession(
             text: sent,
             attachments: attachmentPreviews(attachments),
             reason: result.reason,
+            message: result.message ?? undefined,
           });
           outcome = { kind: "uncertain", rowId: promptId, message: result.message };
           return;
@@ -1243,6 +1243,7 @@ export function useAcpSession(
         // The daemon keeps the row until it accepts the send.
         if (result.kind === "unconfirmed") {
           dispatchQueueAction(sid, { kind: "rollback_optimistic_prompt", id: prompt.id });
+          dispatchQueueAction(sid, { kind: "error", message: result.message });
         } else if (result.kind === "queued") {
           showServerQueued(sid, result.queuedId, prompt.text, prompt.attachments, result.submissionId);
         } else if (
