@@ -471,16 +471,8 @@ impl DeclaredAgent {
     /// included, so the sandbox context has to be checked here: a host-only
     /// declaration writes nothing into a container.
     pub(crate) fn publishes_sandbox_sidecar(&self) -> bool {
-        self.with_definition(|definition| {
-            definition
-                .session_support
-                .and_then(|support| support.capture)
-                .is_some_and(|capture| {
-                    capture.backend == crate::agents::SessionCaptureBackend::ExtensionSidecar
-                        && capture.sandbox == crate::agents::SessionCaptureContext::PaneScoped
-                })
-        })
-        .unwrap_or(false)
+        self.with_definition(|definition| definition.publishes_sandbox_sidecar())
+            .unwrap_or(false)
     }
 
     /// Whether this declaration's provider writes into the session's hook
@@ -488,9 +480,8 @@ impl DeclaredAgent {
     /// publishes the conversation id from a sandbox. A launch-only declaration
     /// does none of these.
     pub(crate) fn writes_session_hook_dir(&self) -> bool {
-        self.reports_status()
-            || self.contribution().hooks.is_some()
-            || self.publishes_sandbox_sidecar()
+        self.with_definition(|definition| definition.mounts_hook_dir)
+            .unwrap_or(false)
     }
 
     pub(crate) fn same_identity(&self, other: &Self) -> bool {
@@ -518,12 +509,10 @@ impl DeclaredAgent {
     ) -> Option<R> {
         let entry = self.contribution();
         let data = super::agent_definition::DefinitionData::new(entry);
-        let status = self.registry.all()[self.plugin_index]
-            .manifest
-            .capabilities
-            .iter()
-            .any(|capability| capability.as_str() == "session.integration");
+        let status = self.reports_status();
         let mut definition = data.definition(entry, status)?;
+        definition.mounts_hook_dir =
+            status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
         // A manifest declares no fork mechanism, so a declaration that takes
         // over a bundled tool keeps that fallback's: without it AoE reads a
         // `--fork` launch as one that honours a reserved child id, and adopts a
@@ -750,6 +739,25 @@ fn quoted(value: &str) -> String {
     )
 }
 
+/// The quoted `launch.env` map, or `None` when it is empty. The value is quoted
+/// as well as escaped: unquoted, one entry whose value holds `, KEY=` reads as
+/// two, and the approval prompt is the only place the user sees what they approve.
+pub fn launch_env_line(
+    launch: &aoe_plugin_api::agent_integration::AgentLaunchDeclaration,
+) -> Option<String> {
+    (!launch.env.is_empty()).then(|| {
+        format!(
+            "  launch environment: {}",
+            launch
+                .env
+                .iter()
+                .map(|(key, value)| format!("{}={value:?}", display_command(key)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
     let mut lines = vec![format!(
@@ -852,20 +860,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                     .join(", ")
             ));
         }
-        if !launch.env.is_empty() {
-            // The value is quoted as well as escaped: unquoted, one entry whose
-            // value holds `, KEY=` reads as two, and this prompt is the only
-            // place the user sees what they are approving.
-            lines.push(format!(
-                "  launch environment: {}",
-                launch
-                    .env
-                    .iter()
-                    .map(|(key, value)| format!("{}={value:?}", display_command(key)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
+        lines.extend(launch_env_line(launch));
         if let Some(resume) = &launch.resume {
             let resume = match resume {
                 AgentResumeDeclaration::Flag { flag } => format!("flag {}", display_command(flag)),
@@ -4093,7 +4088,7 @@ api_version = 36
         assert!(lines.contains("\\u{202e}") && lines.contains("\\u{1b}"));
     }
 
-    /// #6062 applies `launch.env` at launch, so the prompt has to show that map.
+    /// A launch applies `launch.env`, so the prompt has to show that map.
     #[test]
     fn consent_lines_disclose_the_launch_environment() {
         use aoe_plugin_api::agent_integration::AgentLaunchDeclaration;

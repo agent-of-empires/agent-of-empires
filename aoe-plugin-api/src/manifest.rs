@@ -947,6 +947,17 @@ fn validate_config_dir_var(
              launch.container_env key whose value is a normalized absolute directory"
         ),
     );
+    check(
+        !integration
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.env.contains_key(var)),
+        format!(
+            "agent_integrations[{i}].{table}.config_dir_env_var must not also be a launch.env \
+             key; launch.env would move the directory the host writes hooks, trust and \
+             extension files under"
+        ),
+    );
 }
 
 fn profile_list_ok(values: &[String], text_ok: impl Fn(&str) -> bool) -> bool {
@@ -1582,6 +1593,7 @@ fn validate_acp_declaration(
 fn validate_agent_extension(
     i: usize,
     extension: &crate::agent_integration::AgentExtensionDeclaration,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
     check: &mut impl FnMut(bool, String),
 ) {
     use crate::agent_integration::{AGENT_EXTENSION_FILES_MAX, AGENT_EXTENSION_PATH_MAX};
@@ -1597,6 +1609,15 @@ fn validate_agent_extension(
             declaration_config_dir_var_ok(var),
             format!(
                 "agent_integrations[{i}].extension.config_dir_env_var must be an environment variable name that relocates a directory"
+            ),
+        );
+        check(
+            !integration
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.env.contains_key(var)),
+            format!(
+                "agent_integrations[{i}].extension.config_dir_env_var must not also be a launch.env key"
             ),
         );
     }
@@ -1696,7 +1717,7 @@ fn validate_agent_declaration(
         validate_agent_trust(i, trust, integration, check);
     }
     if let Some(extension) = &integration.extension {
-        validate_agent_extension(i, extension, check);
+        validate_agent_extension(i, extension, integration, check);
     }
     if integration.hooks.is_some() && integration.trust.is_some() {
         check(
@@ -2538,8 +2559,8 @@ impl PluginManifest {
                 .is_some_and(|launch| !launch.env.is_empty())
             {
                 check(
-                    self.api_version >= 40,
-                    format!("agent_integrations[{i}].launch.env requires api_version >= 40"),
+                    self.api_version >= 54,
+                    format!("agent_integrations[{i}].launch.env requires api_version >= 54"),
                 );
             }
             check(
