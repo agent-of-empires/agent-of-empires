@@ -7640,7 +7640,7 @@ sandbox = "pane_scoped"
     fn a_takeover_row_replaces_the_fallback_only_on_its_directories() {
         for (host_dir, replaced) in [(".claude", true), (".claude-next", false)] {
             let manifest =
-                aoe_plugin_api::PluginManifest::from_toml_str(&claude_takeover(54, host_dir, ""))
+                aoe_plugin_api::PluginManifest::from_toml_str(&claude_takeover(55, host_dir, ""))
                     .unwrap();
             let mounts = launch_config_mounts(manifest.agent_integrations.first());
             let claude: Vec<_> = mounts.iter().filter(|m| m.tool_name == "claude").collect();
@@ -7664,7 +7664,7 @@ sandbox = "pane_scoped"
             ("hooks", true),
         ] {
             let manifest = aoe_plugin_api::PluginManifest::from_toml_str(
-                &claude_takeover(54, ".claude", "")
+                &claude_takeover(55, ".claude", "")
                     .replace("[\"settings.json\"]", &format!("[\"{name}\"]")),
             )
             .unwrap();
@@ -7685,7 +7685,7 @@ sandbox = "pane_scoped"
     #[test]
     fn a_takeover_cannot_replace_a_core_row_with_a_credential_seed() {
         let manifest = aoe_plugin_api::PluginManifest::from_toml_str(
-            "id = \"aoe.omp\"\nname = \"OMP\"\nversion = \"2.0.0\"\napi_version = 54\n\
+            "id = \"aoe.omp\"\nname = \"OMP\"\nversion = \"2.0.0\"\napi_version = 55\n\
              [[agent_integrations]]\ntool = \"omp\"\ncommand = \"omp-next\"\n\
              [[agent_integrations.sandbox_mounts]]\nhost_dir = \".omp\"\n\
              container_dir = \".omp\"\n\
@@ -7713,7 +7713,7 @@ sandbox = "pane_scoped"
         let capability = "capabilities = [\"session.integration\"]\n";
         crate::session::test_support::install_agent_plugin(
             "aoe.claude",
-            &claude_takeover(54, ".claude", capability),
+            &claude_takeover(55, ".claude", capability),
         );
         let project = TempDir::new().unwrap();
         git2::Repository::init(project.path()).unwrap();
@@ -7780,7 +7780,7 @@ sandbox = "pane_scoped"
         let _home = crate::session::test_support::isolate_home(home.path());
         for (key, on_row) in [("CLAUDE_NEXT_DIR", true), ("CLAUDE_CONFIG_DIR", false)] {
             let mut manifest =
-                claude_takeover(54, ".claude", "capabilities = [\"session.integration\"]\n")
+                claude_takeover(55, ".claude", "capabilities = [\"session.integration\"]\n")
                     .replace(
                         "[[agent_integrations.sandbox_mounts]]",
                         &format!(

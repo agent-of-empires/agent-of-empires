@@ -1920,14 +1920,14 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
         env,
     );
     assert_eq!(
-        parse(54, &valid).agent_integrations[0].sandbox_mounts[0]
+        parse(55, &valid).agent_integrations[0].sandbox_mounts[0]
             .copy_files
             .len(),
         2
     );
-    assert!(invalid(52, &valid)
+    assert!(invalid(54, &valid)
         .iter()
-        .any(|m| m.contains("sandbox_mounts requires api_version >= 54")));
+        .any(|m| m.contains("sandbox_mounts requires api_version >= 55")));
 
     for (bad, want) in [
         ("copy_files = [\"../a\"]\n", "copy_files entry"),
@@ -1974,7 +1974,7 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
         } else {
             body(bad, env)
         };
-        let errors = invalid(54, &manifest);
+        let errors = invalid(55, &manifest);
         assert!(
             errors.iter().any(|error| error.contains(want)),
             "{bad}: {errors:?}"
