@@ -1305,7 +1305,7 @@ and `null` before. It has:
   Daemon's `daemon_build_version` and `daemon_schema_version`.
 - `restarting`, true while a restart runs.
 - `restart_failure`, the exit status of the last restart that refused, or
-  `null`. The Daemon log has its reason.
+  `null`. The log file has its reason unless `[logging].output` is `"stdout"`.
 - `can_restart`, which is false on a read-only Daemon, on one aoe did not start,
   while a restart runs, and once the reported binary is gone or changed on disk.
   A Client offers the restart only when `can_restart` is true.
