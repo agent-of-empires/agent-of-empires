@@ -2621,7 +2621,8 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
             Ok(())
         })
         .unwrap();
-    let caller = session_in("caller", "work", None);
+    let mut caller = session_in("caller", "seeded-group/inner", None);
+    caller.source_profile = "default".into();
     let mut child = session_in("child", "work", Some(&caller.id));
     child.idempotency_key = Some("own-key".into());
     child.suggestion = Some(aoe_daemon_client::SuggestionOrigin {
@@ -2674,6 +2675,12 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     assert!(names.contains(&"whoami".to_string()), "{names:?}");
     assert!(names.contains(&"create_session".to_string()), "{names:?}");
     assert!(!names.contains(&"suggest_session".to_string()), "{names:?}");
+
+    // Only the Group hides the caller, so both tools have to look it up.
+    let who = call("whoami", json!({})).await;
+    let who = &who["structuredContent"]["session"];
+    assert_eq!(who["hidden"], json!(true), "{who}");
+    assert_eq!(who["hidden_group"], json!("seeded-group"), "{who}");
 
     let listed = call("list_sessions", json!({})).await;
     let ids: Vec<String> = listed["structuredContent"]["sessions"]

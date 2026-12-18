@@ -841,11 +841,7 @@ pub fn append_hidden_section(
     collapsed: bool,
     sort: SortOrder,
 ) {
-    let roots: Vec<(Option<&str>, &Group)> = trees
-        .iter()
-        .flat_map(|(profile, tree)| tree.hidden_roots().into_iter().map(move |g| (*profile, g)))
-        .collect();
-    if hidden.is_empty() && roots.is_empty() {
+    if hidden.is_empty() && trees.iter().all(|(_, t)| t.hidden_roots().is_empty()) {
         return;
     }
     items.push(Item::Group {
@@ -866,17 +862,21 @@ pub fn append_hidden_section(
         pinned: &pinned,
         hidden_section: true,
     };
-    let of_profile = |profile: Option<&str>| -> Vec<Instance> {
-        hidden
-            .iter()
-            .filter(|i| profile.is_none_or(|p| i.source_profile == p))
-            .cloned()
-            .collect()
-    };
-    let mut roots: Vec<_> = roots
-        .into_iter()
-        .map(|(profile, group)| (profile, group, of_profile(profile)))
+    let members: Vec<Vec<Instance>> = trees
+        .iter()
+        .map(|(profile, _)| {
+            let own = |i: &&Instance| profile.is_none_or(|p| i.source_profile == p);
+            hidden.iter().filter(own).cloned().collect()
+        })
         .collect();
+    let mut roots: Vec<(Option<&str>, &Group, &[Instance])> = Vec::new();
+    for ((profile, tree), members) in trees.iter().zip(&members) {
+        roots.extend(
+            tree.hidden_roots()
+                .into_iter()
+                .map(|g| (*profile, g, &members[..])),
+        );
+    }
     sort_groups(
         &mut roots,
         sort,
@@ -884,7 +884,7 @@ pub fn append_hidden_section(
         |(_, g, members)| header_time(&g.path, members, sort),
     );
     for (profile, root, members) in roots {
-        flatten_group(root, &members, &members, items, 1, order, profile);
+        flatten_group(root, members, members, items, 1, order, profile);
     }
     let by_group = |i: &Instance| {
         trees
