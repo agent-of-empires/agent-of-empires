@@ -14846,9 +14846,17 @@ async fn trash_with_superseded_commit_and_failed_undo_repoints_the_live_row() ->
                 .unwrap();
         }),
     ));
-    let response = trash_session(State(state.clone()), Path(id.clone()), None)
-        .await
-        .into_response();
+    let response = trash_session(
+        State(state.clone()),
+        Path(id.clone()),
+        Some(Json(TrashSessionBody {
+            kill_pane: false,
+            expected_generation: None,
+            expected_profile: None,
+        })),
+    )
+    .await
+    .into_response();
     let response = assert_response_status(response, StatusCode::CONFLICT, "superseded trash").await;
     assert_eq!(
         response.headers()[crate::daemon::ERROR_CODE_HEADER],
