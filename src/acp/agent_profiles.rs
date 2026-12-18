@@ -48,35 +48,12 @@ pub struct Execution {
     pub yolo_mode_id: Option<String>,
     /// May fall back to Claude's mode taxonomy when the agent advertises no modes.
     pub legacy_mode_fallback: bool,
-    /// The mode the launching plugin starts a session in when none is requested. Not sent to
-    /// clients.
-    pub initial_mode: Option<String>,
     /// The worker was launched through the agent's own valid `agent_acp_cmd`. Not sent to
     /// clients; it decides whether `live_execution` reads the configured reset alias.
     pub own_command: bool,
 }
 
 impl Execution {
-    /// The mode a session starts or resets in: the explicit one, else the YOLO mode for a YOLO
-    /// session, else the plugin's initial mode.
-    pub(crate) fn startup_mode<'a>(
-        &'a self,
-        explicit: Option<&'a str>,
-        yolo_mode: bool,
-    ) -> Option<&'a str> {
-        explicit
-            .or_else(|| yolo_mode.then_some(self.yolo_mode_id.as_deref()).flatten())
-            .or(self.initial_mode.as_deref())
-    }
-
-    /// True when [`Self::startup_mode`] falls through to `initial_mode`: admission trusted it, so
-    /// a failure to apply it must not leave the session in the adapter's own mode.
-    pub(crate) fn startup_mode_is_initial(&self, explicit: Option<&str>, yolo_mode: bool) -> bool {
-        self.initial_mode.is_some()
-            && explicit.is_none()
-            && !(yolo_mode && self.yolo_mode_id.is_some())
-    }
-
     /// True when `text` matches any clear-conversation alias, tolerating surrounding whitespace
     /// and a trailing argument cluster.
     pub fn is_clear_command(&self, text: &str) -> bool {
@@ -772,7 +749,6 @@ pub(crate) fn resolve_session(
         }
     }
     execution.own_command = session.runs_own_acp_cmd(agent);
-    execution.initial_mode = row.and_then(|row| row.initial_mode.clone());
     SessionProfile {
         profile,
         execution,
@@ -859,29 +835,6 @@ mod tests {
     fn client(key: &str, session: &crate::session::config::SessionConfig) -> Arc<AgentProfile> {
         let agents = crate::acp::AgentRegistry::with_snapshot(&empty_registry());
         client_profile(empty_registry(), &agents, key, session)
-    }
-
-    #[test]
-    fn startup_mode_prefers_explicit_then_yolo_then_initial() {
-        let execution = Execution {
-            yolo_mode_id: Some("yolo".into()),
-            initial_mode: Some("init".into()),
-            ..Default::default()
-        };
-        let bare = Execution::default();
-        for (exec, explicit, yolo, want) in [
-            (&execution, Some("x"), true, Some("x")),
-            (&execution, None, true, Some("yolo")),
-            (&execution, None, false, Some("init")),
-            (&bare, None, true, None),
-        ] {
-            assert_eq!(exec.startup_mode(explicit, yolo), want);
-        }
-        // Only the `initial_mode` arm is one admission relied on.
-        assert!(execution.startup_mode_is_initial(None, false));
-        assert!(!execution.startup_mode_is_initial(None, true));
-        assert!(!execution.startup_mode_is_initial(Some("x"), false));
-        assert!(!bare.startup_mode_is_initial(None, false));
     }
 
     #[test]
