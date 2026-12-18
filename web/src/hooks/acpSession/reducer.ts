@@ -174,6 +174,13 @@ function settleInflightPrompt(state: AcpState, id: string): AcpState {
   };
 }
 
+// A dropped Not confirmed row's receipt message, unless a queue row explains the outcome.
+function receiptError(state: AcpState, o: ActivityRow): AcpState["interactionError"] {
+  return o.unconfirmedMessage && !state.queuedPrompts.some((q) => q.id === o.id)
+    ? { message: o.unconfirmedMessage, target: undefined }
+    : state.interactionError;
+}
+
 /**
  * Drop overlay rows whose same-id server row has landed in `activity`. A Not sent row stays, since the render labels
  * that row; a hidden restored carrier becomes an ordinary stored one. A dropped Not confirmed row that carries a
@@ -196,8 +203,7 @@ function pruneOptimisticRows(state: AcpState): AcpState {
       } else kept.push(o);
     } else {
       changed = true;
-      if (o.unconfirmedMessage && !state.queuedPrompts.some((q) => q.id === o.id))
-        interactionError = { message: o.unconfirmedMessage, target: undefined };
+      interactionError = receiptError(state, o);
     }
   }
   return changed ? { ...state, optimisticRows: kept, interactionError } : state;
@@ -238,7 +244,12 @@ function retireQueuedOptimistics(state: AcpState, serverIds: ReadonlySet<string>
   const queued = state.inflightPromptIds
     .concat(state.optimisticRows.filter((r) => !r.notSent).map((r) => r.id))
     .filter((id) => serverIds.has(id));
-  return queued.reduce(rollbackOptimisticPrompt, state);
+  // Merged ids never reach pruneOptimisticRows, so a retired Not confirmed row raises its message here.
+  const interactionError = state.optimisticRows
+    .filter((r) => r.unconfirmed && queued.includes(r.id))
+    .reduce((e, r) => (e === state.interactionError ? receiptError(state, r) : e), state.interactionError);
+  const next = queued.reduce(rollbackOptimisticPrompt, state);
+  return interactionError === state.interactionError ? next : { ...next, interactionError };
 }
 
 // Keeps local attachment bytes for rows queued here, builds metadata-only views for the rest,

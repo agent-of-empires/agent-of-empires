@@ -274,8 +274,11 @@ describe("a labelled prompt whose row is gone", () => {
     expect(carriers(state)).toEqual(want);
   });
 
-  it("raises the receipt message of an unconfirmed row once its server row lands", () => {
-    const next = sent({ kind: "mark_prompt_unconfirmed", id: "p1", text: "lost", message: "Not confirmed" }, land);
+  it.each([
+    ["its own id", land],
+    ["a merged id", { kind: "transcript_append", row: row("m1", { mergedPromptIds: ["p1"] }) } as Action],
+  ])("raises the receipt message of an unconfirmed row once its server row lands under %s", (_label, landing) => {
+    const next = sent({ kind: "mark_prompt_unconfirmed", id: "p1", text: "lost", message: "Not confirmed" }, landing);
     expect(next.optimisticRows).toEqual([]);
     expect(next.interactionError).toEqual({ message: "Not confirmed", target: undefined });
   });
