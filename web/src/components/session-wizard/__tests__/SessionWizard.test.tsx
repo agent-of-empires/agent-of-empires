@@ -858,10 +858,11 @@ describe("SessionWizard served-profile authority", () => {
   ])("follows a served Profile that changes under the open form, %s choice", async (_, chosen) => {
     vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
     vi.mocked(fetchSettings).mockImplementation(async (profile) => settings(profile!));
-    const view = (served?: string) => (
+    const view = (served?: string, check?: "checking" | "failed") => (
       <SessionWizard
         onOpenSettingsTab={onOpenSettingsTab}
         servedProfile={served}
+        servedProfileCheck={check}
         onClose={vi.fn()}
         onCreated={vi.fn()}
         onOpenCreating={onOpenCreating}
@@ -871,6 +872,13 @@ describe("SessionWizard served-profile authority", () => {
     const { rerender } = render(view("Alpha"));
     await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("Alpha"));
     if (chosen) await chooseProfile(chosen);
+    const launchButton = () => screen.getByText(/Launch session/).closest("button")!;
+    await waitFor(() => expect(launchButton().disabled).toBe(false));
+    // Until /api/about confirms the Profile after a Daemon change, an implicit create could go to another one.
+    rerender(view("Alpha", "checking"));
+    expect(launchButton().disabled).toBe(!chosen);
+    rerender(view("Alpha", "failed"));
+    expect(screen.queryByText(/The server profile could not be loaded/) !== null).toBe(!chosen);
     // The Daemon restarted serving Beta, and App learned it from /api/about.
     rerender(view("Beta"));
     const shown = chosen || "Server default (Beta)";
@@ -883,10 +891,11 @@ describe("SessionWizard served-profile authority", () => {
 
   // What Alpha left on the form must not reach a create that says Beta.
   it.each([
-    ["drops a default Agent Beta's list does not offer", { default_tool: "opencode" }, { tool: "claude" }],
-    ["clears Alpha's project override when Beta has none", {}, { worktree_enabled: true }],
-    ["holds Launch when Beta's defaults fail to load", null, null],
-  ])("after the served Profile changes from Alpha to Beta, %s", async (_, beta, sent) => {
+    ["drops a default Agent Beta's list does not offer", { default_tool: "opencode" }, { tool: "claude" }, false],
+    ["clears Alpha's project override when Beta has none", {}, { worktree_enabled: true }, false],
+    ["clears it when Beta comes before Alpha's defaults", {}, { worktree_enabled: true }, true],
+    ["holds Launch when Beta's defaults fail to load, also on retry", null, null, false],
+  ])("after the served Profile changes from Alpha to Beta, %s", async (_, beta, sent, alphaPending) => {
     let served = "Alpha";
     vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
     // An implicit form asks for the served Profile's agents without naming it.
@@ -894,7 +903,7 @@ describe("SessionWizard served-profile authority", () => {
       served === "Alpha" ? [agent("claude"), agent("opencode")] : [agent("claude")],
     );
     vi.mocked(fetchSettings).mockImplementation(async (p) => {
-      if (p === "Alpha") return settings(p) as never;
+      if (p === "Alpha") return alphaPending ? new Promise<never>(() => {}) : (settings(p) as never);
       return beta && ({ ...settings(p!), session: { ...settings(p!).session, ...beta } } as never);
     });
     vi.mocked(fetchProjects).mockImplementation(async ({ profile }) =>
@@ -915,11 +924,18 @@ describe("SessionWizard served-profile authority", () => {
     );
     const { rerender } = render(view());
     const launchButton = () => screen.getByText(/Launch session/).closest("button")!;
-    await waitFor(() => expect(launchButton().disabled).toBe(false));
+    if (alphaPending) {
+      // Alpha's project override is seeded while its defaults are still loading.
+      await waitFor(() => expect(fetchProjects).toHaveBeenCalledWith(expect.objectContaining({ profile: "Alpha" })));
+      await act(async () => {});
+    } else await waitFor(() => expect(launchButton().disabled).toBe(false));
     served = "Beta";
     rerender(view());
     if (!sent) {
-      await screen.findByText("Could not load the defaults for profile Beta. Choose a Profile to retry.");
+      const failure = "Could not load the defaults for profile Beta. Choose a Profile to retry.";
+      await screen.findByText(failure);
+      await chooseProfile("");
+      await screen.findByText(failure);
       expect(launchButton().disabled).toBe(true);
       return;
     }

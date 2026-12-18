@@ -343,6 +343,8 @@ interface Props {
   prefill?: WizardPrefill;
   /** Authority for implicit reads; the machine default is not the served profile. */
   servedProfile?: string;
+  /** Set while a Daemon change leaves `servedProfile` unconfirmed: an implicit create could go to another one. */
+  servedProfileCheck?: "checking" | "failed";
   onRetryServedProfile?: () => Promise<void>;
   /** CityHall client mode: only a title is asked; the server derives the rest. */
   nameOnly?: boolean;
@@ -434,6 +436,7 @@ export function SessionWizard({
   restore,
   prefill: openedWith,
   servedProfile,
+  servedProfileCheck,
   onRetryServedProfile,
   nameOnly = false,
   canFixStructuredView = false,
@@ -584,6 +587,8 @@ export function SessionWizard({
   const [defaultsFailed, setDefaultsFailed] = useState<string | null>(null);
   const defaultsReady = defaultsProfile !== null && defaultsProfile === (state.data.profile || servedProfile);
   const defaultsGeneration = useRef(0);
+  // The served Profile whose project overrides the load seeded, which can change before its defaults arrive.
+  const seededFor = useRef<string | null>(null);
   const selectedProfile = useRef<string | null>(null);
   const resetImplicitDefaults = useRef(false);
   const profileSwitchRef = useRef(0);
@@ -731,6 +736,7 @@ export function SessionWizard({
     const initialResolution = resolutionRef.current;
     const resetDefaults = resetImplicitDefaults.current;
     const replacing = defaultsProfile !== null;
+    const reseeding = replacing || (seededFor.current !== null && seededFor.current !== effectiveProfile);
     let loaded = false;
     const projectSeed =
       initialPath && !restore && !state.data.scratch && !state.data.importAcpSessionId
@@ -753,12 +759,13 @@ export function SessionWizard({
               overrides?.worktree_enabled !== undefined ||
               overrides?.sandbox_enabled !== undefined ||
               overrides?.default_tool !== undefined ||
-              (replacing &&
+              (reseeding &&
                 (current.projectWorktreeOverride !== undefined ||
                   current.projectSandboxOverride !== undefined ||
                   current.projectToolOverride !== undefined))
             ) {
               dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides, path: initialPath });
+              seededFor.current = effectiveProfile;
             }
             knownResolutionRef.current = normalizeProjectPathKey(initialPath);
             setRegistryUnresolved(false);
@@ -991,7 +998,10 @@ export function SessionWizard({
           }
         }
       }
-      setDefaultsProfile(effectiveProfile);
+      // As on load: a failed read must not leave another Profile's defaults ready to send.
+      const kept = settings || defaultsProfile === null || defaultsProfile === effectiveProfile;
+      if (kept) setDefaultsProfile(effectiveProfile);
+      setDefaultsFailed(kept ? null : effectiveProfile);
     } finally {
       if (isCurrent()) setProfileSwitching(false);
     }
@@ -1500,7 +1510,12 @@ export function SessionWizard({
   // A scratch session has no project whose overrides could be unknown.
   const projectUnresolved = registryUnresolved && !d.scratch && !d.importAcpSessionId;
   // Only the Yolo row needs the agent list, and a name-only form has none.
-  const formReady = defaultsReady && (nameOnly || agentsStatus === "ready") && !profileSwitching && !projectUnresolved;
+  const formReady =
+    defaultsReady &&
+    (nameOnly || agentsStatus === "ready") &&
+    !profileSwitching &&
+    !projectUnresolved &&
+    !(servedProfileCheck && !state.data.profile);
   const canResend = launchEligible(d, { ready: formReady, offline, nameOnly });
   const canResendRef = useRef(canResend);
   useEffect(() => {
@@ -1992,7 +2007,7 @@ export function SessionWizard({
         end={<CloseButton buttonRef={closeRef} onClick={onClose} />}
       />
       <div data-wizard-scroll className={DIALOG_BODY}>
-        {!nameOnly && !state.data.profile && !servedProfile && (
+        {!nameOnly && !state.data.profile && (!servedProfile || servedProfileCheck === "failed") && (
           <div
             role="alert"
             className="mb-4 rounded-lg border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-[15px] md:text-sm text-text-secondary"

@@ -1377,15 +1377,21 @@ function AppContent({
   // the tips auto-pop gates on an explicit loaded flag instead.
   const [serverAboutLoaded, setServerAboutLoaded] = useState(false);
   const [servedProfileReady, setServedProfileReady] = useState(false);
+  // After a Daemon change the kept served Profile is unconfirmed until /api/about answers.
+  const [servedProfileCheck, setServedProfileCheck] = useState<"checking" | "failed" | null>(null);
   const [aboutRequests] = useState(() =>
     createAboutRequests(() => fetchAboutOnce(fetchAbout), {
       start: () => setServedProfileReady(false),
       answer: (about) => {
         setServerAbout(about);
         setServedProfileReady(true);
+        setServedProfileCheck(null);
         settleSettingsIntrosReadOnly(about.read_only);
       },
-      settled: () => setServerAboutLoaded(true),
+      settled: () => {
+        setServerAboutLoaded(true);
+        setServedProfileCheck((check) => (check === "checking" ? "failed" : check));
+      },
     }),
   );
   const refreshServerAbout = aboutRequests.refresh;
@@ -1440,7 +1446,10 @@ function AppContent({
   // open form keeps its place when the Profile is the same.
   useEffect(() => {
     if (!serverAboutLoaded) return;
-    return onDaemonChanged(() => void aboutRequests.revalidate());
+    return onDaemonChanged(() => {
+      setServedProfileCheck("checking");
+      void aboutRequests.revalidate();
+    });
   }, [serverAboutLoaded, aboutRequests]);
 
   // Telemetry: report that the acp web UI was opened, folded into the
@@ -3384,6 +3393,7 @@ function AppContent({
                   restore={wizardRestore ?? undefined}
                   onReopenFailure={reopenFailure}
                   servedProfile={servedProfileReady ? serverAbout?.profile : undefined}
+                  servedProfileCheck={servedProfileCheck ?? undefined}
                   onRetryServedProfile={refreshServerAbout}
                   onClose={() => {
                     setShowSessionWizard(false);
