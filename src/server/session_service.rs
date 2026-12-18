@@ -1549,14 +1549,12 @@ impl SessionService {
                 other => Err(SendTurnError::ResumeFailed(other)),
             };
         }
-        // Classified last, so every other refusal keeps its precedence. A plugin session without
-        // a stored mode, as after an agent switch, is admitted on the current agent's initial
-        // mode as `sessions.create` admits an omitted mode.
+        // Classified last, so every other refusal keeps its precedence. A `sessions.turn.send`
+        // session without a stored mode, as after an agent switch, is admitted on the current
+        // agent's initial mode as `sessions.create` admits an omitted mode. A message's admission
+        // is the `session.message` grant, not a mode.
         let acp_mode_id = match (caller, acp_mode_id) {
-            (
-                SessionCaller::Plugin { plugin_id } | SessionCaller::PluginMessage { plugin_id },
-                None,
-            ) => {
+            (SessionCaller::Plugin { plugin_id }, None) => {
                 let plugin_id = plugin_id.clone();
                 let admitted = tokio::task::spawn_blocking(move || {
                     let config =
