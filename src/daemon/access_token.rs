@@ -122,7 +122,11 @@ impl TokenManager {
             let path = app_dir.join("serve.token");
             if let Err(error) = try_write_secret_file(&path, &new_token).await {
                 tracing::warn!(target: "auth.token", path = %path.display(), %error, "failed to persist rotated token; removing the stale file");
-                let _ = tokio::fs::remove_file(&path).await;
+                if let Err(error) = tokio::fs::remove_file(&path).await {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(target: "auth.token", path = %path.display(), %error, "could not remove the stale token file");
+                    }
+                }
             }
         }
 
