@@ -36,7 +36,7 @@ import {
 import type { NavigateOptions, To } from "react-router-dom";
 import { useLocation, useMatch, useNavigate, useNavigationType, useSearchParams } from "react-router-dom";
 import { SettingsRedirect } from "./components/settings/SettingsRedirect";
-import { settingsSubPageOf } from "./components/settings/settingsSubPage";
+import { SETTINGS_BACK_EVENT, settingsSubPageOf } from "./components/settings/settingsSubPage";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { linkPeerAccess, linkPeerTitle } from "./lib/aoeTools";
 import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
@@ -2003,6 +2003,10 @@ function AppContent({
     (action: DrawerSwipeAction) => {
       // On a phone page a right swipe opens the session drawer and a left swipe the header's ⋯.
       const phonePage = !focusMode && !fullPageView;
+      if (action === "settings-back") {
+        window.dispatchEvent(new Event(SETTINGS_BACK_EVENT));
+        return;
+      }
       if (action === "open-sidebar" || action === "close-sidebar") {
         if (phonePage) setSidebarOpen(action === "open-sidebar");
       } else if (action === "open-panels") {
@@ -2068,6 +2072,7 @@ function AppContent({
       panelsOpen: pickerOpen,
       // A left swipe opens the header's ⋯, which holds More panes and the rest.
       panelsAvailable: phoneDrawerTracking,
+      settingsOpen: showSettings,
     },
     handleDrawerSwipe,
     // Only a phone's session drawer, which the page card covers, follows the finger.

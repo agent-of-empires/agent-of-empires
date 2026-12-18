@@ -1,18 +1,21 @@
 import { useEffect } from "react";
+import { shownModals } from "./useFocusTrap";
 import { useLatestRef } from "./useLatestRef";
 
 export type SwipeDirection = "left" | "right";
-export type DrawerSwipeAction = "open-sidebar" | "close-sidebar" | "open-panels" | "close-panels";
+export type DrawerSwipeAction = "open-sidebar" | "close-sidebar" | "open-panels" | "close-panels" | "settings-back";
 
 export interface DrawerSwipeState {
   sidebarOpen: boolean;
   panelsOpen: boolean;
   panelsAvailable: boolean;
+  settingsOpen: boolean;
 }
 
 /** A drawer opens with a swipe away from its edge and closes with a swipe back toward it: the session drawer
- *  is on the left, the panels on the right, and one is open at a time. */
+ *  is on the left, the panels on the right, and one is open at a time. Settings has neither: a right swipe goes back. */
 export function drawerSwipeAction(dir: SwipeDirection, s: DrawerSwipeState): DrawerSwipeAction | null {
+  if (s.settingsOpen) return dir === "right" ? "settings-back" : null;
   if (s.panelsOpen) return dir === "right" ? "close-panels" : null;
   if (s.sidebarOpen) return dir === "left" ? "close-sidebar" : null;
   if (dir === "right") return "open-sidebar";
@@ -32,10 +35,11 @@ const HOLD_MS = 150;
 const SETTLE_SHARE = 0.35;
 const FLICK_PX_PER_MS = 0.5;
 
-/** Which swipe directions a horizontal scroller under the touch would consume. */
+/** Which swipe directions a horizontal scroller or a slider under the touch would consume. */
 function scrollRoom(path: EventTarget[]): Record<SwipeDirection, boolean> {
   const room = { left: false, right: false };
   for (const node of path) {
+    if (node instanceof HTMLInputElement && node.type === "range") return { left: true, right: true };
     if (!(node instanceof HTMLElement) || node.scrollWidth <= node.clientWidth) continue;
     const { overflowX } = getComputedStyle(node);
     if (overflowX !== "auto" && overflowX !== "scroll") continue;
@@ -138,6 +142,7 @@ export function useDrawerSwipe(
       // A second finger still ends on touchend. Only a new accepted touch settles the drag it replaces.
       if (window.innerWidth >= MOBILE_BREAKPOINT || sample.touches !== 1 || sample.selection) return;
       if (sample.x <= SYSTEM_EDGE_GUARD_PX || sample.x >= window.innerWidth - SYSTEM_EDGE_GUARD_PX) return;
+      if (latestState.current.settingsOpen && shownModals().length > 0) return;
       if (dragging) settleDrag(true);
       tracking = true;
       startedByPage = sample.fromPage;
