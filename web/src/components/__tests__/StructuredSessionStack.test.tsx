@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { StructuredSessionStack } from "../StructuredSessionStack";
+import { BACKDROP } from "../../lib/surfaces";
 import { makeSession as baseSession } from "./fixtures";
 
 afterEach(cleanup);
@@ -59,6 +62,25 @@ describe("StructuredSessionStack", () => {
     await show({ id: "s1", persistent: true, limit: 3 });
     await waitFor(() => expect(screen.getByTestId("view-s1").dataset.active).toBe("true"));
     expect(mounts).toEqual({ s1: 1, s2: 1 });
+  });
+
+  it("darkens the strip behind an iPhone's clock for a dialog in the session on screen only", async () => {
+    const css = readFileSync(resolve(import.meta.dirname, "../../index.css"), "utf8");
+    const dims = css.match(/html:has\((\.page-dim:not.+)\) #top-edge \{/)![1]!;
+    const ui = (id: string) => (
+      <StructuredSessionStack
+        activeSessionId={id}
+        sessions={sessions}
+        persistent
+        renderSession={({ id }) => id === "s1" && <div data-testid="dialog" className={BACKDROP} />}
+      />
+    );
+    const { rerender } = render(ui("s1"));
+    expect(document.querySelector(dims)).toBe(screen.getByTestId("dialog"));
+    await act(async () => {});
+    rerender(ui("s2"));
+    expect(screen.getByTestId("dialog"), "its session stays mounted").toBeDefined();
+    expect(document.querySelector(dims)).toBeNull();
   });
 
   it("never mounts more than the limit, evicting the least recent", async () => {

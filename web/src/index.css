@@ -332,7 +332,7 @@ html[data-page-surface="950"] #top-edge {
 }
 /* Under a dialog's dim the page's top is darker too. The compose sheet's starts below the header. */
 @media (width < 48rem) {
-  html:has(.page-dim:not(.invisible, [hidden] > *, [data-compose-backdrop])) #top-edge {
+  html:has(.page-dim:not(.invisible, .invisible *, [hidden] > *, [data-compose-backdrop])) #top-edge {
     background-color: color-mix(in srgb, #000 60%, var(--top-surface));
   }
   html:has(.page-dim-image) #top-edge {
