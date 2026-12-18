@@ -3,6 +3,11 @@
 # Usage: diff-fixture.sh [dir]   (default /tmp/aoe-diff-bench)
 set -euo pipefail
 
+# Keep host hooks and signing out of every git call below.
+export GIT_CONFIG_COUNT=2
+export GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
+export GIT_CONFIG_KEY_1=commit.gpgsign GIT_CONFIG_VALUE_1=false
+
 dir="${1:-/tmp/aoe-diff-bench}"
 if [ -e "$dir" ]; then
   echo "refusing to reuse existing $dir" >&2
@@ -15,7 +20,7 @@ git checkout -q -B master
 
 seq 1 23000 | sed 's/^/dep-/' > big.lock
 git add big.lock
-git -c user.name=bench -c user.email=bench@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m "add big.lock"
+git -c user.name=bench -c user.email=bench@example.com commit -q -m "add big.lock"
 
 git checkout -q -b bench
 # Keep 10000 of the 23000 lines evenly spread and add a new line after each,
