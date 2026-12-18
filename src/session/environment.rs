@@ -82,17 +82,50 @@ pub(crate) fn vertex_enabled(provider: Option<&str>) -> bool {
     }
 }
 
-/// Returns the user's preferred shell from `$SHELL`, falling back to `bash`.
+/// Returns the user's preferred shell from `$SHELL`, falling back to the
+/// OS account login shell on Unix, and ultimately `bash`.
 ///
 /// Used for host-side command wrappers (agent launch, local hook execution)
 /// so that the user's PATH and rc-file sourcing work correctly. Container
 /// contexts should keep using a fixed shell since the user shell may not be
 /// installed inside the image.
 pub(crate) fn user_shell() -> String {
-    std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "bash".to_string())
+    let env_shell = std::env::var("SHELL").ok();
+    #[cfg(unix)]
+    let account_shell = unix_account_shell;
+    #[cfg(not(unix))]
+    let account_shell = || None;
+    resolve_user_shell(env_shell.as_deref(), account_shell)
+}
+
+fn resolve_user_shell(
+    env_shell: Option<&str>,
+    account_shell: impl FnOnce() -> Option<String>,
+) -> String {
+    if let Some(shell) = env_shell {
+        if !shell.trim().is_empty() {
+            return shell.to_string();
+        }
+    }
+    if let Some(shell) = account_shell() {
+        if !shell.trim().is_empty() {
+            return shell;
+        }
+    }
+    "bash".to_string()
+}
+
+#[cfg(unix)]
+fn unix_account_shell() -> Option<String> {
+    let uid = nix::unistd::Uid::current();
+    let user = nix::unistd::User::from_uid(uid).ok().flatten();
+    if let Some(u) = user {
+        let shell_str = u.shell.to_string_lossy().to_string();
+        if !shell_str.trim().is_empty() {
+            return Some(shell_str);
+        }
+    }
+    None
 }
 
 /// Desktop and session environment variables a user's graphical login sets but
@@ -1689,6 +1722,72 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
                 result.env
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial(shell_env)]
+    fn test_user_shell_precedence_and_fallbacks() {
+        // 1. Explicit non-empty $SHELL wins and does not need account lookup
+        {
+            let _env = EnvGuard::set(&[("SHELL", "/custom/myshell")]);
+            let shell = resolve_user_shell(Some("/custom/myshell"), || {
+                panic!("account lookup should not be called when $SHELL is explicit")
+            });
+            assert_eq!(shell, "/custom/myshell");
+            assert_eq!(user_shell(), "/custom/myshell");
+        }
+
+        // 2. Whitespace/empty $SHELL falls back to account shell
+        {
+            let _env = EnvGuard::set(&[("SHELL", "   ")]);
+            let shell = resolve_user_shell(Some("   "), || Some("/bin/zsh".to_string()));
+            assert_eq!(shell, "/bin/zsh");
+        }
+
+        {
+            let _env = EnvGuard::set(&[("SHELL", "")]);
+            let shell = resolve_user_shell(Some(""), || Some("/bin/zsh".to_string()));
+            assert_eq!(shell, "/bin/zsh");
+        }
+
+        // 3. Unset/blank env plus absent or blank account shell returns exactly "bash"
+        {
+            let _env = EnvGuard::unset(&["SHELL"]);
+            let shell = resolve_user_shell(None, || None);
+            assert_eq!(shell, "bash");
+        }
+
+        {
+            let shell = resolve_user_shell(Some("   "), || Some("   ".to_string()));
+            assert_eq!(shell, "bash");
+        }
+
+        // 4. Blank env and account "/bin/zsh" returns exactly "/bin/zsh"
+        {
+            let shell = resolve_user_shell(None, || Some("/bin/zsh".to_string()));
+            assert_eq!(shell, "/bin/zsh");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(shell_env)]
+    fn test_user_shell_uses_account_login_shell_when_env_unset() {
+        let _env = EnvGuard::unset(&["SHELL"]);
+        let uid = nix::unistd::Uid::current();
+        let user = nix::unistd::User::from_uid(uid)
+            .expect("account lookup must not error")
+            .expect("account lookup must return a user");
+        let account_shell = user.shell.to_string_lossy().to_string();
+        assert!(
+            !account_shell.trim().is_empty(),
+            "account shell must be nonempty"
+        );
+        assert_eq!(
+            unix_account_shell().as_deref(),
+            Some(account_shell.as_str())
+        );
+        assert_eq!(user_shell(), account_shell);
     }
 
     #[test]

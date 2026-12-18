@@ -342,7 +342,7 @@ A configured override also applies to plain `aoe add --cmd <agent>`, and the on-
 
 The web wizard previews the resolved command in its **Agent** panel, including the ACP registry args a structured view session adds (`opencode acp`). Extra args are ignored for structured view sessions, so change the command override instead.
 
-Host launches in Terminal view run overrides through your `$SHELL`, falling back to `bash` when `$SHELL` is unset or non-POSIX (`fish`, `nu`, `pwsh`). If your wrapper is a function or abbreviation in a non-POSIX shell, write it as a script or spell the command out here.
+Host launches in Terminal view run overrides through your `$SHELL` when set, otherwise the Unix account login shell, with `bash` as the final fallback when no login shell resolves. Non-POSIX shells (`fish`, `nu`, `pwsh`) still use `bash` for wrappers. If your wrapper is a function or abbreviation in a non-POSIX shell, write it as a script or spell the command out here.
 
 When an override applies to an ACP adapter, AoE splits it into a program and arguments and launches the program directly, without a shell. Shell expansions, assignments and operators are not evaluated. Use [environment settings](#host-environment), a wrapper script or an explicitly invoked shell when needed. Overrides do not replace every adapter: they apply only when the adapter command matches the agent's native binary.
 
