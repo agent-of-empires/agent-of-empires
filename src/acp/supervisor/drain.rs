@@ -1243,17 +1243,16 @@ impl<S: BroadcastSink> Drain<S> {
                     config.source_profile.clone(),
                     config.config_path.clone(),
                 );
-                if let Ok(mut core) = tokio::task::spawn_blocking(move || {
+                if let Ok(core) = tokio::task::spawn_blocking(move || {
                     super::launch::core_execution(&agent, profile.as_deref(), &project)
                 })
                 .await
                 {
-                    // The relaunch runs the same command as before.
-                    core.own_command = config
-                        .execution
-                        .as_ref()
-                        .is_some_and(|execution| execution.own_command);
-                    config.execution = Some(core);
+                    // The relaunch keeps the command and initial mode of the launch before it.
+                    config.execution = Some(super::launch::degraded_execution(
+                        core,
+                        config.execution.as_ref(),
+                    ));
                 }
                 degraded = Some(name);
                 launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
