@@ -93,8 +93,8 @@ mod v078_auto_start_attribution;
 mod v079_agent_hooks_setting;
 mod v080_projects_more_options;
 mod v081_cursor_agent_command;
-mod v083_auto_start_retained;
 mod v082_transcript_grouping_column;
+mod v083_auto_start_retained;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
