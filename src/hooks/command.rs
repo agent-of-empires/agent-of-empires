@@ -1351,7 +1351,9 @@ mod tests {
         for id in ["pane", ""] {
             for command in commands {
                 let command = command.as_str().unwrap();
-                let output = run_hook("sh", command, id, input, |_| {});
+                let output = run_hook("sh", command, id, input, |command| {
+                    command.env_remove("AOE_HOOK_BIN");
+                });
                 assert_eq!(
                     String::from_utf8_lossy(&output.stdout),
                     "{}",

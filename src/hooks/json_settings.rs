@@ -269,24 +269,28 @@ fn named_group_entries(event: &ResolvedHookEvent, target: HookInstallTarget) -> 
     }
 }
 
-/// A command, or a matcher entry whose every command is AoE's.
+/// A command, or a matcher entry with commands that are all AoE's.
 fn named_group_entry_is_aoe(entry: &Value) -> bool {
     json_command_is_aoe(entry)
         || entry
             .get("hooks")
             .and_then(Value::as_array)
-            .is_some_and(|hooks| hooks.iter().all(json_command_is_aoe))
+            .is_some_and(|hooks| !hooks.is_empty() && hooks.iter().all(json_command_is_aoe))
 }
 
 /// Drops AoE's entries and the event lists they empty; returns whether any were removed.
 fn remove_named_group_aoe_entries(group: &mut Map<String, Value>) -> bool {
     let mut removed = false;
-    for entries in group.values_mut().filter_map(Value::as_array_mut) {
+    group.retain(|_, entries| {
+        let Some(entries) = entries.as_array_mut() else {
+            return true;
+        };
         let before = entries.len();
         entries.retain(|entry| !named_group_entry_is_aoe(entry));
-        removed |= entries.len() != before;
-    }
-    drop_empty_events(group);
+        let changed = entries.len() != before;
+        removed |= changed;
+        !(changed && entries.is_empty())
+    });
     removed
 }
 
@@ -360,7 +364,8 @@ pub fn install_named_group_hooks(
                 ),
             }
         }
-        if named_group_is_spent(group) {
+        // The user's `enabled` stays until uninstall, even with no events to write.
+        if group.is_empty() {
             root.remove(AOE_HOOK_GROUP);
         }
         if settings == before {
@@ -752,7 +757,12 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), content, "{label}");
         }
-        for content in ["{not json", "[]", r#"{"aoe":[]}"#] {
+        for content in [
+            "{not json",
+            "[]",
+            r#"{"aoe":[]}"#,
+            r#"{"aoe":{"PreInvocation":"x"}}"#,
+        ] {
             let path = tmp.path().join("named.json");
             std::fs::write(&path, content).unwrap();
             let install =
@@ -773,7 +783,11 @@ mod tests {
         let path = tmp.path().join("hooks.json");
         let mut original = serde_json::json!({
             "lint": { "PostToolUse": [{ "matcher": "run_command", "hooks": [{ "command": "./lint.sh" }] }] },
-            "aoe": { "enabled": false, "Stop": [{ "command": "./mine.sh" }] },
+            "aoe": {
+                "enabled": false,
+                "Stop": [{ "command": "./mine.sh" }],
+                "PostToolUse": [{ "matcher": "mine", "hooks": [] }],
+            },
         });
         std::fs::write(&path, original.to_string()).unwrap();
 
@@ -799,8 +813,15 @@ mod tests {
 
         assert!(uninstall_named_group_hooks(&path).unwrap());
         assert_eq!(read_json(&path), original);
-        original["aoe"].as_object_mut().unwrap().remove("Stop");
+        original["aoe"] = serde_json::json!({ "enabled": false });
         std::fs::write(&path, original.to_string()).unwrap();
+        let no_events: &[ResolvedHookEvent] = &[];
+        install_named_group_hooks(&path, no_events, HookInstallTarget::Host).unwrap();
+        assert_eq!(
+            read_json(&path),
+            original,
+            "an empty install keeps the switch"
+        );
         install_named_group_hooks(&path, named_group_events(), HookInstallTarget::Host).unwrap();
         assert!(uninstall_named_group_hooks(&path).unwrap());
         assert!(
