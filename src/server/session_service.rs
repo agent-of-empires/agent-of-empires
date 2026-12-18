@@ -4466,8 +4466,8 @@ fn spec_payload_hash(spec: &StructuredSessionSpec) -> String {
             .map_or("", |turn| turn.text.as_str()),
     );
     field(
-        "acp_mode_id",
-        spec.acp_mode_id.as_deref().unwrap_or_default(),
+        "requested_mode_id",
+        spec.requested_mode_id.as_deref().unwrap_or_default(),
     );
     field("view", &format!("{:?}", spec.view));
     field("agent_name", spec.agent_name.as_deref().unwrap_or_default());
@@ -4849,6 +4849,7 @@ mod tests {
             parent_session_id: None,
             mcp_access: None,
             acp_mode_id: None,
+            requested_mode_id: None,
             view: crate::session::View::Structured,
             agent_name: Some("claude".to_string()),
             agent_model: None,
@@ -5125,6 +5126,22 @@ mod tests {
             a,
             spec_payload_hash(&with_turn),
             "the initial turn is part of the request identity"
+        );
+
+        let mut moded = test_spec();
+        moded.requested_mode_id = Some("plan".into());
+        assert_ne!(
+            a,
+            spec_payload_hash(&moded),
+            "the requested mode is part of the request identity"
+        );
+        moded.acp_mode_id = Some("derived".into());
+        let mut moded_other = test_spec();
+        moded_other.requested_mode_id = Some("plan".into());
+        assert_eq!(
+            spec_payload_hash(&moded),
+            spec_payload_hash(&moded_other),
+            "the derived mode is not part of the request identity"
         );
 
         let mut pulling = test_spec();
