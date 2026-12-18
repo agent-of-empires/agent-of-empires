@@ -1593,6 +1593,21 @@ impl Instance {
                 .is_none()
                 .then(|| uuid::Uuid::new_v4().to_string());
             let fallback_environment = if execution.is_none() {
+                let uses_instance_dir = agent.is_some_and(|agent| {
+                    agent
+                        .launch_env
+                        .iter()
+                        .any(|(_, template)| template.contains("{instance_dir}"))
+                });
+                let mounts = if uses_instance_dir {
+                    crate::containers::ContainerExecutionSnapshot::capture(
+                        runtime.clone(),
+                        container,
+                    )?
+                    .mounts
+                } else {
+                    Vec::new()
+                };
                 Some(self.sandbox_launch_environment(
                     agent,
                     identity_extension,
@@ -1602,6 +1617,7 @@ impl Instance {
                         &self.effective_profile(),
                         self.repo_config_path(),
                     )?,
+                    &mounts,
                 )?)
             } else {
                 None
@@ -3536,7 +3552,7 @@ mod tests {
         );
         let config = crate::session::config::Config::default();
         let env = inst
-            .sandbox_launch_environment(Some(&agent), None, "default", Some("L1"), &config)
+            .sandbox_launch_environment(Some(&agent), None, "default", Some("L1"), &config, &[])
             .unwrap()
             .env;
         let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
@@ -3544,23 +3560,30 @@ mod tests {
         assert_eq!(get("SHARED"), None);
 
         let templates = [("DIR", "{instance_dir}")];
-        let unmounted = declared_env_agent(&templates, &[]);
-        let refused =
-            inst.sandbox_launch_environment(Some(&unmounted), None, "default", Some("L1"), &config);
-        assert!(refused.is_err(), "no mount behind {{instance_dir}}");
-        let mounted = crate::agents::AgentDef {
-            mounts_hook_dir: true,
-            ..unmounted
-        };
-        let env = inst
-            .sandbox_launch_environment(Some(&mounted), None, "default", Some("L1"), &config)
-            .unwrap()
-            .env;
+        let agent = declared_env_agent(&templates, &[]);
         let mounted_dir = format!(
             "{}/{}",
             crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
             inst.id
         );
+        let bind = |container_path: &str, read_only| crate::containers::VolumeMount {
+            host_path: "/host/hooks".into(),
+            container_path: container_path.into(),
+            read_only,
+        };
+        let launch = |mounts: &[crate::containers::VolumeMount]| {
+            inst.sandbox_launch_environment(
+                Some(&agent),
+                None,
+                "default",
+                Some("L1"),
+                &config,
+                mounts,
+            )
+        };
+        assert!(launch(&[]).is_err(), "no mount behind {{instance_dir}}");
+        assert!(launch(&[bind(&mounted_dir, true)]).is_err());
+        let env = launch(&[bind(&mounted_dir, false)]).unwrap().env;
         assert!(env.contains(&("DIR".to_owned(), mounted_dir)), "{env:?}");
     }
 

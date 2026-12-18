@@ -1538,6 +1538,7 @@ impl Instance {
         profile: &str,
         source: Option<&str>,
         config: &crate::session::config::Config,
+        mounts: &[crate::containers::VolumeMount],
     ) -> Result<crate::session::environment::DockerExecEnv> {
         let sandbox = self
             .sandbox_info
@@ -1581,15 +1582,18 @@ impl Instance {
             super::launch_command::render_declared_launch_env(agent, |name| match name {
                 "cwd" => Some(sandbox_workdir.clone()),
                 "home" => Some(crate::session::config::container_config::CONTAINER_HOME.to_owned()),
-                "instance_dir" => (agent.is_some_and(|agent| agent.mounts_hook_dir)
-                    && crate::hooks::ensure_instance_dir_path(&self.id).is_ok())
-                .then(|| {
-                    format!(
+                "instance_dir" => {
+                    let dir = format!(
                         "{}/{}",
                         crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
                         self.id
-                    )
-                }),
+                    );
+                    // A container built before the declaration mounted it has no such bind.
+                    mounts
+                        .iter()
+                        .any(|mount| mount.container_path == dir && !mount.read_only)
+                        .then_some(dir)
+                }
                 "instance_id" => Some(self.id.clone()),
                 "launch_id" => source.map(str::to_owned),
                 _ => None,
@@ -1636,19 +1640,20 @@ impl Instance {
         let profile = self.effective_profile();
         let identity_extension = self.identity_extension_launch();
         if let Some(sandbox) = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled) {
-            let docker_env = self.sandbox_launch_environment(
-                Some(agent),
-                identity_extension.as_ref(),
-                &profile,
-                Some(&launch_id),
-                config,
-            )?;
             let runtime = crate::containers::RuntimeExecutionSnapshot::capture(
                 &crate::containers::get_container_runtime(),
             )?;
             let container = crate::containers::ContainerExecutionSnapshot::capture(
                 runtime,
                 &sandbox.container_name,
+            )?;
+            let docker_env = self.sandbox_launch_environment(
+                Some(agent),
+                identity_extension.as_ref(),
+                &profile,
+                Some(&launch_id),
+                config,
+                &container.mounts,
             )?;
             let cwd = container.runtime.canonical_path(
                 &container.id,
