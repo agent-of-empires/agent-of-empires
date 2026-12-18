@@ -151,6 +151,16 @@ impl Entry {
             .ok_or((StatusCode::BAD_REQUEST, "Choose a file or folder name"))?
             .to_owned();
         let folder = open_folder(roots, path.parent().unwrap_or(FsPath::new("")))?;
+        // A symlinked folder can alias `.git` under another name.
+        let in_git = |root: &PathBuf| {
+            folder
+                .canonical
+                .strip_prefix(root)
+                .is_ok_and(|inside| inside.components().any(|c| c.as_os_str() == ".git"))
+        };
+        if roots.iter().any(in_git) {
+            return Err((StatusCode::FORBIDDEN, "Cannot change a .git folder"));
+        }
         let entry = Self { folder, leaf };
         // Covers a workspace's repo worktrees, which sit inside its root.
         if roots.iter().any(|root| root.starts_with(entry.path())) {
@@ -457,9 +467,10 @@ mod tests {
             to: to.into(),
         };
 
-        fs::create_dir(roots[0].join(".git")).unwrap();
+        fs::create_dir_all(roots[0].join(".git/objects")).unwrap();
+        std::os::unix::fs::symlink(roots[0].join(".git"), roots[0].join("git-alias")).unwrap();
 
-        let cases: [(&str, Result<(), TreeError>, StatusCode); 8] = [
+        let cases: [(&str, Result<(), TreeError>, StatusCode); 9] = [
             (
                 "parent dir",
                 create(&roots, &inst, &new("../x")),
@@ -491,6 +502,11 @@ mod tests {
                 StatusCode::FORBIDDEN,
             ),
             (
+                "delete through a .git alias",
+                delete(&roots, &inst, "git-alias/objects"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
                 "move into .git",
                 move_entry(&roots, &inst, &mv("a", ".git/a")),
                 StatusCode::FORBIDDEN,
@@ -506,5 +522,6 @@ mod tests {
         }
         assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
         assert_eq!(fs::read_to_string(roots[0].join("b")).unwrap(), "b");
+        assert!(roots[0].join(".git/objects").is_dir());
     }
 }

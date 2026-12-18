@@ -180,19 +180,18 @@ fn sandbox_mount_reason(
     let shared = mapped
         .and_then(|path| path.canonicalize().ok())
         .is_some_and(|path| path == canonical);
+    let below = |path: &FsPath| path != container_path && path.starts_with(&container_path);
     let nested = || {
         container.bind_mounts.iter().any(|bind| {
-            FsPath::new(&bind.host_path)
-                .canonicalize()
-                .is_ok_and(|host| host != canonical && host.starts_with(canonical))
+            below(FsPath::new(&bind.container_path))
+                || FsPath::new(&bind.host_path)
+                    .canonicalize()
+                    .is_ok_and(|host| host != canonical && host.starts_with(canonical))
         }) || container
             .ordinary_mounts
             .iter()
             .chain(&container.opaque_mounts)
-            .any(|mount| {
-                mount.container_path != container_path
-                    && mount.container_path.starts_with(&container_path)
-            })
+            .any(|mount| below(&mount.container_path))
     };
     if bind.read_only {
         Some("The Sandbox mounts this folder read-only")
@@ -1297,6 +1296,11 @@ mod tests {
             container_path: "/workspace/src/private".into(),
             read_only: true,
         });
+        assert_eq!(sandbox_mount_reason(&container, &src, false), NESTED);
+        // A bind whose source lies elsewhere on the host still mounts inside the folder.
+        let elsewhere = tempfile::tempdir().unwrap();
+        container.bind_mounts.last_mut().unwrap().host_path =
+            elsewhere.path().to_string_lossy().into_owned();
         assert_eq!(sandbox_mount_reason(&container, &src, false), NESTED);
     }
 
