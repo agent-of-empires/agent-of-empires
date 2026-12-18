@@ -133,6 +133,8 @@ test.describe("shared sidebar view (#5896)", () => {
         title: id,
         project_path: `/tmp/${id}`,
         branch: "main",
+        // Older than both stamps, so it never decides the order.
+        created_at: "2025-01-01T00:00:00Z",
         last_accessed_at: accessed,
         status,
       });
