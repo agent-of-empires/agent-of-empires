@@ -1888,10 +1888,14 @@ impl Instance {
     }
 
     /// The host launch's declared `launch.env` as `KEY='value' ` assignments.
+    /// Keys the frozen `routing` exports are dropped: the snapshot is
+    /// authoritative. Without an execution no snapshot sets the session
+    /// source, so a minted launch id is exported as one.
     fn host_declared_launch_env_prefix(
         &self,
         agent: Option<&crate::agents::AgentDef>,
         execution: Option<&super::execution::NativeExecution>,
+        routing: &[(String, Option<String>)],
     ) -> Result<String> {
         let launch_id = execution.map_or_else(
             || uuid::Uuid::new_v4().to_string(),
@@ -1900,11 +1904,21 @@ impl Instance {
         let cwd = execution.map_or(Path::new(&self.project_path), |execution| {
             execution.inputs.cwd.as_path()
         });
-        Ok(self
-            .render_host_launch_env(agent, &launch_id, cwd)?
-            .iter()
-            .map(|(key, value)| format!("{key}={} ", shell_escape(value)))
-            .collect())
+        let declared = self.render_host_launch_env(agent, &launch_id, cwd)?;
+        let mut prefix = String::new();
+        if execution.is_none() && !declared.is_empty() {
+            prefix.push_str(&format!(
+                "{}={} ",
+                crate::hooks::SESSION_SOURCE_ENV,
+                shell_escape(&launch_id)
+            ));
+        }
+        for (key, value) in &declared {
+            if !routing.iter().any(|(routed, _)| routed == key) {
+                prefix.push_str(&format!("{key}={} ", shell_escape(value)));
+            }
+        }
+        Ok(prefix)
     }
 
     fn build_host_command_with_identity_extension_in(
@@ -1959,7 +1973,7 @@ impl Instance {
         let mut env_prefix = self.with_hook_agent(|this, agent| {
             host_launch_env_prefix(profile, &this.id, agent, program.as_deref())
         });
-        env_prefix.push_str(&self.host_declared_launch_env_prefix(agent, execution)?);
+        env_prefix.push_str(&self.host_declared_launch_env_prefix(agent, execution, routing)?);
         // The publisher is pane-scoped, including for safe Default wrappers.
         self.pi_extension_launched = false;
         if let Some((_, ref env)) = identity_extension {
@@ -3488,19 +3502,21 @@ mod tests {
         let agent = declared_env_agent(
             &[
                 ("A_NOTE", "it's {instance_id} in {cwd}"),
-                ("B_ID", "{launch_id}"),
+                ("B_ROUTED", "x"),
+                ("C_ID", "{launch_id}"),
             ],
             &[],
         );
+        let routing = [("B_ROUTED".to_owned(), None)];
         let prefix = inst
-            .host_declared_launch_env_prefix(Some(&agent), None)
+            .host_declared_launch_env_prefix(Some(&agent), None, &routing)
             .unwrap();
         let note = shell_escape(&format!("it's {} in {}", inst.id, temp.path().display()));
-        assert!(
-            prefix.starts_with(&format!("A_NOTE={note} B_ID='")),
-            "{prefix}"
-        );
-        assert!(prefix.ends_with("' "), "{prefix}");
+        let rest = prefix
+            .strip_prefix(&format!("{}=", crate::hooks::SESSION_SOURCE_ENV))
+            .expect(&prefix);
+        let (id, rest) = rest.split_once(' ').expect(&prefix);
+        assert_eq!(rest, format!("A_NOTE={note} C_ID={id} "));
     }
 
     #[test]
