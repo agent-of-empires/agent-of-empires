@@ -2134,8 +2134,6 @@ mod tests {
         use crate::session::test_support::{isolate_app_dir, EnvGuard};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
-        // Bounds only a stall: a loaded runner can take seconds to stage and download.
-        const PROGRESS: Duration = Duration::from_secs(90);
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = isolate_app_dir();
         let repositories = tempfile::tempdir().unwrap();
@@ -2205,7 +2203,7 @@ mod tests {
         let staged_source = source.clone();
         let task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
         preparation.wait_for_preparation().await;
-        tokio::time::timeout(PROGRESS, waiting)
+        tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
             .unwrap()
             .unwrap();
@@ -2213,7 +2211,7 @@ mod tests {
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert!(crate::plugin::install::begin_operation().is_err());
         release.send(()).unwrap();
-        let operation = tokio::time::timeout(PROGRESS, async {
+        let operation = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(operation) = crate::plugin::install::begin_operation() {
                     break operation;
@@ -2237,7 +2235,7 @@ mod tests {
         let staged_source = source.clone();
         let task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
         preparation.wait_for_preparation().await;
-        let tree = tokio::time::timeout(PROGRESS, &mut gate.entered)
+        let tree = tokio::time::timeout(Duration::from_secs(5), &mut gate.entered)
             .await
             .unwrap()
             .unwrap();
@@ -2277,7 +2275,7 @@ mod tests {
         assert!(tree.exists());
         assert!(crate::plugin::install::begin_operation().is_err());
         gate.release();
-        let operation = tokio::time::timeout(PROGRESS, async {
+        let operation = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(operation) = crate::plugin::install::begin_operation() {
                     break operation;
