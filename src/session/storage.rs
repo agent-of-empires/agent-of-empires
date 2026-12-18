@@ -5501,12 +5501,21 @@ mod tests {
 
         let (paused_tx, paused_rx) = channel();
         let (release_tx, release_rx) = channel::<()>();
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *QUARANTINE_READ_HOOK.lock().unwrap() = None;
+            }
+        }
+        // Dropping the sender releases the paused loader on every exit path.
         *QUARANTINE_READ_HOOK.lock().unwrap() = Some(Box::new(move || {
             paused_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
+            let _ = release_rx.recv();
         }));
+        let _clear_hook = ClearHook;
         let deadline = std::time::Duration::from_secs(30);
         std::thread::scope(|scope| -> Result<()> {
+            let release_tx = release_tx;
             let loader = scope.spawn(|| storage.load());
             paused_rx.recv_timeout(deadline)?;
             write_rows(&[corrupt("b")])?;
@@ -5521,7 +5530,7 @@ mod tests {
             });
             match event_rx.recv_timeout(deadline) {
                 Err(RecvTimeoutError::Timeout) => anyhow::bail!("update neither blocked nor ended"),
-                _ => release_tx.send(())?,
+                _ => drop(release_tx),
             }
             loader.join().unwrap()?;
             updater.join().unwrap()
