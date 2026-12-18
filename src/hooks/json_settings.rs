@@ -1,5 +1,6 @@
-//! Claude-style `settings.json` hooks (`hooks.<event>[].hooks[].command`) and
-//! Cursor's flat `hooks.json` (`hooks.<event>[].command`).
+//! Claude-style `settings.json` hooks (`hooks.<event>[].hooks[].command`),
+//! Cursor's flat `hooks.json` (`hooks.<event>[].command`) and plugin-declared
+//! named groups (`aoe.<event>[]`).
 
 use std::path::Path;
 
@@ -249,6 +250,156 @@ pub fn uninstall_hooks(settings_path: &Path) -> Result<bool> {
     )
 }
 
+/// AoE's own group in a named-groups hooks file.
+const AOE_HOOK_GROUP: &str = "aoe";
+
+/// One event's entries in a named group: `{ matcher, hooks }` for an event with a matcher, else
+/// the commands themselves. Each command prints `{}` first, so the agent reads valid JSON
+/// however the command exits.
+fn named_group_entries(event: &ResolvedHookEvent, target: HookInstallTarget) -> Vec<Value> {
+    let commands: Vec<Value> = event_commands(event, target, true)
+        .into_iter()
+        .map(|cmd| serde_json::json!({ "type": "command", "command": format!("printf '{{}}'; {cmd}") }))
+        .collect();
+    match &event.matcher {
+        Some(matcher) if !commands.is_empty() => {
+            vec![serde_json::json!({ "matcher": matcher, "hooks": commands })]
+        }
+        _ => commands,
+    }
+}
+
+/// A command, or a matcher entry whose every command is AoE's.
+fn named_group_entry_is_aoe(entry: &Value) -> bool {
+    json_command_is_aoe(entry)
+        || entry
+            .get("hooks")
+            .and_then(Value::as_array)
+            .is_some_and(|hooks| hooks.iter().all(json_command_is_aoe))
+}
+
+/// Drops AoE's entries and the event lists they empty; returns whether any were removed.
+fn remove_named_group_aoe_entries(group: &mut Map<String, Value>) -> bool {
+    let mut removed = false;
+    for entries in group.values_mut().filter_map(Value::as_array_mut) {
+        let before = entries.len();
+        entries.retain(|entry| !named_group_entry_is_aoe(entry));
+        removed |= entries.len() != before;
+    }
+    drop_empty_events(group);
+    removed
+}
+
+/// A group left with nothing but its `enabled` switch.
+fn named_group_is_spent(group: &Map<String, Value>) -> bool {
+    group.keys().all(|key| key == "enabled")
+}
+
+pub(super) fn named_group_has_aoe_entry(content: &str) -> bool {
+    serde_json::from_str::<Value>(content)
+        .ok()
+        .and_then(|value| value.get(AOE_HOOK_GROUP)?.as_object().cloned())
+        .is_some_and(|group| {
+            group
+                .values()
+                .filter_map(Value::as_array)
+                .flatten()
+                .any(named_group_entry_is_aoe)
+        })
+}
+
+/// Installs AoE's hooks as the top-level `aoe` group of a plugin-declared named-groups file. It
+/// replaces AoE's earlier entries and keeps the user's own, `enabled`, and every other group.
+/// Content that is not a JSON object, or an `aoe` that is not one, is an error and the file is
+/// left as it was.
+pub fn install_named_group_hooks(
+    path: &Path,
+    events: impl AsRef<[ResolvedHookEvent]>,
+    target: HookInstallTarget,
+) -> Result<()> {
+    let events = events.as_ref();
+    if events.is_empty() && !path.exists() {
+        return Ok(());
+    }
+    let policy = SymlinkPolicy::for_target(target);
+    with_config_lock_policy(&policy.lock_path(path)?, "json.lock", policy, || {
+        let mut settings = match policy.read(path)? {
+            None => serde_json::json!({}),
+            Some(content) => serde_json::from_str(&content)
+                .with_context(|| format!("{} is not valid JSON", path.display()))?,
+        };
+        let before = settings.clone();
+        let root = settings
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("{} is not a JSON object", path.display()))?;
+        let group = root
+            .entry(AOE_HOOK_GROUP)
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{AOE_HOOK_GROUP} in {} is not a JSON object",
+                    path.display()
+                )
+            })?;
+        remove_named_group_aoe_entries(group);
+        for event in events {
+            let entries = named_group_entries(event, target);
+            if entries.is_empty() {
+                continue;
+            }
+            match group
+                .entry(event.name.clone())
+                .or_insert_with(|| Value::Array(Vec::new()))
+            {
+                Value::Array(existing) => existing.extend(entries),
+                _ => anyhow::bail!(
+                    "{AOE_HOOK_GROUP}.{} in {} is not a JSON array",
+                    event.name,
+                    path.display()
+                ),
+            }
+        }
+        if named_group_is_spent(group) {
+            root.remove(AOE_HOOK_GROUP);
+        }
+        if settings == before {
+            log_unchanged(path);
+            return Ok(());
+        }
+        policy.write(path, serde_json::to_string_pretty(&settings)?.as_bytes())?;
+        log_installed(path);
+        Ok(())
+    })
+}
+
+/// Removes AoE's entries from the `aoe` group, and the group once nothing but `enabled` is
+/// left. Returns whether the file changed.
+pub fn uninstall_named_group_hooks(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    with_config_lock(&SymlinkPolicy::Follow.lock_path(path)?, "json.lock", || {
+        let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(path)?)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?;
+        let Some(root) = settings.as_object_mut() else {
+            return Ok(false);
+        };
+        let Some(group) = root.get_mut(AOE_HOOK_GROUP).and_then(Value::as_object_mut) else {
+            return Ok(false);
+        };
+        if !remove_named_group_aoe_entries(group) {
+            return Ok(false);
+        }
+        if named_group_is_spent(group) {
+            root.remove(AOE_HOOK_GROUP);
+        }
+        crate::session::atomic_write(path, serde_json::to_string_pretty(&settings)?.as_bytes())?;
+        log_removed(path);
+        Ok(true)
+    })
+}
+
 /// Drops AoE entries from flat `hooks.<event>[].command` arrays; returns whether any were removed.
 pub(super) fn remove_flat_aoe_entries(hooks: &mut Map<String, Value>) -> bool {
     let mut removed = false;
@@ -346,7 +497,9 @@ mod tests {
     use super::*;
     use crate::agents::{HookIdentityField, HookStatus};
     use crate::hooks::command::is_aoe_hook_command;
-    use crate::hooks::test_support::{agent_events, assert_not_rewritten, read_json};
+    use crate::hooks::test_support::{
+        agent_events, assert_not_rewritten, named_group_events, read_json,
+    };
     use tempfile::TempDir;
 
     fn commands(group: &Value) -> Vec<&str> {
@@ -599,11 +752,61 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), content, "{label}");
         }
+        for content in ["{not json", "[]", r#"{"aoe":[]}"#] {
+            let path = tmp.path().join("named.json");
+            std::fs::write(&path, content).unwrap();
+            let install =
+                install_named_group_hooks(&path, named_group_events(), HookInstallTarget::Host);
+            assert!(install.is_err(), "{content}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        }
         // The built-in installer keeps treating a torn file as empty.
         let torn = tmp.path().join("torn.json");
         std::fs::write(&torn, "{not json").unwrap();
         install_hooks(&torn, &events, HookInstallTarget::Host).unwrap();
         assert!(read_json(&torn)["hooks"].is_object());
+    }
+
+    #[test]
+    fn named_group_install_keeps_the_users_groups_and_switch() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("hooks.json");
+        let mut original = serde_json::json!({
+            "lint": { "PostToolUse": [{ "matcher": "run_command", "hooks": [{ "command": "./lint.sh" }] }] },
+            "aoe": { "enabled": false, "Stop": [{ "command": "./mine.sh" }] },
+        });
+        std::fs::write(&path, original.to_string()).unwrap();
+
+        install_named_group_hooks(&path, named_group_events(), HookInstallTarget::Host).unwrap();
+        let installed = read_json(&path);
+        let group = &installed["aoe"];
+        assert_eq!(installed["lint"], original["lint"]);
+        assert_eq!(group["enabled"], false);
+        assert_eq!(group["Stop"], original["aoe"]["Stop"]);
+        // A turn event holds its commands directly, a tool event a matcher entry.
+        assert!(is_aoe_hook_command(
+            group["PreInvocation"][0]["command"].as_str().unwrap()
+        ));
+        assert_eq!(group["PreToolUse"][0]["matcher"], "*");
+        let tool_command = group["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(tool_command.starts_with("printf '{}'; "), "{tool_command}");
+
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        install_named_group_hooks(&path, named_group_events(), HookInstallTarget::Host).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+
+        assert!(uninstall_named_group_hooks(&path).unwrap());
+        assert_eq!(read_json(&path), original);
+        original["aoe"].as_object_mut().unwrap().remove("Stop");
+        std::fs::write(&path, original.to_string()).unwrap();
+        install_named_group_hooks(&path, named_group_events(), HookInstallTarget::Host).unwrap();
+        assert!(uninstall_named_group_hooks(&path).unwrap());
+        assert!(
+            read_json(&path).get("aoe").is_none(),
+            "a group left with only enabled goes"
+        );
     }
 
     #[test]

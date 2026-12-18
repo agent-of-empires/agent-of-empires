@@ -203,6 +203,8 @@ pub const AGENT_HOOK_EVENTS: &[&str] = &[
     "BeforeTool",
     "BeforeAgent",
     "AfterAgent",
+    "PreInvocation",
+    "PostInvocation",
 ];
 
 pub const AGENT_HOOK_EVENTS_MAX: usize = 32;
@@ -288,6 +290,10 @@ pub struct AgentHooksDeclaration {
 #[serde(rename_all = "snake_case")]
 pub enum AgentHookFormat {
     JsonSettings,
+    /// AoE's own top-level `aoe` group of `<event>` lists. An event with a `matcher` holds
+    /// `{ matcher, hooks: [...] }` entries, one without holds the commands directly. Every command
+    /// prints `{}`, for an agent that reads hook stdout as JSON.
+    JsonNamedGroups,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +310,8 @@ pub enum AgentHookStatus {
 pub enum AgentHookIdentityField {
     SessionId,
     ConversationIdOrSessionId,
+    /// `rootConversationId` only, which a subagent's hook sets to its top-level conversation.
+    RootConversationId,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

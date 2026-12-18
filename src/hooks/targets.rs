@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::codex::{codex_group_aoe_flags, CODEX_HOOK_EVENT_NAMES};
 use super::command::{is_aoe_hook_command, json_command_is_aoe};
 use super::config_io::resolved;
+use super::json_settings::named_group_has_aoe_entry;
 use super::{agent_settings_path_in, codex_hooks_json_path_in};
 use crate::agents::{HookFormat, SidecarFormat};
 
@@ -15,6 +16,8 @@ use crate::agents::{HookFormat, SidecarFormat};
 pub(crate) enum HookTargetKind {
     /// `hooks.<event>[].hooks[].command` JSON (Claude, Gemini, Qwen, ...).
     JsonSettings,
+    /// A plugin-declared file holding AoE's hooks in its top-level `aoe` group.
+    JsonNamedGroups,
     /// Legacy Codex `config.toml`; only the v018 cleanup migration builds it.
     CodexToml,
     /// Codex `hooks.json`, located through `CODEX_HOME`.
@@ -294,12 +297,15 @@ fn push_hook_config_targets(
         return;
     };
     let resolve = |env: &[String]| match hook_cfg.format {
-        HookFormat::JsonSettings => agent_settings_path_in(home, hook_cfg, env),
+        HookFormat::JsonSettings | HookFormat::JsonNamedGroups => {
+            agent_settings_path_in(home, hook_cfg, env)
+        }
         HookFormat::CodexJson => codex_hooks_json_path_in(home, env),
     };
     let kind = match hook_cfg.format {
         HookFormat::JsonSettings => HookTargetKind::JsonSettings,
         HookFormat::CodexJson => HookTargetKind::CodexJson,
+        HookFormat::JsonNamedGroups => HookTargetKind::JsonNamedGroups,
     };
     let mut paths: Vec<PathBuf> = Vec::new();
     for path in std::iter::once(resolve(&[])).chain(env_lists.iter().map(|env| resolve(env))) {
@@ -312,7 +318,9 @@ fn push_hook_config_targets(
             target.path == path
                 && matches!(
                     target.kind,
-                    HookTargetKind::JsonSettings | HookTargetKind::CodexJson
+                    HookTargetKind::JsonSettings
+                        | HookTargetKind::CodexJson
+                        | HookTargetKind::JsonNamedGroups
                 )
         }) {
             continue;
@@ -353,6 +361,7 @@ pub(crate) fn has_aoe_marker(target: &HookTarget) -> bool {
                     .and_then(Value::as_array)
                     .is_some_and(|hooks| hooks.iter().any(json_command_is_aoe))
             }),
+        HookTargetKind::JsonNamedGroups => named_group_has_aoe_entry(&content),
         HookTargetKind::CodexToml => codex_config_has_aoe_marker(&content),
         HookTargetKind::Sidecar(sidecar) => match sidecar.format {
             SidecarFormat::KimiToml => toml::from_str::<toml::Value>(&content).is_ok_and(|value| {

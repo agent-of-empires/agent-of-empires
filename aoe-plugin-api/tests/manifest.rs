@@ -1465,6 +1465,36 @@ fn hooks_declarations_are_validated() {
 }
 
 #[test]
+fn named_group_hooks_need_api_55_and_refuse_waiting_tools() {
+    let named = HOOKS
+        .replace("json_settings", "json_named_groups")
+        .replace("waiting_tools = [\"AskUserQuestion\"]\n", "");
+    let root = named.replace(
+        "status = \"running\"",
+        "status = \"running\"\nidentity_field = \"root_conversation_id\"",
+    );
+    let invocation = HOOKS.replace("\"PreToolUse\"", "\"PreInvocation\"");
+    for body in [&named, &root, &invocation] {
+        let errors = invalid(54, &agent(body)).join("\n");
+        assert!(
+            errors.contains("require api_version >= 55"),
+            "{body}: {errors}"
+        );
+        parse(55, &agent(body));
+    }
+    let waiting = invalid(
+        55,
+        &agent(&HOOKS.replace("json_settings", "json_named_groups")),
+    );
+    assert!(
+        waiting
+            .iter()
+            .any(|error| error.contains("waiting_tools is not supported")),
+        "{waiting:?}"
+    );
+}
+
+#[test]
 fn trust_declarations_are_validated() {
     let with = |from: &str, to: &str| agent(&TRUST.replace(from, to));
     let pointers = [
