@@ -361,11 +361,30 @@ pub fn check_merge_base_status(repo_path: &Path, base_branch: &str) -> Option<St
     }
 }
 
-/// Per-side size above which a file is not diffed.
-const MAX_DIFF_BYTES: usize = 1024 * 1024;
+/// Limits on diffing one file, shared by the TUI and the dashboard. The byte
+/// limit counts old plus new content.
+pub const MAX_CONTENTS_BYTES: usize = 5_000_000;
+pub const MAX_CONTENTS_LINES: usize = 200_000;
 
-/// Placeholder diff when either side exceeds the cap, decided from sizes alone
-/// so no oversized content is read. Status comes from which sides exist.
+/// Placeholder diff for a file the size limits skip.
+fn too_large_diff(file_path: &Path, status: FileStatus) -> FileDiff {
+    FileDiff {
+        file: DiffFile {
+            path: file_path.to_path_buf(),
+            old_path: None,
+            status,
+            additions: 0,
+            deletions: 0,
+        },
+        hunks: Vec::new(),
+        is_binary: false,
+        placeholder: Some("File too large to diff".to_string()),
+    }
+}
+
+/// Placeholder diff when old plus new exceed the byte limit, decided from
+/// sizes alone so no oversized content is read. Status comes from which sides
+/// exist.
 fn oversized_placeholder(
     repo: &git2::Repository,
     workdir: &Path,
@@ -381,8 +400,7 @@ fn oversized_placeholder(
         .and_then(|e| repo.odb().ok()?.read_header(e.id()).ok())
         .map(|(size, _)| size as u64);
 
-    let cap = MAX_DIFF_BYTES as u64;
-    if old_size.max(new_size).unwrap_or(0) <= cap {
+    if old_size.unwrap_or(0) + new_size.unwrap_or(0) <= MAX_CONTENTS_BYTES as u64 {
         return Ok(None);
     }
     let status = match (old_size, new_size) {
@@ -390,18 +408,7 @@ fn oversized_placeholder(
         (_, None) => FileStatus::Deleted,
         _ => FileStatus::Modified,
     };
-    Ok(Some(FileDiff {
-        file: DiffFile {
-            path: file_path.to_path_buf(),
-            old_path: None,
-            status,
-            additions: 0,
-            deletions: 0,
-        },
-        hunks: Vec::new(),
-        is_binary: false,
-        placeholder: Some("File too large to diff".to_string()),
-    }))
+    Ok(Some(too_large_diff(file_path, status)))
 }
 
 /// Full diff for one file, against the merge-base of HEAD and the base.
@@ -432,6 +439,11 @@ pub fn compute_file_diff(
         additions,
         deletions,
     };
+
+    if !is_binary && old_content.lines().count() + new_content.lines().count() > MAX_CONTENTS_LINES
+    {
+        return Ok(too_large_diff(file_path, status));
+    }
 
     if is_binary {
         return Ok(FileDiff {
@@ -1022,15 +1034,21 @@ mod tests {
     }
 
     #[test]
-    fn file_diff_over_the_size_cap_is_a_placeholder() {
-        let (dir, repo) = setup_test_repo();
-        let head = repo.head().unwrap().peel_to_commit().unwrap();
-        repo.branch("base", &head, false).unwrap();
-        fs::write(dir.path().join("big.txt"), "x\n".repeat(MAX_DIFF_BYTES)).unwrap();
+    fn file_diff_over_the_size_limits_is_a_placeholder() {
+        let cases = [
+            "x".repeat(MAX_CONTENTS_BYTES + 1),
+            "x\n".repeat(MAX_CONTENTS_LINES + 1),
+        ];
+        for content in cases {
+            let (dir, repo) = setup_test_repo();
+            let head = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.branch("base", &head, false).unwrap();
+            fs::write(dir.path().join("big.txt"), content).unwrap();
 
-        let diff = compute_file_diff(dir.path(), Path::new("big.txt"), "base", 3).unwrap();
-        assert!(diff.hunks.is_empty());
-        assert!(diff.placeholder.is_some());
+            let diff = compute_file_diff(dir.path(), Path::new("big.txt"), "base", 3).unwrap();
+            assert!(diff.hunks.is_empty());
+            assert!(diff.placeholder.is_some());
+        }
     }
 
     #[test]
