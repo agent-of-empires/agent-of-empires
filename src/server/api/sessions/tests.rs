@@ -823,6 +823,29 @@ async fn trash_preserves_idempotency_and_rejects_stale_generations_or_profiles(
 }
 
 #[tokio::test]
+async fn unresolved_trash_worktree_recovery_is_a_worktree_restore_conflict() {
+    let state = crate::server::test_support::build_test_app_state(vec![]);
+    let error = lifecycle::LifecycleTargetError::WorktreeRecoveryPending(
+        "worktree is at /p/.aoe-trash/x and could not move back to /p/x: occupied".into(),
+    )
+    .into();
+    let response = lifecycle::lifecycle_rejection(&state, &error).expect("mapped");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::WorktreeRestoreFailed.as_str()
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("/p/.aoe-trash/x") && body.contains("/p/x"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 #[serial_test::serial]
 async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {

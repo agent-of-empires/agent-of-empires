@@ -119,6 +119,30 @@ pub(crate) fn commit_trash_relocation(
     RelocationCommit::Persisted
 }
 
+/// After a lost trash race whose worktree undo failed, point the live row at
+/// the holding path so the next Trash and Restore finish the move. Only while
+/// the row is still the one the race left: live, same generation, no fresh
+/// reservation.
+pub(crate) fn commit_failed_undo(
+    all: &mut [Instance],
+    id: &str,
+    observed_generation: u64,
+    relocation: &crate::session::trash::TrashRelocation,
+) -> bool {
+    let Some(row) = all.iter_mut().find(|instance| instance.id == id) else {
+        return false;
+    };
+    if row.is_trashed()
+        || row.lifecycle_generation != observed_generation
+        || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+    {
+        return false;
+    }
+    row.project_path = relocation.new_project_path.clone();
+    row.pre_trash_project_path = relocation.pre_trash_project_path.clone();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

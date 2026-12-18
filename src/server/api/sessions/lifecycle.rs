@@ -927,14 +927,14 @@ pub async fn trash_session(
                 new_project_path: instance.project_path.clone(),
                 pre_trash_project_path: instance.pre_trash_project_path.clone(),
             });
-        let mut superseded = false;
+        let mut superseded_at = None;
         let committed = store.update(|rows, _| {
             if let Some(relocation) = &relocation {
                 match crate::session::claim::commit_trash_relocation(rows, &worker_id, generation, relocation) {
                     crate::session::claim::RelocationCommit::Persisted => {}
                     crate::session::claim::RelocationCommit::AlreadyGone => return Err(LifecycleTargetError::Missing.into()),
                     crate::session::claim::RelocationCommit::Superseded => {
-                        superseded = true;
+                        superseded_at = rows.iter().find(|row| row.id == worker_id).map(|row| row.lifecycle_generation);
                         return Ok(());
                     }
                 }
@@ -958,11 +958,27 @@ pub async fn trash_session(
             }
             Ok(())
         });
-        if let Some(relocation) = relocation.filter(|_| superseded) {
+        if let Some((relocation, observed)) = relocation.zip(superseded_at) {
             if let crate::session::trash::RestoreOutcome::Failed { reason } =
                 crate::session::trash::undo_raced_relocation(&instance, &relocation)
             {
                 tracing::warn!(target: "session.trash", session = %worker_id, %reason, "could not move superseded trash relocation back");
+                committed?;
+                let holding = relocation.new_project_path.clone();
+                let original = relocation.pre_trash_project_path.clone().unwrap_or_default();
+                let recoverable = crate::session::trash::holding_matches_registered_worktree(
+                    &instance, std::path::Path::new(&holding), std::path::Path::new(&original),
+                );
+                let pointed = recoverable
+                    && store
+                        .update(|rows, _| Ok(crate::session::claim::commit_failed_undo(rows, &worker_id, observed, &relocation)))
+                        .unwrap_or(false);
+                if pointed {
+                    return Err(LifecycleTargetError::WorktreeRecoveryPending(format!(
+                        "worktree is at {holding} and could not move back to {original}: {reason}"
+                    )).into());
+                }
+                return Err(LifecycleTargetError::Busy.into());
             }
             committed?;
             return Err(LifecycleTargetError::Busy.into());
@@ -1438,6 +1454,10 @@ pub(super) enum LifecycleTargetError {
     /// The same refusal, found after a structured worker was stopped.
     #[error("{0}")]
     HostOnlyRefusedAfterStop(String),
+    /// A lost trash race left the worktree in the holding area; the row points
+    /// at it and Trash then Restore finish the move.
+    #[error("{0}")]
+    WorktreeRecoveryPending(String),
     /// An archived or trashed session refuses to launch or resume (#4116).
     #[error(transparent)]
     Blocked(#[from] crate::session::StartBlocked),
@@ -1480,6 +1500,12 @@ pub(crate) fn lifecycle_rejection(
         Some(LifecycleTargetError::HostOnlyRefused(message)) => {
             return Some(crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
+                message.clone(),
+            ))
+        }
+        Some(LifecycleTargetError::WorktreeRecoveryPending(message)) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::WorktreeRestoreFailed,
                 message.clone(),
             ))
         }
