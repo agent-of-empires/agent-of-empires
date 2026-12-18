@@ -416,10 +416,10 @@ impl DaemonClient {
         discard_bounded_body(&mut response).await
     }
 
-    /// `POST /api/daemon/replaced-binary`: tell the daemon a newer binary replaced it.
+    /// `POST /api/daemon/replaced-binary`
     pub async fn report_replaced_binary(
         &self,
-        report: &impl serde::Serialize,
+        report: &serde_json::Value,
     ) -> Result<(), DaemonClientError> {
         let url = self
             .sessions_url

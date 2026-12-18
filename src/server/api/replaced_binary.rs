@@ -59,19 +59,28 @@ pub async fn restart_daemon(
 ) -> Response {
     restart_with(
         &state,
-        || crate::cli::serve::replayable_launch(std::process::id()).is_ok_and(|l| l.is_some()),
-        |exe| crate::cli::serve::restart_command(exe).spawn().map(drop),
+        || crate::cli::serve::launch_is_replayable(std::process::id()),
+        crate::cli::serve::spawn_restart,
     )
     .await
 }
 
 pub(crate) async fn replaced_binary_status(state: &AppState) -> Option<ReplacedBinaryStatus> {
-    let report = held(state).clone()?;
-    let can_restart = tokio::task::spawn_blocking(|| {
-        crate::cli::serve::replayable_launch(std::process::id()).is_ok_and(|l| l.is_some())
+    status_with(state, || {
+        crate::cli::serve::launch_is_replayable(std::process::id())
     })
     .await
-    .unwrap_or(false);
+}
+
+async fn status_with(
+    state: &AppState,
+    replayable: impl FnOnce() -> bool + Send + 'static,
+) -> Option<ReplacedBinaryStatus> {
+    let report = held(state).clone()?;
+    let can_restart = !state.read_only
+        && tokio::task::spawn_blocking(replayable)
+            .await
+            .unwrap_or(false);
     Some(ReplacedBinaryStatus {
         app_version: report.app_version,
         build_version: report.build_version,
@@ -94,26 +103,24 @@ pub(crate) async fn restart_with(
             message.to_string(),
         )
     };
-    let Some(exe) = held(state).as_ref().map(|report| report.exe.clone()) else {
+    let Some(report) = held(state).take() else {
         return unavailable("No replaced binary has been reported");
     };
     if !tokio::task::spawn_blocking(can_restart)
         .await
         .unwrap_or(false)
     {
+        held(state).get_or_insert(report);
         return unavailable("This Daemon was not started by aoe, so it cannot restart itself");
     }
-    if !is_runnable_file(exe).await {
+    if !is_runnable_file(report.exe.clone()).await {
         return unavailable("The reported binary is no longer an executable file");
     }
-    let Some(report) = held(state).take() else {
-        return unavailable("No replaced binary has been reported");
-    };
     let exe = report.exe.clone();
     let spawned = tokio::task::spawn_blocking(move || spawn(&exe))
         .await
         .map_err(std::io::Error::other)
-        .and_then(|spawned| spawned);
+        .and_then(std::convert::identity);
     match spawned {
         Ok(()) => (StatusCode::ACCEPTED, Json(serde_json::json!({}))).into_response(),
         Err(e) => {
@@ -198,6 +205,15 @@ mod tests {
         )
     }
 
+    fn report_of(exe: &Path) -> ReplacedBinaryReport {
+        ReplacedBinaryReport {
+            schema_version: u32::MAX,
+            app_version: "9.9.9".into(),
+            build_version: "new-build".into(),
+            exe: exe.to_path_buf(),
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn report_is_local_only_validated_and_surfaced_by_about() {
@@ -223,48 +239,9 @@ mod tests {
                    "exe": exe})
             .to_string()
         };
-        let about = |peer| send(&app, "GET", "/api/about", peer, None, String::new());
-
-        let rejected = [
-            (
-                "token holder",
-                remote,
-                Some("token"),
-                report(current + 1, &good),
-                403,
-            ),
-            ("schema not newer", local, None, report(current, &good), 409),
-            (
-                "relative path",
-                local,
-                None,
-                report(current + 1, Path::new("aoe")),
-                409,
-            ),
-            (
-                "directory",
-                local,
-                None,
-                report(current + 1, bins.path()),
-                409,
-            ),
-            (
-                "no exec bit",
-                local,
-                None,
-                report(current + 1, &no_exec),
-                409,
-            ),
-            (
-                "wrong type",
-                local,
-                None,
-                r#"{"schema_version":"x"}"#.into(),
-                422,
-            ),
-        ];
-        for (name, peer, bearer, body, expected) in rejected {
-            let (status, _) = send(
+        let newer = |exe: &Path| report(current + 1, exe);
+        let post = |peer, bearer, body| {
+            send(
                 &app,
                 "POST",
                 "/api/daemon/replaced-binary",
@@ -272,27 +249,27 @@ mod tests {
                 bearer,
                 body,
             )
-            .await;
-            assert_eq!(status.as_u16(), expected, "{name}");
-            assert_eq!(
-                about(local).await.1["replaced_binary"],
-                Value::Null,
-                "{name}"
-            );
-        }
+        };
+        let about = || send(&app, "GET", "/api/about", local, None, String::new());
 
-        let (status, _) = send(
-            &app,
-            "POST",
-            "/api/daemon/replaced-binary",
-            local,
-            None,
-            report(current + 1, &good),
-        )
-        .await;
+        let rejected = [
+            (remote, Some("token"), newer(&good), 403),
+            (local, None, report(current, &good), 409),
+            (local, None, newer(Path::new("aoe")), 409),
+            (local, None, newer(bins.path()), 409),
+            (local, None, newer(&no_exec), 409),
+            (local, None, r#"{"schema_version":"x"}"#.into(), 422),
+        ];
+        for (peer, bearer, body, expected) in rejected {
+            let (status, _) = post(peer, bearer, body.clone()).await;
+            assert_eq!(status.as_u16(), expected, "{body}");
+        }
+        assert_eq!(about().await.1["replaced_binary"], Value::Null);
+
+        let (status, _) = post(local, None, newer(&good)).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert_eq!(
-            about(local).await.1["replaced_binary"],
+            about().await.1["replaced_binary"],
             json!({
                 "app_version": "9.9.9",
                 "build_version": "new-build",
@@ -304,9 +281,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn can_restart_needs_a_replayable_launch_on_a_writable_daemon() {
+        for (read_only, replayable, can_restart) in [
+            (false, true, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let state =
+                crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+                    state.read_only = read_only
+                });
+            *state.replaced_binary.lock().unwrap() = Some(report_of(Path::new("/opt/aoe-new")));
+            let status = status_with(&state, move || replayable).await.unwrap();
+            assert_eq!(status.can_restart, can_restart, "read_only={read_only}");
+        }
+    }
+
     #[test]
-    fn restart_command_runs_serve_restart_detached_from_the_daemon_instance() {
-        let command = crate::cli::serve::restart_command(Path::new("/opt/aoe-new"));
+    #[serial_test::serial]
+    fn restart_command_runs_serve_restart_without_the_daemon_instance_env() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let command = crate::cli::serve::restart_command(Path::new("/opt/aoe-new")).unwrap();
         assert_eq!(command.get_program(), "/opt/aoe-new");
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
@@ -321,51 +317,50 @@ mod tests {
     async fn restart_needs_a_held_replayable_report_and_a_successful_spawn() {
         let bins = tempfile::tempdir().unwrap();
         let exe = file_with_mode(bins.path(), "aoe-new", 0o755);
+        let gone = bins.path().join("aoe-gone");
         let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let hold = |exe: &Path| {
-            *state.replaced_binary.lock().unwrap() = Some(ReplacedBinaryReport {
-                schema_version: u32::MAX,
-                app_version: "9.9.9".into(),
-                build_version: "new-build".into(),
-                exe: exe.to_path_buf(),
-            });
-        };
-        let spawned = Arc::new(Mutex::new(Vec::new()));
-        let restart = |can_restart: bool, fail: bool| {
-            let spawned = spawned.clone();
-            restart_with(
-                &state,
-                move || can_restart,
-                move |exe| {
+        let unavailable = (409, "daemon_restart_unavailable");
+        // (held report, replayable, spawn fails, answer, spawns, report held after)
+        let cases = [
+            (None, true, false, unavailable, 0, false),
+            (Some(&exe), false, false, unavailable, 0, true),
+            (Some(&gone), true, false, unavailable, 0, false),
+            (
+                Some(&exe),
+                true,
+                true,
+                (500, "daemon_restart_failed"),
+                1,
+                true,
+            ),
+            (Some(&exe), true, false, (202, ""), 1, false),
+        ];
+        for (held_exe, replayable, fail, answer, spawns, held_after) in cases {
+            *state.replaced_binary.lock().unwrap() = held_exe.map(|exe| report_of(exe));
+            let spawned = Arc::new(Mutex::new(Vec::new()));
+            let spawn = {
+                let spawned = spawned.clone();
+                move |exe: &Path| {
                     spawned.lock().unwrap().push(exe.to_path_buf());
-                    if fail {
-                        Err(std::io::Error::other("spawn failed"))
-                    } else {
-                        Ok(())
+                    match fail {
+                        true => Err(std::io::Error::other("spawn failed")),
+                        false => Ok(()),
                     }
-                },
-            )
-        };
-
-        assert_eq!(restart(true, false).await.status(), StatusCode::CONFLICT);
-        hold(&exe);
-        assert_eq!(restart(false, false).await.status(), StatusCode::CONFLICT);
-        assert!(state.replaced_binary.lock().unwrap().is_some());
-        assert_eq!(
-            restart(true, true).await.status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-        assert!(state.replaced_binary.lock().unwrap().is_some());
-        spawned.lock().unwrap().clear();
-
-        assert_eq!(restart(true, false).await.status(), StatusCode::ACCEPTED);
-        assert_eq!(*spawned.lock().unwrap(), std::slice::from_ref(&exe));
-        assert_eq!(restart(true, false).await.status(), StatusCode::CONFLICT);
-
-        hold(&exe);
-        std::fs::remove_file(&exe).unwrap();
-        spawned.lock().unwrap().clear();
-        assert_eq!(restart(true, false).await.status(), StatusCode::CONFLICT);
-        assert!(spawned.lock().unwrap().is_empty());
+                }
+            };
+            let response = restart_with(&state, move || replayable, spawn).await;
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                (status, body["error"].as_str().unwrap_or("")),
+                answer,
+                "{held_exe:?}"
+            );
+            assert_eq!(*spawned.lock().unwrap(), vec![exe.clone(); spawns]);
+            assert_eq!(state.replaced_binary.lock().unwrap().is_some(), held_after);
+        }
     }
 }

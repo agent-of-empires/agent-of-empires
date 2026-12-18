@@ -1283,14 +1283,16 @@ read-only and CityHall mode.
 
 - `202` with `{}`: the restart was started.
 - `409` with `daemon_restart_unavailable`: no replaced binary was reported, the
-  Daemon was not started by aoe, or the reported binary is gone.
-- `500`: the restart could not be spawned. The report is kept.
+  Daemon was not started by aoe, or the reported binary is gone. A gone binary
+  also clears the report.
+- `500` with `daemon_restart_failed`: the restart could not be spawned. The
+  report is kept.
 
 `GET /api/about` carries `replaced_binary` once a CLI reported a newer binary,
 and `null` before. It has the reported `app_version`, `build_version` and
 `schema_version`, the Daemon's `daemon_build_version` and
-`daemon_schema_version`, and `can_restart`. A Client offers the restart only
-when `can_restart` is true.
+`daemon_schema_version`, and `can_restart`, which is false on a read-only
+Daemon. A Client offers the restart only when `can_restart` is true.
 
 ## POST /api/sessions/{id}/restart
 

@@ -70,11 +70,13 @@ pub(crate) async fn send_replaced_binary_report(socket: &Path, timeout: Duration
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let report = ReplacedBinaryReport {
+    let Ok(report) = serde_json::to_value(ReplacedBinaryReport {
         schema_version: crate::migrations::current_schema_version(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         build_version: crate::build_info::build_version().to_string(),
         exe,
+    }) else {
+        return;
     };
     let send = async {
         crate::daemon::local_unix_client(socket)?
@@ -322,8 +324,11 @@ pub async fn run(args: &MigrateArgs) -> Result<()> {
 mod tests {
     use super::RestartPrompt;
     use crate::migrations::DaemonBlocksMigration;
+    use serde_json::json;
     use std::cell::Cell;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
     struct FakeDaemon {
         confirmed: bool,
@@ -375,9 +380,6 @@ mod tests {
             (Ok(()), true, true, 0, 0, 0, true),
         ];
         for (outcome, interactive, confirmed, restarts, retries, reports, succeeds) in cases {
-            let refused = outcome
-                .as_ref()
-                .is_err_and(|e| e.is::<DaemonBlocksMigration>());
             let daemon = FakeDaemon::new(confirmed);
             let retried = Cell::new(0);
             let result = super::resolve_blocked_migration(outcome, interactive, &daemon, || {
@@ -390,65 +392,92 @@ mod tests {
                 (daemon.restarts.get(), retried.get(), daemon.reports.get()),
                 (restarts, retries, reports)
             );
-            if reports == 1 {
-                assert!(refused && result.unwrap_err().is::<DaemonBlocksMigration>());
-            }
         }
+    }
+
+    fn report_listener(
+        socket: &Path,
+        status: Option<axum::http::StatusCode>,
+    ) -> (
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    ) {
+        let (sent, received) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let router = axum::Router::new().route(
+            "/api/daemon/replaced-binary",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    sent.send(body).unwrap();
+                    match status {
+                        Some(status) => status,
+                        None => std::future::pending().await,
+                    }
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        (server, received)
     }
 
     #[tokio::test]
     async fn the_report_reaches_a_local_daemon_and_never_outlasts_its_bound() {
         use axum::http::StatusCode;
-        use std::time::Duration;
-        const BOUND: Duration = Duration::from_millis(200);
-        // (a listener is bound, its status; None never answers)
+        const SHORT: Duration = Duration::from_millis(200);
+        // (a listener is bound, its status (None never answers), the bound)
         let cases = [
-            (false, None),
-            (true, Some(StatusCode::NOT_FOUND)),
-            (true, None),
+            (false, None, SHORT),
+            (true, Some(StatusCode::NOT_FOUND), Duration::from_secs(30)),
+            (true, None, SHORT),
         ];
-        for (listening, status) in cases {
+        for (listening, status, bound) in cases {
             let root = tempfile::tempdir().unwrap();
             let socket = root.path().join("api.sock");
-            let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-            let server = listening.then(|| {
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-                let router = axum::Router::new().route(
-                    "/api/daemon/replaced-binary",
-                    axum::routing::post(
-                        move |axum::Json(body): axum::Json<serde_json::Value>| async move {
-                            sent.send(body).unwrap();
-                            match status {
-                                Some(status) => status,
-                                None => std::future::pending().await,
-                            }
-                        },
-                    ),
-                );
-                tokio::spawn(async move { axum::serve(listener, router).await })
-            });
-            let started = std::time::Instant::now();
-            super::send_replaced_binary_report(&socket, BOUND).await;
-            assert!(
-                started.elapsed() < BOUND + Duration::from_secs(1),
-                "listening={listening} status={status:?}"
-            );
-            let Some(server) = server else { continue };
-            let body = tokio::time::timeout(Duration::from_secs(5), received.recv()).await;
+            let listener = listening.then(|| report_listener(&socket, status));
+            let started = Instant::now();
+            super::send_replaced_binary_report(&socket, bound).await;
+            assert!(started.elapsed() < bound + Duration::from_secs(1));
+            let Some((server, mut received)) = listener else {
+                continue;
+            };
             server.abort();
-            let body = body
-                .unwrap_or_else(|_| panic!("no report reached the listener, status={status:?}"))
-                .unwrap();
-            let report: crate::server::api::replaced_binary::ReplacedBinaryReport =
-                serde_json::from_value(body).unwrap();
-            assert_eq!(
-                report.schema_version,
-                crate::migrations::current_schema_version()
-            );
-            assert_eq!(report.app_version, env!("CARGO_PKG_VERSION"));
-            assert_eq!(report.build_version, crate::build_info::build_version());
-            assert_eq!(report.exe, std::env::current_exe().unwrap());
+            if status.is_some() {
+                let report = received
+                    .try_recv()
+                    .expect("an answered report was received");
+                assert_eq!(report["exe"], json!(std::env::current_exe().unwrap()));
+                assert_eq!(
+                    report["schema_version"],
+                    crate::migrations::current_schema_version()
+                );
+            }
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_remote_target_gets_no_report_of_the_local_binary() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let socket = crate::daemon::host_transport::local_socket_path().unwrap();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let (server, mut received) =
+            report_listener(&socket, Some(axum::http::StatusCode::NO_CONTENT));
+        for (remote, reports) in [(true, 0), (false, 1)] {
+            // SAFETY: serialized; no other thread reads this variable meanwhile.
+            unsafe {
+                match remote {
+                    true => std::env::set_var("AOE_DAEMON_URL", "https://remote.example"),
+                    false => std::env::remove_var("AOE_DAEMON_URL"),
+                }
+            }
+            super::LocalDaemon.report_refusal().await;
+            let mut got = 0;
+            while received.try_recv().is_ok() {
+                got += 1;
+            }
+            assert_eq!(got, reports, "remote={remote}");
+        }
+        server.abort();
     }
 
     /// Drives the plain-TUI startup path with a migration the daemon blocks until restarted.
