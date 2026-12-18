@@ -266,7 +266,7 @@ export function AcpRuntime({
       else keepNotSent(outcome.text, outcome.attachments, outcome.reason);
       return outcome;
     },
-    [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
+    [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, activityRef, sessionId],
   );
 
   const visiblyBusy = isVisiblyBusy(acp.state);
