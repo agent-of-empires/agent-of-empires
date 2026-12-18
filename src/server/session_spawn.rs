@@ -874,7 +874,7 @@ pub(crate) async fn spawn_structured_session(
                 rollback(native, instance, false);
                 return Err(error.into());
             }
-            refresh_project_mcp_trust(&hook_plan, instance);
+            refresh_project_mcp_trust(&hook_plan, &instance);
             let _namespace = runtime.block_on(worker_state.profile_namespace.read());
             let _submission = runtime.block_on(worker_state.session_service.prompt_submission(&instance.id));
             let _guard = lock.blocking_lock();
@@ -941,7 +941,7 @@ pub(crate) async fn spawn_structured_session(
             rollback(native, instance, false);
             return Err(error.into());
         }
-        refresh_project_mcp_trust(&hook_plan, instance);
+        refresh_project_mcp_trust(&hook_plan, &instance);
 
         let namespace = runtime.block_on(worker_state.profile_namespace.read());
         let submission = runtime.block_on(worker_state.session_service.prompt_submission(&instance.id));

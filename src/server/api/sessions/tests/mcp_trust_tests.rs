@@ -193,7 +193,7 @@ async fn unapproved_repository_hooks_are_refused_before_generating_project_mcp()
         }),
     )
     .await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{refused}");
     assert_eq!(refused["error"], "hooks_need_trust", "{refused}");
     assert!(!project.path().join(".mcp.json").exists());
 }
