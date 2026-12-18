@@ -145,9 +145,15 @@ pub(crate) fn commit_failed_undo(
     true
 }
 
+enum UndoRecovery {
+    Repointed,
+    CommitUnconfirmed,
+    Unchanged(&'static str),
+}
+
 /// Settle a trash race whose worktree undo failed: repoint the live row at the
 /// holding path when it is safe, and return the conflict message saying which.
-/// Never swallows a store error.
+/// A store error is logged at warn and reported without host detail.
 pub(crate) fn recover_failed_undo(
     store: &dyn crate::session::SessionStore,
     instance: &Instance,
@@ -160,12 +166,14 @@ pub(crate) fn recover_failed_undo(
         .pre_trash_project_path
         .as_deref()
         .unwrap_or_default();
-    let refusal = if !crate::session::trash::holding_matches_registered_worktree(
+    let recovery = if !crate::session::trash::holding_matches_registered_worktree(
         instance,
         std::path::Path::new(holding),
         std::path::Path::new(original),
     ) {
-        "the holding path is not the session's registered worktree".to_string()
+        UndoRecovery::Unchanged(
+            "the holding directory exists but is not confirmed as the session's registered worktree",
+        )
     } else {
         match store.update(|rows, _| {
             Ok(commit_failed_undo(
@@ -175,25 +183,41 @@ pub(crate) fn recover_failed_undo(
                 relocation,
             ))
         }) {
-            Ok(true) => {
-                tracing::warn!(target: "session.trash", session = %instance.id, %holding, %original, %reason, "failed trash undo: row repointed at the holding path");
-                return format!(
-                    "worktree is at {holding} and could not move back to {original}: {reason}; \
-                     the session now points at it, so Trash then Restore will move it back"
-                );
+            Ok(true) => UndoRecovery::Repointed,
+            Ok(false) => {
+                UndoRecovery::Unchanged("the row changed since the race, so it was not repointed")
             }
-            Ok(false) => "the row changed since the race, so it was not repointed".to_string(),
+            Err(error) if error.is::<crate::session::SessionCommitApplied>() => {
+                tracing::warn!(target: "session.trash", session = %instance.id, %error, "failed trash undo: row repointed but publication failed");
+                UndoRecovery::CommitUnconfirmed
+            }
             Err(error) => {
                 tracing::warn!(target: "session.trash", session = %instance.id, %error, "failed trash undo: row update failed");
-                "the row update failed".to_string()
+                UndoRecovery::Unchanged("the row update failed")
             }
         }
     };
-    tracing::error!(target: "session.trash", session = %instance.id, %holding, %original, %reason, %refusal, "failed trash undo: row left unchanged");
-    format!(
-        "worktree is at {holding} and could not move back to {original}: {reason}; \
-         the session row was left unchanged ({refusal})"
-    )
+    match recovery {
+        UndoRecovery::Repointed => {
+            tracing::warn!(target: "session.trash", session = %instance.id, %holding, %original, %reason, "failed trash undo: row repointed at the holding path");
+            format!(
+                "worktree is at {holding} and could not move back to {original}: {reason}; \
+                 the session now points at it, so Trash then Restore will move it back"
+            )
+        }
+        UndoRecovery::CommitUnconfirmed => format!(
+            "worktree is at {holding} and could not move back to {original}: {reason}; \
+             the session was repointed at it but publication is unconfirmed, \
+             so Trash then Restore will still move it back"
+        ),
+        UndoRecovery::Unchanged(refusal) => {
+            tracing::error!(target: "session.trash", session = %instance.id, %holding, %original, %reason, %refusal, "failed trash undo: row left unchanged");
+            format!(
+                "worktree could not move back to {original} from {holding}: {reason}; \
+                 the session row was left unchanged ({refusal})"
+            )
+        }
+    }
 }
 
 #[cfg(test)]
