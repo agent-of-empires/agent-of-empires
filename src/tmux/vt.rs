@@ -5045,6 +5045,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let channel = Osc52Channel {
                 name: guard.name().to_string(),
+                receipt: None,
                 owner_id: owner.clone(),
                 target: pane.clone(),
                 clipboard: Arc::new(Mutex::new(None)),
