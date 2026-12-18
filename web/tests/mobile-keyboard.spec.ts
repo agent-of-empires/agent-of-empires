@@ -5,6 +5,7 @@ import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import { mockTerminalApis, seedSettings, type MockHandle } from "./helpers/terminal-mocks";
 import { CLAUDE_PROFILE, CODEX_PROFILE } from "../src/lib/__tests__/agentProfileFixtures";
 import { agentMessageChunk, mockAcpSession } from "./helpers/acpMock";
+import { mockSessionsList } from "./helpers/sessions";
 
 test.use({ ...devices["iPhone 13"] });
 
@@ -205,6 +206,75 @@ test.describe("Mobile surface selection", () => {
     });
     await expect(page.getByTestId("acp-viewport")).toBeVisible();
     await expect.poll(proxyFocused).toBe(false);
+  });
+
+  test("a stale pane tap keeps the keyboard proxy focused through a terminal answer", async ({ page }) => {
+    let revision = 0;
+    let paneAReads = 0;
+    let paneBReads = 0;
+    let paneBHasFeed = true;
+    let answerA!: (document: unknown) => void;
+    const feed = {
+      runtime: "pane",
+      terminal: { keys: true, live_send: "single", attachment: "many" },
+      structured: { transcript: "plugin", prompt: "none", plan: "none", approvals: "none", keys: false },
+    };
+    const withoutFeed = { ...feed, structured: { ...feed.structured, transcript: "none" } };
+    await page.addInitScript(() => {
+      localStorage.setItem("aoe-web-surface-preference", "structured");
+      localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileFontSize: 10, autoOpenKeyboard: true }));
+    });
+    await mockTerminalApis(page);
+    await mockAcpSession(page, {
+      title: "pane-a",
+      initialEvents: [agentMessageChunk("hello")],
+      sessionFields: { view: "terminal", agent_profile: CODEX_PROFILE },
+    });
+    await mockSessionsList(page, () => [
+      { id: "sess-1", title: "pane-a", status: "Running", view: "terminal", agent_profile: CODEX_PROFILE },
+      { id: "pane-b", title: "pane-b", status: "Running", view: "terminal", agent_profile: CODEX_PROFILE },
+    ]);
+    await page.route("**/api/plugins/ui-state", (r) =>
+      r.fulfill({ json: { entries: [], notifications: [], registry_revision: revision } }),
+    );
+    await page.route("**/api/sessions/*/surfaces", async (r) => {
+      if (r.request().url().includes("/sess-1/")) {
+        paneAReads += 1;
+        if (paneAReads === 1) return r.fulfill({ json: feed });
+        return r.fulfill({ json: await new Promise((resolve) => (answerA = resolve)) });
+      }
+      paneBReads += 1;
+      return r.fulfill({ json: paneBHasFeed ? feed : withoutFeed });
+    });
+    const proxyFocused = () =>
+      page.evaluate(() => document.activeElement?.hasAttribute("data-keyboard-proxy") ?? false);
+
+    await page.goto("/");
+    await openMobileSidebar(page);
+    await clickSidebarSession(page, "pane-a");
+    await expect(page.getByTestId("acp-viewport")).toBeVisible();
+    await expect.poll(proxyFocused).toBe(false);
+
+    await openMobileSidebar(page);
+    await clickSidebarSession(page, "pane-b");
+    await expect.poll(() => paneBReads).toBe(1);
+    await expect(page.getByTestId("acp-viewport")).toBeVisible();
+
+    // A capability revision moves B to its terminal while A's cards stay remembered.
+    revision = 1;
+    paneBHasFeed = false;
+    await expect.poll(() => paneBReads, { timeout: 15_000 }).toBe(2);
+    await expect(page.locator("[data-live-terminal]").first()).toBeVisible();
+
+    await openMobileSidebar(page);
+    await clickSidebarSession(page, "pane-a");
+    await expect.poll(() => paneAReads).toBe(2);
+    // A's stale prediction is unknown, so the tap focuses the proxy and the pending read holds it.
+    await expect.poll(proxyFocused).toBe(true);
+
+    answerA(withoutFeed);
+    await expect(page.getByTestId("acp-viewport")).toHaveCount(0);
+    await expect.poll(proxyFocused).toBe(true);
   });
 });
 

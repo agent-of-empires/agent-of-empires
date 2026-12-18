@@ -2840,6 +2840,10 @@ id = "voice"
         let config_revision =
             |state: &serde_json::Value| state["config_revision"].as_u64().expect("revision");
         assert!(config_revision(&configured) > config_revision(&enabled));
+        crate::session::config::update_app_state(|state| state.home_list_width = Some(240))
+            .expect("save state");
+        let state_saved = snapshot().await;
+        assert_eq!(config_revision(&state_saved), config_revision(&configured));
     }
 
     fn install_lazy_plugin(id: &str) {

@@ -170,6 +170,8 @@ export interface DeviceSurface {
   preference: SurfacePreference;
   /** False where the runtime serves one surface, so the dashboard offers no choice. */
   canChoose: boolean;
+  /** Whether this Session's surface document has answered. */
+  read: SurfaceRead;
   /** The pane Sessions this device has drawn as cards, for the stack's keep-alive. */
   cardSessions: ReadonlySet<string>;
   /** The remembered panes a tap can predict cards for: those confirmed at the current capability revision. */
@@ -259,6 +261,7 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
     surface: resolved,
     preference,
     canChoose,
+    read,
     cardSessions: drawnAsCards,
     predictedCards,
     choose,

@@ -1262,7 +1262,7 @@ function AppContent({
   const keyboardProxyViewRef = useRef<RightPanelView>(singlePane ? rightPanelView : "agent");
   const keyboardProxySurfaceRef = useRef<Surface>(surface);
   const transitionKeyboardProxy = useCallback(
-    (nextSessionId: string | null, nextView: RightPanelView, nextSurface: Surface, readOnlyCards = false) => {
+    (nextSessionId: string | null, nextView: RightPanelView, nextSurface: Surface) => {
       const drawsAgentSurface = nextView === "agent";
       if (
         keyboardProxySessionIdRef.current === nextSessionId &&
@@ -1274,18 +1274,25 @@ function AppContent({
       keyboardProxyViewRef.current = nextView;
       keyboardProxySurfaceRef.current = nextSurface;
       clearMobileKeyboardProxyInput();
-      // A feed-only pane panel has no input, so the waiting proxy must not keep the keyboard open.
-      if (readOnlyCards && drawsAgentSurface) closeKeyboardProxy();
     },
-    [closeKeyboardProxy],
+    [],
   );
 
+  const agentView = singlePane ? rightPanelView : "agent";
+  const feedOnlyCards =
+    deviceSurface.read === "ready" &&
+    surface === "structured" &&
+    activeSession !== undefined &&
+    activeSession.view !== "structured";
   // Cover history and programmatic switches before the next input event.
   useLayoutEffect(() => {
-    const feedOnlyCards =
-      surface === "structured" && activeSession !== undefined && activeSession.view !== "structured";
-    transitionKeyboardProxy(activeSessionId, singlePane ? rightPanelView : "agent", surface, feedOnlyCards);
-  }, [activeSession, activeSessionId, singlePane, rightPanelView, surface, transitionKeyboardProxy]);
+    transitionKeyboardProxy(activeSessionId, agentView, surface);
+  }, [activeSessionId, agentView, surface, transitionKeyboardProxy]);
+  // A feed-only pane panel has no input, so blur only after a ready document confirms cards;
+  // a pending read keeps the gesture-authorized proxy focused in case the terminal answers.
+  useLayoutEffect(() => {
+    if (feedOnlyCards && agentView === "agent") closeKeyboardProxy();
+  }, [feedOnlyCards, agentView, closeKeyboardProxy]);
 
   useEffect(() => {
     const proxy = keyboardProxy;
@@ -1321,7 +1328,6 @@ function AppContent({
           sessionId,
           sessionId === activeSessionId && singlePane ? rightPanelView : "agent",
           drawsCards(picked) ? "structured" : "terminal",
-          drawsCards(picked) && picked?.view !== "structured",
         );
         if (route) navigate(route);
         // iOS does not permit a session's asynchronously mounted terminal
@@ -1383,7 +1389,6 @@ function AppContent({
           picked.id,
           picked.id === activeSessionId && singlePane ? rightPanelView : "agent",
           drawsCards(picked) ? "structured" : "terminal",
-          drawsCards(picked) && picked.view !== "structured",
         );
         navigate(`/session/${encodeURIComponent(picked.id)}`);
         // See handleSelectSession: keep focus on the persistent keyboard input

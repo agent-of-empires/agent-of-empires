@@ -4797,9 +4797,10 @@ pub(crate) fn config_stamp(path: &Path) -> ConfigStamp {
 static CONFIG_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CONFIG_REVISION_STAMPS: Mutex<Option<Vec<(PathBuf, ConfigStamp)>>> = Mutex::new(None);
 
-/// Changes whenever the effective configuration files change: the global config, the state
-/// file, or any profile's override. Clients re-read values derived from the effective
-/// configuration, such as pane transcript ownership, when this moves.
+/// Changes whenever the effective configuration changes: the global config or any profile's
+/// override. Clients re-read values derived from the effective configuration, such as pane
+/// transcript ownership, when this moves. `state.toml` is bookkeeping, not effective
+/// configuration, so writes to it do not move this revision.
 pub fn config_revision() -> u64 {
     use std::sync::atomic::Ordering;
     let Some(stamps) = config_revision_stamps() else {
@@ -4818,7 +4819,7 @@ pub fn config_revision() -> u64 {
 fn config_revision_stamps() -> Option<Vec<(PathBuf, ConfigStamp)>> {
     let app_dir = super::get_app_dir_path().ok()?;
     let profiles = app_dir.join("profiles");
-    let mut paths = vec![app_dir.join("config.toml"), app_dir.join("state.toml")];
+    let mut paths = vec![app_dir.join("config.toml")];
     if let Ok(names) = super::list_profile_names_in(&profiles) {
         paths.extend(
             names
