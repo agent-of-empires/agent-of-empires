@@ -293,4 +293,24 @@ mod tests {
             "an agent without an input_line table"
         );
     }
+
+    #[test]
+    fn antigravity_input_line_reads_empty_and_draft_composers() {
+        let agy = |capture: &str| crate::tmux::detect::input_line("antigravity", capture);
+        let top = "\x1b[90m────────";
+        let bottom =
+            "\x1b[90m────────\x1b[2m\x1b[39m ctx \x1b[0m\x1b[33m73%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──";
+        for (body, want) in [
+            ("\x1b[94m>\x1b[39m", InputLine::Empty),
+            ("\x1b[94m>\x1b[39m ", InputLine::Empty),
+            ("\x1b[94m>\x1b[39m fix status", InputLine::Draft),
+        ] {
+            let capture = format!("{top}\n{body}\n{bottom}\n? for shortcuts");
+            assert_eq!(agy(&capture), want, "{body:?}");
+        }
+        assert_eq!(
+            agy("Do you trust the contents?\n\x1b[94m> Yes, I trust this folder\x1b[39m"),
+            InputLine::Unknown
+        );
+    }
 }

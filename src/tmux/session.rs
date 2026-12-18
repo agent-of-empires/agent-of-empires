@@ -1751,6 +1751,33 @@ impl Session {
             == Some(expected))
     }
 
+    /// Whether the pane's own process is a shell. `None` while another process has the
+    /// foreground: a shell its agent opened, or a command run from its shell.
+    pub(crate) fn pane_process_is_shell(
+        &self,
+        pane: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<Option<bool>> {
+        let mut command = crate::tmux::tmux_query_command();
+        command.args([
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{pane_start_command}",
+        ]);
+        let output = deadline.run(&mut command)?;
+        let text = String::from_utf8(output.stdout)?;
+        let fields: Vec<&str> = text.splitn(4, '\t').collect();
+        let ["0", pid, current, start] = fields[..] else {
+            return Ok(None);
+        };
+        let pid = pid.parse()?;
+        let in_front = process::foreground_group_leader(pid)? == Some(pid);
+        let protected = start.contains(PANE_ENV_FILE_PREFIX);
+        Ok(in_front.then(|| super::utils::is_pane_running_shell_command(current, protected)))
+    }
+
     fn observe_agent_pane(
         &self,
         pane: &str,
@@ -5103,9 +5130,12 @@ mod tests {
             anyhow::ensure!(output.status.success(), "{:?}", output.stderr);
             Ok(())
         };
-        command(&["split-window", "-t", &pane, "-d", reader])?;
+        let sibling = crate::tmux::test_helpers::split_pane(guard.name(), reader);
         wait_for_text(&session, "reader-ready", "raw reader", |s| {
             s.capture_pane(20)
+        });
+        wait_for_text(&session, "reader-ready", "sibling raw reader", |s| {
+            s.try_capture_pane_in(&sibling, 20)
         });
         let receipt = session.observe_input_pane(&pane)?;
 
@@ -5141,7 +5171,11 @@ mod tests {
         command(&["choose-tree", "-s", "-t", &pane])?;
         Session::send_observed_input_bytes(&receipt, b"fresh\r", || {})?;
         wait_for_text(&session, "received:<fresh>", "guarded receiver", |s| {
-            s.capture_pane(20)
+            s.try_capture_pane_in(&pane, 20)
+        });
+        command(&["send-keys", "-t", &sibling, "sibling-only", "Enter"])?;
+        wait_for_text(&session, "received:<sibling-only>", "sibling reader", |s| {
+            s.try_capture_pane_in(&sibling, 20)
         });
         Ok(())
     }

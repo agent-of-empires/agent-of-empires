@@ -522,6 +522,29 @@ impl PinnedAgentPane {
     }
 }
 
+/// The pane last seen running a program, not a shell, and how often it was a shell since.
+#[derive(Default)]
+struct ShellWatch(Option<String>, u32);
+
+impl ShellWatch {
+    /// True from the second sight of the shell, as a relaunch may start through one. A pane
+    /// that was a shell all along never counts.
+    fn program_replaced(
+        &mut self,
+        session: &crate::tmux::Session,
+        receipt: &crate::session::LegacyToolObservation,
+    ) -> bool {
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let pane = &receipt.identity.pane_id;
+        match session.pane_process_is_shell(pane, &deadline) {
+            Ok(Some(false)) => *self = Self(Some(pane.clone()), 0),
+            Ok(Some(true)) if self.0.as_ref() == Some(pane) => self.1 += 1,
+            _ => {}
+        }
+        self.1 > 1
+    }
+}
+
 /// Coalesced one-shot tmux dispatcher. The grant lease is checked before
 /// acquiring size ownership and before each fork, including queued work.
 pub(in crate::tui) struct LiveSendWorker {
@@ -533,6 +556,7 @@ pub(in crate::tui) struct LiveSendWorker {
     /// after entry, so a web "take over" wins instead of ping-ponging.
     lock_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pane_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shell_took_over: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set by the worker when resize-window fails or times out. Paint consumes
     /// the flag and schedules a bounded retry for the same geometry.
     resize_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -545,8 +569,16 @@ impl LiveSendWorker {
         capture_wake: Option<LiveCaptureWake>,
         lease: crate::tui::session_feed::NativeLease,
         pinned_pane: Option<crate::daemon::AgentPaneIdentity>,
+        watch_shell: bool,
     ) -> Self {
-        Self::spawn_for_pane(tmux_name, capture_wake, lease, pinned_pane, None)
+        Self::spawn_for_pane(
+            tmux_name,
+            capture_wake,
+            lease,
+            pinned_pane,
+            None,
+            watch_shell,
+        )
     }
 
     pub(super) fn spawn_for_pane(
@@ -555,12 +587,15 @@ impl LiveSendWorker {
         lease: crate::tui::session_feed::NativeLease,
         pinned_pane: Option<crate::daemon::AgentPaneIdentity>,
         input_receipt: Option<crate::session::LegacyToolObservation>,
+        watch_shell: bool,
     ) -> Self {
         let (tx, rx) = channel::<WorkerMsg>();
         let lock_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_lock_lost = std::sync::Arc::clone(&lock_lost);
         let pane_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_pane_lost = std::sync::Arc::clone(&pane_lost);
+        let shell_took_over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_shell_took_over = std::sync::Arc::clone(&shell_took_over);
         let resize_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_resize_failed = std::sync::Arc::clone(&resize_failed);
         let pinned_pane = pinned_pane.map(|identity| {
@@ -616,6 +651,13 @@ impl LiveSendWorker {
                 return;
             }
             let mut observed = thread_receipt.as_deref().cloned().or_else(observe);
+            let mut shell_watch = (watch_shell && input_pane.is_none()).then(ShellWatch::default);
+            if let (Some(watch), Some(receipt)) = (&mut shell_watch, &observed) {
+                watch.program_replaced(&session, receipt);
+            }
+            if !lease.is_valid() {
+                return;
+            }
             // Entry is explicit user intent, so it forces the lock even over a live
             // holder. False means the session is missing or broken at entry, or another
             // surface won the confirm-read race; the retry on the next resize batch tells
@@ -633,19 +675,38 @@ impl LiveSendWorker {
                 }
                 still_owner
             };
-            let target_lost = |pane: Option<&crate::session::LegacyToolObservation>| {
-                let Some(pane) = pane else {
-                    return false;
-                };
-                let lost = input_target_lost(&session, pane);
-                if lost {
-                    if let Some(pin) = &input_pane {
-                        pin.lost.store(true, Ordering::Relaxed);
-                    } else {
-                        thread_pane_lost.store(true, Ordering::Relaxed);
-                    }
+            let mark_target_lost = |pane: Option<&crate::session::LegacyToolObservation>,
+                                    saw_program: bool| {
+                if let Some(pin) = &input_pane {
+                    pin.lost.store(true, Ordering::Relaxed);
+                } else if saw_program
+                    && pane.is_some_and(|receipt| {
+                        let id = &receipt.identity.pane_id;
+                        session.observe_input_pane(id).is_ok_and(|current| {
+                            current.server == receipt.server
+                                && current.identity.session_id == receipt.identity.session_id
+                                && session
+                                    .pane_process_is_shell(
+                                        id,
+                                        &crate::tmux::TmuxCommandDeadline::new(),
+                                    )
+                                    .is_ok_and(|shell| shell == Some(true))
+                        })
+                    })
+                {
+                    thread_shell_took_over.store(true, Ordering::Relaxed);
+                } else {
+                    thread_pane_lost.store(true, Ordering::Relaxed);
                 }
-                lost
+            };
+            let target_lost = |pane: Option<&crate::session::LegacyToolObservation>,
+                               watch: Option<&ShellWatch>| {
+                if pane.is_some_and(|receipt| input_target_lost(&session, receipt)) {
+                    mark_target_lost(pane, watch.is_some_and(|watch| watch.0.is_some()));
+                    true
+                } else {
+                    false
+                }
             };
 
             // Block (up to a heartbeat) for the first message, then drain what piled up.
@@ -680,7 +741,7 @@ impl LiveSendWorker {
                         // Size ownership only gates resize. Input stays tied to the pane.
                         let mut resize_unverified = false;
                         if batch_needs_owner_first(&batch) {
-                            if target_lost(observed.as_ref()) {
+                            if target_lost(observed.as_ref(), shell_watch.as_ref()) {
                                 break;
                             }
                             if !owned {
@@ -734,11 +795,10 @@ impl LiveSendWorker {
                                     thread_resize_failed.store(false, Ordering::Relaxed);
                                 }
                                 ResizeDispatchResult::TargetLost => {
-                                    if let Some(pin) = &input_pane {
-                                        pin.lost.store(true, Ordering::Relaxed);
-                                    } else {
-                                        thread_pane_lost.store(true, Ordering::Relaxed);
-                                    }
+                                    mark_target_lost(
+                                        observed.as_ref(),
+                                        shell_watch.as_ref().is_some_and(|watch| watch.0.is_some()),
+                                    );
                                     break;
                                 }
                                 ResizeDispatchResult::None => {}
@@ -749,7 +809,7 @@ impl LiveSendWorker {
                         }
 
                         if last_owner_maintenance.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
-                            if target_lost(observed.as_ref()) {
+                            if target_lost(observed.as_ref(), shell_watch.as_ref()) {
                                 break;
                             }
                             if maintain(owned) {
@@ -761,7 +821,7 @@ impl LiveSendWorker {
                         // Idle heartbeat: a failed refresh here is usually the earliest
                         // takeover signal (the web steals while the desktop sits idle), so
                         // `maintain` flags it and the UI exits without waiting for input.
-                        if target_lost(observed.as_ref()) {
+                        if target_lost(observed.as_ref(), shell_watch.as_ref()) {
                             break;
                         }
                         if maintain(owned) {
@@ -771,8 +831,8 @@ impl LiveSendWorker {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
                 // Detect a replaced foreground process even when nobody types.
-                if let Some(pane) = &input_pane {
-                    if last_pin_check.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
+                if last_pin_check.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
+                    if let Some(pane) = &input_pane {
                         if pane.confirm_loss(|identity| {
                             let deadline = crate::tmux::TmuxCommandDeadline::new();
                             session
@@ -781,8 +841,15 @@ impl LiveSendWorker {
                         }) {
                             break;
                         }
-                        last_pin_check = std::time::Instant::now();
+                    } else if shell_watch
+                        .as_mut()
+                        .zip(observed.as_ref())
+                        .is_some_and(|(watch, receipt)| watch.program_replaced(&session, receipt))
+                    {
+                        thread_shell_took_over.store(true, Ordering::Relaxed);
+                        break;
                     }
+                    last_pin_check = std::time::Instant::now();
                 }
             }
             if let Some(sizing) = pinned_sizing {
@@ -803,6 +870,7 @@ impl LiveSendWorker {
             input_receipt,
             lock_lost,
             pane_lost,
+            shell_took_over,
             resize_failed,
         }
     }
@@ -829,6 +897,11 @@ impl LiveSendWorker {
                 .pinned_pane
                 .as_ref()
                 .is_some_and(|pane| pane.lost.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(super) fn shell_took_over(&self) -> bool {
+        self.shell_took_over
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether this worker lost size ownership.
@@ -2778,6 +2851,7 @@ mod tests {
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
             None,
+            false,
         );
         wait_until(
             "worker owns the original pane",
@@ -2798,6 +2872,7 @@ mod tests {
             crate::tui::session_feed::NativeLease::valid_for_test(),
             None,
             Some(original.clone()),
+            false,
         );
         late_worker.send(TmuxKey::Literal("STALE-BEFORE-START".into()));
         wait_until(
@@ -3537,6 +3612,7 @@ mod tests {
             crate::tui::session_feed::NativeLease::valid_for_test(),
             None,
             Some(original),
+            false,
         );
         worker.send(TmuxKey::Literal("FRESH_INPUT".into()));
         worker.send(TmuxKey::Named("Enter".into()));
@@ -3600,6 +3676,41 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn a_pane_that_is_a_shell_never_counts_as_replaced() {
+        use crate::tmux::test_helpers::{
+            only_pane_id, require_tmux, settle_server, TmuxTestSession,
+        };
+        require_tmux!();
+        settle_server();
+        let tmux = |args: &[&str]| {
+            let status = crate::tmux::tmux_command().args(args).status().unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        let shell = TmuxTestSession::new("aoe_test_live_shell");
+        tmux(&["new-session", "-d", "-s", shell.name(), "sh"]);
+        let pane = only_pane_id(shell.name());
+        let session = crate::tmux::Session::from_name(shell.name());
+        let receipt = session.observe_input_pane(&pane).unwrap();
+        let mut watch = ShellWatch::default();
+        // At the prompt, while a command runs, and after it.
+        for (keys, expected) in [
+            (&["Enter"][..], Some(true)),
+            (&["cat", "Enter"], None),
+            (&["C-c"], Some(true)),
+        ] {
+            tmux(&[&["send-keys", "-t", pane.as_str()], keys].concat());
+            wait_until(keys[0], std::time::Duration::from_secs(5), || {
+                let deadline = crate::tmux::TmuxCommandDeadline::new();
+                session
+                    .pane_process_is_shell(&pane, &deadline)
+                    .is_ok_and(|is_shell| is_shell == expected)
+            });
+            (0..3).for_each(|_| assert!(!watch.program_replaced(&session, &receipt), "{keys:?}"));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn recovered_live_send_worker_keeps_every_input_on_the_receipt_pane() {
         use crate::tmux::test_helpers::{
             only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
@@ -3634,6 +3745,7 @@ mod tests {
             }),
             crate::tui::session_feed::NativeLease::valid_for_test(),
             Some(crate::tmux::test_helpers::observe_test_agent(name, &pinned)),
+            false,
         );
         let send = |key| {
             let before = *wake.0.lock().unwrap();
@@ -3725,6 +3837,7 @@ mod tests {
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
             None,
+            false,
         );
         worker.resize(80, 24);
         wait_until(
@@ -3820,6 +3933,7 @@ mod tests {
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
             None,
+            false,
         );
         wait_until(
             "worker entry steal",
@@ -3881,6 +3995,7 @@ mod tests {
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
             None,
+            false,
         );
         worker.resize(60, 20);
         wait_until(
@@ -3942,6 +4057,7 @@ mod tests {
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
             None,
+            false,
         );
         worker.resize(60, 20);
         wait_until(

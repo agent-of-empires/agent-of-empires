@@ -1400,6 +1400,7 @@ where
         return;
     }
     let path = format!("/sessions/{session_id}/acp");
+    // Approval and question alerts bypass active-device targeting.
     let subs = push.store.snapshot().await;
     if subs.is_empty() {
         return;
