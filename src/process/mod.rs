@@ -1985,7 +1985,12 @@ impl RunnerProcessGuard {
                 {
                     return Ok(true);
                 }
-                let pids: Vec<u32> = state.descendants.iter().map(|d| d.pid).collect();
+                let pids: Vec<u32> = state
+                    .descendants
+                    .iter()
+                    .filter(|d| !d.handle.physically_exited().unwrap_or(false))
+                    .map(|d| d.pid)
+                    .collect();
                 tracing::warn!(
                     target: "process.reap",
                     pid = self.pid,
