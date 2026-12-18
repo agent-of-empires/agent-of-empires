@@ -649,13 +649,6 @@ mod tests {
         git.create_worktree("stranded", &worktree, true, None)
             .unwrap();
         let mut row = Instance::new("stranded", worktree.to_str().unwrap());
-        let mut moved = row.clone();
-        moved.trash();
-        let crate::session::trash::RelocateOutcome::Relocated { .. } =
-            crate::session::trash::relocate_worktree_to_trash(&mut moved)
-        else {
-            panic!("relocation should succeed");
-        };
         row.worktree_info = Some(crate::session::WorktreeInfo {
             branch: "stranded".into(),
             main_repo_path: main.to_string_lossy().into_owned(),
@@ -663,17 +656,24 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             base_branch: None,
         });
+        let mut moved = row.clone();
+        moved.trash();
+        let crate::session::trash::RelocateOutcome::Relocated { .. } =
+            crate::session::trash::relocate_worktree_to_trash(&mut moved)
+        else {
+            panic!("relocation should succeed");
+        };
+        let holding = Path::new(&moved.project_path).canonicalize().unwrap();
+        let listed = git.list_worktrees_with_abandoned_purges().unwrap();
+        assert!(listed.iter().any(|entry| entry.path == holding));
+
         row.pre_trash_project_path = Some(worktree.to_string_lossy().into_owned());
         let (orphans, _) = find_orphaned_worktrees(std::slice::from_ref(&row), &git).unwrap();
-        assert!(!orphans
-            .iter()
-            .any(|entry| entry.path == Path::new(&moved.project_path)));
+        assert!(!orphans.iter().any(|entry| entry.path == holding));
 
         // A refused recovery leaves a live row at the original path with no marker.
         row.pre_trash_project_path = None;
         let (orphans, _) = find_orphaned_worktrees(std::slice::from_ref(&row), &git).unwrap();
-        assert!(!orphans
-            .iter()
-            .any(|entry| entry.path == Path::new(&moved.project_path)));
+        assert!(!orphans.iter().any(|entry| entry.path == holding));
     }
 }
