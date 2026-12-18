@@ -332,7 +332,7 @@ fn observe_recovered_worktree(
 }
 
 #[cfg(test)]
-type WorktreeObservationHook = (String, Box<dyn FnOnce() + Send>);
+pub(super) type WorktreeObservationHook = (String, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
 pub(super) static AFTER_WORKTREE_OBSERVATION: std::sync::Mutex<Option<WorktreeObservationHook>> =
     std::sync::Mutex::new(None);
@@ -341,7 +341,10 @@ pub(super) static BEFORE_RECOVERED_COMMIT: std::sync::Mutex<Option<WorktreeObser
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
-fn notify_recovery_hook(hook: &std::sync::Mutex<Option<WorktreeObservationHook>>, id: &str) {
+pub(super) fn notify_recovery_hook(
+    hook: &std::sync::Mutex<Option<WorktreeObservationHook>>,
+    id: &str,
+) {
     let hook = {
         let mut slot = hook.lock().unwrap();
         if slot.as_ref().is_some_and(|(target, _)| target == id) {

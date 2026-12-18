@@ -784,6 +784,11 @@ pub async fn touch_session_access(
     drop(namespace);
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
 }
+#[cfg(test)]
+pub(super) static BEFORE_TRASH_COMMIT: std::sync::Mutex<
+    Option<super::rename::WorktreeObservationHook>,
+> = std::sync::Mutex::new(None);
+
 /// Recheck ownership under identity and lifecycle exclusion before relocation.
 pub async fn trash_session(
     State(state): State<Arc<AppState>>,
@@ -928,6 +933,8 @@ pub async fn trash_session(
                 pre_trash_project_path: instance.pre_trash_project_path.clone(),
             });
         let mut superseded_at = None;
+        #[cfg(test)]
+        super::rename::notify_recovery_hook(&BEFORE_TRASH_COMMIT, &worker_id);
         let committed = store.update(|rows, _| {
             if let Some(relocation) = &relocation {
                 match crate::session::claim::commit_trash_relocation(rows, &worker_id, generation, relocation) {

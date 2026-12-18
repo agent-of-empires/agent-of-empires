@@ -14804,3 +14804,72 @@ async fn stop_session_if_highest_seq_and_initiator() {
         "{events:?}"
     );
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn trash_with_superseded_commit_and_failed_undo_repoints_the_live_row() -> anyhow::Result<()>
+{
+    let _home = crate::session::test_support::isolate_app_dir();
+    let root = tempfile::tempdir()?;
+    let main = root.path().join("main");
+    let original = root.path().join("wt");
+    let repo = git2::Repository::init(&main)?;
+    let signature = git2::Signature::now("Test", "test@example.com")?;
+    let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+    repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
+    crate::git::GitWorktree::new(main.clone())?.create_worktree("raced", &original, true, None)?;
+    let mut row = Instance::new("Raced", original.to_str().unwrap());
+    row.status = Status::Stopped;
+    row.worktree_info = Some(worktree("raced", main.to_string_lossy().into_owned(), None));
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let (hook_storage, hook_id, occupied) = (
+        Storage::new_unwatched("default")?,
+        id.clone(),
+        original.clone(),
+    );
+    *super::lifecycle::BEFORE_TRASH_COMMIT.lock().unwrap() = Some((
+        id.clone(),
+        Box::new(move || {
+            std::fs::create_dir_all(&occupied).unwrap();
+            hook_storage
+                .update(|rows, _| {
+                    let row = rows.iter_mut().find(|row| row.id == hook_id).unwrap();
+                    row.untrash();
+                    row.release_lifecycle_reservation_if_owned(
+                        crate::session::LifecycleOperation::Trash,
+                        row.lifecycle_generation,
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        }),
+    ));
+    let response = trash_session(State(state.clone()), Path(id.clone()), None)
+        .await
+        .into_response();
+    let response = assert_response_status(response, StatusCode::CONFLICT, "superseded trash").await;
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::WorktreeRestoreFailed.as_str()
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await?)?;
+    let live = storage
+        .load()?
+        .into_iter()
+        .find(|row| row.id == id)
+        .unwrap();
+    assert!(!live.is_trashed());
+    let original = original.to_str().unwrap();
+    assert_eq!(live.pre_trash_project_path.as_deref(), Some(original));
+    assert_ne!(live.project_path, original);
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message.contains(&live.project_path) && message.contains(original),
+        "{message}"
+    );
+    assert!(std::path::Path::new(&live.project_path).exists());
+    Ok(())
+}
