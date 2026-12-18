@@ -112,6 +112,8 @@ impl TerminalManager {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
+                #[cfg(unix)]
+                cmd.process_group(0);
                 for (k, v) in &env.inherit {
                     cmd.env(k, v);
                 }
@@ -120,20 +122,27 @@ impl TerminalManager {
                 }
                 cmd.spawn()?
             }
-            None => Command::new(command)
-                .args(&args)
-                .current_dir(&cwd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                // Kill the child if the prompt task is dropped on a
-                // force-stop / cancel-escalation worker teardown.
-                .kill_on_drop(true)
-                .spawn()?,
+            None => {
+                let mut cmd = Command::new(command);
+                cmd.args(&args)
+                    .current_dir(&cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                #[cfg(unix)]
+                cmd.process_group(0);
+                cmd.spawn()?
+            }
         };
 
+        // A dropped future (force-stop / cancel-escalation) must take the
+        // child's descendants down too; `kill_on_drop` only reaches the child.
+        let mut group = child.id().map(GroupKillGuard);
         // Drain stdout, stderr, and wait() concurrently; sequential reads deadlock on a full pipe.
         let raw = child.wait_with_output().await?;
+        // Reaped: the pid may be recycled, so do not killpg it.
+        group.take();
         let output = TerminalOutput {
             stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
@@ -160,9 +169,61 @@ impl TerminalManager {
     }
 }
 
+/// SIGKILLs the child's process group on drop.
+struct GroupKillGuard(u32);
+
+impl Drop for GroupKillGuard {
+    fn drop(&mut self) {
+        crate::process::worker::kill_process_group(self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dropping `create_and_run` must kill the command's descendants, not
+    /// only the command itself.
+    #[tokio::test]
+    async fn dropped_run_kills_descendants() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 600 & echo $! > {}; wait", pidfile.display());
+        let mgr = TerminalManager::new();
+        let cwd = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            mgr.create_and_run("s-orphan", "sh", vec!["-c".into(), script], cwd, None)
+                .await
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no pid file");
+            tokio::task::yield_now().await;
+        };
+        task.abort();
+        let _ = task.await;
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while crate::process::process_executing(pid).unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        if !gone {
+            let _ = std::process::Command::new("kill")
+                .arg("-9")
+                .arg(pid.to_string())
+                .status();
+        }
+        assert!(gone, "descendant {pid} survived the dropped run");
+    }
 
     /// Both pipes must be drained concurrently or a writer fills its buffer
     /// and blocks forever.
