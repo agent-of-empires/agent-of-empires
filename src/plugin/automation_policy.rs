@@ -39,6 +39,37 @@ pub(crate) enum ModeDecision {
     CatalogNotDiscovered,
 }
 
+/// The own-adapter name for `agent_key` and the agent a session created for it launches.
+fn picked_agent(
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    agent_key: &str,
+    default_agent: &str,
+) -> (Option<String>, String) {
+    let own =
+        crate::acp::agent_registry::pick_own_acp_agent_name(registry, session, agent_key, None);
+    let picked = own.clone().unwrap_or_else(|| default_agent.to_string());
+    (own, picked)
+}
+
+/// The mode a plugin-created session persists: the requested one, else the launched agent's
+/// declared `initial_mode`, the same row [`classify_mode`] classifies an omission by.
+pub(crate) fn session_mode(
+    agent_key: &str,
+    mode_id: Option<&str>,
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    default_agent: &str,
+) -> Option<String> {
+    mode_id.map(str::to_owned).or_else(|| {
+        let (_, picked) = picked_agent(registry, session, agent_key, default_agent);
+        registry
+            .launched_row(&picked, session)?
+            .initial_mode
+            .clone()
+    })
+}
+
 /// Classify `mode_id` for the adapter a session created for `agent_key` launches, picked as
 /// session creation picks it (falling back to `default_agent`). Declared modes count only when
 /// that adapter is a plugin's; a built-in or the user's own command declares none. The static
@@ -53,9 +84,8 @@ pub(crate) fn classify_mode(
     session: &crate::session::config::SessionConfig,
     default_agent: &str,
 ) -> ModeDecision {
-    let own =
-        crate::acp::agent_registry::pick_own_acp_agent_name(registry, session, agent_key, None);
-    let picked = own.as_deref().unwrap_or(default_agent);
+    let (own, picked) = picked_agent(registry, session, agent_key, default_agent);
+    let picked = picked.as_str();
     let row = registry.launched_row(picked, session);
     let declared = row.map_or(&[][..], |agent| agent.modes.as_slice());
     let initial_mode = row.and_then(|agent| agent.initial_mode.as_deref());
@@ -628,6 +658,36 @@ mod tests {
                 crate::acp::agent_profiles::resolve("claude").execution,
                 "{overlap}"
             );
+        }
+    }
+
+    #[test]
+    fn an_omitted_mode_persists_the_declared_initial_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let acp = |profile: &str| {
+            registry_of(vec![acp_plugin(
+                "acme.zeta",
+                "zeta",
+                "zeta-acp",
+                profile,
+                dir.path(),
+            )])
+        };
+        let with = acp(
+            "[agent_integrations.acp.profile]\ninitial_mode = \"review\"\n\
+             [[agent_integrations.acp.profile.modes]]\nid = \"review\"\n\
+             approval_class = \"interactive\"\n",
+        );
+        let without = acp("");
+        let session = Default::default();
+        // registry, requested mode, persisted mode
+        for (registry, requested, expected) in [
+            (&with, None, Some("review")),
+            (&with, Some("plan"), Some("plan")),
+            (&without, None, None),
+        ] {
+            let got = session_mode("zeta", requested, registry, &session, "claude");
+            assert_eq!(got.as_deref(), expected, "{requested:?}");
         }
     }
 
