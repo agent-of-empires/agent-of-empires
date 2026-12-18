@@ -270,7 +270,6 @@ impl DiffView {
                 }
                 Err(e) => {
                     let message = format!("Failed to compute diff: {}", e);
-                    self.error_message = Some(message.clone());
                     let file = self.files[self.selected_file].clone();
                     self.diff_cache.insert(
                         path.clone(),
@@ -630,11 +629,15 @@ mod tests {
         });
 
         assert!(view.get_current_diff().unwrap().placeholder.is_some());
-        assert!(view.error_message.take().is_some());
+        view.diff_cache
+            .get_mut(std::path::Path::new("a.txt"))
+            .unwrap()
+            .placeholder = Some("cached".into());
 
-        assert!(view.get_current_diff().unwrap().placeholder.is_some());
-        assert!(view.error_message.is_none());
-        assert_eq!(view.diff_cache.len(), 1);
+        assert_eq!(
+            view.get_current_diff().unwrap().placeholder.as_deref(),
+            Some("cached")
+        );
     }
 
     #[test]
