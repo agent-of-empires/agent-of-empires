@@ -1483,6 +1483,7 @@ mod tests {
                 .args(["kill-session", "-t", tool.session_name()])
                 .status()?
                 .success());
+            crate::tmux::test_helpers::settle_server();
             let replacement_proof = if replacement {
                 if legacy_replacement {
                     assert!(crate::tmux::tmux_command()
@@ -1613,6 +1614,7 @@ mod tests {
             .args(["kill-session", "-t", tool.session_name()])
             .status()?
             .success());
+        crate::tmux::test_helpers::settle_server();
         let (_, created) = row.start_tool_with_size_in("probe", None, &store, None, None)?;
         assert!(created);
         assert!(original.all_exited()?);

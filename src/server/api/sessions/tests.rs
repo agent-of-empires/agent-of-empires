@@ -7020,6 +7020,7 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
         let _ = crate::tmux::tmux_command()
             .args(["kill-session", "-t", &pane])
             .output();
+        crate::tmux::test_helpers::settle_server();
         assert_eq!(response.status(), want, "stored_row={stored_row}");
         if stored_row {
             assert!(storage.load().unwrap()[0].is_archived());
