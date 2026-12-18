@@ -141,12 +141,12 @@ pub struct RichFileContentsResponse {
     pub truncated: bool,
 }
 
-/// Caps for the contents-based diff endpoint. The client renders with a
-/// virtualized, off-main-thread highlighter, so the real cost is JSON payload
-/// size: the byte cap guards against pathological payloads and the line cap is
-/// a backstop.
-pub(super) const MAX_CONTENTS_BYTES: usize = 5_000_000;
-const MAX_CONTENTS_LINES: usize = 200_000;
+// Caps for the contents-based diff endpoint, shared with the TUI. The client
+// renders with a virtualized, off-main-thread highlighter, so the real cost is
+// JSON payload size: the byte cap guards against pathological payloads and the
+// line cap is a backstop.
+pub(super) use crate::git::diff::MAX_CONTENTS_BYTES;
+use crate::git::diff::MAX_CONTENTS_LINES;
 
 /// Validate a user-supplied relative file path against a workdir.
 ///
