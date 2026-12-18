@@ -2012,6 +2012,8 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
         }
         if let Some(path) = &new_path {
             inst.project_path = path.clone();
+            // A row left at a trash holding path by a failed undo carries a marker.
+            inst.pre_trash_project_path = None;
         }
         if let Some(branch) = &new_branch {
             if let Some(wt) = inst.worktree_info.as_mut() {

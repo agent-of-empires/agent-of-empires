@@ -590,6 +590,8 @@ async fn edit_session(
                     })?
                     .to_string_lossy()
                     .into_owned();
+            // A row left at a trash holding path by a failed undo carries a marker.
+            after.pre_trash_project_path = None;
             if rename_branch {
                 after.worktree_info.as_mut().expect("checked above").branch =
                     crate::session::builder::git_sanitize_branch_name(name);
