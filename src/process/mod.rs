@@ -2112,6 +2112,17 @@ impl RunnerProcessGuard {
     /// it. Best effort: a process forked after this snapshot is missed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn capture_descendants(&self, budget: usize) -> anyhow::Result<(Vec<Descendant>, bool)> {
+        self.capture_descendants_excluding(std::process::id(), budget)
+    }
+
+    /// Never captures `excluded_pid` or its subtree: the Daemon can be forked under an agent
+    /// by `aoe acp tail`, and stopping that Session must not signal it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn capture_descendants_excluding(
+        &self,
+        excluded_pid: u32,
+        budget: usize,
+    ) -> anyhow::Result<(Vec<Descendant>, bool)> {
         let attested = !self.obsolete
             && self.fingerprint.is_some()
             && runner_birth_identity(self.pid)?
@@ -2131,8 +2142,17 @@ impl RunnerProcessGuard {
         };
         // An incomplete table still yields candidates; each passes the identity checks below.
         unproven |= !complete;
+        let mut excluded = std::collections::HashSet::from([excluded_pid]);
         for pid in tree {
-            if pid == self.pid {
+            if pid == self.pid || excluded.contains(&pid) {
+                continue;
+            }
+            if platform::process_parent(pid)
+                .ok()
+                .flatten()
+                .is_some_and(|parent| excluded.contains(&parent))
+            {
+                excluded.insert(pid);
                 continue;
             }
             if handles.len() >= budget || Instant::now() >= deadline {
@@ -3274,6 +3294,56 @@ mod tests {
     fn a_failed_descendant_discovery_is_an_incomplete_census() {
         let (handles, unproven) = discovery_or_incomplete(1, Err(anyhow::anyhow!("probe failed")));
         assert!(handles.is_empty() && unproven);
+    }
+
+    /// Kills the listed pids on drop so a failed assertion leaks nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct KillPids(Vec<u32>);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for KillPids {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn capture_skips_the_excluded_pid_and_its_subtree() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        // Runner children: `a` (stands in for the Daemon) with its own child `gc`, and `b`.
+        let mut runner = Command::new("sh")
+            .arg("-c")
+            .arg(r#"sh -c "$1" sh & echo "a $!"; sleep 600 & echo "b $!"; wait"#)
+            .arg("sh")
+            .arg(r#"sleep 600 & echo "gc $!"; wait"#)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut cleanup = KillPids(vec![runner.id()]);
+        let mut lines = BufReader::new(runner.stdout.take().unwrap()).lines();
+        let mut pids = HashMap::new();
+        while pids.len() < 3 {
+            let line = lines.next().unwrap().unwrap();
+            let (name, pid) = line.split_once(' ').unwrap();
+            let pid: u32 = pid.parse().unwrap();
+            cleanup.0.push(pid);
+            pids.insert(name.to_string(), pid);
+        }
+        let birth = runner_birth_identity(runner.id()).unwrap().unwrap();
+        let guard =
+            RunnerProcessGuard::capture(runner.id(), Some(process_birth_fingerprint(&birth)))
+                .unwrap();
+        let (captured, _) = guard.capture_descendants_excluding(pids["a"], 16).unwrap();
+        let captured: Vec<u32> = captured.iter().map(|d| d.pid).collect();
+        assert!(captured.contains(&pids["b"]), "{captured:?}");
+        assert!(!captured.contains(&pids["a"]), "{captured:?}");
+        assert!(!captured.contains(&pids["gc"]), "{captured:?}");
+        let _ = runner.kill();
+        let _ = runner.wait();
     }
 
     #[test]
