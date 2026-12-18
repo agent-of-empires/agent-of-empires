@@ -3110,17 +3110,21 @@ impl Session {
         rows: u16,
         resized_windows: &mut Vec<u32>,
     ) -> Result<bool> {
+        self.resize_bound_window_with(receipt, owner_id, cols, rows, resized_windows, || {})
+    }
+
+    fn resize_bound_window_with(
+        &self,
+        receipt: &crate::session::LegacyToolObservation,
+        owner_id: &str,
+        cols: u16,
+        rows: u16,
+        resized_windows: &mut Vec<u32>,
+        after_lookup: impl FnOnce(),
+    ) -> Result<bool> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        let (target, _) = Self::input_scope(receipt)?;
-        let mut query = crate::tmux::tmux_query_command_for_socket(&receipt.server.socket);
-        query.args(["display-message", "-p", "-t", &target, "#{window_id}"]);
-        let output = deadline.run(&mut query)?;
-        let window = std::str::from_utf8(&output.stdout)?
-            .trim()
-            .strip_prefix('@')
-            .filter(|_| output.status.success())
-            .ok_or(InputTargetChanged)?
-            .parse::<u32>()?;
+        let window = Self::bound_window_id(receipt, &deadline)?;
+        after_lookup();
         Ok(self.resize_at_if_owner_with_deadline(
             owner_id,
             cols,
@@ -3132,6 +3136,24 @@ impl Session {
             }),
             &deadline,
         ))
+    }
+
+    fn bound_window_id(
+        receipt: &crate::session::LegacyToolObservation,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<u32> {
+        let (target, condition) = Self::input_scope(receipt)?;
+        let word = Self::tmux_command_string_literal(&target);
+        let show = format!("display-message -p -t {word} '#{{window_id}}'");
+        let mut query = crate::tmux::tmux_query_command_for_socket(&receipt.server.socket);
+        query.args(["if-shell", "-t", &target, "-F", &condition, &show]);
+        let output = deadline.run(&mut query)?;
+        Ok(std::str::from_utf8(&output.stdout)?
+            .trim()
+            .strip_prefix('@')
+            .filter(|_| output.status.success())
+            .ok_or(InputTargetChanged)?
+            .parse::<u32>()?)
     }
 
     fn resize_at_if_owner_with_deadline(
@@ -3169,6 +3191,21 @@ impl Session {
                 .is_some()
             {
                 return true;
+            }
+
+            // A move invalidates the window, not this pane's size lease.
+            if pinned.as_mut().is_some_and(|resize| {
+                let ResizePane::Bound(receipt) = resize.pane else {
+                    return false;
+                };
+                let Ok(window) = Self::bound_window_id(receipt, deadline) else {
+                    return false;
+                };
+                let moved = resize.window != window;
+                resize.window = window;
+                moved
+            }) {
+                continue;
             }
 
             let restore = pinned.as_ref().map_or(SizeRestore::Current, |resize| {
@@ -5106,6 +5143,48 @@ mod tests {
         wait_for_text(&session, "received:<fresh>", "guarded receiver", |s| {
             s.capture_pane(20)
         });
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bound_resize_retries_a_window_move_without_releasing_ownership() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let guard = TmuxTestSession::new("aoe_test_bound_resize_move");
+        let session = Session::from_name(guard.name());
+        session.create("/tmp", Some("exec cat"), "default")?;
+        let original = crate::tmux::test_helpers::only_pane_id(guard.name());
+        let other = crate::tmux::test_helpers::split_pane(guard.name(), "exec cat");
+        let field = crate::tmux::test_helpers::pane_field;
+        let old_width = field(&other, "#{window_width}");
+        let receipt = session.observe_input_pane(&original)?;
+        let new_window = format!("={}:7", guard.name());
+        let owner = "bound-web-resize";
+        assert!(session.claim_size_owner(owner, SIZE_OWNER_TTL));
+        let mut resized_windows = Vec::new();
+        assert!(session.resize_bound_window_with(
+            &receipt,
+            owner,
+            73,
+            14,
+            &mut resized_windows,
+            || {
+                let output = crate::tmux::tmux_command()
+                    .args(["break-pane", "-d", "-s", &original, "-t", &new_window])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{:?}", output.stderr);
+            },
+        )?);
+        assert_eq!(field(&original, "#{window_width}"), "73");
+        assert_eq!(field(&other, "#{window_width}"), old_width);
+        assert_eq!(session.size_owner().unwrap().0, owner);
+        session.release_size_owner_for_windows(owner, &resized_windows);
+        assert_eq!(field(&original, "#{window-size}"), "latest");
         Ok(())
     }
 

@@ -4318,13 +4318,8 @@ mod tests {
             Ws::Text(r#"{"type":"resize","cols":73,"rows":14}"#.into()),
         )
         .await;
-        until(&mut client, timeout, "bound window resize", |value| {
-            value["type"] == "size_owner" && value["is_owner"] == true
-        })
-        .await;
-        assert_eq!(observation(&original, "#{window_width}")?, "73");
-        assert_eq!(observation(&first, "#{window_width}")?, before);
-
+        // An ownership notification can be queued before this resize.
+        // Echo of the following key proves the receive loop processed it.
         ws_send(&mut client, Ws::Binary(b"BOUND_KEY\r".to_vec().into())).await;
         ws_send(&mut client, Ws::Text(r#"{"type":"resync"}"#.into())).await;
         until(
@@ -4340,6 +4335,8 @@ mod tests {
             },
         )
         .await;
+        assert_eq!(observation(&original, "#{window_width}")?, "73");
+        assert_eq!(observation(&first, "#{window_width}")?, before);
         drop(client);
         server.shutdown.cancel();
         assert!(tokio::time::timeout(timeout, server.closed_rx.recv())
