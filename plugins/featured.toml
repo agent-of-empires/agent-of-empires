@@ -159,3 +159,11 @@ versions = {"0.1.1" = "sha256:ee58d2cd8b24b5fd3aa8ac7e3c385f3112ef7787f992e37050
 [plugins."agent-of-empires.grok"]
 source = "gh:agent-of-empires/plugin-grok"
 versions = {"0.1.0" = "sha256:63b52264ea082b210ff4f31044586df289a89f11f814fd666918ece4cba10a47"}
+
+# 0.2.0 is the first release with this id. It declares `api_version = 43` and an
+# `aoe_version` floor of `>=1.29.0`.
+#
+# plugin-desks v0.2.0 @ https://github.com/agent-of-empires/plugin-desks/tree/v0.2.0
+[plugins."agent-of-empires.desks"]
+source = "gh:agent-of-empires/plugin-desks"
+versions = {"0.2.0" = "sha256:e778db16a33d35421db986dff1c5d342144c6f8d6cec54ffee2f187b936630ef"}
