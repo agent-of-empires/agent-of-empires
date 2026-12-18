@@ -199,6 +199,8 @@ export function useDrawerSwipe(
         if (room[dir]) return;
         const action = drawerSwipeAction(dir, latestState.current);
         if (!action) return;
+        // A dialog can open after the touch was accepted.
+        if (action === "settings-back" && shownModals().length > 0) return;
         // Dismiss the on-screen keyboard so it does not cover the drawer.
         dismissFocus();
         latestOnAction.current(action);

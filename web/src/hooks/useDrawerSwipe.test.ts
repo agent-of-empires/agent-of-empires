@@ -100,6 +100,16 @@ describe("useDrawerSwipe", () => {
     expect(onAction.mock.calls).toEqual(action ? [[action]] : []);
   });
 
+  it("in Settings, a dialog that opens during the swipe keeps it from going back", () => {
+    onTestFinished(() => void (document.body.innerHTML = ""));
+    const onAction = vi.fn();
+    renderHook(() => useDrawerSwipe({ ...CLOSED, settingsOpen: true }, onAction));
+    swipe([150, 100], [180, 100]);
+    document.body.innerHTML = '<div aria-modal="true"></div>';
+    swipeMoves([250, 100]);
+    expect(onAction).not.toHaveBeenCalled();
+  });
+
   it("a cancel snaps a live drag back without the action, and neither a page nor the window ends the other's drag", () => {
     const onAction = vi.fn();
     const onTrack = vi.fn();
