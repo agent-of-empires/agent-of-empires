@@ -95,6 +95,8 @@ Deleting a session prompts to remove an AoE-managed worktree, or pass
 
 Trashing a managed worktree session moves its checkout into a sibling `.aoe-trash/<session-id>` holding directory via `git worktree move`. If relocation fails, the session remains in the trash and its recorded path is unchanged. The default branch checkout is protected as described below. A worktree that another session also uses stays where it is.
 
+If a trash loses a race and the worktree cannot be moved back, the session stays live and points into `.aoe-trash/<session-id>`. The API returns 409 `worktree_restore_failed` naming both paths, and Trash then Restore moves the worktree home.
+
 Restore moves the worktree back to its original path. If that path is occupied, the session stays in the trash and nothing is overwritten; clear the conflict and retry. Restoring leaves the agent stopped. Start it explicitly when ready to resume. Purging a trashed session removes the worktree from the holding directory. The Daemon reconciles interrupted relocations and publishes the resulting rows to the TUI.
 
 Without Force, purge preserves a dirty worktree and retains its session for retry. A workspace purge also stops when a sibling was restored, preserving the owner and its shared worktree.
