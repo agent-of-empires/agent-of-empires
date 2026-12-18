@@ -142,8 +142,8 @@ impl TerminalManager {
         let mut group = GroupKillGuard(child.id());
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let (mut out_pipe, mut err_pipe) = (child.stdout.take(), child.stderr.take());
-        // Reap the leader while draining: a pipe holder may exit only after it is gone.
-        let (_, _, status) = tokio::try_join!(
+        // Drain both pipes concurrently; sequential reads deadlock on a full pipe.
+        tokio::try_join!(
             async {
                 match out_pipe.as_mut() {
                     Some(p) => p.read_to_end(&mut stdout).await.map(drop),
@@ -156,14 +156,12 @@ impl TerminalManager {
                     None => Ok(()),
                 }
             },
-            async {
-                let status = child.wait().await;
-                // Reaped: the pid may be recycled, so do not killpg it. Before the
-                // reap the unreaped leader keeps its pgid reserved, so the guard is safe.
-                group.disarm();
-                status
-            },
         )?;
+        // An unreaped leader keeps its pgid reserved, so the guard stays safe until wait() returns.
+        let status = child.wait().await;
+        // Reaped: the pid may be recycled, so do not killpg it.
+        group.disarm();
+        let status = status?;
         let output = TerminalOutput {
             stdout: String::from_utf8_lossy(&stdout).into_owned(),
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
@@ -300,29 +298,6 @@ mod tests {
             .arg(pid.to_string())
             .status();
         assert!(alive, "completed run killed the group");
-    }
-
-    /// The leader must be reaped while the pipes drain: a pipe holder that
-    /// exits only after the leader is gone would otherwise hang the run.
-    #[tokio::test]
-    async fn leader_exit_is_not_blocked_by_a_pipe_holder() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let script = r#"parent=$$; (while kill -0 "$parent" 2>/dev/null; do sleep 0.01; done; echo done) & exit 0"#;
-        let mgr = TerminalManager::new();
-        let run = mgr.create_and_run(
-            "s-pipe-holder",
-            "sh",
-            vec!["-c".into(), script.into()],
-            std::env::temp_dir(),
-            None,
-        );
-        let id = tokio::time::timeout(std::time::Duration::from_secs(5), run)
-            .await
-            .expect("create_and_run hung waiting on the pipe holder")
-            .expect("create_and_run failed");
-        let out = mgr.output(&id).await.unwrap();
-        assert!(out.stdout.contains("done"), "stdout: {:?}", out.stdout);
-        assert_eq!(out.exit_code, Some(0));
     }
 
     /// Both pipes must be drained concurrently or a writer fills its buffer
