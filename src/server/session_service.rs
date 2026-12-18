@@ -1252,7 +1252,7 @@ impl SessionService {
         &self,
         id: &str,
         selected: impl Fn(&Instance) -> bool + Send + 'static,
-        still_bound: impl FnOnce() -> bool + Send + 'static,
+        mut still_bound: impl FnMut() -> anyhow::Result<bool> + Send + 'static,
     ) -> anyhow::Result<()> {
         // The snapshot lags a peer's commit, so an already-ignored row is the only case
         // that needs no store read here; anything else asks the canonical store.
@@ -1280,8 +1280,16 @@ impl SessionService {
             use crate::session::SessionStore;
             let native = super::session_store::NativeSessionStore::open(state, &profile, None)?;
             let store: &dyn SessionStore = &native;
-            let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&id)?;
-            if !still_bound() {
+            let mut lifecycle = store.storage().acquire_instance_lifecycle_lock(&id)?;
+            let bound = match still_bound() {
+                Ok(bound) => bound,
+                Err(_) => {
+                    drop(lifecycle);
+                    lifecycle = store.storage().acquire_instance_lifecycle_lock(&id)?;
+                    still_bound()?
+                }
+            };
+            if !bound {
                 return Ok(());
             }
             store.update(|rows, _| {
@@ -1292,6 +1300,7 @@ impl SessionService {
                 }
                 Ok(())
             })?;
+            drop(lifecycle);
             Ok(())
         })
         .await?
@@ -7517,15 +7526,27 @@ blocked_markers = ["reached the concurrent session limit"]
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![ignored]);
         assert!(!state.instances.read().await[0].is_ignored());
 
-        service
-            .touch_after_direct_input_if("peer-typed", |_| true, || true)
-            .await
-            .unwrap();
-
-        assert!(
-            !service.is_ignored_on_disk("peer-typed").await.unwrap(),
-            "accepted input must clear the canonical marker"
-        );
+        for same_pane in [false, true] {
+            let mut first = true;
+            service
+                .touch_after_direct_input_if(
+                    "peer-typed",
+                    |_| true,
+                    move || {
+                        if std::mem::take(&mut first) {
+                            anyhow::bail!("pane probe inconclusive");
+                        }
+                        Ok(same_pane)
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                service.is_ignored_on_disk("peer-typed").await.unwrap(),
+                !same_pane,
+                "only the original pane's input may clear the canonical marker"
+            );
+        }
     }
 
     /// Typing in an open pane is user input, so it clears Ignore on a row that can still
@@ -7556,7 +7577,7 @@ blocked_markers = ["reached the concurrent session limit"]
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             state
                 .session_service
-                .touch_after_direct_input_if(id, |_| true, || true)
+                .touch_after_direct_input_if(id, |_| true, || Ok(true))
                 .await
                 .unwrap();
 

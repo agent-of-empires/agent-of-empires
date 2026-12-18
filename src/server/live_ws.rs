@@ -307,7 +307,7 @@ impl InputWake {
                         move || {
                             bound
                                 .as_ref()
-                                .is_none_or(|route| route.still_bound(&name).unwrap_or(false))
+                                .map_or(Ok(true), |route| route.still_bound(&name))
                         },
                     )
                     .await
@@ -2465,7 +2465,6 @@ async fn handle_live_ws_inner(
                                     report_unconfirmed().await;
                                     continue;
                                 }
-                                let name = tmux_name.clone();
                                 let Some(route) = route.clone() else {
                                     report_unconfirmed().await;
                                     close_unbound_input(&out_tx, &capture_stop).await;
