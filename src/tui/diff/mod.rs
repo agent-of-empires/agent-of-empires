@@ -249,8 +249,7 @@ impl DiffView {
     }
 
     pub fn get_current_diff(&mut self) -> Option<&FileDiff> {
-        let file = self.files.get(self.selected_file)?.clone();
-        let path = file.path.clone();
+        let path = self.files.get(self.selected_file)?.path.clone();
 
         if !self.diff_cache.contains_key(&path) {
             let started = std::time::Instant::now();
@@ -273,6 +272,7 @@ impl DiffView {
                 Err(e) => {
                     let message = format!("Failed to compute diff: {}", e);
                     self.error_message = Some(message.clone());
+                    let file = self.files[self.selected_file].clone();
                     self.diff_cache.insert(
                         path.clone(),
                         FileDiff {
@@ -599,5 +599,31 @@ impl DiffView {
             file_list_inner: ratatui::layout::Rect::default(),
             file_list_scroll_offset: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::diff::FileStatus;
+
+    #[test]
+    fn failed_diff_is_cached_and_not_recomputed() {
+        let mut view = DiffView::test_default();
+        view.repo_path = std::path::PathBuf::from("/nonexistent/aoe-diff-test");
+        view.files.push(DiffFile {
+            path: "a.txt".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 0,
+            deletions: 0,
+        });
+
+        assert!(view.get_current_diff().unwrap().placeholder.is_some());
+        assert!(view.error_message.take().is_some());
+
+        assert!(view.get_current_diff().unwrap().placeholder.is_some());
+        assert!(view.error_message.is_none());
+        assert_eq!(view.diff_cache.len(), 1);
     }
 }
