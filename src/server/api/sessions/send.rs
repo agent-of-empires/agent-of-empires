@@ -91,11 +91,22 @@ impl CheckedSendPane {
         native: &crate::server::session_store::NativeSessionStore,
         row: &Instance,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.generation == row.lifecycle_generation,
+            crate::session::LifecycleReservationError::Superseded
+        );
+        self.check_scope(native, row)
+    }
+
+    fn check_scope(
+        &self,
+        native: &crate::server::session_store::NativeSessionStore,
+        row: &Instance,
+    ) -> anyhow::Result<()> {
         use crate::session::SessionStore;
         anyhow::ensure!(
             self.id == row.id
                 && self.created == row.created_at
-                && self.generation == row.lifecycle_generation
                 && self.profile == row.source_profile
                 && self.profile_identity == Some(native.storage().bound_profile_identity()?),
             crate::session::LifecycleReservationError::Superseded
@@ -449,7 +460,8 @@ async fn send_terminal_message_inner(
             } else {
                 anyhow::ensure!(
                     instance.created_at == before.created_at
-                        && instance.lifecycle_generation == before.lifecycle_generation
+                        && (target.checked.is_some()
+                            || instance.lifecycle_generation == before.lifecycle_generation)
                         && native.storage().profile() == before_profile
                         && instance.title == before.title,
                     crate::session::LifecycleReservationError::Superseded
@@ -488,7 +500,24 @@ async fn send_terminal_message_inner(
                     prepared.pane
                 }
                 (None, Some(checked)) => {
-                    checked.check(&native, &instance)?;
+                    checked.check_scope(&native, &instance)?;
+                    // Capture advances the durable generation without retiring the pane.
+                    // A checked direct send keeps its physical proof, never the new default.
+                    if checked.generation != instance.lifecycle_generation {
+                        anyhow::ensure!(
+                            !matches!(
+                                instance.status,
+                                Status::Stopped | Status::Starting | Status::Error
+                            ) && instance.tool == before.tool
+                                && instance.active_execution == before.active_execution,
+                            crate::session::LifecycleReservationError::Superseded
+                        );
+                        anyhow::ensure!(
+                            session.observe_input_pane(&checked.physical.identity.pane_id)?
+                                == checked.physical,
+                            crate::tmux::InputTargetChanged
+                        );
+                    }
                     checked.physical
                 }
                 (None, None) => direct

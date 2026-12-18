@@ -3393,6 +3393,10 @@ impl VtChannel {
         Some((since_last, self.prev_gap_ms.load(Ordering::Relaxed)))
     }
 
+    pub(crate) fn input_receipt(&self) -> Option<&crate::session::LegacyToolObservation> {
+        self.physical.as_ref()
+    }
+
     pub(crate) fn matches_input_pane(
         &self,
         physical: &crate::session::LegacyToolObservation,

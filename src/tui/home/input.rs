@@ -5590,7 +5590,10 @@ impl HomeView {
         let Some(lease) = self.session_feed.native_input_lease() else {
             return false;
         };
-        live_send::send_key_oneshot(target, key, lease)
+        let Some(receipt) = &self.active_preview_cache().input_receipt else {
+            return false;
+        };
+        live_send::send_key_oneshot(target, receipt.clone(), key, lease)
     }
 
     /// The previewed agent's cursor when a mouse button event over the preview should go

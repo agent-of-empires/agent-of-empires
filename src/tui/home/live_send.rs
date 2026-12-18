@@ -1121,6 +1121,7 @@ pub(in crate::tui) struct CaptureFrame {
     pub(in crate::tui) budget: usize,
     pub(in crate::tui) content: String,
     pub(in crate::tui) cursor: Option<crate::tmux::PaneCursor>,
+    pub(in crate::tui) input_receipt: Option<std::sync::Arc<crate::session::LegacyToolObservation>>,
 }
 
 #[derive(Debug)]
@@ -1515,6 +1516,7 @@ impl LiveCaptureWorker {
             // are identical, or consumers waiting for a deeper capture stall forever.
             let mut last_published_budget: usize = 0;
             let mut last_published_cursor: Option<crate::tmux::PaneCursor> = None;
+            let mut last_input_receipt = None;
             // When the frame that is currently in the mailbox (or the last
             // one consumed) was published, for the inter-publish floor.
             let mut last_published_at: Option<std::time::Instant> = None;
@@ -1609,6 +1611,7 @@ impl LiveCaptureWorker {
                     last_captured = None;
                     last_published_budget = 0;
                     last_published_cursor = None;
+                    last_input_receipt = None;
 
                     // The new pane's first frame must not inherit the old
                     // pane's floor or debounce hold.
@@ -1914,6 +1917,41 @@ impl LiveCaptureWorker {
                     } else {
                         capture_via_tmux(&target, lines, forward_empty, &command_deadline)
                     };
+                    // A passive mouse event needs the same receipt as the frame that encoded it.
+                    #[cfg(unix)]
+                    let grid_receipt = vt_source
+                        .as_ref()
+                        .filter(|_| from_grid)
+                        .and_then(|source| source.input_receipt());
+                    #[cfg(not(unix))]
+                    let grid_receipt: Option<
+                        &crate::session::LegacyToolObservation,
+                    > = None;
+                    let (capture, cursor_now, input_receipt) = if !live_cell.load(Ordering::Relaxed)
+                        && cursor_now.is_some_and(|c| c.alternate_on)
+                    {
+                        if let Some(receipt) = grid_receipt {
+                            (capture, cursor_now, Some(receipt.clone()))
+                        } else if let Some((frame, receipt)) =
+                            capture_input_pane(name).ok().and_then(|receipt| {
+                                let frame = crate::tmux::Session::from_name(name)
+                                    .capture_bound_window_with_deadline(
+                                        lines,
+                                        &receipt,
+                                        false,
+                                        &command_deadline,
+                                    )
+                                    .ok()?;
+                                Some((frame, receipt))
+                            })
+                        {
+                            (Some(frame.content), frame.cursor, Some(receipt))
+                        } else {
+                            (capture, cursor_now, None)
+                        }
+                    } else {
+                        (capture, cursor_now, None)
+                    };
                     // Chunk-arrival timing for the repaint-quiescence debounce, only while
                     // sampling a live VT grid; `None` on the capture fallback and non-unix,
                     // which leaves pacing to the publish floor.
@@ -1955,7 +1993,8 @@ impl LiveCaptureWorker {
                                     changed,
                                     last_published_cursor,
                                     cursor_now,
-                                    lines != last_published_budget,
+                                    lines != last_published_budget
+                                        || input_receipt.as_ref() != last_input_receipt.as_deref(),
                                 )
                             {
                                 let since =
@@ -1989,6 +2028,7 @@ impl LiveCaptureWorker {
                                             "preview: published a frame carrying OSC 8"
                                         );
                                     }
+                                    let input_receipt = input_receipt.map(Arc::new);
                                     if let Ok(mut guard) = slot.lock() {
                                         *guard = Some(CaptureFrame {
                                             generation: generation_now,
@@ -1996,11 +2036,13 @@ impl LiveCaptureWorker {
                                             budget: lines,
                                             content: content.clone(),
                                             cursor: cursor_now,
+                                            input_receipt: input_receipt.clone(),
                                         });
                                     }
                                     last_captured = Some(content);
                                     last_published_budget = lines;
                                     last_published_cursor = cursor_now;
+                                    last_input_receipt = input_receipt;
                                     last_published_at = Some(std::time::Instant::now());
                                     pending_since = None;
                                     if let Some(seen) = retarget_seen.take() {
@@ -2490,6 +2532,7 @@ impl Drop for OneshotSlot {
 /// Bound concurrent forks so excess input cannot pile up threads.
 pub(super) fn send_key_oneshot(
     tmux_name: &str,
+    receipt: std::sync::Arc<crate::session::LegacyToolObservation>,
     key: TmuxKey,
     lease: crate::tui::session_feed::NativeInputLease,
 ) -> bool {
@@ -2518,10 +2561,8 @@ pub(super) fn send_key_oneshot(
             if !lease.is_valid() {
                 return;
             }
-            let sent = capture_input_pane(session.name()).and_then(|pane| {
-                dispatch_input(&session, &action, Some(&pane), None, None, || {
-                    lease.is_valid()
-                })
+            let sent = dispatch_input(&session, &action, Some(&receipt), None, None, || {
+                lease.is_valid()
             });
             if let Err(err) = sent {
                 warn_input_failure(&action, &err, "passive-preview input failed; notch dropped");
@@ -3280,6 +3321,7 @@ mod tests {
                 budget: 40,
                 content: "stale previous-pane content".to_string(),
                 cursor: None,
+                input_receipt: None,
             });
         }
         worker.set_target("aoe_test_capture_new_target", None);
@@ -3355,6 +3397,59 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn passive_preview_input_cannot_retarget_after_the_frame() -> anyhow::Result<()> {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let guard = crate::tmux::test_helpers::TmuxTestSession::new("passive-frame-receipt");
+        let session = crate::tmux::Session::from_name(guard.name());
+        session.create("/tmp", Some("exec cat"), "default")?;
+        let receipt = std::sync::Arc::new(capture_input_pane(guard.name())?);
+        let pane = &receipt.identity.pane_id;
+        let other = crate::tmux::test_helpers::split_pane(guard.name(), "exec cat");
+        let window = format!("={}:7", guard.name());
+        let tmux = |args: &[&str]| -> anyhow::Result<String> {
+            let out = crate::tmux::tmux_command().args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {:?}", out.stderr);
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        tmux(&["break-pane", "-d", "-s", pane, "-t", &window])?;
+        assert_ne!(capture_input_pane(guard.name())?, *receipt);
+        let send = |text: &str| {
+            assert!(send_key_oneshot(
+                guard.name(),
+                receipt.clone(),
+                TmuxKey::Literal(text.to_owned()),
+                crate::tui::session_feed::NativeInputLease::valid_for_test(),
+            ));
+            wait_until(
+                "passive dispatch completed",
+                std::time::Duration::from_secs(5),
+                || INFLIGHT_ONESHOT.load(std::sync::atomic::Ordering::Acquire) == 0,
+            );
+        };
+        send("FRAME-A-INPUT");
+        wait_until(
+            "pane A received the action",
+            std::time::Duration::from_secs(5),
+            || {
+                tmux(&["capture-pane", "-p", "-t", pane])
+                    .is_ok_and(|text| text.contains("FRAME-A-INPUT"))
+            },
+        );
+        assert!(!tmux(&["capture-pane", "-p", "-t", &other])?.contains("FRAME-A-INPUT"));
+        tmux(&["respawn-pane", "-k", "-t", pane, "exec cat"])?;
+        send("STALE-FRAME-INPUT");
+        for pane in [pane, &other] {
+            assert!(!tmux(&["capture-pane", "-p", "-t", pane])?.contains("STALE-FRAME-INPUT"));
+        }
+        Ok(())
     }
 
     #[test]

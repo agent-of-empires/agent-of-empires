@@ -3032,7 +3032,8 @@ impl HomeView {
         // into the cache without copying its content.
         let frame_budget = frame.budget;
         let content_is_empty = frame.content.is_empty();
-        let captured_lines = select(self).store_capture(
+        let cache = select(self);
+        let captured_lines = cache.store_capture(
             frame.content,
             id,
             frame.target,
@@ -3040,6 +3041,7 @@ impl HomeView {
             (width, height),
             frame.cursor,
         );
+        cache.input_receipt = frame.input_receipt;
 
         // An empty frame always applies: terminal / container panes forward empties so a
         // cleared shell drops its stale text, and there is no offset to clamp anyway.
