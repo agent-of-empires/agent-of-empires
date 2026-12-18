@@ -57,12 +57,23 @@ pub async fn restart_daemon(
     _guard: ElevatedMutationGuard,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    restart_with(
-        &state,
-        || crate::cli::serve::launch_is_replayable(std::process::id()),
-        crate::cli::serve::spawn_restart,
-    )
+    // Detached from the request, so a client that hangs up cannot drop the taken report.
+    tokio::spawn(async move {
+        restart_with(
+            &state,
+            || crate::cli::serve::launch_is_replayable(std::process::id()),
+            crate::cli::serve::spawn_restart,
+        )
+        .await
+    })
     .await
+    .unwrap_or_else(|error| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "daemon_restart_failed",
+            error.to_string(),
+        )
+    })
 }
 
 pub(crate) async fn replaced_binary_status(state: &AppState) -> Option<ReplacedBinaryStatus> {
@@ -299,10 +310,8 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
     fn restart_command_runs_serve_restart_without_the_daemon_instance_env() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let command = crate::cli::serve::restart_command(Path::new("/opt/aoe-new")).unwrap();
+        let command = crate::cli::serve::restart_command(Path::new("/opt/aoe-new"));
         assert_eq!(command.get_program(), "/opt/aoe-new");
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),

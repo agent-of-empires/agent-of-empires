@@ -1116,48 +1116,29 @@ pub(crate) fn recorded_launch() -> Option<ServeLaunch> {
 }
 
 /// Detached from the Daemon that spawns it, so stopping that Daemon does not stop the restart.
-pub(crate) fn restart_command(exe: &std::path::Path) -> std::io::Result<std::process::Command> {
-    let mut cmd = std::process::Command::new(exe);
+/// Its output stays out of the log: the restart announces the successor's URL, which can hold the token.
+pub(crate) fn restart_command(exe: &std::path::Path) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
     cmd.args(["serve", "--restart"])
         .env_remove(SERVE_INSTANCE_ENV)
-        .stdin(std::process::Stdio::null());
-    route_output_to_log(&mut cmd)?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     new_session(&mut cmd);
-    Ok(cmd)
+    cmd
 }
 
 pub(crate) fn spawn_restart(exe: &std::path::Path) -> std::io::Result<()> {
-    let mut child = restart_command(exe)?.spawn()?;
-    std::thread::spawn(move || child.wait());
+    let mut child = restart_command(exe).spawn()?;
+    if let Err(error) = std::thread::Builder::new().spawn(move || child.wait()) {
+        tracing::warn!(%error, "the restart runs, but its exit will not be collected");
+    }
     Ok(())
 }
 
 pub(crate) fn launch_is_replayable(pid: u32) -> bool {
     replayable_launch(pid).is_ok_and(|launch| launch.is_some())
-}
-
-/// Panic backtraces and stray prints land in the log file next to the child's
-/// tracing, not in /dev/null. Inherited fds may go stale across a rotation.
-fn route_output_to_log(cmd: &mut std::process::Command) -> std::io::Result<()> {
-    use std::process::Stdio;
-    let log_file = stdio_redirect_path().ok().and_then(|path| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .ok()
-    });
-    match log_file {
-        Some(log_file) => {
-            let stdout = log_file.try_clone()?;
-            cmd.stdout(Stdio::from(stdout))
-                .stderr(Stdio::from(log_file));
-        }
-        None => {
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-    }
-    Ok(())
 }
 
 /// Create a new session so the child is not killed by SIGHUP when the parent terminal closes.
@@ -1889,7 +1870,7 @@ async fn start_daemon(
     transaction: &crate::daemon::lifecycle::Transaction,
     announce: bool,
 ) -> Result<()> {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     let resolved_profile = profile
         .is_empty()
@@ -1919,7 +1900,29 @@ async fn start_daemon(
 
     new_session(&mut cmd);
 
-    route_output_to_log(&mut cmd)?;
+    // Route the child's stdout/stderr into the configured log file so panic
+    // backtraces and stray prints land alongside structured tracing rather
+    // than disappearing into /dev/null. The tracing subscriber inside the
+    // child resolves the same path via `logging::resolve_log_path`, so the
+    // two streams interleave in one file. Inherited fds may go stale across
+    // a rotation; that is best-effort behavior.
+    let stdio_path = stdio_redirect_path().ok();
+    match stdio_path.as_ref().and_then(|p| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .ok()
+    }) {
+        Some(log_file) => {
+            let stdout = log_file.try_clone()?;
+            let stderr = log_file;
+            cmd.stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
+        }
+        None => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
 
     let mut child = cmd.spawn()?;
     let pid = child.id();
