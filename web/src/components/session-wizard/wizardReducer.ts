@@ -28,9 +28,10 @@ export interface WizardData {
   profileToolDefault: string;
   /** The selected saved project's agent; outranks `profileToolDefault`. */
   projectToolOverride: string | undefined;
-  /** The agent this session would run without a project: the manual pick, else the profile
-   *  default, else the remembered one. A departed project's agent must not outlive it. */
+  /** The form's own Agent, for a Profile and project that name none: the manual pick, else the one it opened with. */
   baseTool: string;
+  /** The last launched Agent as the form opened, for a Profile that doesn't offer `baseTool`. */
+  rememberedTool: string;
   /** Set only by a direct tool choice, so a project seed does not clobber it. */
   toolDirty: boolean;
   /** Set only by a direct `sandboxEnabled` edit, so a project override seed does not clobber it. */
@@ -169,6 +170,7 @@ export const initialData: WizardData = {
   profileToolDefault: "",
   projectToolOverride: undefined,
   baseTool: "",
+  rememberedTool: "",
   toolDirty: false,
   sandboxDirty: false,
   worktreeDirty: false,
@@ -380,7 +382,8 @@ export function agentsView(
 }
 
 /** The one rule for the Agent a form holds: its Profile's loaded list offers it. One the list doesn't offer gives way
- *  to the project's, then the Profile's default, then the form's own, then the first listed. */
+ *  to the project's, then the Profile's default, then the form's own, then the remembered one, then the first listed.
+ *  The form's own and the remembered one stay as they are, since another Profile may offer them. */
 function withOfferedAgent(state: WizardState): WizardState {
   const { data } = state;
   const listed = listFor(state, profileKey(state));
@@ -388,21 +391,18 @@ function withOfferedAgent(state: WizardState): WizardState {
   if (!listed?.length || data.importAcpSessionId) return state;
   const projectToolOverride = offeredTool(listed, data.projectToolOverride);
   const profileToolDefault = offeredTool(listed, data.profileToolDefault) ?? "";
-  const baseTool = offeredTool(listed, data.baseTool) ?? listed[0]!.name;
   if (offeredTool(listed, data.tool))
-    return projectToolOverride === data.projectToolOverride &&
-      profileToolDefault === data.profileToolDefault &&
-      baseTool === data.baseTool
+    return projectToolOverride === data.projectToolOverride && profileToolDefault === data.profileToolDefault
       ? state
-      : { ...state, data: { ...data, projectToolOverride, profileToolDefault, baseTool } };
-  const tool = projectToolOverride ?? (profileToolDefault || baseTool);
+      : { ...state, data: { ...data, projectToolOverride, profileToolDefault } };
+  const own = offeredTool(listed, data.baseTool) ?? offeredTool(listed, data.rememberedTool) ?? listed[0]!.name;
+  const tool = projectToolOverride ?? (profileToolDefault || own);
   return {
     ...state,
     data: {
       ...data,
       projectToolOverride,
       profileToolDefault,
-      baseTool,
       tool,
       toolDirty: false,
       agentModel: "",

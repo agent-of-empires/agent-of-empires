@@ -175,6 +175,7 @@ function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean
     scratch: lastProject === LAST_PROJECT_SCRATCH,
     tool: loadLastUsedTool(),
     baseTool: loadLastUsedTool(),
+    rememberedTool: loadLastUsedTool(),
     customInstruction: safeGetItem(LAST_USED_INSTRUCTION_KEY) ?? "",
   };
   if (!prefill) return base;
@@ -242,6 +243,11 @@ const UNKNOWN_OUTCOME_ERROR =
 const AGENTS_UNAVAILABLE_ERROR = "Couldn't load the agent list, so Yolo mode can't be shown yet. Retrying…";
 const profileMissingError = (profile: string) =>
   `The profile "${profile}" no longer exists. Choose another profile to launch.`;
+
+/** One Launch, with the Profile served when its request was built, which only a request that names none depends on. */
+interface LaunchAttempt {
+  servedProfile: string | undefined;
+}
 
 const STALE_REQUEST_ERROR =
   "The server's Profile changed or is being checked, so nothing was sent. Check the form, then launch again.";
@@ -557,7 +563,7 @@ export function SessionWizard({
   const backgroundRef = useRef(false);
   const unmountedRef = useRef(false);
   const approvingRef = useRef(false);
-  const extensionDecisionPendingRef = useRef(false);
+  const extensionDecisionPendingRef = useRef<LaunchAttempt | null>(null);
   const { keyboardHeight } = useMobileKeyboard();
 
   // Launch-command preview maps, derived from the settings already fetched.
@@ -566,18 +572,21 @@ export function SessionWizard({
   const [globConfirm, setGlobConfirm] = useState<{
     globs: VolumeIgnoresGlobPreview[];
     body: CreateSessionRequest;
+    attempt: LaunchAttempt;
     sent: WizardData;
   } | null>(null);
   // A create paused on the Daemon's companion extension offer, replayed once the user answers.
   const [extensionOffer, setExtensionOffer] = useState<{
     offer: AgentExtensionOffer;
     body: CreateSessionRequest;
+    attempt: LaunchAttempt;
     sent?: WizardData;
   } | null>(null);
   const [extensionOfferNotice, setExtensionOfferNotice] = useState<string | null>(null);
   const [hooksTrust, setHooksTrust] = useState<{
     info: HooksNeedTrust;
     body: CreateSessionRequest;
+    attempt: LaunchAttempt;
     tool: string;
     fingerprint: CreationTrustFingerprint;
     mcpSummaries: string[];
@@ -607,10 +616,15 @@ export function SessionWizard({
   };
   const servedRef = useLatestRef(servedProfile);
   const servedCheckRef = useLatestRef(servedProfileCheck);
-  // The served Profile the request being launched was built for, which only an implicit one depends on.
-  const builtForRef = useRef<string | undefined>(undefined);
+  // The attempt the form waits on; one that is cancelled, or replaced by a later Launch, is no longer it.
+  const attemptRef = useRef<LaunchAttempt | null>(null);
+  const startAttempt = (servedProfile: string | undefined) => (attemptRef.current = { servedProfile });
   // Shown until the next Launch; the new Profile's values would clear a form error as they load.
   const [launchDropped, setLaunchDropped] = useState(false);
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- the drop happens in a render
+    if (launchDropped) attemptRef.current = null;
+  }, [launchDropped]);
   // What the form opened with outranks the defaults until a Profile pick resets it.
   const openedRef = useRef<Pick<Props, "prefill" | "restore">>({ prefill, restore });
   const editsSincePick = useRef(new Set<string>());
@@ -1030,12 +1044,16 @@ export function SessionWizard({
     }
   };
 
-  const cancelPending = () => {
+  const closeConfirmations = () => {
     setGlobConfirm(null);
     setExtensionOffer(null);
     setExtensionOfferNotice(null);
     setHooksTrust(null);
     dispatch({ type: "SUBMIT_CANCEL" });
+  };
+  const cancelPending = () => {
+    attemptRef.current = null;
+    closeConfirmations();
   };
 
   // A confirmation open for a Profile the Daemon no longer serves goes with it.
@@ -1044,15 +1062,17 @@ export function SessionWizard({
     setConfirmingFor(servedProfile);
     const confirming = globConfirm ?? extensionOffer ?? hooksTrust;
     if (confirming && !confirming.body.profile) {
-      cancelPending();
+      closeConfirmations();
       setLaunchDropped(true);
     }
   }
 
-  /** Drops a request that names no Profile once the Daemon may serve another than it was built for. Checked before each
-   *  confirmation opens and before the first send; a retry of a sent request keeps going. */
-  const dropStaleRequest = (body: CreateSessionRequest): boolean => {
-    if (body.profile || (!servedCheckRef.current && servedRef.current === builtForRef.current)) return false;
+  /** Whether a launch must stop before its first send: it was cancelled or replaced, or it names no Profile and the
+   *  Daemon may serve another than it was built for, which is dropped here. Checked after each wait, before the form
+   *  changes; a retry of a sent request keeps going. */
+  const dropStaleRequest = (body: CreateSessionRequest, attempt: LaunchAttempt): boolean => {
+    if (attemptRef.current !== attempt) return true;
+    if (body.profile || (!servedCheckRef.current && servedRef.current === attempt.servedProfile)) return false;
     if (backgroundRef.current) toastBus.handler?.error(STALE_REQUEST_ERROR);
     cancelPending();
     setLaunchDropped(true);
@@ -1064,6 +1084,7 @@ export function SessionWizard({
   const openHooksTrust = async (
     body: CreateSessionRequest,
     tool: string,
+    attempt: LaunchAttempt,
     sent?: WizardData,
   ): Promise<CreateSessionRequest | null> => {
     const review = await reviewCreationTrust({
@@ -1071,6 +1092,7 @@ export function SessionWizard({
       profile: body.profile,
       scratch: body.scratch,
     });
+    if (attemptRef.current !== attempt) return null;
     if (!review.ok) {
       dispatch({ type: "SUBMIT_ERROR", error: review.error });
       return null;
@@ -1078,7 +1100,7 @@ export function SessionWizard({
     if (!review.review.hooks_need_trust && !review.review.mcp_need_trust) {
       return { ...body, trust_hooks: undefined, trust_review: undefined };
     }
-    if (dropStaleRequest(body)) return null;
+    if (dropStaleRequest(body, attempt)) return null;
     setHooksTrust({
       info: {
         onCreate: review.review.merged_hooks.on_create ?? [],
@@ -1087,6 +1109,7 @@ export function SessionWizard({
         needsMcpTrust: review.review.mcp_need_trust,
       },
       body,
+      attempt,
       tool,
       fingerprint: review.review.fingerprint,
       mcpSummaries: review.review.mcp_summaries,
@@ -1098,21 +1121,32 @@ export function SessionWizard({
   // `resume` continues a create whose first send already went out: every send is then
   // a retry naming the daemon run that took the first one.
   /** `sent` is the form `body` came from; an adopted create has none, so it can't be reopened. */
-  const runCreate = async (body: CreateSessionRequest, tool: string, resume?: PendingCreate, sent?: WizardData) => {
+  const runCreate = async (
+    body: CreateSessionRequest,
+    tool: string,
+    attempt: LaunchAttempt,
+    resume?: PendingCreate,
+    sent?: WizardData,
+  ) => {
+    if (!resume && dropStaleRequest(body, attempt)) return;
     // The last snapshot outlives the request: a failed hook's output tail comes from it.
     setProgress(null);
     lastProgressRef.current = null;
-    resumedRef.current = sent ? null : { body, tool };
-    // The Daemon refuses a resumed create from another run, so its answer is about the Profile served now.
-    if (resume) builtForRef.current = servedRef.current;
+    resumedRef.current = sent ? null : { body, tool, servedProfile: attempt.servedProfile };
     try {
-      await sendCreate(body, tool, resume, sent);
+      await sendCreate(body, tool, attempt, resume, sent);
     } finally {
       stopBackgroundPoll();
     }
   };
 
-  const sendCreate = async (body: CreateSessionRequest, tool: string, resume?: PendingCreate, sent?: WizardData) => {
+  const sendCreate = async (
+    body: CreateSessionRequest,
+    tool: string,
+    attempt: LaunchAttempt,
+    resume?: PendingCreate,
+    sent?: WizardData,
+  ) => {
     sendingRef.current = { body, tool };
     // A create can be sent twice: once, then again after a review that asks for no trust.
     for (let resend = 0; ; resend++) {
@@ -1125,7 +1159,7 @@ export function SessionWizard({
       const expired = () => !!key && isPendingCreateExpired(since);
       // The opened Session's view then asks the Daemon instead of waiting on this create.
       const settle = () => {
-        setProgressKey(null);
+        if (progressKeyRef.current === key) setProgressKey(null);
         if (openedIdRef.current) forgetCreatingSession(openedIdRef.current);
       };
       const giveUp = () => {
@@ -1139,7 +1173,7 @@ export function SessionWizard({
       };
       if (expired()) return giveUp();
       const origin = resume ? resume.origin : key ? await fetchCreateBootId() : null;
-      if (!resume && dropStaleRequest(body)) return settle();
+      if (!resume && dropStaleRequest(body, attempt)) return settle();
       const pending: PendingCreate | null = key
         ? { body: { ...body, idempotency_key: key }, tool, since, origin }
         : null;
@@ -1220,6 +1254,7 @@ export function SessionWizard({
         const reviewed = await openHooksTrust(
           result.trustChanged ? { ...body, trust_hooks: undefined, trust_review: undefined } : body,
           tool,
+          attempt,
           sent,
         );
         if (!reviewed) return;
@@ -1243,7 +1278,10 @@ export function SessionWizard({
   // The ref holds the last send's choice for Allow and launch, which resends that request.
   const sentSkipOnCreateRef = useRef(restore?.skipOnCreate ?? false);
   // A create with no `sent` form was not built from this one, so Allow and launch resends its body.
-  const resumedRef = useRef<{ body: CreateSessionRequest; tool: string } | null>(null);
+  const resumedRef = useRef<{ body: CreateSessionRequest; tool: string; servedProfile?: string } | null>(null);
+  // The Daemon refuses a resumed create from another run, so its answer is about the Profile served now.
+  const resumeCreate = (pending: PendingCreate) =>
+    runCreate(pending.body, pending.tool, startAttempt(servedRef.current), pending);
   const handleSubmit = async (
     overrides: Partial<WizardData> = {},
     runtimeUp = false,
@@ -1253,11 +1291,11 @@ export function SessionWizard({
     setLaunchDropped(false);
     setRuntimeDown(false);
     if (unknownOutcome) {
-      await runCreate(unknownOutcome.body, unknownOutcome.tool, unknownOutcome);
+      await resumeCreate(unknownOutcome);
       return;
     }
     sentSkipOnCreateRef.current = skipOnCreate;
-    builtForRef.current = servedProfile;
+    const attempt = startAttempt(servedProfile);
     const chosen = { ...state.data, ...overrides };
     const agent = agents.find((a) => a.name === chosen.tool);
     // The bundled agent has no terminal UI, so it launches Structured whatever the stored choice.
@@ -1297,30 +1335,34 @@ export function SessionWizard({
     // A failed preview counts as nothing to confirm, so it never blocks creation.
     if (d.sandboxEnabled && !d.scratch && d.path) {
       const preview = await fetchVolumeIgnoresPreview(d.path, d.profile || undefined);
+      if (dropStaleRequest(body, attempt)) return;
       if (preview && !preview.acknowledged && preview.globs.length > 0) {
-        if (dropStaleRequest(body)) return;
-        setGlobConfirm({ globs: preview.globs, body, sent: d });
+        setGlobConfirm({ globs: preview.globs, body, attempt, sent: d });
         return;
       }
     }
-    if (await promptExtensionOffer(body, d)) {
-      await runCreate(body, d.tool, undefined, d);
+    if (await promptExtensionOffer(body, attempt, d)) {
+      await runCreate(body, d.tool, attempt, undefined, d);
     }
   };
 
   /** Asks the Daemon for the agent's companion extension offer and pauses on the dialog when
    *  there is one. A failed or empty answer sends the create as it is. */
-  const promptExtensionOffer = async (body: CreateSessionRequest, sent?: WizardData): Promise<boolean> => {
+  const promptExtensionOffer = async (
+    body: CreateSessionRequest,
+    attempt: LaunchAttempt,
+    sent?: WizardData,
+  ): Promise<boolean> => {
     const answer = await fetchAgentExtensionOffer({
       tool: body.tool,
       profile: body.profile ?? "",
       path: body.path,
       sandbox: !!body.sandbox,
     });
+    if (dropStaleRequest(body, attempt)) return false;
     if (answer.ok && answer.offer) {
-      if (dropStaleRequest(body)) return false;
       setExtensionOfferNotice(null);
-      setExtensionOffer({ offer: answer.offer, body, sent });
+      setExtensionOffer({ offer: answer.offer, body, attempt, sent });
       return false;
     }
     return true;
@@ -1382,7 +1424,7 @@ export function SessionWizard({
     if (!unknownOutcome || state.isSubmitting) return;
     const retry = () => {
       dispatch({ type: "SUBMIT_START" });
-      void runCreate(unknownOutcome.body, unknownOutcome.tool, unknownOutcome);
+      void resumeCreate(unknownOutcome);
     };
     window.addEventListener("online", retry);
     return () => window.removeEventListener("online", retry);
@@ -1394,17 +1436,19 @@ export function SessionWizard({
     const pending = globConfirm;
     if (!pending) return;
     if (dontShowAgain) await markVolumeIgnoresGlobsAcknowledged();
+    if (dropStaleRequest(pending.body, pending.attempt)) return;
     setGlobConfirm(null);
-    if (await promptExtensionOffer(pending.body, pending.sent)) {
-      await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
+    if (await promptExtensionOffer(pending.body, pending.attempt, pending.sent)) {
+      await runCreate(pending.body, pending.body.tool, pending.attempt, undefined, pending.sent);
     }
   };
 
   /** Sends the offer answer to the Daemon, then creates the session whatever the answer. */
   const handleExtensionOfferDecision = async (install: boolean): Promise<boolean | void> => {
     const pending = extensionOffer;
-    if (!pending || extensionDecisionPendingRef.current || dropStaleRequest(pending.body)) return false;
-    extensionDecisionPendingRef.current = true;
+    if (!pending || extensionDecisionPendingRef.current === pending.attempt) return false;
+    if (dropStaleRequest(pending.body, pending.attempt)) return false;
+    extensionDecisionPendingRef.current = pending.attempt;
     try {
       setExtensionOfferNotice(null);
       const result = await decideAgentExtension({
@@ -1416,6 +1460,7 @@ export function SessionWizard({
         targets: pending.offer.targets,
         action: install ? "install" : "skip",
       });
+      if (attemptRef.current !== pending.attempt) return false;
       if (!result.ok && result.code === "elevation_required" && install) {
         setExtensionOfferNotice("Confirm your passphrase, then try again.");
         return false;
@@ -1437,9 +1482,9 @@ export function SessionWizard({
           `Companion extension not ${install ? "installed" : "saved"}: ${result.message ?? "the Daemon did not confirm it"}`,
         );
       }
-      await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
+      await runCreate(pending.body, pending.body.tool, pending.attempt, undefined, pending.sent);
     } finally {
-      extensionDecisionPendingRef.current = false;
+      if (extensionDecisionPendingRef.current === pending.attempt) extensionDecisionPendingRef.current = null;
     }
   };
 
@@ -1450,6 +1495,7 @@ export function SessionWizard({
     await runCreate(
       { ...pending.body, trust_hooks: true, trust_review: pending.fingerprint },
       pending.tool,
+      pending.attempt,
       undefined,
       pending.sent,
     );
@@ -1536,7 +1582,8 @@ export function SessionWizard({
         if (resumed) {
           // A new key: the server answers a reused key with the refusal's stored result.
           dispatch({ type: "SUBMIT_START" });
-          await runCreate({ ...resumed.body, idempotency_key: newRandomId() }, resumed.tool);
+          const attempt = startAttempt(resumed.servedProfile);
+          await runCreate({ ...resumed.body, idempotency_key: newRandomId() }, resumed.tool, attempt);
           return;
         }
         // Launch may be blocked now, or an edit made this closure's form stale.

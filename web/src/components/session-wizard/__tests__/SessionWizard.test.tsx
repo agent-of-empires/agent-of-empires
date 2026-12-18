@@ -18,6 +18,7 @@ import {
   fetchSandboxImageStatus,
   fetchSettings,
   fetchVolumeIgnoresPreview,
+  markVolumeIgnoresGlobsAcknowledged,
   fetchAgentExtensionOffer,
   decideAgentExtension,
 } from "../../../lib/api";
@@ -1375,9 +1376,10 @@ describe("SessionWizard served-profile authority", () => {
       });
       vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
       vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
-      // Only Alpha offers gemini.
+      // Only Beta offers the remembered codex, and only Alpha gemini.
+      localStorage.setItem("aoe-acp-last-tool", "codex");
       vi.mocked(fetchProfileAgents).mockImplementation(async (p) =>
-        ["claude", "opencode", "codex", ...((p ?? served) === "Beta" ? [] : ["gemini"])].map((name) => agent(name)),
+        ["claude", "opencode", (p ?? served) === "Beta" ? "codex" : "gemini"].map((name) => agent(name)),
       );
       const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
       onTestFinished(() => confirm.mockRestore());
@@ -1577,6 +1579,59 @@ describe("SessionWizard served-profile authority", () => {
       await serve("Alpha");
       await act(async () => boot.resolve("boot-1"));
       await screen.findByText(stale);
+      expect(createSession).not.toHaveBeenCalled();
+    });
+
+    // The later Launch pauses on the same dialog, which the late answer must leave alone.
+    it.each<[string, (late: Promise<never>) => void, string]>([
+      [
+        "extension decision",
+        (late) => {
+          vi.mocked(fetchAgentExtensionOffer).mockResolvedValue({ ok: true, offer } as never);
+          vi.mocked(decideAgentExtension).mockReturnValueOnce(late);
+        },
+        "Install",
+      ],
+      [
+        "volume acknowledgement",
+        (late) => (globs(), void vi.mocked(markVolumeIgnoresGlobsAcknowledged).mockReturnValueOnce(late)),
+        "Proceed",
+      ],
+    ])("is forgotten when its %s answers after another Launch", async (_, hold, button) => {
+      const late = Promise.withResolvers<never>();
+      const serve = await launched(() => hold(late.promise));
+      let delay = 0;
+      const answer = async () => {
+        await screen.findByRole("button", { name: button });
+        // A spy restores to the clock under it, so each dialog passes its own delay.
+        vi.spyOn(performance, "now").mockRestore();
+        passAnswerDelay((delay += 1000));
+        const again = screen.queryByRole("checkbox", { name: "Don't show this again" });
+        if (again) fireEvent.click(again);
+        fireEvent.click(screen.getByRole("button", { name: button }));
+        await flush();
+      };
+      await answer();
+      await serve("Alpha");
+      await launch();
+      await screen.findByRole("button", { name: button });
+      await act(async () => late.resolve({ ok: true } as never));
+      expect(screen.getByRole("button", { name: button })).toBeTruthy();
+      expect(createSession).not.toHaveBeenCalled();
+      await answer();
+      await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+      expect(payload()).toMatchObject({ yolo_mode: false });
+    });
+
+    it("stays cancelled when its Profile is served again before its answer", async () => {
+      const late = Promise.withResolvers<never>();
+      vi.mocked(markVolumeIgnoresGlobsAcknowledged).mockReturnValueOnce(late.promise);
+      const serve = await launched(globs);
+      fireEvent.click(screen.getByRole("checkbox", { name: "Don't show this again" }));
+      fireEvent.click(screen.getByRole("button", { name: "Proceed" }));
+      await serve("Alpha");
+      await serve("Beta");
+      await act(async () => late.resolve(undefined as never));
       expect(createSession).not.toHaveBeenCalled();
     });
 
