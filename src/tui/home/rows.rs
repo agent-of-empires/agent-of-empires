@@ -277,13 +277,12 @@ impl HomeView {
     /// Whether the Hidden section lists `inst`: live, and hidden by its own mark or by a
     /// hidden group above it.
     pub(super) fn in_hidden_section(&self, inst: &Instance) -> bool {
-        !inst.is_archived()
-            && !inst.is_trashed()
-            && (inst.is_hidden()
-                || self
-                    .group_trees
-                    .get(&inst.source_profile)
-                    .is_some_and(|tree| tree.hides_group(&inst.group_path)))
+        let hidden = inst.is_hidden()
+            || self
+                .group_trees
+                .get(&inst.source_profile)
+                .is_some_and(|tree| tree.hides_group(&inst.group_path));
+        crate::session::listed_in_hidden(hidden, inst.is_archived(), inst.is_trashed())
     }
 
     /// The trees whose hidden groups head the Hidden section, each with its profile when

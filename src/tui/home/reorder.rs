@@ -102,7 +102,15 @@ impl HomeView {
                 self.flash_status("Sessions on the same branch move together");
                 Ok(())
             }
-            (None, false) if self.group_by == GroupByMode::Group => self.carry_session(&id, delta),
+            // A session hidden on its own has no group header beside it to be carried into.
+            (None, false)
+                if self.group_by == GroupByMode::Group
+                    && !self
+                        .get_instance(&id)
+                        .is_some_and(|inst| self.in_hidden_section(inst)) =>
+            {
+                self.carry_session(&id, delta)
+            }
             (None, false) => Ok(()),
         }
     }
@@ -996,12 +1004,12 @@ impl HomeView {
     }
 
     /// Group paths in the order the list shows them, restricted to `profile`, including the
-    /// ungrouped bucket that `flatten_tree` puts first. The synthetic Archived and Trash
-    /// sections are left out: they are sinks a row reaches by being archived or trashed,
-    /// never by being moved.
+    /// ungrouped bucket that `flatten_tree` puts first. The shelf is left out, hidden groups
+    /// included: no row reaches it by being moved.
     fn displayed_group_order(&self, profile: Option<&str>) -> Vec<&str> {
         let mut order: Vec<&str> = Vec::new();
-        for item in &self.flat_items {
+        let listed = self.shelf_start().unwrap_or(self.flat_items.len());
+        for item in &self.flat_items[..listed] {
             let path = match item {
                 Item::Group {
                     path,
@@ -1015,23 +1023,13 @@ impl HomeView {
                     }
                 }
                 Item::Session { id, .. } => match self.get_instance(id) {
-                    Some(inst)
-                        if !inst.is_archived()
-                            && !inst.is_trashed()
-                            && profile.is_none_or(|p| inst.source_profile == p) =>
-                    {
+                    Some(inst) if profile.is_none_or(|p| inst.source_profile == p) => {
                         inst.group_path.as_str()
                     }
                     _ => continue,
                 },
                 Item::Suggested { .. } => continue,
             };
-            if crate::session::is_within_archived_section(path)
-                || crate::session::is_within_trash_section(path)
-                || crate::session::is_hidden_section_path(path)
-            {
-                continue;
-            }
             if !order.contains(&path) {
                 order.push(path);
             }
@@ -1174,13 +1172,20 @@ impl HomeView {
         siblings
     }
 
-    /// The headers sharing `group`'s parent and profile, in the order the list shows them.
+    /// The headers sharing `group`'s parent, profile and section, in the order the list shows
+    /// them.
     fn displayed_sibling_groups(&self, group: &crate::daemon::GroupLocation) -> Vec<String> {
         let parent = |path: &str| path.rsplit_once('/').map(|(head, _)| head.to_owned());
+        let Some(tree) = self.group_trees.get(&group.profile) else {
+            return Vec::new();
+        };
+        let hidden = tree.hides_group(&group.path);
         let mut siblings: Vec<String> = Vec::new();
         for item in &self.flat_items {
             if let Item::Group { path, profile, .. } = item {
                 if parent(path) == parent(&group.path)
+                    && tree.group_exists(path)
+                    && tree.hides_group(path) == hidden
                     && profile.as_deref().is_none_or(|p| p == group.profile)
                     && !siblings.contains(path)
                 {

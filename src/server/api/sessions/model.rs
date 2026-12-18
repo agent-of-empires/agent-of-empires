@@ -146,7 +146,11 @@ pub(super) fn session_response_from_instance_with_plan(
         archived_at: timestamp(row.archived_at),
         ignored_at: timestamp(row.ignored_at),
         hidden_at: timestamp(row.hidden_at),
-        hidden: row.hidden_at.is_some(),
+        hidden: crate::session::listed_in_hidden(
+            row.hidden_at.is_some(),
+            row.archived_at.is_some(),
+            row.trashed_at.is_some(),
+        ),
         snoozed_until: timestamp(row.active_snoozed_until),
         trashed_at: timestamp(row.trashed_at),
         trash_lifecycle_id: inst.trash_lifecycle_id.clone(),

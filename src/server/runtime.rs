@@ -257,13 +257,18 @@ impl NativeRuntime {
         self.projection_runs.fetch_add(1, Ordering::Relaxed);
         let metadata = state.canonical_metadata.read().await;
         for session in &mut sessions {
-            session.hidden |= metadata
+            let by_group = metadata
                 .profiles
                 .iter()
                 .find(|profile| profile.name == session.profile)
                 .is_some_and(|profile| {
                     crate::session::group_hides(&session.group_path, &profile.groups)
                 });
+            session.hidden = crate::session::listed_in_hidden(
+                session.hidden_at.is_some() || by_group,
+                session.archived_at.is_some(),
+                session.trashed_at.is_some(),
+            );
         }
         let workspace_ordering =
             super::api::sessions::compute_merged_ordering(&sessions, &metadata.workspace_ordering);

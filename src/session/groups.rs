@@ -46,6 +46,12 @@ pub fn group_hides(path: &str, groups: &[Group]) -> bool {
     path_and_ancestors(path).any(|p| groups.iter().any(|g| g.path == p && g.hidden_at.is_some()))
 }
 
+/// Whether the Hidden section lists a session that its own mark or a group hides: archived and
+/// trashed ones keep to their own sections. The Daemon's `hidden` and the TUI share this rule.
+pub fn listed_in_hidden(hidden: bool, archived: bool, trashed: bool) -> bool {
+    hidden && !archived && !trashed
+}
+
 fn path_and_ancestors(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/')
         .map(|(at, _)| &path[..at])
@@ -260,19 +266,21 @@ impl GroupTree {
 
     /// Move `path` one slot toward the start (`delta < 0`) or end (`delta > 0`) among the
     /// groups sharing its parent, which is the order `get_all_groups` and therefore
-    /// `groups.json` preserve. With `shown`, only the siblings it names count, so hidden
-    /// ones keep their slots. Returns false when it is already at that end, or unknown.
+    /// `groups.json` preserve. Siblings on the other side of the Hidden section, and with
+    /// `shown` those it does not name, keep their slots. Returns false when it is already at that end, or unknown.
     pub fn move_group(&mut self, path: &str, delta: isize, shown: Option<&[String]>) -> bool {
         let parent = |p: &str| p.rsplit_once('/').map(|(head, _)| head.to_string());
         let Some(anchor_parent) = self.groups_by_path.get(path).map(|_| parent(path)) else {
             return false;
         };
+        let hidden = self.hides_group(path);
         let siblings: Vec<usize> = self
             .insertion_order
             .iter()
             .enumerate()
             .filter(|(_, p)| {
                 parent(p) == anchor_parent
+                    && self.hides_group(p) == hidden
                     && (*p == path || shown.is_none_or(|shown| shown.contains(p)))
             })
             .map(|(idx, _)| idx)
@@ -1169,6 +1177,7 @@ mod tests {
         assert!(inst.last_accessed_at.is_some());
 
         inst.status = crate::session::Status::Waiting;
+        inst.pin();
         inst.hide();
         assert!(!inst.is_pinned(), "hide clears pin");
         inst.touch_last_accessed();
@@ -1179,6 +1188,23 @@ mod tests {
         assert!(inst.is_hidden(), "archive keeps the mark");
         inst.pin();
         assert!(!inst.is_hidden(), "pin clears hide");
+    }
+
+    /// A move steps over the siblings listed in the other section, which keep their slots.
+    #[test]
+    fn a_group_moves_only_among_siblings_in_its_section() {
+        let groups = ["one", "old", "two", "older"].map(|p| Group::new(p, p));
+        let mut tree = GroupTree::new_with_groups(&[], &groups);
+        tree.set_hidden("old", true);
+        tree.set_hidden("older", true);
+        let order = |tree: &GroupTree| -> Vec<String> {
+            tree.get_all_groups().into_iter().map(|g| g.path).collect()
+        };
+        assert!(tree.move_group("one", 1, None));
+        assert_eq!(order(&tree), ["two", "old", "one", "older"]);
+        assert!(!tree.move_group("one", 1, None), "the last listed group");
+        assert!(tree.move_group("older", -1, None));
+        assert_eq!(order(&tree), ["two", "older", "one", "old"]);
     }
 
     /// A hidden group leaves the main flow with every session under it, one made after the

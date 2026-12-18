@@ -2484,6 +2484,127 @@ async fn test_a_boundary_move_rechecks_the_anchor_against_the_store() {
     );
 }
 
+/// The Daemon's `hidden` names the rows the Hidden section lists, and no others.
+#[tokio::test]
+#[serial]
+async fn the_daemon_and_the_list_agree_on_hidden_sessions() {
+    let mut env = create_test_env_empty();
+    let mut rows: Vec<Instance> = [
+        ("plain", "work"),
+        ("own", "work"),
+        ("own snoozed", "work"),
+        ("own archived", "work"),
+        ("group", "old"),
+        ("group archived", "old"),
+        ("group trashed", "old/new"),
+    ]
+    .map(|(title, group)| instance_in(title, &format!("/tmp/{}", title.replace(' ', "-")), group))
+    .into();
+    for row in &mut rows {
+        if row.title.starts_with("own") {
+            row.hide();
+        }
+        match row.title.rsplit(' ').next().unwrap() {
+            "snoozed" => row.snooze(30),
+            "archived" => row.archive(),
+            "trashed" => row.trash(),
+            _ => {}
+        }
+    }
+    let mut tree = GroupTree::new_with_groups(&rows, &[]);
+    tree.set_hidden("old", true);
+    Storage::new_unwatched("test")
+        .unwrap()
+        .update(|stored, groups| {
+            *stored = rows.clone();
+            *groups = tree.get_all_groups();
+            Ok(())
+        })
+        .unwrap();
+    let state = native_state(&["test"]).await;
+    apply_published(&mut env.view, &state).await;
+    let snapshot = published_snapshot(&state).await;
+    for row in &rows {
+        let expected = ["own", "own snoozed", "group"].contains(&row.title.as_str());
+        let sent = snapshot.contents.sessions.iter().find(|s| s.id == row.id);
+        assert_eq!(sent.unwrap().hidden, expected, "Daemon: {}", row.title);
+        let listed = env.view.get_instance(&row.id).unwrap();
+        let listed = env.view.in_hidden_section(listed);
+        assert_eq!(listed, expected, "list: {}", row.title);
+    }
+}
+
+/// Hidden groups keep their real paths in the open Hidden section, where no move may end.
+#[test]
+#[serial]
+fn moves_do_not_reach_into_the_hidden_section() {
+    use crate::daemon::{NamespaceMutation, ReorderBody};
+    use crate::session::config::SortOrder;
+    let mut loose = instance_in("loose", "/tmp/loose", "aaa");
+    loose.hide();
+    let last = instance_in("last", "/tmp/last", "bbb");
+    let rows = [
+        instance_in("first", "/tmp/first", "aaa"),
+        instance_in("gone", "/tmp/gone", "old"),
+        last.clone(),
+        loose.clone(),
+    ];
+    let mut env = seeded_env(test_home(), &rows, true);
+    let view = &mut env.view;
+    view.sort_order = SortOrder::Custom;
+    view.hidden_section_collapsed = false;
+    let tree = view.group_trees.get_mut("test").unwrap();
+    tree.set_hidden("old", true);
+    view.rebuild_flat_items();
+    let mut respond = view.session_feed.namespace_driver_for_test();
+    let sent = [&last, &loose].map(|row| {
+        view.select_session_by_id(&row.id);
+        assert_eq!(view.selected_session.as_deref(), Some(row.id.as_str()));
+        view.move_row_at_cursor(1).unwrap();
+        view.pending_namespace_intent = None;
+        respond(Err("refused".into())).is_some()
+    });
+    assert_eq!(sent, [false, false], "neither row has a group to enter");
+
+    view.sort_order = SortOrder::Name;
+    view.rebuild_flat_items();
+    view.selected_session = None;
+    view.selected_group = Some("aaa".into());
+    view.move_row_at_cursor(1).unwrap();
+    let Some(NamespaceMutation::Reorder(ReorderBody::Group { siblings, .. })) =
+        respond(Err("refused".into()))
+    else {
+        panic!("expected the group move");
+    };
+    assert_eq!(siblings.unwrap(), ["aaa", "bbb"]);
+}
+
+/// Creating a session in a hidden group reveals it, so the folded section has to open.
+#[test]
+#[serial]
+fn revealing_a_session_in_a_hidden_group_opens_the_hidden_section() {
+    use crate::session::config::GroupByMode;
+    for group_by in [GroupByMode::Group, GroupByMode::Project] {
+        let target = instance_in("made", "/tmp/a", "old");
+        let mut env = seeded_env(test_home(), std::slice::from_ref(&target), true);
+        env.view.group_by = group_by;
+        env.view.hidden_section_collapsed = true;
+        let tree = env.view.group_trees.get_mut("test").unwrap();
+        tree.set_hidden("old", true);
+        env.view.rebuild_flat_items();
+        assert!(env.view.session_row(&target.id).is_none(), "folded away");
+
+        assert!(env.view.reveal_session(&target.id, true).unwrap());
+        assert_eq!(
+            env.view.selected_session.as_deref(),
+            Some(target.id.as_str())
+        );
+        assert!(env.view.pending_created_attach.is_some(), "it can attach");
+        let shown = env.view.get_instance(&target.id).unwrap();
+        assert!(env.view.in_hidden_section(shown), "it stays hidden");
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn reveal_expands_only_target_profile_and_keeps_creation_attach_until_all_receipts_apply() {

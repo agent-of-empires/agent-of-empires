@@ -96,7 +96,8 @@ pub enum SessionCommands {
 
     /// Hide a session: move it to the Hidden section of the session list and the web
     /// dashboard. It keeps running, notifying and taking sends, and using it does not
-    /// unhide it. Hiding clears the pin; pinning unhides it.
+    /// unhide it. Hiding clears the pin; pinning clears the session's own hide, not its
+    /// group's.
     Hide(SessionIdArgs),
 
     /// Unhide a session. One in a hidden group stays hidden until the group is unhidden.

@@ -608,9 +608,8 @@ impl Instance {
     /// Mark this session pinned: every Client lifts it to the top of its
     /// header under every sort.
     ///
-    /// Mutual exclusion with the sink states and the Hidden section: pinning clears
-    /// `archived_at`, `ignored_at`, `snoozed_until` and `hidden_at`, since a pinned-yet-sunk
-    /// row would contradict the point of pinning.
+    /// Mutual exclusion with the sink states and the session's own hidden mark, since a
+    /// pinned-yet-sunk row would contradict the point of pinning. A hidden group stays hidden.
     pub fn pin(&mut self) {
         self.pinned_at = Some(Timestamp::now());
         self.archived_at = None;
@@ -629,7 +628,8 @@ impl Instance {
 
     /// List the session in the Hidden section. It is a place in the list, not a
     /// sink state: attention, notifications and sends are unchanged, and use
-    /// does not clear it. Archive and snooze outrank it while set and keep it.
+    /// does not clear it. Archive and trash outrank it while set and keep it; a snoozed
+    /// session stays in the section.
     /// Hiding clears a pin, and pinning clears the mark.
     pub fn hide(&mut self) {
         self.hidden_at.get_or_insert_with(Timestamp::now);
@@ -640,7 +640,7 @@ impl Instance {
         self.hidden_at = None;
     }
 
-    /// Hidden by its own mark; a hidden group hides it too (`groups::path_is_hidden`).
+    /// Hidden by its own mark; a hidden group hides it too (`GroupTree::hides_group`).
     pub fn is_hidden(&self) -> bool {
         self.hidden_at.is_some()
     }

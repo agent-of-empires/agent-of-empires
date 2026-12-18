@@ -2098,7 +2098,8 @@ pub struct SessionResponse {
     /// RFC3339 timestamp at which the session itself was hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_at: Option<String>,
-    /// Listed in the Hidden section, by `hidden_at` or by a hidden group above it.
+    /// Listed in the Hidden section, by `hidden_at` or by a hidden group above it; never set
+    /// on an archived or trashed row.
     /// Placement only: status, attention, notifications and sends are unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
