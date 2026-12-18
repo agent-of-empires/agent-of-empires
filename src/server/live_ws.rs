@@ -451,9 +451,10 @@ fn resize_and_reseed(
     ch: Option<&crate::tmux::vt::VtChannel>,
     cols: u16,
     rows: u16,
+    sizing: &LiveSizing,
 ) -> bool {
     let in_flight = ch.map(|ch| ch.begin_resize(cols, rows));
-    let owned = session.resize_window_if_owner(who, cols, rows);
+    let owned = sizing.resize(session, who, cols, rows);
     match (owned, ch, in_flight) {
         (true, Some(ch), _guard) => {
             let deadline = crate::tmux::TmuxCommandDeadline::new();
@@ -466,8 +467,39 @@ fn resize_and_reseed(
 }
 
 #[cfg(not(unix))]
-fn resize_and_reseed(session: &crate::tmux::Session, who: &str, cols: u16, rows: u16) -> bool {
-    session.resize_window_if_owner(who, cols, rows)
+fn resize_and_reseed(
+    session: &crate::tmux::Session,
+    who: &str,
+    cols: u16,
+    rows: u16,
+    sizing: &LiveSizing,
+) -> bool {
+    sizing.resize(session, who, cols, rows)
+}
+
+struct LiveSizing {
+    route: Option<Arc<LiveInputRoute>>,
+    resized_windows: std::sync::Mutex<Vec<u32>>,
+}
+
+impl LiveSizing {
+    fn resize(&self, session: &crate::tmux::Session, owner: &str, cols: u16, rows: u16) -> bool {
+        let Some(route) = &self.route else {
+            return session.resize_window_if_owner(owner, cols, rows);
+        };
+        let mut windows = self.resized_windows.lock().unwrap();
+        session
+            .resize_bound_window_if_owner(&route.pane, owner, cols, rows, &mut windows)
+            .unwrap_or(false)
+    }
+
+    fn release(&self, session: &crate::tmux::Session, owner: &str) {
+        if self.route.is_some() {
+            session.release_size_owner_for_windows(owner, &self.resized_windows.lock().unwrap());
+        } else {
+            session.release_size_owner(owner);
+        }
+    }
 }
 
 /// The VT grid renders a single-pane window within its scrollback depth; a
@@ -1302,6 +1334,11 @@ async fn handle_live_ws_inner(
     let capture_stop = shutdown.child_token();
     let capture_cancelled = capture_stop.clone();
     let capture_route = route.clone();
+    let sizing = Arc::new(LiveSizing {
+        route: route.clone(),
+        resized_windows: Default::default(),
+    });
+    let capture_sizing = sizing.clone();
     let paste_close_fence = Arc::new(tokio::sync::Mutex::new(()));
     let capture_fence = paste_close_fence.clone();
     #[cfg(test)]
@@ -1813,6 +1850,7 @@ async fn handle_live_ws_inner(
                             let who = capture_owner.clone();
                             #[cfg(unix)]
                             let reclaim_vt = capture_vt.clone();
+                            let sizing = capture_sizing.clone();
                             let claimed = tokio::task::spawn_blocking(move || {
                                 let session = crate::tmux::Session::from_name(&name);
                                 if !session.claim_size_owner(&who, SIZE_OWNER_TTL) {
@@ -1825,9 +1863,10 @@ async fn handle_live_ws_inner(
                                     reclaim_vt.as_deref(),
                                     cols,
                                     rows,
+                                    &sizing,
                                 );
                                 #[cfg(not(unix))]
-                                let owned = resize_and_reseed(&session, &who, cols, rows);
+                                let owned = resize_and_reseed(&session, &who, cols, rows, &sizing);
                                 owned
                             })
                             .await
@@ -1908,6 +1947,7 @@ async fn handle_live_ws_inner(
                                 let who = capture_owner.clone();
                                 #[cfg(unix)]
                                 let reassert_vt = capture_vt.clone();
+                                let sizing = capture_sizing.clone();
                                 let still_owner = tokio::task::spawn_blocking(move || {
                                     let session = crate::tmux::Session::from_name(&name);
                                     #[cfg(unix)]
@@ -1917,10 +1957,12 @@ async fn handle_live_ws_inner(
                                         reassert_vt.as_deref(),
                                         want_cols,
                                         want_rows,
+                                        &sizing,
                                     );
                                     #[cfg(not(unix))]
-                                    let owned =
-                                        resize_and_reseed(&session, &who, want_cols, want_rows);
+                                    let owned = resize_and_reseed(
+                                        &session, &who, want_cols, want_rows, &sizing,
+                                    );
                                     owned
                                 })
                                 .await
@@ -2330,6 +2372,7 @@ async fn handle_live_ws_inner(
                                 let who = owner_id.clone();
                                 #[cfg(unix)]
                                 let resize_vt = vt_slot.lock().unwrap().clone();
+                                let sizing = sizing.clone();
                                 let owned = tokio::task::spawn_blocking(move || {
                                     let session = crate::tmux::Session::from_name(&name);
                                     if !session.claim_size_owner(&who, SIZE_OWNER_TTL) {
@@ -2342,9 +2385,10 @@ async fn handle_live_ws_inner(
                                         resize_vt.as_deref(),
                                         cols,
                                         rows,
+                                        &sizing,
                                     );
                                     #[cfg(not(unix))]
-                                    let owned = resize_and_reseed(&session, &who, cols, rows);
+                                    let owned = resize_and_reseed(&session, &who, cols, rows, &sizing);
                                     owned
                                 })
                                 .await
@@ -2407,6 +2451,7 @@ async fn handle_live_ws_inner(
                                 let rows = settings.screen_rows.load(Ordering::Relaxed) as u16;
                                 #[cfg(unix)]
                                 let claim_vt = vt_slot.lock().unwrap().clone();
+                                let sizing = sizing.clone();
                                 let (owned, resized) = tokio::task::spawn_blocking(move || {
                                     let session = crate::tmux::Session::from_name(&name);
                                     if !session.steal_size_owner(&who) {
@@ -2422,9 +2467,10 @@ async fn handle_live_ws_inner(
                                         claim_vt.as_deref(),
                                         cols,
                                         rows,
+                                        &sizing,
                                     );
                                     #[cfg(not(unix))]
-                                    let owned = resize_and_reseed(&session, &who, cols, rows);
+                                    let owned = resize_and_reseed(&session, &who, cols, rows, &sizing);
                                     (owned, owned)
                                 })
                                 .await
@@ -2521,7 +2567,7 @@ async fn handle_live_ws_inner(
         let name = tmux_name.clone();
         let who = owner_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            crate::tmux::Session::from_name(&name).release_size_owner(&who);
+            sizing.release(&crate::tmux::Session::from_name(&name), &who);
         })
         .await;
     }
@@ -4257,6 +4303,28 @@ mod tests {
             Some(original.as_str()),
         );
 
+        let observation = |target: &str, format: &str| -> anyhow::Result<String> {
+            let output = crate::tmux::tmux_command()
+                .args(["display-message", "-p", "-t", target, format])
+                .output()?;
+            anyhow::ensure!(output.status.success(), "{:?}", output.stderr);
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        };
+        let first = format!("={}:^", pane.name());
+        let before = observation(&first, "#{window_width}")?;
+        assert_ne!(before, "73");
+        ws_send(
+            &mut client,
+            Ws::Text(r#"{"type":"resize","cols":73,"rows":14}"#.into()),
+        )
+        .await;
+        until(&mut client, timeout, "bound window resize", |value| {
+            value["type"] == "size_owner" && value["is_owner"] == true
+        })
+        .await;
+        assert_eq!(observation(&original, "#{window_width}")?, "73");
+        assert_eq!(observation(&first, "#{window_width}")?, before);
+
         ws_send(&mut client, Ws::Binary(b"BOUND_KEY\r".to_vec().into())).await;
         ws_send(&mut client, Ws::Text(r#"{"type":"resync"}"#.into())).await;
         until(
@@ -4277,6 +4345,8 @@ mod tests {
         assert!(tokio::time::timeout(timeout, server.closed_rx.recv())
             .await?
             .is_some());
+        assert_eq!(observation(&first, "#{window-size}")?, "latest");
+        assert_eq!(observation(&original, "#{window-size}")?, "latest");
         tokio::time::timeout(timeout, server.server).await??;
         Ok(())
     }

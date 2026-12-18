@@ -79,9 +79,15 @@ enum SizeRestore<'a> {
     Windows(&'a [u32]),
 }
 
-struct AgentResize<'a> {
+#[derive(Clone, Copy)]
+enum ResizePane<'a> {
+    Agent(&'a AgentPaneIdentity),
+    Bound(&'a crate::session::LegacyToolObservation),
+}
+
+struct PinnedResize<'a> {
     window: u32,
-    pane: &'a AgentPaneIdentity,
+    pane: ResizePane<'a>,
     resized_windows: &'a mut Vec<u32>,
 }
 
@@ -2820,7 +2826,7 @@ impl Session {
     fn resize_window_if_format_with_deadline(
         &self,
         condition: &str,
-        pinned: Option<(u32, &AgentPaneIdentity)>,
+        pinned: Option<(u32, ResizePane<'_>)>,
         cols: u16,
         rows: u16,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -2830,16 +2836,23 @@ impl Session {
         }
         let (pane_target, window_target, guard_target, condition) = match pinned {
             Some((window, pane)) => {
-                let window = format!("={}:@{window}", self.name);
-                let target = format!("{window}.{}", pane.pane_id);
-                let pane_matches = format!(
-                    "#{{&&:#{{==:#{{pane_id}},{}}},#{{==:#{{pane_pid}},{}}}}}",
-                    pane.pane_id, pane.pane_pid,
-                );
+                let window_target = format!("={}:@{window}", self.name);
+                let (target, pane_matches) = match pane {
+                    ResizePane::Agent(pane) => (
+                        format!("{window_target}.{}", pane.pane_id),
+                        format!(
+                            "#{{&&:#{{==:#{{pane_id}},{}}},#{{==:#{{pane_pid}},{}}}}}",
+                            pane.pane_id, pane.pane_pid,
+                        ),
+                    ),
+                    ResizePane::Bound(receipt) => Self::input_scope(receipt).ok()?,
+                };
+                let window_matches = format!("#{{==:#{{window_id}},@{window}}}");
+                let pane_matches = format!("#{{&&:{pane_matches},{window_matches}}}");
                 let guard = format!("#{{&&:{condition},{pane_matches}}}");
                 (
                     target.clone(),
-                    window,
+                    window_target,
                     target,
                     std::borrow::Cow::Owned(guard),
                 )
@@ -3071,9 +3084,41 @@ impl Session {
             owner_id,
             cols,
             rows,
-            Some(AgentResize {
+            Some(PinnedResize {
                 window,
-                pane,
+                pane: ResizePane::Agent(pane),
+                resized_windows,
+            }),
+            &deadline,
+        ))
+    }
+
+    pub(crate) fn resize_bound_window_if_owner(
+        &self,
+        receipt: &crate::session::LegacyToolObservation,
+        owner_id: &str,
+        cols: u16,
+        rows: u16,
+        resized_windows: &mut Vec<u32>,
+    ) -> Result<bool> {
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let (target, _) = Self::input_scope(receipt)?;
+        let mut query = crate::tmux::tmux_query_command_for_socket(&receipt.server.socket);
+        query.args(["display-message", "-p", "-t", &target, "#{window_id}"]);
+        let output = deadline.run(&mut query)?;
+        let window = std::str::from_utf8(&output.stdout)?
+            .trim()
+            .strip_prefix('@')
+            .filter(|_| output.status.success())
+            .ok_or(InputTargetChanged)?
+            .parse::<u32>()?;
+        Ok(self.resize_at_if_owner_with_deadline(
+            owner_id,
+            cols,
+            rows,
+            Some(PinnedResize {
+                window,
+                pane: ResizePane::Bound(receipt),
                 resized_windows,
             }),
             &deadline,
@@ -3085,7 +3130,7 @@ impl Session {
         owner_id: &str,
         cols: u16,
         rows: u16,
-        mut pinned: Option<AgentResize<'_>>,
+        mut pinned: Option<PinnedResize<'_>>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
         loop {
