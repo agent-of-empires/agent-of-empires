@@ -172,7 +172,7 @@ pub struct StructuredViewState {
     /// frames repaint identical rows. Interior-mutable: the render borrows the
     /// state immutably.
     pub transcript_cache: RefCell<Option<TranscriptTextCache>>,
-    pub tool_diffs: RefCell<super::render::DiffMemo>,
+    pub(super) tool_diffs: RefCell<super::render::DiffMemo>,
 }
 
 /// A wrapped transcript and the inputs it was built from. Any of them changing

@@ -1478,6 +1478,7 @@ pub(super) fn wrapped_transcript_rows(
     // The retained reader builds its own cache over outputs the state does not
     // hold, so only the compact projection is stored here.
     if let ToolOutputMode::Compact = tool_output {
+        state.tool_diffs.borrow_mut().finish_projection();
         *state.transcript_cache.borrow_mut() = Some(TranscriptTextCache {
             revision,
             width,
@@ -1508,7 +1509,7 @@ fn project_transcript_rows(
     width: u16,
     tool_output: ToolOutputMode,
 ) -> (Text<'static>, Vec<Option<String>>) {
-    let text = transcript_lines_with(
+    let text = transcript_lines(
         &state.transcript,
         theme,
         state.path_roots.as_ref(),
@@ -2307,27 +2308,9 @@ fn render_agent_message_lines(text: &str) -> Vec<Line<'static>> {
     body
 }
 
-#[cfg(test)]
-fn transcript_lines(
-    transcript: &AcpTranscript,
-    theme: &Theme,
-    path_roots: Option<&SessionPathRoots>,
-    full_thinking: bool,
-    tool_output: ToolOutputMode,
-) -> TranscriptText {
-    transcript_lines_with(
-        transcript,
-        theme,
-        path_roots,
-        full_thinking,
-        tool_output,
-        &RefCell::default(),
-    )
-}
-
 /// Project the daemon's transcript rows to lines. Approvals are control state
 /// shown in the shelf, not here.
-fn transcript_lines_with(
+fn transcript_lines(
     transcript: &AcpTranscript,
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
@@ -2939,10 +2922,10 @@ impl ToolDiff {
 
 type DiffKey = (u64, usize, usize);
 
-/// Line diffs keyed by edit text. Entries not looked up between two
-/// `start_projection` calls are dropped at the second.
+/// Line diffs keyed by edit text. A projection keeps only the entries it
+/// looked up.
 #[derive(Default)]
-pub struct DiffMemo {
+pub(super) struct DiffMemo {
     current: HashMap<DiffKey, ToolDiff>,
     previous: HashMap<DiffKey, ToolDiff>,
     #[cfg(test)]
@@ -2950,13 +2933,12 @@ pub struct DiffMemo {
 }
 
 impl DiffMemo {
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.current.len()
-    }
-
     pub(super) fn start_projection(&mut self) {
         self.previous = std::mem::take(&mut self.current);
+    }
+
+    pub(super) fn finish_projection(&mut self) {
+        self.previous.clear();
     }
 
     fn get(&mut self, old: &str, new: &str) -> &ToolDiff {
@@ -2964,17 +2946,15 @@ impl DiffMemo {
         old.hash(&mut hasher);
         new.hash(&mut hasher);
         let key = (hasher.finish(), old.len(), new.len());
-        if !self.current.contains_key(&key) {
-            let diff = self.previous.remove(&key).unwrap_or_else(|| {
+        self.current.entry(key).or_insert_with(|| {
+            self.previous.remove(&key).unwrap_or_else(|| {
                 #[cfg(test)]
                 {
                     self.misses += 1;
                 }
                 ToolDiff::compute(old, new)
-            });
-            self.current.insert(key, diff);
-        }
-        &self.current[&key]
+            })
+        })
     }
 }
 
@@ -3688,7 +3668,15 @@ mod tests {
             chunk("ing now", "m-c"),
         ]));
         let out = joined(
-            &transcript_lines(&t, &Theme::default(), None, false, ToolOutputMode::Compact).lines,
+            &transcript_lines(
+                &t,
+                &Theme::default(),
+                None,
+                false,
+                ToolOutputMode::Compact,
+                &RefCell::default(),
+            )
+            .lines,
         );
         assert!(!out.contains("#4656.The waiter"), "{out:?}");
         assert!(
@@ -3712,13 +3700,19 @@ mod tests {
             thought("options\nsecond line", "t-a"),
             thought(&long, "t-b"),
         ]));
-        let lines: Vec<String> =
-            transcript_lines(&t, &Theme::default(), None, false, ToolOutputMode::Compact)
-                .lines
-                .iter()
-                .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
-                .filter(|line: &String| !line.is_empty())
-                .collect();
+        let lines: Vec<String> = transcript_lines(
+            &t,
+            &Theme::default(),
+            None,
+            false,
+            ToolOutputMode::Compact,
+            &RefCell::default(),
+        )
+        .lines
+        .iter()
+        .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+        .filter(|line: &String| !line.is_empty())
+        .collect();
         assert_eq!(
             lines,
             [
@@ -3728,13 +3722,19 @@ mod tests {
         );
 
         // Expanded, the same thoughts render whole: every line, no elision.
-        let expanded: Vec<String> =
-            transcript_lines(&t, &Theme::default(), None, true, ToolOutputMode::Compact)
-                .lines
-                .iter()
-                .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
-                .filter(|line: &String| !line.trim().is_empty())
-                .collect();
+        let expanded: Vec<String> = transcript_lines(
+            &t,
+            &Theme::default(),
+            None,
+            true,
+            ToolOutputMode::Compact,
+            &RefCell::default(),
+        )
+        .lines
+        .iter()
+        .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+        .filter(|line: &String| !line.trim().is_empty())
+        .collect();
         let body = expanded.join("\n");
         assert!(body.contains("Weighing options"), "{body:?}");
         assert!(body.contains("second line"), "{body:?}");
@@ -3758,7 +3758,15 @@ mod tests {
             "t-a",
         )]));
         let body = joined(
-            &transcript_lines(&t, &Theme::default(), None, true, ToolOutputMode::Compact).lines,
+            &transcript_lines(
+                &t,
+                &Theme::default(),
+                None,
+                true,
+                ToolOutputMode::Compact,
+                &RefCell::default(),
+            )
+            .lines,
         );
         assert!(body.contains("Compare both alternatives."), "{body:?}");
     }
@@ -3850,7 +3858,15 @@ mod tests {
             },
         ]));
         let out = joined(
-            &transcript_lines(&t, &Theme::default(), None, false, ToolOutputMode::Compact).lines,
+            &transcript_lines(
+                &t,
+                &Theme::default(),
+                None,
+                false,
+                ToolOutputMode::Compact,
+                &RefCell::default(),
+            )
+            .lines,
         );
         assert_eq!(out.matches("Compaction summary").count(), 1, "{out:?}");
         for want in [
@@ -3925,18 +3941,22 @@ mod tests {
 
     fn memo_stats(state: &StructuredViewState) -> (usize, usize) {
         let memo = state.tool_diffs.borrow();
-        (memo.misses, memo.len())
+        (memo.misses, memo.current.len() + memo.previous.len())
+    }
+
+    fn three_edits() -> Vec<TranscriptRow> {
+        [
+            edit_call(0, "a\n", "b\n", true),
+            edit_call(1, "c\n", "d\n", true),
+            edit_call(2, "e\n", "f\n", false),
+        ]
+        .concat()
     }
 
     #[test]
     fn compact_projection_diffs_only_edit_texts_it_has_not_seen() {
         let mut state = test_state();
-        let rows = [
-            edit_call(0, "a\n", "b\n", true),
-            edit_call(1, "c\n", "d\n", true),
-            edit_call(2, "e\n", "f\n", false),
-        ];
-        state.transcript.set_rows(rows.concat());
+        state.transcript.set_rows(three_edits());
         project(&state, ToolOutputMode::Compact);
         assert_eq!(
             memo_stats(&state),
@@ -3974,12 +3994,7 @@ mod tests {
     #[test]
     fn retained_projection_and_cache_hits_leave_the_diff_memo_alone() {
         let mut state = test_state();
-        let all = [
-            edit_call(0, "a\n", "b\n", true),
-            edit_call(1, "c\n", "d\n", true),
-            edit_call(2, "e\n", "f\n", false),
-        ]
-        .concat();
+        let all = three_edits();
         state.transcript.set_rows(all.clone());
         project(&state, ToolOutputMode::Compact);
         assert_eq!(memo_stats(&state), (3, 3));
@@ -3994,6 +4009,12 @@ mod tests {
 
         state.transcript.set_rows(all.clone());
         project(&state, ToolOutputMode::Compact);
+        let revision = state.transcript.projection_revision();
+        assert!(state
+            .transcript_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|cache| cache.revision == revision));
         project(&state, ToolOutputMode::Compact);
         assert_eq!(memo_stats(&state), (3, 3), "every entry is still reused");
 
@@ -4009,63 +4030,50 @@ mod tests {
     #[test]
     fn tool_diff_header_and_body_match_the_line_diff() {
         let many: String = (0..25).map(|i| format!("l{i}\n")).collect();
-        let strings = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        let twenty_body: Vec<String> = (0..20)
-            .map(|i| format!("  + l{i}"))
-            .chain(["  … +5 more diff lines; press `o` for full".to_string()])
-            .collect();
+        let mut twenty: Vec<String> = (0..20).map(|i| format!("  + l{i}")).collect();
+        twenty.push("  … +5 more diff lines; press `o` for full".into());
         let cases = [
             (
                 "a\nb\nc\n",
                 "a\nB\nc\nd\n",
-                (2, 1, 0),
-                vec![
-                    (false, "b".to_string()),
-                    (true, "B".into()),
-                    (true, "d".into()),
-                ],
                 " · +2 -1",
-                strings(&["  - b", "  + B", "  + d"]),
+                vec!["  - b".into(), "  + B".into(), "  + d".into()],
             ),
-            (
-                "",
-                many.as_str(),
-                (25, 0, 5),
-                (0..20).map(|i| (true, format!("l{i}"))).collect(),
-                " · +25 -0",
-                twenty_body,
-            ),
+            ("", many.as_str(), " · +25 -0", twenty),
             (
                 "same\n",
                 "same\n",
-                (0, 0, 0),
-                vec![],
                 "",
-                strings(&["  (no textual changes)"]),
+                vec!["  (no textual changes)".to_string()],
             ),
         ];
-        for (old, new, counts, shown, header, want_body) in cases {
-            let mut memo = DiffMemo::default();
-            let diff = memo.get(old, new);
-            assert_eq!((diff.added, diff.removed, diff.hidden), counts, "{old:?}");
-            assert_eq!(diff.shown, shown, "{old:?}");
-
+        for ((old, new, header, want_body), via_args) in
+            cases.iter().flat_map(|c| [(c, false), (c, true)])
+        {
+            let rows = |done| {
+                let mut rows = edit_call(0, old, new, done);
+                if via_args {
+                    let tool = rows[0].tool.as_mut().expect("tool");
+                    tool.diffs.clear();
+                    tool.args_preview = serde_json::json!({"file_path": "src/f0.rs", "old_string": old, "new_string": new}).to_string();
+                }
+                rows
+            };
             let mut state = test_state();
-            state.transcript.set_rows(edit_call(0, old, new, true));
+            state.transcript.set_rows(rows(true));
             let text = project(&state, ToolOutputMode::Compact);
             assert_eq!(text.contains(" · +"), !header.is_empty(), "{text}");
             assert!(text.contains(header), "{text}");
 
-            state.transcript.set_rows(edit_call(0, old, new, false));
+            state.transcript.set_rows(rows(false));
             let text = project(&state, ToolOutputMode::Compact);
-            let body: Vec<String> = text
+            let body: Vec<&str> = text
                 .lines()
                 .skip_while(|l| *l != "  src/f0.rs")
                 .skip(1)
                 .filter(|l| !l.trim().is_empty())
-                .map(String::from)
                 .collect();
-            assert_eq!(body, want_body, "{old:?}");
+            assert_eq!(body, *want_body, "{old:?} via_args={via_args}");
         }
     }
 
@@ -4184,7 +4192,7 @@ mod tests {
         };
         let mut rows = Vec::with_capacity(edits * 3);
         for edit in 0..edits {
-            let id = rows.len();
+            let id = edits * 2 + edit;
             rows.push(bench_row(
                 id,
                 id,
@@ -4196,29 +4204,12 @@ mod tests {
             } else {
                 10
             };
-            let call_id = format!("tc-{edit}");
-            let mut start = bench_row(id + 1, id + 1, TranscriptRowKind::ToolStart, "Edit".into());
-            start.tool_call_id = Some(call_id.clone());
-            start.tool = Some(crate::acp::state::ToolCall {
-                id: call_id.clone(),
-                name: "Edit".into(),
-                kind: "edit".into(),
-                args_preview: String::new(),
-                prompt: None,
-                started_at: crate::time::Timestamp::now(),
-                parent_tool_call_id: None,
-                memory_recall: None,
-                diffs: vec![crate::acp::state::DiffPreview {
-                    path: format!("src/file_{edit}.rs"),
-                    old_text: Some(text(lines, edit, false)),
-                    new_text: Some(text(lines, edit, true)),
-                    created_at: crate::time::Timestamp::now(),
-                }],
-            });
-            let mut done = bench_row(id + 2, id + 1, TranscriptRowKind::ToolComplete, "ok".into());
-            done.tool_call_id = Some(call_id);
-            rows.push(start);
-            rows.push(done);
+            rows.extend(edit_call(
+                edit,
+                &text(lines, edit, false),
+                &text(lines, edit, true),
+                true,
+            ));
         }
         rows
     }
