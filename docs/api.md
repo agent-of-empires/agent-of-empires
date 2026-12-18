@@ -1292,7 +1292,8 @@ read-only and CityHall mode.
 and `null` before. It has the reported `app_version`, `build_version` and
 `schema_version`, the Daemon's `daemon_build_version` and
 `daemon_schema_version`, and `can_restart`, which is false on a read-only
-Daemon. A Client offers the restart only when `can_restart` is true.
+Daemon, on one aoe did not start, and once the reported binary is gone. A Client
+offers the restart only when `can_restart` is true.
 
 ## POST /api/sessions/{id}/restart
 

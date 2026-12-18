@@ -89,6 +89,7 @@ async fn status_with(
 ) -> Option<ReplacedBinaryStatus> {
     let report = held(state).clone()?;
     let can_restart = !state.read_only
+        && is_runnable_file(report.exe.clone()).await
         && tokio::task::spawn_blocking(replayable)
             .await
             .unwrap_or(false);
@@ -293,19 +294,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn can_restart_needs_a_replayable_launch_on_a_writable_daemon() {
-        for (read_only, replayable, can_restart) in [
-            (false, true, true),
-            (true, true, false),
-            (false, false, false),
+    async fn can_restart_needs_a_replayable_launch_of_a_runnable_binary_on_a_writable_daemon() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let bins = tempfile::tempdir().unwrap();
+        let exe = file_with_mode(bins.path(), "aoe-new", 0o755);
+        let gone = bins.path().join("aoe-gone");
+        for (read_only, replayable, exe, can_restart) in [
+            (false, true, &exe, true),
+            (true, true, &exe, false),
+            (false, false, &exe, false),
+            (false, true, &gone, false),
         ] {
             let state =
                 crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
                     state.read_only = read_only
                 });
-            *state.replaced_binary.lock().unwrap() = Some(report_of(Path::new("/opt/aoe-new")));
+            *state.replaced_binary.lock().unwrap() = Some(report_of(exe));
             let status = status_with(&state, move || replayable).await.unwrap();
-            assert_eq!(status.can_restart, can_restart, "read_only={read_only}");
+            assert_eq!(
+                status.can_restart, can_restart,
+                "{read_only} {replayable} {exe:?}"
+            );
         }
     }
 
