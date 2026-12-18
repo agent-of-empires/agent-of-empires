@@ -1581,15 +1581,15 @@ impl Instance {
             super::launch_command::render_declared_launch_env(agent, |name| match name {
                 "cwd" => Some(sandbox_workdir.clone()),
                 "home" => Some(crate::session::config::container_config::CONTAINER_HOME.to_owned()),
-                "instance_dir" => crate::hooks::ensure_instance_dir_path(&self.id)
-                    .is_ok()
-                    .then(|| {
-                        format!(
-                            "{}/{}",
-                            crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
-                            self.id
-                        )
-                    }),
+                "instance_dir" => (agent.is_some_and(|agent| agent.mounts_hook_dir)
+                    && crate::hooks::ensure_instance_dir_path(&self.id).is_ok())
+                .then(|| {
+                    format!(
+                        "{}/{}",
+                        crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
+                        self.id
+                    )
+                }),
                 "instance_id" => Some(self.id.clone()),
                 "launch_id" => source.map(str::to_owned),
                 _ => None,

@@ -471,16 +471,8 @@ impl DeclaredAgent {
     /// included, so the sandbox context has to be checked here: a host-only
     /// declaration writes nothing into a container.
     pub(crate) fn publishes_sandbox_sidecar(&self) -> bool {
-        self.with_definition(|definition| {
-            definition
-                .session_support
-                .and_then(|support| support.capture)
-                .is_some_and(|capture| {
-                    capture.backend == crate::agents::SessionCaptureBackend::ExtensionSidecar
-                        && capture.sandbox == crate::agents::SessionCaptureContext::PaneScoped
-                })
-        })
-        .unwrap_or(false)
+        self.with_definition(|definition| definition.publishes_sandbox_sidecar())
+            .unwrap_or(false)
     }
 
     /// Whether this declaration's provider writes into the session's hook
@@ -488,9 +480,8 @@ impl DeclaredAgent {
     /// publishes the conversation id from a sandbox. A launch-only declaration
     /// does none of these.
     pub(crate) fn writes_session_hook_dir(&self) -> bool {
-        self.reports_status()
-            || self.contribution().hooks.is_some()
-            || self.publishes_sandbox_sidecar()
+        self.with_definition(|definition| definition.mounts_hook_dir)
+            .unwrap_or(false)
     }
 
     pub(crate) fn same_identity(&self, other: &Self) -> bool {
@@ -518,12 +509,10 @@ impl DeclaredAgent {
     ) -> Option<R> {
         let entry = self.contribution();
         let data = super::agent_definition::DefinitionData::new(entry);
-        let status = self.registry.all()[self.plugin_index]
-            .manifest
-            .capabilities
-            .iter()
-            .any(|capability| capability.as_str() == "session.integration");
+        let status = self.reports_status();
         let mut definition = data.definition(entry, status)?;
+        definition.mounts_hook_dir =
+            status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
         // A manifest declares no fork mechanism, so a declaration that takes
         // over a bundled tool keeps that fallback's: without it AoE reads a
         // `--fork` launch as one that honours a reserved child id, and adopts a

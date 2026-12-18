@@ -3539,6 +3539,21 @@ mod tests {
         let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
         assert_eq!(get("WORK"), Some("/workspace/p|/root|L1"));
         assert_eq!(get("SHARED"), None);
+
+        let templates = [("DIR", "{instance_dir}")];
+        let unmounted = declared_env_agent(&templates, &[]);
+        let refused =
+            inst.sandbox_launch_environment(Some(&unmounted), None, "default", Some("L1"), &config);
+        assert!(refused.is_err(), "no mount behind {{instance_dir}}");
+        let mounted = crate::agents::AgentDef {
+            mounts_hook_dir: true,
+            ..unmounted
+        };
+        let env = inst
+            .sandbox_launch_environment(Some(&mounted), None, "default", Some("L1"), &config)
+            .unwrap()
+            .env;
+        assert!(env.contains(&("DIR".to_owned(), "/tmp/aoe-hooks/declared-env".to_owned())));
     }
 
     fn prepared_launch(row: &Instance) -> PreparedLaunch {

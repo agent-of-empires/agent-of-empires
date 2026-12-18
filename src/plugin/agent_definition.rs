@@ -197,6 +197,7 @@ impl<'a> DefinitionData<'a> {
             fork_strategy: ForkStrategy::Unsupported,
             fork_host_only: false,
             host_only: launch.host_only,
+            mounts_hook_dir: false,
             send_keys_enter_delay_ms: launch.send_keys_enter_delay_ms.unwrap_or(0),
             ready_markers: &self.ready_markers,
             install_hint: launch.install_hint.as_deref().unwrap_or(&entry.tool),
