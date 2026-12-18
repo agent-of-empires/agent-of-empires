@@ -20,7 +20,6 @@ use std::fs::Metadata;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(not(test))]
 use std::sync::OnceLock;
 
 #[cfg(test)]
@@ -71,13 +70,12 @@ type CachedBase = std::result::Result<OwnedFd, Arc<anyhow::Error>>;
 
 // `static` so the owned fd lives for the program lifetime and its `close` on
 // drop never fires; `with_hook_base` only lends it for a closure call.
-#[cfg(not(test))]
 static HOOK_BASE: OnceLock<CachedBase> = OnceLock::new();
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     /// Per-thread shadow of `HOOK_BASE`, since a test cannot reset a
-    /// process-wide `OnceLock`. Production never touches it.
+    /// process-wide `OnceLock`. Used only in test mode.
     static HOOK_BASE_TEST_CELL: std::cell::RefCell<Option<CachedBase>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -97,29 +95,23 @@ pub(crate) fn open_calls() -> usize {
     OPEN_CALLS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(test)]
 fn cached_get_or_init_apply<I, A, T>(init: I, apply: A) -> Result<T>
 where
     I: FnOnce() -> std::result::Result<OwnedFd, Arc<anyhow::Error>>,
     A: FnOnce(&std::result::Result<OwnedFd, Arc<anyhow::Error>>) -> Result<T>,
 {
-    // The `borrow_mut` is held for the whole call, so a closure that
-    // re-enters `with_hook_base` would panic with `BorrowMutError`.
-    HOOK_BASE_TEST_CELL.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(init());
-        }
-        apply(slot.as_ref().unwrap())
-    })
-}
-
-#[cfg(not(test))]
-fn cached_get_or_init_apply<I, A, T>(init: I, apply: A) -> Result<T>
-where
-    I: FnOnce() -> std::result::Result<OwnedFd, Arc<anyhow::Error>>,
-    A: FnOnce(&std::result::Result<OwnedFd, Arc<anyhow::Error>>) -> Result<T>,
-{
+    #[cfg(any(test, debug_assertions))]
+    if crate::test_mode::on() {
+        // The `borrow_mut` is held for the whole call, so a closure that
+        // re-enters `with_hook_base` would panic with `BorrowMutError`.
+        return HOOK_BASE_TEST_CELL.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(init());
+            }
+            apply(slot.as_ref().unwrap())
+        });
+    }
     apply(HOOK_BASE.get_or_init(init))
 }
 

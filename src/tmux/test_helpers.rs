@@ -267,15 +267,16 @@ pub(crate) fn tmux_available() -> bool {
 }
 
 /// Return early from a test when no tmux binary is usable.
+#[macro_export]
 macro_rules! require_tmux {
     () => {
         if !$crate::tmux::test_helpers::tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
+            $crate::test_require::skip_or_fail("tmux not available");
             return;
         }
     };
 }
-pub(crate) use require_tmux;
+pub use require_tmux;
 
 static DRAFT_WATCHERS: std::sync::Mutex<Vec<(String, std::sync::mpsc::Sender<()>)>> =
     std::sync::Mutex::new(Vec::new());
@@ -391,6 +392,10 @@ static INPUT_WAIT_DEADLINES: std::sync::Mutex<Vec<(String, std::time::Instant)>>
     std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn record_input_wait_deadline(pane: &str, deadline: std::time::Instant) {
+    // Entries stay, so a debug daemon keeps none.
+    if !crate::test_mode::on() {
+        return;
+    }
     let mut all = INPUT_WAIT_DEADLINES.lock().unwrap();
     all.retain(|(watched, _)| watched != pane);
     all.push((pane.to_string(), deadline));

@@ -877,13 +877,13 @@ thread_local! {
 }
 
 fn copy_gate(root: &Path) {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     COPY_GATE.with(|gate| {
         if let Some(gate) = gate.borrow().as_ref() {
             gate(root);
         }
     });
-    #[cfg(not(test))]
+    #[cfg(not(any(test, debug_assertions)))]
     let _ = root;
 }
 

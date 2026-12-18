@@ -382,7 +382,7 @@ pub struct PaneMetadata {
 }
 
 static SESSION_REFRESH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 static FORCED_SESSION_CACHE_GUARDS: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether a test owns SESSION_CACHE through a live SessionCacheGuard, in
@@ -392,12 +392,12 @@ static FORCED_SESSION_CACHE_GUARDS: AtomicUsize = AtomicUsize::new(0);
 /// fork when the guard forces a snapshot, then land its write mid-test. On a
 /// host with no tmux server that write is data: None, which reads back as
 /// SessionExistence::Unknown and flips the assertion the guard meant to pin.
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 fn forced_session_cache_active() -> bool {
     FORCED_SESSION_CACHE_GUARDS.load(Ordering::SeqCst) > 0
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, debug_assertions)))]
 fn forced_session_cache_active() -> bool {
     false
 }

@@ -40,6 +40,10 @@ impl BaseGuard {
 
     /// The parent keeps the environment lock until its worker threads exit.
     pub(crate) fn set_thread_base(base: PathBuf) {
+        assert!(
+            crate::test_mode::on(),
+            "call test_mode::enable() before using a hook base"
+        );
         super::dir_guard::override_base_for_test(base);
         super::dir_guard::reset_for_test();
     }
