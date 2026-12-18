@@ -271,19 +271,32 @@ fn push_relocated_target(
         return;
     };
     let path = root.join(file);
-    if targets
-        .iter()
-        .any(|target| matches!(target.kind, HookTargetKind::JsonSettings) && target.path == path)
-    {
+    let kind = hook_file_kind(hook_cfg.format);
+    if is_listed(targets, kind, &path) {
         return;
     }
     let events = crate::agents::resolved_hook_events(agent, config).unwrap_or_default();
     targets.push(HookTarget {
         agent_name: agent.name.to_string(),
-        kind: HookTargetKind::JsonSettings,
+        kind,
         path,
         events,
     });
+}
+
+fn hook_file_kind(format: HookFormat) -> HookTargetKind {
+    match format {
+        HookFormat::JsonSettings => HookTargetKind::JsonSettings,
+        HookFormat::CodexJson => HookTargetKind::CodexJson,
+        HookFormat::JsonNamedGroups => HookTargetKind::JsonNamedGroups,
+    }
+}
+
+/// One target per file and layout: two layouts sharing a file each need their own cleanup.
+fn is_listed(targets: &[HookTarget], kind: HookTargetKind, path: &Path) -> bool {
+    targets.iter().any(|target| {
+        target.path == path && std::mem::discriminant(&target.kind) == std::mem::discriminant(&kind)
+    })
 }
 
 fn push_hook_config_targets(
@@ -302,11 +315,7 @@ fn push_hook_config_targets(
         }
         HookFormat::CodexJson => codex_hooks_json_path_in(home, env),
     };
-    let kind = match hook_cfg.format {
-        HookFormat::JsonSettings => HookTargetKind::JsonSettings,
-        HookFormat::CodexJson => HookTargetKind::CodexJson,
-        HookFormat::JsonNamedGroups => HookTargetKind::JsonNamedGroups,
-    };
+    let kind = hook_file_kind(hook_cfg.format);
     let mut paths: Vec<PathBuf> = Vec::new();
     for path in std::iter::once(resolve(&[])).chain(env_lists.iter().map(|env| resolve(env))) {
         if !paths.contains(&path) {
@@ -314,15 +323,7 @@ fn push_hook_config_targets(
         }
     }
     for path in paths {
-        if out.iter().any(|target| {
-            target.path == path
-                && matches!(
-                    target.kind,
-                    HookTargetKind::JsonSettings
-                        | HookTargetKind::CodexJson
-                        | HookTargetKind::JsonNamedGroups
-                )
-        }) {
+        if is_listed(out, kind, &path) {
             continue;
         }
         out.push(HookTarget {
@@ -553,10 +554,30 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(iter_hook_targets()
-            .into_iter()
-            .any(|target| target.agent_name == "example-helper"
-                && target.path == relocated.join("settings.json")));
+        let relocated_kind = || {
+            iter_hook_targets()
+                .into_iter()
+                .find(|target| {
+                    target.agent_name == "example-helper"
+                        && target.path == relocated.join("settings.json")
+                })
+                .map(|target| target.kind)
+        };
+        assert!(matches!(
+            relocated_kind(),
+            Some(HookTargetKind::JsonSettings)
+        ));
+        // There a named-group declaration keeps its layout, so uninstall finds its hooks.
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-hooks",
+            &manifest
+                .replace("api_version = 28", "api_version = 55")
+                .replace("json_settings", "json_named_groups"),
+        );
+        assert!(matches!(
+            relocated_kind(),
+            Some(HookTargetKind::JsonNamedGroups)
+        ));
     }
 
     #[cfg(unix)]
