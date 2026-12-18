@@ -7,14 +7,16 @@ vi.mock("../../lib/api", () => ({
   fetchSessionSurfaces: (id: string, signal?: AbortSignal) => surfaces(id, signal),
 }));
 
-const { entries, registryRevision } = vi.hoisted(() => ({
+const { entries, registryRevision, configRevision } = vi.hoisted(() => ({
   entries: { current: [] as { plugin_id: string }[] },
   registryRevision: { current: 0 },
+  configRevision: { current: 0 },
 }));
 vi.mock("../../lib/pluginUiContext", () => ({
   usePluginUiEntries: () => entries.current,
   usePluginUiGeneration: () => 0,
   usePluginUiRegistryRevision: () => registryRevision.current,
+  usePluginUiConfigRevision: () => configRevision.current,
 }));
 
 import { useDeviceSurface } from "../useSessionSurfaces";
@@ -43,6 +45,7 @@ describe("useDeviceSurface", () => {
     surfaces.mockReset();
     entries.current = [];
     registryRevision.current = 0;
+    configRevision.current = 0;
     localStorage.clear();
     localStorage.setItem("aoe-web-surface-preference", "structured");
   });
@@ -317,6 +320,61 @@ describe("useDeviceSurface", () => {
     await waitFor(() => expect(surfaces).toHaveBeenCalledTimes(3));
     await waitFor(() => expect(result.current.canChoose).toBe(true));
     expect(result.current.surface).toBe("structured");
+  });
+
+  it("re-reads an open pane when the effective configuration changes", async () => {
+    // Another client adds a custom_agents entry for the pane's tool: the Daemon recomputes
+    // transcript ownership, and the open pane must leave cards for its terminal without a reload.
+    const withoutFeed = {
+      ...paneWithFeed,
+      structured: { ...paneWithFeed.structured, transcript: "none" },
+    };
+    surfaces.mockResolvedValueOnce(paneWithFeed).mockResolvedValueOnce(withoutFeed);
+    const { result, rerender } = renderHook(() => useDeviceSurface(pane));
+    await waitFor(() => expect(result.current.canChoose).toBe(true));
+
+    act(() => {
+      configRevision.current = 1;
+    });
+    rerender();
+    await waitFor(() => expect(surfaces).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current.surface).toBe("terminal"));
+    await waitFor(() => expect(result.current.canChoose).toBe(false));
+    expect([...result.current.cardSessions]).toEqual([]);
+  });
+
+  it("does not predict cards for an inactive pane after a capability change", async () => {
+    // Mobile auto-open: A shown as cards, switch to B, then disable A's provider from another
+    // client. B's re-read confirms B at the new revision, but A's remembered cards were
+    // confirmed before it, so tapping A must still raise the keyboard its terminal needs.
+    const other = { id: "pane-2", view: "terminal", tool: "claude" } as SessionResponse;
+    const withoutFeed = {
+      ...paneWithFeed,
+      structured: { ...paneWithFeed.structured, transcript: "none" },
+    };
+    surfaces.mockResolvedValue(paneWithFeed);
+    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
+      initialProps: { session: pane },
+    });
+    await waitFor(() => expect([...result.current.predictedCards]).toEqual([pane.id]));
+
+    rerender({ session: other });
+    await waitFor(() => expect([...result.current.predictedCards]).toEqual([pane.id, other.id]));
+
+    act(() => {
+      registryRevision.current = 1;
+    });
+    rerender({ session: other });
+    await waitFor(() => expect(surfaces).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(result.current.predictedCards.has(other.id)).toBe(true));
+    expect(result.current.predictedCards.has(pane.id)).toBe(false);
+    // The stack still keeps A's feed mounted until A's own read answers.
+    expect(result.current.cardSessions.has(pane.id)).toBe(true);
+
+    surfaces.mockResolvedValueOnce(withoutFeed);
+    rerender({ session: pane });
+    await waitFor(() => expect(result.current.surface).toBe("terminal"));
+    await waitFor(() => expect(result.current.cardSessions.has(pane.id)).toBe(false));
   });
 
   it("remembers a pane it drew as cards for the stack's keep-alive", async () => {

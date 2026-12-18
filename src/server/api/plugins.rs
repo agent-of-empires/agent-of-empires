@@ -556,6 +556,7 @@ pub async fn plugin_ui_state(
     };
     body["pages"] = json!(pages);
     body["registry_revision"] = json!(plugin::registry_revision());
+    body["config_revision"] = json!(crate::session::config::config_revision());
     mark_lazy_panes(&mut body);
     // The snapshot is ordered, so equal state serializes to equal bytes. `no-cache` makes the browser revalidate
     // and reuse its stored body on a 304.
@@ -2780,7 +2781,7 @@ id = "voice"
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn enabling_and_disabling_a_plugin_change_ui_state_without_new_entries() {
+    async fn plugin_and_config_revisions_change_without_new_entries() {
         use axum::http::HeaderMap;
         let _app_dir = AppDirEnvGuard::new();
         let manifest =
@@ -2821,14 +2822,24 @@ id = "voice"
         let disabled = snapshot().await;
         plugin::install::set_enabled("acme.quiet", true).expect("enable plugin");
         let enabled = snapshot().await;
+        update_config(|c| {
+            c.session
+                .custom_agents
+                .insert("quiet-bot".into(), "/opt/custom/quiet --serve".into());
+        })
+        .expect("save config");
+        let configured = snapshot().await;
 
-        for state in [&before, &disabled, &enabled] {
+        for state in [&before, &disabled, &enabled, &configured] {
             assert_eq!(state["entries"], json!([]));
         }
-        let revision =
+        let registry_revision =
             |state: &serde_json::Value| state["registry_revision"].as_u64().expect("revision");
-        assert!(revision(&disabled) > revision(&before));
-        assert!(revision(&enabled) > revision(&disabled));
+        assert!(registry_revision(&disabled) > registry_revision(&before));
+        assert!(registry_revision(&enabled) > registry_revision(&disabled));
+        let config_revision =
+            |state: &serde_json::Value| state["config_revision"].as_u64().expect("revision");
+        assert!(config_revision(&configured) > config_revision(&enabled));
     }
 
     fn install_lazy_plugin(id: &str) {

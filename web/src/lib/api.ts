@@ -1399,6 +1399,8 @@ export interface PluginUiState {
   revisions?: Record<string, Record<string, number>>;
   /** Changes when the active plugin registry changes, even without new entries. Absent on older daemons. */
   registry_revision?: number;
+  /** Changes when the effective configuration changes, even without new entries. Absent on older daemons. */
+  config_revision?: number;
 }
 
 /** A plugin's sessions in its worker's `sessions.list` row shape; null unless it declares `session.read`. */

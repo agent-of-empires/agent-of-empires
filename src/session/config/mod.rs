@@ -4744,6 +4744,99 @@ pub(crate) fn state_path() -> Result<PathBuf> {
     Ok(get_app_dir()?.join("state.toml"))
 }
 
+/// File-state stamp of one configuration file, so a cached snapshot can be
+/// rejected when the file is created, removed or changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ConfigStamp {
+    /// No directory entry, which a reader resolves as no file at all.
+    Absent,
+    /// An entry whose target cannot be read: a dangling symlink or an
+    /// unreadable path. The reader attempts it and fails, so it must not share
+    /// `Absent`'s key with a deleted file.
+    Unreadable,
+    /// Target metadata of the file the reader opens.
+    Readable {
+        dev: u64,
+        ino: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+        mode: u32,
+    },
+}
+
+pub(crate) fn config_stamp(path: &Path) -> ConfigStamp {
+    use std::os::unix::fs::MetadataExt;
+    // Entry presence is stamped separately from target metadata: `chmod 000`
+    // makes a fresh read fail while mtime can stay untouched, so mode and ctime
+    // are part of it, and a dangling symlink has no target metadata to stamp.
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ConfigStamp::Absent;
+        }
+        // A denied directory hides whether the reader's file exists at all, so
+        // it must not share `Absent`'s key with a deleted file.
+        Err(_) => return ConfigStamp::Unreadable,
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) => ConfigStamp::Readable {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mode: meta.mode(),
+        },
+        Err(_) => ConfigStamp::Unreadable,
+    }
+}
+
+static CONFIG_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONFIG_REVISION_STAMPS: Mutex<Option<Vec<(PathBuf, ConfigStamp)>>> = Mutex::new(None);
+
+/// Changes whenever the effective configuration files change: the global config, the state
+/// file, or any profile's override. Clients re-read values derived from the effective
+/// configuration, such as pane transcript ownership, when this moves.
+pub fn config_revision() -> u64 {
+    use std::sync::atomic::Ordering;
+    let Some(stamps) = config_revision_stamps() else {
+        return CONFIG_REVISION.load(Ordering::SeqCst);
+    };
+    let mut seen = CONFIG_REVISION_STAMPS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if seen.as_ref() == Some(&stamps) {
+        return CONFIG_REVISION.load(Ordering::SeqCst);
+    }
+    *seen = Some(stamps);
+    CONFIG_REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn config_revision_stamps() -> Option<Vec<(PathBuf, ConfigStamp)>> {
+    let app_dir = super::get_app_dir_path().ok()?;
+    let profiles = app_dir.join("profiles");
+    let mut paths = vec![app_dir.join("config.toml"), app_dir.join("state.toml")];
+    if let Ok(names) = super::list_profile_names_in(&profiles) {
+        paths.extend(
+            names
+                .into_iter()
+                .map(|name| profiles.join(name).join("config.toml")),
+        );
+    }
+    Some(
+        paths
+            .into_iter()
+            .map(|path| {
+                let stamp = config_stamp(&path);
+                (path, stamp)
+            })
+            .collect(),
+    )
+}
+
 impl AppStateConfig {
     /// Read `state.toml` (fields at the TOML top level, not nested under an
     /// `[app_state]` table). A missing file deserializes to defaults.

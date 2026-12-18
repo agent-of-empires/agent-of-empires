@@ -1064,9 +1064,9 @@ function AppContent({
       session && session.id === activeSessionId
         ? surface
         : session
-          ? unopenedSurface(session, deviceSurface.cardSessions)
+          ? unopenedSurface(session, deviceSurface.predictedCards)
           : "terminal",
-    [activeSessionId, surface, deviceSurface.cardSessions],
+    [activeSessionId, surface, deviceSurface.predictedCards],
   );
   // Whether this device draws that Session as cards, which its own runtime does not decide.
   const drawsCards = useCallback(

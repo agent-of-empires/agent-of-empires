@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { fetchSessionSurfaces, type SessionSurfaces } from "../lib/api";
-import { usePluginUiEntries, usePluginUiGeneration, usePluginUiRegistryRevision } from "../lib/pluginUiContext";
+import {
+  usePluginUiConfigRevision,
+  usePluginUiEntries,
+  usePluginUiGeneration,
+  usePluginUiRegistryRevision,
+} from "../lib/pluginUiContext";
 import {
   cardSessionIds,
   hasStructuredSurface,
@@ -29,8 +34,19 @@ const EMPTY_SESSIONS: ReadonlySet<string> = new Set();
 
 interface SurfaceReadState {
   identity: string;
+  /** The capability revision that produced this read. */
+  capability: string;
   read: SurfaceRead;
   document: SessionSurfaces | null;
+}
+
+export interface SessionSurfacesState {
+  document: SessionSurfaces | null;
+  read: SurfaceRead;
+  /** The capability revision that produced the current document. */
+  revision: string;
+  /** The current capability revision, which is newer than `revision` while a re-read runs. */
+  capability: string;
 }
 
 /** What to read, and how many attempts it has taken. */
@@ -51,24 +67,23 @@ function pluginKey(entries: readonly { plugin_id: string }[]): string {
 /**
  * One Session's surface document. The identity is the Session, its runtime and its agent, so
  * a poll that changes only the status cannot re-read and a read for another Session says
- * nothing about this one. The trigger is the active plugin set and registry revision, which
- * makes a document stale without making it wrong: until a re-read answers, the last one still
- * stands, so one lost poll does not take this device's cards away. A failed read is retried.
+ * nothing about this one. The trigger is the active plugin set, the registry revision and the
+ * effective configuration revision, which makes a document stale without making it wrong:
+ * until a re-read answers, the last one still stands, so one lost poll does not take this
+ * device's cards away. A failed read is retried.
  */
-export function useSessionSurfaces(session: SessionResponse | null): {
-  document: SessionSurfaces | null;
-  read: SurfaceRead;
-} {
+export function useSessionSurfaces(session: SessionResponse | null): SessionSurfacesState {
   const plugins = usePluginUiEntries();
   const generation = usePluginUiGeneration();
   const registryRevision = usePluginUiRegistryRevision();
+  const configRevision = usePluginUiConfigRevision();
   const identity =
     session === null
       ? null
       : [session.id, session.view ?? "", session.tool ?? "", session.agent_profile?.v ?? ""].join("\u0000");
   const expectedRuntime: SessionSurfaces["runtime"] =
     session !== null && sessionRuntime(session) === "structured" ? "worker" : "pane";
-  const trigger = `${pluginKey(plugins)}\u0000${generation}\u0000${registryRevision}`;
+  const trigger = `${pluginKey(plugins)}\u0000${generation}\u0000${registryRevision}\u0000${configRevision}`;
   const id = session?.id ?? null;
   const [cursor, setCursor] = useState<ReadCursor>({
     identity,
@@ -89,10 +104,10 @@ export function useSessionSurfaces(session: SessionResponse | null): {
       const answered = document && document.runtime === expectedRuntime ? document : null;
       setState((previous) =>
         answered
-          ? { identity, read: "ready", document: answered }
+          ? { identity, capability: trigger, read: "ready", document: answered }
           : previous && previous.identity === identity && previous.document
             ? previous
-            : { identity, read: "failed", document: null },
+            : { identity, capability: trigger, read: "failed", document: null },
       );
       if (!answered && cursor.attempt + 1 < MAX_ATTEMPTS) {
         retry = setTimeout(
@@ -109,7 +124,7 @@ export function useSessionSurfaces(session: SessionResponse | null): {
       controller.abort();
       if (retry !== undefined) clearTimeout(retry);
     };
-  }, [id, identity, expectedRuntime, cursor]);
+  }, [id, identity, expectedRuntime, trigger, cursor]);
   // A lost connection is the usual cause of a failed read, so ask again when it returns
   // rather than leaving the panel on the runtime's surface until the next navigation.
   useEffect(() => {
@@ -117,8 +132,15 @@ export function useSessionSurfaces(session: SessionResponse | null): {
     window.addEventListener("online", retry);
     return () => window.removeEventListener("online", retry);
   }, []);
-  if (state && state.identity === identity) return { document: state.document, read: state.read };
-  return { document: null, read: "pending" };
+  if (state && state.identity === identity) {
+    return {
+      document: state.document,
+      read: state.read,
+      revision: state.capability,
+      capability: trigger,
+    };
+  }
+  return { document: null, read: "pending", revision: trigger, capability: trigger };
 }
 
 /** This device's default surface and the setter that persists it for this device alone. */
@@ -150,13 +172,15 @@ export interface DeviceSurface {
   canChoose: boolean;
   /** The pane Sessions this device has drawn as cards, for the stack's keep-alive. */
   cardSessions: ReadonlySet<string>;
+  /** The remembered panes a tap can predict cards for: those confirmed at the current capability revision. */
+  predictedCards: ReadonlySet<string>;
   choose: (surface: Surface) => void;
 }
 
 /** The surface this device draws for a Session, and the way to choose another. */
 export function useDeviceSurface(session: SessionResponse | null): DeviceSurface {
   const view = sessionRuntime(session ?? {});
-  const { document, read } = useSessionSurfaces(session);
+  const { document, read, revision, capability } = useSessionSurfaces(session);
   const [preference, setPreference] = useSurfacePreference();
   // What this device last drew, so a re-read keeps the panel instead of swapping it while
   // the document is in flight. Keyed by Session and runtime: another Session's surface says
@@ -169,6 +193,10 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
   const drawnKey = sessionId === null ? null : `${sessionId}\u0000${view}`;
   // Remembered from what was drawn, so the choice outlives this render's document.
   const [cardSessions, setCardSessions] = useState<ReadonlySet<string>>(() => new Set());
+  // The capability revision that confirmed each remembered pane still draws cards. A plugin
+  // or configuration change can withdraw a feed while the pane is not open, so an older
+  // confirmation no longer predicts cards for a tap.
+  const [confirmedAt, setConfirmedAt] = useState<ReadonlyMap<string, string>>(() => new Map());
   // A read in flight keeps the panel this device already shows: what it drew last for this
   // Session and runtime, else the cards it is already keeping while the preference names them.
   const lastDrawn = drawn?.key === drawnKey ? drawn.surface : null;
@@ -188,13 +216,39 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
   // the remembered set never lags the panel this device is actually showing.
   const remembered = cardSessionIds(cardSessions, session, resolved, read !== "pending");
   if (remembered !== cardSessions) setCardSessions(remembered);
-  // What the rest of the dashboard may predict from. Remembered pane ids belong only to an
+  const confirmed =
+    sessionId !== null &&
+    view === "terminal" &&
+    read === "ready" &&
+    resolved === "structured" &&
+    remembered.has(sessionId);
+  let nextConfirmedAt = confirmedAt;
+  if (confirmed) {
+    if (confirmedAt.get(sessionId) !== revision) nextConfirmedAt = new Map(confirmedAt).set(sessionId, revision);
+  } else if (sessionId !== null && read !== "pending" && !remembered.has(sessionId) && confirmedAt.has(sessionId)) {
+    const dropped = new Map(confirmedAt);
+    dropped.delete(sessionId);
+    nextConfirmedAt = dropped;
+  }
+  if (nextConfirmedAt !== confirmedAt) setConfirmedAt(nextConfirmedAt);
+  // What the rest of the dashboard may keep alive. Remembered pane ids belong only to an
   // explicit cards preference: an auto preference follows each Session's runtime, so a worker
   // selected in between must not re-expose pane ids the device would draw as terminals.
   const drawnAsCards = useMemo(
     () => (preference === "structured" ? cardSessions : EMPTY_SESSIONS),
     [preference, cardSessions],
   );
+  // A tap can predict cards only for a pane whose cards the current capability revision
+  // confirmed. An unconfirmed pane is unknown, so the tap still raises the keyboard its
+  // terminal may need.
+  const predictedCards = useMemo(() => {
+    if (preference !== "structured") return EMPTY_SESSIONS;
+    const confirmed = new Set<string>();
+    for (const id of cardSessions) {
+      if (confirmedAt.get(id) === capability) confirmed.add(id);
+    }
+    return confirmed.size === cardSessions.size ? cardSessions : confirmed;
+  }, [preference, cardSessions, confirmedAt, capability]);
   if (read === "ready" && (drawn?.key !== drawnKey || drawn.surface !== resolved)) {
     setDrawn({ key: drawnKey, surface: resolved });
   }
@@ -206,6 +260,7 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
     preference,
     canChoose,
     cardSessions: drawnAsCards,
+    predictedCards,
     choose,
   };
 }
