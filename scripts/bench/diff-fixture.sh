@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the repo from issue #5800 that freezes the TUI diff view.
+# Builds a large repo with a +10000/-13000 big.lock, for the #5800 benchmarks.
 # Usage: diff-fixture.sh [dir]   (default /tmp/aoe-diff-bench)
 set -euo pipefail
 
