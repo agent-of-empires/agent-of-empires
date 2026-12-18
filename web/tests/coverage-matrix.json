@@ -6644,15 +6644,18 @@
       "specs": [
         "src/components/__tests__/WorkspaceSidebarView.test.tsx",
         "src/components/sidebar/filterGroups.test.ts",
-        "src/components/__tests__/SessionRowMenuActions.test.tsx"
+        "src/components/__tests__/SessionRowMenuActions.test.tsx",
+        "src/lib/__tests__/sidebarGroups.test.ts"
       ],
       "components": [
         "web/src/components/sidebar/HiddenSection.tsx",
+        "web/src/components/sidebar/keyboardNav.ts",
+        "web/src/lib/sidebarGroups.ts",
         "web/src/components/sidebar/filterGroups.ts",
         "web/src/components/sidebar/SessionRowMenu.tsx",
         "web/src/hooks/useSidebarTriage.ts"
       ],
-      "notes": "Hidden rows fold into the Hidden section above the footer, which counts them and their waiting Sessions; a filter opens it and Needs you lists its waiting rows under their hidden Group's header. Selection ranges walk the section in render order. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
+      "notes": "Hidden rows fold into the Hidden section above the footer, which counts them and their waiting Sessions; a filter opens it and Needs you lists its waiting rows under their hidden Group's header. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. Hiding the only Group moves focus to the section's toggle. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
     },
     {
       "id": "triage.api-wire-format",

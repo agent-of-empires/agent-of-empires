@@ -88,12 +88,21 @@ export function GroupHeader({
   const expanded = ctx.hasFilter || !full.collapsed;
   const locked = ctx.readOnly || ctx.offline;
   const hidden = hiddenIn !== undefined;
-  // Rows the Hidden section lists are not this header's to count.
-  const shown = hidden ? visible : visible.filter((v) => !workspaceIsHidden(v.workspace));
+  // Rows the Hidden section lists are not an ordinary header's to count or archive.
+  const own = (views: SidebarWorkspaceView[]) =>
+    hidden ? views : views.filter((v) => !workspaceIsHidden(v.workspace));
+  const shown = own(visible);
+  const headed = own(full.workspaces);
+  const group: SidebarGroup = {
+    ...full,
+    workspaces: headed,
+    status: headed.some((v) => v.workspace.status === "active") ? "active" : "idle",
+    collapsed: !expanded,
+  };
   const path = full.kind === "sessionGroup" ? full.groupPath : undefined;
   return (
     <SidebarGroupHeader
-      group={{ ...full, collapsed: !expanded }}
+      group={group}
       rows={shown}
       countSession={ctx.countSession}
       hasActiveChild={!expanded && containsActive(shown, ctx.displayedActiveId, ctx.displayedActiveSessionId)}
@@ -102,7 +111,7 @@ export function GroupHeader({
         locked || !path ? undefined : () => ctx.onHideGroup(path, hiddenIn ?? profilesToHide(full), !hidden)
       }
       onClick={() => !ctx.hasFilter && onToggle()}
-      onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(full)}
+      onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(group)}
       onPin={locked || !pinnable ? undefined : ctx.onPinProject}
       onUnpin={locked || !pinnable ? undefined : ctx.onUnpinProject}
       onEditProject={locked || !pinnable ? undefined : ctx.onEditProjectSettings}
@@ -291,7 +300,12 @@ export function NestedGroupList({
       <>
         <GroupHeader
           ctx={ctx}
-          full={{ ...(fullGroups.find((n) => n.repo.id === repo.id)?.repo ?? repo), collapsed: repo.collapsed }}
+          // The Groups' slices, not the repository's whole workspaces, so each row keeps its own Sessions.
+          full={{
+            ...(fullGroups.find((n) => n.repo.id === repo.id)?.repo ?? repo),
+            workspaces: fullSubgroups.flatMap((sg) => sg.workspaces),
+            collapsed: repo.collapsed,
+          }}
           visible={subgroups.flatMap((sg) => sg.workspaces)}
           onToggle={() => onToggleRepo(repo.id)}
           pinnable

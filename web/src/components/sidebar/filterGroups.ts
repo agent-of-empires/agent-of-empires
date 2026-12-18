@@ -203,7 +203,8 @@ export function hiddenRows(groups: SidebarGroup[]): { groups: HiddenGroupRows[];
     for (const v of g.workspaces) {
       if (!workspaceIsHidden(v.workspace) || seen.has(v.key)) continue;
       seen.add(v.key);
-      const path = v.workspace.sessions.find((s) => s.hidden_group != null)?.hidden_group;
+      // One hiding mark per row, so its first Session names the Group.
+      const path = v.workspace.sessions[0]?.hidden_group;
       if (path == null) loose.push(v);
       else byPath.set(path, [...(byPath.get(path) ?? []), v]);
     }

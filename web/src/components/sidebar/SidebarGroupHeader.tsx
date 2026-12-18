@@ -1,6 +1,6 @@
 import { memo, useId, useRef, useState } from "react";
 import { Folder } from "lucide-react";
-import { archivableWorkspaces, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
+import { archivableSessions, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { STATUS_DOT_CLASS } from "../../lib/session";
 import { usePluginAttention } from "../../lib/pluginUiContext";
@@ -54,7 +54,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   const { group, hasActiveChild, onClick, onNewSession, offline, dragHandle, rowsId } = props;
   const pluginAttention = usePluginAttention();
   const unreadCounts = useUnreadIndicatorEnabled();
-  const archivableCount = props.onArchiveAll ? archivableWorkspaces(group).length : 0;
+  const archivableCount = props.onArchiveAll ? archivableSessions(group).length : 0;
   const canPin = !!props.onPin && group.capabilities.create === "repo" && !!group.repoPath && !group.pinned;
   const canUnpin = !!props.onUnpin && group.kind === "repo" && group.pinned;
   const canEditProject =

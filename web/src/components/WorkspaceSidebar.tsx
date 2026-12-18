@@ -8,7 +8,7 @@ import type { TrashRecoveryTarget } from "../lib/trashActions";
 import { SidebarSystemHealth } from "./SystemHealthStrip";
 import type { SidebarGroupBy, SidebarSort } from "../lib/sidebarView";
 import {
-  archivableWorkspaces,
+  archivableSessions,
   type NestedSidebarGroup,
   type SidebarGroup,
   type SidebarWorkspaceView,
@@ -285,7 +285,7 @@ export function WorkspaceSidebar(props: Props) {
   // Archiving a whole group is a bigger hammer than one row, so it confirms first, like the TUI.
   const onArchiveGroup = useCallback(
     (group: SidebarGroup) => {
-      const wss = archivableWorkspaces(group);
+      const wss = archivableSessions(group);
       if (wss.length === 0) return;
       const noun = wss.length === 1 ? "session" : "sessions";
       if (!window.confirm(`Archive all ${wss.length} ${noun} in "${group.displayName}"?`)) return;
