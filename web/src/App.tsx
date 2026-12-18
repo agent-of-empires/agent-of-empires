@@ -683,9 +683,9 @@ function AppContent({
   const needsYouCount = useNeedsYouCount(windowSessions);
   const { onSoundDue, cancelCue } = useStatusSounds(windowSessions, activeSessionId);
   const onPushedStatus = useCallback(
-    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => {
+    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
       cancelCue(id);
-      applyPushedStatus(id, status, cursor);
+      applyPushedStatus(id, status, cursor, lastIdleAt);
     },
     [cancelCue, applyPushedStatus],
   );

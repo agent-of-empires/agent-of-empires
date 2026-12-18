@@ -75,20 +75,22 @@ function mergeSession(session: SessionResponse, previous: SessionResponse): Sess
 interface PushedStatus {
   status: SessionResponse["status"];
   cursor: RuntimeCursor;
-  /** When the push moved the row into Idle, so Last activity keeps ranking it by that until a list read carries the Daemon's stamp. */
-  idleAt?: string;
+  /** The published row's, so Last activity ranks it by the Daemon's Idle time until a list read covers the push. */
+  lastIdleAt?: string;
 }
 
 /** A pushed status wins over a row observation of the same epoch only while it is newer than that observation. */
 const outranks = (held: PushedStatus, observed: RuntimeCursor) =>
   held.cursor.epoch === observed.epoch && held.cursor.revision > observed.revision;
 
-function applyHeld(row: SessionResponse, held: PushedStatus): SessionResponse {
-  if (!held.idleAt) return { ...row, status: held.status };
-  const last =
-    row.last_idle_at && Date.parse(row.last_idle_at) >= Date.parse(held.idleAt) ? row.last_idle_at : held.idleAt;
-  return { ...row, status: held.status, last_idle_at: last };
-}
+/** The Daemon's Idle stamp only moves forward, so a delayed frame never replaces a later one a mutation installed. */
+const laterIdle = (row: string | null | undefined, pushed: string) =>
+  row && Date.parse(row) > Date.parse(pushed) ? row : pushed;
+
+const applyHeld = (row: SessionResponse, held: PushedStatus): SessionResponse =>
+  held.lastIdleAt
+    ? { ...row, status: held.status, last_idle_at: laterIdle(row.last_idle_at, held.lastIdleAt) }
+    : { ...row, status: held.status };
 
 function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: PushedStatus | undefined) {
   return held && outranks(held, observed) ? applyHeld(row, held) : row;
@@ -529,19 +531,22 @@ export function useSessions() {
   const retry = useCallback(() => retryList.current?.(), []);
 
   // The server sends a move only after publishing a snapshot that includes it, and stamps it with that cursor.
-  const applyPushedStatus = useCallback((id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => {
-    if (abandonedEpochs.current.has(cursor.epoch)) return;
-    const held = pushedRef.current.get(id);
-    if (held && held.cursor.epoch === cursor.epoch && held.cursor.revision >= cursor.revision) return;
-    const pushed: PushedStatus = { status, cursor, idleAt: status === "Idle" ? new Date().toISOString() : undefined };
-    pushedRef.current.set(id, pushed);
-    setState((prev) => {
-      if (prev.epoch !== cursor.epoch) return prev;
-      const observed = prev.observedById[id];
-      if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
-      return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? applyHeld(s, pushed) : s)) };
-    });
-  }, []);
+  const applyPushedStatus = useCallback(
+    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
+      if (abandonedEpochs.current.has(cursor.epoch)) return;
+      const held = pushedRef.current.get(id);
+      if (held && held.cursor.epoch === cursor.epoch && held.cursor.revision >= cursor.revision) return;
+      const pushed: PushedStatus = { status, cursor, lastIdleAt };
+      pushedRef.current.set(id, pushed);
+      setState((prev) => {
+        if (prev.epoch !== cursor.epoch) return prev;
+        const observed = prev.observedById[id];
+        if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
+        return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? applyHeld(s, pushed) : s)) };
+      });
+    },
+    [],
+  );
 
   const setSessionStatus = useCallback((id: string, status: SessionResponse["status"]) => {
     setState((prev) => ({ ...prev, sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)) }));

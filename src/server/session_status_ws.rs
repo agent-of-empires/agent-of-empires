@@ -4,6 +4,7 @@
 //!
 //! A `status` frame goes out only after a snapshot publication that began after the move, and
 //! carries that snapshot's cursor, so a `GET /api/sessions` after the frame is never staler than it.
+//! Its `last_idle_at` is that snapshot's too, so a Client never stamps an Idle move with its own clock.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,11 +36,17 @@ pub async fn session_status_ws(
         .into_response()
 }
 
-fn status_frame(id: &str, status: &str, cursor: &RuntimeCursor) -> String {
+fn status_frame(
+    id: &str,
+    status: &str,
+    last_idle_at: Option<&str>,
+    cursor: &RuntimeCursor,
+) -> String {
     json!({
         "kind": "status",
         "id": id,
         "status": status,
+        "last_idle_at": last_idle_at,
         "epoch": cursor.epoch,
         "revision": cursor.revision.to_string(),
     })
@@ -55,7 +62,12 @@ fn frame_for(change: &StatusChange, published: &PublishedSnapshot) -> Option<Str
         .sessions
         .iter()
         .find(|row| row.id == change.instance_id)?;
-    Some(status_frame(&row.id, &row.status, &published.value.cursor))
+    Some(status_frame(
+        &row.id,
+        &row.status,
+        row.last_idle_at.as_deref(),
+        &published.value.cursor,
+    ))
 }
 
 fn sound_due_frame(id: &str, event: NotificationEvent) -> String {
@@ -267,6 +279,34 @@ mod tests {
                 .status,
             "Waiting"
         );
+    }
+
+    /// The web orders Last activity by the frame's `last_idle_at`, so it must be the listed one.
+    #[tokio::test]
+    async fn a_status_frame_carries_the_listed_last_idle_at() {
+        let mut row = crate::session::Instance::new("i", "/tmp/aoe-ws-i");
+        row.status = Status::Idle;
+        row.last_idle_at = Some(Timestamp::now());
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let published = state.runtime.publish(&state).await.unwrap();
+        let frame = frame_for(&change(&id, Status::Idle), &published).unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+
+        let response = crate::server::api::list_sessions(
+            State(state.clone()),
+            axum::extract::Query(crate::daemon::ListSessionsQuery { state: None }),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let listed = &listed["sessions"][0];
+        assert_eq!(listed["id"], id.as_str());
+        assert!(listed["last_idle_at"].is_string(), "{listed}");
+        assert_eq!(frame["last_idle_at"], listed["last_idle_at"]);
     }
 
     #[tokio::test]
