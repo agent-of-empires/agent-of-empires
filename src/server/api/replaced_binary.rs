@@ -13,7 +13,7 @@ use super::mutation_guard::ElevatedMutationGuard;
 use crate::server::principal::{authorize, Capability, Principal};
 use crate::server::state::AppState;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplacedBinaryReport {
     pub schema_version: u32,
     pub app_version: String,
@@ -21,14 +21,38 @@ pub struct ReplacedBinaryReport {
     pub exe: PathBuf,
 }
 
+#[derive(Default)]
+pub(crate) struct ReplacedBinary {
+    held: Option<HeldReport>,
+    last_id: u64,
+    restarting: bool,
+    restart_failure: Option<String>,
+}
+
+#[derive(Clone)]
+struct HeldReport {
+    id: u64,
+    report: ReplacedBinaryReport,
+}
+
 #[derive(Serialize)]
 pub struct ReplacedBinaryStatus {
+    pub report_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exe: Option<PathBuf>,
     pub app_version: String,
     pub build_version: String,
     pub schema_version: u32,
     pub daemon_build_version: String,
     pub daemon_schema_version: u32,
     pub can_restart: bool,
+    pub restarting: bool,
+    pub restart_failure: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RestartRequest {
+    pub report_id: u64,
 }
 
 pub async fn report_replaced_binary(
@@ -49,22 +73,36 @@ pub async fn report_replaced_binary(
             "The reported binary is not a newer, absolute path to an executable file",
         );
     }
-    *held(&state) = Some(report);
+    let mut binary = lock(&state);
+    if binary
+        .held
+        .as_ref()
+        .is_none_or(|held| held.report != report)
+    {
+        binary.last_id += 1;
+        binary.held = Some(HeldReport {
+            id: binary.last_id,
+            report,
+        });
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
 pub async fn restart_daemon(
     _guard: ElevatedMutationGuard,
     State(state): State<Arc<AppState>>,
+    Json(request): Json<RestartRequest>,
 ) -> Response {
-    // Detached from the request, so a client that hangs up cannot drop the taken report.
+    // Detached from the request, so a client that hangs up cannot leave the restart marked running.
     tokio::spawn(async move {
-        restart_with(
-            &state,
+        let (response, _watch) = restart_with(
+            state,
+            request.report_id,
             || crate::cli::serve::launch_is_replayable(std::process::id()),
-            crate::cli::serve::spawn_restart,
+            |exe| crate::cli::serve::restart_command(exe).spawn(),
         )
-        .await
+        .await;
+        response
     })
     .await
     .unwrap_or_else(|error| {
@@ -87,71 +125,134 @@ async fn status_with(
     state: &AppState,
     replayable: impl FnOnce() -> bool + Send + 'static,
 ) -> Option<ReplacedBinaryStatus> {
-    let report = held(state).clone()?;
+    let (held, restarting, restart_failure) = {
+        let binary = lock(state);
+        (
+            binary.held.clone()?,
+            binary.restarting,
+            binary.restart_failure.clone(),
+        )
+    };
+    let report = held.report;
     let can_restart = !state.read_only
+        && !restarting
         && is_runnable_file(report.exe.clone()).await
         && tokio::task::spawn_blocking(replayable)
             .await
             .unwrap_or(false);
     Some(ReplacedBinaryStatus {
+        report_id: held.id,
+        exe: (!state.read_only).then_some(report.exe),
         app_version: report.app_version,
         build_version: report.build_version,
         schema_version: report.schema_version,
         daemon_build_version: crate::build_info::build_version().to_string(),
         daemon_schema_version: crate::migrations::current_schema_version(),
         can_restart,
+        restarting,
+        restart_failure,
     })
 }
 
+/// Answers the request, and returns the task that records the restart's exit when one started.
 pub(crate) async fn restart_with(
-    state: &AppState,
+    state: Arc<AppState>,
+    report_id: u64,
     can_restart: impl FnOnce() -> bool + Send + 'static,
-    spawn: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
-) -> Response {
-    let unavailable = |message: &str| {
-        api_error(
-            StatusCode::CONFLICT,
-            "daemon_restart_unavailable",
-            message.to_string(),
-        )
+    spawn: impl FnOnce(&Path) -> std::io::Result<std::process::Child> + Send + 'static,
+) -> (Response, Option<tokio::task::JoinHandle<()>>) {
+    let refuse = |code: &str, message: &str| {
+        let response = api_error(StatusCode::CONFLICT, code, message.to_string());
+        (response, None)
     };
-    let Some(report) = held(state).take() else {
-        return unavailable("No replaced binary has been reported");
+    let unavailable = |message: &str| refuse("daemon_restart_unavailable", message);
+    let exe = {
+        let mut binary = lock(&state);
+        if binary.restarting {
+            return unavailable("A restart is already running");
+        }
+        let Some(held) = &binary.held else {
+            return unavailable("No replaced binary has been reported");
+        };
+        if held.id != report_id {
+            return refuse(
+                "report_changed",
+                "Another binary was reported. Review it before restarting.",
+            );
+        }
+        let exe = held.report.exe.clone();
+        binary.restarting = true;
+        exe
     };
     if !tokio::task::spawn_blocking(can_restart)
         .await
         .unwrap_or(false)
     {
-        held(state).get_or_insert(report);
+        lock(&state).restarting = false;
         return unavailable("This Daemon was not started by aoe, so it cannot restart itself");
     }
-    if !is_runnable_file(report.exe.clone()).await {
+    if !is_runnable_file(exe.clone()).await {
+        let mut binary = lock(&state);
+        binary.restarting = false;
+        if binary
+            .held
+            .as_ref()
+            .is_some_and(|held| held.id == report_id)
+        {
+            binary.held = None;
+        }
         return unavailable("The reported binary is no longer an executable file");
     }
-    let exe = report.exe.clone();
-    let spawned = tokio::task::spawn_blocking(move || spawn(&exe))
+    let spawn_exe = exe.clone();
+    let spawned = tokio::task::spawn_blocking(move || spawn(&spawn_exe))
         .await
         .map_err(std::io::Error::other)
         .and_then(std::convert::identity);
     match spawned {
-        Ok(()) => (StatusCode::ACCEPTED, Json(serde_json::json!({}))).into_response(),
+        Ok(child) => {
+            lock(&state).restart_failure = None;
+            let watch = tokio::spawn(record_restart_exit(state, child));
+            let accepted = (StatusCode::ACCEPTED, Json(serde_json::json!({})));
+            (accepted.into_response(), Some(watch))
+        }
         Err(e) => {
             tracing::warn!(
                 target: "http.api.replaced_binary",
                 "Restart through {} failed: {e}",
-                report.exe.display()
+                exe.display()
             );
-            held(state).get_or_insert(report);
-            api_error(
+            lock(&state).restarting = false;
+            let response = api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "daemon_restart_failed",
                 e.to_string(),
-            )
+            );
+            (response, None)
         }
     }
 }
 
-fn held(state: &AppState) -> std::sync::MutexGuard<'_, Option<ReplacedBinaryReport>> {
+/// A restart that succeeds stops this Daemon, so an exit seen here is one that refused.
+async fn record_restart_exit(state: Arc<AppState>, mut child: std::process::Child) {
+    let exit = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(std::convert::identity);
+    let mut binary = lock(&state);
+    binary.restarting = false;
+    let failure = match exit {
+        Ok(status) if status.success() => return,
+        Ok(status) => status.to_string(),
+        Err(e) => e.to_string(),
+    };
+    tracing::warn!(
+        target: "http.api.replaced_binary",
+        "The restart through the reported binary ended with {failure}; this Daemon keeps running"
+    );
+    binary.restart_failure = Some(failure);
+}
+
+fn lock(state: &AppState) -> std::sync::MutexGuard<'_, ReplacedBinary> {
     state
         .replaced_binary
         .lock()
@@ -217,12 +318,19 @@ mod tests {
         )
     }
 
-    fn report_of(exe: &Path) -> ReplacedBinaryReport {
-        ReplacedBinaryReport {
-            schema_version: u32::MAX,
-            app_version: "9.9.9".into(),
-            build_version: "new-build".into(),
-            exe: exe.to_path_buf(),
+    fn holding(exe: Option<&PathBuf>, restarting: bool) -> ReplacedBinary {
+        ReplacedBinary {
+            held: exe.map(|exe| HeldReport {
+                id: 1,
+                report: ReplacedBinaryReport {
+                    schema_version: u32::MAX,
+                    app_version: "9.9.9".into(),
+                    build_version: "new-build".into(),
+                    exe: exe.clone(),
+                },
+            }),
+            restarting,
+            ..Default::default()
         }
     }
 
@@ -233,6 +341,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let bins = tempfile::tempdir().unwrap();
         let good = file_with_mode(bins.path(), "aoe-new", 0o755);
+        let other = file_with_mode(bins.path(), "aoe-other", 0o755);
         let no_exec = file_with_mode(bins.path(), "aoe-no-exec", 0o644);
         let current = crate::migrations::current_schema_version();
         let state = crate::server::test_support::build_test_app_state_with_policy(
@@ -278,42 +387,54 @@ mod tests {
         }
         assert_eq!(about().await.1["replaced_binary"], Value::Null);
 
-        let (status, _) = post(local, None, newer(&good)).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        for (exe, report_id) in [(&good, 1), (&good, 1), (&other, 2)] {
+            let (status, _) = post(local, None, newer(exe)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(about().await.1["replaced_binary"]["report_id"], report_id);
+        }
+        post(local, None, newer(&good)).await;
         assert_eq!(
             about().await.1["replaced_binary"],
             json!({
+                "report_id": 3,
+                "exe": good,
                 "app_version": "9.9.9",
                 "build_version": "new-build",
                 "schema_version": current + 1,
                 "daemon_build_version": crate::build_info::build_version(),
                 "daemon_schema_version": current,
                 "can_restart": false,
+                "restarting": false,
+                "restart_failure": null,
             })
         );
     }
 
     #[tokio::test]
-    async fn can_restart_needs_a_replayable_launch_of_a_runnable_binary_on_a_writable_daemon() {
+    #[serial_test::serial]
+    async fn can_restart_needs_an_idle_replayable_launch_of_a_runnable_binary_on_a_writable_daemon()
+    {
         let _home = crate::session::test_support::isolate_app_dir();
         let bins = tempfile::tempdir().unwrap();
         let exe = file_with_mode(bins.path(), "aoe-new", 0o755);
         let gone = bins.path().join("aoe-gone");
-        for (read_only, replayable, exe, can_restart) in [
-            (false, true, &exe, true),
-            (true, true, &exe, false),
-            (false, false, &exe, false),
-            (false, true, &gone, false),
+        for (read_only, replayable, restarting, exe, can_restart) in [
+            (false, true, false, &exe, true),
+            (true, true, false, &exe, false),
+            (false, false, false, &exe, false),
+            (false, true, true, &exe, false),
+            (false, true, false, &gone, false),
         ] {
             let state =
                 crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
                     state.read_only = read_only
                 });
-            *state.replaced_binary.lock().unwrap() = Some(report_of(exe));
+            *state.replaced_binary.lock().unwrap() = holding(Some(exe), restarting);
             let status = status_with(&state, move || replayable).await.unwrap();
             assert_eq!(
-                status.can_restart, can_restart,
-                "{read_only} {replayable} {exe:?}"
+                (status.can_restart, status.exe.is_some()),
+                (can_restart, !read_only),
+                "{read_only} {replayable} {restarting} {exe:?}"
             );
         }
     }
@@ -347,54 +468,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_needs_a_held_replayable_report_and_a_successful_spawn() {
+    #[serial_test::serial]
+    async fn restart_needs_the_displayed_idle_replayable_report_and_records_a_failed_exit() {
         let _home = crate::session::test_support::isolate_app_dir();
         let bins = tempfile::tempdir().unwrap();
         let exe = file_with_mode(bins.path(), "aoe-new", 0o755);
         let gone = bins.path().join("aoe-gone");
         let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let unavailable = (409, "daemon_restart_unavailable");
-        // (held report, replayable, spawn fails, answer, spawns, report held after)
+        let (busy, ok) = ((409, "daemon_restart_unavailable"), (202, ""));
+        let (changed, failed) = ((409, "report_changed"), (500, "daemon_restart_failed"));
+        let (have, lost, refused) = (Some(&exe), Some(&gone), Some("exit status: 3"));
+        // (held, restarting, requested id, replayable, child exit or spawn error, answer, failure)
         let cases = [
-            (None, true, false, unavailable, 0, false),
-            (Some(&exe), false, false, unavailable, 0, true),
-            (Some(&gone), true, false, unavailable, 0, false),
-            (
-                Some(&exe),
-                true,
-                true,
-                (500, "daemon_restart_failed"),
-                1,
-                true,
-            ),
-            (Some(&exe), true, false, (202, ""), 1, false),
+            (None, false, 1, true, Some(0), busy, None),
+            (have, true, 1, true, Some(0), busy, None),
+            (have, false, 2, true, Some(0), changed, None),
+            (have, false, 1, false, Some(0), busy, None),
+            (lost, false, 1, true, Some(0), busy, None),
+            (have, false, 1, true, None, failed, None),
+            (have, false, 1, true, Some(0), ok, None),
+            (have, false, 1, true, Some(3), ok, refused),
         ];
-        for (held_exe, replayable, fail, answer, spawns, held_after) in cases {
-            *state.replaced_binary.lock().unwrap() = held_exe.map(|exe| report_of(exe));
+        for (held, restarting, id, replayable, exit, answer, failure) in cases {
+            *state.replaced_binary.lock().unwrap() = holding(held, restarting);
             let spawned = Arc::new(Mutex::new(Vec::new()));
             let spawn = {
                 let spawned = spawned.clone();
                 move |exe: &Path| {
                     spawned.lock().unwrap().push(exe.to_path_buf());
-                    match fail {
-                        true => Err(std::io::Error::other("spawn failed")),
-                        false => Ok(()),
-                    }
+                    let code = exit.ok_or_else(|| std::io::Error::other("spawn failed"))?;
+                    let exit = format!("exit {code}");
+                    std::process::Command::new("sh").args(["-c", &exit]).spawn()
                 }
             };
-            let response = restart_with(&state, move || replayable, spawn).await;
+            let (response, watch) =
+                restart_with(state.clone(), id, move || replayable, spawn).await;
+            if let Some(watch) = watch {
+                watch.await.unwrap();
+            }
             let status = response.status().as_u16();
-            let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
-                .await
-                .unwrap();
-            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 16).await;
+            let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
             assert_eq!(
                 (status, body["error"].as_str().unwrap_or("")),
                 answer,
-                "{held_exe:?}"
+                "{held:?}"
             );
+            let spawns = usize::from(matches!(status, 202 | 500));
             assert_eq!(*spawned.lock().unwrap(), vec![exe.clone(); spawns]);
-            assert_eq!(state.replaced_binary.lock().unwrap().is_some(), held_after);
+            let binary = state.replaced_binary.lock().unwrap();
+            assert_eq!(
+                (
+                    binary.held.is_some(),
+                    binary.restarting,
+                    binary.restart_failure.as_deref()
+                ),
+                (held == have, restarting, failure)
+            );
         }
     }
 }

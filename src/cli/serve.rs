@@ -1129,14 +1129,6 @@ pub(crate) fn restart_command(exe: &std::path::Path) -> std::process::Command {
     cmd
 }
 
-pub(crate) fn spawn_restart(exe: &std::path::Path) -> std::io::Result<()> {
-    let mut child = restart_command(exe).spawn()?;
-    if let Err(error) = std::thread::Builder::new().spawn(move || child.wait()) {
-        tracing::warn!(%error, "the restart runs, but its exit will not be collected");
-    }
-    Ok(())
-}
-
 pub(crate) fn launch_is_replayable(pid: u32) -> bool {
     replayable_launch(pid).is_ok_and(|launch| launch.is_some())
 }

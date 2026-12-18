@@ -1276,24 +1276,37 @@ It is refused in read-only mode (`403 read_only`) and CityHall mode
 
 Restart the Daemon through the newer aoe binary that a refused CLI reported. The
 Daemon runs `<reported binary> serve --restart` detached from itself and answers
-without waiting for it. The body is `{}`.
+without waiting for it. The body is `{"report_id": <u64>}`, the `report_id` of
+the report the Client showed.
 
 The request needs an elevated session or a local peer. It is refused in
 read-only and CityHall mode.
 
 - `202` with `{}`: the restart was started.
-- `409` with `daemon_restart_unavailable`: no replaced binary was reported, the
-  Daemon was not started by aoe, or the reported binary is gone. A gone binary
-  also clears the report.
+- `409` with `report_changed`: another binary was reported since the Client read
+  `report_id`. Show the new report before asking again.
+- `409` with `daemon_restart_unavailable`: no replaced binary was reported, a
+  restart is already running, the Daemon was not started by aoe, or the
+  reported binary is gone. A gone binary also clears the report.
 - `500` with `daemon_restart_failed`: the restart could not be spawned. The
   report is kept.
 
+A restart that refuses before stopping the Daemon leaves it running with the
+report kept and `restart_failure` set.
+
 `GET /api/about` carries `replaced_binary` once a CLI reported a newer binary,
-and `null` before. It has the reported `app_version`, `build_version` and
-`schema_version`, the Daemon's `daemon_build_version` and
-`daemon_schema_version`, and `can_restart`, which is false on a read-only
-Daemon, on one aoe did not start, and once the reported binary is gone. A Client
-offers the restart only when `can_restart` is true.
+and `null` before. It has:
+
+- `report_id`, which changes when a different binary is reported.
+- `exe`, the reported binary's path, left out on a read-only Daemon.
+- The reported `app_version`, `build_version` and `schema_version`, and the
+  Daemon's `daemon_build_version` and `daemon_schema_version`.
+- `restarting`, true while a restart runs.
+- `restart_failure`, the exit status of the last restart that refused, or
+  `null`. The Daemon log has its reason.
+- `can_restart`, which is false on a read-only Daemon, on one aoe did not start,
+  while a restart runs, and once the reported binary is gone. A Client offers
+  the restart only when `can_restart` is true.
 
 ## POST /api/sessions/{id}/restart
 
