@@ -926,27 +926,33 @@ pub struct StartBatchItem {
     id: String,
 }
 
-/// The lock for one canonical Project directory.
-pub(super) fn project_dir_lock(key: std::path::PathBuf) -> Arc<tokio::sync::Mutex<()>> {
-    type Locks = std::sync::Mutex<
-        std::collections::HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>,
-    >;
-    static LOCKS: std::sync::OnceLock<Locks> = std::sync::OnceLock::new();
-    let mut locks = LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-    locks.entry(key).or_default().clone()
+type ProjectLocks =
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>;
+
+/// What one batch shares across its items: the request time, so their creates
+/// share one base fetch, and a lock per Project directory.
+#[derive(Clone)]
+pub(super) struct BatchStart {
+    pub(super) requested: std::time::Instant,
+    pub(super) locks: Arc<ProjectLocks>,
 }
 
-/// Held across a create that runs in the Project's own directory, so two such
-/// creates (and their `on_create` hooks) for one Project never overlap.
-pub(super) async fn project_dir_guard(path: &str) -> tokio::sync::OwnedMutexGuard<()> {
+/// Held across a batch item's create in the Project's own directory, so two
+/// such items of one batch (and their `on_create` hooks) never overlap.
+pub(super) async fn project_dir_guard(
+    locks: &ProjectLocks,
+    path: &str,
+) -> tokio::sync::OwnedMutexGuard<()> {
     let key = tokio::fs::canonicalize(path)
         .await
         .unwrap_or_else(|_| path.into());
-    project_dir_lock(key).lock_owned().await
+    let lock = locks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(key)
+        .or_default()
+        .clone();
+    lock.lock_owned().await
 }
 
 /// Runs `start` over `items` with bounded overlap and returns the results in
@@ -1009,9 +1015,12 @@ pub async fn start_suggestions(
             format!("items must hold 1 to {MAX_START_BATCH} suggestions"),
         );
     }
-    let requested = std::time::Instant::now();
+    let batch = BatchStart {
+        requested: std::time::Instant::now(),
+        locks: Default::default(),
+    };
     let results = start_in_order(body.items, |StartBatchItem { provider_id, id }| {
-        let (state, requested) = (state.clone(), requested);
+        let (state, batch) = (state.clone(), batch.clone());
         async move {
             let response = start_suggestion_with(
                 &state,
@@ -1024,7 +1033,7 @@ pub async fn start_suggestions(
                     review_fingerprint: None,
                 })),
                 None,
-                Some(requested),
+                Some(batch),
             )
             .await;
             let (status, answer) = response_json(response).await;
@@ -1047,56 +1056,15 @@ pub async fn start_suggestion(
     start_suggestion_with(&state, body, None, None).await
 }
 
-/// The Project path of `prefill`, refused when an auto start's earlier
-/// admission no longer holds. The refusals carry their own codes, not
-/// `stale_suggestion`, so the sweep frees the attempt it claimed.
-fn admit(
-    prefill: &serde_json::Value,
-    auto: Option<&crate::plugin::suggestions::AutoOrigin>,
-) -> Result<String, axum::response::Response> {
-    let Some(path) = prefill["project"]["path"].as_str().map(String::from) else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "no_project",
-                "message": "This suggestion's repo is not linked to a Project",
-                "hint": "link_project",
-            })),
-        )
-            .into_response());
-    };
-    if let Some(auto) = auto {
-        // One relinked since the sweep read it would be charged to a Project
-        // it does not run in.
-        if auto.project_path != path {
-            return Err(api_error(
-                StatusCode::CONFLICT,
-                "project_changed",
-                "The suggestion's Project changed; the next refresh retries it",
-            ));
-        }
-        // An item that now needs the user (a YOLO preset, another Project
-        // linked) must not start unseen.
-        if let Err(reason) = auto::eligible(prefill) {
-            return Err(api_error(
-                StatusCode::CONFLICT,
-                "eligibility_changed",
-                reason,
-            ));
-        }
-    }
-    Ok(path)
-}
-
 /// `POST /api/suggestions/start`. `auto` is set when auto start asked for the
 /// Session, carrying the kind and the Project path the sweep admitted it under,
 /// which is recorded against the Session so the kind's limit keeps counting it.
-/// `requested` is the batch's request time, so its creates share one base fetch.
+/// `batch` is set for an item of a batch start.
 pub(super) async fn start_suggestion_with(
     state: &Arc<AppState>,
     body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
     auto: Option<crate::plugin::suggestions::AutoOrigin>,
-    requested: Option<std::time::Instant>,
+    batch: Option<BatchStart>,
 ) -> axum::response::Response {
     if state.read_only {
         return super::read_only_response();
@@ -1148,10 +1116,37 @@ pub(super) async fn start_suggestion_with(
         Ok(Err(error)) => return internal(error),
         Err(error) => return internal(error),
     };
-    let path = match admit(&prefill, auto.as_ref()) {
-        Ok(path) => path,
-        Err(refused) => return refused,
+    let Some(path) = prefill["project"]["path"].as_str().map(String::from) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "no_project",
+                "message": "This suggestion's repo is not linked to a Project",
+                "hint": "link_project",
+            })),
+        )
+            .into_response();
     };
+
+    // The sweep admitted this Session for another Project: one relinked between
+    // the two reads would be charged to a Project it does not run in. Its own
+    // code, not `stale_suggestion`, lets the sweep free the attempt it claimed.
+    if auto.as_ref().is_some_and(|auto| auto.project_path != path) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "project_changed",
+            "The suggestion's Project changed; the next refresh retries it",
+        );
+    }
+
+    // The sweep admitted this Session from an earlier read: an item that now
+    // needs the user (a YOLO preset, another Project linked) must not start
+    // unseen, and the Project alone does not say so.
+    if auto.is_some() {
+        if let Err(reason) = auto::eligible(&prefill) {
+            return api_error(StatusCode::CONFLICT, "eligibility_changed", reason);
+        }
+    }
 
     // The create gate still refuses unapproved hooks; this tells the caller what to approve.
     let profile = state.served_profile().to_string();
@@ -1185,56 +1180,27 @@ pub(super) async fn start_suggestion_with(
         (trust_hooks, trust_review) = (Some(true), Some(fingerprint));
     }
 
-    let build = |prefill: &serde_json::Value| {
-        let prompt = prefill["initial_prompt"]
-            .as_str()
-            .filter(|prompt| !prompt.is_empty());
-        let create = create_body(
-            prefill,
-            &path,
-            (&provider_id, &id),
-            prompt,
-            (trust_hooks, trust_review.clone()),
-        );
-        (create, prompt.map(String::from))
-    };
-    let (create, mut sent) = build(&prefill);
-    let mut create = match create {
+    let prompt = prefill["initial_prompt"]
+        .as_str()
+        .filter(|prompt| !prompt.is_empty());
+    let sent = prompt.map(String::from);
+    let create = create_body(
+        &prefill,
+        &path,
+        (&provider_id, &id),
+        prompt,
+        (trust_hooks, trust_review),
+    );
+    let create = match create {
         Ok(create) => create,
         Err(error) => return internal(error),
     };
     let reference = uuid::Uuid::new_v4().to_string();
-    let _project_dir = if create.worktree_enabled {
-        None
-    } else {
-        let guard = project_dir_guard(&path).await;
-        if auto.is_some() {
-            // The guard can queue behind another create's hook for minutes.
-            let fresh = {
-                let Some(provider) = find_provider(&provider_id) else {
-                    return unknown_provider();
-                };
-                let (host, id) = (host.clone(), id.clone());
-                tokio::task::spawn_blocking(move || prefill_for(&host, &provider, &id)).await
-            };
-            let fresh = match fresh {
-                Ok(Ok(Some(Ok(fresh)))) => fresh,
-                Ok(Ok(Some(Err(refusal)))) => return refusal_response(refusal),
-                Ok(Ok(None)) => return stale_item(),
-                Ok(Err(error)) => return internal(error),
-                Err(error) => return internal(error),
-            };
-            if let Err(refused) = admit(&fresh, auto.as_ref()) {
-                return refused;
-            }
-            let (rebuilt, rebuilt_sent) = build(&fresh);
-            create = match rebuilt {
-                Ok(create) => create,
-                Err(error) => return internal(error),
-            };
-            sent = rebuilt_sent;
+    let _project_dir = match &batch {
+        Some(batch) if !create.worktree_enabled => {
+            Some(project_dir_guard(&batch.locks, &path).await)
         }
-        Some(guard)
+        _ => None,
     };
     let response = super::sessions::create_session_with(
         state.clone(),
@@ -1250,7 +1216,7 @@ pub(super) async fn start_suggestion_with(
             level_elevated: true,
             level_check: None,
             sandbox_omitted: false,
-            requested,
+            requested: batch.map(|batch| batch.requested),
         },
     )
     .await;

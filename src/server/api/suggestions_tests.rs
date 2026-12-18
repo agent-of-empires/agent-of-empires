@@ -855,6 +855,50 @@ async fn start_batch_answers_each_item_and_one_refusal_never_stops_the_rest() {
     }
 }
 
+/// Two non-worktree items of one batch for one Project run one after the other.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_batch_item_waits_for_the_project_another_item_holds() {
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    let repo = f.repo.to_string_lossy().into_owned();
+    f.call(
+        Method::PUT,
+        "/api/suggestions/mappings",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+    )
+    .await;
+    let batch = super::suggestions::BatchStart {
+        requested: std::time::Instant::now(),
+        locks: Default::default(),
+    };
+    let held = super::suggestions::project_dir_guard(&batch.locks, &repo).await;
+    let body = serde_json::from_value(json!({ "provider_id": PROVIDER, "id": "a" })).unwrap();
+    let (state, second) = (f.state.clone(), batch.clone());
+    let start = tokio::spawn(async move {
+        super::suggestions::start_suggestion_with(&state, Ok(axum::Json(body)), None, Some(second))
+            .await
+    });
+    // The map and the guard hold the lock; a third owner is the waiting item.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while Arc::strong_count(batch.locks.lock().unwrap().values().next().unwrap()) < 3 {
+        assert!(
+            !start.is_finished(),
+            "the item ran while the Project was held"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the item never waited"
+        );
+        tokio::task::yield_now().await;
+    }
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(10), start)
+        .await
+        .expect("the item runs once the Project is free")
+        .unwrap();
+}
+
 fn items_by_id(snapshot: &Value) -> std::collections::HashMap<String, Value> {
     snapshot["items"]
         .as_array()
@@ -1703,68 +1747,5 @@ async fn an_auto_start_refuses_an_item_that_now_needs_the_user() {
         answer["message"],
         "its preset runs the agent in YOLO mode, which needs your approval"
     );
-    assert!(f.state.instances.read().await.is_empty(), "nothing started");
-}
-
-/// An auto start for a non-worktree Project queues on the Project's guard. A
-/// preset that turns on YOLO while it waits must stop it, not create from the
-/// body read before the wait.
-#[tokio::test]
-#[serial_test::serial]
-async fn an_auto_start_rechecks_admission_after_waiting_for_the_project() {
-    use crate::plugin::suggestions as store;
-    let f = fixture();
-    f.seed_item("a", Some("acme/web"), "42");
-    let repo = f.repo.to_string_lossy().into_owned();
-    let set_preset = |yolo: bool| {
-        f.host.with_suggestions_db(|conn, profile| {
-            let mut preset = store::default_preset(
-                &crate::session::config::profile_config::resolve_config_or_warn(profile),
-            );
-            preset.worktree = false;
-            preset.yolo = yolo;
-            store::set_preset(conn, profile, PROVIDER, "assigned", &preset).unwrap();
-        });
-    };
-    set_preset(false);
-    f.call(
-        Method::PUT,
-        "/api/suggestions/mappings",
-        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
-    )
-    .await;
-    let (_, _, prepared) = f
-        .call(
-            Method::POST,
-            "/api/suggestions/prepare",
-            json!({ "provider_id": PROVIDER, "id": "a" }),
-        )
-        .await;
-    let project = prepared["project"]["path"].as_str().unwrap().to_string();
-    let key = tokio::fs::canonicalize(&f.repo).await.unwrap();
-    let lock = super::suggestions::project_dir_lock(key);
-    let held = lock.clone().lock_owned().await;
-    let idle = Arc::strong_count(&lock);
-    let body = serde_json::from_value(json!({ "provider_id": PROVIDER, "id": "a" })).unwrap();
-    let auto = crate::plugin::suggestions::AutoOrigin {
-        criterion: "assigned".into(),
-        project_path: project,
-    };
-    let state = f.state.clone();
-    let start = tokio::spawn(async move {
-        super::suggestions::start_suggestion_with(&state, Ok(axum::Json(body)), Some(auto), None)
-            .await
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while Arc::strong_count(&lock) <= idle {
-        assert!(std::time::Instant::now() < deadline, "start never queued");
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-
-    set_preset(true);
-    drop(held);
-    let (status, answer) = super::suggestions::response_json(start.await.unwrap()).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(answer["error"], "eligibility_changed");
     assert!(f.state.instances.read().await.is_empty(), "nothing started");
 }
