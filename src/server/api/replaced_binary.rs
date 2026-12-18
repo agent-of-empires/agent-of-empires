@@ -21,12 +21,26 @@ pub struct ReplacedBinaryReport {
     pub exe: PathBuf,
 }
 
-#[derive(Default)]
 pub(crate) struct ReplacedBinary {
     held: Option<HeldReport>,
     last_id: u64,
     restarting: bool,
     restart_failure: Option<String>,
+}
+
+impl Default for ReplacedBinary {
+    /// Ids start from the clock, so a report id of an earlier Daemon never matches a new one.
+    fn default() -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        Self {
+            held: None,
+            last_id: now,
+            restarting: false,
+            restart_failure: None,
+        }
+    }
 }
 
 impl ReplacedBinary {
@@ -39,6 +53,16 @@ impl ReplacedBinary {
 struct HeldReport {
     id: u64,
     report: ReplacedBinaryReport,
+    file: FileIdentity,
+}
+
+/// Tells a rebuild at the reported path from the binary that was reported.
+#[derive(Clone, Debug, PartialEq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
 }
 
 #[derive(Serialize)]
@@ -70,26 +94,30 @@ pub async fn report_replaced_binary(
         return StatusCode::FORBIDDEN.into_response();
     }
     let newer = report.schema_version > crate::migrations::current_schema_version();
-    let exe = report.exe.clone();
-    let runnable = newer && is_runnable_file(exe).await;
-    if !runnable {
+    let file = if newer {
+        runnable_file(report.exe.clone()).await
+    } else {
+        None
+    };
+    let Some(file) = file else {
         return api_error(
             StatusCode::CONFLICT,
             "replaced_binary_rejected",
             "The reported binary is not a newer, absolute path to an executable file",
         );
-    }
+    };
     let mut binary = lock(&state);
     if binary
         .held
         .as_ref()
-        .is_none_or(|held| held.report != report)
+        .is_none_or(|held| held.report != report || held.file != file)
     {
         binary.last_id += 1;
         binary.restart_failure = None;
         binary.held = Some(HeldReport {
             id: binary.last_id,
             report,
+            file,
         });
     }
     StatusCode::NO_CONTENT.into_response()
@@ -140,15 +168,15 @@ async fn status_with(
             binary.restart_failure.clone(),
         )
     };
-    let report = held.report;
+    let HeldReport { id, report, file } = held;
     let can_restart = !state.read_only
         && !restarting
-        && is_runnable_file(report.exe.clone()).await
+        && runnable_file(report.exe.clone()).await == Some(file)
         && tokio::task::spawn_blocking(replayable)
             .await
             .unwrap_or(false);
     Some(ReplacedBinaryStatus {
-        report_id: held.id,
+        report_id: id,
         exe: (!state.read_only).then_some(report.exe),
         app_version: report.app_version,
         build_version: report.build_version,
@@ -173,7 +201,7 @@ pub(crate) async fn restart_with(
         (response, None)
     };
     let unavailable = |message: &str| refuse("daemon_restart_unavailable", message);
-    let exe = {
+    let (exe, reported_file) = {
         let mut binary = lock(&state);
         if binary.restarting {
             return unavailable("A restart is already running");
@@ -187,9 +215,9 @@ pub(crate) async fn restart_with(
                 "Another binary was reported. Review it before restarting.",
             );
         }
-        let exe = held.report.exe.clone();
+        let reported = (held.report.exe.clone(), held.file.clone());
         binary.restarting = true;
-        exe
+        reported
     };
     if !tokio::task::spawn_blocking(can_restart)
         .await
@@ -198,13 +226,20 @@ pub(crate) async fn restart_with(
         lock(&state).restarting = false;
         return unavailable("This Daemon was not started by aoe, so it cannot restart itself");
     }
-    if !is_runnable_file(exe.clone()).await {
+    let file = runnable_file(exe.clone()).await;
+    if file.as_ref() != Some(&reported_file) {
         let mut binary = lock(&state);
         binary.restarting = false;
         if binary.holds(report_id) {
             binary.held = None;
         }
-        return unavailable("The reported binary is no longer an executable file");
+        return match file {
+            None => unavailable("The reported binary is no longer an executable file"),
+            Some(_) => refuse(
+                "report_changed",
+                "The reported binary changed on disk since it was reported.",
+            ),
+        };
     }
     match spawn(&exe) {
         Ok(child) => {
@@ -261,15 +296,23 @@ fn lock(state: &AppState) -> std::sync::MutexGuard<'_, ReplacedBinary> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-async fn is_runnable_file(exe: PathBuf) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    tokio::task::spawn_blocking(move || {
-        exe.is_absolute()
-            && std::fs::metadata(&exe)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+async fn runnable_file(exe: PathBuf) -> Option<FileIdentity> {
+    tokio::task::spawn_blocking(move || runnable_file_now(&exe))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn runnable_file_now(exe: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::metadata(exe).ok()?;
+    let runnable = exe.is_absolute() && meta.is_file() && meta.permissions().mode() & 0o111 != 0;
+    runnable.then(|| FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.size(),
+        mtime: (meta.mtime(), meta.mtime_nsec()),
     })
-    .await
-    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -287,6 +330,10 @@ mod tests {
         std::fs::write(&path, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         path
+    }
+
+    fn rebuild(exe: &Path) {
+        std::fs::write(exe, "#!/bin/sh\nexit 0\n").unwrap();
     }
 
     async fn send(
@@ -330,6 +377,12 @@ mod tests {
                     build_version: "new-build".into(),
                     exe: exe.clone(),
                 },
+                file: runnable_file_now(exe).unwrap_or(FileIdentity {
+                    dev: 0,
+                    ino: 0,
+                    size: 0,
+                    mtime: (0, 0),
+                }),
             }),
             restarting,
             restart_failure: Some(STALE.into()),
@@ -349,6 +402,10 @@ mod tests {
         let other = file_with_mode(bins.path(), "aoe-other", 0o755);
         let no_exec = file_with_mode(bins.path(), "aoe-no-exec", 0o644);
         let current = crate::migrations::current_schema_version();
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         let state = crate::server::test_support::build_test_app_state_with_policy(
             Vec::new(),
             vec!["localhost".into()],
@@ -392,17 +449,29 @@ mod tests {
         }
         assert_eq!(about().await.1["replaced_binary"], Value::Null);
 
-        for (exe, report_id) in [(&good, 1), (&good, 1), (&other, 2)] {
+        let mut ids = Vec::new();
+        for (exe, rebuilt) in [
+            (&good, false),
+            (&good, false),
+            (&other, false),
+            (&other, true),
+        ] {
+            if rebuilt {
+                rebuild(exe);
+            }
             let (status, _) = post(local, None, newer(exe)).await;
             assert_eq!(status, StatusCode::NO_CONTENT);
-            assert_eq!(about().await.1["replaced_binary"]["report_id"], report_id);
+            ids.push(about().await.1["replaced_binary"]["report_id"].as_u64());
         }
+        let first = ids[0].unwrap();
+        assert!(first > before, "ids start from the clock");
+        assert_eq!(ids, [first, first, first + 1, first + 2].map(Some));
         state.replaced_binary.lock().unwrap().restart_failure = Some(STALE.into());
         post(local, None, newer(&good)).await;
         assert_eq!(
             about().await.1["replaced_binary"],
             json!({
-                "report_id": 3,
+                "report_id": first + 3,
                 "exe": good,
                 "app_version": "9.9.9",
                 "build_version": "new-build",
@@ -424,18 +493,23 @@ mod tests {
         let bins = tempfile::tempdir().unwrap();
         let exe = file_with_mode(bins.path(), "aoe-new", 0o755);
         let gone = bins.path().join("aoe-gone");
+        let rebuilt = file_with_mode(bins.path(), "aoe-rebuilt", 0o755);
         for (read_only, replayable, restarting, exe, can_restart) in [
             (false, true, false, &exe, true),
             (true, true, false, &exe, false),
             (false, false, false, &exe, false),
             (false, true, true, &exe, false),
             (false, true, false, &gone, false),
+            (false, true, false, &rebuilt, false),
         ] {
             let state =
                 crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
                     state.read_only = read_only
                 });
             *state.replaced_binary.lock().unwrap() = holding(Some(exe), restarting);
+            if exe == &rebuilt {
+                rebuild(exe);
+            }
             let status = status_with(&state, move || replayable).await.unwrap();
             assert_eq!(
                 (status.can_restart, status.exe.is_some()),
@@ -510,6 +584,7 @@ mod tests {
         let bins = tempfile::tempdir().unwrap();
         let exe = file_with_mode(bins.path(), "aoe-new", 0o755);
         let gone = bins.path().join("aoe-gone");
+        let rebuilt = file_with_mode(bins.path(), "aoe-rebuilt", 0o755);
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         let (have, lost, busy) = (Some(&exe), Some(&gone), "daemon_restart_unavailable");
         for (held, restarting, id, replayable, error) in [
@@ -518,8 +593,12 @@ mod tests {
             (have, false, 2, true, "report_changed"),
             (have, false, 1, false, busy),
             (lost, false, 1, true, busy),
+            (Some(&rebuilt), false, 1, true, "report_changed"),
         ] {
             *state.replaced_binary.lock().unwrap() = holding(held, restarting);
+            if held == Some(&rebuilt) {
+                rebuild(&rebuilt);
+            }
             let answer = restart(&state, id, replayable, Some(0), || {}).await;
             assert_eq!(answer, ((409, error.into()), Vec::new()), "{held:?}");
             let binary = state.replaced_binary.lock().unwrap();

@@ -1283,8 +1283,9 @@ The request needs an elevated session or a local peer. It is refused in
 read-only and CityHall mode.
 
 - `202` with `{}`: the restart was started.
-- `409` with `report_changed`: another binary was reported since the Client read
-  `report_id`. Show the new report before asking again.
+- `409` with `report_changed`: another binary was reported, or the reported file
+  changed on disk, since the Client read `report_id`. Show the new report before
+  asking again. A changed file also clears the report.
 - `409` with `daemon_restart_unavailable`: no replaced binary was reported, a
   restart is already running, the Daemon was not started by aoe, or the
   reported binary is gone. A gone binary also clears the report.
@@ -1297,7 +1298,8 @@ report kept and `restart_failure` set.
 `GET /api/about` carries `replaced_binary` once a CLI reported a newer binary,
 and `null` before. It has:
 
-- `report_id`, which changes when a different binary is reported.
+- `report_id`, which changes when a different binary is reported or the reported
+  file is rebuilt in place. Ids do not repeat across Daemon restarts.
 - `exe`, the reported binary's path, left out on a read-only Daemon.
 - The reported `app_version`, `build_version` and `schema_version`, and the
   Daemon's `daemon_build_version` and `daemon_schema_version`.
@@ -1305,8 +1307,8 @@ and `null` before. It has:
 - `restart_failure`, the exit status of the last restart that refused, or
   `null`. The Daemon log has its reason.
 - `can_restart`, which is false on a read-only Daemon, on one aoe did not start,
-  while a restart runs, and once the reported binary is gone. A Client offers
-  the restart only when `can_restart` is true.
+  while a restart runs, and once the reported binary is gone or changed on disk.
+  A Client offers the restart only when `can_restart` is true.
 
 ## POST /api/sessions/{id}/restart
 
