@@ -71,6 +71,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The lock for one repo's shared `.git`. `git worktree add` and `git submodule
+/// init` write it, and git fails with `could not lock config file` instead of
+/// waiting, so concurrent creates in one repo take turns. Never held across a
+/// fetch or a clone.
+fn repo_lock(repo: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let mut locks = lock(LOCKS.get_or_init(Default::default));
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    locks.entry(key).or_default().clone()
+}
+
 /// Publishes the leader's outcome and wakes followers, also when the leader unwinds.
 struct FlightLeader<'a> {
     slots: &'a Mutex<HashMap<FetchKey, FetchSlot>>,
@@ -461,10 +473,14 @@ impl GitWorktree {
     /// it becomes a warning.
     fn add_worktree(&self, branch: &str, path: &Path, warnings: &mut Vec<String>) -> Result<()> {
         let t = Instant::now();
-        let output = crate::git::command::run_git(
-            &self.repo_path,
-            ["worktree", "add", path_str(path)?, branch],
-        )?;
+        let output = {
+            let repo = repo_lock(&self.repo_path);
+            let _held = lock(&repo);
+            crate::git::command::run_git(
+                &self.repo_path,
+                ["worktree", "add", path_str(path)?, branch],
+            )?
+        };
         let add_elapsed = t.elapsed();
 
         if !output.status.success() {
@@ -521,15 +537,28 @@ impl GitWorktree {
             .unwrap_or(0);
 
         // `-c` flags reach the child clones through `GIT_CONFIG_PARAMETERS`.
-        let mut args: Vec<String> = Vec::new();
-        #[cfg(test)]
-        for config in &self.submodule_config {
-            args.push("-c".to_string());
-            args.push(config.clone());
-        }
-        args.extend(["submodule", "update", "--init", "--recursive"].map(String::from));
-
-        let output = crate::git::command::run_git(worktree_path, &args)?;
+        let run = |subcommand: &[&str]| {
+            let mut args: Vec<String> = Vec::new();
+            #[cfg(test)]
+            for config in &self.submodule_config {
+                args.push("-c".to_string());
+                args.push(config.clone());
+            }
+            args.extend(subcommand.iter().map(|arg| arg.to_string()));
+            crate::git::command::run_git(worktree_path, &args)
+        };
+        // `init` registers each URL in the shared config, so it takes the repo
+        // lock; the clones in `update` do not. `--init` there only reaches nested ones.
+        let init = {
+            let repo = repo_lock(&self.repo_path);
+            let _held = lock(&repo);
+            run(&["submodule", "init"])?
+        };
+        let output = if init.status.success() {
+            run(&["submodule", "update", "--init", "--recursive"])?
+        } else {
+            init
+        };
         if output.status.success() {
             return Ok(format!("initialized count={}", submodule_count));
         }
