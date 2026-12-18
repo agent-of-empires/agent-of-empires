@@ -604,8 +604,7 @@ export function SessionWizard({
     if (typeof image === "string" && image) dispatch({ type: "SET_FIELD", field: "sandboxImage", value: image });
     else if (replacing) dispatch({ type: "SET_FIELD", field: "sandboxImage", value: "" });
   };
-  // A Server default pick hands its load to the loader, which reads the Profile served by then.
-  const [defaultsReload, setDefaultsReload] = useState(0);
+  const servedRef = useLatestRef(servedProfile);
   const selectedProfile = useRef<string | null>(null);
   const resetImplicitDefaults = useRef(false);
   const profileSwitchRef = useRef(0);
@@ -821,7 +820,7 @@ export function SessionWizard({
       if (generation === generations.current) generations.current++;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [servedProfile, defaultsReload]);
+  }, [servedProfile]);
 
   // Only a definitive probe answer applies; a failed probe (null) keeps the optimistic default.
   const probePath = state.data.scratch ? "" : state.data.path;
@@ -962,25 +961,26 @@ export function SessionWizard({
     // Launch waits for this switch, and a response for a superseded profile is dropped.
     const switchId = ++profileSwitchRef.current;
     const isCurrent = () => profileSwitchRef.current === switchId;
-    const effectiveProfile = profileName || servedProfile;
-    if (!profileName) {
+    let effectiveProfile = profileName || servedProfile;
+    if (!effectiveProfile) {
+      setProfileSwitching(false);
       selectedProfile.current = null;
       resetImplicitDefaults.current = true;
       handleChange("profile", "");
-      if (servedProfile) {
-        setDefaultsReload((n) => n + 1);
-        return;
-      }
       markDefaults(null);
       await retryServedProfile();
       return;
     }
     setProfileSwitching(true);
     try {
-      const [projects, settings] = await Promise.all([
-        fetchProjects({ profile: effectiveProfile }),
-        fetchSettings(effectiveProfile).catch(() => null),
-      ]);
+      const read = (profile: string) =>
+        Promise.all([fetchProjects({ profile }), fetchSettings(profile).catch(() => null)]);
+      let [projects, settings] = await read(effectiveProfile);
+      // The Daemon can serve another Profile by the time a Server default pick is read.
+      while (isCurrent() && !profileName && servedRef.current && servedRef.current !== effectiveProfile) {
+        effectiveProfile = servedRef.current;
+        [projects, settings] = await read(effectiveProfile);
+      }
       if (!isCurrent()) return;
       const latest = dataRef.current;
       const needsProject = latest.path && !latest.scratch && !latest.importAcpSessionId;
@@ -997,7 +997,8 @@ export function SessionWizard({
       handleChange("profile", profileName);
       knownResolutionRef.current = needsProject ? normalizeProjectPathKey(latest.path) : null;
       resolutionRef.current++;
-      if (needsProject && projects) seedOverrides(profileName, overridesForPath(projects, latest.path), latest.path);
+      if (needsProject && projects)
+        seedOverrides(effectiveProfile, overridesForPath(projects, latest.path), latest.path);
       setRegistryUnresolved(false);
       if (settings) {
         seedImage(settings.sandbox?.default_image, true);
@@ -1013,9 +1014,9 @@ export function SessionWizard({
         }
       }
       // As on load: a failed read must not leave another Profile's defaults ready to send.
-      const kept = settings || defaultsFor.current === null || defaultsFor.current === profileName;
-      if (kept) markDefaults(profileName);
-      setDefaultsFailed(kept ? null : profileName);
+      const kept = settings || defaultsFor.current === null || defaultsFor.current === effectiveProfile;
+      if (kept) markDefaults(effectiveProfile);
+      setDefaultsFailed(kept ? null : effectiveProfile);
     } finally {
       if (isCurrent()) setProfileSwitching(false);
     }
@@ -1621,6 +1622,8 @@ export function SessionWizard({
     state.profiles.length > 1 ||
     agentsStatus === "missing" ||
     (!!defaultsFailed && defaultsFailed === (d.profile || servedProfile));
+  // The title-only form has no Profile row to retry from.
+  const retryDefaults = nameOnly && !defaultsReady && !!defaultsFailed && defaultsFailed === servedProfile;
   const serverDefault = servedProfile ? `Server default (${servedProfile})` : "Server default";
   const foldedSummary = [
     d.extraRepoPaths.length > 0 && "extra repos",
@@ -2024,19 +2027,21 @@ export function SessionWizard({
         end={<CloseButton buttonRef={closeRef} onClick={onClose} />}
       />
       <div data-wizard-scroll className={DIALOG_BODY}>
-        {!state.data.profile && ((!nameOnly && !servedProfile) || servedProfileCheck === "failed") && (
+        {(retryDefaults || (!d.profile && ((!nameOnly && !servedProfile) || servedProfileCheck === "failed"))) && (
           <div
             role="alert"
             className="mb-4 rounded-lg border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-[15px] md:text-sm text-text-secondary"
           >
-            The server profile could not be loaded. Session defaults cannot be resolved yet.
+            {retryDefaults
+              ? `Could not load the defaults for profile ${defaultsFailed}.`
+              : "The server profile could not be loaded. Session defaults cannot be resolved yet."}
             <button
               type="button"
-              disabled={resolvingServedProfile || !onRetryServedProfile}
-              onClick={() => void retryServedProfile()}
+              disabled={retryDefaults ? profileSwitching : resolvingServedProfile || !onRetryServedProfile}
+              onClick={() => void (retryDefaults ? handleProfileChange("") : retryServedProfile())}
               className={`${BUTTON_INLINE} ml-2`}
             >
-              Retry server profile
+              {retryDefaults ? "Retry defaults" : "Retry server profile"}
             </button>
           </div>
         )}
@@ -2074,7 +2079,7 @@ export function SessionWizard({
               // A deleted Profile also fails the project lookup, which reselecting can't fix.
               (!nameOnly && agentsStatus === "missing" ? profileMissingError(agentsKey) : null) ??
               (projectUnresolved ? REGISTRY_UNRESOLVED_ERROR : null) ??
-              (defaultsFailed && !defaultsReady && defaultsFailed === (d.profile || servedProfile)
+              (defaultsFailed && !defaultsReady && defaultsFailed === (d.profile || servedProfile) && !retryDefaults
                 ? `Could not load the defaults for profile ${defaultsFailed}. Choose a Profile to retry.`
                 : null) ??
               (!nameOnly && agentsStatus === "failed" ? AGENTS_UNAVAILABLE_ERROR : null) ??

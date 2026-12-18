@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 
@@ -1010,6 +1011,106 @@ describe("SessionWizard served-profile authority", () => {
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ profile: undefined, yolo_mode: true });
+  });
+
+  describe("a Server default pick", () => {
+    const launchButton = () => screen.getByText(/Launch session/).closest("button")!;
+    const pick = (name: RegExp) => {
+      open("Profile");
+      fireEvent.click(screen.getByRole("radio", { name }));
+    };
+    /** Serves Alpha, and holds each settings read of `held.profile` until `release`. */
+    const start = async (props: Partial<ComponentProps<typeof SessionWizard>>) => {
+      vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
+      const held = { profile: "", release: () => {} };
+      vi.mocked(fetchSettings).mockImplementation(async (p) => {
+        if (p === held.profile) await new Promise<void>((r) => (held.release = r));
+        return { ...settings(p!), session: { ...settings(p!).session, default_tool: "claude" } } as never;
+      });
+      vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("opencode")]);
+      render(
+        <SessionWizard
+          onOpenSettingsTab={onOpenSettingsTab}
+          servedProfile="Alpha"
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+          onOpenCreating={onOpenCreating}
+          {...props}
+        />,
+      );
+      await screen.findByText("Profile");
+      return held;
+    };
+
+    it("releases Launch when it supersedes a pick still loading", async () => {
+      const held = await start({ prefill: { path: "/tmp/proj", tool: "claude" } });
+      await waitFor(() => expect(launchButton().disabled).toBe(false));
+      held.profile = "Beta";
+      pick(/Beta/);
+      await waitFor(() => expect(launchButton().disabled).toBe(true));
+      pick(/Server default/);
+      await waitFor(() => expect(launchButton().disabled).toBe(false));
+    });
+
+    it("holds Launch while it resets, and keeps an edit made meanwhile", async () => {
+      const held = await start({ prefill: { path: "/tmp/proj", tool: "claude" } });
+      await chooseProfile("Alpha");
+      fireEvent.click(screen.getByRole("switch", { name: "Yolo mode" }));
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+      onTestFinished(() => confirm.mockRestore());
+      held.profile = "Alpha";
+      pick(/Server default/);
+      await act(async () => {});
+      const heldDuringReset = launchButton().disabled;
+      fireEvent.click(screen.getByRole("switch", { name: "Create a worktree" }));
+      await act(async () => held.release());
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalled());
+      expect({ heldDuringReset, ...payload() }).toMatchObject({
+        heldDuringReset: true,
+        yolo_mode: false,
+        worktree_enabled: false,
+      });
+    });
+
+    it.each([
+      ["a prefilled Agent", { prefill: { path: "/tmp/proj", tool: "opencode" } }],
+      [
+        "a form reopened from a failure",
+        {
+          restore: {
+            data: { ...initialData, path: "/tmp/proj", tool: "opencode" },
+            failure: { code: "create_failed", stage: "preparing", message: "boom", reference: null },
+          },
+        },
+      ],
+    ])("applies the served Profile's defaults over %s", async (_, props) => {
+      await start(props as never);
+      await chooseProfile("Beta");
+      await chooseProfile("");
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalled());
+      expect(payload()).toMatchObject({ profile: undefined, yolo_mode: false, tool: "claude" });
+    });
+  });
+
+  it("retries failed defaults from the title-only form", async () => {
+    let fails = true;
+    vi.mocked(fetchSettings).mockImplementation(async (p) => (p === "Beta" && fails ? null : (settings(p!) as never)));
+    const view = (served: string) => (
+      <SessionWizard servedProfile={served} onClose={vi.fn()} onCreated={vi.fn()} nameOnly />
+    );
+    const { rerender } = render(view("Alpha"));
+    const launchButton = () => screen.getByText(/Launch session/).closest("button")!;
+    await waitFor(() => expect(launchButton().disabled).toBe(false));
+    rerender(view("Beta"));
+    const retry = await screen.findByRole("button", { name: "Retry defaults" });
+    expect(launchButton().disabled).toBe(true);
+    fails = false;
+    fireEvent.click(retry);
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload()).toMatchObject({ yolo_mode: true });
   });
 
   it("offers Retry in the title-only form when the served Profile could not be confirmed", async () => {
