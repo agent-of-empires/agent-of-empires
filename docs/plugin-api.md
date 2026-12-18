@@ -515,7 +515,7 @@ A `dynamic_select`'s options are resolved by the **host** at render time, so the
 | `projects` | Registered projects (value is the project path). |
 | `groups` | Existing session group paths. |
 
-`depends_on` names sibling keys whose values parameterize the source, which `acp.models` and `acp.modes` require. When that agent's catalog has never been discovered, resolving them runs a one-shot handshake probe (see `acp.capabilities.probe`), so the picker self-fills on first open. Saved ids are advisory: the host revalidates at session creation, so a model that later disappears surfaces as an error then rather than silently at save.
+`depends_on` names sibling keys whose values parameterize the source, which `acp.models` and `acp.modes` require. When that agent's catalog has never been discovered, resolving them runs a one-shot handshake probe (see `acp.capabilities.probe`), so the picker self-fills on first open. Saved ids are advisory: the host revalidates at session creation, so a model that later disappears surfaces as an error then rather than silently at save. The dashboard also offers a blank choice, saved as `""`, except once a `required` item field has a value; read `""` as unset.
 
 ### Object lists (`api_version >= 9`)
 
