@@ -1,6 +1,6 @@
 // Settings layout at 1440px: untitled content keeps the page's 760px, a titled section is two columns (240px heading,
-// 640px rows) 920px wide, and with a mouse the config key never adds a line to a row. jsdom can't lay out, so this
-// spec measures in a browser.
+// 640px rows) 920px wide, and with a mouse the config key never adds a line to a row. Across 768px, focus on the Back
+// that closes Settings moves to the other layout's Back. jsdom can't lay out, so this spec measures in a browser.
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
@@ -68,4 +68,27 @@ test("with a mouse the key sits after a long label's tag, adding no line before 
   expect(Math.abs(key.y + key.height / 2 - (tag.y + tag.height / 2))).toBeLessThanOrEqual(3);
   // A key on a line of its own puts about 24px here.
   expect(summary.y - (tag.y + tag.height)).toBeLessThanOrEqual(10);
+});
+
+test("focus on the Back that closes Settings follows it across 768px both ways, and nothing else takes it", async ({
+  page,
+}) => {
+  await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+  await mockSettingsApis(page, { schema: SCHEMA, settings: SETTINGS });
+  await page.setViewportSize({ width: 767, height: 900 });
+  await page.goto("/settings");
+  const phoneBack = page.getByTestId("settings-header").getByRole("button", { name: "Back", exact: true });
+  const wideBack = page.getByRole("banner").getByRole("button", { name: "Back", exact: true });
+  await phoneBack.focus();
+  await page.setViewportSize({ width: 768, height: 900 });
+  await expect(wideBack).toBeFocused();
+  await page.setViewportSize({ width: 767, height: 900 });
+  await expect(phoneBack).toBeFocused();
+  // Focus on nothing stays there in both directions.
+  await phoneBack.blur();
+  await page.setViewportSize({ width: 768, height: 900 });
+  await expect(wideBack).toBeVisible();
+  await page.setViewportSize({ width: 767, height: 900 });
+  await expect(phoneBack).toBeVisible();
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
 });
