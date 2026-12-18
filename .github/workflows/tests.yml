@@ -95,6 +95,7 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -109,6 +110,7 @@ jobs:
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: test-${{ matrix.leg }}
       - uses: taiki-e/install-action@v2.90.11
@@ -539,6 +541,7 @@ jobs:
         run: echo "CARGO_TARGET_DIR=$HOME/cargo-target/$RUNNER_NAME" >> "$GITHUB_ENV"
       - if: runner.environment != 'self-hosted'
         uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: test-macos
       - name: Install tmux
@@ -553,6 +556,7 @@ jobs:
         with:
           tool: cargo-nextest
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
       - name: Machine (GitHub-hosted)
@@ -598,6 +602,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/debug-rerun
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -685,6 +690,7 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -722,6 +728,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/debug-rerun
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -821,6 +828,7 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -828,6 +836,7 @@ jobs:
       - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: playwright-live
       - name: Install tmux

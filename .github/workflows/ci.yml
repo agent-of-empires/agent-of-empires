@@ -159,6 +159,7 @@ jobs:
         with:
           components: clippy
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: clippy
       # `--all-features` so the `web`-gated dashboard tree gets linted too.
@@ -218,6 +219,7 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: msrv
       # Lib and bins only: dev-dependencies such as `serial_test` may need a
@@ -246,6 +248,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -292,6 +295,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: docs
       - name: Build xtask and workspace member tests
@@ -517,6 +521,7 @@ jobs:
       - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
