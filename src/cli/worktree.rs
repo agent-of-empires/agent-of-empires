@@ -635,6 +635,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn cleanup_keeps_holding_worktree_of_live_row_with_marker() {
+        let _home = crate::session::test_support::isolate_app_dir();
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("main");
         let worktree = root.path().join("worktree");
