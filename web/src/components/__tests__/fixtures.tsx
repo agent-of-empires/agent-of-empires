@@ -260,6 +260,7 @@ export function sidebarProps(workspaces: Workspace[], over: Partial<SidebarProps
       isCollapsed: () => false,
     }),
     nestedGroups: [],
+    hiddenGroups: {},
     onToggleRepo: noop,
     onToggleSubgroup: noop,
     onMoveWorkspace: noop,

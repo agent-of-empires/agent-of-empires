@@ -138,7 +138,7 @@ describe("SidebarGroupHeader", () => {
   });
 
   // iOS Safari raises no contextmenu on a hold.
-  it("opens its menu on a hold, without folding the Group", () => {
+  it("opens its menu on a hold without folding the Group, and folds it again on the next key press", () => {
     vi.useFakeTimers();
     const onClick = vi.fn();
     const onToggleHidden = vi.fn();
@@ -151,5 +151,9 @@ describe("SidebarGroupHeader", () => {
     fireEvent.click(screen.getByTestId("sidebar-group-context-menu-hide"));
     expect(onClick).not.toHaveBeenCalled();
     expect(onToggleHidden).toHaveBeenCalledOnce();
+
+    fireEvent.keyDown(button, { key: "Enter" });
+    fireEvent.click(button);
+    expect(onClick).toHaveBeenCalledOnce();
   });
 });

@@ -74,6 +74,8 @@ interface Props {
   groups: SidebarGroup[];
   /** Repository. */
   nestedGroups: NestedSidebarGroup[];
+  /** Each profile's topmost hidden Groups, which the Hidden section heads even without rows. */
+  hiddenGroups: Record<string, string[]>;
   /** Workspaces whose every session is trashed, computed by the parent from the unsliced list. */
   trashedWorkspaces?: Workspace[];
   /** Trashed sessions the daemon holds; the rows load on demand, so this keeps the Trash control visible before then. */
@@ -582,6 +584,7 @@ export function WorkspaceSidebar(props: Props) {
               ctx={ctx}
               groups={isNested ? filteredNested.flatMap((ng) => ng.subgroups) : filteredGroups}
               fullGroups={everyGroup}
+              hiddenGroups={props.hiddenGroups}
               expanded={hiddenExpanded}
               onToggle={toggleHiddenExpanded}
               folded={hiddenFolded}

@@ -42,8 +42,10 @@ const toggleFilter = () => {
 };
 const titles = () => screen.queryAllByTestId("sidebar-session-row").map((r) => r.textContent ?? "");
 
+let fetchSpy: ReturnType<typeof stubFetch>;
 beforeEach(() => {
-  stubFetch();
+  window.localStorage.clear();
+  fetchSpy = stubFetch();
 });
 afterEach(() => {
   cleanup();
@@ -101,15 +103,27 @@ describe("the Needs you filter", () => {
 });
 
 describe("the Hidden section", () => {
+  const PAST = "2026-01-01T00:00:00Z";
+  const setGroupHidden = (header: HTMLElement) => {
+    fireEvent.contextMenu(header);
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-hide"));
+  };
+  const hideRequests = () =>
+    fetchSpy.mock.calls
+      .filter(([url]) => url === "/api/groups/hide")
+      .map(([, init]) => JSON.parse(init!.body as string));
+
   it("folds hidden rows above the footer with their waiting count, and a filter opens it", () => {
     const old = { group_path: "old", hidden: true, hidden_group: "old" };
-    const PAST = "2026-01-01T00:00:00Z";
-    renderSidebar([
-      ws("kept"),
-      ws("quiet", { hidden: true, hidden_at: PAST }),
-      ws("asks", { status: "Waiting", ...old }),
-      ws("done", { hidden: true, hidden_at: PAST, archived_at: PAST }),
-    ]);
+    const { onCreateSession } = renderSidebar(
+      [
+        ws("kept"),
+        ws("quiet", { hidden: true, hidden_at: PAST }),
+        ws("asks", { status: "Waiting", ...old }),
+        ws("done", { hidden: true, hidden_at: PAST, archived_at: PAST }),
+      ],
+      { hiddenGroups: { default: ["old"] }, onCreateSession: vi.fn() },
+    );
     const section = screen.getByTestId("sidebar-hidden-section");
     const toggle = screen.getByTestId("sidebar-hidden-toggle");
     expect(titles().map((t) => t.match(/kept|quiet|asks|done/)?.[0])).toEqual(["kept"]);
@@ -135,5 +149,43 @@ describe("the Hidden section", () => {
         .getAllByTestId("sidebar-session-row")
         .map((r) => r.textContent),
     ).toEqual([expect.stringContaining("asks"), expect.stringContaining("quiet")]);
+
+    // A hidden row keeps the ordinary row's project action, under a Group and on its own.
+    for (const row of within(section).getAllByTestId("sidebar-session-row")) {
+      fireEvent.contextMenu(row);
+      fireEvent.click(screen.getByTestId("sidebar-context-menu-new-session"));
+    }
+    expect(vi.mocked(onCreateSession).mock.calls).toEqual([["/repo-a"], ["/repo-a"]]);
+  });
+
+  it("unhides each Group only in the profiles that hide it, also once its last live row is archived", () => {
+    // One worktree row of two profiles, each hiding another Group above it.
+    const shared = makeWorkspace("shared", [
+      makeSession({ id: "p1", profile: "one", group_path: "a/b", hidden: true, hidden_group: "a" }),
+      makeSession({ id: "p2", profile: "two", group_path: "a/b", hidden: true, hidden_group: "a/b" }),
+    ]);
+    const archived = ws("gone", { group_path: "done", hidden_group: "done", archived_at: PAST });
+    renderSidebar([shared, archived], { hiddenGroups: { default: ["done"], one: ["a"], two: ["a/b"] } });
+    fireEvent.click(screen.getByTestId("sidebar-hidden-toggle"));
+    const headers = within(screen.getByTestId("sidebar-hidden-section")).getAllByTestId("sidebar-group-header");
+    expect(headers).toHaveLength(3);
+    headers.forEach(setGroupHidden);
+    expect(hideRequests()).toEqual([
+      { group: { profile: "one", path: "a" }, hidden: false },
+      { group: { profile: "two", path: "a/b" }, hidden: false },
+      { group: { profile: "default", path: "done" }, hidden: false },
+    ]);
+  });
+
+  it("hides a Group only in the profiles where no other Group hides it yet", () => {
+    renderSidebar(
+      [
+        ws("shown", { profile: "one", group_path: "a/b" }),
+        ws("covered", { profile: "two", group_path: "a/b", hidden: true, hidden_group: "a" }),
+      ],
+      { hiddenGroups: { two: ["a"] } },
+    );
+    setGroupHidden(screen.getAllByTestId("sidebar-group-header")[0]!);
+    expect(hideRequests()).toEqual([{ group: { profile: "one", path: "a/b" }, hidden: true }]);
   });
 });

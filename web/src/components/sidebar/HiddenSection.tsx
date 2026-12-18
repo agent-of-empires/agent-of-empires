@@ -1,6 +1,6 @@
 import { FoldChevron } from "../icons";
 import { groupDisplayName, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
-import { workspaceWaitingCount } from "../../lib/sidebarSort";
+import { compareNames, workspaceWaitingCount } from "../../lib/sidebarSort";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
 import { GroupHeader, type ListContext } from "./GroupLists";
 import { hiddenRows } from "./filterGroups";
@@ -28,11 +28,13 @@ function hiddenGroup(path: string, views: SidebarWorkspaceView[], collapsed: boo
   };
 }
 
-/** The folded Hidden section above the footer: a header per hidden Group, then the rows hidden on their own. */
+/** The folded Hidden section above the footer: a header per hidden Group, those without rows last, then the rows
+ *  hidden on their own. */
 export function HiddenSection({
   ctx,
   groups,
   fullGroups,
+  hiddenGroups,
   expanded,
   onToggle,
   folded,
@@ -43,6 +45,8 @@ export function HiddenSection({
   groups: SidebarGroup[];
   /** The unfiltered groups, so a header's menu covers its filtered-out rows. */
   fullGroups: SidebarGroup[];
+  /** Each profile's topmost hidden Groups: which profiles a header unhides, and the Groups without rows. */
+  hiddenGroups: Record<string, string[]>;
   expanded: boolean;
   onToggle: () => void;
   /** Hidden Groups whose rows are folded under their header. */
@@ -52,7 +56,14 @@ export function HiddenSection({
   const compact = useSidebarCompact();
   const section = hiddenRows(groups);
   const rows = [...section.groups.flatMap((h) => h.views), ...section.loose];
-  if (rows.length === 0) return null;
+  const hiddenIn = (path: string) => Object.keys(hiddenGroups).filter((p) => hiddenGroups[p]!.includes(path));
+  const withRows = new Set(section.groups.map((h) => h.path));
+  // A filter lists only matches, and a Group without rows has none.
+  const empty = ctx.hasFilter
+    ? []
+    : [...new Set(Object.values(hiddenGroups).flat())].filter((path) => !withRows.has(path)).sort(compareNames);
+  const headers = [...section.groups, ...empty.map((path) => ({ path, views: [] }))];
+  if (rows.length === 0 && headers.length === 0) return null;
   // A filter opens the section, as it opens Group headers, so its matches show.
   const open = expanded || ctx.hasFilter;
   const waiting = rows.reduce((n, v) => n + workspaceWaitingCount(v.workspace), 0);
@@ -72,7 +83,7 @@ export function HiddenSection({
       >
         <FoldChevron className={`shrink-0 transition-transform duration-75 ${open ? "" : "-rotate-90"}`} />
         {/* Only a folded section counts; the counts do not fit the compact rail. */}
-        <span className="truncate">Hidden{compact || open ? "" : ` (${rows.length})`}</span>
+        <span className="truncate">Hidden{compact || open || rows.length === 0 ? "" : ` (${rows.length})`}</span>
         {!compact && !open && waiting > 0 && (
           <span className="shrink-0 text-status-waiting" data-testid="sidebar-hidden-waiting">
             · {waiting} waiting
@@ -85,7 +96,7 @@ export function HiddenSection({
             {/* One level in, as Repository grouping nests its Groups, so the rows hidden alone after them don't
                 read as the last Group's. */}
             <div className="pl-3">
-              {section.groups.map((h) => {
+              {headers.map((h) => {
                 const id = groupRowsId(h.path);
                 const collapsed = folded.has(h.path);
                 return (
@@ -94,20 +105,22 @@ export function HiddenSection({
                       ctx={ctx}
                       full={hiddenGroup(h.path, fullByPath.get(h.path) ?? h.views, collapsed)}
                       visible={h.views}
-                      hidden
+                      hiddenIn={hiddenIn(h.path)}
                       onToggle={() => onToggleGroup(h.path)}
                       rows={id}
                     />
                     <div id={id} {...{ [ROWS]: "" }}>
                       {(ctx.hasFilter || !collapsed) &&
-                        h.views.map((v) => <SessionRow key={v.key} {...ctx.rowProps(v)} indented />)}
+                        h.views.map((v) => (
+                          <SessionRow key={v.key} {...ctx.rowProps(v)} onCreateSession={ctx.onCreateSession} indented />
+                        ))}
                     </div>
                   </div>
                 );
               })}
             </div>
             {section.loose.map((v) => (
-              <SessionRow key={v.key} {...ctx.rowProps(v)} indented />
+              <SessionRow key={v.key} {...ctx.rowProps(v)} onCreateSession={ctx.onCreateSession} indented />
             ))}
           </>
         )}

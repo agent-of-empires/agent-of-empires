@@ -57,10 +57,12 @@ function GroupRows({ id, children }: { id: string; children: ReactNode }) {
   );
 }
 
-const profilesOf = (group: SidebarGroup) => group.workspaces.flatMap((v) => v.workspace.sessions.map((s) => s.profile));
+/** The profiles an ordinary header hides its Group in: not those where a Group already hides its Sessions. */
+const profilesToHide = (group: SidebarGroup) =>
+  group.workspaces.flatMap((v) => v.workspace.sessions.filter((s) => s.hidden_group == null).map((s) => s.profile));
 
 /** Header for any group level. `full` is the unfiltered group so "Archive all" covers filtered-out members. A
- *  `hidden` header heads its Group in the Hidden section. */
+ *  header with `hiddenIn` heads, in the Hidden section, the Group those profiles hide. */
 export function GroupHeader({
   ctx,
   full,
@@ -70,12 +72,12 @@ export function GroupHeader({
   createsInRepo = false,
   dragHandle,
   rows,
-  hidden = false,
+  hiddenIn,
 }: {
   ctx: ListContext;
   full: SidebarGroup;
   visible: SidebarWorkspaceView[];
-  hidden?: boolean;
+  hiddenIn?: string[];
   onToggle: () => void;
   pinnable?: boolean;
   createsInRepo?: boolean;
@@ -85,6 +87,7 @@ export function GroupHeader({
 }) {
   const expanded = ctx.hasFilter || !full.collapsed;
   const locked = ctx.readOnly || ctx.offline;
+  const hidden = hiddenIn !== undefined;
   // Rows the Hidden section lists are not this header's to count.
   const shown = hidden ? visible : visible.filter((v) => !workspaceIsHidden(v.workspace));
   const path = full.kind === "sessionGroup" ? full.groupPath : undefined;
@@ -95,7 +98,9 @@ export function GroupHeader({
       countSession={ctx.countSession}
       hasActiveChild={!expanded && containsActive(shown, ctx.displayedActiveId, ctx.displayedActiveSessionId)}
       hidden={hidden}
-      onToggleHidden={locked || !path ? undefined : () => ctx.onHideGroup(path, profilesOf(full), !hidden)}
+      onToggleHidden={
+        locked || !path ? undefined : () => ctx.onHideGroup(path, hiddenIn ?? profilesToHide(full), !hidden)
+      }
       onClick={() => !ctx.hasFilter && onToggle()}
       onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(full)}
       onPin={locked || !pinnable ? undefined : ctx.onPinProject}
