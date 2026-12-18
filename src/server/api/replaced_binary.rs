@@ -333,6 +333,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_needs_a_held_replayable_report_and_a_successful_spawn() {
+        let _home = crate::session::test_support::isolate_app_dir();
         let bins = tempfile::tempdir().unwrap();
         let exe = file_with_mode(bins.path(), "aoe-new", 0o755);
         let gone = bins.path().join("aoe-gone");
