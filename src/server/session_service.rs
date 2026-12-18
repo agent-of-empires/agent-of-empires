@@ -1436,7 +1436,10 @@ impl SessionService {
         // A plugin session without a stored mode, as after an agent switch, is admitted on
         // the current agent's initial mode as `sessions.create` admits an omitted mode.
         let acp_mode_id = match (caller, acp_mode_id) {
-            (SessionCaller::Plugin { plugin_id }, None) => {
+            (
+                SessionCaller::Plugin { plugin_id } | SessionCaller::PluginMessage { plugin_id },
+                None,
+            ) => {
                 let plugin_id = plugin_id.clone();
                 let admitted = tokio::task::spawn_blocking(move || {
                     let config =
