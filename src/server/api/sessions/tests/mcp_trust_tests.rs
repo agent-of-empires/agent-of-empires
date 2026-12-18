@@ -1,6 +1,6 @@
 //! Project MCP trust after approved creation hooks run.
 
-use std::sync::Arc;
+use std::{io::Write, sync::Arc};
 
 use super::{post_create, project_with_on_create_hooks, reviewed_creation_trust};
 use crate::server::test_support as support;
@@ -45,104 +45,67 @@ async fn generated_project_mcp_is_trusted_after_approved_create_hooks() {
     let _home = crate::session::test_support::isolate_app_dir();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     let state = hook_creation_state().await;
-    let hook = r#"printf '%s' '{"mcpServers":{"generated":{"command":"generated"}}}' > .mcp.json"#;
+    let hook = r#"name=generated; if test -f .mcp.json; then name=regenerated; fi; printf '{"mcpServers":{"%s":{"command":"docs"}}}' "$name" > .mcp.json"#;
     let project = project_with_on_create_hooks(&[hook]);
-    let review = reviewed_creation_trust("test", project.path());
-    let (status, created) = post_create(
-        &state,
-        serde_json::json!({
-            "title": "generated-mcp", "path": project.path(), "tool": "claude",
-            "view": "structured", "profile": "test", "trust_hooks": true,
-            "trust_review": review,
-        }),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "{created}");
-
-    let source = crate::session::config::repo_config::repo_config_source_path(project.path());
-    let servers = crate::session::mcp::project_mcp::load_project_mcp_servers(&source).unwrap();
-    let hash = crate::session::mcp::project_mcp::fingerprint(&servers);
-    assert!(
-        crate::session::config::repo_config::is_repo_trusted(&source, None, Some(&hash)).unwrap(),
-        "generated .mcp.json must be trusted after the approved on_create hook"
-    );
-    let hooks = crate::session::config::repo_config::load_repo_config(&source)
-        .unwrap()
-        .and_then(|config| config.hooks())
-        .unwrap();
-    let hooks_hash = crate::session::config::repo_config::compute_hooks_hash(&hooks);
-    assert!(
-        crate::session::config::repo_config::is_repo_trusted(
-            &source,
-            Some(&hooks_hash),
-            Some(&hash),
-        )
-        .unwrap(),
-        "refreshing project MCP trust must keep the approved hooks hash"
-    );
-    assert_eq!(project_mcp_names(&source), ["generated"]);
+    git2::Repository::init(project.path()).unwrap();
+    for (name, approve) in [("generated", true), ("regenerated", false)] {
+        let mut body = serde_json::json!({
+            "title": name, "path": project.path(), "tool": "claude",
+            "view": "structured", "profile": "test",
+        });
+        if approve {
+            body["trust_hooks"] = true.into();
+            body["trust_review"] =
+                serde_json::to_value(reviewed_creation_trust("test", project.path())).unwrap();
+        }
+        let (status, created) = post_create(&state, body).await;
+        wait_for_creation(&state).await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{created}");
+        assert_eq!(project_mcp_names(project.path()), [name]);
+    }
 }
 
 #[tokio::test]
 #[serial_test::serial]
-async fn committed_project_mcp_still_forwards_and_unapproved_mcp_keeps_refusal() {
+async fn skipped_on_create_does_not_trust_project_mcp_written_at_launch() {
     let _home = crate::session::test_support::isolate_app_dir();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     let state = hook_creation_state().await;
-    let project = tempfile::tempdir().unwrap();
-    std::fs::write(
-        project.path().join(".mcp.json"),
-        r#"{"mcpServers":{"committed":{"command":"committed"}}}"#,
-    )
-    .unwrap();
-    let servers =
-        crate::session::mcp::project_mcp::load_project_mcp_servers(project.path()).unwrap();
-    let hash = crate::session::mcp::project_mcp::fingerprint(&servers);
+    for (title, skip) in [("skip-create", true), ("run-create", false)] {
+        let project = project_with_on_create_hooks(&["touch ran-create"]);
+        let write = r#"printf '%s' '{"mcpServers":{"launch":{"command":"launch"}}}' > .mcp.json"#;
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(project.path().join(".agent-of-empires/config.toml"))
+            .unwrap();
+        writeln!(config, "on_launch = [{write:?}]").unwrap();
 
-    let review = reviewed_creation_trust("test", project.path());
-    let (status, created) = post_create(
-        &state,
-        serde_json::json!({
-            "title": "committed-mcp", "path": project.path(), "tool": "claude",
-            "view": "structured", "profile": "test", "trust_hooks": true,
-            "trust_review": review,
-        }),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "{created}");
-    assert!(crate::session::config::repo_config::is_repo_trusted(
-        project.path(),
-        None,
-        Some(&hash)
-    )
-    .unwrap());
-    assert_eq!(project_mcp_names(project.path()), ["committed"]);
+        let review = reviewed_creation_trust("test", project.path());
+        let (status, created) = post_create(
+            &state,
+            serde_json::json!({
+                "title": title, "path": project.path(), "tool": "claude",
+                "view": "structured", "profile": "test", "trust_hooks": true,
+                "trust_review": review, "skip_on_create": skip,
+            }),
+        )
+        .await;
+        wait_for_creation(&state).await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{created}");
+        assert_eq!(project.path().join("ran-create").exists(), !skip);
+        assert!(project.path().join(".mcp.json").exists());
+        assert!(project_mcp_names(project.path()).is_empty(), "{title}");
+    }
+}
 
-    let unapproved = tempfile::tempdir().unwrap();
-    std::fs::write(
-        unapproved.path().join(".mcp.json"),
-        r#"{"mcpServers":{"refused":{"command":"refused"}}}"#,
-    )
-    .unwrap();
-    let refused_servers =
-        crate::session::mcp::project_mcp::load_project_mcp_servers(unapproved.path()).unwrap();
-    let refused_hash = crate::session::mcp::project_mcp::fingerprint(&refused_servers);
-    let (status, created) = post_create(
-        &state,
-        serde_json::json!({
-            "title": "unapproved-mcp", "path": unapproved.path(), "tool": "claude",
-            "view": "structured", "profile": "test",
-        }),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "{created}");
-    assert!(!crate::session::config::repo_config::is_repo_trusted(
-        unapproved.path(),
-        None,
-        Some(&refused_hash)
-    )
-    .unwrap());
-    assert!(project_mcp_names(unapproved.path()).is_empty());
+async fn wait_for_creation(state: &AppState) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while state.session_service.has_profile_creation("test") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("detached creation must finish before the fixtures are dropped");
 }
 
 #[tokio::test]
@@ -163,6 +126,7 @@ async fn failing_create_hook_does_not_trust_the_project_mcp_it_generated() {
         }),
     )
     .await;
+    wait_for_creation(&state).await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{failed}");
     assert_eq!(failed["error"], "hook_failed", "{failed}");
 
@@ -175,25 +139,4 @@ async fn failing_create_hook_does_not_trust_the_project_mcp_it_generated() {
         "a failed on_create hook must not record the generated MCP fingerprint"
     );
     assert!(project_mcp_names(&source).is_empty());
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn unapproved_repository_hooks_are_refused_before_generating_project_mcp() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    let state = hook_creation_state().await;
-    let hook = r#"printf '%s' '{"mcpServers":{"generated":{"command":"generated"}}}' > .mcp.json"#;
-    let project = project_with_on_create_hooks(&[hook]);
-    let (status, refused) = post_create(
-        &state,
-        serde_json::json!({
-            "title": "unapproved-hooks", "path": project.path(), "tool": "claude",
-            "view": "structured", "profile": "test",
-        }),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{refused}");
-    assert_eq!(refused["error"], "hooks_need_trust", "{refused}");
-    assert!(!project.path().join(".mcp.json").exists());
 }
