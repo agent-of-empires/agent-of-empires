@@ -536,7 +536,7 @@ pub(super) fn sync_agent_config(
     copy_dirs: &[&str],
     preserve_files: &[&str],
     boundary: &NativeStateBoundary,
-) -> Result<Vec<String>> {
+) -> Result<()> {
     // A retained original is content a container wrote, so a link inside it
     // must not reach the host. A host config directory is the user's own, where
     // following their links is what they asked for.
@@ -553,7 +553,6 @@ pub(super) fn sync_agent_config(
             None,
         )?;
     }
-    let mut published = Vec::new();
     for &name in copy_files {
         let relative = Path::new(name);
         let parent = destination.create_child(relative.parent().unwrap_or(Path::new("")))?;
@@ -570,16 +569,14 @@ pub(super) fn sync_agent_config(
         if preserve && matches!(kind, Some(nix::libc::S_IFREG | nix::libc::S_IFDIR)) {
             continue;
         }
-        if publish_source_file(
+        publish_source_file(
             &host_dir.join(relative),
             &parent,
             leaf,
             boundary,
             !preserve || kind.is_some(),
             ReadAccess::default(),
-        )? {
-            published.push(name.to_string());
-        }
+        )?;
     }
     for &name in copy_dirs {
         let relative = Path::new(name);
@@ -598,7 +595,7 @@ pub(super) fn sync_agent_config(
             ReadAccess::default(),
         )?;
     }
-    Ok(published)
+    Ok(())
 }
 
 /// Carry a retired original's never-host-copied state (its own resume) into the
@@ -1532,7 +1529,6 @@ pub(super) fn seed_configured_resources(
     home: &Path,
     workspace: &Path,
     boundary: &NativeStateBoundary,
-    published: &[String],
 ) -> Result<()> {
     let discovery_links = boundary.stopped_original.is_none();
     let destination = AnchoredDir::open(destination)?;
@@ -1716,13 +1712,7 @@ pub(super) fn seed_configured_resources(
         }
         _ => {}
     }
-    // Only a file copied from the host this refresh is followed: a store copy
-    // the sandbox wrote must not widen what the host exposes.
-    for name in mount
-        .follow_imports_in
-        .iter()
-        .filter(|name| published.contains(name))
-    {
+    for name in &mount.follow_imports_in {
         resources.follow_file_imports(Path::new(name), 0, &mut HashSet::new())?;
     }
     Ok(())
@@ -1809,8 +1799,7 @@ impl ResourceSeed<'_> {
         previously_supplied.then(|| relative.to_path_buf())
     }
 
-    /// Returns whether the file was copied from the host just now.
-    fn seed(&self, relative: &Path, directory_allowed: bool) -> Result<bool> {
+    fn seed(&self, relative: &Path, directory_allowed: bool) -> Result<()> {
         let parent = self
             .destination
             .create_child(relative.parent().unwrap_or(Path::new("")))?;
@@ -1820,18 +1809,18 @@ impl ResourceSeed<'_> {
                 .context("configured resource has no leaf")?,
         );
         if parent.regular_lookup(leaf)?.is_some() {
-            return Ok(false);
+            return Ok(());
         }
         let input = self.source.join(relative);
-        let copied = publish_source_file(
+        if !publish_source_file(
             &input,
             &parent,
             leaf,
             self.boundary,
             false,
             ReadAccess::default(),
-        )?;
-        if !copied && directory_allowed {
+        )? && directory_allowed
+        {
             seed_directory(
                 &input,
                 &parent,
@@ -1841,7 +1830,7 @@ impl ResourceSeed<'_> {
                 ReadAccess::default(),
             )?;
         }
-        Ok(copied)
+        Ok(())
     }
 
     fn follow_file_imports(
@@ -1932,9 +1921,8 @@ impl ResourceSeed<'_> {
                 let Some(imported) = self.resolve(token, &base) else {
                     continue;
                 };
-                if self.seed(&imported, false)? {
-                    self.follow_file_imports(&imported, depth + 1, visited)?;
-                }
+                self.seed(&imported, false)?;
+                self.follow_file_imports(&imported, depth + 1, visited)?;
             }
         }
         Ok(())
@@ -2374,41 +2362,6 @@ mod tests {
             fs::read(active.join("CLAUDE.md")).unwrap(),
             b"AUTHORED_RESOURCE"
         );
-    }
-
-    #[test]
-    fn imports_are_followed_only_from_files_published_from_the_host() {
-        for (published, followed) in [(&["agent/AGENTS.md"][..], true), (&[][..], false)] {
-            let temporary = tempfile::tempdir().unwrap();
-            let source = temporary.path().join("source");
-            let active = temporary.path().join("active");
-            for root in [&source, &active] {
-                fs::create_dir_all(root.join("agent")).unwrap();
-                fs::write(root.join("agent/AGENTS.md"), "@private.md").unwrap();
-            }
-            fs::write(source.join("agent/private.md"), "HOST_ONLY").unwrap();
-            let mount = agent_config_mounts()
-                .iter()
-                .find(|mount| mount.tool_name == "pi")
-                .unwrap();
-            let boundary = NativeStateBoundary::for_fixture(&source, &active, mount).unwrap();
-            let published: Vec<String> = published.iter().map(ToString::to_string).collect();
-            seed_configured_resources(
-                mount,
-                &source,
-                &active,
-                temporary.path(),
-                temporary.path(),
-                &boundary,
-                &published,
-            )
-            .unwrap();
-            assert_eq!(
-                active.join("agent/private.md").exists(),
-                followed,
-                "{published:?}"
-            );
-        }
     }
 
     #[test]
