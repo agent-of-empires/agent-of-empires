@@ -3358,12 +3358,12 @@ describe("retryRejectedPrompt (#5662)", () => {
     });
   });
 
-  it("says why in the strip and drops its row when the Daemon refuses the Retry", async () => {
+  it("says why in the strip and hides its row when the Daemon refuses the Retry", async () => {
     const png = () => blobResponse(new Uint8Array([112, 110, 103]));
     const result = await rejectedThenRetry("look at this", png, () => new Response("too long", { status: 400 }));
     expect(posts("/acp/prompt")).toHaveLength(1);
     expect(result.current.state.interactionError?.message).toBe("Could not send prompt (400). too long");
-    expect(result.current.state.optimisticRows).toEqual([]);
+    expect(result.current.state.optimisticRows).toMatchObject([{ notSent: true, restored: true }]);
     expect(result.current.state.rejectedPrompts).toHaveLength(1);
   });
 
