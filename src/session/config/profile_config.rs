@@ -59,6 +59,8 @@ pub fn load_profile_config(profile: &str) -> Result<ProfileConfig> {
 }
 
 fn load_profile_config_via(profile: &str, read: super::ReadFile) -> Result<ProfileConfig> {
+    #[cfg(test)]
+    PROFILE_PARSES.with(|n| n.set(n.get() + 1));
     let path = crate::session::get_profile_dir_path(profile)?.join("config.toml");
     let result = (|| {
         let Some(content) = super::read_optional_config(&path, read)? else {
@@ -212,6 +214,11 @@ pub fn apply_cityhall_overrides(config: &mut Config) {
     }
     config.acp.max_concurrent_workers = 50;
     config.worktree.enabled = true;
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROFILE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -682,5 +689,127 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    }
+
+    fn put(path: &std::path::Path, text: &str, age: u64) {
+        crate::session::atomic_write(path, text.as_bytes()).unwrap();
+        if age > 0 {
+            crate::session::test_support::backdate_mtime(path, age);
+        }
+    }
+
+    fn json_of(config: &Config) -> serde_json::Value {
+        serde_json::to_value(config).unwrap()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_config_memoizes_each_file_and_never_caches_errors() {
+        use crate::session::config::{config_path, state_path, LOAD_PARSES};
+        use crate::session::test_support::isolate_app_dir;
+        type Read = fn(&Config) -> String;
+        let files: [(&str, Read); 3] = [
+            ("default_profile = \"{}\"\n", |c| c.default_profile.clone()),
+            ("last_seen_version = \"{}\"\n", |c| {
+                c.app_state.last_seen_version.clone().unwrap_or_default()
+            }),
+            ("[session]\nsnooze_duration_minutes = {}\n", |c| {
+                c.session.snooze_duration_minutes.to_string()
+            }),
+        ];
+        let values = [("one", "two"), ("one", "two"), ("7", "8")];
+        let parses = || {
+            (
+                LOAD_PARSES.with(|n| n.get()),
+                PROFILE_PARSES.with(|n| n.get()),
+            )
+        };
+        for (index, warn) in (0..3).flat_map(|i| [(i, false), (i, true)]) {
+            let _home = isolate_app_dir();
+            let paths = [
+                config_path().unwrap(),
+                state_path().unwrap(),
+                get_profile_config_path("p").unwrap(),
+            ];
+            let (template, read) = files[index];
+            let (one, two) = values[index];
+            let render = |value: &str| template.replace("{}", value);
+            let resolve = || {
+                if warn {
+                    Ok(resolve_config_or_warn("p"))
+                } else {
+                    resolve_config("p")
+                }
+            };
+            let case = format!("{} warn={warn}", paths[index].display());
+            put(&paths[0], "default_profile = \"base\"\n", 60);
+            put(&paths[1], "last_seen_version = \"base\"\n", 60);
+            put(&paths[2], "[session]\nsnooze_duration_minutes = 3\n", 60);
+
+            put(&paths[index], &render(one), 61);
+            let (load_before, profile_before) = parses();
+            for _ in 0..2 {
+                assert_eq!(read(&resolve().unwrap()), one, "{case}");
+            }
+            let (load_after, profile_after) = parses();
+            assert_eq!(profile_after - profile_before, 1, "{case}: profile parses");
+            assert!(load_after - load_before <= 1, "{case}: global parses");
+
+            put(&paths[index], &render(two), 62);
+            assert_eq!(read(&resolve().unwrap()), two, "{case}: edit seen");
+
+            put(&paths[index], "broken = [\n", 63);
+            let fallback = json_of(&resolve_config_or_warn_via(
+                "p",
+                &crate::session::config::read_file,
+            ));
+            for _ in 0..2 {
+                match resolve() {
+                    Ok(config) => assert_eq!(json_of(&config), fallback, "{case}"),
+                    Err(_) => assert!(!warn, "{case}: error is not cached"),
+                }
+            }
+            assert!(warn || resolve().is_err(), "{case}");
+            put(&paths[index], &render(one), 64);
+            assert_eq!(read(&resolve().unwrap()), one, "{case}: fix seen");
+
+            let (_, profile_before) = parses();
+            put(&paths[index], &render(two), 0);
+            for _ in 0..2 {
+                assert_eq!(read(&resolve().unwrap()), two, "{case}");
+            }
+            assert_eq!(
+                parses().1 - profile_before,
+                2,
+                "{case}: fresh file reparses"
+            );
+            std::fs::write(&paths[index], render(one)).unwrap();
+            assert_eq!(read(&resolve().unwrap()), one, "{case}: in-place edit");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_config_installs_profile_status_rules_after_a_failed_warn_resolve() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("p");
+        let path = get_profile_config_path("p").unwrap();
+        let rules = "[[agents.claude.status_rules]]\nstatus = \"waiting\"\ncontains = \"needle\"\n";
+        let waits = || {
+            crate::tmux::status_rules::detect("p", "claude", "needle")
+                == Some(crate::session::Status::Waiting)
+        };
+
+        put(&path, rules, 60);
+        resolve_config("p").unwrap();
+        assert!(waits(), "rules installed");
+
+        put(&path, "broken = [\n", 61);
+        resolve_config_or_warn("p");
+        assert!(!waits(), "fallback clears the profile's rules");
+
+        put(&path, rules, 60);
+        resolve_config("p").unwrap();
+        assert!(waits(), "rules installed again");
     }
 }
