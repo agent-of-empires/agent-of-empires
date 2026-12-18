@@ -208,8 +208,8 @@ pub(crate) fn recover_failed_undo(
         }
         UndoRecovery::CommitUnconfirmed => format!(
             "worktree is at {holding} and could not move back to {original}: {reason}; \
-             the session was repointed at it but publication is unconfirmed, \
-             so once {original} is free, Trash then Restore will still move it back"
+             the session may have been repointed at it but the write is unconfirmed, \
+             so check the session's path before using Trash then Restore"
         ),
         UndoRecovery::Unchanged(refusal) => {
             tracing::error!(target: "session.trash", session = %instance.id, %holding, %original, %reason, %refusal, "failed trash undo: row left unchanged");
