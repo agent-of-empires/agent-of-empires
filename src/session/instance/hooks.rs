@@ -923,15 +923,23 @@ impl Instance {
                     project_path, agent.name, path.display());
                 return;
             }
+            // A `home` trust file may name folders, so it could also reach a settings file.
+            let session = &config.session;
             if crate::hooks::is_other_builtin_trust_file(
                 &path,
                 agent.name,
                 &home,
                 &environment,
-                &config.session,
+                session,
+            ) || crate::hooks::is_other_builtin_hook_path(
+                &path,
+                agent.name,
+                &home,
+                &environment,
+                session,
             ) {
                 tracing::warn!(target: "session.store",
-                    "Not pre-trusting {} for {}: {} is another agent's trust file",
+                    "Not pre-trusting {} for {}: {} is another agent's trust or settings file",
                     project_path, agent.name, path.display());
                 return;
             }
@@ -1448,6 +1456,33 @@ mod tests {
         assert!(
             !tmp.path().join(".claude.json").exists(),
             "another agent's trust file is never written"
+        );
+
+        // A `home` trust file may sit in folders, but is never another agent's settings file.
+        let home_list = |file: &str| {
+            manifest(".example/settings.json", file)
+                .replace("api_version = 28", "api_version = 56")
+                .replace("config_dir_or_home", "home")
+                .replace(
+                    "/projects/{path}/trusted\"\nvalue = true",
+                    "/trustedWorkspaces/-\"\nvalue = \"{path}\"",
+                )
+        };
+        for (file, written) in [
+            (".agy/cli/settings.json", true),
+            (".claude/settings.json", false),
+        ] {
+            crate::session::test_support::install_agent_plugin(
+                "acme.declared-launch",
+                &home_list(file),
+            );
+            launch(&mut inst);
+            assert_eq!(tmp.path().join(file).exists(), written, "{file}");
+        }
+        let listed = std::fs::read_to_string(tmp.path().join(".agy/cli/settings.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&listed).unwrap()["trustedWorkspaces"],
+            serde_json::json!([project.to_str().unwrap()])
         );
     }
 

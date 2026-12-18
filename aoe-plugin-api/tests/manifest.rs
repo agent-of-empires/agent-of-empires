@@ -1532,6 +1532,43 @@ fn named_group_hooks_need_api_58_and_refuse_waiting_tools() {
 }
 
 #[test]
+fn home_trust_files_and_list_appends_need_api_56() {
+    let home = TRUST
+        .replace("config_dir_or_home", "home")
+        .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", "")
+        .replace(".example.json", ".example/cli/settings.json");
+    let append = TRUST
+        .replace("/projects/{path}/trusted", "/trustedWorkspaces/-")
+        .replace("value = true", "value = \"{path}\"");
+    for body in [&home, &append] {
+        let errors = invalid(55, &agent(body)).join("\n");
+        assert!(
+            errors.contains("require api_version >= 56"),
+            "{body}: {errors}"
+        );
+        parse(56, &agent(body));
+    }
+    for (body, want) in [
+        (
+            TRUST.replace("config_dir_or_home", "home"),
+            "not supported with location",
+        ),
+        (home.replace(".example/cli", "../cli"), "trust.file"),
+        (
+            append.replace("value = \"{path}\"", "value = true"),
+            "trust.value must be",
+        ),
+        (
+            append.replace("/trustedWorkspaces/-", "/-"),
+            "trust.pointer",
+        ),
+    ] {
+        let errors = invalid(56, &agent(&body)).join("\n");
+        assert!(errors.contains(want), "{want}: {errors}");
+    }
+}
+
+#[test]
 fn trust_declarations_are_validated() {
     let with = |from: &str, to: &str| agent(&TRUST.replace(from, to));
     let pointers = [

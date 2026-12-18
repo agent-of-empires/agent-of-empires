@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use aoe_plugin_api::agent_integration::{
-    parse_trust_pointer, AgentTrustDeclaration, AgentTrustSandbox, AgentTrustValue,
+    parse_trust_pointer, AgentTrustDeclaration, AgentTrustLocation, AgentTrustSandbox,
+    AgentTrustValue, TrustPointer,
 };
 use serde_json::Value;
 
@@ -232,14 +233,17 @@ pub fn trust_gemini_project(
     Ok(())
 }
 
-/// Where a declared (plugin or bundled fallback) trust record lives: the session's config dir, else the
-/// declared env var's dir, else `home`.
+/// Where a declared (plugin or bundled fallback) trust record lives: for `config_dir_or_home` the
+/// session's config dir, else the declared env var's dir, else `home`.
 pub fn declared_trust_path(
     trust: &AgentTrustDeclaration,
     home: &Path,
     host_env: &[String],
     config_dir: Option<&Path>,
 ) -> PathBuf {
+    if trust.location == AgentTrustLocation::Home {
+        return home.join(&trust.file);
+    }
     config_dir
         .map(Path::to_path_buf)
         .or_else(|| {
@@ -309,10 +313,11 @@ pub fn is_other_builtin_trust_file(
             && from_env("GEMINI_CLI_TRUSTED_FOLDERS_PATH").is_some_and(|file| same(path, &file)))
 }
 
-/// Writes a declared (plugin or bundled fallback) trust leaf, with the project path as one object key.
+/// Writes a declared (plugin or bundled fallback) trust leaf, with the project path as one object
+/// key, or appends the project path to the declared list unless it is already there.
 ///
-/// Strict where the built-in writers are lenient: a malformed file or a non-object
-/// on the pointer is an error, never replaced. The host picks `policy`.
+/// Strict where the built-in writers are lenient: a malformed file, a non-object on the pointer
+/// or a non-list to append to is an error, never replaced. The host picks `policy`.
 pub fn write_declared_trust(
     path: &Path,
     trust: &AgentTrustDeclaration,
@@ -339,8 +344,12 @@ fn write_declared_trust_with(
     policy: SymlinkPolicy,
     in_place: bool,
 ) -> Result<()> {
-    let segments = parse_trust_pointer(&trust.pointer)
+    let pointer = parse_trust_pointer(&trust.pointer)
         .ok_or_else(|| anyhow::anyhow!("invalid trust pointer {:?}", trust.pointer))?;
+    let (append, segments) = match pointer {
+        TrustPointer::Leaf(segments) => (false, segments),
+        TrustPointer::Append(segments) => (true, segments),
+    };
     let (leaf, parents) = segments
         .split_last()
         .ok_or_else(|| anyhow::anyhow!("empty trust pointer"))?;
@@ -381,7 +390,23 @@ fn write_declared_trust_with(
                         anyhow::anyhow!("{key:?} in {} is not a JSON object", path.display())
                     })?;
             }
-            node.insert(key_for(leaf), leaf_value);
+            if !append {
+                node.insert(key_for(leaf), leaf_value);
+                return Ok(());
+            }
+            let list = node
+                .entry(leaf.to_string())
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{leaf:?} in {} is not a JSON array", path.display())
+                })?;
+            if !list
+                .iter()
+                .any(|entry| entry.as_str() == Some(project_path))
+            {
+                list.push(Value::String(project_path.to_string()));
+            }
             Ok(())
         },
         "Trust file root is not a JSON object",
@@ -617,6 +642,39 @@ mod tests {
         let string = declared_trust("/trusted/{path}", AgentTrustValue::String("YES".into()));
         write_declared_trust(&fresh, &string, "/repo", SymlinkPolicy::Follow).unwrap();
         assert_eq!(read_json(&fresh)["trusted"]["/repo"], "YES");
+    }
+
+    #[test]
+    fn declared_trust_appends_the_path_once() {
+        let tmp = TempDir::new().unwrap();
+        let list = declared_trust(
+            "/trustedWorkspaces/-",
+            AgentTrustValue::String("{path}".into()),
+        );
+        let path = tmp.path().join("settings.json");
+        write_declared_trust(&path, &list, "/repo", SymlinkPolicy::Follow).unwrap();
+        std::fs::write(&path, r#"{"trustedWorkspaces":["/other"],"keep":1}"#).unwrap();
+        for _ in 0..2 {
+            write_declared_trust(&path, &list, "/repo", SymlinkPolicy::Follow).unwrap();
+        }
+        let config = read_json(&path);
+        assert_eq!(
+            config["trustedWorkspaces"],
+            serde_json::json!(["/other", "/repo"])
+        );
+        assert_eq!(config["keep"], 1);
+        assert_not_rewritten(&path, || {
+            write_declared_trust(&path, &list, "/repo", SymlinkPolicy::Follow).unwrap()
+        });
+
+        for content in [
+            r#"{"trustedWorkspaces":"/repo"}"#,
+            r#"{"trustedWorkspaces":{}}"#,
+        ] {
+            std::fs::write(&path, content).unwrap();
+            assert!(write_declared_trust(&path, &list, "/repo", SymlinkPolicy::Follow).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        }
     }
 
     #[test]
