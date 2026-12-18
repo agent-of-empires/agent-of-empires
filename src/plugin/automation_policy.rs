@@ -56,12 +56,9 @@ pub(crate) fn classify_mode(
     let own =
         crate::acp::agent_registry::pick_own_acp_agent_name(registry, session, agent_key, None);
     let picked = own.as_deref().unwrap_or(default_agent);
-    let declared = registry
-        .launched_row(picked, session)
-        .map_or(&[][..], |agent| agent.modes.as_slice());
-    let initial_mode = registry
-        .launched_row(picked, session)
-        .and_then(|agent| agent.initial_mode.as_deref());
+    let row = registry.launched_row(picked, session);
+    let declared = row.map_or(&[][..], |agent| agent.modes.as_slice());
+    let initial_mode = row.and_then(|agent| agent.initial_mode.as_deref());
     let resolved = crate::acp::agent_profiles::resolve_session(registry, session, picked);
     // A request key that nothing serves, or that inherits another agent through
     // `agent_detect_as`, stays unreviewed even when the agent it runs is reviewed.
