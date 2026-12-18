@@ -2864,6 +2864,33 @@ fn compact_tool_line(
     Line::from(spans)
 }
 
+#[derive(Default)]
+pub struct ToolDiff {
+    pub added: usize,
+    pub removed: usize,
+    pub shown: Vec<(bool, String)>,
+    pub hidden: usize,
+}
+
+#[derive(Default)]
+pub struct DiffMemo {
+    #[cfg(test)]
+    pub misses: usize,
+    empty: ToolDiff,
+}
+
+impl DiffMemo {
+    pub fn len(&self) -> usize {
+        0
+    }
+
+    pub fn start_projection(&mut self) {}
+
+    pub fn get(&mut self, _old: &str, _new: &str) -> &ToolDiff {
+        &self.empty
+    }
+}
+
 fn tool_diff_counts(
     tool: &ToolCallRow,
     args: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -3761,6 +3788,191 @@ mod tests {
                 memory_recall: None,
                 diffs: Vec::new(),
             },
+        }
+    }
+
+    fn edit_call(n: usize, old: &str, new: &str, done: bool) -> Vec<TranscriptRow> {
+        let call_id = format!("tc-{n}");
+        let mut start = bench_row(n * 2, n * 2, TranscriptRowKind::ToolStart, "Edit".into());
+        start.tool_call_id = Some(call_id.clone());
+        start.tool = Some(crate::acp::state::ToolCall {
+            id: call_id.clone(),
+            name: "Edit".into(),
+            kind: "edit".into(),
+            args_preview: String::new(),
+            prompt: None,
+            started_at: crate::time::Timestamp::now(),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            diffs: vec![crate::acp::state::DiffPreview {
+                path: format!("src/f{n}.rs"),
+                old_text: Some(old.into()),
+                new_text: Some(new.into()),
+                created_at: crate::time::Timestamp::now(),
+            }],
+        });
+        let mut rows = vec![start];
+        if done {
+            let mut end = bench_row(
+                n * 2 + 1,
+                n * 2,
+                TranscriptRowKind::ToolComplete,
+                "ok".into(),
+            );
+            end.tool_call_id = Some(call_id);
+            rows.push(end);
+        }
+        rows
+    }
+
+    fn project(state: &StructuredViewState, mode: ToolOutputMode) -> String {
+        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
+        joined(&wrapped_transcript(state, &theme, 100, mode).lines)
+    }
+
+    fn memo_stats(state: &StructuredViewState) -> (usize, usize) {
+        let memo = state.tool_diffs.borrow();
+        (memo.misses, memo.len())
+    }
+
+    #[test]
+    fn compact_projection_diffs_only_edit_texts_it_has_not_seen() {
+        let mut state = test_state();
+        let rows = [
+            edit_call(0, "a\n", "b\n", true),
+            edit_call(1, "c\n", "d\n", true),
+            edit_call(2, "e\n", "f\n", false),
+        ];
+        state.transcript.set_rows(rows.concat());
+        project(&state, ToolOutputMode::Compact);
+        assert_eq!(
+            memo_stats(&state),
+            (3, 3),
+            "first projection diffs each edit"
+        );
+
+        for row in edit_call(3, "g\n", "h\n", true) {
+            state
+                .transcript
+                .apply_transcript_delta(1, crate::acp::transcript::TranscriptDelta::Append(row));
+        }
+        project(&state, ToolOutputMode::Compact);
+        assert_eq!(
+            memo_stats(&state),
+            (4, 4),
+            "only the appended edit is diffed"
+        );
+
+        let patched = edit_call(2, "e\n", "gamma\n", false).remove(0);
+        let delta = crate::acp::transcript::TranscriptDelta::Patch {
+            id: patched.id.clone(),
+            row: patched,
+        };
+        state.transcript.apply_transcript_delta(2, delta);
+        let text = project(&state, ToolOutputMode::Compact);
+        assert!(text.contains("+ gamma") && !text.contains("+ f"), "{text}");
+        assert_eq!(
+            memo_stats(&state),
+            (5, 4),
+            "the replaced texts drop their old entry"
+        );
+    }
+
+    #[test]
+    fn retained_projection_and_cache_hits_leave_the_diff_memo_alone() {
+        let mut state = test_state();
+        let all = [
+            edit_call(0, "a\n", "b\n", true),
+            edit_call(1, "c\n", "d\n", true),
+            edit_call(2, "e\n", "f\n", false),
+        ]
+        .concat();
+        state.transcript.set_rows(all.clone());
+        project(&state, ToolOutputMode::Compact);
+        assert_eq!(memo_stats(&state), (3, 3));
+
+        state.transcript.set_rows(all[..2].to_vec());
+        project(&state, ToolOutputMode::Retained(&[]));
+        assert_eq!(
+            memo_stats(&state),
+            (3, 3),
+            "a retained projection never sweeps"
+        );
+
+        state.transcript.set_rows(all.clone());
+        project(&state, ToolOutputMode::Compact);
+        project(&state, ToolOutputMode::Compact);
+        assert_eq!(memo_stats(&state), (3, 3), "every entry is still reused");
+
+        state.transcript.set_rows(all[..2].to_vec());
+        project(&state, ToolOutputMode::Compact);
+        assert_eq!(
+            memo_stats(&state),
+            (3, 1),
+            "a row that left the transcript is dropped"
+        );
+    }
+
+    #[test]
+    fn tool_diff_header_and_body_match_the_line_diff() {
+        let many: String = (0..25).map(|i| format!("l{i}\n")).collect();
+        let strings = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        let twenty_body: Vec<String> = (0..20)
+            .map(|i| format!("  + l{i}"))
+            .chain(["  … +5 more diff lines; press `o` for full".to_string()])
+            .collect();
+        let cases = [
+            (
+                "a\nb\nc\n",
+                "a\nB\nc\nd\n",
+                (2, 1, 0),
+                vec![
+                    (false, "b".to_string()),
+                    (true, "B".into()),
+                    (true, "d".into()),
+                ],
+                " · +2 -1",
+                strings(&["  - b", "  + B", "  + d"]),
+            ),
+            (
+                "",
+                many.as_str(),
+                (25, 0, 5),
+                (0..20).map(|i| (true, format!("l{i}"))).collect(),
+                " · +25 -0",
+                twenty_body,
+            ),
+            (
+                "same\n",
+                "same\n",
+                (0, 0, 0),
+                vec![],
+                "",
+                strings(&["  (no textual changes)"]),
+            ),
+        ];
+        for (old, new, counts, shown, header, want_body) in cases {
+            let mut memo = DiffMemo::default();
+            let diff = memo.get(old, new);
+            assert_eq!((diff.added, diff.removed, diff.hidden), counts, "{old:?}");
+            assert_eq!(diff.shown, shown, "{old:?}");
+
+            let mut state = test_state();
+            state.transcript.set_rows(edit_call(0, old, new, true));
+            let text = project(&state, ToolOutputMode::Compact);
+            assert_eq!(text.contains(" · +"), !header.is_empty(), "{text}");
+            assert!(text.contains(header), "{text}");
+
+            state.transcript.set_rows(edit_call(0, old, new, false));
+            let text = project(&state, ToolOutputMode::Compact);
+            let body: Vec<String> = text
+                .lines()
+                .skip_while(|l| *l != "  src/f0.rs")
+                .skip(1)
+                .filter(|l| !l.trim().is_empty())
+                .map(String::from)
+                .collect();
+            assert_eq!(body, want_body, "{old:?}");
         }
     }
 
