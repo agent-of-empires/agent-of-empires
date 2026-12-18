@@ -7183,9 +7183,10 @@
         "web/src/components/settings/SettingsGroup.tsx",
         "web/src/components/settings/SchemaSection.tsx",
         "web/src/components/settings/SettingRow.tsx",
+        "web/src/components/settings/SettingsHeader.tsx",
         "web/src/lib/surfaces.ts"
       ],
-      "notes": "A Settings page other than Skills starts beside the nav with no panel around it, one column up to 760px at every width. Each section is a heading (14px from md up, the uppercase caption on a phone), an optional 13px line under it, then one card of rows (Layout's Diff rows too); a row with a one-line summary is about 60px with a mouse, and its hover tint runs to the card's edges. When most open rows of a section need a restart the heading carries one Needs restart, the rows that need it leave it off and are described by the heading's tag, and the rest say Applies now (Server defaults' plugin row); a section where fewer do keeps it per row, and folded rows keep their own. At 1440px and wider a titled section is two columns 920px wide, a 240px heading column and 640px rows with a 40px gap; untitled content (rows and standalone cards such as Default profile and This device) keeps 760px. #7044."
+      "notes": "A Settings page other than Skills starts beside the nav with no panel around it, one column up to 760px at every width. Each section is a heading (14px from md up, the uppercase caption on a phone), an optional 13px line under it, then one card of rows (Layout's Diff rows too); a row with a one-line summary is about 60px with a mouse, and its hover tint runs to the card's edges. When most open rows of a section need a restart the heading carries one Needs restart, the rows that need it leave it off and are described by the heading's tag, and the rest say Applies now (Server defaults' plugin row); a section where fewer do keeps it per row, and folded rows keep their own. At 1440px and wider a titled section is two columns 920px wide, a 240px heading column and 640px rows with a 40px gap; untitled content (rows and standalone cards such as Default profile and This device) keeps 760px. #7044. Across 768px, focus on the Back that closes Settings moves to the other layout's Back both ways, and focus on nothing is left alone."
     },
     {
       "id": "settings.row-key-reveal",
