@@ -951,7 +951,7 @@ export function useAcpSession(
             text: sent,
             attachments: attachmentPreviews(attachments),
             reason: result.reason,
-            message: result.message ?? undefined,
+            message: result.kind === "unconfirmed" ? (result.message ?? undefined) : undefined,
           });
           outcome = { kind: "uncertain", rowId: promptId, message: result.message };
           return;
