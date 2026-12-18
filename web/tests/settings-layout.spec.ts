@@ -114,4 +114,10 @@ test("with a mouse a focused copy button shows whole where its line leaves under
     [b.x + b.width / 2, b.y + b.height / 2],
   );
   expect(hit).toBe("Copy config key");
+  // Left of the button, where the box reaches back over the line's end, a click still goes to what is under it.
+  const underEdge = await button.evaluate((btn) => {
+    const r = btn.parentElement!.getBoundingClientRect();
+    return btn.parentElement!.contains(document.elementFromPoint(r.left + 1, r.top + r.height / 2));
+  });
+  expect(underEdge).toBe(false);
 });
