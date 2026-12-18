@@ -4162,7 +4162,11 @@ api_version = 36
             host_dir: dir.into(),
             container_dir: dir.into(),
             config_dir_env_var: None,
-            copy_files: vec!["settings.json".into(), "a\u{1b}b".into()],
+            copy_files: vec![
+                "settings.json".into(),
+                "a\u{1b}b".into(),
+                "CLAUDE.md".into(),
+            ],
             copy_dirs: vec!["skills".into()],
             preserve_files: vec!["settings.json".into()],
             native_state: vec![],
@@ -4188,7 +4192,7 @@ api_version = 36
         let applied = shown("aoe.claude", &integration("claude", ".claude"));
         assert!(
             applied.contains(
-                "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: a\\u{1b}b; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json)"
+                "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: a\\u{1b}b, CLAUDE.md; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json)"
             ),
             "{applied}"
         );
