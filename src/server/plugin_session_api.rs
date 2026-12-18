@@ -605,6 +605,7 @@ async fn admit_and_create(
             &config.session,
             config.acp.resolved_default_agent(),
         ),
+        requested_mode_id: req.mode_id.clone(),
         view: crate::session::View::Structured,
         agent_name: None,
         agent_model: req.model_id.clone(),
