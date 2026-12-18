@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::info;
@@ -101,7 +102,7 @@ impl TerminalManager {
             "terminal/create"
         );
 
-        let child = match sandbox {
+        let mut child = match sandbox {
             Some(s) => {
                 let runtime = crate::containers::get_container_runtime();
                 let binary = runtime.base.binary;
@@ -138,15 +139,33 @@ impl TerminalManager {
 
         // A dropped future (force-stop / cancel-escalation) must take the
         // child's descendants down too; `kill_on_drop` only reaches the child.
-        let mut group = child.id().map(GroupKillGuard);
-        // Drain stdout, stderr, and wait() concurrently; sequential reads deadlock on a full pipe.
-        let raw = child.wait_with_output().await?;
+        let mut group = GroupKillGuard(child.id());
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let (mut out_pipe, mut err_pipe) = (child.stdout.take(), child.stderr.take());
+        // Drain both pipes concurrently; sequential reads deadlock on a full pipe.
+        tokio::try_join!(
+            async {
+                match out_pipe.as_mut() {
+                    Some(p) => p.read_to_end(&mut stdout).await.map(drop),
+                    None => Ok(()),
+                }
+            },
+            async {
+                match err_pipe.as_mut() {
+                    Some(p) => p.read_to_end(&mut stderr).await.map(drop),
+                    None => Ok(()),
+                }
+            },
+        )?;
+        // An unreaped leader keeps its pgid reserved, so the guard stays safe until wait() returns.
+        let status = child.wait().await;
         // Reaped: the pid may be recycled, so do not killpg it.
-        group.take();
+        group.disarm();
+        let status = status?;
         let output = TerminalOutput {
-            stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
-            exit_code: raw.status.code(),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            exit_code: status.code(),
         };
 
         self.inner.lock().await.outputs.insert(id.clone(), output);
@@ -169,12 +188,20 @@ impl TerminalManager {
     }
 }
 
-/// SIGKILLs the child's process group on drop.
-struct GroupKillGuard(u32);
+/// SIGKILLs the child's process group on drop unless disarmed.
+struct GroupKillGuard(Option<u32>);
+
+impl GroupKillGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for GroupKillGuard {
     fn drop(&mut self) {
-        crate::process::worker::kill_process_group(self.0);
+        if let Some(pgid) = self.0 {
+            crate::process::worker::kill_process_group(pgid);
+        }
     }
 }
 
@@ -223,6 +250,40 @@ mod tests {
                 .status();
         }
         assert!(gone, "descendant {pid} survived the dropped run");
+    }
+
+    /// A run that finishes normally must not signal the group: the leader is
+    /// reaped and a background job outside the pipes may outlive it.
+    #[tokio::test]
+    async fn completed_run_leaves_group_alone() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!(
+            "sleep 600 >/dev/null 2>&1 & echo $! > {}",
+            pidfile.display()
+        );
+        let mgr = TerminalManager::new();
+        mgr.create_and_run(
+            "s-completed",
+            "sh",
+            vec!["-c".into(), script],
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
+        let pid: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = crate::process::process_executing(pid).unwrap();
+        let _ = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status();
+        assert!(alive, "completed run killed the group");
     }
 
     /// Both pipes must be drained concurrently or a writer fills its buffer
