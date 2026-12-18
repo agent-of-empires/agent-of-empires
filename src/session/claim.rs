@@ -182,8 +182,11 @@ pub(crate) fn recover_failed_undo(
                      the session now points at it, so Trash then Restore will move it back"
                 );
             }
-            Ok(false) => "a newer owner holds the row".to_string(),
-            Err(error) => format!("the row update failed: {error}"),
+            Ok(false) => "the row changed since the race, so it was not repointed".to_string(),
+            Err(error) => {
+                tracing::warn!(target: "session.trash", session = %instance.id, %error, "failed trash undo: row update failed");
+                "the row update failed".to_string()
+            }
         }
     };
     tracing::error!(target: "session.trash", session = %instance.id, %holding, %original, %reason, %refusal, "failed trash undo: row left unchanged");
