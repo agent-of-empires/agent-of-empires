@@ -378,7 +378,9 @@ fn too_large_diff(file_path: &Path, status: FileStatus) -> FileDiff {
         },
         hunks: Vec::new(),
         is_binary: false,
-        placeholder: Some("File too large to diff".to_string()),
+        placeholder: Some(
+            "File too large to diff inline. Press e to open it in your editor.".to_string(),
+        ),
     }
 }
 
