@@ -1164,6 +1164,7 @@ With `api_version >= 20`, `ui.notify` takes an optional `link: { "page", "value"
 - `tag` says what the notification is about, 1 to 128 characters of `A-Z a-z 0-9 - _ . ~`. A newer notification with the same tag replaces the older one. The host adds the plugin id, so a tag never meets another plugin's or a session's.
 - On the device the title starts with the plugin's `name`, as in `Desks: Ship the release?`, so don't repeat it. Phones show one line of the title, so keep both short: the name is cut to 20 characters, the whole title to 100 and `body` to 240. The message in aoe keeps its own title and full text.
 - A plugin may ask for 10 in 10 minutes. Over that the device gets nothing, and the message still shows in aoe.
+- Session pushes follow the active-device rule in [Push notifications](push-notifications.md): they go only to the device that holds that session's terminal control lock, none while a TUI holds it, and every subscribed device when no current holder is known. Page and dashboard pushes go to every subscribed device.
 
 The reply is `{ "seq", "push" }`, with `push` being `"queued"` or `"rate_limited"`. `"queued"` does not promise delivery: nothing is sent while the user has aoe in front of them, when they turned notifications off or [silenced the plugin](push-notifications.md#plugins), or in CityHall mode. The plugin is not told which. A malformed `push` is `invalid_params`.
 
