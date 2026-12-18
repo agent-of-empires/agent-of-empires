@@ -28,8 +28,8 @@ mod worker;
 pub(crate) use attachments::{sniff_image_mime, validate_attachments};
 pub use config::{acp_set_config_option, acp_set_mode};
 pub use history::{
-    acp_context_primer, acp_files, acp_replay, acp_task_output, acp_worker_log,
-    list_importable_sessions,
+    acp_context_primer, acp_files, acp_replay, acp_retained_source, acp_task_output,
+    acp_worker_log, list_importable_sessions,
 };
 pub(crate) use history::{importable_sessions, list_error_response, read_log_tail};
 pub use install::{agent_install_info, install_agent};
@@ -175,9 +175,8 @@ fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
         | SupervisorError::NativeStoreUnavailable => {
             (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
         }
-        // The worker is mid-restart (e.g. a force stop); the client re-queues.
         SupervisorError::Acp(AcpError::AgentExited | AcpError::NotRunning) => {
-            return worker_not_ready_response(format!("worker_not_ready: {context}: {err}"))
+            return worker_not_ready_response(format!("worker_not_ready: {context}: {err}"));
         }
         SupervisorError::Acp(AcpError::RateLimited(_)) => (
             StatusCode::TOO_MANY_REQUESTS,
@@ -426,14 +425,13 @@ mod tests {
             );
         }
 
-        // The composer re-queues on a 503 body starting with this prefix.
         let response = supervisor_error_response(
             "prompt failed",
             &SupervisorError::Acp(AcpError::AgentExited),
         );
         assert_eq!(
-            response.headers()[crate::daemon::ERROR_CODE_HEADER],
-            "worker_not_ready"
+            crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+            Some(crate::daemon::ApiErrorCode::WorkerNotReady)
         );
         let bytes = axum::body::to_bytes(response.into_body(), 4096)
             .await

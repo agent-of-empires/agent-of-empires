@@ -48,22 +48,14 @@ pub struct PluginCommandView {
 #[derive(Clone, Copy)]
 enum ReplayKind {
     Live,
-    /// Retained pages pinned to one history identity; an append is a 409.
-    Retained,
-    /// Retained pages bounded by the first page's high-water mark; appends
-    /// are tolerated and pruning shows up as a sequence gap.
+    Rows,
     RetainedSnapshot,
 }
 
-#[derive(Debug)]
 pub(crate) struct RetainedReplay {
     pub transcript: crate::acp::transcript::RetainedTranscript,
-    /// The first page's cap, not a later page's maximum.
     pub highest_seq: u64,
-    /// Inclusive ranges of successfully folded sequence numbers.
-    pub coverage: Vec<(u64, u64)>,
     pub incomplete: bool,
-    pub history_identity: String,
 }
 #[derive(serde::Deserialize)]
 struct PluginCommandsEnvelope {
@@ -313,27 +305,7 @@ impl HttpClient {
         decode_replay(res).await
     }
 
-    pub(crate) async fn replay_retained_page(
-        &self,
-        session_id: &str,
-        since: u64,
-        limit: u64,
-        identity: Option<&str>,
-    ) -> Result<ReplayResponse, HttpError> {
-        let url = format!(
-            "{}/api/sessions/{}/acp/replay?since={since}&limit={limit}&view=retained",
-            self.endpoint.base_url,
-            path_segment(session_id)?,
-        );
-        let mut request = self.http.get(&url);
-        if let Some(identity) = identity {
-            request = request.query(&[("history_identity", identity)]);
-        }
-        let res = check_status(self.execute(request).await?, session_id)?;
-        decode_replay(res).await
-    }
-
-    /// Live replay stops for reset after loss; retained replay keeps reading.
+    /// Live replay stops for reset after loss; row replay keeps reading.
     async fn replay_pages(
         &self,
         session_id: &str,
@@ -345,41 +317,24 @@ impl HttpClient {
         let mut cursor = since;
         let mut target = None;
         let mut any_lost = false;
-        let mut expected_identity: Option<String> = None;
         loop {
-            let page = if matches!(kind, ReplayKind::RetainedSnapshot) {
-                self.replay_retained_page(session_id, cursor, page_size, None)
-                    .await?
-            } else if matches!(kind, ReplayKind::Retained) {
-                self.replay_retained_page(
-                    session_id,
-                    cursor,
-                    page_size,
-                    expected_identity.as_deref(),
-                )
-                .await?
+            let page = if matches!(kind, ReplayKind::Rows) {
+                self.replay_rows_page(session_id, cursor, page_size).await?
+            } else if matches!(kind, ReplayKind::RetainedSnapshot) {
+                let url = format!(
+                    "{}/api/sessions/{}/acp/replay?since={cursor}&limit={page_size}&view=retained",
+                    self.endpoint.base_url,
+                    path_segment(session_id)?,
+                );
+                let response = check_status(self.execute(self.http.get(&url)).await?, session_id)?;
+                let page = decode_replay(response).await?;
+                if page.history_identity.is_none() {
+                    return Err(HttpError::Transport);
+                }
+                page
             } else {
                 self.replay_page(session_id, cursor, page_size).await?
             };
-            if matches!(kind, ReplayKind::Retained | ReplayKind::RetainedSnapshot) {
-                let identity = page
-                    .history_identity
-                    .as_deref()
-                    .ok_or(HttpError::Transport)?;
-                if matches!(kind, ReplayKind::Retained)
-                    && expected_identity
-                        .as_deref()
-                        .is_some_and(|expected| expected != identity)
-                {
-                    return Err(HttpError::Server {
-                        status: StatusCode::CONFLICT,
-                        body: "retained history changed during read".into(),
-                    });
-                }
-                if expected_identity.is_none() {
-                    expected_identity = Some(identity.to_owned());
-                }
-            }
             let cap = *target.get_or_insert(page.highest_seq);
             let (highest_seq, lowest_seq, lost) = (page.highest_seq, page.lowest_seq, page.lost);
             any_lost |= lost;
@@ -445,71 +400,110 @@ impl HttpClient {
         decode_replay(res).await
     }
 
-    /// Fold retained raw events once, preserving reducer state across pages.
-    pub(crate) async fn replay_retained_paged(
+    async fn replay_rows_page(
         &self,
         session_id: &str,
-        page_size: u64,
-    ) -> Result<RetainedReplay, HttpError> {
-        self.fold_retained(session_id, 0, page_size, ReplayKind::Retained)
-            .await
+        since: u64,
+        limit: u64,
+    ) -> Result<ReplayResponse, HttpError> {
+        let url = format!(
+            "{}/api/sessions/{}/acp/replay?since={since}&limit={limit}&view=rows",
+            self.endpoint.base_url,
+            path_segment(session_id)?,
+        );
+        let res = self.execute(self.http.get(&url)).await?;
+        decode_replay(check_status(res, session_id)?).await
     }
 
-    /// Snapshot of events after `since`, bounded by the first page's high-water
-    /// mark. Unlike [`Self::replay_retained_paged`], live appends do not abort it.
+    /// Reconcile server-folded rows by ID across page seams, retaining the
+    /// snapshot cap and reporting gaps without dropping later retained pages.
+    pub async fn replay_rows_paged(
+        &self,
+        session_id: &str,
+        since: u64,
+        page_size: u64,
+    ) -> Result<(Vec<crate::acp::transcript::TranscriptRow>, bool), HttpError> {
+        let mut rows = Vec::new();
+        let (_, _, lost) = self
+            .replay_pages(session_id, since, page_size, ReplayKind::Rows, |page, _| {
+                if let Some(page_rows) = page.rows {
+                    crate::acp::transcript::merge_transcript_rows(&mut rows, page_rows);
+                }
+            })
+            .await?;
+        Ok((rows, lost))
+    }
+
+    /// Read through the first page's high-water mark, tolerating live appends.
     pub(crate) async fn replay_retained_snapshot_since(
         &self,
         session_id: &str,
         since: u64,
         page_size: u64,
     ) -> Result<RetainedReplay, HttpError> {
-        self.fold_retained(session_id, since, page_size, ReplayKind::RetainedSnapshot)
-            .await
+        let mut builder = crate::acp::transcript::RetainedTranscriptBuilder::default();
+        let mut last_seen = since;
+        let mut highest_seq = 0;
+        let mut incomplete = false;
+        let (_, _, lost) = self
+            .replay_pages(
+                session_id,
+                since,
+                page_size,
+                ReplayKind::RetainedSnapshot,
+                |page, cap| {
+                    highest_seq = cap;
+                    for frame in page.frames {
+                        if frame.seq <= last_seen || frame.seq > cap {
+                            continue;
+                        }
+                        incomplete |= frame.seq != last_seen.saturating_add(1);
+                        last_seen = frame.seq;
+                        builder.apply(frame.seq, &frame.event);
+                    }
+                },
+            )
+            .await?;
+        Ok(RetainedReplay {
+            transcript: builder.finish(),
+            highest_seq,
+            incomplete: incomplete || lost || last_seen < highest_seq,
+        })
     }
 
-    async fn fold_retained(
+    /// Start one bounded read of a pinned retained transcript source.
+    pub(crate) async fn retained_source(
         &self,
         session_id: &str,
-        since: u64,
-        page_size: u64,
-        kind: ReplayKind,
-    ) -> Result<RetainedReplay, HttpError> {
-        let mut model = crate::acp::transcript::TranscriptModel::new();
-        let mut last_seen = since;
-        let mut snapshot_highest = 0;
-        let mut incomplete = false;
-        let mut coverage: Vec<(u64, u64)> = Vec::new();
-        let mut history_identity = None;
-        let (_, _, reported_lost) = self
-            .replay_pages(session_id, since, page_size, kind, |mut page, cap| {
-                if history_identity.is_none() {
-                    history_identity = page.history_identity.take();
-                }
-                snapshot_highest = cap;
-                for frame in page.frames {
-                    if frame.seq <= last_seen || frame.seq > cap {
-                        continue;
-                    }
-                    incomplete |= frame.seq != last_seen.saturating_add(1);
-                    last_seen = frame.seq;
-                    match coverage.last_mut() {
-                        Some((_, end)) if end.checked_add(1) == Some(frame.seq) => {
-                            *end = frame.seq;
-                        }
-                        _ => coverage.push((frame.seq, frame.seq)),
-                    }
-                    model.apply_event(frame.seq, &frame.event);
-                }
-            })
+        query: &crate::acp::protocol::RetainedSourceQuery,
+    ) -> Result<(crate::acp::protocol::RetainedSourceMeta, reqwest::Response), HttpError> {
+        use crate::acp::protocol::{RETAINED_SOURCE_BLOCK_BYTES, RETAINED_SOURCE_HEADER};
+        let url = format!(
+            "{}/api/sessions/{}/acp/retained-source",
+            self.endpoint.base_url,
+            path_segment(session_id)?
+        );
+        let response = self
+            .execute(
+                self.http
+                    .get(url)
+                    .query(query)
+                    .header(header::ACCEPT_ENCODING, "identity"),
+            )
             .await?;
-        incomplete |= reported_lost || last_seen < snapshot_highest;
-        Ok(RetainedReplay {
-            transcript: model.into_retained(),
-            highest_seq: snapshot_highest,
-            coverage,
-            incomplete,
-            history_identity: history_identity.ok_or(HttpError::Transport)?,
-        })
+        let response = check_status(response, session_id)?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > RETAINED_SOURCE_BLOCK_BYTES as u64)
+        {
+            return Err(HttpError::Transport);
+        }
+        let encoded = response
+            .headers()
+            .get(RETAINED_SOURCE_HEADER)
+            .ok_or(HttpError::Transport)?;
+        let meta = serde_json::from_slice(encoded.as_bytes()).map_err(|_| HttpError::Transport)?;
+        Ok((meta, response))
     }
 
     /// `GET /api/sessions/{id}/acp/files`. Workspace file list for
@@ -1786,87 +1780,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_acp_posts_an_empty_json_object() {
-        use axum::{routing::post, Router};
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
-        let app = Router::new().route(
-            "/api/sessions/{id}/acp/spawn",
-            post(
-                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
-                    if let Some(tx) = tx.lock().unwrap().take() {
-                        let _ = tx.send(body);
-                    }
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
-        client.spawn_acp("abc").await.unwrap();
-        assert_eq!(rx.await.unwrap(), serde_json::json!({}));
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn spawn_acp_waits_past_the_default_transport_timeout() {
-        use axum::{routing::post, Router};
-        let app = Router::new().route(
-            "/api/sessions/{id}/acp/spawn",
-            post(|| async { tokio::time::sleep(Duration::from_secs(16)).await }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
-        client.spawn_acp("abc").await.unwrap();
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn retained_client_rejects_two_successful_pages_with_distinct_identities() {
-        use axum::{routing::get, Router};
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-        let calls = Arc::new(AtomicUsize::new(0));
-        let app = Router::new().route("/api/sessions/{id}/acp/replay", get({
-            let calls = Arc::clone(&calls);
-            move || {
-                let page = calls.fetch_add(1, Ordering::SeqCst);
-                async move { axum::Json(serde_json::json!({
-                    "frames": [{"session_id": "fixture", "seq": page + 1, "event": {"AgentMessageChunk": {"text": "readable", "message_id": null}}}],
-                    "lost": false, "highest_seq": 2, "lowest_seq": 1,
-                    "next_cursor": page + 1, "has_more": page == 0,
-                    "history_identity": if page == 0 { "first-snapshot" } else { "different-snapshot" }
-                })) }
-            }
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = HttpClient::new(endpoint(
-            &format!("http://{}", listener.local_addr().unwrap()),
-            Some("replay-fixture-token"),
-        ))
-        .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let error = client
-            .replay_retained_paged("fixture", 1)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(
-            matches!(error, HttpError::Server { status, .. } if status == StatusCode::CONFLICT)
-        );
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
     async fn plugin_provider_call_error_keeps_the_error_code_and_message() {
         use axum::{http::StatusCode, routing::post, Router};
         let app = Router::new().route(
@@ -2112,6 +2025,47 @@ mod tests {
             request.headers().get("X-Aoe-Device-Binding").unwrap(),
             "the-binding-secret"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_acp_posts_an_empty_json_object() {
+        use axum::{routing::post, Router};
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+        let app = Router::new().route(
+            "/api/sessions/{id}/acp/spawn",
+            post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    if let Some(tx) = tx.lock().unwrap().take() {
+                        let _ = tx.send(body);
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
+        client.spawn_acp("abc").await.unwrap();
+        assert_eq!(rx.await.unwrap(), serde_json::json!({}));
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn spawn_acp_waits_past_the_default_transport_timeout() {
+        use axum::{routing::post, Router};
+        let app = Router::new().route(
+            "/api/sessions/{id}/acp/spawn",
+            post(|| async { tokio::time::sleep(Duration::from_secs(16)).await }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
+        client.spawn_acp("abc").await.unwrap();
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

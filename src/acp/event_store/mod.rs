@@ -10,6 +10,7 @@ mod rate_limit;
 pub(crate) mod read_stats;
 mod replay;
 mod search;
+mod source;
 mod transcript_checkpoint;
 pub(crate) mod transcript_grouping;
 mod turns;
@@ -33,6 +34,7 @@ pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub(crate) use replay::last_replay_gap_end;
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
+pub(crate) use source::RetainedSourceRead;
 pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
 pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
@@ -373,6 +375,18 @@ impl EventStore {
                 ReadConn::Writer(self.conn())
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_replace_event_json(&self, session_id: &str, seq: i64, json: &str) {
+        let changed = self
+            .conn()
+            .execute(
+                "UPDATE acp_events SET event_json = ?1 WHERE session_id = ?2 AND seq = ?3",
+                rusqlite::params![json, session_id, seq],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
     }
 
     /// Make every query on the event table fail, or restore it.
@@ -1093,12 +1107,12 @@ fn event_kind(json: &str) -> &str {
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use super::*;
     use tempfile::TempDir;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(in crate::acp::event_store) enum RetainedReadStage {
+    pub(crate) enum RetainedReadStage {
         Snapshot,
         BeforeDecode,
     }
@@ -1110,7 +1124,7 @@ pub(super) mod test_support {
         release: std::sync::mpsc::Receiver<()>,
     }
 
-    pub(in crate::acp::event_store) fn gate_retained_read(
+    pub(crate) fn gate_retained_read(
         store: &EventStore,
         session: &str,
         stage: RetainedReadStage,

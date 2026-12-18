@@ -2,8 +2,6 @@
 
 use std::time::Duration;
 
-use reqwest::StatusCode;
-
 use super::api::acp_replay;
 use super::{test_support, AppState};
 use crate::acp::client::passphrase_session::PassphraseSessionCache;
@@ -176,416 +174,46 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
 }
 
 #[tokio::test]
-async fn retained_replay_preserves_reducer_state_across_pages() {
-    use crate::acp::{
-        approvals::Nonce,
-        elicitations::Elicitation,
-        state::{Event, ToolCall},
-        transcript::TranscriptRowKind,
-    };
-    use axum::{routing::get, Router};
-    let inst = crate::session::Instance::new("retained state", "/tmp");
-    let id = inst.id.clone();
-    let state = test_support::build_test_app_state(vec![inst]);
-    let at = crate::time::Timestamp::from_unix_secs(100).unwrap();
-    let completed = |tool_call_id: &str| Event::ToolCallCompleted {
-        tool_call_id: tool_call_id.into(),
-        is_error: false,
-        content: String::new(),
-        output: Vec::new(),
-        completed_at: at,
-        async_subagent: false,
-    };
-    let events = [
-        Event::AgentMessageChunk {
-            text: "first".into(),
-            message_id: Some("a".into()),
-        },
-        Event::AgentMessageChunk {
-            text: " continuation".into(),
-            message_id: Some("a".into()),
-        },
-        Event::AgentMessageChunk {
-            text: "second".into(),
-            message_id: Some("b".into()),
-        },
-        Event::ToolCallContent {
-            tool_call_id: "output".into(),
-            content: "retained output".into(),
-        },
-        completed("output"),
-        Event::ToolCallStarted {
-            tool_call: ToolCall {
-                id: "question".into(),
-                name: "Ask".into(),
-                kind: "execute".into(),
-                args_preview: "{}".into(),
-                prompt: None,
-                started_at: at,
-                parent_tool_call_id: None,
-                memory_recall: None,
-                diffs: Vec::new(),
-            },
-        },
-        Event::ElicitationRequested {
-            elicitation: Elicitation {
-                nonce: Nonce(uuid::Uuid::new_v4().to_string()),
-                message: "Pick one".into(),
-                title: None,
-                description: None,
-                tool_call_id: Some("question".into()),
-                kind: crate::acp::elicitations::ElicitationKind::Form {
-                    questions: Vec::new(),
-                },
-                requested_at: at,
-                resolved: None,
-            },
-        },
-        completed("question"),
-        Event::ToolCallContent {
-            tool_call_id: "orphan".into(),
-            content: "old orphan output".into(),
-        },
-        Event::ToolCallContent {
-            tool_call_id: "orphan".into(),
-            content: "latest orphan output".into(),
-        },
-    ];
-    for (index, event) in events.iter().enumerate() {
-        state
-            .acp_event_store
-            .record(&id, index as u64 + 1, event)
-            .unwrap();
-    }
-    let app = Router::new()
-        .route("/api/sessions/{id}/acp/replay", get(acp_replay))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = HttpClient::new(endpoint(
-        &format!("http://{}", listener.local_addr().unwrap()),
-        Some("replay-fixture-token"),
-    ))
-    .unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    for size in [1, 2, 8] {
-        let snapshot = client.replay_retained_paged(&id, size).await.unwrap();
-        let rows = snapshot.transcript.rows;
-        assert!(!snapshot.incomplete);
-        let messages: Vec<_> = rows
-            .iter()
-            .filter(|row| row.kind == TranscriptRowKind::Message)
-            .collect();
-        assert_eq!(
-            messages
-                .iter()
-                .map(|row| row.text.as_str())
-                .collect::<Vec<_>>(),
-            ["first", " continuation", "second"]
-        );
-        assert_eq!(messages[0].group_id, messages[1].group_id);
-        assert_ne!(
-            messages[1].group_id, messages[2].group_id,
-            "page size {size}"
-        );
-        let output = rows
-            .iter()
-            .find(|row| row.kind == TranscriptRowKind::ToolComplete)
-            .unwrap();
-        assert_eq!(output.text, "retained output");
-        assert!(!rows
-            .iter()
-            .any(|row| row.tool_call_id.as_deref() == Some("question")));
-        assert_eq!(
-            snapshot
-                .transcript
-                .unfinished_outputs
-                .iter()
-                .map(|output| (output.tool_call_id.as_str(), output.text.as_str()))
-                .collect::<Vec<_>>(),
-            [("orphan", "latest orphan output")]
-        );
-    }
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn retained_endpoint_returns_raw_conflict_for_stale_identity() {
+async fn row_replay_keeps_later_pages_after_retention_gap() {
     use crate::acp::state::Event;
     use axum::{routing::get, Router};
-    let instance = crate::session::Instance::new("stale retained identity", "/tmp");
-    let id = instance.id.clone();
-    let state = test_support::build_test_app_state(vec![instance]);
-    state
-        .acp_event_store
-        .record(&id, 1, &Event::ThinkingStarted)
-        .unwrap();
+
+    let mut inst = crate::session::Instance::new("retained", "/tmp");
+    inst.trashed_at = Some(crate::time::Timestamp::now());
+    let id = inst.id.clone();
+    let state = test_support::build_test_app_state(vec![inst]);
+    for seq in 10..=16 {
+        state
+            .acp_event_store
+            .record(
+                &id,
+                seq,
+                &Event::AgentMessageChunk {
+                    text: format!("retained-{seq}"),
+                    message_id: None,
+                },
+            )
+            .unwrap();
+    }
     let app = Router::new()
         .route("/api/sessions/{id}/acp/replay", get(acp_replay))
-        .with_state(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "http://{}/api/sessions/{id}/acp/replay",
-        listener.local_addr().unwrap()
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let http = reqwest::Client::new();
-    let initial: serde_json::Value = http
-        .get(&url)
-        .query(&[("view", "retained")])
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    state
-        .acp_event_store
-        .record(&id, 2, &Event::ThinkingEnded)
-        .unwrap();
-    let response = http
-        .get(&url)
-        .query(&[
-            ("view", "retained"),
-            (
-                "history_identity",
-                initial["history_identity"].as_str().unwrap(),
-            ),
-        ])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn retained_replay_rejects_content_changes_during_pagination() {
-    use crate::acp::{protocol::ReplayQuery, state::Event};
-    use axum::{
-        extract::{Path, Query, State},
-        routing::get,
-        Router,
-    };
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
-    let inst = crate::session::Instance::new("concurrent retained output", "/tmp");
-    let id = inst.id.clone();
-    let state = test_support::build_test_app_state(vec![inst]);
-    for seq in 1..=3 {
-        state
-            .acp_event_store
-            .record(
-                &id,
-                seq,
-                &Event::AgentMessageChunk {
-                    text: format!("retained-{seq}\n\n"),
-                    message_id: None,
-                },
-            )
-            .unwrap();
-    }
-    let appended = Arc::new(AtomicBool::new(false));
-    let app = Router::new()
-        .route(
-            "/api/sessions/{id}/acp/replay",
-            get({
-                let appended = appended.clone();
-                move |State(state): State<Arc<AppState>>,
-                      Path(id): Path<String>,
-                      Query(q): Query<ReplayQuery>| {
-                    let appended = appended.clone();
-                    async move {
-                        if q.since == 2 && !appended.swap(true, Ordering::SeqCst) {
-                            state
-                                .acp_event_store
-                                .record(
-                                    &id,
-                                    4,
-                                    &Event::AgentMessageChunk {
-                                        text: "retained-4".into(),
-                                        message_id: None,
-                                    },
-                                )
-                                .unwrap();
-                        }
-                        acp_replay(State(state), Path(id), Query(q)).await
-                    }
-                }
-            }),
-        )
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = HttpClient::new(endpoint(
-        &format!("http://{}", listener.local_addr().unwrap()),
-        Some("replay-fixture-token"),
-    ))
-    .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let error = client.replay_retained_paged(&id, 2).await.unwrap_err();
-    assert!(appended.load(Ordering::SeqCst));
-    assert!(matches!(error, HttpError::Server { status, .. } if status == StatusCode::CONFLICT));
-    let next = client.replay_retained_paged(&id, 2).await.unwrap();
-    assert_eq!(next.highest_seq, 4);
-    assert!(next
-        .transcript
-        .rows
-        .iter()
-        .any(|row| row.text.contains("retained-4")));
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn retained_snapshot_tolerates_appends_and_stays_inside_the_first_high_water_mark() {
-    use crate::acp::{protocol::ReplayQuery, state::Event};
-    use axum::{
-        extract::{Path, Query, State},
-        routing::get,
-        Router,
-    };
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
-    let inst = crate::session::Instance::new("append tolerant snapshot", "/tmp");
-    let id = inst.id.clone();
-    let state = test_support::build_test_app_state(vec![inst]);
-    let chunk = |text: String| Event::AgentMessageChunk {
-        text,
-        message_id: None,
-    };
-    for seq in 1..=3 {
-        state
-            .acp_event_store
-            .record(&id, seq, &chunk(format!("retained-{seq}\n\n")))
-            .unwrap();
-    }
-    let appended = Arc::new(AtomicBool::new(false));
-    let app = Router::new()
-        .route(
-            "/api/sessions/{id}/acp/replay",
-            get({
-                let appended = appended.clone();
-                move |State(state): State<Arc<AppState>>,
-                      Path(id): Path<String>,
-                      Query(q): Query<ReplayQuery>| {
-                    let appended = appended.clone();
-                    async move {
-                        if q.since == 2 && !appended.swap(true, Ordering::SeqCst) {
-                            state
-                                .acp_event_store
-                                .record(&id, 4, &chunk("retained-4".into()))
-                                .unwrap();
-                        }
-                        acp_replay(State(state), Path(id), Query(q)).await
-                    }
-                }
-            }),
-        )
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = HttpClient::new(endpoint(
-        &format!("http://{}", listener.local_addr().unwrap()),
-        Some("replay-fixture-token"),
-    ))
-    .unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let snapshot = client
-        .replay_retained_snapshot_since(&id, 0, 2)
-        .await
-        .unwrap();
-    assert!(appended.load(Ordering::SeqCst));
-    assert_eq!(snapshot.highest_seq, 3);
-    assert!(!snapshot.incomplete);
-    let text: String = snapshot
-        .transcript
-        .rows
-        .iter()
-        .map(|row| row.text.as_str())
-        .collect();
-    assert!(text.contains("retained-3"), "{text}");
-    assert!(!text.contains("retained-4"), "{text}");
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn retained_replay_marks_pinned_sequence_gaps() {
-    use crate::acp::{event_store::EventStore, state::Event};
-    use axum::{routing::get, Router};
-    let dir = tempfile::tempdir().unwrap();
-    let store = std::sync::Arc::new(EventStore::open(&dir.path().join("events.db"), 3).unwrap());
-    let inst = crate::session::Instance::new("pinned metadata", "/tmp");
-    let id = inst.id.clone();
-    store
-        .record(
-            &id,
-            1,
-            &Event::AvailableCommandsUpdated {
-                commands: Vec::new(),
-            },
-        )
-        .unwrap();
-    for seq in 2..=20 {
-        store
-            .record(
-                &id,
-                seq,
-                &Event::AgentMessageChunk {
-                    text: format!("message-{seq}"),
-                    message_id: None,
-                },
-            )
-            .unwrap();
-    }
+    let client = HttpClient::new(endpoint(&base, Some("replay-fixture-token"))).unwrap();
+    let (rows, lost) = client.replay_rows_paged(&id, 0, 2).await.unwrap();
+    assert!(lost);
     assert_eq!(
-        store
-            .replay_from(&id, 0)
-            .iter()
-            .map(|(seq, _)| *seq)
-            .collect::<Vec<_>>(),
-        [1, 18, 19, 20]
+        rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+        (10..=16)
+            .map(|seq| format!("retained-{seq}"))
+            .collect::<Vec<_>>()
     );
-    let state = test_support::build_test_app_state_impl_with_event_store(
-        vec![inst],
-        Vec::new(),
-        Vec::new(),
-        None,
-        Some(store),
-        |_| {},
-        std::convert::identity,
-    );
-    let app = Router::new()
-        .route("/api/sessions/{id}/acp/replay", get(acp_replay))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = HttpClient::new(endpoint(
-        &format!("http://{}", listener.local_addr().unwrap()),
-        Some("replay-fixture-token"),
-    ))
-    .unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    for size in [1, 2, 10] {
-        let replay = client.replay_retained_paged(&id, size).await.unwrap();
-        let rows = replay.transcript.rows;
-        assert!(replay.incomplete, "page size {size}");
-        assert_eq!(
-            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
-            ["message-18", "message-19", "message-20"]
-        );
-    }
     server.abort();
     let _ = server.await;
 }
 
-/// Against the real router, a bearer alone is refused on a token-plus-passphrase
-/// daemon, and the fallback login must itself carry the bearer.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_bearer_falls_back_to_a_passphrase_login_on_a_real_router() {

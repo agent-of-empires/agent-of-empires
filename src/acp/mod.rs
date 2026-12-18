@@ -32,6 +32,7 @@ pub mod permissions;
 pub mod protocol;
 pub mod quickstart;
 pub mod resolved_agent;
+pub(crate) mod retained;
 pub mod runner_lifecycle;
 pub mod session_listing;
 pub mod session_paths;
