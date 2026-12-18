@@ -739,7 +739,7 @@ pub(crate) fn probe_owned_pane(
     let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
     command.args([
         "display-message", "-p", "-t", &expected.identity.pane_id,
-        "#{n:socket_path}|#{socket_path}|#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{session_windows}|#{window_panes}|#{window_linked}|#{pane_current_command}|#{pane_start_command}",
+        "#{n:socket_path}|#{socket_path}|#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{session_windows}|#{window_panes}|#{window_linked}|#{window_linked_sessions}|#{pane_current_command}|#{pane_start_command}",
     ]);
     let output = deadline.run(&mut command)?;
     #[cfg(test)]
@@ -766,9 +766,9 @@ pub(crate) fn probe_owned_pane(
         .get(length..)
         .and_then(|rest| rest.strip_prefix('|'))
         .ok_or_else(|| anyhow::anyhow!("malformed tmux socket field"))?;
-    let mut parts = suffix.splitn(10, '|');
-    let fields: [Option<&str>; 10] = std::array::from_fn(|_| parts.next());
-    let [Some(session_id), Some(pane_id), Some(pane_pid), Some(server_pid), Some(dead), Some(windows), Some(panes), Some(linked), Some(command), Some(start_command)] =
+    let mut parts = suffix.splitn(11, '|');
+    let fields: [Option<&str>; 11] = std::array::from_fn(|_| parts.next());
+    let [Some(session_id), Some(pane_id), Some(pane_pid), Some(server_pid), Some(dead), Some(windows), Some(panes), Some(linked), Some(linked_sessions), Some(command), Some(start_command)] =
         fields
     else {
         bail!("malformed tmux pane observation");
@@ -778,7 +778,13 @@ pub(crate) fn probe_owned_pane(
         "1" => true,
         _ => bail!("inconclusive tmux window sharing"),
     };
-    let exclusive = (windows.parse::<u32>()?, panes.parse::<u32>()?) == (1, 1) && !linked;
+    // tmux 3.4 reports a grouped window only in the count, later versions only in the flag.
+    let exclusive = (
+        windows.parse::<u32>()?,
+        panes.parse::<u32>()?,
+        linked_sessions.parse::<u32>()?,
+    ) == (1, 1, 1)
+        && !linked;
     let pid: u32 = server_pid.parse()?;
     let probe = classify_pane_probe(true, dead, &[]);
     anyhow::ensure!(
@@ -842,8 +848,8 @@ pub(crate) fn remove_owned_pane(
         expected.server.pid,
         literal(&expected.server.socket)
     );
-    let exclusive =
-        "#{&&:#{==:#{session_windows},1},#{&&:#{==:#{window_panes},1},#{==:#{window_linked},0}}}";
+    let exclusive = "#{&&:#{&&:#{==:#{session_windows},1},#{==:#{window_panes},1}},\
+                     #{&&:#{==:#{window_linked},0},#{==:#{window_linked_sessions},1}}}";
     let ownership = format!("#{{&&:#{{&&:{session},{pane}}},#{{&&:{process},{server}}}}}");
     let condition = format!("#{{&&:{ownership},{exclusive}}}");
     let target = crate::tmux::Session::tmux_command_string_literal(&identity.session_id);
