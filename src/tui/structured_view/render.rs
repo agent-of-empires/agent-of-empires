@@ -4285,6 +4285,9 @@ mod tests {
             state.transcript.set_rows(bench_edit_rows(edits, big_every));
             let (p50, p99) = time_cache_misses(&state, &theme, 50);
             println!("render cache-miss edits={edits} p50={p50:?} p99={p99:?}");
+            *state.tool_diffs.borrow_mut() = DiffMemo::default();
+            let (cold, _) = time_cache_misses(&state, &theme, 1);
+            println!("render cold-memo edits={edits} took={cold:?}");
         }
 
         let rows = bench_rows(20_000);
