@@ -40,7 +40,8 @@ async function openQueue(page: Page, clearStatus = 204, texts = ["first follow-u
   });
   await openStructuredSession(page, mock);
   const composer = page.locator("[data-session-composer] textarea");
-  await expect(page.getByRole("button", { name: "Clear all" })).toBeVisible();
+  // "Clear all", or "Clear 2 shown" once more rows than the strip shows are queued.
+  await expect(page.getByRole("button", { name: /^Clear / })).toBeVisible();
   return { mock, composer, started, release, cleared, removed };
 }
 
