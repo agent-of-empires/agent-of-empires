@@ -10,29 +10,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::plugin::host::PluginHost;
+use crate::plugin::suggestions::test_support::{register_provider, PROVIDER};
 use crate::session::projects::{self, Project, ProjectScope};
-
-const PROVIDER: &str = "acme.gh";
-
-const MANIFEST: &str = r#"
-id = "acme.gh"
-name = "GitHub"
-version = "1.0.0"
-api_version = 23
-capabilities = ["runtime.worker"]
-
-[runtime]
-kind = "command"
-system = true
-command = ["sleep", "600"]
-
-[suggestions]
-
-[[suggestions.sources]]
-criterion = "assigned"
-label = "Assigned"
-variables = ["number"]
-"#;
 
 struct Fixture {
     app: axum::Router,
@@ -44,31 +23,6 @@ struct Fixture {
     _env: crate::session::test_support::EnvGuard,
     _reload: crate::plugin::ReloadRegistryOnDrop,
     _temp: tempfile::TempDir,
-}
-
-/// Installs and grants the fixture provider in the isolated app dir.
-pub(crate) fn register_provider() -> crate::plugin::ReloadRegistryOnDrop {
-    let dir = crate::plugin::plugins_dir().unwrap().join(PROVIDER);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("aoe-plugin.toml"), MANIFEST).unwrap();
-    crate::session::update_config(|config| {
-        config.plugins.insert(
-            PROVIDER.to_string(),
-            crate::session::PluginConfig {
-                grant: Some(crate::session::CapabilityGrant {
-                    manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(MANIFEST.as_bytes()),
-                    capabilities: vec!["runtime.worker".to_string()],
-                    env_policy: None,
-                    granted_at: crate::time::Timestamp::now(),
-                }),
-                ..crate::session::PluginConfig::default()
-            },
-        );
-    })
-    .unwrap();
-    let reload = crate::plugin::ReloadRegistryOnDrop;
-    crate::plugin::reload_registry();
-    reload
 }
 
 fn fixture() -> Fixture {

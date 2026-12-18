@@ -1382,4 +1382,19 @@ mod tests {
             workspace_repos: repos,
         }
     }
+
+    #[test]
+    fn rows_carry_the_shown_status_instead_of_the_stored_one() {
+        use crate::session::Status;
+        let mut inst = Instance::new("s", "/tmp");
+        inst.source_profile = "live-without-detection-test".into();
+        inst.tool = "my-shell".into();
+        inst.status = Status::Unknown;
+        assert_eq!(
+            SessionRead::from_instance(&inst).status,
+            WireStatus::Running
+        );
+        let rest = crate::server::api::sessions::session_response_from_instance(&inst);
+        assert_eq!(rest.status, Status::Running.wire_str());
+    }
 }

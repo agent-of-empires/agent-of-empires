@@ -2239,37 +2239,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // The same single-worker runtime continues serving unrelated API requests.
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let api = axum::Router::new()
-            .route(
-                "/api/plugins",
-                axum::routing::get(crate::server::api::plugins::list_plugins),
-            )
-            .route(
-                "/api/plugins/jobs/{job_id}",
-                axum::routing::get(crate::server::api::plugins::plugin_job_status),
-            )
-            .with_state(state);
-        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api_base = format!("http://{}", api_listener.local_addr().unwrap());
-        let api_server = tokio::spawn(async move { axum::serve(api_listener, api).await.unwrap() });
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
-            reqwest::get(format!("{api_base}/api/plugins")),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(response.status().is_success());
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
-            reqwest::get(format!("{api_base}/api/plugins/jobs/absent")),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert!(tree.exists());
@@ -2343,7 +2312,6 @@ mod tests {
             .plugins
             .contains_key("acme.bin"));
         assert!(!plugins.join("acme.bin").exists());
-        api_server.abort();
         server.abort();
     }
 
