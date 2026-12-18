@@ -2423,6 +2423,9 @@ pub struct SessionsEnvelope {
     /// Each profile's Group paths in the Custom order of its Group headers.
     #[serde(default)]
     pub group_order: std::collections::BTreeMap<String, Vec<String>>,
+    /// Each profile's hidden Groups with no hidden Group above them, empty ones included.
+    #[serde(default)]
+    pub hidden_groups: std::collections::BTreeMap<String, Vec<String>>,
     /// Trashed rows in the whole snapshot, whatever the scope filtered out.
     #[serde(default)]
     pub trashed_count: usize,

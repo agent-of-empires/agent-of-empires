@@ -2613,10 +2613,11 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     crate::session::Storage::new_unwatched("default")
         .unwrap()
         .update(|_instances, groups| {
-            groups.push(aoe_daemon_client::Group::new(
-                "seeded-group",
-                "seeded-group",
-            ));
+            for path in ["seeded-group", "seeded-group/inner"] {
+                let mut group = aoe_daemon_client::Group::new(path, path);
+                group.hidden_at = Some(crate::time::Timestamp::now());
+                groups.push(group);
+            }
             Ok(())
         })
         .unwrap();
@@ -2700,6 +2701,7 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     assert_eq!(envelope["workspace_ordering"], json!([]), "{envelope}");
     assert_eq!(envelope["repository_order"], json!([]), "{envelope}");
     assert_eq!(envelope["group_order"], json!({}), "{envelope}");
+    assert_eq!(envelope["hidden_groups"], json!({}), "{envelope}");
     assert_eq!(envelope["trashed_count"], json!(0), "{envelope}");
 
     let (_, unconfined) = rpc(&app, Some(TOKEN), tools_call(9, "list_sessions", json!({}))).await;
@@ -2722,7 +2724,12 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
             .as_object()
             .is_some_and(|profiles| profiles
                 .values()
-                .any(|groups| groups == &json!(["seeded-group"]))),
+                .any(|groups| groups == &json!(["seeded-group", "seeded-group/inner"]))),
+        "{unconfined}"
+    );
+    assert_eq!(
+        unconfined["hidden_groups"],
+        json!({"default": ["seeded-group"]}),
         "{unconfined}"
     );
 

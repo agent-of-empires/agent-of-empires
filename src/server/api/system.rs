@@ -2200,8 +2200,6 @@ pub struct GroupInfo {
     /// Sessions directly in this group, not in its children.
     pub session_count: usize,
     pub archived: bool,
-    /// Hidden by its own mark, not by a group above it.
-    pub hidden: bool,
 }
 
 #[derive(Deserialize)]
@@ -2264,7 +2262,6 @@ fn group_infos(session_groups: &[String], stored: &[crate::session::Group]) -> V
         .map(|g| GroupInfo {
             session_count: counts.get(g.path.as_str()).copied().unwrap_or_default(),
             archived: g.is_archived(),
-            hidden: g.hidden_at.is_some(),
             path: g.path,
         })
         .collect();
@@ -3471,26 +3468,6 @@ pub async fn set_agent_default_model(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A hidden group with no session left is listed with its mark, so it can be unhidden.
-    #[test]
-    fn groups_say_which_ones_are_hidden_by_their_own_mark() {
-        let mut hidden = crate::session::Group::new("old", "old");
-        hidden.hidden_at = Some(crate::time::Timestamp::now());
-        let listed: Vec<_> = group_infos(&["work".into(), "old/child".into()], &[hidden])
-            .into_iter()
-            .map(|group| (group.path, group.session_count, group.hidden))
-            .collect();
-        let expected = [
-            ("old", 0, true),
-            ("old/child", 1, false),
-            ("work", 1, false),
-        ];
-        assert_eq!(
-            listed,
-            expected.map(|(path, n, hidden)| (path.to_owned(), n, hidden))
-        );
-    }
 
     #[test]
     fn remote_bundles_lose_local_only_settings() {
