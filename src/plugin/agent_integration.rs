@@ -1409,7 +1409,7 @@ pub fn replies_configured(instance: &Instance) -> bool {
 /// another program, which feeds nothing.
 pub fn transcript_provided(instance: &Instance) -> bool {
     transcript_provider(instance).is_some_and(|agent| {
-        agent.has_capability(super::session_api::CAP_SESSION_TRANSCRIPT_PROVIDE)
+        agent.has_capability(super::session_rpc::CAP_SESSION_TRANSCRIPT_PROVIDE)
     })
 }
 
