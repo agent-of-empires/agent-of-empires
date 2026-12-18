@@ -1530,7 +1530,7 @@ fn seed_content_roles(
                     mount.preserve_files.iter().map(String::as_str).collect()
                 };
                 let directories: Vec<&str> = mount.copy_dirs.iter().map(String::as_str).collect();
-                sync_agent_config(
+                let published = sync_agent_config(
                     source,
                     destination,
                     &files,
@@ -1553,6 +1553,7 @@ fn seed_content_roles(
                     home,
                     workspace,
                     &boundary,
+                    &published,
                 )?;
                 if stopped {
                     seed::carry_sandbox_state(
@@ -1759,7 +1760,7 @@ fn seed_sandbox_dir_from(
         seed::retry_source_change(|| {
             let boundary =
                 NativeStateBoundary::new(&host_dir, mount, home, session_config, &sandbox_dir)?;
-            sync_agent_config(
+            let published = sync_agent_config(
                 &host_dir,
                 &sandbox_dir,
                 &mount
@@ -1794,6 +1795,7 @@ fn seed_sandbox_dir_from(
                 home,
                 workspace,
                 &boundary,
+                &published,
             )?;
             boundary.validate_source()?;
             Ok(())
@@ -4868,6 +4870,7 @@ mod tests {
             preserved,
             &boundary,
         )
+        .map(drop)
     }
     fn certify_fixture_content(path: &Path, role: &str) -> Result<()> {
         fs::create_dir_all(path)?;
