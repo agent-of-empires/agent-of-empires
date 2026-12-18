@@ -596,7 +596,7 @@ mod tests {
         )))
         .unwrap();
         let _path = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
-        let (mut master, slave) = super::super::terminal_output::tests::private_terminal();
+        let (mut master, slave) = crate::process::test_pty::private_terminal();
         let _control = slave.try_clone().unwrap();
         let executor = Executor::start(move |file, timeout, cancel| {
             let (_guard, _) =
@@ -717,7 +717,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn oversized_export_reaches_desktop_read_only_without_any_osc_output() {
-        use crate::tui::terminal_output::{install_test_output, tests::private_terminal};
+        use crate::process::test_pty::private_terminal;
+        use crate::tui::terminal_output::install_test_output;
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("bin");

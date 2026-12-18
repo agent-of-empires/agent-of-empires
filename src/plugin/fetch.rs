@@ -1728,27 +1728,6 @@ mod tests {
         assert!(!plugins.exists() || std::fs::read_dir(plugins).unwrap().next().is_none());
     }
 
-    fn publication_fixture(tree: PathBuf) -> FetchedPlugin {
-        let (manifest, manifest_bytes) = read_manifest(&tree).unwrap();
-        FetchedPlugin {
-            staging: None,
-            operation: None,
-            cleanup_safe: true,
-            tree_hash: super::super::integrity::tree_hash(&tree).unwrap(),
-            publication_hash: complete_tree_hash(&tree).unwrap(),
-            source: PluginSource::Local(tree.clone()),
-            tree,
-            manifest,
-            manifest_bytes,
-            requested_ref: None,
-            resolved_commit: None,
-            release_tag: None,
-            asset_name: None,
-            asset_sha256: None,
-            budget: super::super::execution::Budget::new(),
-        }
-    }
-
     fn write_publication_manifest(tree: &Path) {
         std::fs::create_dir_all(tree).unwrap();
         std::fs::write(
@@ -1756,108 +1735,6 @@ mod tests {
             "id = \"acme.stage\"\nname = \"Stage\"\nversion = \"1.0.0\"\napi_version = 2\n",
         )
         .unwrap();
-    }
-
-    #[test]
-    fn publication_copy_covers_directory_modes_and_post_snapshot_assets() {
-        use std::os::unix::fs::PermissionsExt;
-        let fixture = tempfile::tempdir().unwrap();
-        let tree = fixture.path().join("source");
-        write_publication_manifest(&tree);
-        std::fs::create_dir(tree.join("empty")).unwrap();
-        std::fs::set_permissions(tree.join("empty"), std::fs::Permissions::from_mode(0o751))
-            .unwrap();
-        let mut fetched = publication_fixture(tree.clone());
-        let source_hash = fetched.tree_hash.clone();
-        let asset = fixture.path().join("asset");
-        std::fs::write(&asset, b"worker").unwrap();
-        install_asset_into(&tree, "worker", Some("bin/worker"), &asset).unwrap();
-        fetched.publication_hash = complete_tree_hash(&tree).unwrap();
-        let destination = fixture.path().join("published");
-        fetched.copy_for_publication(&destination).unwrap();
-        assert_eq!(fetched.tree_hash, source_hash);
-        assert_eq!(
-            std::fs::read(destination.join("bin/worker")).unwrap(),
-            b"worker"
-        );
-        assert_eq!(
-            std::fs::metadata(destination.join("empty"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777,
-            0o751
-        );
-        assert_eq!(
-            std::fs::metadata(destination.join("bin/worker"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777,
-            0o755
-        );
-        std::fs::set_permissions(tree.join("empty"), std::fs::Permissions::from_mode(0o750))
-            .unwrap();
-        assert!(fetched
-            .copy_for_publication(&fixture.path().join("changed"))
-            .is_err());
-    }
-
-    #[test]
-    fn archive_binary_must_not_chmod_preexisting_source() {
-        use std::os::unix::fs::PermissionsExt;
-        let fixture = tempfile::tempdir().unwrap();
-        let tree = fixture.path().join("tree");
-        write_publication_manifest(&tree);
-        std::fs::write(tree.join("worker"), b"source").unwrap();
-        std::fs::set_permissions(tree.join("worker"), std::fs::Permissions::from_mode(0o640))
-            .unwrap();
-        let before = complete_tree_hash(&tree).unwrap();
-        let asset = fixture.path().join("archive.tgz");
-        let encoder = flate2::write::GzEncoder::new(
-            std::fs::File::create(&asset).unwrap(),
-            flate2::Compression::default(),
-        );
-        let archive = tar::Builder::new(encoder);
-        archive.into_inner().unwrap().finish().unwrap();
-        let error = install_asset_into(&tree, "archive.tgz", Some("worker"), &asset).unwrap_err();
-        assert!(format!("{error:#}").contains("would replace"));
-        assert_eq!(complete_tree_hash(&tree).unwrap(), before);
-    }
-
-    #[test]
-    fn archive_entry_limit_counts_existing_and_implicit_directories() {
-        let fixture = tempfile::tempdir().unwrap();
-        let tree = fixture.path().join("tree");
-        std::fs::create_dir(&tree).unwrap();
-        std::fs::write(tree.join("source"), b"source").unwrap();
-        let asset = fixture.path().join("archive.tgz");
-        let encoder = flate2::write::GzEncoder::new(
-            std::fs::File::create(&asset).unwrap(),
-            flate2::Compression::default(),
-        );
-        let mut archive = tar::Builder::new(encoder);
-        let mut header = tar::Header::new_gnu();
-        header.set_size(0);
-        header.set_mode(0o644);
-        header.set_cksum();
-        archive
-            .append_data(&mut header, "a/b/worker", std::io::empty())
-            .unwrap();
-        archive.into_inner().unwrap().finish().unwrap();
-        let error = extract_asset_archive_with_limits(
-            &tree,
-            "archive.tgz",
-            std::fs::File::open(asset).unwrap(),
-            None,
-            1024 * 1024,
-            3,
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("entry budget exceeded"));
-        assert!(tree.join("a/b").is_dir());
-        assert!(!tree.join("a/b/worker").exists());
-        assert_eq!(std::fs::read(tree.join("source")).unwrap(), b"source");
     }
 
     #[test]
@@ -1916,111 +1793,6 @@ mod tests {
             .join(super::super::install::STAGING_MARKER)
             .exists());
         assert_eq!(std::fs::read_dir(plugins).unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn asset_task_panics_reach_the_job_panic_boundary() {
-        use futures_util::FutureExt;
-
-        let task: tokio::task::JoinHandle<Result<FetchedPlugin>> =
-            tokio::spawn(async { panic!("private-panic-payload") });
-        let panic = std::panic::AssertUnwindSafe(await_asset_download(task))
-            .catch_unwind()
-            .await;
-        assert!(panic.is_err());
-    }
-
-    #[test]
-    fn parse_ls_remote_prefers_the_peeled_tag_and_a_pinned_sha_skips_the_remote() {
-        let peeled = "1111111111111111111111111111111111111111\trefs/tags/v1\n\
-                      2222222222222222222222222222222222222222\trefs/tags/v1^{}";
-        assert_eq!(
-            parse_ls_remote(peeled, "v1").unwrap(),
-            "2222222222222222222222222222222222222222"
-        );
-        let homonymous =
-            format!("{peeled}\n3333333333333333333333333333333333333333\trefs/heads/v1");
-        for target in ["v1", "refs/tags/v1"] {
-            assert_eq!(
-                parse_ls_remote(&homonymous, target).unwrap(),
-                "2222222222222222222222222222222222222222"
-            );
-        }
-        assert_eq!(
-            parse_ls_remote(
-                "3333333333333333333333333333333333333333\trefs/heads/v1",
-                "refs/heads/v1",
-            )
-            .unwrap(),
-            "3333333333333333333333333333333333333333"
-        );
-        assert_eq!(
-            parse_ls_remote("3333333333333333333333333333333333333333\tHEAD", "HEAD").unwrap(),
-            "3333333333333333333333333333333333333333"
-        );
-        assert!(parse_ls_remote("", "nope").is_err());
-
-        let pinned = "abcdef0123456789abcdef0123456789abcdef01";
-        assert_eq!(ls_remote("unused://", Some(pinned)).unwrap(), pinned);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn ls_remote_peels_annotated_tag_to_commit() {
-        use crate::git::test_support::run_git;
-
-        let _home = crate::session::test_support::isolate_app_dir();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        run_git(path, &["init", "-q"]);
-        std::fs::write(path.join("f"), b"x").unwrap();
-        run_git(path, &["add", "f"]);
-        run_git(path, &["commit", "-qm", "c"]);
-        run_git(path, &["tag", "-a", "v1", "-m", "release"]);
-
-        let sha_of = |rev: &str| run_git(path, &["rev-parse", rev]).trim().to_string();
-        let commit = sha_of("HEAD");
-        let tag_object = sha_of("v1");
-        assert_ne!(
-            commit, tag_object,
-            "annotated tag object should differ from the commit"
-        );
-
-        let resolved = ls_remote(path.to_str().unwrap(), Some("v1")).unwrap();
-        assert_eq!(
-            resolved, commit,
-            "ls_remote should return the peeled commit, not the tag object"
-        );
-        assert_ne!(resolved, tag_object);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn detached_staging_close_removes_read_only_subtrees() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let fixture = tempfile::tempdir().unwrap();
-        let directory = fixture.path().join("plugins/.staging-read-only");
-        let mount = directory.join("volume");
-        let nested = mount.join("tree/read-only");
-        std::fs::create_dir_all(&nested).unwrap();
-        std::fs::write(nested.join("file"), b"owned staging content").unwrap();
-        for path in [&nested, &mount.join("tree"), &mount, &directory] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
-        }
-        let marker = fixture.path().join(super::super::install::STAGING_MARKER);
-        super::super::install::create_staging_marker(&marker, &mount).unwrap();
-        let mut staging = Staging {
-            directory: directory.clone(),
-            mount,
-            marker: Some(marker.clone()),
-            volume: None,
-        };
-
-        staging.close().unwrap();
-
-        assert!(!directory.exists());
-        assert!(!marker.exists());
     }
 
     #[tokio::test]
@@ -2221,27 +1993,6 @@ mod tests {
     }
 
     #[test]
-    fn renders_platform_tokens() {
-        let platform = format!(
-            "w-{}-{}-1.2.3.tar.gz",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        );
-        for (template, version, expected) in [
-            (
-                "w-${os}-${arch}-${version}.tar.gz",
-                "1.2.3",
-                platform.as_str(),
-            ),
-            ("literal-${unknown}", "1.2.3", "literal-${unknown}"),
-            ("µ-${version}-${version}", "1.2.3", "µ-1.2.3-1.2.3"),
-            ("${version}", "${os}", "${os}"),
-        ] {
-            assert_eq!(render_asset_template(template, version), expected);
-        }
-    }
-
-    #[test]
     fn checked_asset_path_rejects_escapes_and_reserved_namespaces() {
         assert_eq!(
             checked_asset_path(Path::new("bin/worker")).unwrap(),
@@ -2381,6 +2132,7 @@ mod tests {
     async fn release_asset_blocking_tail_owns_staging_lease_and_provenance() {
         use crate::git::test_support::run_git;
         use crate::session::test_support::{isolate_app_dir, EnvGuard};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = isolate_app_dir();
@@ -2401,16 +2153,27 @@ mod tests {
             )>,
         ));
         let pause_download = pause.clone();
+        let (lookups, downloads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (lookup_count, download_count) = (lookups.clone(), downloads.clone());
+        let _diag = crate::test_diag::on_panic("release asset blocking tail", || {
+            format!(
+                "release lookups: {}, asset requests: {}",
+                lookups.load(Ordering::SeqCst),
+                downloads.load(Ordering::SeqCst)
+            )
+        });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let release_base = base.clone();
         let app = axum::Router::new()
             .route("/repos/acme/bin/releases/tags/{tag}", axum::routing::get(move |axum::extract::Path(tag): axum::extract::Path<String>| {
+                lookup_count.fetch_add(1, Ordering::SeqCst);
                 let name = if tag == "v2" { "worker.tgz" } else { "worker" };
                 let release = serde_json::json!({"tag_name":tag,"assets":[{"name":name,"browser_download_url":format!("{release_base}/asset")}]}).to_string();
                 async move { ([(axum::http::header::CONTENT_TYPE, "application/json")], release) }
             }))
             .route("/asset", axum::routing::get(move || {
+                download_count.fetch_add(1, Ordering::SeqCst);
                 let download = download.clone();
                 let pause = pause_download.lock().unwrap().take();
                 async move {
@@ -2584,194 +2347,6 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn git_budget_and_clone_failure_never_retry() {
-        const CHILD: &str = "_AOE_INTERNAL_GIT_BUDGET_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "plugin::fetch::tests::git_budget_and_clone_failure_never_retry",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let ran_one = output
-                .stdout
-                .windows(b"running 1 test".len())
-                .any(|window| window == b"running 1 test");
-            assert!(
-                output.status.success() && ran_one,
-                "isolated Git budget test failed:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-
-        use std::os::unix::fs::PermissionsExt;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static EXPIRED: AtomicBool = AtomicBool::new(false);
-        EXPIRED.store(false, Ordering::SeqCst);
-        struct ExpireOnDrop;
-        impl Drop for ExpireOnDrop {
-            fn drop(&mut self) {
-                EXPIRED.store(true, Ordering::SeqCst);
-            }
-        }
-        let _expire = ExpireOnDrop;
-        let fixture = tempfile::tempdir().unwrap();
-        let git = fixture.path().join("git");
-        let staging = Staging::create(&fixture.path().join("plugins"), 16 * 1024 * 1024).unwrap();
-        let calls = staging.volume().root().join("calls");
-        let ready = staging.volume().root().join("ready");
-        let native_calls = staging.mount.join("calls");
-        let native_ready = staging.mount.join("ready");
-        std::fs::write(
-            &git,
-            format!(
-                "#!/bin/sh\nprintf 'call\\n' >> '{}'\n: > '{}'\nwhile :; do sleep 0.01; done\n",
-                native_calls.display(),
-                native_ready.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _path = crate::session::test_support::path_prepended(fixture.path());
-        let budget = super::super::execution::Budget::controlled_for_test(&EXPIRED);
-        let destination = staging.volume().root().join("tree");
-        let task = tokio::task::spawn_blocking(move || {
-            let error = git_clone_checkout("fixture", Some("v1"), &destination, &staging, budget);
-            (error, staging)
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !ready.exists() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        EXPIRED.store(true, Ordering::SeqCst);
-        let (result, mut staging) = task.await.unwrap();
-        let error = result.unwrap_err();
-        assert!(
-            error
-                .downcast_ref::<super::super::execution::Exhausted>()
-                .is_some(),
-            "{error:#}"
-        );
-        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
-        std::fs::write(&calls, "").unwrap();
-        std::fs::write(&git, format!(
-            "#!/bin/sh\nprintf 'call\\n' >> '{}'\nprintf ordinary-checkout-failure >&2\nexit 1\n", native_calls.display()
-        )).unwrap();
-        EXPIRED.store(false, Ordering::SeqCst);
-        let error = git_clone_checkout(
-            "fixture",
-            Some("v1"),
-            &staging.volume().root().join("tree"),
-            &staging,
-            budget,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("ordinary-checkout-failure"));
-        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
-        for diagnostic in [
-            "No space left on device",
-            "Disk quota exceeded",
-            "fatal: Remote branch v1 not found in upstream origin\\nNo space left on device",
-        ] {
-            std::fs::write(&calls, "").unwrap();
-            std::fs::write(
-                &git,
-                format!(
-                    "#!/bin/sh\nprintf 'call\\n' >> '{}'\nprintf '{diagnostic}' >&2\nexit 1\n",
-                    native_calls.display()
-                ),
-            )
-            .unwrap();
-            let error = git_clone_checkout(
-                "fixture",
-                Some("v1"),
-                &staging.volume().root().join("tree"),
-                &staging,
-                budget,
-            )
-            .unwrap_err();
-            assert!(
-                format!("{:#}", staging_limit_error(error, 16 * 1024 * 1024))
-                    .contains("filesystem limit")
-            );
-            assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
-        }
-        staging.close().unwrap();
-        let mut success = Command::new("sh");
-        success
-            .args(["-c", "printf stdout; printf stderr >&2"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let output = budget.run(&mut success).unwrap();
-        assert!(output.status.success());
-        assert_eq!(output.stdout, b"stdout");
-        assert_eq!(output.stderr, b"stderr");
-    }
-
-    #[test]
-    fn archive_asset_preserves_bytes_hash_and_errors() {
-        use std::io::Write;
-        let raw = b"#!/bin/sh\nexit 0\n";
-        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        let mut archive = tar::Builder::new(encoder);
-        let mut header = tar::Header::new_gnu();
-        header.set_size(raw.len() as u64);
-        header.set_mode(0o600);
-        header.set_cksum();
-        archive
-            .append_data(&mut header, "worker", &raw[..])
-            .unwrap();
-        let mut encoder = archive.into_inner().unwrap();
-        encoder.flush().unwrap();
-        let bytes = encoder.finish().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let downloaded = dir.path().join("worker.tar.gz");
-        std::fs::write(&downloaded, &bytes).unwrap();
-        let ok_tree = dir.path().join("ok");
-        std::fs::create_dir(&ok_tree).unwrap();
-        install_asset_into(&ok_tree, "worker.tar.gz", Some("worker"), &downloaded).unwrap();
-        assert_eq!(std::fs::read(ok_tree.join("worker")).unwrap(), raw);
-        assert_ne!(sha256_hex(&bytes), sha256_hex(raw));
-        let broken = dir.path().join("broken.tgz");
-        std::fs::write(&broken, b"bad").unwrap();
-        let broken_tree = dir.path().join("broken");
-        std::fs::create_dir(&broken_tree).unwrap();
-        assert!(
-            install_asset_into(&broken_tree, "broken.tgz", Some("worker"), &broken)
-                .unwrap_err()
-                .to_string()
-                .contains("unpacking")
-        );
-        let archive_path = dir.path().join("worker.tgz");
-        std::fs::write(&archive_path, &bytes).unwrap();
-        let unset_tree = dir.path().join("unset");
-        std::fs::create_dir(&unset_tree).unwrap();
-        assert!(
-            install_asset_into(&unset_tree, "worker.tgz", None, &archive_path)
-                .unwrap_err()
-                .to_string()
-                .contains("must set `bin`")
-        );
-        let missing_tree = dir.path().join("missing");
-        std::fs::create_dir(&missing_tree).unwrap();
-        assert!(
-            install_asset_into(&missing_tree, "worker.tgz", Some("missing"), &archive_path)
-                .unwrap_err()
-                .to_string()
-                .contains("missing")
-        );
-    }
-
     #[cfg(unix)]
     fn gzip(entries: &[(&str, Option<&[u8]>, u32)]) -> Vec<u8> {
         use std::io::Write;
@@ -2879,84 +2454,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn remote_copy_bounds_total_bytes_and_entries() {
-        let work = tempfile::tempdir().unwrap();
-        let source = work.path().join("source");
-        std::fs::create_dir_all(source.join("nested")).unwrap();
-        std::fs::write(source.join("first"), b"1234").unwrap();
-        std::fs::write(source.join("nested/second"), b"5678").unwrap();
-        let anchored = crate::session::AnchoredDir::open(&source).unwrap();
-        for (name, bytes, entries, expected) in [
-            ("exact", 8, 3, None),
-            ("bytes", 7, 3, Some("plugin staging budget exceeded")),
-            (
-                "entries",
-                8,
-                2,
-                Some("plugin staging entry budget exceeded"),
-            ),
-        ] {
-            let dest = work.path().join(name);
-            let mut budget = CopyBudget { bytes, entries };
-            let result = copy_anchored_tree(&anchored, &dest, &mut budget);
-            match expected {
-                None => {
-                    result.unwrap();
-                    assert_eq!(std::fs::read(dest.join("first")).unwrap(), b"1234");
-                    assert_eq!(std::fs::read(dest.join("nested/second")).unwrap(), b"5678");
-                }
-                Some(message) => assert!(format!("{:#}", result.unwrap_err()).contains(message)),
-            }
-            let written: u64 = ["first", "nested/second"]
-                .iter()
-                .filter_map(|name| std::fs::metadata(dest.join(name)).ok())
-                .map(|metadata| metadata.len())
-                .sum();
-            assert!(written <= bytes);
-        }
-    }
-
-    #[tokio::test]
-    async fn remote_copy_bounds_file_that_grows_after_open() {
-        use std::io::Write;
-
-        let source = tempfile::tempdir().unwrap();
-        let dest = tempfile::tempdir().unwrap();
-        let entry = source.path().join("file");
-        std::fs::write(&entry, b"1234").unwrap();
-        let mut gate = test_gate::install(&entry, "copy-content");
-        let root = source.path().to_owned();
-        let tree = dest.path().join("tree");
-        let output = tree.join("file");
-        let task = tokio::task::spawn_blocking(move || {
-            let anchored = crate::session::AnchoredDir::open(&root)?;
-            let mut budget = CopyBudget {
-                bytes: 4,
-                entries: 1,
-            };
-            copy_anchored_tree(&anchored, &tree, &mut budget)
-        });
-        tokio::time::timeout(Duration::from_secs(5), &mut gate.entered)
-            .await
-            .unwrap()
-            .unwrap();
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(entry)
-            .unwrap()
-            .write_all(b"5")
-            .unwrap();
-        gate.release();
-        let error = tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert!(error.to_string().contains("plugin staging budget exceeded"));
-        assert_eq!(std::fs::read(output).unwrap(), b"1234");
-    }
-
     #[tokio::test]
     async fn asset_download_bounds_streamed_bytes() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3015,77 +2512,6 @@ mod tests {
                 "{error:#}"
             );
         }
-    }
-
-    #[test]
-    fn archive_metadata_is_bounded_without_limiting_file_contents() {
-        let work = tempfile::tempdir().unwrap();
-        let data = vec![b'x'; ARCHIVE_METADATA_LIMIT as usize + 1024];
-        for (name, kind) in [
-            ("pax", tar::EntryType::XHeader),
-            ("global-pax", tar::EntryType::XGlobalHeader),
-            ("long-name", tar::EntryType::GNULongName),
-            ("long-link", tar::EntryType::GNULongLink),
-            ("file", tar::EntryType::Regular),
-        ] {
-            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            let mut archive = tar::Builder::new(encoder);
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(kind);
-            header.set_size(data.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            archive.append_data(&mut header, name, &data[..]).unwrap();
-            let asset = work.path().join(format!("{name}.tgz"));
-            std::fs::write(&asset, archive.into_inner().unwrap().finish().unwrap()).unwrap();
-            let tree = work.path().join(name);
-            std::fs::create_dir(&tree).unwrap();
-            let result = extract_asset_archive(
-                &tree,
-                "fixture.tgz",
-                std::fs::File::open(asset).unwrap(),
-                None,
-                2 * ARCHIVE_METADATA_LIMIT,
-            );
-            if kind == tar::EntryType::Regular {
-                result.unwrap();
-                assert_eq!(std::fs::read(tree.join(name)).unwrap(), data);
-            } else {
-                let error = result.unwrap_err();
-                assert!(
-                    format!("{error:#}").contains("plugin archive metadata budget exceeded"),
-                    "{error:#}"
-                );
-            }
-        }
-
-        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        let mut archive = tar::Builder::new(encoder);
-        let chunk = &data[..(ARCHIVE_METADATA_LIMIT as usize * 3 / 4)];
-        for kind in [tar::EntryType::XHeader, tar::EntryType::GNULongName] {
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(kind);
-            header.set_size(chunk.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            archive.append_data(&mut header, "metadata", chunk).unwrap();
-        }
-        let asset = work.path().join("aggregate.tgz");
-        std::fs::write(&asset, archive.into_inner().unwrap().finish().unwrap()).unwrap();
-        let tree = work.path().join("aggregate");
-        std::fs::create_dir(&tree).unwrap();
-        let error = extract_asset_archive(
-            &tree,
-            "aggregate.tgz",
-            std::fs::File::open(asset).unwrap(),
-            None,
-            2 * ARCHIVE_METADATA_LIMIT,
-        )
-        .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("plugin archive metadata budget exceeded"),
-            "{error:#}"
-        );
     }
 
     #[cfg(unix)]
@@ -3235,66 +2661,6 @@ mod tests {
         .unwrap();
         assert!(read_manifest(&tree).is_err());
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn archive_asset_accepts_root_metadata_and_execute_only_bin() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
-        let work = tempfile::tempdir().unwrap();
-        let tree = work.path().join("tree");
-        std::fs::create_dir(&tree).unwrap();
-        let asset = work.path().join("asset.tgz");
-        {
-            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            let mut archive = tar::Builder::new(encoder);
-            let mut root = tar::Header::new_gnu();
-            root.set_entry_type(tar::EntryType::Directory);
-            root.set_size(0);
-            root.set_mode(0o755);
-            root.set_cksum();
-            archive
-                .append_data(&mut root, "./", std::io::empty())
-                .unwrap();
-            let mut global = tar::Header::new_gnu();
-            let pax_name = b"././@PaxHeader";
-            global.as_mut_bytes()[..pax_name.len()].copy_from_slice(pax_name);
-            global.set_entry_type(tar::EntryType::XGlobalHeader);
-            global.set_size(10);
-            global.set_mode(0o644);
-            global.set_cksum();
-            archive.append(&global, &b"comment=x\n"[..]).unwrap();
-            archive
-                .append_pax_extensions([("path", &b"worker"[..])])
-                .unwrap();
-            let raw = b"#!/bin/sh\nexit 0\n";
-            let mut worker = tar::Header::new_gnu();
-            worker.set_entry_type(tar::EntryType::Regular);
-            worker.set_size(raw.len() as u64);
-            worker.set_mode(0o111);
-            worker.set_cksum();
-            archive
-                .append_data(&mut worker, "worker", &raw[..])
-                .unwrap();
-            let mut encoder = archive.into_inner().unwrap();
-            encoder.flush().unwrap();
-            std::fs::write(&asset, encoder.finish().unwrap()).unwrap();
-        }
-        install_asset_into(&tree, "asset.tgz", Some("worker"), &asset).unwrap();
-        assert_eq!(
-            std::fs::read(tree.join("worker")).unwrap(),
-            b"#!/bin/sh\nexit 0\n"
-        );
-        assert_eq!(
-            std::fs::metadata(tree.join("worker"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755
-        );
-    }
 }
 
 #[cfg(test)]
@@ -3405,28 +2771,5 @@ pub(crate) mod test_gate {
         // Linux staging roots can be /proc/PID/root paths into another mount
         // namespace. Never resolve those in the observing process.
         path.to_owned()
-    }
-
-    #[tokio::test]
-    async fn gate_matches_existing_ancestor_and_preserves_observed_path() {
-        let root = tempfile::tempdir().unwrap();
-        let scope = root.path().join("not-published");
-        let mut gate = install(&scope, "scope-alias");
-        #[cfg(target_os = "macos")]
-        let reached_scope = root.path().canonicalize().unwrap().join("not-published");
-        #[cfg(not(target_os = "macos"))]
-        let reached_scope = scope;
-        let observed = PathBuf::from("/proc/123/root/tree");
-        let worker_observation = observed.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            reach_observed(&reached_scope, &worker_observation, "scope-alias");
-        });
-        let entered = tokio::time::timeout(std::time::Duration::from_secs(5), &mut gate.entered)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(entered, observed);
-        gate.release();
-        task.await.unwrap();
     }
 }

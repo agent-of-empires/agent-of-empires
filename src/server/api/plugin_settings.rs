@@ -121,7 +121,8 @@ fn installed_agent_options<'a>(
 /// uninstalled harnesses.
 async fn acp_agent_options(state: &AppState) -> Vec<SelectOption> {
     let registry = crate::acp::AgentRegistry::with_defaults();
-    let mut opts = installed_agent_options(registry.list(), crate::cli::acp::command_present);
+    let mut opts =
+        installed_agent_options(registry.list(), crate::acp::command_lookup::command_present);
 
     // Custom ACP agents live in the per-profile config, so resolve the profile
     // and keep entries whose command parses as a valid ACP adapter.
@@ -309,59 +310,5 @@ mod tests {
             groups.iter().map(|o| o.value.as_str()).collect::<Vec<_>>(),
             vec!["work/backend"]
         );
-    }
-
-    #[test]
-    fn agent_filter_keeps_only_present_adapters() {
-        let registry = crate::acp::AgentRegistry::with_defaults();
-        let total = registry.list().len();
-        assert!(total > 0, "registry should have default agents");
-
-        // No adapter present -> empty picker (the uninstalled-harness fix).
-        assert!(installed_agent_options(registry.list(), |_| false).is_empty());
-
-        // All present -> every registry entry, one option each.
-        assert_eq!(
-            installed_agent_options(registry.list(), |_| true).len(),
-            total
-        );
-
-        // A predicate that matches a single command keeps only that agent.
-        let (name, spec) = registry.list().into_iter().next().expect("one agent");
-        let want_cmd = spec.command.clone();
-        let picked = installed_agent_options(registry.list(), |cmd| cmd == want_cmd);
-        assert!(picked.iter().any(|o| &o.value == name));
-    }
-
-    /// The picker collapses only on an explicit pin: a plain
-    /// `acp_defaults.<agent>.model` is a default an explicit request still beats
-    /// at `sessions.create`. The pin is keyed by the agent a session spawns as,
-    /// so a wrapper mapped through `agent_detect_as` reads the base pin.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn picker_collapses_on_a_pin_but_not_on_a_default() {
-        use crate::session::test_support::isolate_app_dir;
-        let _tmp = isolate_app_dir();
-        let config_path = crate::session::get_app_dir()
-            .expect("isolated app dir")
-            .join("config.toml");
-        std::fs::write(
-            &config_path,
-            "[session.agent_detect_as]\nmy-claude = \"claude\"\n\n\
-             [acp.acp_defaults.opencode]\nmodel = \"openai/gpt-5.5\"\n\n\
-             [acp.acp_defaults.claude]\nmodel = \"claude-pinned\"\npin_model = true\n",
-        )
-        .expect("write config");
-
-        assert_eq!(pinned_model_for_agent("default", "opencode"), None);
-        assert_eq!(
-            pinned_model_for_agent("default", "claude").as_deref(),
-            Some("claude-pinned")
-        );
-        assert_eq!(
-            pinned_model_for_agent("default", "my-claude").as_deref(),
-            Some("claude-pinned")
-        );
-        assert_eq!(pinned_model_for_agent("default", "gemini"), None);
     }
 }

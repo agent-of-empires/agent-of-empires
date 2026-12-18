@@ -1,9 +1,8 @@
 use super::*;
+use crate::process::test_pty::{drain_terminal, private_terminal, read_terminal_until};
 use crate::tui::terminal_output::{
     install_test_output,
-    tests::{
-        block_terminal, drain_terminal, private_terminal, read_terminal_until, resume_terminal,
-    },
+    tests::{block_terminal, resume_terminal},
 };
 use std::fs::File;
 

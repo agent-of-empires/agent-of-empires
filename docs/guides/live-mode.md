@@ -8,17 +8,24 @@ Live mode is a "feels attached" alternative to a full tmux attach: the home view
 
 Control chords reach the agent: `Ctrl+C` interrupts it rather than quitting AoE, and the banner flashes a brief reminder on each press. To quit AoE, leave live mode first.
 
-Live send works for the Terminal and Tool views too, not just the agent pane: whichever pane is on screen is what your keystrokes reach. Turning on **Live-send when switching view** (Interaction settings, off by default) starts the relay as soon as you switch views.
+Live send works for the Terminal and Tool views too, not just the agent pane: whichever pane is on screen is what your keystrokes reach. Turning on **Live-send when switching view** (Defaults settings, off by default) starts the relay as soon as you switch views.
 
 A structured session has no agent pane to relay into, so its live form is the native structured view: `Tab` opens that view instead of relaying keystrokes, and so does `Enter` when live mode is your default. Its Terminal and Tool views are still relayed, since those panes are real tmux targets. A single click only selects such a row while Structured view is on screen, where there is no pane to relay into; every other row or view starts the relay as usual.
 
 If another window takes live control of the session, from the Web dashboard or another TUI, AoE leaves live mode and the shortcut bar names who took it, followed by the key that takes it back (`Tab`, or `Enter` when live mode is your default). A structured session's agent pane has no live mode, so there the line names no key. With the shortcut bar hidden, a one-time status flash says the same.
+
+If a shell replaces the agent in its pane, AoE leaves live mode within a few seconds, so what you type until then still reaches that shell. It does not notice a shell inside a container, or one that replaced the agent before live mode had seen it running.
 
 A foreground pane preparation may wait behind that session's accepted access
 stamp or unread clearing. It is submitted once after the write is acknowledged
 and current canonical state is applied. Changing context or authority cancels
 the continuation. Other pending lifecycle changes still refuse preparation;
 failed or unknown writes are not retried.
+
+If an agent reports a request error but is still running, Live Send can reopen
+that same agent without restarting it. The status bar shows **Pinned**:
+the preview and input stay on that one pane, even in a split window.
+Agent clipboard writes are not forwarded until you leave pinned Live Send.
 
 Mouse input is forwarded when the pane on screen is a full-screen app that asked for it, so clicks, drags, and the wheel reach tools like lazygit and yazi, and an agent that tracks the pointer receives hover motion. Hold `Shift` to bypass forwarding and use AoE's own selection and copy.
 
@@ -75,7 +82,7 @@ a pending arm from the old connection.
 
 ## Configuration
 
-Both chords are editable under Settings (Interaction) and in `config.toml`:
+Both chords are editable under Settings > Global > Defaults and in `config.toml`:
 
 ```toml
 [session]

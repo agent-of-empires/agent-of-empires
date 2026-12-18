@@ -1,7 +1,8 @@
 use super::*;
+use crate::process::test_pty::{drain_terminal, private_terminal};
 use crate::tui::terminal_output::{
     install_test_output,
-    tests::{block_terminal, drain_terminal, private_terminal, resume_terminal, TerminalDrainer},
+    tests::{block_terminal, resume_terminal, TerminalDrainer},
 };
 use std::io::Seek;
 

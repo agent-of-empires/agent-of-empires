@@ -230,7 +230,7 @@ coverage:
         # "don't drop below where main is today", which is the right
         # behavior while the baseline climbs from the foundation
         # baseline (~16%) toward the 90% goal across follow-ups
-        # #1217-#1224. The hard 90% target is enforced on `patch` below.
+        # #1217-#1224. `patch` below only informs.
         target: auto
         threshold: 1%
         base: auto
@@ -239,12 +239,10 @@ coverage:
         only_pulls: false
     patch:
       default:
-        # New / changed code on a PR must hit 75% coverage. The eventual
-        # end-state is 90% (tracked in #1225, the threshold-enforcement
-        # follow-up), but the foundation PR adds tiny TSX deltas alongside
-        # large test infrastructure, where a single unhit line can tank a
-        # short-patch ratio. 75% leaves room for one missed line on small
-        # patches while still requiring that most new code be covered.
+        # Shows how much of the new and changed code has a test, and never fails:
+        # "no test needed" is a valid answer (AGENTS.md, "When a test is worth
+        # having"). The project status above still catches a large drop.
+        informational: true
         target: 75%
         threshold: 1%
         base: auto

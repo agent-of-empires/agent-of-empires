@@ -1196,7 +1196,59 @@ pub struct TranscriptPrefixState {
     steering: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptGrouping {
+    open_message_group: Option<String>,
+    last_message_id: Option<String>,
+    turn_has_message_text: bool,
+    open_thought_group: Option<String>,
+    last_thought_id: Option<String>,
+    thought_start_pending: bool,
+    turn_active: bool,
+    turn_has_output: bool,
+    steering: bool,
+}
+
+impl TranscriptGrouping {
+    pub(super) fn with_steering(steering: bool) -> Self {
+        Self {
+            steering,
+            ..Self::default()
+        }
+    }
+}
+
 impl Core<Memory> {
+    pub(super) fn grouping(&self) -> TranscriptGrouping {
+        TranscriptGrouping {
+            open_message_group: self.open_message_group.clone(),
+            last_message_id: self.last_message_id.clone(),
+            turn_has_message_text: self.turn_has_message_text,
+            open_thought_group: self.open_thought_group.clone(),
+            last_thought_id: self.last_thought_id.clone(),
+            thought_start_pending: self.thought_start_pending,
+            turn_active: self.turn_active,
+            turn_has_output: self.turn_has_output,
+            steering: self.steering,
+        }
+    }
+
+    pub(super) fn from_grouping(grouping: TranscriptGrouping, last_seq: u64) -> Self {
+        Self {
+            open_message_group: grouping.open_message_group,
+            last_message_id: grouping.last_message_id,
+            turn_has_message_text: grouping.turn_has_message_text,
+            open_thought_group: grouping.open_thought_group,
+            last_thought_id: grouping.last_thought_id,
+            thought_start_pending: grouping.thought_start_pending,
+            turn_active: grouping.turn_active,
+            turn_has_output: grouping.turn_has_output,
+            steering: grouping.steering,
+            last_seq,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn prefix_state(&self) -> TranscriptPrefixState {
         TranscriptPrefixState {
             last_seq: self.last_seq,

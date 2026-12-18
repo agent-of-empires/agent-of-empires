@@ -227,6 +227,3 @@ fn verify(
 fn cancelled() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "retained read cancelled")
 }
-
-#[cfg(test)]
-mod tests;

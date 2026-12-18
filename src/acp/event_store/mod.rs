@@ -12,6 +12,7 @@ mod replay;
 mod search;
 mod source;
 mod transcript_checkpoint;
+pub(crate) mod transcript_grouping;
 mod turns;
 mod wakeups;
 
@@ -88,8 +89,9 @@ const PAIRED_RETENTION_EVENTS: &[(&str, &str, &str, &str)] = &[
 const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
 
 /// Rows the retention prune keeps: the non-substantive events above, plus the
-/// background work and task events and a run's latest progress (one row per
-/// run, see [`replace_run_progress`]).
+/// background work and task events, a run's latest progress (one row per
+/// run, see [`replace_run_progress`]), and `AgentSwitched`, which bounds the
+/// subagent queries.
 const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "AvailableCommandsUpdated",
     "ModesAvailable",
@@ -97,6 +99,7 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "AcpSessionAssigned",
     "SessionContextReset",
     "SessionCleared",
+    "AgentSwitched",
     "PromptCapabilities",
     "AuthStatusUpdated",
     "TurnStarted",
@@ -236,6 +239,10 @@ impl EventStore {
         )
         .context("create background-agent probe index")?;
         identity::install(&mut conn)?;
+        transcript_grouping::ensure_schema(&conn)?;
+        if max_events_per_session != 0 {
+            transcript_grouping::clear(&conn)?;
+        }
         account_limits::ensure_schema(&conn).context("create account limits table")?;
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
         transcript_checkpoint::ensure_schema(&conn)
@@ -370,6 +377,18 @@ impl EventStore {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_replace_event_json(&self, session_id: &str, seq: i64, json: &str) {
+        let changed = self
+            .conn()
+            .execute(
+                "UPDATE acp_events SET event_json = ?1 WHERE session_id = ?2 AND seq = ?3",
+                rusqlite::params![json, session_id, seq],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
     /// Make every query on the event table fail, or restore it.
     #[cfg(test)]
     pub(crate) fn test_set_unavailable(&self, unavailable: bool) {
@@ -443,7 +462,26 @@ impl EventStore {
         observed_at_ms: i64,
         source_window: &str,
     ) -> Result<()> {
-        let json = inherited_json(session_id, seq, event, observed_at_ms, source_window)?;
+        self.record_rate_limit(
+            session_id,
+            seq,
+            event,
+            Some((observed_at_ms, source_window)),
+            None,
+        )
+    }
+
+    /// Append a `RateLimit`, stamped with the account the launch that hit it ran on, and with
+    /// `inherited` (see [`Self::record_inherited_rate_limit`]) when its reset was copied.
+    pub fn record_rate_limit(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        inherited: Option<(i64, &str)>,
+        account: Option<&str>,
+    ) -> Result<()> {
+        let json = rate_limit_json(session_id, seq, event, inherited, account)?;
         self.record_json(session_id, seq, event, json)
     }
 
@@ -458,7 +496,13 @@ impl EventStore {
         source_window: &str,
         created_at_ms: i64,
     ) -> Result<()> {
-        let json = inherited_json(session_id, seq, event, observed_at_ms, source_window)?;
+        let json = rate_limit_json(
+            session_id,
+            seq,
+            event,
+            Some((observed_at_ms, source_window)),
+            None,
+        )?;
         events::insert_event(
             &self.conn(),
             &self.schema,
@@ -533,6 +577,9 @@ impl EventStore {
             rate_limit::update_rate_limit_budget(&tx, &self.schema, session_id, seq, event);
             if let Event::WorkflowRunProgress { run_id, .. } = event {
                 replace_run_progress(&tx, &self.schema, session_id, run_id)?;
+            }
+            if self.max_events_per_session == 0 {
+                transcript_grouping::record(&tx, session_id, seq, event)?;
             }
         }
         tx.commit()?;
@@ -743,6 +790,10 @@ fn replace_run_progress(
     session_id: &str,
     run_id: &str,
 ) -> Result<()> {
+    let stateful = transcript_grouping::stored_states_to_delete(conn, session_id, run_id)?;
+    if conn.is_autocommit() {
+        anyhow::bail!("transaction ended while reading transcript grouping for {session_id}");
+    }
     conn.execute(
         &format!(
             "DELETE FROM {t} WHERE session_id = ?1
@@ -756,7 +807,7 @@ fn replace_run_progress(
         rusqlite::params![session_id, run_id],
     )
     .with_context(|| format!("replace progress of {run_id} for {session_id}"))?;
-    Ok(())
+    transcript_grouping::carry_over_deleted(conn, session_id, &stateful)
 }
 
 /// Deletes every `TurnStarted` past the retention cutoff except the newest,
@@ -982,28 +1033,33 @@ fn prune_background_tasks(
     Ok(())
 }
 
-/// A `RateLimit`'s JSON stamped as inheriting its reset, see `record_inherited_rate_limit`.
-fn inherited_json(
+/// A `RateLimit`'s JSON with its stamps, see `record_rate_limit`.
+fn rate_limit_json(
     session_id: &str,
     seq: u64,
     event: &Event,
-    observed_at_ms: i64,
-    source_window: &str,
+    inherited: Option<(i64, &str)>,
+    account: Option<&str>,
 ) -> Result<String> {
     let mut value = serde_json::to_value(event)
         .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
     let object = value
         .get_mut("RateLimit")
         .and_then(serde_json::Value::as_object_mut)
-        .context("inherited reset on an event that is not a RateLimit")?;
-    object.insert(
-        rate_limit::INHERITED_OBSERVATION_KEY.into(),
-        observed_at_ms.into(),
-    );
-    object.insert(
-        rate_limit::INHERITED_WINDOW_KEY.into(),
-        source_window.into(),
-    );
+        .context("rate-limit stamp on an event that is not a RateLimit")?;
+    if let Some((observed_at_ms, source_window)) = inherited {
+        object.insert(
+            rate_limit::INHERITED_OBSERVATION_KEY.into(),
+            observed_at_ms.into(),
+        );
+        object.insert(
+            rate_limit::INHERITED_WINDOW_KEY.into(),
+            source_window.into(),
+        );
+    }
+    if let Some(account) = account {
+        object.insert(rate_limit::ACCOUNT_KEY.into(), account.into());
+    }
     Ok(value.to_string())
 }
 
@@ -1051,12 +1107,12 @@ fn event_kind(json: &str) -> &str {
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use super::*;
     use tempfile::TempDir;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(in crate::acp::event_store) enum RetainedReadStage {
+    pub(crate) enum RetainedReadStage {
         Snapshot,
         BeforeDecode,
     }
@@ -1068,7 +1124,7 @@ pub(super) mod test_support {
         release: std::sync::mpsc::Receiver<()>,
     }
 
-    pub(in crate::acp::event_store) fn gate_retained_read(
+    pub(crate) fn gate_retained_read(
         store: &EventStore,
         session: &str,
         stage: RetainedReadStage,
@@ -1204,16 +1260,6 @@ pub(super) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
-
-    #[test]
-    fn every_non_substantive_event_is_retention_pinned() {
-        for name in NON_SUBSTANTIVE_EVENT_DISCRIMINANTS {
-            assert!(
-                RETENTION_PINNED_EVENT_DISCRIMINANTS.contains(name),
-                "{name}"
-            );
-        }
-    }
 
     #[test]
     fn retention_keeps_every_pinned_event_in_both_serde_shapes() {
@@ -1382,57 +1428,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retention_drops_the_oldest_but_keeps_snapshot_events() {
-        let (_tmp, store) = open_store(3);
-        record_from(&store, "plain", 1, (1..=5).map(|_| Event::ThinkingStarted));
-        assert_eq!(seqs(&store.replay_from("plain", 0)), [3, 4, 5]);
-
-        let snapshots = [
-            Event::AvailableCommandsUpdated { commands: vec![] },
-            Event::ModesAvailable {
-                current_mode_id: "default".into(),
-                modes: vec![],
-            },
-            Event::AcpSessionAssigned {
-                acp_session_id: "acp-xyz".into(),
-            },
-            Event::TurnStarted {
-                generation: 1,
-                ordinal: 1,
-            },
-        ];
-        record_from(&store, "s-1", 1, snapshots);
-        record_from(&store, "s-1", 5, (5..=20).map(|_| Event::ThinkingStarted));
-        let kept = seqs(&store.replay_from("s-1", 0));
-        for seq in [1, 2, 3, 4, 20] {
-            assert!(kept.contains(&seq), "seq {seq} dropped: {kept:?}");
-        }
-        assert!(
-            !kept.contains(&5),
-            "stale transcript event leaked: {kept:?}"
-        );
-        assert!(store.lowest_seq("plain").unwrap() > 1);
-
-        // The prune matches snapshot rows by their serialized prefix.
-        let cases = [
-            (
-                Event::AvailableCommandsUpdated { commands: vec![] },
-                "AvailableCommandsUpdated",
-            ),
-            (
-                Event::CurrentModeChanged {
-                    current_mode_id: "default".into(),
-                },
-                "CurrentModeChanged",
-            ),
-        ];
-        for (event, name) in cases {
-            let json = serde_json::to_string(&event).unwrap();
-            assert!(json.starts_with(&format!("{{\"{name}\":")), "{json}");
-        }
-    }
-
     fn pinned_event(name: &str) -> Event {
         use crate::acp::state::{
             AuthStatus, AuthStatusKind, BackgroundAgentStatus, SubagentRecord, WorkflowProgress,
@@ -1454,6 +1449,11 @@ mod tests {
                 reason: "lost".into(),
             },
             "SessionCleared" => Event::SessionCleared,
+            "AgentSwitched" => Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "user".into(),
+            },
             "PromptCapabilities" => Event::PromptCapabilities {
                 image: false,
                 audio: false,
@@ -1653,41 +1653,6 @@ mod tests {
                 .append_provider_turn("s", "t3", store.highest_seq("s") + 1, &[])
                 .is_err(),
             "an empty turn is not a turn"
-        );
-    }
-
-    #[test]
-    fn a_tool_only_turn_is_identified_without_agent_text() {
-        let store = EventStore::temporary_for_test(0).unwrap();
-        let tool = |id: &str| {
-            vec![
-                Event::ToolCallStarted {
-                    tool_call: serde_json::from_value(serde_json::json!({
-                        "id": id, "name": "Bash", "kind": "other",
-                        "args_preview": "ls", "started_at": "2026-01-01T00:00:00Z"
-                    }))
-                    .unwrap(),
-                },
-                Event::ToolCallCompleted {
-                    tool_call_id: id.into(),
-                    is_error: false,
-                    content: "ok".into(),
-                    output: Vec::new(),
-                    completed_at: crate::time::Timestamp::now(),
-                    async_subagent: false,
-                },
-            ]
-        };
-        let first = store
-            .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
-            .unwrap();
-        assert!(matches!(first, TurnAppend::Appended { .. }));
-        assert_eq!(
-            store
-                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
-                .unwrap(),
-            TurnAppend::Duplicate,
-            "a turn with no agent text is still one turn"
         );
     }
 

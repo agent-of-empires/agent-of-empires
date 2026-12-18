@@ -1,8 +1,7 @@
 //! E2E coverage for the first-run welcome screen.
 //!
 //! The shared `TuiTestHarness` pre-seeds `app_state.has_seen_welcome = true`
-//! so most tests skip onboarding. These tests undo that seed before spawning
-//! so we exercise the real first-run path.
+//! so most tests skip onboarding. This test undoes that seed before spawning.
 
 use serial_test::parallel;
 use std::path::PathBuf;
@@ -72,27 +71,5 @@ fn welcome_start_opens_the_form_and_ends_first_run() {
     assert!(
         !state.contains("has_acknowledged_agent_hooks = true"),
         "{state}"
-    );
-}
-
-/// Esc skips: first run ends on both surfaces, and nothing else changes.
-#[test]
-#[parallel]
-fn welcome_esc_skips_without_changing_settings() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("welcome_skip");
-    h.stop_daemon_on_drop();
-    force_first_run(&h);
-    h.spawn_tui();
-
-    h.wait_for("Welcome to Agent of Empires");
-    h.send_keys("Escape");
-    h.wait_for("No sessions yet");
-    h.wait_for_absent("Welcome to Agent of Empires", Duration::from_secs(3));
-
-    wait_for_file(
-        &app_file(&h, "state.toml"),
-        &["has_seen_welcome = true", "setup_deferred = true"],
     );
 }

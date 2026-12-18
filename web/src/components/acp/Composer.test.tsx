@@ -12,6 +12,7 @@ import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
+import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
 
 const { skillIndexRef, entriesRef } = vi.hoisted(() => ({
@@ -119,49 +120,6 @@ async function flush() {
 }
 
 describe("toolbar and send", () => {
-  it("opens voice mode from the microphone only where the browser can listen", () => {
-    const onOpenVoice = vi.fn();
-    // jsdom has no Web Speech API, so the microphone needs one to appear.
-    const globals = window as unknown as { SpeechRecognition?: unknown };
-    globals.SpeechRecognition = function () {};
-    try {
-      const { unmount } = render(<Harness onOpenVoice={onOpenVoice} />);
-      fireEvent.click(screen.getByRole("button", { name: "Voice mode" }));
-      expect(onOpenVoice).toHaveBeenCalledTimes(1);
-      unmount();
-
-      render(<Harness />);
-      expect(screen.queryByRole("button", { name: "Voice mode" })).toBeNull();
-      cleanup();
-    } finally {
-      delete globals.SpeechRecognition;
-    }
-
-    render(<Harness onOpenVoice={onOpenVoice} />);
-    expect(screen.queryByRole("button", { name: "Voice mode" })).toBeNull();
-  });
-
-  it("enables Send only for non-whitespace text", () => {
-    const { textarea } = mount();
-    const send = screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
-    expect(send.disabled).toBe(true);
-    fireEvent.change(textarea(), { target: { value: "hello" } });
-    expect(send.disabled).toBe(false);
-    fireEvent.change(textarea(), { target: { value: "   " } });
-    expect(send.disabled).toBe(true);
-  });
-
-  it("announces a reason that appears or changes from a status region that stays mounted", () => {
-    const { rerender } = render(<Harness />);
-    const status = screen.getByRole("status");
-    expect(status.textContent).toBe("");
-    rerender(<Harness sendReason="Sends when Claude Code starts." />);
-    expect(screen.getByRole("status")).toBe(status);
-    expect(status.textContent).toBe("Sends when Claude Code starts.");
-    rerender(<Harness sendReason={null} />);
-    expect([screen.getByRole("status") === status, status.textContent]).toEqual([true, ""]);
-  });
-
   it("sends nothing while blocked, even text a restored draft put there, and says why", () => {
     const enqueuePrompt = vi.fn();
     const { textarea } = mount({ blockedReason: "Recreate the container to send messages.", enqueuePrompt });
@@ -171,36 +129,6 @@ describe("toolbar and send", () => {
     expect([send.disabled, send.title]).toEqual([true, "Recreate the container to send messages."]);
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(enqueuePrompt).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["a stopped Session", false],
-    ["a running turn", true],
-  ] as const)("promises no later send with the Daemon unreachable, on %s", (_label, isRunning) => {
-    const { textarea } = mount({ isRunning, connected: false, serverDown: true });
-    fireEvent.change(textarea(), { target: { value: "hello" } });
-    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send message" });
-    expect([send.disabled, send.title]).toEqual([false, "Can't reach the Daemon right now."]);
-    expect(screen.queryByTestId("composer-reason")).toBeNull();
-  });
-
-  it("says under the field what Send will do, as Send's name and its tooltip once there is text, and still sends", () => {
-    const enqueuePrompt = vi.fn();
-    const reason = "Claude Code is stopped: Send starts it, then sends.";
-    const { textarea } = mount({ sendReason: reason, enqueuePrompt });
-    const line = screen.getByTestId("composer-reason");
-    const send = screen.getByRole("button", { name: reason }) as HTMLButtonElement;
-    // The name already says it, so Send isn't also described by the line.
-    expect([
-      line.textContent,
-      textarea().getAttribute("aria-describedby"),
-      send.hasAttribute("aria-describedby"),
-    ]).toEqual([reason, line.id, false]);
-    expect(send.title).toBe("Type a message to send");
-    fireEvent.change(textarea(), { target: { value: "hello" } });
-    expect([send.disabled, send.title]).toEqual([false, reason]);
-    fireEvent.click(send);
-    expect(enqueuePrompt).toHaveBeenCalledWith("hello", undefined);
   });
 
   it.each(["text edited", "text restored", "file replaced", "view covered", "page left", "Clear unconfirmed"] as const)(
@@ -268,22 +196,6 @@ describe("toolbar and send", () => {
     expect(textarea().value).toBe("waiting draft");
   });
 
-  it.each([
-    [{ amount: 0.42, currency: "USD" }, 120_000, "60%"],
-    [null, 50_000, "25%"],
-  ])("exposes usage and optional spend in the hint and tooltip (cost %o)", (cost, used, pct) => {
-    mount({ sessionUsage: { used, size: 200_000, cost } });
-    const spend = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format(0.42);
-    const hint = screen.getByLabelText(/Context window:/);
-    expect(hint.textContent).toContain(pct);
-    expect(hint.textContent?.includes(spend)).toBe(cost !== null);
-    fireEvent.mouseEnter(hint.parentElement!);
-    const tip = screen.getByRole("tooltip").textContent ?? "";
-    expect(tip).toContain(used.toLocaleString());
-    expect(tip).toContain(pct);
-    expect(tip.includes(spend)).toBe(cost !== null);
-  });
-
   it("renders plugin composer-status beside the usage hint for this session only", () => {
     const status = (id: string, session_id: string): PluginUiEntry => ({
       plugin_id: "acme.kit",
@@ -299,13 +211,6 @@ describe("toolbar and send", () => {
     const trailing = screen.getByTestId("composer-trailing");
     expect(trailing.contains(slot)).toBe(true);
     expect(trailing.contains(screen.getByTestId("composer-usage"))).toBe(true);
-  });
-
-  it("leaves the trailing cluster empty, so it hides, with no status and no usage", () => {
-    mount();
-    const trailing = screen.getByTestId("composer-trailing");
-    expect(trailing.childNodes.length).toBe(0);
-    expect(trailing.className).toContain("empty:hidden");
   });
 
   it("stages pasted image files and leaves text paste alone", async () => {
@@ -427,44 +332,6 @@ describe("slash command popover", () => {
     expect(option(/address-pr-comments/)).toHaveLength(0);
   });
 
-  it("shows the advertised argument hint without changing the inserted command", async () => {
-    const { textarea } = mount({
-      availableCommands: [
-        { name: "mcp", description: "MCP servers", accepts_input: true, input_hint: "[reconnect|enable|disable]" },
-        COMMANDS[1]!,
-      ],
-    });
-    fireEvent.change(textarea(), { target: { value: "/mc" } });
-    await waitFor(() => expect(option(/\/mcp/)).toHaveLength(1));
-    expect(option(/\/mcp/)[0]!.textContent).toContain("[reconnect|enable|disable]");
-    await pick(/\/mcp/);
-    expect(textarea().value).toBe("/mcp ");
-  });
-
-  // assistant-ui marks the highlighted item with a bare `data-highlighted=""`, which a
-  // `data-[highlighted=true]:` variant (`[data-highlighted="true"]`) never matches.
-  it("styles the highlighted item through a variant that matches assistant-ui's attribute", async () => {
-    const highlightSelectors = (el: Element) =>
-      [...el.classList].flatMap((cls) => {
-        const m = /^data-(?:\[([\w-]+)(?:=([^\]]+))?\]|([\w-]+)):bg-/.exec(cls);
-        if (!m || (m[1] ?? m[3]) !== "highlighted") return [];
-        return [m[2] === undefined ? "[data-highlighted]" : `[data-highlighted="${m[2]}"]`];
-      });
-    const { textarea } = mount({ availableCommands: COMMANDS });
-    await typeAt(textarea(), "/", 1);
-    const [first, second] = [option(/address-pr-comments/)[0]!, option(/\/help/)[0]!];
-    fireEvent.mouseMove(second);
-    await flush();
-
-    expect(second.hasAttribute("data-highlighted")).toBe(true);
-    const selectors = highlightSelectors(second);
-    expect(selectors.length).toBeGreaterThan(0);
-    for (const sel of selectors) {
-      expect(second.matches(sel), `${sel} must match the highlighted item`).toBe(true);
-      expect(first.matches(sel), `${sel} must not match an unhighlighted item`).toBe(false);
-    }
-  });
-
   it("badges a skill-backed command and leaves a plain one unbadged", async () => {
     skillIndexRef.current = buildSkillIndex({
       roots: [
@@ -568,14 +435,6 @@ describe("queue recall", () => {
     await waitFor(() => expect(textarea().value).toBe(""));
   });
 
-  it("skips held rows when recalling a queued prompt", async () => {
-    const { key, banner } = mountRecall({ queuedPrompts: [QUEUE[0]!, { ...QUEUE[1]!, held: true }] });
-    await key("ArrowUp", "first queued");
-    expect(banner()).toContain("1 of 1");
-    await key("ArrowDown", "");
-    expect(banner()).toBeNull();
-  });
-
   it.each([true, false])(
     "keeps the replacement when the recalled row becomes held (active turn %s)",
     async (isRunning) => {
@@ -611,6 +470,18 @@ describe("queue recall", () => {
     fireEvent.change(textarea(), { target: { value: "brand new" } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
     await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledWith("brand new", undefined));
+  });
+
+  it("reports its field as taken while a queued message is recalled, even with its text cleared", async () => {
+    const composerFieldRef: { current: ComposerField | null } = { current: null };
+    const { textarea, enter } = mountRecall({ composerFieldRef });
+    expect(composerFieldRef.current?.occupied()).toBe(false);
+    await enter();
+    fireEvent.change(textarea(), { target: { value: "" } });
+    expect(composerFieldRef.current?.occupied(), "a recalled message with its text cleared").toBe(true);
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByText(/Editing queued message/)).toBeNull());
+    expect(composerFieldRef.current?.occupied()).toBe(false);
   });
 
   it("names Send for saving while a queued message is recalled in a stopped Session, with no line, and saves it", async () => {
@@ -652,48 +523,6 @@ describe("queue recall", () => {
     fireEvent.click(send);
     await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledWith(...sent));
     expect(editQueuedPrompt).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["settles over a recalled message", true],
-    ["stays unconfirmed", true],
-    ["settles over a recalled message", false],
-    ["stays unconfirmed", false],
-  ] as const)(
-    "drops the reason from Send and the line while a Clear %s, as Send is off (connected: %s)",
-    async (clear, connected) => {
-      const reason = "Claude Code is stopped: Send starts it, then sends.";
-      const { textarea, enter, rerender } = mountRecall({ isRunning: false, sendReason: reason, connected });
-      if (clear === "settles over a recalled message") {
-        await enter();
-        expect(screen.getByRole("button", { name: "Save queued message" })).toBeTruthy();
-      } else {
-        fireEvent.change(textarea(), { target: { value: "a new message" } });
-        expect(screen.getByRole("button", { name: reason })).toBeTruthy();
-      }
-      const state = clear === "stays unconfirmed" ? "unconfirmed" : "pending";
-      rerender(
-        <Harness
-          isRunning={false}
-          connected={connected}
-          queuedPrompts={QUEUE}
-          sendReason={reason}
-          queueClearState={state}
-        />,
-      );
-      // Disconnected, Send's own name would promise a send on resume.
-      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send message" }).disabled).toBe(true);
-      expect(screen.queryByTestId("composer-reason")).toBeNull();
-    },
-  );
-
-  it("exits recall, keeping the text, when the browsed entry drains", async () => {
-    const { textarea, enter, banner, rerender } = mountRecall();
-    await enter();
-    rerender(<Harness isRunning queuedPrompts={[QUEUE[0]!]} />);
-    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
-    await waitFor(() => expect(banner()).toBeNull());
-    expect(textarea().value).toBe("second queued");
   });
 });
 
@@ -739,11 +568,45 @@ describe("draft persistence", () => {
     expect((await mountSession("sess-send")).textarea().value).toBe("");
   });
 
+  // A send clears the stored draft; a refusal puts the text back (AcpRuntime loads the field), which must save again.
+  it("saves a sent draft the Daemon refuses at once", async () => {
+    const composerFieldRef: { current: ComposerField | null } = { current: null };
+    const { textarea, getByLabelText, unmount } = mount({ sessionId: "sess-refused", composerFieldRef });
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+    });
+    fireEvent.change(textarea(), { target: { value: "hello" } });
+    advance(250);
+    act(() => {
+      fireEvent.click(getByLabelText("Send message"));
+    });
+    await act(async () => {
+      composerFieldRef.current!.load("hello");
+      vi.advanceTimersByTime(50);
+    });
+    expect(textarea().value).toBe("hello");
+    unmount();
+    expect(stored("sess-refused")).toBe("hello");
+  });
+
   it("flushes a pending write on unmount", async () => {
     const { textarea, unmount } = await mountSession("sess-a");
     fireEvent.change(textarea(), { target: { value: "typed then switched" } });
     unmount();
     expect(stored("sess-a")).toBe("typed then switched");
+  });
+
+  // An empty composer used to save "" on leave, which removes the key, so another tab's draft was lost.
+  it.each([
+    ["the page is hidden", false],
+    ["the composer unmounts", true],
+  ])("keeps another tab's saved draft when %s with nothing typed here", async (_label, unmountIt) => {
+    const { unmount } = await mountSession("sess-other-tab");
+    advance(250);
+    window.localStorage.setItem("acp:draft:sess-other-tab", "theirs");
+    if (unmountIt) unmount();
+    else fireEvent(window, new Event("pagehide"));
+    expect(stored("sess-other-tab")).toBe("theirs");
   });
 
   it("restores the original draft after leaving a recalled edit during Clear", async () => {

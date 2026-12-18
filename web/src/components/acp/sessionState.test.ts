@@ -8,6 +8,7 @@ const ready: SessionStateInput = {
   containerGone: null,
   readOnly: false,
   serverDown: false,
+  offline: false,
   waitingFor: null,
   workerStarting: false,
   workerDown: false,
@@ -17,12 +18,14 @@ const ADAPTER = "Update the agent plugin or aoe to send.";
 const GONE = "Recreate the container to send messages.";
 const READ_ONLY = "This Daemon is read-only, so messages can't be sent.";
 const STOPPED = "Claude Code is stopped: Send starts it, then sends.";
+const DAEMON_DOWN =
+  "Can't reach the Daemon right now. If a message doesn't go through, it will be marked in the transcript.";
 const blocking = (text: string) => ({ text, blocking: true });
 const delayed = (text: string) => ({ text, blocking: false });
 
 describe("sessionState", () => {
   it("picks one card and the line under the composer from one precedence, so they never disagree", () => {
-    const rows: Array<[string, Partial<SessionStateInput>, SessionState]> = [
+    const rows: Array<[string, Partial<SessionStateInput>, Pick<SessionState, "card" | "reason">]> = [
       ["ready", {}, { card: null, reason: null }],
       ["adapter refused", { incompatible: ADAPTER }, { card: "adapter", reason: blocking(ADAPTER) }],
       [
@@ -67,9 +70,14 @@ describe("sessionState", () => {
         { card: null, reason: delayed(STOPPED) },
       ],
       [
-        "stopped while the Daemon is unreachable: the card, but no delayed send is promised",
+        "stopped while the Daemon is unreachable: the card, and the line says a failed message is marked",
         { serverDown: true, workerDown: true, stopped: true },
-        { card: "stopped", reason: null },
+        { card: "stopped", reason: delayed(DAEMON_DOWN) },
+      ],
+      [
+        "Daemon unreachable while a start is under way: its line outranks Starting",
+        { serverDown: true, workerStarting: true },
+        { card: null, reason: delayed(DAEMON_DOWN) },
       ],
       [
         "Daemon unreachable: read-only still shows",
@@ -82,8 +90,38 @@ describe("sessionState", () => {
         { card: "container-gone", reason: blocking(GONE) },
       ],
     ];
-    expect(rows.map(([name, input]) => [name, sessionState({ ...ready, ...input })])).toEqual(
+    expect(rows.map(([name, input]) => [name, sessionState({ ...ready, ...input })])).toMatchObject(
       rows.map(([name, , want]) => [name, want]),
     );
+  });
+
+  // Each row names the cards that apply at once; the expected column is the one a reorder of the cards changes.
+  it("shows the lost-connection card in its place among the others", () => {
+    const states: Record<string, Partial<SessionStateInput>> = {
+      adapter: { incompatible: ADAPTER },
+      "container-gone": { containerGone: GONE },
+      starting: { workerStarting: true },
+      stopped: { workerDown: true, stopped: true },
+    };
+    const rows: Array<[string[], SessionState["card"]]> = [
+      [[], "offline"],
+      [["adapter"], "adapter"],
+      [["container-gone"], "container-gone"],
+      [["stopped"], "offline"],
+      [["starting"], "offline"],
+      [["starting", "stopped"], "offline"],
+    ];
+    const stateOf = (names: string[]) =>
+      sessionState({ ...ready, offline: true, ...Object.assign({}, ...names.map((n) => states[n])) });
+    expect(rows.map(([names]) => [names.join("+"), stateOf(names).card])).toEqual(
+      rows.map(([names, want]) => [names.join("+"), want]),
+    );
+    // Lost connection adds no line of its own: a send still goes over HTTP.
+    expect(sessionState({ ...ready, offline: true }).reason).toBeNull();
+    // Under a card that outranks it, Reconnect moves to the strip, which no other card needs.
+    expect(rows.map(([names]) => [names.join("+"), stateOf(names).reconnectInStrip])).toEqual(
+      rows.map(([names, want]) => [names.join("+"), want !== "offline"]),
+    );
+    expect(sessionState({ ...ready, stopped: true, workerDown: true }).reconnectInStrip).toBe(false);
   });
 });

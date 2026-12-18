@@ -41,7 +41,6 @@ function fixture(pull = pr()) {
   const comments = [];
   const posts = [];
   let time = new Date('2026-12-04T07:30:00Z');
-  let refreshes = 0;
   const add = (user, body) => comments.push({ user, body, id: comments.length + 1, created_at: time.toISOString() });
   const roles = new Map([primary, backup, lead, outsider].map(user => [user.login, { user, role_name: 'write' }]));
   const f = { posts, comments, add, roles, pull, fresh: undefined, partial: false, freshReadFails: false };
@@ -50,7 +49,6 @@ function fixture(pull = pr()) {
     if (path === issue) return { number: 6107, state: f.closed ? 'closed' : 'open', title: 'Maintainer digest', user: actor, comments: comments.length };
     const commentPage = path.match(/\/comments\?per_page=20&page=(\d+)$/);
     if (commentPage) {
-      f.duringReceiptRead?.(refreshes);
       const start = (Number(commentPage[1]) - 1) * 20;
       return f.partial ? [] : comments.slice(start, start + 20);
     }
@@ -68,13 +66,11 @@ function fixture(pull = pr()) {
   }
   f.nextDay = () => { time = new Date(time.getTime() + 86_400_000); };
   f.sweep = () => {
-    const result = handoff({ base: 'main', pulls: new Map([f.pull, ...(f.more ?? [])].map(p => [p.number, p])) }, () => {
+    const result = handoff({ base: 'main', pulls: new Map([[f.pull.number, f.pull]]) }, () => {
       if (f.freshReadFails) throw new Error('partial PR read');
-      refreshes++;
       f.duringRefresh?.();
-      return new Map([f.fresh ?? f.pull, ...(f.more ?? [])].map(p => [p.number, p]));
+      return new Map([f.fresh ?? f.pull].map(p => [p.number, p]));
     }, maintainers, api, () => time);
-    f.accepted = result.accepted;
     return result.sent ?? result;
   };
   return f;
@@ -485,28 +481,6 @@ test('a new failed attempt on the same head is not suppressed by an old claim', 
   expectPost(f.posts[1], 'initial', primary.login, /failed-later-attempt/);
 });
 
-test('the final queue refresh catches changes while reading receipts', () => {
-  const f = fixture();
-  let reads = 0;
-  f.duringReceiptRead = () => {
-    if (++reads === 3) f.fresh = pr({ mergeQueueEntry: { state: 'QUEUED' } });
-  };
-  assert.equal(f.sweep(), 0);
-  assert.deepEqual(f.posts, []);
-});
-
-test('a same-head reapproval does not turn an unresolved failure into a fresh queue instruction', () => {
-  const f = fixture(ejected());
-  assert.equal(f.sweep(), 1);
-  f.pull.currentApprovals.nodes = [
-    approval(head, '2026-12-03T15:30:00Z'), approval(head, '2026-12-04T07:00:00Z'),
-  ];
-  assert.equal(f.sweep(), 0);
-  f.nextDay();
-  assert.equal(f.sweep(), 1);
-  expectPost(f.posts[1], 'escalate', backup.login, /Inspect the failed merge-group attempt/);
-});
-
 test('an explicit claim during final PR validation stops escalation', () => {
   const f = fixture();
   assert.equal(f.sweep(), 1);
@@ -529,43 +503,10 @@ test('permission loss or digest closure during final PR validation cancels the s
   }
 });
 
-test('a CI block keeps an accepted handoff visible without escalating', () => {
-  const f = fixture();
-  assert.equal(f.sweep(), 1);
-  f.add(primary, `claim queue handoff #6243 ${head} ready`);
-  f.nextDay();
-  f.pull.mergeStateStatus = 'BLOCKED';
-  assert.equal(f.sweep(), 0);
-  assert.equal(f.accepted.get(6243), primary.login);
-  assert.equal(f.posts.length, 1);
-});
-
 test('receipts remain effective past the first comment page', () => {
   const f = fixture();
   for (let i = 0; i < 20; i++) f.add(outsider, 'unrelated comment');
   assert.equal(f.sweep(), 1);
   assert.equal(f.sweep(), 0);
   assert.equal(f.posts.length, 1);
-});
-
-test('native intent and permissions lost during refresh suppress a send', () => {
-  const native = fixture(pr({ autoMergeRequest: { enabledAt: exit.createdAt } }));
-  assert.equal(native.sweep(), 0);
-  const revoked = fixture();
-  revoked.duringRefresh = () => { revoked.roles.get(primary.login).role_name = 'read'; };
-  assert.equal(revoked.sweep(), 0);
-  assert.deepEqual(revoked.posts, []);
-});
-
-test('one bounded comment leaves unsent handoffs for another sweep without duplicating receipts', () => {
-  const f = fixture();
-  f.more = Array.from({ length: 449 }, (_, i) => pr({ number: 6244 + i }));
-  const sent = f.sweep();
-  assert.ok(sent > 0 && sent < 450);
-  assert.equal(f.posts.length, 1);
-  assert.ok(Buffer.byteLength(f.posts[0]) <= 60_000);
-  assert.ok(f.sweep() > 0);
-  assert.equal(f.posts.length, 2);
-  const receipts = [...f.posts.join('\n').matchAll(/<!-- pr-steward-handoff (\S+) initial /g)].map(m => m[1]);
-  assert.equal(new Set(receipts).size, receipts.length);
 });

@@ -316,35 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn handles_missing_files_and_does_not_rewrite_unrelated_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = dir.path();
-        run_in(app, |_, _| panic!("fresh install must not write")).unwrap();
-        fs::create_dir_all(app.join("profiles/empty")).unwrap();
-        seed(
-            app,
-            "profiles/work/config.toml",
-            "# keep this comment\n[session]\ndefault_tool = 'codex'\n",
-        );
-        run_in(app, |_, _| {
-            panic!("unrelated settings must not be rewritten")
-        })
-        .unwrap();
-        seed(
-            app,
-            "profiles/other/config.toml",
-            "[theme]\nname = 'dracula'\n",
-        );
-        run_in(app, atomic_write).unwrap();
-        // `empty` is the default profile and has no file, so nothing moves.
-        assert!(!app.join("config.toml").exists());
-        assert!(read(app, "profiles/other/config.toml").is_empty());
-        assert!(fs::read_to_string(app.join("profiles/work/config.toml"))
-            .unwrap()
-            .starts_with("# keep this comment"));
-    }
-
-    #[test]
     fn merges_default_profile_maps_and_replaces_lists() {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path();

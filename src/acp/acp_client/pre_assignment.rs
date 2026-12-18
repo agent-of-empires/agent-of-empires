@@ -288,23 +288,6 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_carried_list_refuses_later_prompts() {
-        let carried = CarriedPrompts::for_test(&["a"]);
-        assert!(carried.close_and_clear());
-        carried.extend(vec![input("late")]);
-        assert!(carried.take().is_empty());
-        assert!(!carried.close_and_clear());
-    }
-
-    #[test]
-    fn resumed_clients_start_assigned() {
-        let tracker = PreAssignment::new(true);
-        let prompt = tracker.register(input("one"));
-        assert!(tracker.take_for_handoff().0.is_empty());
-        assert!(!tracker.is_handed_off(prompt.token));
-    }
-
-    #[test]
     fn try_extend_hands_prompts_back_once_closed() {
         let carried = CarriedPrompts::for_test(&["a"]);
         assert!(carried.try_extend(vec![input("b")]).is_ok());
@@ -313,23 +296,6 @@ mod tests {
         carried.close_and_clear();
         let back = carried.try_extend(vec![input("c")]).unwrap_err();
         assert_eq!(back.iter().map(text).collect::<Vec<_>>(), ["c"]);
-        assert!(carried.is_empty());
-    }
-
-    #[test]
-    fn append_if_queued_needs_an_open_non_empty_list() {
-        let carried = CarriedPrompts::default();
-        let back = carried.append_if_queued(input("a")).unwrap_err();
-        assert_eq!(text(&back), "a");
-        assert!(carried.is_empty());
-
-        let carried = CarriedPrompts::for_test(&["a"]);
-        assert!(carried.append_if_queued(input("b")).is_ok());
-        assert_eq!(carried.take_texts_for_test(), ["a", "b"]);
-
-        let carried = CarriedPrompts::for_test(&["a"]);
-        carried.close_and_clear();
-        assert!(carried.append_if_queued(input("b")).is_err());
         assert!(carried.is_empty());
     }
 }

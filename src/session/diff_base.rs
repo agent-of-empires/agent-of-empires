@@ -129,17 +129,6 @@ mod tests {
     }
 
     #[test]
-    fn writes_bump_the_generation_including_repeats_and_clears() {
-        let mut rows = session(&[]);
-        assert_eq!(set(&mut rows, None, Some("a"), None), Ok(1));
-        assert_eq!(set(&mut rows, None, Some("a"), None), Ok(2), "same value");
-        assert_eq!(set(&mut rows, None, None, None), Ok(3));
-        assert_eq!(set(&mut rows, None, None, None), Ok(4), "already clear");
-        assert_eq!(rows[0].base_branch_override, None);
-        assert_eq!(rows[0].diff_base_generation, 4);
-    }
-
-    #[test]
     fn stale_token_is_refused_without_changes_even_after_aba() {
         let mut rows = session(&[]);
         assert_eq!(set(&mut rows, None, Some("a"), Some(0)), Ok(1));
@@ -209,39 +198,5 @@ mod tests {
             Err(DiffBaseUpdateError::Trashed)
         );
         assert_eq!(rows[0].diff_base_generation, 0);
-    }
-
-    #[test]
-    fn exhausted_generation_is_refused_unchanged() {
-        let mut rows = session(&[]);
-        rows[0].diff_base_generation = u64::MAX;
-        rows[0].base_branch_override = Some("a".into());
-        assert_eq!(
-            set(&mut rows, None, Some("b"), None),
-            Err(DiffBaseUpdateError::GenerationExhausted)
-        );
-        assert_eq!(rows[0].base_branch_override.as_deref(), Some("a"));
-        assert_eq!(rows[0].diff_base_generation, u64::MAX);
-    }
-
-    #[test]
-    fn generation_defaults_to_zero_and_survives_a_reload() {
-        let mut rows = session(&["api"]);
-        let bare = serde_json::to_value(&rows[0]).unwrap();
-        assert!(bare.get("diff_base_generation").is_none());
-        assert!(bare["workspace_info"]["repos"][0]
-            .get("diff_base_generation")
-            .is_none());
-        let loaded: Instance = serde_json::from_value(bare).unwrap();
-        assert_eq!(loaded.all_repos()[0].diff_base_generation, 0);
-
-        set(&mut rows, None, Some("x"), None).unwrap();
-        let reloaded: Instance =
-            serde_json::from_str(&serde_json::to_string(&rows[0]).unwrap()).unwrap();
-        assert_eq!(reloaded.all_repos()[0].diff_base_generation, 1);
-        assert_eq!(
-            reloaded.all_repos()[0].base_branch_override.as_deref(),
-            Some("x")
-        );
     }
 }

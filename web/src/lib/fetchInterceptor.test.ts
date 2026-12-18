@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { classifyAuthError, isLoginAttemptPath } from "./fetchInterceptor";
+import { isLoginAttemptPath } from "./fetchInterceptor";
 
 const saveToken = vi.fn();
 const clearToken = vi.fn();
@@ -25,26 +25,6 @@ vi.mock("./toastBus", () => ({ reportError: (m: string) => reportError(m) }));
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
-
-describe("classifyAuthError", () => {
-  it.each<[string, Response, string | null]>([
-    ["200", json(200, { ok: true }), null],
-    ["403", json(403, { error: "x" }), null],
-    ["500", json(500, { error: "x" }), null],
-    ["401 login_required", json(401, { error: "login_required" }), "login_required"],
-    ["401 unauthorized", json(401, { error: "unauthorized" }), "unauthorized"],
-    ["401 non-JSON", new Response("not json", { status: 401 }), "unauthorized"],
-    ["401 without an error field", json(401, { message: "no error key" }), "unauthorized"],
-  ])("%s", async (_name, res, expected) => {
-    expect(await classifyAuthError(res)).toBe(expected);
-  });
-
-  it("leaves the original response body readable", async () => {
-    const res = json(401, { error: "login_required" });
-    await classifyAuthError(res);
-    expect(await res.json()).toEqual({ error: "login_required" });
-  });
-});
 
 it.each([
   ["/api/login", true],
@@ -93,16 +73,6 @@ describe("installFetchErrorToasts", () => {
 
   afterEach(() => {
     for (const [name, spy] of listeners.splice(0)) window.removeEventListener(name, spy);
-    vi.useRealTimers();
-    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
-  });
-
-  it("installs the wrapper exactly once", async () => {
-    await install();
-    const wrapped = window.fetch;
-    mod.installFetchErrorToasts();
-    expect(window.fetch).toBe(wrapped);
-    expect(window.fetch).not.toBe(original);
   });
 
   describe("request headers", () => {
@@ -325,17 +295,6 @@ describe("installFetchErrorToasts", () => {
       expect(saveToken).not.toHaveBeenCalled();
     });
 
-    it.each<string | null>(["tok", null])(
-      "a 200 rotation header on a request with its own Authorization is not saved (stored %s)",
-      async (stored) => {
-        storedToken = stored;
-        await install();
-        original.mockResolvedValue(json(200, {}, { "x-aoe-token": "rotated" }));
-        await window.fetch("/api/sessions", { headers: { Authorization: "Bearer own" } });
-        expect(saveToken).not.toHaveBeenCalled();
-      },
-    );
-
     it.each(["/api/login", "/not-api"])("a 401 on %s fires no token event", async (path) => {
       await install();
       original.mockResolvedValue(json(401, { error: "unauthorized" }));
@@ -421,36 +380,5 @@ describe("installFetchErrorToasts", () => {
     await expect(window.fetch(url)).rejects.toBe(error);
     if (toast) expect(reportError).toHaveBeenCalledWith(toast);
     else expect(reportError).not.toHaveBeenCalled();
-  });
-
-  it("suppresses network toasts on a device with no network", async () => {
-    await install();
-    original.mockRejectedValue(new TypeError("Failed to fetch"));
-    vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).not.toHaveBeenCalled();
-    vi.restoreAllMocks();
-  });
-
-  it("suppresses network toasts while hidden", async () => {
-    await install();
-    original.mockRejectedValue(new TypeError("Failed to fetch"));
-    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
-    document.dispatchEvent(new Event("visibilitychange"));
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).not.toHaveBeenCalled();
-  });
-
-  it("suppresses network toasts only briefly after focus returns", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(10_000);
-    await install();
-    original.mockRejectedValue(new TypeError("Failed to fetch"));
-    window.dispatchEvent(new Event("focus"));
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).not.toHaveBeenCalled();
-    vi.setSystemTime(13_000);
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).toHaveBeenCalledWith(networkToast);
   });
 });

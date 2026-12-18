@@ -2352,6 +2352,88 @@ report the issue.
    2. No, exit
 ";
 
+    /// Claude Code 2.1.349's first-run screens, 44 columns.
+    const CLAUDE_THEME_SETUP: &str = "\
+Welcome to Claude Code v2.1.349
+
+ Let's get started.
+
+ Choose the text style that looks best with
+ your terminal
+ To change this later, run /theme
+
+ \u{276f} \u{2714} Auto (match terminal)
+     Dark mode
+     Light mode
+
+ \u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}
+  1  function greet() {
+  2 -  console.log(\"Hello, World!\");
+  2 +  console.log(\"Hello, Claude!\");
+  3  }
+ \u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}
+
+ enter to continue \u{b7} ctrl+t to disable
+ highlighting
+";
+
+    const CLAUDE_LOGIN_SETUP: &str = "\
+ Select login method:
+
+ \u{276f} 1. Claude account with subscription \u{b7}
+      Individual, Team, or Enterprise
+   2. Anthropic Console account \u{b7} API usage
+      billing
+";
+
+    const CLAUDE_SECURITY_NOTES: &str = "\
+ Security notes:
+
+ 1. Claude can make mistakes.
+    You're responsible for Claude's actions and should always
+    review them, especially when running code.
+
+ 2. Due to prompt injection risks, only use it with code you trust
+    Learn more: https://code.claude.com/docs/en/security
+
+ Press Enter to continue
+";
+
+    const CLAUDE_BYPASS_WARNING: &str = "\
+  WARNING: Claude Code running in Bypass Permissions mode
+
+  By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.
+
+  \u{276f} No, exit
+    Yes, I accept
+
+  enter to confirm \u{b7} esc to cancel
+";
+
+    /// Claude Code 2.1.349's folder trust question, which starts on the refusal.
+    const CLAUDE_FOLDER_TRUST_UNNUMBERED: &str = "\
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ \u{276f} No, exit
+   Yes, I trust this folder
+
+ enter to confirm \u{b7} esc to cancel
+";
+
+    const CLAUDE_CONFIG_PICKER: &str = "\
+\u{276f} /config
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+  Settings  Status   Config   Usage   Stats
+
+  \u{2315} Search settings\u{2026}
+
+  \u{276f} Auto-compact                                on
+    Auto-compact window                         auto \u{203a}
+
+  \u{2193} to navigate \u{b7} \u{2191} to switch tabs \u{b7} esc to go back
+";
+
     const CLAUDE_ASSISTANT_QUOTING_THE_TRUST_OPTION: &str = "\
  I found the folder-trust handling in src/tmux/status_detection.rs. The two
  menu options Claude renders are:
@@ -2792,6 +2874,81 @@ Allow once
             );
             assert_eq!(detect_claude_status(content), Status::Running, "{content}");
         }
+    }
+
+    #[test]
+    fn claude_setup_screens_are_not_its_prompt() {
+        let box_ = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}";
+        let boxed = |above: &str, typed: &str| {
+            format!("{above}\n{box_}\n\u{276f} {typed}\n{box_}\n  ? for shortcuts")
+        };
+        let quoted =
+            "\u{25cf} First run: Select login method: comes next, then Press Enter to continue.";
+        let question = "Do you want to proceed?\n  \u{276f} 1. Yes\n    2. No\n\n  Esc to cancel";
+        let pasted = boxed("", "why does this fail?\n  \u{276f} npm test");
+        // (screen, deciding rule, status)
+        let cases = [
+            (
+                CLAUDE_THEME_SETUP.to_string(),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            (
+                CLAUDE_LOGIN_SETUP.to_string(),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            (
+                CLAUDE_SECURITY_NOTES.to_string(),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            (
+                CLAUDE_BYPASS_WARNING.to_string(),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            (
+                CLAUDE_FOLDER_TRUST_UNNUMBERED.to_string(),
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            (
+                CLAUDE_FOLDER_TRUST_PROMPT.to_string(),
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            // The submitted command stays at column 0 above its menu.
+            (
+                format!("\u{276f} /login\n{box_}\n{CLAUDE_LOGIN_SETUP}"),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            (question.to_string(), "approval_prompt", Status::Waiting),
+            (CLAUDE_CONFIG_PICKER.to_string(), "no_rule", Status::Idle),
+            (
+                format!("{quoted}\n{CLAUDE_CONFIG_PICKER}"),
+                "no_rule",
+                Status::Idle,
+            ),
+            (boxed(quoted, ""), "ready_prompt", Status::Idle),
+            (
+                boxed(quoted, "half typed, enter to continue"),
+                "live_prompt_box",
+                Status::Idle,
+            ),
+            (
+                boxed("", &format!("why does it stop here?\n{CLAUDE_LOGIN_SETUP}")),
+                "live_prompt_box",
+                Status::Idle,
+            ),
+            (pasted.clone(), "live_prompt_box", Status::Idle),
+        ];
+        for (screen, rule, status) in cases {
+            assert_eq!(claude_rule(&screen), rule, "{screen}");
+            assert_eq!(detect_claude_status(&screen), status, "{screen}");
+        }
+        assert_hook_all("claude", stale_wait(), Status::Idle, &[&pasted]);
     }
 
     #[test]
@@ -5237,5 +5394,60 @@ Final prose line.\n";
         }
         let pane = "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m";
         assert_eq!(detect_claude_status(pane), Status::Running);
+    }
+
+    #[test]
+    fn antigravity_reads_dialogs_and_the_running_footer_over_quoted_prose() {
+        let rule = "\u{2500}".repeat(8);
+        let quoted = "Also: \u{2191}/\u{2193} Navigate \u{b7} enter Confirm, approval required, ctrl+k approve, esc to cancel, (y/n)";
+        let detect_agy = |screen: &str| {
+            let clean = strip_ansi(screen);
+            let d = super::super::detect::detect(
+                "antigravity",
+                &clean,
+                &Observation::new("", None, true),
+            )
+            .expect("antigravity has a manifest");
+            (d.rule, d.status, d.mode.map(str::to_owned))
+        };
+        let composer = |footer: &str| {
+            format!("{quoted}\n{rule}\n>\n{rule} ctx 54% \u{2500}\u{2500}\n{footer}")
+        };
+        let run_command = "\
+Run this command?
+> 1. Yes, run command
+  4. No, cancel
+  \u{2191}/\u{2193} Navigate \u{b7} tab Amend \u{b7} ctrl+g edit/expand command
+esc to cancel                    Gemini 3.1 Pro \u{b7} low";
+        let subagent_approval = format!(
+            " \u{2503} writer needs approval for Bash\n \u{2503} ctrl+k approve \u{b7} alt+j manage\n{rule}\n>\n{rule}\n  \u{25cf} Agent(writer: File Writer)  Blocked \u{b7} Bash \u{b7} 1s\n{rule}\n? for shortcuts"
+        );
+
+        for (screen, want) in [
+            (
+                run_command.to_string(),
+                ("dialog_hint", Some(Status::Waiting), None),
+            ),
+            (
+                subagent_approval,
+                ("approval_required", Some(Status::Waiting), None),
+            ),
+            (
+                composer(
+                    "esc to cancel   auto \u{b7} Orchestrator \u{b7} Gemini 4 Carbon \u{b7} high",
+                ),
+                (
+                    "composer_cancel_hint",
+                    Some(Status::Running),
+                    Some("auto".to_string()),
+                ),
+            ),
+            (
+                composer("? for shortcuts   plan \u{b7} Gemini 4 Neon \u{b7} high"),
+                ("no_rule", Some(Status::Idle), Some("plan".to_string())),
+            ),
+        ] {
+            assert_eq!(detect_agy(&screen), want, "{screen}");
+        }
     }
 }

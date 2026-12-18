@@ -152,6 +152,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::resolve_access_request).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/{id}/plugin-prompts/{prompt_id}",
+            post(api::resolve_plugin_prompt).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/{id}/mcp-links/{peer}",
             delete(api::remove_session_link).layer(read_only.clone()),
         )

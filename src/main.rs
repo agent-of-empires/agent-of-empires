@@ -120,7 +120,7 @@ fn main() -> Result<()> {
         // SAFETY: no runtime or background work has started.
         unsafe { agent_of_empires::acp::client::discovery::export_daemon_url(url) };
     }
-    agent_of_empires::acp::client::daemon_manager::set_autostart_disabled(cli.no_autostart);
+    agent_of_empires::cli::daemon_start::set_autostart_disabled(cli.no_autostart);
     seed_cityhall_env(&cli);
     tokio::runtime::Runtime::new()?.block_on(run_cli(cli, read_source))
 }

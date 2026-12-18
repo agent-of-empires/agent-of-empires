@@ -1,7 +1,7 @@
 //! Tests for HomeView
 
 use super::watchers::ConfigWatchKey;
-use super::{ConfigRefreshOrigin, HomeView, PreviewSelection, ViewMode};
+use super::{HomeView, PreviewSelection, ViewMode};
 use crate::session::test_support::{isolate_app_dir_at, AppDirGuard};
 use crate::session::{
     Group, GroupTree, Instance, Item, LifecycleOperation, LifecycleReservation, Status, Storage,
@@ -238,12 +238,10 @@ mod scroll_pane_isolation;
 mod search;
 mod session_feed_tests;
 mod session_filter;
-mod settings_scroll_wiring;
 mod shortcut_bar;
 mod sidebar_position;
 mod split_terminal;
 mod stacked_divider_drag;
-mod stacked_single_seam;
 mod status_rows_menu;
 mod suggested_group;
 mod welcome_result;
@@ -620,20 +618,6 @@ fn create_test_env_with_mixed_sessions() -> TestEnv {
     }
 }
 
-// The only catalog tip is earned, so it (and the badge) appears only after the
-// `new_session_with_selection` counter crosses its threshold. Set that on disk
-// and refresh the cached badge so a test starts with the tip eligible.
-fn earn_tip(env: &mut TestEnv) {
-    crate::session::config::update_app_state(|state| {
-        state.new_session_with_selection_count = crate::tips::NEW_FROM_SELECTION_TIP_THRESHOLD;
-    })
-    .unwrap();
-    let config = crate::session::config::load_config()
-        .unwrap()
-        .unwrap_or_default();
-    env.view.tips_unseen = env.view.tips_unseen_count(&config);
-}
-
 // Group deletion tests
 
 fn create_test_env_with_group_sessions() -> TestEnv {
@@ -702,112 +686,6 @@ fn create_test_env_with_group_sessions() -> TestEnv {
     }
 }
 
-/// Build a flat list of one Running and one Waiting session in the given mode.
-/// Returns the env plus the flat index of each so callers can park the cursor.
-/// Statuses are seeded in storage before construction so `instances` and
-/// what `get_instance`/`jump_to_next_waiting` read agree.
-fn env_running_then_waiting() -> (TestEnv, usize, usize) {
-    use crate::session::config::GroupByMode;
-    use crate::session::Status;
-
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-    let storage = Storage::new_unwatched("test").unwrap();
-
-    let mut running = Instance::new("running", "/tmp/running");
-    running.status = Status::Running;
-    let mut waiting = Instance::new("waiting", "/tmp/waiting");
-    waiting.status = Status::Waiting;
-    let instances = vec![running, waiting];
-    storage
-        .update(|i, g| {
-            *i = instances.to_vec();
-            *g = GroupTree::new_with_groups(&instances, &[]).get_all_groups();
-            Ok(())
-        })
-        .unwrap();
-
-    let tools = AvailableTools::with_tools(&["claude"]);
-    let mut view = HomeView::new_for_test(
-        Some("test".to_string()),
-        tools,
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-    view.strict_hotkeys = false;
-    view.group_by = GroupByMode::Group;
-    view.flat_items = view.build_flat_items();
-    view.update_selected();
-    let env = TestEnv {
-        view,
-        _guard,
-        _temp: temp,
-    };
-
-    let status_at = |env: &TestEnv, idx: usize| match env.view.flat_items.get(idx) {
-        Some(Item::Session { id, .. }) => env.view.get_instance(id).map(|i| i.status),
-        _ => None,
-    };
-    let running = (0..env.view.flat_items.len())
-        .find(|&i| status_at(&env, i) == Some(Status::Running))
-        .expect("a Running session row");
-    let waiting = (0..env.view.flat_items.len())
-        .find(|&i| status_at(&env, i) == Some(Status::Waiting))
-        .expect("a Waiting session row");
-    (env, running, waiting)
-}
-
-fn env_running_then_idle() -> (TestEnv, usize, usize) {
-    use crate::session::config::GroupByMode;
-    use crate::session::Status;
-
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-    let storage = Storage::new_unwatched("test").unwrap();
-
-    let mut running = Instance::new("running", "/tmp/running");
-    running.status = Status::Running;
-    let mut idle = Instance::new("idle", "/tmp/idle");
-    idle.status = Status::Idle;
-    let instances = vec![running, idle];
-    storage
-        .update(|i, g| {
-            *i = instances.to_vec();
-            *g = GroupTree::new_with_groups(&instances, &[]).get_all_groups();
-            Ok(())
-        })
-        .unwrap();
-
-    let tools = AvailableTools::with_tools(&["claude"]);
-    let mut view = HomeView::new_for_test(
-        Some("test".to_string()),
-        tools,
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-    view.strict_hotkeys = false;
-    view.group_by = GroupByMode::Group;
-    view.flat_items = view.build_flat_items();
-    view.update_selected();
-    let env = TestEnv {
-        view,
-        _guard,
-        _temp: temp,
-    };
-
-    let status_at = |env: &TestEnv, idx: usize| match env.view.flat_items.get(idx) {
-        Some(Item::Session { id, .. }) => env.view.get_instance(id).map(|i| i.status),
-        _ => None,
-    };
-    let running = (0..env.view.flat_items.len())
-        .find(|&i| status_at(&env, i) == Some(Status::Running))
-        .expect("a Running session row");
-    let idle = (0..env.view.flat_items.len())
-        .find(|&i| status_at(&env, i) == Some(Status::Idle))
-        .expect("an Idle session row");
-    (env, running, idle)
-}
-
 /// Flatten a rendered row into its plain text, dropping styling.
 fn rendered_row_text(view: &HomeView, item: &Item) -> String {
     use crate::tui::styles::Theme;
@@ -817,44 +695,6 @@ fn rendered_row_text(view: &HomeView, item: &Item) -> String {
         .iter()
         .map(|s| s.content.as_ref())
         .collect()
-}
-
-fn rendered_single_session_text(
-    inst: Instance,
-    row_tag_mode: crate::session::config::RowTagMode,
-) -> String {
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-
-    let storage = Storage::new_unwatched("alpha").unwrap();
-    let instances = vec![inst];
-    let group_tree = GroupTree::new_with_groups(&instances, &[]);
-    storage
-        .update(|i, g| {
-            *i = instances.to_vec();
-            *g = group_tree.get_all_groups();
-            Ok(())
-        })
-        .unwrap();
-
-    let tools = AvailableTools::with_tools(&["claude"]);
-    let mut view =
-        HomeView::new_for_test(None, tools, crate::file_watch::FileWatchService::noop()).unwrap();
-    view.group_by = crate::session::config::GroupByMode::Group;
-    view.row_tag_mode = row_tag_mode;
-    view.flat_items = view.build_flat_items();
-    view.update_selected();
-
-    view.flat_items
-        .iter()
-        .find_map(|item| {
-            if let Item::Session { .. } = item {
-                Some(rendered_row_text(&view, item))
-            } else {
-                None
-            }
-        })
-        .expect("session row should render")
 }
 
 /// Live-send state targeting the agent pane with the default exit chord.

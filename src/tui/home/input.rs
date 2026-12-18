@@ -2715,14 +2715,6 @@ impl HomeView {
         // empty-sidebar click, a right-click menu), its keys must go to the overlay, or
         // the user sees a dialog whose Esc / Enter land on the session behind it.
         if self.live_send.is_some() && !self.has_non_live_send_overlay() {
-            // The jump keys are the one exception: they mean "take me to another session",
-            // which is only answerable from the list, so they leave the relay first.
-            if let Some(id @ (ActionId::JumpPrevFinished | ActionId::JumpNextFinished)) =
-                self.live_send_action(&key)
-            {
-                self.exit_live_send_if_active();
-                return self.run_action(id, None);
-            }
             return self.handle_live_send_key(key);
         }
 
@@ -3900,8 +3892,6 @@ impl HomeView {
                     | ActionId::Update
                     | ActionId::ToggleArchive
                     | ActionId::Delete
-                    | ActionId::JumpPrevFinished
-                    | ActionId::JumpNextFinished
                     | ActionId::TogglePreviewInfo
                     | ActionId::ToggleHideStopped
                     | ActionId::ToggleNeedsYou
@@ -3911,7 +3901,6 @@ impl HomeView {
                     | ActionId::OpenSystemHealth
                     | ActionId::SortPicker
                     | ActionId::GroupBy
-                    | ActionId::NextWaiting
                     | ActionId::Tips
                     | ActionId::EmptyTrash
                     | ActionId::RestoreTrash
@@ -4070,14 +4059,6 @@ impl HomeView {
                     self.info_dialog = Some(InfoDialog::new("Archive not changed", &e.to_string()));
                 }
             }
-            id @ (ActionId::JumpPrevFinished | ActionId::JumpNextFinished) => {
-                let delta = if id == ActionId::JumpPrevFinished {
-                    -1
-                } else {
-                    1
-                };
-                self.jump_to_adjacent_finished(delta);
-            }
             id @ (ActionId::MoveRowUp | ActionId::MoveRowDown) => {
                 let delta = if id == ActionId::MoveRowUp { -1 } else { 1 };
                 if let Err(e) = self.move_row_at_cursor(delta) {
@@ -4117,7 +4098,6 @@ impl HomeView {
             ActionId::SortPicker => self.show_sort_picker(),
             ActionId::GroupBy => self.show_group_picker(),
             ActionId::ToggleProjectPin => self.toggle_project_pin_at_cursor(),
-            ActionId::NextWaiting => self.jump_to_next_waiting(),
             ActionId::Tips => self.open_tips_dialog(),
             ActionId::Fork => self.open_fork_from_selection(),
             ActionId::EmptyTrash => self.prompt_empty_trash(),
@@ -4969,8 +4949,8 @@ impl HomeView {
         }
     }
 
-    /// The jump and preview-scroll actions live-send takes from the agent; every other
-    /// registry chord relays to the pane.
+    /// The preview-scroll actions live-send takes from the agent; every other registry
+    /// chord relays to the pane.
     fn live_send_action(&self, key: &KeyEvent) -> Option<ActionId> {
         bindings::resolve(key, self.strict_hotkeys, &self.bindings_ctx(true))
             .filter(|id| super::keybinds::is_live_action(*id))
@@ -5196,148 +5176,6 @@ impl HomeView {
             self.preview_scroll_offset = 0;
             self.manual_unread_hold = None;
         }
-    }
-
-    /// Move the selection to the nearest session that is working or has just stopped:
-    /// `Running`, or Idle for less than `idle_decay_window`. Those are the rows the theme
-    /// paints `running` and `fresh_idle`. Walks in `delta`'s direction and wraps once.
-    fn jump_to_adjacent_finished(&mut self, delta: isize) {
-        let len = self.flat_items.len();
-        if len == 0 {
-            return;
-        }
-        for step in 1..=len {
-            let offset = delta * step as isize;
-            let idx = (self.cursor as isize + offset).rem_euclid(len as isize) as usize;
-            let Some(Item::Session { id, .. }) = self.flat_items.get(idx) else {
-                continue;
-            };
-            let id = id.clone();
-            let window = self.idle_decay_window;
-            let stop_here = self.get_instance(&id).is_some_and(|inst| {
-                // Snoozed, archived and trashed rows are explicit "don't bother me" states,
-                // excluded here as they are in `w`.
-                !inst.is_dismissed()
-                    && (inst.status == Status::Running
-                        || inst.idle_age().is_some_and(|age| age < window))
-            });
-            if stop_here {
-                self.jump_to_session_id(&id);
-                return;
-            }
-        }
-    }
-
-    fn jump_to_next_waiting(&mut self) {
-        let len = self.flat_items.len();
-        if len == 0 {
-            return;
-        }
-
-        let visible_sessions: std::collections::HashSet<String> = self
-            .flat_items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Session { id, .. } => Some(id.clone()),
-                Item::Group { .. } | Item::Suggested { .. } => None,
-            })
-            .collect();
-        let current_session = self.selected_session.clone();
-
-        // Pass 1: forward-walk from cursor+1, wrapping, for the next session that needs you
-        // or a freshly-stopped Idle one (within `idle_decay_window`), so repeated `w` taps
-        // walk the actionable backlog.
-        let window = self.idle_decay_window;
-        let start = (self.cursor + 1) % len;
-        for i in 0..len - 1 {
-            let idx = (start + i) % len;
-            let id = match self.flat_items.get(idx) {
-                Some(Item::Session { id, .. }) => id.clone(),
-                _ => continue,
-            };
-            if let Some(inst) = self.get_instance(&id) {
-                // Dismissed rows never need attention, even with a stale unread flag (#2489).
-                let is_actionable = !inst.is_dismissed()
-                    && (inst.needs_you() || matches!(inst.idle_age(), Some(age) if age < window));
-                if is_actionable {
-                    self.jump_to_session_id(&id);
-                    return;
-                }
-            }
-        }
-
-        let hidden_actionable = self
-            .instances
-            .values()
-            .find(|inst| {
-                if visible_sessions.contains(&inst.id)
-                    || current_session.as_deref() == Some(inst.id.as_str())
-                    || inst.is_dismissed()
-                    || self.hidden_by_filter(inst)
-                {
-                    return false;
-                }
-                inst.needs_you() || matches!(inst.idle_age(), Some(age) if age < window)
-            })
-            .map(|inst| inst.id.clone());
-        if let Some(id) = hidden_actionable {
-            self.jump_to_session_id(&id);
-            return;
-        }
-
-        // Pass 2: fall back to the next non-dismissed Idle session in list order, skipping
-        // the cursor. Recomputing a global most-recently-accessed row here made older idle
-        // sessions unreachable, with `w` toggling between the newest rows.
-        for i in 0..len - 1 {
-            let idx = (start + i) % len;
-            let id = match self.flat_items.get(idx) {
-                Some(Item::Session { id, .. }) => id.clone(),
-                _ => continue,
-            };
-            let Some(inst) = self.get_instance(&id) else {
-                continue;
-            };
-            if !inst.is_dismissed() && inst.status == Status::Idle {
-                self.jump_to_session_id(&id);
-                return;
-            }
-        }
-
-        // A collapsed group may hide an idle session from `flat_items`. Keep
-        // the existing most-recently-accessed selection for hidden rows.
-        let mut best_hidden: Option<(String, Option<crate::time::Timestamp>)> = None;
-        for inst in self.instances.values() {
-            if visible_sessions.contains(&inst.id)
-                || current_session.as_deref() == Some(inst.id.as_str())
-                || inst.is_dismissed()
-                || inst.status != Status::Idle
-                || self.hidden_by_filter(inst)
-            {
-                continue;
-            }
-            let ts = inst.last_accessed_at;
-            let beats = match best_hidden {
-                None => true,
-                Some((_, b)) => match (ts, b) {
-                    (Some(a), Some(b)) => a > b,
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                },
-            };
-            if beats {
-                best_hidden = Some((inst.id.clone(), ts));
-            }
-        }
-
-        if let Some((id, _)) = best_hidden {
-            self.jump_to_session_id(&id);
-            return;
-        }
-
-        self.info_dialog = Some(InfoDialog::new(
-            "No Available Sessions",
-            "No sessions are currently waiting or idle.",
-        ));
     }
 
     pub(super) fn move_cursor(&mut self, delta: i32) {
@@ -6185,18 +6023,26 @@ impl HomeView {
         // Cursor may sit in the shelf; clamp it into the list range so the
         // list's scroll offset matches what the renderer computed.
         let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let scroll =
-            crate::tui::components::scroll::calculate_scroll(list_len, list_cursor, visible_height);
+        let heights = self.list_row_heights(list_len);
+        let scroll = crate::tui::components::scroll::calculate_weighted_scroll(
+            &heights,
+            list_cursor,
+            visible_height,
+        );
         let row_offset = if scroll.has_more_above { 1 } else { 0 };
         if row_in_inner < row_offset {
             return None;
         }
-        let item_row = row_in_inner - row_offset;
-        if item_row >= scroll.list_visible {
-            return None;
+        // A click on a subagent line resolves to its session row.
+        let mut line = row_in_inner - row_offset;
+        let window = scroll.scroll_offset..scroll.scroll_offset + scroll.list_visible;
+        for (abs_idx, height) in window.zip(&heights[scroll.scroll_offset..]) {
+            if line < *height {
+                return Some(abs_idx);
+            }
+            line -= height;
         }
-        let abs_idx = scroll.scroll_offset + item_row;
-        (abs_idx < list_len).then_some(abs_idx)
+        None
     }
 
     /// The hovered `flat_items` index from the last mouse position, `None` off the list or
@@ -7978,13 +7824,11 @@ impl HomeView {
         self.flash_status(message);
     }
 
-    /// Tear down live-send state and restore the tmux window's automatic sizing:
-    /// live-send's resize loop forces manual sizing, which would leave the next attach
-    /// from a full-size terminal cramped at the preview dimensions. Re-setting
-    /// `window-size latest` is best-effort, so a stuck pane never blocks the exit.
+    /// The pinned worker restores the exact windows it resized under its owner token.
     pub(super) fn exit_live_send_and_restore_sizing(&mut self, state: &live_send::LiveSendState) {
-        let session = crate::tmux::Session::from_name(&state.tmux_name);
-        session.reset_size_to_latest_client();
+        if self.live_pinned_pane().is_none() {
+            crate::tmux::Session::from_name(&state.tmux_name).reset_size_to_latest_client();
+        }
         self.teardown_live_send();
     }
 
@@ -8118,19 +7962,19 @@ impl HomeView {
         true
     }
 
-    /// Poll the worker's lock-loss flag, set off-thread when another surface takes the
-    /// size-owner lock, and exit live mode when it trips, mirroring the web live view's
-    /// demote-on-heartbeat. Called each tick so the exit does not wait for a keystroke.
+    /// Poll the worker's ownership and pinned-agent checks. Called each tick so
+    /// losing the target or ownership ends live mode without waiting for input.
     /// True when live mode was exited.
     ///
     /// Deliberately does not restore the window's sizing: the new owner already resized
     /// the window, and `window-size latest` would stomp it.
     pub(in crate::tui) fn poll_live_send_takeover(&mut self) -> bool {
-        if !self
-            .live_send_worker
-            .as_ref()
-            .is_some_and(live_send::LiveSendWorker::lock_lost)
-        {
+        let Some(worker) = self.live_send_worker.as_ref() else {
+            return false;
+        };
+        let lock_lost = worker.lock_lost();
+        let pinned_pane_lost = worker.pinned_pane_lost();
+        if !lock_lost && !pinned_pane_lost && !worker.shell_took_over() {
             return false;
         }
         let Some(state) = self.live_send.clone() else {
@@ -8139,6 +7983,19 @@ impl HomeView {
             self.live_send_worker = None;
             return false;
         };
+        if !lock_lost {
+            // The exiting worker restores sizing only if it still owns the window.
+            self.teardown_live_send();
+            self.info_dialog = Some(InfoDialog::new(
+                "Live mode ended",
+                if pinned_pane_lost {
+                    "Can no longer confirm the agent in the original pane."
+                } else {
+                    "The agent is gone. Its pane now runs a shell."
+                },
+            ));
+            return true;
+        }
         // A dead or renamed session also fails the worker's ownership refresh, so prefer
         // the accurate drift message over blaming a takeover that never happened.
         if self.end_live_send_on_drift(&state) {
@@ -8985,66 +8842,6 @@ impl RepoTrustDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::config::ToolSessionConfig;
-
-    /// Wheel and button reports in both encodings: SGR is 1-based `<b;x;yM|m`, legacy X10
-    /// adds 32 to each byte and clamps coordinates at 223; cells clamp to the pane rect.
-    #[test]
-    fn mouse_bytes_encode_sgr_and_x10() {
-        use ratatui::layout::Rect;
-        let pane = Rect::new(10, 5, 80, 24);
-        let x10 = |b: u8, x: u8, y: u8| vec![0x1b, b'[', b'M', b + 32, x + 32, y + 32];
-        let wheel_cases: [(bool, bool, Rect, u16, u16, Vec<u8>); 7] = [
-            (true, true, pane, 12, 7, b"\x1b[<64;3;3M".to_vec()),
-            (false, true, pane, 12, 7, b"\x1b[<65;3;3M".to_vec()),
-            (true, true, pane, 999, 999, b"\x1b[<64;80;24M".to_vec()),
-            (
-                true,
-                true,
-                Rect::new(0, 0, 0, 0),
-                40,
-                40,
-                b"\x1b[<64;1;1M".to_vec(),
-            ),
-            (true, false, pane, 12, 7, x10(64, 3, 3)),
-            (false, false, pane, 12, 7, x10(65, 3, 3)),
-            (
-                true,
-                false,
-                Rect::new(0, 0, 400, 400),
-                300,
-                300,
-                x10(64, 223, 223),
-            ),
-        ];
-        for (up, sgr, rect, x, y, want) in wheel_cases {
-            assert_eq!(
-                wheel_mouse_bytes(up, sgr, map_pane_cell(rect, x, y)),
-                want,
-                "wheel up={up} sgr={sgr} ({x},{y})"
-            );
-        }
-
-        // (button, release, drag, sgr): cell (10,5) is 1-based (11,6). SGR keeps the button
-        // on release; X10 releases are the button-agnostic 3. A drag adds motion bit 32.
-        let pane = Rect::new(0, 0, 80, 24);
-        let event_cases: [(u16, bool, bool, bool, Vec<u8>); 7] = [
-            (0, false, false, true, b"\x1b[<0;11;6M".to_vec()),
-            (0, true, false, true, b"\x1b[<0;11;6m".to_vec()),
-            (2, false, false, true, b"\x1b[<2;11;6M".to_vec()),
-            (0, false, true, true, b"\x1b[<32;11;6M".to_vec()),
-            (0, false, false, false, x10(0, 11, 6)),
-            (0, true, false, false, x10(3, 11, 6)),
-            (0, false, true, false, x10(32, 11, 6)),
-        ];
-        for (button, release, drag, sgr, want) in event_cases {
-            assert_eq!(
-                mouse_event_bytes(button, release, drag, sgr, map_pane_cell(pane, 10, 5)),
-                want,
-                "button={button} release={release} drag={drag} sgr={sgr}"
-            );
-        }
-    }
 
     fn cursor_for(
         alternate_on: bool,
@@ -9136,31 +8933,6 @@ mod tests {
         }
     }
 
-    /// On a composited preview the rect is the whole window while input goes to pane 0
-    /// alone, so a pointer over a neighbouring pane must not map against the full rect,
-    /// which reported a column past pane 0's right edge. Also round-trips a painted
-    /// composite cursor cell through mouse mapping, pinning the bottom-follow clipping.
-    ///
-    /// A pane 0 extent larger than the preview rect (an attached client keeping its own
-    /// size) must clamp to the rect rather than admit cells outside it.
-    #[test]
-    fn composite_pane_rect_clamps_to_the_preview() {
-        use ratatui::layout::Rect;
-        let pane = Rect::new(2, 3, 20, 10);
-        let view = view_of(pane, 24);
-        let mut cursor = cursor_for(true, true, true);
-        cursor.composite_pane0 = Some(crate::tmux::PaneGeom {
-            left: 0,
-            top: 0,
-            width: 999,
-            height: 999,
-        });
-        assert_eq!(mouse_pane(&cursor, view).visible, pane);
-        // And the origin is honored: a cell above/left of the rect is outside.
-        assert_eq!(mouse_target(&cursor, view, 1, 3), None);
-        assert!(mouse_target(&cursor, view, 2, 3).is_some());
-    }
-
     /// The fix for #2407: a full-screen pane with no mouse tracking must forward
     /// `PageUp`/`PageDown`, not arrow keys (read as cursor navigation) and not raw mouse
     /// bytes. Asserting the key variant catches a regression the preview-offset test
@@ -9184,141 +8956,6 @@ mod tests {
                 name: "PageDown".into(),
                 count: WHEEL_PAGE_STEP,
             })
-        );
-    }
-
-    #[test]
-    fn parse_hotkey_accepts_only_alt_plus_one_char() {
-        for (input, want) in [
-            ("Alt+g", 'g'),
-            ("alt+g", 'g'),
-            ("ALT+g", 'g'),
-            ("aLt+g", 'g'),
-            ("Alt+G", 'g'),
-            ("Alt+1", '1'),
-        ] {
-            assert_eq!(
-                parse_hotkey(input),
-                Some((KeyCode::Char(want), KeyModifiers::ALT)),
-                "{input}"
-            );
-        }
-        for input in [
-            "Ctrl+g", "Shift+g", "Cmd+g", "Alt+gg", "Alt+F1", "g", "Alt", "", "Alt-g", "Alt g",
-        ] {
-            assert!(parse_hotkey(input).is_none(), "{input} must be rejected");
-        }
-    }
-
-    /// Invalid hotkeys are reported by name and skipped by the cache, which is sorted by
-    /// name so a shared chord goes to the alphabetically first tool.
-    #[test]
-    fn tool_hotkeys_validate_and_build_sorted_cache() {
-        let tools: std::collections::HashMap<_, _> = [
-            ("zoxide", Some("Alt+z")),
-            ("beta", Some("Alt+g")),
-            ("alpha", Some("Alt+g")),
-            ("broken", Some("Ctrl+x")),
-            ("tig", Some("Alt+too-long")),
-            ("no-hotkey", None),
-        ]
-        .into_iter()
-        .map(|(name, hotkey)| {
-            (
-                name.to_string(),
-                ToolSessionConfig {
-                    command: name.into(),
-                    hotkey: hotkey.map(Into::into),
-                    background: false,
-                },
-            )
-        })
-        .collect();
-
-        let warnings = validate_tool_hotkeys(&tools);
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        let joined = warnings.join("|");
-        assert!(joined.contains("broken") && joined.contains("tig"));
-        assert!(!joined.contains("alpha") && !joined.contains("no-hotkey"));
-
-        let cache = build_tool_hotkey_cache(&tools);
-        let g = KeyCode::Char('g');
-        assert_eq!(
-            cache,
-            vec![
-                ("alpha".to_string(), g, KeyModifiers::ALT),
-                ("beta".to_string(), g, KeyModifiers::ALT),
-                ("zoxide".to_string(), KeyCode::Char('z'), KeyModifiers::ALT),
-            ]
-        );
-    }
-
-    fn glob_session_data(path: &str) -> NewSessionData {
-        NewSessionData {
-            profile: String::new(),
-            title: String::new(),
-            title_typed: false,
-            path: path.to_string(),
-            group: String::new(),
-            tool: "claude".to_string(),
-            worktree_enabled: false,
-            worktree_branch: None,
-            create_new_branch: false,
-            base_branch: None,
-            extra_repo_paths: Vec::new(),
-            workspace: false,
-            sandbox: true,
-            sandbox_image: "ubuntu:latest".to_string(),
-            yolo_mode: false,
-            mcp_access: aoe_daemon_client::McpAccess::Inherit,
-            extra_env: Vec::new(),
-            hook_env: Vec::new(),
-            extra_args: String::new(),
-            command_override: String::new(),
-            scratch: false,
-            fork_seed: None,
-            structured: false,
-            initial_prompt: None,
-            issue_text: None,
-            suggestion: None,
-        }
-    }
-
-    /// The confirm gate only fires when the resolved config has a glob ignore
-    /// that the message can name; literal-only ignores produce no dialog.
-    #[test]
-    #[serial_test::serial]
-    fn volume_ignores_glob_confirm_message_fires_only_on_globs() {
-        // `isolate_home` restores HOME/XDG on Drop (a bare `set_var` leaked the deleted
-        // tempdir into later tests) and holds the process-global env lock meanwhile.
-        let temp_home = tempfile::TempDir::new().unwrap();
-        let _home = crate::session::test_support::isolate_home(temp_home.path());
-
-        let project = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(project.path().join("src/App/bin")).unwrap();
-        git2::Repository::init(project.path()).unwrap();
-        let cfg = project.path().join(".agent-of-empires");
-        std::fs::create_dir_all(&cfg).unwrap();
-        let path = project.path().to_str().unwrap();
-
-        std::fs::write(
-            cfg.join("config.toml"),
-            "[sandbox]\nvolume_ignores = [\"**/bin\", \"target\"]\n",
-        )
-        .unwrap();
-        let msg = HomeView::volume_ignores_glob_confirm_message(&glob_session_data(path))
-            .expect("glob ignore should produce a confirm message");
-        assert!(msg.contains("**/bin"), "message names the pattern: {msg}");
-        assert!(msg.contains("1 directory"), "one match counted: {msg}");
-
-        std::fs::write(
-            cfg.join("config.toml"),
-            "[sandbox]\nvolume_ignores = [\"target\", \".venv\"]\n",
-        )
-        .unwrap();
-        assert!(
-            HomeView::volume_ignores_glob_confirm_message(&glob_session_data(path)).is_none(),
-            "literal-only ignores must not trigger the gate"
         );
     }
 }

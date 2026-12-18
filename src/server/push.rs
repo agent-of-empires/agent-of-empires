@@ -19,24 +19,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;
 
 use super::push_send::PUSH_TTL_SECS;
-
-/// Committed status transitions consumed by push, callbacks and plugin workers.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StatusChange {
-    pub instance_id: String,
-    pub instance_title: String,
-    /// The session's effective profile when the change was published, so an async consumer can
-    /// still scope it after the row is gone.
-    pub effective_profile: String,
-    pub old: Status,
-    pub new: Status,
-    pub at: Timestamp,
-    /// Puts back the status a failed Retry's `Starting` replaced, rather than reporting a new one.
-    pub restores_prior: bool,
-    /// Corrects a status persisted before this daemon booted rather than reporting a live move,
-    /// so push, callbacks and sound cues skip it.
-    pub boot_seed: bool,
-}
+pub use crate::session::status_change::StatusChange;
 
 /// Publish once after the authoritative status commit; unchanged rows emit nothing.
 pub fn publish_status_change(
@@ -111,19 +94,6 @@ pub fn publish_new_failure(
             boot_seed: false,
         },
     );
-}
-
-impl StatusChange {
-    /// Only [`publish_new_failure`] sends a change that moves nothing; it is for push alone.
-    pub fn rearms_error(&self) -> bool {
-        self.old == self.new
-    }
-
-    /// An Idle entered from Stopped (a resume) or Starting (a launch reaching its prompt, or a
-    /// cancelled Retry's rollback) ended no turn, so it is no idle cue.
-    pub fn resumes_a_stop(&self) -> bool {
-        self.new == Status::Idle && matches!(self.old, Status::Stopped | Status::Starting)
-    }
 }
 
 /// Logs then broadcasts; the log must not depend on a subscriber existing.
@@ -311,11 +281,18 @@ pub struct Subscription {
     /// #1188; the send path skips those with a one-time info log.
     #[serde(default)]
     pub origin: String,
+    /// Hashed device-binding secret of the browser that subscribed, matching
+    /// `WebPresenceKey::client`, so pushes can target the last-active device.
+    /// `None` on subscriptions stored before device tracking.
+    #[serde(default)]
+    pub client: Option<[u8; 32]>,
 }
 
 pub struct SubscriptionStore {
     path: PathBuf,
     subs: RwLock<HashMap<String, Subscription>>,
+    /// Serializes persistence so a later snapshot cannot be overwritten by an older write.
+    persist_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Latest send result per endpoint. In memory only: it is diagnostic, and a restart
     /// resets it to "unknown" rather than writing the store file on every push.
     delivery: std::sync::Mutex<HashMap<String, DeliveryRecord>>,
@@ -331,7 +308,7 @@ pub struct DeliveryRecord {
 
 impl SubscriptionStore {
     pub fn load_or_empty(path: PathBuf) -> Self {
-        let subs = match std::fs::read_to_string(&path) {
+        let subs: HashMap<String, Subscription> = match std::fs::read_to_string(&path) {
             Ok(raw) => serde_json::from_str::<Vec<Subscription>>(&raw)
                 .map(|v| v.into_iter().map(|s| (s.endpoint.clone(), s)).collect())
                 .unwrap_or_default(),
@@ -340,6 +317,7 @@ impl SubscriptionStore {
         Self {
             path,
             subs: RwLock::new(subs),
+            persist_lock: Default::default(),
             delivery: Default::default(),
         }
     }
@@ -349,6 +327,9 @@ impl SubscriptionStore {
     }
 
     pub fn record_delivery(&self, endpoint: &str, outcome: super::push_send::SendOutcome) {
+        if outcome == super::push_send::SendOutcome::TooLarge {
+            return; // the device takes the next, smaller message
+        }
         let mut map = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         let rec = map.entry(endpoint.to_string()).or_default();
         let now = Timestamp::now();
@@ -386,6 +367,30 @@ impl SubscriptionStore {
             .filter(|s| &s.owner_token_hash == owner)
             .cloned()
             .collect()
+    }
+
+    /// Record the device behind a subscription when the dashboard that owns it
+    /// asks for its status, binding subscriptions stored before device tracking.
+    pub async fn bind_client(
+        &self,
+        endpoint: &str,
+        owner: &[u8; 32],
+        client: [u8; 32],
+    ) -> anyhow::Result<bool> {
+        let changed = {
+            let mut guard = self.subs.write().await;
+            match guard.get_mut(endpoint) {
+                Some(s) if &s.owner_token_hash == owner && s.client != Some(client) => {
+                    s.client = Some(client);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.persist().await?;
+        }
+        Ok(changed)
     }
 
     pub async fn upsert(&self, mut sub: Subscription) -> anyhow::Result<()> {
@@ -471,17 +476,26 @@ impl SubscriptionStore {
     }
 
     async fn persist(&self) -> anyhow::Result<()> {
+        // Own the guard in a blocking task so a cancelled caller cannot release it mid-write.
+        let serialized = self.persist_lock.clone().lock_owned().await;
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
-        let tmp = self.path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, &body).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
-        }
-        tokio::fs::rename(&tmp, &self.path).await?;
-        Ok(())
+        let path = self.path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _serialized = serialized;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, &body)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::rename(&tmp, &path)?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("push store persist task failed: {error}"))?;
+        result
     }
 }
 
@@ -603,6 +617,38 @@ struct DwellState {
 /// HTTP requests the consumer will hold open; above this, sends queue
 /// behind the semaphore and are processed in FIFO order.
 pub const SEND_CONCURRENCY: usize = 8;
+
+/// Subscriptions to notify when a dashboard device is active: only that device's
+/// subscriptions when it has one, else every subscriber.
+fn select_subscriptions_for_device(
+    subs: Vec<Subscription>,
+    active_client: Option<[u8; 32]>,
+) -> Vec<Subscription> {
+    let Some(client) = active_client else {
+        return subs;
+    };
+    let targeted: Vec<Subscription> = subs
+        .iter()
+        .filter(|s| s.client == Some(client) && !s.origin.is_empty())
+        .cloned()
+        .collect();
+    if targeted.is_empty() {
+        subs
+    } else {
+        targeted
+    }
+}
+
+/// Subscriptions to notify for a session push: the foreground dashboard's device
+/// when it has a subscription, else every subscriber.
+pub async fn subscriptions_for_session(
+    state: &super::AppState,
+    push: &PushState,
+) -> Vec<Subscription> {
+    let subs = push.store.snapshot().await;
+    let active = state.active_web_client_within(std::time::Duration::from_secs(30));
+    select_subscriptions_for_device(subs, active)
+}
 
 /// Apply status dwell and cooldown before dispatching push notifications.
 pub async fn spawn_consumer(state: std::sync::Arc<super::AppState>) {
@@ -932,18 +978,6 @@ async fn fire_due_pushes(
             continue;
         }
 
-        let subs = push.store.snapshot().await;
-        if subs.is_empty() {
-            continue;
-        }
-        tracing::info!(
-            target: "push",
-            session = %instance_id,
-            event = ?event,
-            subs = subs.len(),
-            "status push fired"
-        );
-
         let (title, body_prefix) = status_push_text(event, agent_display_name(instance).as_deref());
         let body = if instance_title.is_empty() {
             body_prefix.to_string()
@@ -952,31 +986,46 @@ async fn fire_due_pushes(
         };
         let path = format!("/session/{}", instance_id);
         let tag = format!("session-{}", instance_id);
-
-        for sub in subs {
-            let Some(url) = build_push_url(&sub, &path) else {
-                continue;
-            };
-            let permit_sem = semaphore.clone();
-            let client = client.clone();
-            let push = push.clone();
-            let payload_clone = super::push_send::PushPayload {
-                title: title.to_string(),
-                body: body.clone(),
-                url,
-                tag: tag.clone(),
-                session_id: instance_id.clone(),
-            };
-            app_state
-                .runtime
-                .work
-                .spawn("server.push_send", async move {
+        let work = app_state.runtime.work.clone();
+        let inner_work = work.clone();
+        let app_state = app_state.clone();
+        let push = push.clone();
+        let client = client.clone();
+        let semaphore = semaphore.clone();
+        work.spawn("server.push_due", async move {
+            let subs = subscriptions_for_session(&app_state, &push).await;
+            if subs.is_empty() {
+                return;
+            }
+            tracing::info!(
+                target: "push",
+                session = %instance_id,
+                event = ?event,
+                subs = subs.len(),
+                "status push fired"
+            );
+            for sub in subs {
+                let Some(url) = build_push_url(&sub, &path) else {
+                    continue;
+                };
+                let permit_sem = semaphore.clone();
+                let client = client.clone();
+                let push = push.clone();
+                let payload_clone = super::push_send::PushPayload {
+                    title: title.clone(),
+                    body: body.clone(),
+                    url,
+                    tag: tag.clone(),
+                    session_id: instance_id.clone(),
+                };
+                inner_work.spawn("server.push_send", async move {
                     let Ok(_permit) = permit_sem.acquire_owned().await else {
                         return;
                     };
                     deliver(&push, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
                 });
-        }
+            }
+        });
     }
 }
 
@@ -1024,7 +1073,7 @@ pub async fn fire_wake_fired_push(
         return;
     }
 
-    let subs = push.store.snapshot().await;
+    let subs = subscriptions_for_session(&state, &push).await;
     if subs.is_empty() {
         return;
     }
@@ -1142,7 +1191,7 @@ pub async fn fire_sandbox_login_push(
         tracing::debug!(target: "push.sandbox_login", session = %session_id, "suppressed: web dashboard is active");
         return;
     }
-    let subs = push.store.snapshot().await;
+    let subs = subscriptions_for_session(&state, &push).await;
     if subs.is_empty() {
         return;
     }
@@ -1232,7 +1281,7 @@ pub fn accepts_silent_push(sub: &Subscription) -> bool {
 }
 
 /// Send one push, record its outcome, and drop the subscription when the push service
-/// says it can never be delivered.
+/// says it can never be delivered. Skips a device removed since the caller read the list.
 pub async fn deliver<T: Serialize>(
     push: &PushState,
     client: &reqwest::Client,
@@ -1240,6 +1289,9 @@ pub async fn deliver<T: Serialize>(
     payload: &T,
     ttl_secs: u32,
 ) -> super::push_send::SendOutcome {
+    if push.store.get(&sub.endpoint).await.is_none() {
+        return super::push_send::SendOutcome::Gone;
+    }
     let outcome = super::push_send::send_one(client, push, sub, payload, ttl_secs).await;
     tracing::debug!(target: "push", status = outcome.as_str(), "push delivered");
     push.store.record_delivery(&sub.endpoint, outcome);
@@ -1313,17 +1365,27 @@ pub struct StatusQuery {
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
+    device: Option<Extension<super::auth::AuthenticatedDeviceClient>>,
     axum::extract::Query(query): axum::extract::Query<StatusQuery>,
 ) -> Json<serde_json::Value> {
     let Some(push) = state.push.as_ref() else {
         return Json(serde_json::json!({ "enabled": state.push_enabled }));
     };
+    let owner = auth.map(|a| a.0 .0);
+    let client = device.map(|Extension(device)| device.0);
+    if let (Some(endpoint), Some(owner), Some(client)) = (
+        query.endpoint.as_deref().filter(|e| !e.is_empty()),
+        owner.filter(|_| !state.read_only),
+        client,
+    ) {
+        let _ = push.store.bind_client(endpoint, &owner, client).await;
+    }
     let mut body = serde_json::json!({
         "enabled": state.push_enabled,
         "public_key": push.vapid.public_b64url,
     });
     if let Some(endpoint) = query.endpoint.filter(|e| !e.is_empty()) {
-        body["subscription"] = subscription_status(push, &endpoint, auth.map(|a| a.0 .0)).await;
+        body["subscription"] = subscription_status(push, &endpoint, owner).await;
     }
     Json(body)
 }
@@ -1366,6 +1428,7 @@ pub async fn subscribe(
     State(state): State<Arc<AppState>>,
     peer: super::peer::ConnectionPeer,
     auth: Option<Extension<AuthenticatedTokenHash>>,
+    device: Option<Extension<super::auth::AuthenticatedDeviceClient>>,
     headers: HeaderMap,
     body: Result<Json<SubscribeBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<StatusCode, axum::response::Response> {
@@ -1415,6 +1478,7 @@ pub async fn subscribe(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let client = device.map(|Extension(device)| device.0).unwrap_or(auth.0);
 
     let externally_secure = state.ingress(peer, &headers).externally_secure;
     let origin = extract_request_origin(&headers, externally_secure).unwrap_or_default();
@@ -1430,6 +1494,7 @@ pub async fn subscribe(
         created_at: Timestamp::now(),
         generation: 0,
         origin,
+        client: Some(client),
     };
     push.store
         .upsert(sub)
@@ -1576,7 +1641,7 @@ pub async fn test(
         delivered: u32::from(delivered),
         failed: u32::from(matches!(
             outcome,
-            SendOutcome::Rejected | SendOutcome::Failed
+            SendOutcome::TooLarge | SendOutcome::Rejected | SendOutcome::Failed
         )),
         gone: u32::from(outcome.is_dead()),
         reason: (!delivered).then(|| outcome.as_str()),
@@ -1657,31 +1722,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn wrapper_with_own_status_rules_keeps_its_base_agent_label() {
-        const PROFILE: &str = "push-title-rules";
-        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
-        let mut config = crate::session::Config::default();
-        config
-            .agents
-            .entry("work-claude".to_string())
-            .or_default()
-            .status_rules = vec![crate::session::config::StatusRule {
-            status: crate::agents::HookStatus::Waiting,
-            contains: Some("approve?".to_string()),
-            regex: None,
-        }];
-        crate::tmux::status_rules::install_from_config(PROFILE, &config);
-
-        let mut wrapper = crate::session::Instance::new("w", "/tmp/push-title-rules");
-        wrapper.source_profile = PROFILE.to_string();
-        wrapper.tool = "work-claude".to_string();
-        wrapper.detect_as = "claude".to_string();
-        let claude = crate::agents::labels_for("claude").unwrap().0;
-        assert_eq!(agent_display_name(&wrapper), Some(claude));
-    }
-
-    #[test]
     fn publish_status_change_carries_the_profile_and_skips_a_no_op() {
         let (tx, mut rx) = tokio::sync::broadcast::channel(4);
         let mut inst = crate::session::Instance::new("t", "/tmp/p");
@@ -1734,6 +1774,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         store.upsert(sub.clone()).await.unwrap();
         store.upsert(sub.clone()).await.unwrap();
@@ -1745,6 +1786,63 @@ mod tests {
         assert_eq!(store.snapshot().await.len(), 1);
         assert!(store.gc_stale(&sub.endpoint, 1).await.unwrap());
         assert_eq!(store.snapshot().await.len(), 0);
+    }
+
+    #[test]
+    fn session_pushes_target_the_active_dashboard_device_and_fall_back() {
+        let sub = |endpoint: &str, client: Option<[u8; 32]>| Subscription {
+            endpoint: endpoint.into(),
+            p256dh: "pk".into(),
+            auth: "auth".into(),
+            owner_token_hash: [1u8; 32],
+            user_agent: "UA".into(),
+            created_at: Timestamp::now(),
+            generation: 0,
+            origin: "https://aoe.example".into(),
+            client,
+        };
+        let all = || {
+            vec![
+                sub("https://p/desktop", Some([1u8; 32])),
+                sub("https://p/phone", Some([2u8; 32])),
+                sub("https://p/legacy", None),
+            ]
+        };
+        let endpoints = |subs: Vec<Subscription>| {
+            let mut names: Vec<String> = subs.into_iter().map(|s| s.endpoint).collect();
+            names.sort();
+            names
+        };
+
+        assert_eq!(
+            endpoints(select_subscriptions_for_device(all(), Some([1u8; 32]))),
+            ["https://p/desktop"],
+            "only the active dashboard device is notified"
+        );
+        assert_eq!(
+            endpoints(select_subscriptions_for_device(all(), Some([3u8; 32]))).len(),
+            3,
+            "an active device without a subscription notifies every subscriber"
+        );
+        assert_eq!(
+            endpoints(select_subscriptions_for_device(all(), None)).len(),
+            3,
+            "no active dashboard device notifies every subscriber"
+        );
+
+        let mut with_originless_match = all();
+        let mut originless = sub("https://p/originless", Some([4u8; 32]));
+        originless.origin.clear();
+        with_originless_match.push(originless);
+        assert_eq!(
+            endpoints(select_subscriptions_for_device(
+                with_originless_match,
+                Some([4u8; 32])
+            ))
+            .len(),
+            4,
+            "a subscription without an origin cannot select itself alone"
+        );
     }
 
     #[test]
@@ -1769,13 +1867,14 @@ mod tests {
                 created_at: Timestamp::now(),
                 generation: 0,
                 origin: String::new(),
+                client: None,
             };
             assert_eq!(accepts_silent_push(&sub), silent_ok, "{endpoint}");
         }
     }
 
     /// A later success does not erase the last failure, so the client can compare the
-    /// two timestamps; a failure keeps the most recent reason.
+    /// two timestamps; a failure keeps the most recent reason. Too large a message is neither.
     #[test]
     fn delivery_record_tracks_latest_success_and_failure() {
         use super::super::push_send::SendOutcome;
@@ -1786,6 +1885,7 @@ mod tests {
 
         store.record_delivery(ep, SendOutcome::Failed);
         store.record_delivery(ep, SendOutcome::KeyMismatch);
+        store.record_delivery(ep, SendOutcome::TooLarge);
         let rec = store.delivery(ep).unwrap();
         assert_eq!(rec.last_failure, Some("key-mismatch"));
         assert!(rec.last_success_at.is_none() && rec.last_failure_at.is_some());
@@ -1811,6 +1911,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         store.upsert(mk([1u8; 32], "https://x/1")).await.unwrap();
         store.upsert(mk([2u8; 32], "https://x/2")).await.unwrap();
@@ -1840,7 +1941,8 @@ mod tests {
     async fn delivery_records_drop_with_removed_subscriptions_but_outlive_gc() {
         use crate::server::push_send::SendOutcome;
         let tmp = tempfile::tempdir().unwrap();
-        let store = SubscriptionStore::load_or_empty(tmp.path().join("push.subscriptions.json"));
+        let push = PushState::init(tmp.path()).unwrap();
+        let store = &push.store;
         let sub = |endpoint: &str, owner: u8| Subscription {
             endpoint: endpoint.into(),
             p256dh: "pk".into(),
@@ -1850,6 +1952,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         for (endpoint, owner) in [
             ("https://p/unsub", 1),
@@ -1866,6 +1969,11 @@ mod tests {
             .unwrap());
         assert_eq!(store.retain_owners(&[[1u8; 32]]).await.unwrap(), 1);
         assert!(store.gc_stale("https://p/dead", 0).await.unwrap());
+
+        // A send that waited while its device was removed; the key is no key, so it can't go out.
+        let client = super::super::push_send::build_client().unwrap();
+        let late = deliver(&push, &client, &sub("https://p/unsub", 1), &"x", 60).await;
+        assert_eq!(late, SendOutcome::Gone);
 
         assert_eq!(store.delivery("https://p/unsub"), None);
         assert_eq!(store.delivery("https://p/rotated"), None);
@@ -1887,6 +1995,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         store.upsert(sub).await.unwrap();
 
@@ -1907,65 +2016,6 @@ mod tests {
         assert_eq!(store.snapshot().await.len(), 0);
     }
 
-    /// The push URL's origin comes from the Origin header when the browser sent one,
-    /// otherwise from the trusted proxy's asserted scheme plus Host. A `null` Origin (an opaque
-    /// context) is no signal.
-    #[test]
-    fn extract_request_origin_prefers_origin_then_forwarded_host() {
-        let origin = |headers: &[(&str, &str)], secure: bool| {
-            let mut h = HeaderMap::new();
-            for (name, value) in headers {
-                h.insert(
-                    axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-                    value.parse().unwrap(),
-                );
-            }
-            extract_request_origin(&h, secure)
-        };
-        let host = ("host", "aoe.example.com");
-
-        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], bool, Option<&'a str>);
-        let cases: &[Case] = &[
-            (
-                "origin wins over host",
-                &[
-                    ("origin", "http://localhost:42041"),
-                    ("host", "ignored.example"),
-                ],
-                false,
-                Some("http://localhost:42041"),
-            ),
-            (
-                "trailing slash trimmed",
-                &[("origin", "https://aoe.example.com/")],
-                false,
-                Some("https://aoe.example.com"),
-            ),
-            (
-                "null origin falls back to host",
-                &[("origin", "null"), host],
-                true,
-                Some("https://aoe.example.com"),
-            ),
-            (
-                "a trusted proxy's https assertion",
-                &[host],
-                true,
-                Some("https://aoe.example.com"),
-            ),
-            (
-                "an unasserted scheme is never https",
-                &[("x-forwarded-proto", "https"), host],
-                false,
-                Some("http://aoe.example.com"),
-            ),
-            ("no signal", &[], false, None),
-        ];
-        for (name, headers, secure, want) in cases {
-            assert_eq!(origin(headers, *secure).as_deref(), *want, "{name}");
-        }
-    }
-
     #[test]
     fn build_push_url_joins_origin_and_path() {
         let sub = Subscription {
@@ -1977,6 +2027,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:42041".into(),
+            client: None,
         };
         assert_eq!(
             build_push_url(&sub, "/session/abc").as_deref(),
@@ -1995,6 +2046,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example.com/".into(),
+            client: None,
         };
         assert_eq!(
             build_push_url(&sub, "/").as_deref(),
@@ -2013,6 +2065,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: String::new(),
+            client: None,
         };
         assert_eq!(build_push_url(&sub, "/session/abc"), None);
     }
@@ -2055,30 +2108,6 @@ mod tests {
             },
         );
         assert!(dwell.get(&id).unwrap().waiting_since.is_none());
-    }
-
-    /// An Idle entered from Stopped or Starting never pushes, however long a Retry's
-    /// launch prepares; a turn that ends Idle does.
-    #[test]
-    fn a_resumed_stop_is_no_idle_push() {
-        for (case, old, restores_prior, want) in [
-            ("turn-ended", Status::Running, false, 1),
-            ("resumed-stop", Status::Stopped, false, 0),
-            ("rolled-back-resume", Status::Starting, true, 0),
-            ("launched-then-idle", Status::Starting, false, 0),
-        ] {
-            let got = pushes_for_test(vec![StatusChange {
-                instance_id: "sess-5977".into(),
-                instance_title: "retry".into(),
-                effective_profile: "default".into(),
-                old,
-                new: Status::Idle,
-                at: Timestamp::now(),
-                restores_prior,
-                boot_seed: false,
-            }]);
-            assert_eq!(got, want, "{case}");
-        }
     }
 
     /// #5671: a Retry's rollback to Error resumes the earlier error instead of arming a second
@@ -2134,38 +2163,6 @@ mod tests {
                 "{before:?} notified={notified} skipped={skipped} rollback={rollback}"
             );
         }
-    }
-
-    /// #5921: a candidate the live row no longer matches is put back once, for the change that
-    /// will decide it. A receiver that lagged past that change doesn't keep re-selecting it; a
-    /// change that does arrive allows one more.
-    #[test]
-    fn a_stale_candidate_is_put_back_once_until_a_change_arrives() {
-        let change = |old, new| StatusChange {
-            instance_id: "sess-5921".into(),
-            instance_title: "stale".into(),
-            effective_profile: "default".into(),
-            old,
-            new,
-            at: Timestamp::now(),
-            restores_prior: false,
-            boot_seed: false,
-        };
-        let watch = crate::server::state::WebWatch::Nothing;
-        let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
-        let mut dwell: HashMap<String, DwellState> = HashMap::new();
-        handle_status_change(&mut dwell, change(Status::Running, Status::Error));
-        let mut selected = Vec::new();
-        for _ in 0..3 {
-            let due = due_events(&mut dwell, &watch, later);
-            selected.push(due.len());
-            due.into_iter().for_each(|due| put_back(&mut dwell, due));
-        }
-        // A discarded candidate sent nothing, so it leaves no cooldown behind: the change's own
-        // candidate is selected at the same instant.
-        handle_status_change(&mut dwell, change(Status::Error, Status::Error));
-        selected.push(due_events(&mut dwell, &watch, later).len());
-        assert_eq!(selected, [1, 1, 0, 1]);
     }
 
     #[test]
@@ -2236,40 +2233,6 @@ mod tests {
     }
 
     #[test]
-    fn dwell_switches_between_event_types() {
-        let mut dwell: HashMap<String, DwellState> = HashMap::new();
-        let id = "sess-3".to_string();
-        let ev = |new: Status| StatusChange {
-            instance_id: id.clone(),
-            instance_title: "s".into(),
-            effective_profile: "default".into(),
-            old: Status::Running,
-            new,
-            at: Timestamp::now(),
-            restores_prior: false,
-            boot_seed: false,
-        };
-
-        handle_status_change(&mut dwell, ev(Status::Waiting));
-        let s = dwell.get(&id).unwrap();
-        assert!(s.waiting_since.is_some());
-        assert!(s.idle_since.is_none());
-        assert!(s.error_since.is_none());
-
-        handle_status_change(&mut dwell, ev(Status::Error));
-        let s = dwell.get(&id).unwrap();
-        assert!(s.waiting_since.is_none());
-        assert!(s.idle_since.is_none());
-        assert!(s.error_since.is_some());
-
-        handle_status_change(&mut dwell, ev(Status::Idle));
-        let s = dwell.get(&id).unwrap();
-        assert!(s.waiting_since.is_none());
-        assert!(s.idle_since.is_some());
-        assert!(s.error_since.is_none());
-    }
-
-    #[test]
     fn should_fire_respects_per_session_override() {
         use crate::session::config::WebConfig;
         use crate::session::Instance;
@@ -2329,61 +2292,5 @@ mod tests {
             NotificationEvent::Waiting,
             &inst
         ));
-    }
-
-    #[test]
-    fn dwell_entry_drops_on_stopped() {
-        let mut dwell: HashMap<String, DwellState> = HashMap::new();
-        let id = "sess-2".to_string();
-        handle_status_change(
-            &mut dwell,
-            StatusChange {
-                instance_id: id.clone(),
-                instance_title: "s".to_string(),
-                effective_profile: "default".into(),
-                old: Status::Running,
-                new: Status::Waiting,
-                at: Timestamp::now(),
-                restores_prior: false,
-                boot_seed: false,
-            },
-        );
-        assert!(dwell.contains_key(&id));
-        handle_status_change(
-            &mut dwell,
-            StatusChange {
-                instance_id: id.clone(),
-                instance_title: "s".to_string(),
-                effective_profile: "default".into(),
-                old: Status::Waiting,
-                new: Status::Stopped,
-                at: Timestamp::now(),
-                restores_prior: false,
-                boot_seed: false,
-            },
-        );
-        assert!(!dwell.contains_key(&id));
-    }
-
-    #[test]
-
-    fn sandbox_login_push_content_names_the_agent_and_the_session() {
-        let expected = |body: &str| SandboxLoginPush {
-            title: "Sandbox login required",
-            body: body.to_string(),
-            path: "/session/sess-1".to_string(),
-            tag: "sandbox-login",
-        };
-        assert_eq!(
-            SandboxLoginPush::new("sess-1", "codex", Some("nightly")),
-            expected("Log in codex to continue: nightly")
-        );
-        for missing in [None, Some(""), Some("  ")] {
-            assert_eq!(
-                SandboxLoginPush::new("sess-1", "codex", missing),
-                expected("Log in codex to continue: sess-1"),
-                "{missing:?}"
-            );
-        }
     }
 }

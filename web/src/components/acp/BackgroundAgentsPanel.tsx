@@ -19,6 +19,8 @@ import {
   type LifecycleRun,
   type SubagentRecord,
 } from "../../lib/acpTypes";
+import type { AgentProfile } from "../../lib/agentProfile";
+import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
 import { cancelSubagent } from "../../lib/api";
 import { reportError } from "../../lib/toastBus";
 import {
@@ -72,15 +74,29 @@ interface PanelProps {
   focus?: AgentFocus | null;
   /** Reveals the transcript where the pane covers it, as on mobile. */
   onShowThread?: () => void;
+  /** The session's `agent_profile`; the pane sits outside the structured view's provider. */
+  agentProfile?: AgentProfile;
 }
 
 type Kind = "all" | "shells" | "agents";
 
-export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread }: PanelProps) {
+export function BackgroundAgentsPanel({ agentProfile, ...props }: PanelProps) {
+  return (
+    <AgentProfileProvider profile={agentProfile}>
+      <PanelBody {...props} />
+    </AgentProfileProvider>
+  );
+}
+
+function PanelBody({ sessionId, readOnly, focus, onShowThread }: Omit<PanelProps, "agentProfile">) {
+  const profile = useAgentProfile();
   const background = useBackgroundAgents(sessionId);
   const subagents = useSubagents(sessionId);
   const activity = useActivity(sessionId);
-  const agents = useMemo(() => paneAgents(background, subagents, activity), [background, subagents, activity]);
+  const agents = useMemo(
+    () => paneAgents(background, subagents, activity, profile),
+    [background, subagents, activity, profile],
+  );
   const stopSession = readOnly ? null : sessionId;
   const backgroundTasks = useBackgroundTasks(sessionId);
   const workflowRuns = useWorkflowRuns(sessionId);

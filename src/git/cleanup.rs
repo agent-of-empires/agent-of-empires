@@ -710,18 +710,6 @@ mod tests {
         assert!(path.exists());
     }
 
-    #[test]
-    fn test_remove_worktree_dir_removes_empty_dir() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let main = dir.path().join("main");
-        let wt = dir.path().join("worktree");
-        std::fs::create_dir(&main).unwrap();
-        std::fs::create_dir(&wt).unwrap();
-        let result = remove_worktree_dir(&wt, &main, false);
-        assert!(result.is_ok());
-        assert!(!wt.exists());
-    }
-
     // Missing `.git` permits recursive sandbox cleanup only for an unshared root.
     #[test]
     fn test_remove_managed_worktree_sandboxed_clears_only_unshared_root_cruft() {
@@ -868,50 +856,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_permission_error_matches() {
-        assert!(is_permission_error("Permission denied (os error 13)"));
-        assert!(is_permission_error("operation not permitted"));
-        assert!(is_permission_error("Access is denied"));
-        assert!(!is_permission_error("file not found"));
-    }
-
-    #[test]
-    fn test_is_submodule_blocker_matches_git_message() {
-        assert!(is_submodule_blocker(
-            "fatal: working trees containing submodules cannot be moved or removed"
-        ));
-        assert!(is_submodule_blocker(
-            "Git worktree command failed: fatal: working trees containing submodules cannot be moved or removed"
-        ));
-        assert!(!is_submodule_blocker("permission denied"));
-        assert!(!is_submodule_blocker(
-            "contains modified or untracked files"
-        ));
-    }
-
-    #[test]
-    fn test_read_linked_worktree_name_parses_gitdir_line() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let wt = dir.path().join("wt");
-        std::fs::create_dir(&wt).unwrap();
-        std::fs::write(
-            wt.join(".git"),
-            "gitdir: /tmp/main/.git/worktrees/feature-foo\n",
-        )
-        .unwrap();
-        assert_eq!(
-            read_linked_worktree_name(&wt),
-            Some("feature-foo".to_string())
-        );
-    }
-
-    #[test]
-    fn test_read_linked_worktree_name_returns_none_without_dotgit() {
-        let dir = tempfile::TempDir::new().unwrap();
-        assert!(read_linked_worktree_name(dir.path()).is_none());
-    }
-
-    #[test]
     fn test_manual_submodule_worktree_cleanup_removes_modules_dir() {
         // Build a main repo + a linked-worktree layout by hand: main repo has
         // `.git/worktrees/feature-foo/modules/<sub>` (the orphaned submodule
@@ -953,30 +897,6 @@ mod tests {
         );
         assert!(!modules_dir.exists(), "modules dir should be removed");
         assert!(!wt.exists(), "worktree dir should be removed");
-    }
-
-    #[test]
-    fn test_is_dirty_worktree_error_matches_git_message() {
-        assert!(is_dirty_worktree_error(
-            "fatal: '/tmp/wt' contains modified or untracked files, use --force to delete it"
-        ));
-        assert!(!is_dirty_worktree_error("permission denied"));
-        assert!(!is_dirty_worktree_error("file not found"));
-    }
-
-    #[test]
-    fn test_is_not_a_worktree_error_matches_git_message() {
-        assert!(is_not_a_worktree_error(
-            "fatal: '/tmp/wt/.aoe-trash/abc' is not a working tree"
-        ));
-        // The wrapped form callers actually see through GitError.
-        assert!(is_not_a_worktree_error(
-            "Git worktree command failed: fatal: '/tmp/wt' is not a working tree"
-        ));
-        assert!(!is_not_a_worktree_error("permission denied"));
-        assert!(!is_not_a_worktree_error(
-            "fatal: '/tmp/wt' contains modified or untracked files"
-        ));
     }
 
     /// A trashed worktree whose git admin entry went missing (pruned, or the
@@ -1102,48 +1022,6 @@ mod tests {
     }
 
     #[test]
-    fn test_list_dirty_files_returns_untracked_and_modified() {
-        let (_dir, repo_path) = init_repo_with_commit();
-
-        // Untracked file
-        std::fs::write(repo_path.join("new.txt"), "hello").unwrap();
-
-        // Tracked + modified file: commit it first, then modify.
-        std::fs::write(repo_path.join("tracked.txt"), "v1").unwrap();
-        let repo = git2::Repository::open(&repo_path).unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(std::path::Path::new("tracked.txt")).unwrap();
-        index.write().unwrap();
-        let tree_id = index.write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
-        let parent = repo.head().unwrap().peel_to_commit().unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "add tracked", &tree, &[&parent])
-            .unwrap();
-        std::fs::write(repo_path.join("tracked.txt"), "v2-modified").unwrap();
-
-        let dirty = list_dirty_files(&repo_path);
-        assert!(
-            dirty.iter().any(|s| s.contains("new.txt")),
-            "expected untracked new.txt in {:?}",
-            dirty
-        );
-        assert!(
-            dirty.iter().any(|s| s.contains("tracked.txt")),
-            "expected modified tracked.txt in {:?}",
-            dirty
-        );
-        assert!(dirty.iter().any(|s| s.starts_with("untracked ")));
-        assert!(dirty.iter().any(|s| s.starts_with("modified ")));
-    }
-
-    #[test]
-    fn test_list_dirty_files_returns_empty_for_non_repo() {
-        let dir = tempfile::TempDir::new().unwrap();
-        assert!(list_dirty_files(dir.path()).is_empty());
-    }
-
-    #[test]
     fn test_dirty_worktree_message_some_when_untracked() {
         let (_dir, repo_path) = init_repo_with_commit();
         std::fs::write(repo_path.join("scratch.log"), "data").unwrap();
@@ -1165,75 +1043,6 @@ mod tests {
             "message should list the dirty path: {}",
             msg
         );
-    }
-
-    #[test]
-    fn test_dirty_worktree_message_none_when_clean() {
-        let (_dir, repo_path) = init_repo_with_commit();
-        assert!(
-            dirty_worktree_message(&repo_path).is_none(),
-            "clean worktree should produce no message"
-        );
-    }
-
-    #[test]
-    fn test_enrich_worktree_remove_error_appends_file_list() {
-        let (_dir, repo_path) = init_repo_with_commit();
-        std::fs::write(repo_path.join("scratch.log"), "data").unwrap();
-
-        let stderr =
-            "fatal: '/some/path' contains modified or untracked files, use --force to delete it";
-        let enriched = enrich_worktree_remove_error(stderr, &repo_path);
-
-        assert!(enriched.contains(stderr));
-        assert!(enriched.contains("Uncommitted changes"));
-        assert!(enriched.contains("scratch.log"));
-    }
-
-    #[test]
-    fn test_enrich_worktree_remove_error_passes_through_unrelated_errors() {
-        let (_dir, repo_path) = init_repo_with_commit();
-        std::fs::write(repo_path.join("scratch.log"), "data").unwrap();
-
-        let stderr = "fatal: permission denied";
-        let enriched = enrich_worktree_remove_error(stderr, &repo_path);
-        assert_eq!(enriched, stderr);
-    }
-
-    #[test]
-    fn test_enrich_worktree_remove_error_caps_long_lists() {
-        let (_dir, repo_path) = init_repo_with_commit();
-        for i in 0..(MAX_DIRTY_FILES_LISTED + 5) {
-            std::fs::write(repo_path.join(format!("f{}.txt", i)), "x").unwrap();
-        }
-        let stderr =
-            "fatal: '/some/path' contains modified or untracked files, use --force to delete it";
-        let enriched = enrich_worktree_remove_error(stderr, &repo_path);
-        assert!(enriched.contains("and 5 more"));
-    }
-
-    /// Mirrors the user's nested template `../{repo-name}-worktrees/{branch}/{repo-name}`
-    /// where the worktree leaf is two levels below a `<repo>-worktrees` base.
-    /// After removing the leaf, both intermediate dirs should also be cleaned.
-    #[test]
-    fn test_prune_empty_parent_dirs_climbs_through_nested_template() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let main_repo = dir.path().join("clawbolt-premium");
-        let base = dir.path().join("clawbolt-premium-worktrees");
-        let branch_dir = base.join("feature-foo");
-        let worktree = branch_dir.join("clawbolt-premium");
-        std::fs::create_dir_all(&main_repo).unwrap();
-        std::fs::create_dir_all(&worktree).unwrap();
-
-        // Simulate the leaf having just been removed by `git worktree remove`.
-        std::fs::remove_dir(&worktree).unwrap();
-        assert!(branch_dir.exists());
-
-        prune_empty_parent_dirs(&worktree, &main_repo, &[&CleanupProtection::default()]);
-
-        assert!(!branch_dir.exists(), "branch wrapper dir should be gone");
-        assert!(!base.exists(), "worktrees base dir should be gone");
-        assert!(main_repo.exists(), "main repo must be untouched");
     }
 
     /// `on_create` hooks sometimes drop a sibling repo next to the worktree

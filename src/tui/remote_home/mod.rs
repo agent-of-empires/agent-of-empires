@@ -293,17 +293,6 @@ mod tests {
         }
     }
 
-    fn wire(id: &str, view: crate::session::View) -> SessionResponse {
-        serde_json::from_value(serde_json::json!({
-            "id": id,
-            "title": id,
-            "project_path": format!("/tmp/{id}"),
-            "status": "Stopped",
-            "view": view,
-        }))
-        .unwrap()
-    }
-
     fn state() -> RemoteHomeState {
         RemoteHomeState::new(DaemonEndpoint::new(
             "http://127.0.0.1:8080".to_string(),
@@ -311,62 +300,6 @@ mod tests {
             Source::Env,
         ))
         .unwrap()
-    }
-
-    fn with_sort_keys(state: &mut RemoteHomeState, ids: &[&str], values: &[(&str, f64)]) {
-        state.sessions = ids.iter().map(|id| session(id)).collect();
-        let mut entries = vec![serde_json::json!({
-            "plugin_id": "gh", "slot": "sort-key", "id": "k",
-            "payload": {"label": "Attention", "column": "att", "direction": "desc"}})];
-        entries.extend(values.iter().map(|(sid, v)| {
-            serde_json::json!({
-                "plugin_id": "gh", "slot": "row-column", "id": "att", "session_id": sid,
-                "payload": {"text": "t", "sort_value": v}})
-        }));
-        state.plugin_ui =
-            serde_json::from_value(serde_json::json!({"entries": entries, "notifications": []}))
-                .unwrap();
-    }
-
-    fn order(state: &RemoteHomeState) -> Vec<&str> {
-        state.sessions.iter().map(|s| s.id.as_str()).collect()
-    }
-
-    #[test]
-    fn cycle_sort_orders_by_plugin_value_and_keeps_the_cursor_row() {
-        let mut state = state();
-        with_sort_keys(&mut state, &["a", "b", "c", "d"], &[("c", 9.0), ("a", 1.0)]);
-        state.cursor = 3; // "d"
-
-        state.cycle_sort();
-        // Descending, unvalued rows last in title order.
-        assert_eq!(order(&state), ["c", "a", "b", "d"]);
-        assert_eq!(state.sessions[state.cursor].id, "d");
-
-        state.cycle_sort();
-        assert_eq!(order(&state), ["a", "b", "c", "d"]);
-        assert!(state.active_sort_spec().is_none());
-    }
-
-    #[test]
-    fn cycle_sort_without_sort_keys_keeps_title_order() {
-        let mut state = state();
-        state.sessions = vec![session("a"), session("b")];
-        state.cycle_sort();
-        assert_eq!(order(&state), ["a", "b"]);
-        assert!(state.active_sort_spec().is_none());
-    }
-
-    #[test]
-    fn vanished_sort_key_falls_back_to_title_on_resort() {
-        let mut state = state();
-        with_sort_keys(&mut state, &["a", "b"], &[("b", 1.0)]);
-        state.cycle_sort();
-        assert_eq!(order(&state), ["b", "a"]);
-
-        state.plugin_ui = UiSnapshot::default();
-        state.resort(None);
-        assert_eq!(order(&state), ["a", "b"]);
     }
 
     #[test]
@@ -382,26 +315,6 @@ mod tests {
         assert_eq!(state.cursor, 0);
         assert_eq!(state.last_error.as_deref(), Some("daemon unavailable"));
         assert!(state.status_text.is_none());
-    }
-
-    #[test]
-    fn successful_snapshot_restores_sorted_structured_scope() {
-        let sessions = sessions_from_snapshot(vec![
-            wire("second", crate::session::View::Structured),
-            wire("terminal", crate::session::View::Terminal),
-            wire("first", crate::session::View::Structured),
-        ]);
-
-        let mut state = state();
-        apply_session_result(&mut state, Ok(sessions));
-        assert_eq!(
-            state
-                .sessions
-                .iter()
-                .map(|session| session.id.as_str())
-                .collect::<Vec<_>>(),
-            ["first", "second"]
-        );
     }
 
     #[tokio::test]

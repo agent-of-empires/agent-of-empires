@@ -27,6 +27,13 @@ use crate::tui::components::{
 use crate::tui::responsive;
 use crate::tui::styles::{has_min_contrast, Theme};
 
+/// The working subagents to list (the daemon sends the newest, oldest first) and how many are left out.
+fn subagent_window(
+    (subagents, total): &(Vec<crate::daemon::SubagentSummary>, usize),
+) -> (&[crate::daemon::SubagentSummary], usize) {
+    (subagents, total.saturating_sub(subagents.len()))
+}
+
 /// Derive a frame offset from a session's creation timestamp so that
 /// sessions started at different times show visually distinct spinner positions.
 fn session_offset(created_at: &Timestamp) -> usize {
@@ -1841,8 +1848,8 @@ impl HomeView {
         // trying to scroll to a shelf index. No list row ends up selected in
         // that case, because the real `self.cursor` never matches a list index.
         let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let scroll = crate::tui::components::scroll::calculate_scroll(
-            list_len,
+        let scroll = crate::tui::components::scroll::calculate_weighted_scroll(
+            &self.list_row_heights(list_len),
             list_cursor,
             list_visible_height,
         );
@@ -1889,6 +1896,9 @@ impl HomeView {
                 line = line.style(Style::default().bg(bg));
             }
             lines.push(line);
+            if let Item::Session { id, depth } = item {
+                lines.extend(self.subagent_lines(id, *depth, theme, inner.width, pin_gutter));
+            }
         }
         if scroll.has_more_below {
             let remaining = list_len - scroll.scroll_offset - scroll.list_visible;
@@ -2103,6 +2113,68 @@ impl HomeView {
             pin_gutter,
             &needs_you,
         )
+    }
+
+    /// Line count of each list row: a session row plus its display-only subagent lines.
+    pub(super) fn list_row_heights(&self, list_len: usize) -> Vec<usize> {
+        self.flat_items[..list_len]
+            .iter()
+            .map(|item| match item {
+                Item::Session { id, .. } => {
+                    1 + self.structured_subagents.get(id).map_or(0, |s| {
+                        let (shown, hidden) = subagent_window(s);
+                        shown.len() + usize::from(hidden > 0)
+                    })
+                }
+                _ => 1,
+            })
+            .collect()
+    }
+
+    /// The working subagents under a session row, then "+N more". Display-only.
+    fn subagent_lines(
+        &self,
+        id: &str,
+        depth: usize,
+        theme: &Theme,
+        width: u16,
+        pin_gutter: bool,
+    ) -> Vec<Line<'static>> {
+        let Some(subagents) = self.structured_subagents.get(id) else {
+            return Vec::new();
+        };
+        let (shown, hidden) = subagent_window(subagents);
+        let prefix = format!(
+            "{}{}  ",
+            if pin_gutter { "  " } else { "" },
+            get_indent(depth)
+        );
+        let budget = (width as usize).saturating_sub(rendered_width(&prefix) + 2);
+        let style = Style::default().fg(theme.dimmed);
+        let mut lines: Vec<Line<'static>> = shown
+            .iter()
+            .map(|child| {
+                let glyph = if child.state == "requires_action" {
+                    "!"
+                } else {
+                    "●"
+                };
+                Line::from(Span::styled(
+                    format!(
+                        "{prefix}{glyph} {}",
+                        truncate_to_width(&child.title, budget)
+                    ),
+                    style,
+                ))
+            })
+            .collect();
+        if hidden > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("{prefix}+{hidden} more"),
+                style,
+            )));
+        }
+        lines
     }
 
     /// One list row, with `attention` counted once for the frame.
@@ -2599,9 +2671,13 @@ impl HomeView {
         }
     }
 
-    /// The tmux session name backing the pane the preview shows, from the selection and
-    /// view mode (and, for Terminal, the host/container sub-mode). Live-send pins the
-    /// pane captured at entry. Drives `sync_preview_capture_worker`.
+    pub(super) fn live_pinned_pane(&self) -> Option<&str> {
+        self.live_send.as_ref()?;
+        self.live_send_worker.as_ref()?.pinned_pane()
+    }
+
+    /// The displayed tmux session, accounting for view mode, sub-mode and live entry.
+    /// A recovered live session also has a physical pane pin.
     pub(super) fn displayed_pane_tmux_name(&self) -> Option<String> {
         if let Some(state) = &self.live_send {
             return Some(state.tmux_name.clone());
@@ -2694,13 +2770,23 @@ impl HomeView {
             return;
         };
         let forward_empty = !matches!(self.view_mode, ViewMode::Terminal);
+        // A formerly focused recovery pane is not the passive agent window's capture.
+        if !forward_empty
+            && self
+                .preview_cache
+                .capture_target
+                .as_ref()
+                .is_some_and(|old| old != &target)
+        {
+            self.preview_cache = super::PreviewCache::default();
+        }
         let worker = self.split_capture_worker.get_or_insert_with(|| {
             let worker = live_send::LiveCaptureWorker::spawn(self.preview_wake.clone());
             worker.set_vt_enabled(false);
             worker
         });
         if self.split_capture_target.as_deref() != Some(target.as_str()) {
-            worker.set_target(target.clone());
+            worker.set_target(&target, None);
             self.split_capture_target = Some(target);
         }
         worker.set_forward_empty(forward_empty);
@@ -2896,6 +2982,10 @@ impl HomeView {
     /// and retargeted in place; an empty target idles it. Idempotent and cheap when the
     /// target is unchanged, so render calls it every frame.
     pub(super) fn sync_preview_capture_worker(&mut self, desired: Option<String>) {
+        let live = self
+            .live_send
+            .as_ref()
+            .is_some_and(|s| Some(s.tmux_name.as_str()) == desired.as_deref());
         if self.preview_capture_target != desired {
             self.preview_explicit_tail = false;
         }
@@ -2921,10 +3011,15 @@ impl HomeView {
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_native_input_lease(self.session_feed.native_input_lease());
         }
-        if self.preview_capture_target != desired {
-            if let Some(worker) = self.preview_capture_worker.as_ref() {
-                worker.set_target(desired.clone().unwrap_or_default());
-            }
+        let pinned = self
+            .live_send_worker
+            .as_ref()
+            .and_then(live_send::LiveSendWorker::pinned_identity)
+            .filter(|_| live);
+        let retargeted = self.preview_capture_worker.as_mut().is_some_and(|worker| {
+            worker.set_target(desired.as_deref().unwrap_or_default(), pinned)
+        });
+        if retargeted || self.preview_capture_target != desired {
             let terminal_mode = if matches!(&self.view_mode, ViewMode::Terminal) {
                 self.selected_session
                     .as_ref()
@@ -2948,7 +3043,11 @@ impl HomeView {
                     TerminalMode::Host => &mut self.terminal_preview_cache,
                 },
             };
-            if cache.capture_target.as_deref() != desired.as_deref() {
+            if cache.capture_target.as_deref()
+                != pinned
+                    .map(|pane| pane.pane_id.as_str())
+                    .or(desired.as_deref())
+            {
                 *cache = super::PreviewCache::default();
             } else {
                 cache.cursor = None;
@@ -2962,15 +3061,7 @@ impl HomeView {
             self.hover_forward_cell = None;
             self.mouse_forward_btn = None;
         }
-        // Fast cadence only when the displayed pane is the live-send target; a preview
-        // of some other pane stays on the idle interval instead of forking every 25ms.
-        let live = self
-            .live_send
-            .as_ref()
-            .is_some_and(|s| self.preview_capture_target.as_deref() == Some(s.tmux_name.as_str()));
-        // Terminal / container panes forward empty captures so a cleared shell drops its
-        // stale text; agent / tool panes preserve the last-good frame (the #1501 kill
-        // switch). The policy follows the displayed pane, not the live-send target.
+        // Shells forward clears; the worker handles a missing receipt pane independently.
         let forward_empty = matches!(self.view_mode, ViewMode::Terminal);
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_live(live);
@@ -3035,7 +3126,7 @@ impl HomeView {
             worker.restore_latest(frame);
             return;
         }
-        if frozen {
+        if frozen && !(self.live_pinned_pane().is_some() && frame.content.is_empty()) {
             // While frozen, a routine fresh frame would shift the held content out from
             // under the reader, so apply only when the held snapshot cannot cover the read
             // and this frame extends coverage, or was captured at the full budget and
@@ -3442,7 +3533,11 @@ impl HomeView {
     pub(super) fn active_preview_cursor(&self) -> Option<crate::tmux::PaneCursor> {
         let cache = self.active_preview_cache();
         let target = cache.capture_target.as_deref()?;
-        if self.preview_capture_target.as_deref() != Some(target) {
+        if self
+            .live_pinned_pane()
+            .or(self.preview_capture_target.as_deref())
+            != Some(target)
+        {
             return None;
         }
         let worker = self.preview_capture_worker.as_ref()?;
@@ -4718,7 +4813,19 @@ impl HomeView {
             let fixed_width = kept_width
                 + unicode_width::UnicodeWidthStr::width(leader_hint.as_str())
                 + unicode_width::UnicodeWidthStr::width(scroll.as_str());
-            let title_budget = (area.width as usize).saturating_sub(fixed_width);
+            // A recovered LIVE session stays pinned even after the row leaves Error.
+            // The pinned capture path doesn't observe the agent's clipboard writes.
+            let mut title_budget = (area.width as usize).saturating_sub(fixed_width);
+            let pin_notice = if self.live_pinned_pane().is_some() {
+                [" · Pinned: no agent clipboard", " · Pinned"]
+                    .into_iter()
+                    .find(|notice| unicode_width::UnicodeWidthStr::width(*notice) <= title_budget)
+            } else {
+                None
+            };
+            if let Some(notice) = pin_notice {
+                title_budget -= unicode_width::UnicodeWidthStr::width(notice);
+            }
             let title = truncate_to_width(&raw_title, title_budget);
             let mut spans: Vec<Span<'static>> = vec![
                 Span::styled(chip, chip_style),
@@ -4748,6 +4855,9 @@ impl HomeView {
                     leader_hint,
                     Style::default().fg(theme.dimmed).italic(),
                 ));
+            }
+            if let Some(notice) = pin_notice {
+                spans.push(Span::styled(notice, Style::default().fg(theme.dimmed)));
             }
             if let Some(badge) = badge {
                 spans.push(Span::raw("  "));
@@ -5414,1046 +5524,5 @@ fn runtime_footer_entry(
             1,
             vec![key, Span::styled(what, Style::default().fg(theme.dimmed))],
         )
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_r_entry_shows_one_state_a_daemon_problem_first_then_a_limit_then_web() {
-        use crate::tui::dialogs::DaemonAttention as A;
-        let theme = crate::tui::styles::load_theme("empire");
-        let what = if cfg!(feature = "web") { "Web" } else { "API" };
-        // (Daemon attention, Web served, strict, priority, text, label colour)
-        let cases = [
-            (None, false, false, 1, format!("R {what}"), theme.dimmed),
-            (None, false, true, 1, format!("^R {what}"), theme.dimmed),
-            (
-                None,
-                true,
-                false,
-                0,
-                format!("R \u{25CF} {what}"),
-                theme.running,
-            ),
-            (
-                None,
-                true,
-                true,
-                0,
-                format!("^R \u{25CF} {what}"),
-                theme.running,
-            ),
-            // A problem is red and replaces even a running dashboard's status. An offline
-            // Daemon never reaches the footer: Connections takes over the home screen.
-            (
-                Some(A::OutcomeUnknown),
-                true,
-                false,
-                0,
-                "R \u{25CF} Runtime outcome unknown".into(),
-                theme.error,
-            ),
-            // A limit stays visible but dim, so a refused key isn't a mystery.
-            (
-                Some(A::ReadOnly),
-                true,
-                false,
-                0,
-                "R \u{25CF} Unavailable".into(),
-                theme.dimmed,
-            ),
-            (
-                Some(A::NativeUnavailable),
-                false,
-                true,
-                0,
-                "^R \u{25CF} Native unavailable".into(),
-                theme.dimmed,
-            ),
-        ];
-        for (attention, running, strict, priority, text, color) in cases {
-            let key = if strict { "^R" } else { "R" };
-            let (p, spans) = runtime_footer_entry(attention, key, running, &theme);
-            let rendered: String = spans.iter().map(|s| s.content.as_ref()).collect();
-            assert_eq!((p, rendered.as_str()), (priority, text.as_str()));
-            assert_eq!(spans.last().and_then(|s| s.style.fg), Some(color), "{text}");
-        }
-    }
-
-    #[test]
-    fn live_resize_failure_retries_only_after_backoff() {
-        let now = Instant::now();
-        let mut retry_at = None;
-
-        assert!(!live_resize_retry_due(&mut retry_at, true, now));
-        assert_eq!(retry_at, Some(now + LIVE_SEND_RESIZE_RETRY_DELAY));
-        assert!(!live_resize_retry_due(
-            &mut retry_at,
-            false,
-            now + LIVE_SEND_RESIZE_RETRY_DELAY - Duration::from_millis(1),
-        ));
-        assert!(live_resize_retry_due(
-            &mut retry_at,
-            false,
-            now + LIVE_SEND_RESIZE_RETRY_DELAY,
-        ));
-        assert_eq!(retry_at, None);
-    }
-
-    // The preview split geometry is owned by `preview::PreviewLayout`, tested alongside
-    // it; the render-side regression is covered by
-    // `preview_visible_rows_equal_output_area_with_info_shown` in `home/tests/keys_and_nav.rs`.
-
-    /// A preview worker gets the full shared tmux deadline plus grace before
-    /// replacement, and the unchanged-observation timestamp must not slide on each render
-    /// or a stalled worker stays trusted forever.
-    #[test]
-    fn worker_stall_detection_honors_deadline_and_progress() {
-        let t0 = std::time::Instant::now();
-        let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT.saturating_add(WORKER_STALL_GRACE);
-        let before = t0 + timeout - std::time::Duration::from_millis(1);
-        let at = t0 + timeout;
-
-        assert_eq!(worker_stalled_step(7, None, t0), (false, Some((7, t0))));
-        assert_eq!(
-            worker_stalled_step(8, Some((7, t0)), before),
-            (false, Some((8, before)))
-        );
-        assert_eq!(
-            worker_stalled_step(7, Some((7, t0)), before),
-            (false, Some((7, t0)))
-        );
-        assert_eq!(
-            worker_stalled_step(7, Some((7, t0)), at),
-            (true, Some((7, t0)))
-        );
-    }
-    fn pane_cursor(x: u16, y: u16, visible: bool, pane_height: u16) -> crate::tmux::PaneCursor {
-        crate::tmux::PaneCursor {
-            x,
-            y,
-            visible,
-            pane_height,
-            history_size: 0,
-            pane_width: 0,
-            alternate_on: false,
-            mouse_tracking: false,
-            mouse_sgr: false,
-            mouse_all: false,
-            position_reliable: true,
-            composite_pane0: None,
-        }
-    }
-
-    fn geo(id: &str, cols: u16, rows: u16) -> (String, u16, u16) {
-        (id.to_string(), cols, rows)
-    }
-
-    #[test]
-    fn passive_resize_arms_before_firing() {
-        // A geometry change resizes only on its second consecutive sighting.
-        let synced = geo("a", 141, 43);
-        let want = geo("a", 141, 40);
-        assert_eq!(
-            passive_resize_step(&want, Some(&synced), None),
-            PassiveResizeStep::Arm,
-        );
-        assert_eq!(
-            passive_resize_step(&want, Some(&synced), Some(&want)),
-            PassiveResizeStep::Fire,
-        );
-    }
-
-    #[test]
-    fn passive_resize_refires_while_unsynced() {
-        // A Fire whose tmux-side resize couldn't happen (session not started, or an
-        // active size owner) leaves synced empty and pending armed, so the next refresh
-        // fires again instead of re-arming.
-        let want = geo("a", 141, 43);
-        assert_eq!(
-            passive_resize_step(&want, None, Some(&want)),
-            PassiveResizeStep::Fire,
-        );
-    }
-
-    #[test]
-    fn passive_resize_session_switch_rearms() {
-        // Selecting a different session is a new geometry key: it must go
-        // through Arm again rather than firing against the stale pending.
-        let pending = geo("a", 141, 43);
-        let want = geo("b", 141, 43);
-        assert_eq!(
-            passive_resize_step(&want, None, Some(&pending)),
-            PassiveResizeStep::Arm,
-        );
-    }
-
-    #[test]
-    fn fleet_passive_step_dedups_per_session() {
-        let want = (120, 40);
-        let other = (100, 30);
-        let cases = [
-            // Fresh session: hand it to the worker.
-            (None, None, None, FleetPassiveStep::Queue),
-            // Pane already matches: leave it alone.
-            (Some(want), None, None, FleetPassiveStep::Skip),
-            // The worker declined this exact geometry (attached, owned, or
-            // missing): no retry until the fleet epoch changes.
-            (None, Some(want), None, FleetPassiveStep::Skip),
-            // Already handed to the worker: wait for its completion.
-            (None, None, Some(want), FleetPassiveStep::Skip),
-            // A decline for a different geometry does not block the new want.
-            (None, Some(other), None, FleetPassiveStep::Queue),
-            // A queued different geometry is superseded (the queue keeps only
-            // the latest intent per session).
-            (Some(other), None, Some(other), FleetPassiveStep::Queue),
-        ];
-        for (synced, declined, queued, expect) in cases {
-            assert_eq!(
-                fleet_passive_step(want, synced, declined, queued),
-                expect,
-                "synced={synced:?} declined={declined:?} queued={queued:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn passive_synced_contradiction_requires_a_fresher_mismatch() {
-        let adopted_at = Instant::now();
-        let synced = crate::tui::home::PassiveSynced {
-            cols: 141,
-            rows: 43,
-            window_rows: 44,
-            adopted_at,
-        };
-        let newer = adopted_at + Duration::from_millis(1);
-        let older = adopted_at - Duration::from_millis(1);
-        assert!(passive_synced_contradicted(&synced, (200, 50), newer));
-        assert!(
-            !passive_synced_contradicted(&synced, (141, 44), newer),
-            "an observation matching the applied window size is not a contradiction"
-        );
-        assert!(
-            !passive_synced_contradicted(&synced, (200, 50), older),
-            "a snapshot that may predate our own resize must not invalidate"
-        );
-    }
-
-    #[test]
-    fn live_cursor_maps_single_and_composited_origins() {
-        let output = Rect::new(40, 5, 80, 24);
-
-        // Steady-state single pane: the origin and anchoring delta are zero.
-        let single = map_live_preview_cursor(output, 24, 200, pane_cursor(3, 2, true, 24));
-        assert_eq!(single, Some(Position::new(43, 7)));
-
-        // A top border row makes the composite one row taller than the visible output and
-        // shifts pane 0 down; the anchoring delta clips that row, and pane 0's origin puts
-        // the pane-relative cursor back on the text.
-        let mut split = pane_cursor(3, 2, true, 25);
-        split.composite_pane0 = Some(crate::tmux::PaneGeom {
-            left: 1,
-            top: 1,
-            width: 79,
-            height: 24,
-        });
-        let composited = map_live_preview_cursor(output, 24, 200, split);
-        assert_eq!(composited, Some(Position::new(44, 7)));
-    }
-
-    #[test]
-    fn live_cursor_anchored_to_bottom_when_pane_taller_than_output() {
-        // Pane is 24 rows with only 10 visible, so the capture overflows and its bottom
-        // 10 pin to the output: a cursor on the last screen row lands on the output's last
-        // row, and one in the clipped top maps out and drops.
-        let output = Rect::new(0, 0, 80, 10);
-        assert_eq!(
-            map_live_preview_cursor(output, 10, 100, pane_cursor(0, 23, true, 24)),
-            Some(Position::new(0, 9)),
-        );
-        assert_eq!(
-            map_live_preview_cursor(output, 10, 100, pane_cursor(0, 5, true, 24)),
-            None,
-        );
-    }
-
-    #[test]
-    fn live_cursor_tracks_top_anchored_short_capture() {
-        // #2742: the pane is a row shorter than the output and its capture does not
-        // overflow, so the renderer paints from the top and the cursor must anchor there
-        // too, not to `visible_rows`, or it paints a row below the typed text.
-        let output = Rect::new(0, 0, 80, 24);
-        // 23-row alt-screen pane, capture is exactly its 23 lines (no scrollback
-        // to overflow the 24-row output). Cursor on the pane's last row (y=22).
-        let short = pane_cursor(5, 22, true, 23);
-        assert_eq!(
-            map_live_preview_cursor(output, 24, 23, short),
-            Some(Position::new(5, 22)),
-            "top-anchored capture must not drift the cursor down a row",
-        );
-        // The buggy formula (`visible_rows - pane_height`) would place it at
-        // row 23; assert the fix does not.
-        assert_ne!(
-            map_live_preview_cursor(output, 24, 23, short),
-            Some(Position::new(5, 23)),
-        );
-        // Cursor on the pane's top row lands on the output's top row.
-        assert_eq!(
-            map_live_preview_cursor(output, 24, 23, pane_cursor(0, 0, true, 23)),
-            Some(Position::new(0, 0)),
-        );
-    }
-
-    #[test]
-    fn live_cursor_hidden_or_out_of_bounds_paints_nothing() {
-        let output = Rect::new(0, 0, 80, 24);
-        // DECTCEM-hidden cursor: nothing to paint.
-        assert_eq!(
-            map_live_preview_cursor(output, 24, 200, pane_cursor(3, 2, false, 24)),
-            None,
-        );
-        // Column past the output width is dropped rather than clamped.
-        assert_eq!(
-            map_live_preview_cursor(output, 24, 200, pane_cursor(80, 2, true, 24)),
-            None,
-        );
-    }
-
-    #[test]
-    fn selected_row_style_keeps_readable_fg_and_falls_back_to_text() {
-        let mut theme = crate::tui::styles::load_theme_with_mode("empire", false);
-        let fg = |style: Style, theme: &Theme| selected_row_style(style, theme).fg;
-        assert_eq!(
-            fg(Style::default().fg(theme.running), &theme),
-            Some(theme.running),
-            "a readable status color survives selection"
-        );
-        assert_eq!(fg(Style::default(), &theme), Some(theme.text));
-        theme.dimmed = theme.session_selection;
-        assert_eq!(
-            fg(Style::default().fg(theme.dimmed), &theme),
-            Some(theme.text),
-            "a color that clashes with the selection falls back to text"
-        );
-    }
-
-    #[test]
-    fn compose_list_title_cases() {
-        use crate::session::config::GroupByMode::{Group, Project};
-        use crate::session::config::SortOrder::{Custom, Name, Newest};
-        // Repository and Custom are the defaults and add no suffix; the profile tag shows only
-        // while a profile filter is active.
-        let cases = [
-            ("aoe", None, Project, Custom, false, " aoe "),
-            (
-                "aoe",
-                Some("my-profile"),
-                Project,
-                Custom,
-                false,
-                " aoe [my-profile] ",
-            ),
-            ("aoe", None, Group, Custom, false, " aoe · groups "),
-            ("aoe", None, Project, Name, false, " aoe · name "),
-            ("aoe", None, Project, Newest, false, " aoe · newest first "),
-            ("aoe", None, Group, Name, false, " aoe · groups · name "),
-            (
-                "Terminals",
-                Some("work"),
-                Group,
-                Name,
-                false,
-                " Terminals [work] · groups · name ",
-            ),
-            // A web plugin sort names the sort this view keeps, the default included.
-            (
-                "aoe",
-                None,
-                Project,
-                Custom,
-                true,
-                " aoe · custom (plugin sort on web) ",
-            ),
-            (
-                "aoe",
-                None,
-                Group,
-                Name,
-                true,
-                " aoe · groups · name (plugin sort on web) ",
-            ),
-        ];
-        for (prefix, profile, group_by, sort, plugin, expected) in cases {
-            assert_eq!(
-                compose_list_title(prefix, profile, group_by, sort, plugin),
-                expected,
-                "{prefix} {profile:?} {group_by:?} {sort:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn profile_short_code_takes_initials_or_a_prefix() {
-        for (profile, expected) in [
-            ("forit-backup", "fb"),
-            ("pivot-main", "pm"),
-            ("connect_airlines-work", "caw"),
-            ("Forit_Backup", "fb"),
-            ("default", "def"),
-            ("ForIT", "for"),
-            ("a-b-c-d-e-f", "abcd"),
-            ("--foo--", "foo"),
-            ("", ""),
-        ] {
-            assert_eq!(profile_short_code(profile), expected, "{profile:?}");
-        }
-    }
-
-    #[test]
-    fn profile_short_code_keeps_short_lead_segment_whole() {
-        assert_eq!(profile_short_code("gna-main"), "gnam");
-        assert_eq!(profile_short_code("bsc-main"), "bscm");
-        assert_eq!(profile_short_code("bso-main"), "bsom");
-        assert_eq!(profile_short_code("RAS-Main"), "rasm");
-        assert_eq!(profile_short_code("aoe-fiw"), "aoef");
-        assert_eq!(profile_short_code("wma-work"), "wmaw");
-        assert_eq!(profile_short_code("p9-main"), "p9m");
-        assert_eq!(profile_short_code("bp-main"), "bpm");
-    }
-
-    /// The four-cell cap is enforced after lowercasing and by display width: `İ`
-    /// lowercases to two scalars in one cell and `界` is one scalar in two cells.
-    #[test]
-    fn profile_short_code_caps_by_display_width_after_lowercasing() {
-        use unicode_width::UnicodeWidthStr;
-        let expanded = profile_short_code("İab-main");
-        assert_eq!(expanded, "i\u{307}abm");
-        assert_eq!(expanded.width(), 4);
-        assert_eq!(profile_short_code("界界界-main"), "界界");
-        assert_eq!(profile_short_code("界界界-main").width(), 4);
-        assert_eq!(profile_short_code("界-main"), "界m");
-        assert_eq!(profile_short_code("x界-main"), "x界m");
-        assert_eq!(profile_short_code("界界界界"), "界界");
-        for name in ["İİİİ-main", "界界界界-main", "İ界-x-y-z", "ÀÉÎ-main"] {
-            assert!(
-                profile_short_code(name).width() <= 4,
-                "{name:?} -> {:?} exceeds four cells",
-                profile_short_code(name)
-            );
-        }
-    }
-
-    /// `UnicodeWidthChar` is not additive across an emoji sequence: `♥` plus VS16
-    /// measures 1 + 0 per scalar but 2 as a string, and a skin tone measures 2 alone but 0
-    /// once joined. The cap must measure grapheme-aligned prefixes as a string, the way
-    /// `RowTag::rendered()` does.
-    #[test]
-    fn profile_short_code_measures_width_across_grapheme_clusters() {
-        use unicode_width::UnicodeWidthStr;
-        // Per-scalar sum admits `a` (1 + 0 + 2 + 1 = 4) but the string is 5 cells.
-        assert_eq!(
-            profile_short_code("\u{2665}\u{fe0f}界-a"),
-            "\u{2665}\u{fe0f}界"
-        );
-        // Per-scalar sum (2 + 2) rejects `m`, yet `🤝🏽m` is 3 cells.
-        assert_eq!(
-            profile_short_code("\u{1f91d}\u{1f3fd}-main"),
-            "\u{1f91d}\u{1f3fd}m"
-        );
-        // A segment's initial is its first cluster, so the VS16 that keeps
-        // the heart in emoji presentation travels with it.
-        assert_eq!(
-            profile_short_code("x-\u{2665}\u{fe0f}"),
-            "x\u{2665}\u{fe0f}"
-        );
-        for name in [
-            "\u{2665}\u{fe0f}\u{2665}\u{fe0f}\u{2665}\u{fe0f}",
-            "\u{1f91d}\u{1f3fd}-a-b-c-d",
-            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}-main",
-            "क्ष-main",
-        ] {
-            let code = profile_short_code(name);
-            assert!(
-                code.width() <= 4,
-                "{name:?} -> {code:?} is {} cells",
-                code.width()
-            );
-        }
-    }
-
-    #[test]
-    fn format_relative_age_buckets() {
-        let now = Timestamp::now();
-        let cases = [
-            (None, ""),
-            (Some(now + crate::time::Duration::hours(1)), "<1m"),
-            (Some(now - crate::time::Duration::seconds(30)), "<1m"),
-            (Some(now - crate::time::Duration::minutes(5)), "5m"),
-            (Some(now - crate::time::Duration::hours(3)), "3h"),
-            (Some(now - crate::time::Duration::days(7)), "7d"),
-            (Some(now - crate::time::Duration::days(60)), "2mo"),
-        ];
-        for (ts, expected) in cases {
-            assert_eq!(format_relative_age(ts), expected, "{ts:?}");
-        }
-    }
-
-    #[test]
-    fn capture_window_clamps_scroll_and_detects_cache_overrun() {
-        // Content that exactly fills a 40-row pane leaves nothing to scroll back (deriving
-        // `area_height - 1` once left a phantom max offset of 1 and stalled live-follow a
-        // row early); extra captured lines are real scrollback that larger offsets clamp to.
-        for (offset, captured, visible, expected) in [
-            (1, 40, 40, 0),
-            (5, 40, 40, 0),
-            (10, 60, 40, 10),
-            (50, 60, 40, 20),
-        ] {
-            assert_eq!(
-                clamp_scroll_to_capture(offset, captured, visible),
-                expected,
-                "offset={offset} captured={captured} visible={visible}"
-            );
-        }
-        // A 60-line cache at height 30 covers scroll until `height + scroll + BUFFER`
-        // exceeds it; an empty cache always recaptures.
-        for (captured, scroll, expected) in [
-            (60, 0, false),
-            (60, 3, false),
-            (60, 9, false),
-            (60, 20, true),
-            (0, 0, true),
-        ] {
-            assert_eq!(
-                scroll_exceeds_cache(captured, 30, scroll),
-                expected,
-                "captured={captured} scroll={scroll}"
-            );
-        }
-    }
-
-    #[test]
-    fn capture_lines_for_captures_full_scrollback_while_reading() {
-        // A non-zero offset within the baseline switches to the wide reading window, so
-        // the snapshot spans the whole scrollback and is captured once instead of
-        // re-anchoring to the live edge each notch.
-        let baseline = 30 + READING_CAPTURE_LINES as usize + CAPTURE_BUFFER as usize;
-        assert_eq!(capture_lines_for(30, 1), baseline);
-        assert_eq!(capture_lines_for(30, 200), baseline);
-        // Past the baseline the window grows with the offset, so a pane whose
-        // history-limit exceeds READING_CAPTURE_LINES stays readable to its top.
-        let deep = READING_CAPTURE_LINES as usize + 3000;
-        assert_eq!(
-            capture_lines_for(30, deep as u16),
-            30 + deep + CAPTURE_BUFFER as usize
-        );
-    }
-
-    #[test]
-    fn preview_frozen_while_reading_or_selecting() {
-        // Live edge, no selection: follow live output.
-        assert!(!preview_frozen(0, false));
-        // Scrolled off the live edge: hold the snapshot so streaming output
-        // can't yank the read position.
-        assert!(preview_frozen(1, false));
-        // Selection in flight at the live edge: hold so the drag anchors
-        // (or a finalized highlight) don't slide off their text.
-        assert!(preview_frozen(0, true));
-        assert!(preview_frozen(5, true));
-    }
-
-    #[test]
-    fn capture_lines_for_grows_without_overflow() {
-        // usize arithmetic: an extreme offset extends the window past u16
-        // without wrapping (u16::MAX height + u16::MAX depth + buffer).
-        assert_eq!(
-            capture_lines_for(u16::MAX, u16::MAX),
-            u16::MAX as usize * 2 + CAPTURE_BUFFER as usize
-        );
-    }
-
-    #[test]
-    fn capture_is_exhausted_only_when_short_and_nonempty() {
-        // capture_lines_for(48, 0) = 68, and an alternate-screen agent yields exactly its
-        // 48 visible rows: fewer than requested means exhausted, so the live gate must not
-        // treat it as stale and fork a capture every frame.
-        let requested = capture_lines_for(48, 0);
-        assert_eq!(requested, 68);
-        assert!(capture_is_exhausted(48, requested));
-        // A main-screen pane returns the full requested window: not exhausted.
-        assert!(!capture_is_exhausted(68, requested));
-        // Cold cache (zero lines) is not an exhausted pane; it must still capture.
-        assert!(!capture_is_exhausted(0, requested));
-    }
-
-    // -- activity_column_padding ------------------------------------------------------
-    //
-    // The column lives at `list_width - badge_width - SLOT - MARGIN`; `pad_len` goes
-    // between the row prefix and the column, and None hides the column so the title is
-    // not clipped.
-
-    #[test]
-    fn split_preview_rects_cases() {
-        let at = |height| Rect::new(0, 3, 50, height);
-        assert_eq!(split_preview_rects(at(12), 50), None);
-        for (height, percent, agent, terminal) in [
-            (13, 50, 6, 6),
-            (14, 50, 7, 6),
-            (41, 30, 28, 12),
-            (21, 1, 14, 6),
-            (21, 99, 6, 14),
-        ] {
-            let split = split_preview_rects(at(height), percent).unwrap();
-            assert_eq!(split.agent.height, agent);
-            assert_eq!(split.terminal.height, terminal);
-            assert_eq!(split.divider.y, split.agent.bottom());
-            assert_eq!(split.terminal.y, split.divider.bottom());
-            assert_eq!(split.terminal.bottom(), at(height).bottom());
-        }
-    }
-
-    #[test]
-    fn activity_column_padding_cases() {
-        // Trailing block = slot + badge + MARGIN(1). A badge that fits alone does not
-        // keep the column: the badge has its own unconditional render path.
-        let cases = [
-            ("room to spare", 12, 35, 6, 0, Some(16)),
-            ("exact fit", 13, 20, 6, 0, Some(0)),
-            ("one column over", 14, 20, 6, 0, None),
-            // No fixed 30-column floor: a narrow pane with room keeps the column.
-            ("narrow pane", 8, 25, 6, 0, Some(10)),
-            ("host badge", 10, 35, 6, 7, Some(11)),
-            ("container badge", 10, 35, 6, 12, Some(6)),
-            ("long title with badge", 20, 35, 6, 12, None),
-            // Hidden age: the badge alone sits against the margin.
-            ("hidden age with badge", 20, 35, 0, 12, Some(2)),
-            ("prefix overflow saturates", usize::MAX, 1000, 6, 0, None),
-        ];
-        for (name, prefix, width, slot, badge, expected) in cases {
-            assert_eq!(
-                activity_column_padding(prefix, width, slot, badge),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn title_width_for_column_cases() {
-        // (name, title, room, tag, trailing, expected); MIN_TITLE_CELLS is 8.
-        let cases = [
-            ("fits beside column", 10, 25, 0, 7, (10, true)),
-            ("shortened to keep column", 20, 25, 0, 7, (18, false)),
-            ("too narrow, column dropped", 20, 14, 0, 7, (14, false)),
-            ("short title keeps column", 5, 12, 0, 7, (5, true)),
-            ("no room", 5, 0, 0, 7, (0, false)),
-            ("fits beside tag and column", 10, 40, 16, 7, (10, true)),
-            (
-                "tag dropped before title shortens",
-                20,
-                30,
-                16,
-                7,
-                (20, false),
-            ),
-            (
-                "tag dropped, then title shortened",
-                30,
-                30,
-                16,
-                7,
-                (23, false),
-            ),
-        ];
-        for (name, title, room, tag, trailing, expected) in cases {
-            assert_eq!(
-                title_width_for_column(title, room, tag, trailing),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn row_age_only_on_resting_or_snoozed_rows() {
-        let five_min_ago = Some(Timestamp::now() - crate::time::Duration::minutes(5));
-        let mut inst = crate::session::Instance::new("a", "/tmp/a");
-        inst.idle_entered_at = five_min_ago;
-        inst.last_accessed_at = five_min_ago;
-        for (status, expected) in [
-            (Status::Idle, "5m"),
-            (Status::Unknown, "5m"),
-            (Status::Running, ""),
-            (Status::Waiting, ""),
-            (Status::Error, ""),
-        ] {
-            inst.status = status;
-            assert_eq!(row_age(&inst), expected, "{status:?}");
-        }
-        inst.idle_entered_at = None;
-        inst.status = Status::Idle;
-        assert_eq!(row_age(&inst), "5m", "falls back to last access");
-
-        inst.status = Status::Running;
-        inst.snooze(30);
-        assert!(!row_age(&inst).is_empty(), "snooze shows on a running row");
-    }
-
-    /// The bracketed tag must occupy `max_width + 2` cells as the renderer paints them:
-    /// locked `ratatui-core` spends a cell on each halfwidth katakana dakuten (U+FF9E,
-    /// U+FF9F) that `UnicodeWidthStr` scores at zero, so a string-width metric draws a
-    /// nine-cell tag for `ｶﾞｻﾞﾊﾟ`. Asserting through a `Buffer` reads back real cells.
-    #[test]
-    fn row_tag_rendered_fits_the_fixed_width_contract_in_a_buffer() {
-        use ratatui::buffer::Buffer;
-        use ratatui::layout::Rect;
-        use ratatui::text::Line;
-        for (content, max_width) in [("ｶﾞｻﾞﾊﾟ", 4), ("main", 4), ("界界界", 4), ("♥️", 4)]
-        {
-            let rendered = RowTag {
-                content: content.into(),
-                max_width,
-            }
-            .rendered();
-            let total = (max_width + 8) as u16;
-            let mut buffer = Buffer::empty(Rect::new(0, 0, total, 1));
-            // `set_line` returns the column after the last painted cell.
-            let (x, _) = buffer.set_line(0, 0, &Line::raw(rendered.clone()), total);
-            assert_eq!(
-                x as usize,
-                max_width + 2,
-                "{content}: painted {rendered:?} past the fixed-width contract"
-            );
-        }
-    }
-
-    #[test]
-    fn row_tag_rendered_caps_wide_content_to_max_width() {
-        let tag = RowTag {
-            content: "界".repeat(12),
-            max_width: BRANCH_TAG_WIDTH,
-        };
-        let rendered = tag.rendered();
-        assert_eq!(
-            rendered_width(&rendered),
-            BRANCH_TAG_WIDTH + 2,
-            "a wide branch name must cap at the tag contract, got {rendered:?}"
-        );
-    }
-
-    #[test]
-    fn branch_row_tag_is_dropped_when_it_repeats_the_title() {
-        let mut inst = crate::session::Instance::new("feat/x", "/tmp/a");
-        inst.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "feat/x".into(),
-            main_repo_path: "/tmp".into(),
-            managed_by_aoe: true,
-            created_at: crate::time::Timestamp::now(),
-            base_branch: None,
-        });
-        assert!(branch_row_tag(&inst).is_none());
-        inst.title = "Teutons".into();
-        assert_eq!(
-            branch_row_tag(&inst).map(|tag| tag.content),
-            Some("x".into())
-        );
-    }
-
-    /// The repository count is what the workspace tag exists to carry, so the branch is
-    /// cut in cells to leave room rather than filling the cap and pushing it off.
-    #[test]
-    fn workspace_branch_row_tag_counts_only_multiple_repositories() {
-        let one = workspace_branch_row_tag("feat/solo", 1)
-            .expect("branch tag")
-            .rendered();
-        assert!(one.starts_with("[solo") && !one.contains('+'), "{one:?}");
-        let rendered = workspace_branch_row_tag(&"界".repeat(10), 2)
-            .expect("a wide branch still yields a tag")
-            .rendered();
-        assert_eq!(rendered, "[界界界界界+2]");
-        assert_eq!(rendered_width(&rendered), BRANCH_TAG_WIDTH + 2);
-    }
-
-    #[test]
-    fn row_tag_rendered_keeps_grapheme_sequences_whole() {
-        // VS16 sequence plus a wide glyph: the VS16 adds no cells and the
-        // prefix measurement must not split the cluster or over-count it.
-        let tag = RowTag {
-            content: "\u{2665}\u{fe0f}界-a".to_string(),
-            max_width: BRANCH_TAG_WIDTH,
-        };
-        let rendered = tag.rendered();
-        assert!(
-            rendered.contains('\u{2665}'),
-            "the heart must survive grapheme-aligned truncation, got {rendered:?}"
-        );
-        assert_eq!(
-            rendered_width(&rendered),
-            BRANCH_TAG_WIDTH + 2,
-            "got {rendered:?}"
-        );
-
-        // Skin-tone modifier: chars sum to 4 but the cluster is 2 cells, so
-        // a per-char budget would drop the trailing "m" that actually fits.
-        let tag = RowTag {
-            content: "\u{1f91d}\u{1f3fd}m".to_string(),
-            max_width: BRANCH_TAG_WIDTH,
-        };
-        assert!(
-            tag.rendered().contains('m'),
-            "the m fits in cells and must not be dropped"
-        );
-    }
-
-    /// Padding is display-width-aware: a two-cell glyph counts as two.
-    #[test]
-    fn row_tag_rendered_pads_by_display_width() {
-        let wide = RowTag {
-            content: "界界".to_string(),
-            max_width: 4,
-        };
-        assert_eq!(wide.rendered(), "[界界]");
-        let one_wide = RowTag {
-            content: "界m".to_string(),
-            max_width: 4,
-        };
-        assert_eq!(one_wide.rendered(), "[界m ]");
-        let combining = RowTag {
-            content: "i\u{307}abm".to_string(),
-            max_width: 4,
-        };
-        assert_eq!(combining.rendered(), "[i\u{307}abm]");
-    }
-
-    #[test]
-    fn row_tag_rendered_pads_to_max_width() {
-        let short = RowTag {
-            content: "fb".to_string(),
-            max_width: 4,
-        };
-        assert_eq!(short.rendered(), "[fb  ]");
-        let exact = RowTag {
-            content: "forb".to_string(),
-            max_width: 4,
-        };
-        assert_eq!(exact.rendered(), "[forb]");
-        let sb = RowTag {
-            content: "sb".to_string(),
-            max_width: 2,
-        };
-        assert_eq!(sb.rendered(), "[sb]");
-    }
-}
-
-#[cfg(test)]
-mod plugin_status_plan_tests {
-    use super::plan_plugin_statuses;
-    use crate::plugin::ui_state::{BadgePresentation, Tone};
-
-    /// (name, budget, count, expected span list, expected width).
-    type StatusPlanCase = (
-        &'static str,
-        usize,
-        usize,
-        Vec<(&'static str, Option<Tone>, usize)>,
-        usize,
-    );
-
-    #[test]
-    fn status_plan_respects_width_budgets() {
-        let statuses = [
-            ("plugin", "Open", Some(Tone::Success)),
-            ("plugin", "CI", Some(Tone::Info)),
-            ("plugin", "WIP", Some(Tone::Warn)),
-        ];
-        let cases: &[StatusPlanCase] = &[
-            ("empty", 32, 0, vec![], 0),
-            ("separator only", 1, 3, vec![], 0),
-            ("narrow", 2, 1, vec![("Open", Some(Tone::Success), 1)], 2),
-            ("exact", 5, 1, vec![("Open", Some(Tone::Success), 4)], 5),
-            (
-                "multiple",
-                8,
-                2,
-                vec![
-                    ("Open", Some(Tone::Success), 4),
-                    ("CI", Some(Tone::Info), 2),
-                ],
-                8,
-            ),
-            (
-                "truncated first",
-                4,
-                1,
-                vec![("Open", Some(Tone::Success), 3)],
-                4,
-            ),
-            (
-                "truncated later",
-                7,
-                2,
-                vec![
-                    ("Open", Some(Tone::Success), 4),
-                    ("CI", Some(Tone::Info), 1),
-                ],
-                7,
-            ),
-        ];
-
-        for (name, budget, count, expected, expected_width) in cases {
-            let plan = plan_plugin_statuses(
-                statuses[..*count]
-                    .iter()
-                    .copied()
-                    .map(|(id, text, tone)| (id, text, tone, BadgePresentation::Glyph)),
-                *budget,
-            );
-            let actual: Vec<_> = plan
-                .iter()
-                .map(|span| (span.text, span.tone, span.width))
-                .collect();
-            assert_eq!(&actual, expected, "{name}");
-            assert_eq!(plan.width, *expected_width, "{name}");
-        }
-    }
-
-    #[test]
-    fn status_plan_shares_lane_between_plugins() {
-        let statuses = [
-            ("github", "first pull request", None),
-            ("github", "second pull request", None),
-            ("linear", "ISSUE", None),
-        ];
-        let plan = plan_plugin_statuses(
-            statuses
-                .into_iter()
-                .map(|(id, text, tone)| (id, text, tone, BadgePresentation::Glyph)),
-            32,
-        );
-        let actual: Vec<_> = plan.iter().map(|span| (span.text, span.width)).collect();
-        assert_eq!(
-            actual,
-            [
-                ("first pull request", 18),
-                ("ISSUE", 5),
-                ("second pull request", 6)
-            ]
-        );
-        assert_eq!(plan.width, 32);
-    }
-
-    #[test]
-    fn status_plan_keeps_snapshot_order_within_each_round() {
-        use BadgePresentation::Glyph;
-        let statuses = [
-            ("a", "a1", None, Glyph),
-            ("b", "b1", None, Glyph),
-            ("b", "b2", None, Glyph),
-            ("a", "a2", None, Glyph),
-        ];
-        let plan = plan_plugin_statuses(statuses.into_iter(), 32);
-        let actual: Vec<_> = plan.iter().map(|s| s.text).collect();
-        assert_eq!(actual, ["a1", "b1", "b2", "a2"]);
-    }
-
-    #[test]
-    fn status_plan_reserves_space_for_other_plugins() {
-        let statuses = [
-            ("github", "a very long pull request status label", None),
-            ("github", "second", None),
-            ("linear", "L", None),
-        ];
-        let plan = plan_plugin_statuses(
-            statuses
-                .into_iter()
-                .map(|(id, text, tone)| (id, text, tone, BadgePresentation::Glyph)),
-            32,
-        );
-        let actual: Vec<_> = plan.iter().map(|span| (span.text, span.width)).collect();
-        assert_eq!(
-            actual,
-            [("a very long pull request status label", 29), ("L", 1)]
-        );
-        assert_eq!(plan.width, 32);
-    }
-
-    #[test]
-    fn status_plan_reserves_mixed_contributor_gaps() {
-        use BadgePresentation::{Glyph, Text};
-        let statuses = [
-            ("a", "a long label", None, Text),
-            ("a", "extra", None, Text),
-            ("b", "✓", None, Glyph),
-            ("c", "issue", None, Text),
-        ];
-        let plan = plan_plugin_statuses(statuses.into_iter(), 9);
-        let actual: Vec<_> = plan
-            .iter()
-            .map(|s| (s.text, s.separator, s.width))
-            .collect();
-        assert_eq!(
-            actual,
-            [("a long label", 2, 2), ("✓", 1, 1), ("issue", 2, 1)]
-        );
-        assert_eq!(plan.width, 9);
-    }
-
-    #[test]
-    fn status_plan_ignores_zero_width_contributors() {
-        use BadgePresentation::Glyph;
-        let statuses = [("a", "\0", None, Glyph), ("b", "✓", None, Glyph)];
-        let plan = plan_plugin_statuses(statuses.into_iter(), 2);
-        let actual: Vec<_> = plan.iter().map(|s| s.text).collect();
-        assert_eq!(actual, ["✓"]);
-        assert_eq!(plan.width, 2);
-    }
-
-    #[test]
-    fn status_plan_admits_later_glyph_in_same_round() {
-        use BadgePresentation::{Glyph, Text};
-        let statuses = [
-            ("a", "✓", None, Glyph),
-            ("a", "text", None, Text),
-            ("b", "◐", None, Glyph),
-            ("b", "✉", None, Glyph),
-        ];
-        let plan = plan_plugin_statuses(statuses.into_iter(), 6);
-        let actual: Vec<_> = plan.iter().map(|s| s.text).collect();
-        assert_eq!(actual, ["✓", "◐", "✉"]);
-        assert_eq!(plan.width, 6);
-    }
-
-    #[test]
-    fn status_plan_admits_glyph_after_unaffordable_text() {
-        use BadgePresentation::{Glyph, Text};
-        let statuses = [
-            ("a", "✓", None, Glyph),
-            ("b", "Open", None, Text),
-            ("b", "✉", None, Glyph),
-            ("c", "◐", None, Glyph),
-        ];
-        let plan = plan_plugin_statuses(statuses.into_iter(), 4);
-        let actual: Vec<_> = plan.iter().map(|s| s.text).collect();
-        assert_eq!(actual, ["✓", "◐"]);
-        assert_eq!(plan.width, 4);
-    }
-
-    #[test]
-    fn status_plan_skips_unaffordable_contributor_at_span_cap() {
-        use BadgePresentation::{Glyph, Text};
-        let ids = [
-            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
-        ];
-        let statuses = ids.into_iter().map(|id| (id, "✓", None, Glyph)).chain([
-            ("rejected", "Open", None, Text),
-            ("rejected", "✉", None, Glyph),
-            ("last", "◐", None, Glyph),
-        ]);
-        let plan = plan_plugin_statuses(statuses, 32);
-        let actual: Vec<_> = plan.iter().map(|s| s.text).collect();
-        assert_eq!(actual, [&["✓"; 15][..], &["◐"]].concat());
-        assert_eq!(plan.width, 32);
     }
 }

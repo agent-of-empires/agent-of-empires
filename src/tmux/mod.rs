@@ -21,7 +21,7 @@ pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
 pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
-pub(crate) use session::{peel_trailing_semicolons, submit_text, SubmitText};
+pub(crate) use session::{submit_text, InputPane, SubmitText};
 pub use session::{
     PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
     VT_OWNER_TTL,
@@ -536,65 +536,12 @@ thread_local! {
     static TMUX_COMMAND_EXECUTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Sessions whose exact-target commands time out, one entry per live [`TmuxTimeoutGuard`].
-#[cfg(test)]
-static TIMED_OUT_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Test-only: every deadline-bounded tmux command aimed at the exact session `=name` (or one of
-/// its windows or panes) times out until the guard drops, as when the server is too slow to
-/// answer. Keyed by name, so a parallel test's commands run normally.
-#[cfg(test)]
-pub(crate) struct TmuxTimeoutGuard(String);
-
-#[cfg(test)]
-impl TmuxTimeoutGuard {
-    pub(crate) fn arm(session_name: &str) -> Self {
-        TIMED_OUT_SESSIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(session_name.to_owned());
-        Self(session_name.to_owned())
-    }
-
-    fn times_out(cmd: &Command) -> bool {
-        let sessions = TIMED_OUT_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-        cmd.get_args().any(|arg| {
-            let arg = arg.to_string_lossy();
-            arg.strip_prefix('=').is_some_and(|target| {
-                sessions.iter().any(|name| {
-                    target == name
-                        || target
-                            .strip_prefix(name.as_str())
-                            .is_some_and(|rest| rest.starts_with(':'))
-                })
-            })
-        })
-    }
-}
-
-#[cfg(test)]
-impl Drop for TmuxTimeoutGuard {
-    fn drop(&mut self) {
-        let mut sessions = TIMED_OUT_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = sessions.iter().position(|name| *name == self.0) {
-            sessions.remove(at);
-        }
-    }
-}
-
 fn run_tmux_command_with_timeout_inner(
     cmd: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<Output> {
     #[cfg(test)]
     TMUX_COMMAND_EXECUTIONS.with(|count| count.set(count.get() + 1));
-    #[cfg(test)]
-    if TmuxTimeoutGuard::times_out(cmd) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "tmux command timed out (test)",
-        ));
-    }
     cmd.stdin(Stdio::null());
     match crate::process::run_with_timeout(cmd, timeout)? {
         Some(output) => Ok(output),
@@ -1012,7 +959,7 @@ fn is_aoe_session(name: &str) -> bool {
 /// carries. Immutable across renames: only the title portion of the name
 /// moves, so this is the durable handle from a session row to its panes.
 fn id_suffix(session_id: &str) -> String {
-    format!("_{}", crate::cli::truncate_id(session_id, 8))
+    format!("_{}", crate::util::truncate_id(session_id, 8))
 }
 
 /// How one kind of aoe tmux session's name is shaped for one session id, so a
@@ -1844,9 +1791,7 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
         if !session_id
             .strip_prefix('$')
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|ch| ch.is_ascii_digit()))
-            || !pane_id
-                .strip_prefix('%')
-                .is_some_and(|id| !id.is_empty() && id.bytes().all(|ch| ch.is_ascii_digit()))
+            || !utils::is_pane_id(pane_id)
         {
             continue;
         }
@@ -1943,52 +1888,6 @@ pub fn test_inject_session_into_cache(name: &str) {
         cache.time = Some(Instant::now());
         cache.outcome = SessionCacheRefresh::Populated;
     }
-}
-
-/// Test-only: publish a pane snapshot carrying a window size for `name`, so
-/// the render-side observed-size invalidation can be exercised without a
-/// real tmux server. Observed "now", the common case.
-#[cfg(test)]
-pub fn test_inject_pane_window_size(name: &str, size: (u16, u16)) {
-    test_inject_pane_window_size_at(name, size, Instant::now());
-}
-
-/// Test-only: like [`test_inject_pane_window_size`], but with an explicit
-/// observation time. Routes through [`publish_pane_meta_cache`], the real
-/// publication path, so a regression that re-stamped `cache.time` at publish
-/// instead of observation is caught by the tests using this.
-#[cfg(test)]
-pub fn test_inject_pane_window_size_at(name: &str, size: (u16, u16), taken_at: Instant) {
-    let map = {
-        let Ok(cache) = PANE_META_CACHE.read() else {
-            return;
-        };
-        let mut map = cache.data.as_deref().cloned().unwrap_or_default();
-        map.insert(
-            name.to_string(),
-            PaneMetadata {
-                server: None,
-                session_id: "$42".into(),
-                pane_id: "%42".into(),
-                session_kind: None,
-                tool_owner: ToolPaneOwner::Unmarked,
-                pane_dead: false,
-                pane_current_command: None,
-                pane_start_command_is_protected: false,
-                pane_pid: None,
-                first_window: true,
-                pane_title: None,
-                window_activity: None,
-                window_size: Some(size),
-            },
-        );
-        map
-    };
-    publish_pane_meta_cache(
-        next_refresh_id(&PANE_META_REFRESH_ID),
-        Some(std::sync::Arc::new(map)),
-        taken_at,
-    );
 }
 
 /// Test-only instrumentation at the process's single tmux entry point.

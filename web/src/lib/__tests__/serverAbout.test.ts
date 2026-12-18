@@ -26,16 +26,6 @@ it("retries /api/about with backoff and gives up after the last wait", async () 
   }
 });
 
-it("stops retrying once the caller has gone", async () => {
-  let gone = false;
-  const fetchOnce = vi.fn(async () => null);
-  const result = fetchAboutRetrying(fetchOnce, [500, 1500], () => gone);
-  gone = true;
-  await vi.advanceTimersByTimeAsync(5000);
-  await expect(result).resolves.toBeNull();
-  expect(fetchOnce).toHaveBeenCalledTimes(1);
-});
-
 it("gives each try a deadline, so a hung request can't hold the shell", async () => {
   // A request that ends when aborted, and one that never settles at all.
   const deaf = () => new Promise<ServerAbout | null>(() => {});

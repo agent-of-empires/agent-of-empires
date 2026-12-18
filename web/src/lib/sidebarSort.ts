@@ -302,23 +302,6 @@ export function attentionBadgeText(attention: number, errors: number): string {
   return errors > 0 ? `${needs} · ${errors} ${haveErrors(errors)}` : needs;
 }
 
-/** Next attention session after `activeId` in display order, wrapping; returns `activeId` when it is the only one. */
-export function nextAttentionSessionId(
-  orderedIds: readonly string[],
-  attention: ReadonlySet<string>,
-  activeId: string | null,
-): string | null {
-  if (attention.size === 0) return null;
-  const activeIdx = activeId == null ? -1 : orderedIds.indexOf(activeId);
-  const start = activeIdx < 0 ? 0 : activeIdx + 1;
-  const n = orderedIds.length;
-  for (let i = 0; i < n; i += 1) {
-    const id = orderedIds[(start + i) % n]!;
-    if (attention.has(id)) return id;
-  }
-  return null;
-}
-
 /** Plugin sort direction plus `session_id -> sort_value`, built at the component boundary. */
 export interface PluginSortContext {
   direction: "asc" | "desc";

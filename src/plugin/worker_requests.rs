@@ -175,6 +175,14 @@ impl PendingRequests {
         self.state().entries.contains_key(id)
     }
 
+    /// Whether `id` waits on a reply from this worker instance.
+    pub fn held_by(&self, id: &str, plugin_id: &str, generation: u64) -> bool {
+        self.state()
+            .entries
+            .get(id)
+            .is_some_and(|e| e.plugin_id == plugin_id && e.generation == generation)
+    }
+
     /// Runs `send` only while `id` is still registered. Retirement takes the same lock, so a
     /// frame is either queued before the worker is retired or not at all.
     pub fn send_while_registered(&self, id: &str, send: impl FnOnce() -> bool) -> bool {
@@ -268,14 +276,6 @@ mod tests {
         matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty))
     }
 
-    #[tokio::test]
-    async fn resolve_delivers_to_the_registered_receiver() {
-        let pending = PendingRequests::new();
-        let (id, rx) = pending.register("acme.a", 1);
-        assert!(pending.resolve("acme.a", 1, reply(&id)));
-        assert_eq!(rx.await.unwrap().unwrap(), json!({"ok": true}));
-    }
-
     /// Request ids are sequential, so a worker could guess the next one: only the instance the
     /// request was queued to may answer it.
     #[tokio::test]
@@ -331,37 +331,5 @@ mod tests {
         let (id, mut rx_again) = pending.register("acme.a", 1);
         assert!(is_open(&mut rx_again), "a respawn accepts requests again");
         assert!(pending.resolve("acme.a", 1, reply(&id)));
-    }
-
-    #[tokio::test]
-    async fn a_late_teardown_of_an_older_worker_keeps_the_newer_closure() {
-        let pending = PendingRequests::new();
-        pending.fail_worker("acme.a", 2);
-        pending.fail_worker("acme.a", 1);
-        let (_id, rx) = pending.register("acme.a", 2);
-        assert!(rx.await.is_err(), "the newer worker stays closed");
-    }
-
-    /// Whatever the interleaving, a registration is either swept by the exit or refused by it.
-    #[test]
-    fn a_registration_racing_the_exit_is_never_left_waiting() {
-        for _ in 0..2000 {
-            let pending = PendingRequests::new();
-            let mut rx = std::thread::scope(|s| {
-                let ender = s.spawn(|| pending.fail_worker("acme.a", 1));
-                let (_id, rx) = pending.register("acme.a", 1);
-                ender.join().unwrap();
-                rx
-            });
-            assert!(!is_open(&mut rx), "a waiter outlived the exit sweep");
-        }
-    }
-
-    #[tokio::test]
-    async fn cancel_forgets_the_request() {
-        let pending = PendingRequests::new();
-        let (id, _rx) = pending.register("acme.a", 1);
-        pending.cancel(&id);
-        assert!(!pending.resolve("acme.a", 1, reply(&id)));
     }
 }

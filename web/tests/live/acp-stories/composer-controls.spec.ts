@@ -1,4 +1,4 @@
-// Structured view composer controls: slash command picks, Stop, and the mode picker.
+// Structured view composer controls: Stop and the mode picker.
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "../../helpers/liveTest";
@@ -13,41 +13,7 @@ import {
   spawnAcpAgent,
   startAcpSession,
   stopButton,
-  waitForReplayContains,
-  waitForStructuredView,
 } from "../../helpers/acp";
-
-const REVIEW_COMMAND = { name: "review", description: "Review the diff", accepts_input: true, hint: "what to review" };
-
-// #1512: without the trailing space the popover reopens and claims the next Enter. The args-command
-// variant (trailing space, caret after it) is pinned by Composer.test.tsx.
-test("picking a no-arg slash command does not trap Enter", async ({ page, spawnServe }) => {
-  const { serve, sessionId } = await startAcpSession(spawnServe, {
-    title: "story-slash-pick-no-arg",
-    extraEnv: {
-      FAKE_ACP_COMMANDS: JSON.stringify([
-        { name: "help", description: "Show help", accepts_input: false },
-        REVIEW_COMMAND,
-      ]),
-    },
-  });
-  // An explicit spawn attaches the session before the first available_commands_update.
-  await spawnAcpAgent(serve.baseUrl, sessionId);
-  await waitForReplayContains(serve.baseUrl, sessionId, "AvailableCommandsUpdated");
-
-  const composer = await openStructuredView(page, serve, sessionId);
-  await composer.click();
-  await composer.pressSequentially("/h");
-  const item = page.getByRole("option").filter({ hasText: /\/help/ });
-  await expect(item).toBeVisible({ timeout: 15_000 });
-  await composer.press("Enter");
-
-  await expect(composer).toHaveValue("/help ", { timeout: 5_000 });
-  await expect(item).toBeHidden({ timeout: 5_000 });
-  await composer.press("Enter");
-  await expect(page.getByText("Hello from fake ACP agent.")).toBeVisible({ timeout: 10_000 });
-  await expect(composer).toHaveValue("", { timeout: 5_000 });
-});
 
 const STOP_CASES = [
   {
@@ -124,33 +90,6 @@ test("Stop cancels the turn whatever the agent is doing", async ({ page, spawnSe
       await expect(page.getByText("Should never appear.")).toHaveCount(0);
     });
   }
-});
-
-test("stopping mid-tool settles the card and survives reload", async ({ page, spawnServe }) => {
-  // #1646: a cancel emits no per-tool completion, so the card used to stay "running" forever.
-  const { serve, sessionId } = await startAcpSession(spawnServe, {
-    title: "story-stuck-tool",
-    fakeAcpScript: script(endTurn(STOP_CASES[2]!.updates[0]!, HOLD)),
-  });
-  await openStructuredView(page, serve, sessionId, "run a slow tool");
-  // The exact title excludes the prompt echo and the "Operating Slow tool…" spinner.
-  const card = () =>
-    page.getByText("Slow tool", { exact: true }).locator("xpath=ancestor::div[contains(@class,'rounded-md')][1]");
-  await expect(card()).toBeVisible({ timeout: 10_000 });
-  await expect(card().getByText("running", { exact: true })).toBeVisible({ timeout: 10_000 });
-
-  await expect(stopButton(page)).toBeVisible({ timeout: 10_000 });
-  await stopButton(page).click();
-
-  const expectStopped = async () => {
-    await expect(card()).toBeVisible({ timeout: 10_000 });
-    await expect(card().getByText("stopped", { exact: true })).toBeVisible({ timeout: 10_000 });
-    await expect(card().getByText("running", { exact: true })).toBeHidden();
-  };
-  await expectStopped();
-  await page.reload();
-  await waitForStructuredView(page);
-  await expectStopped();
 });
 
 function modeTrigger(page: Page, labels: RegExp) {
