@@ -1,6 +1,7 @@
 //! Existing project text files: versioned reads and confined atomic saves.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -120,14 +121,14 @@ fn inspect_container(id: &str, cached: bool) -> Option<InspectedContainer> {
     inspected
 }
 
-/// `entries_inside` checks a folder as the parent of new or moved entries, which
-/// may be a bind mount's own root. Otherwise a folder is changed as a whole, so
-/// no other mount may sit inside it.
+/// `new_name` checks a folder as the parent receiving that entry, which may be a
+/// bind mount's own root; nothing may be mounted at the name. Otherwise the path
+/// is changed as a whole, so no other mount may sit inside it.
 pub(super) fn sandbox_reason(
     instance: &Instance,
     canonical: &FsPath,
     cached: bool,
-    entries_inside: bool,
+    new_name: Option<&OsStr>,
 ) -> Option<&'static str> {
     if !instance.is_sandboxed() {
         return None;
@@ -143,13 +144,13 @@ pub(super) fn sandbox_reason(
     {
         return Some("Cannot verify this Sandbox's shared files");
     }
-    sandbox_mount_reason(&container, canonical, entries_inside)
+    sandbox_mount_reason(&container, canonical, new_name)
 }
 
 fn sandbox_mount_reason(
     container: &InspectedContainer,
     canonical: &FsPath,
-    entries_inside: bool,
+    new_name: Option<&OsStr>,
 ) -> Option<&'static str> {
     let bind = container
         .bind_mounts
@@ -163,7 +164,7 @@ fn sandbox_mount_reason(
     let Some((bind, relative, _)) = bind else {
         return Some("This file is not shared with the Sandbox");
     };
-    if relative.as_os_str().is_empty() && !entries_inside {
+    if relative.as_os_str().is_empty() && new_name.is_none() {
         return Some("This file is mounted separately in the Sandbox");
     }
     let container_path = FsPath::new(&bind.container_path).join(relative);
@@ -180,24 +181,38 @@ fn sandbox_mount_reason(
     let shared = mapped
         .and_then(|path| path.canonicalize().ok())
         .is_some_and(|path| path == canonical);
+    let mount_paths = || {
+        container
+            .bind_mounts
+            .iter()
+            .map(|bind| FsPath::new(&bind.container_path))
+            .chain(
+                container
+                    .ordinary_mounts
+                    .iter()
+                    .chain(&container.opaque_mounts)
+                    .map(|mount| mount.container_path.as_path()),
+            )
+    };
     let below = |path: &FsPath| path != container_path && path.starts_with(&container_path);
     let nested = || {
-        container.bind_mounts.iter().any(|bind| {
-            below(FsPath::new(&bind.container_path))
-                || FsPath::new(&bind.host_path)
+        mount_paths().any(below)
+            || container.bind_mounts.iter().any(|bind| {
+                FsPath::new(&bind.host_path)
                     .canonicalize()
                     .is_ok_and(|host| host != canonical && host.starts_with(canonical))
-        }) || container
-            .ordinary_mounts
-            .iter()
-            .chain(&container.opaque_mounts)
-            .any(|mount| below(&mount.container_path))
+            })
     };
     if bind.read_only {
         Some("The Sandbox mounts this folder read-only")
     } else if !shared {
         Some("The Sandbox uses a separate volume for this folder")
-    } else if !entries_inside && nested() {
+    } else if let Some(name) = new_name {
+        let target = container_path.join(name);
+        mount_paths()
+            .any(|path| path.starts_with(&target))
+            .then_some("The Sandbox mounts something separately at this name")
+    } else if nested() {
         Some("The Sandbox mounts something separately inside this folder")
     } else {
         None
@@ -332,7 +347,7 @@ fn snapshot(
         probe_exchange,
         kind,
         read.metadata.permissions().readonly(),
-        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, false, false)),
+        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, false, None)),
     );
     let version = kind
         .editable()
@@ -459,7 +474,7 @@ fn poll_snapshot(
         false,
         polled.kind,
         metadata.permissions().readonly(),
-        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, true, false)),
+        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, true, None)),
     );
     Ok(SessionFileResponse {
         content: String::new(),
@@ -527,7 +542,7 @@ fn save_file(
     let confined = project_file(roots, path)?;
     // Outside `SAVES`: a runtime probe can take a minute. The caller's instance
     // lock keeps the container from being replaced before publication.
-    if let Some(reason) = sandbox_reason(instance, &confined.canonical, false, false) {
+    if let Some(reason) = sandbox_reason(instance, &confined.canonical, false, None) {
         return Err((StatusCode::FORBIDDEN, reason).into());
     }
     let _save = SAVES.lock();
@@ -1232,16 +1247,19 @@ mod tests {
             ordinary_mounts: vec![],
             opaque_mounts: vec![],
         };
-        assert_eq!(sandbox_mount_reason(&container, &path, false), None);
+        assert_eq!(sandbox_mount_reason(&container, &path, None), None);
         // The mount root takes new entries but is not itself shared as one.
-        assert_eq!(sandbox_mount_reason(&container, &roots[0], true), None);
         assert_eq!(
-            sandbox_mount_reason(&container, &roots[0], false),
+            sandbox_mount_reason(&container, &roots[0], Some(OsStr::new("new"))),
+            None
+        );
+        assert_eq!(
+            sandbox_mount_reason(&container, &roots[0], None),
             Some("This file is mounted separately in the Sandbox")
         );
         container.bind_mounts[0].read_only = true;
         assert_eq!(
-            sandbox_mount_reason(&container, &path, false),
+            sandbox_mount_reason(&container, &path, None),
             Some("The Sandbox mounts this folder read-only")
         );
         container.bind_mounts[0].read_only = false;
@@ -1259,7 +1277,7 @@ mod tests {
                 container.ordinary_mounts.push(mount);
             }
             assert_eq!(
-                sandbox_mount_reason(&container, &path, false),
+                sandbox_mount_reason(&container, &path, None),
                 Some("The Sandbox uses a separate volume for this folder")
             );
             container.ordinary_mounts.clear();
@@ -1271,7 +1289,7 @@ mod tests {
             read_only: false,
         });
         assert_eq!(
-            sandbox_mount_reason(&container, &path, false),
+            sandbox_mount_reason(&container, &path, None),
             Some("This file is mounted separately in the Sandbox")
         );
 
@@ -1280,7 +1298,7 @@ mod tests {
             Some("The Sandbox mounts something separately inside this folder");
         let src = roots[0].join("src");
         fs::create_dir_all(src.join("private")).unwrap();
-        assert_eq!(sandbox_mount_reason(&container, &src, false), None);
+        assert_eq!(sandbox_mount_reason(&container, &src, None), None);
         container.opaque_mounts.push(InspectedMount {
             kind: "volume".into(),
             name: None,
@@ -1288,20 +1306,28 @@ mod tests {
             container_path: "/workspace/src/private".into(),
             read_only: false,
         });
-        assert_eq!(sandbox_mount_reason(&container, &src, false), NESTED);
-        assert_eq!(sandbox_mount_reason(&container, &src, true), None);
+        assert_eq!(sandbox_mount_reason(&container, &src, None), NESTED);
+        assert_eq!(
+            sandbox_mount_reason(&container, &src, Some(OsStr::new("new"))),
+            None
+        );
+        // A new name the volume covers would stay hidden behind it in the Sandbox.
+        assert_eq!(
+            sandbox_mount_reason(&container, &src, Some(OsStr::new("private"))),
+            Some("The Sandbox mounts something separately at this name")
+        );
         container.opaque_mounts.clear();
         container.bind_mounts.push(VolumeMount {
             host_path: src.join("private").to_string_lossy().into_owned(),
             container_path: "/workspace/src/private".into(),
             read_only: true,
         });
-        assert_eq!(sandbox_mount_reason(&container, &src, false), NESTED);
+        assert_eq!(sandbox_mount_reason(&container, &src, None), NESTED);
         // A bind whose source lies elsewhere on the host still mounts inside the folder.
         let elsewhere = tempfile::tempdir().unwrap();
         container.bind_mounts.last_mut().unwrap().host_path =
             elsewhere.path().to_string_lossy().into_owned();
-        assert_eq!(sandbox_mount_reason(&container, &src, false), NESTED);
+        assert_eq!(sandbox_mount_reason(&container, &src, None), NESTED);
     }
 
     #[test]

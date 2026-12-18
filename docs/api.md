@@ -1330,7 +1330,13 @@ The dashboard's Files tree. Every path is relative to the session's project dire
 - `POST /files/move { "from", "to" }` renames or moves an entry without replacing an existing target (409) and returns 204. Moving a folder into itself returns 400.
 - `DELETE ?path=<entry>` deletes a file, a symlink (not its target) or a folder with its contents, and returns 204.
 
-An empty write path, which names the session root, returns 400. Writes return 403 for a workspace's repo folders, any path inside `.git`, Sandbox folders the container does not share, and folders holding a separate Sandbox mount. Read-only and CityHall modes return 403; CityHall also refuses the listing.
+An empty write path, which names the session root, returns 400. Writes return 403 for:
+
+- a workspace's repo folders and the folders holding them;
+- git data: a path with a `.git` component in any letter case, a path inside or holding the repository's git directories (such as a `.bare` layout), and a folder with a `.git` file or folder anywhere below it, such as a nested clone or another session's worktree;
+- Sandbox folders the container does not share, folders holding a separate Sandbox mount, and a new name the Sandbox mounts separately.
+
+Folders are opened without following symlinks, and a write returns 409 when a folder on its path changed between the checks and the change. Read-only and CityHall modes return 403; CityHall also refuses the listing.
 
 ## GET /api/sessions/{id}/diff/files and /diff/file
 
