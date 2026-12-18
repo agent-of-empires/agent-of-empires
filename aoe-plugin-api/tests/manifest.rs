@@ -263,7 +263,7 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
     }
     // launch.env would move the directory the host's hook writers resolve.
     let errors = invalid(
-        40,
+        54,
         &agent(&format!(
             "{HOOKS}[agent_integrations.launch.env]\nEXAMPLE_CONFIG_DIR = \"{{home}}/x\"\n"
         )),
