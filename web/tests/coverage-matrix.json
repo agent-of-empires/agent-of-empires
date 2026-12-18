@@ -5972,6 +5972,19 @@
       "notes": "A theme picked in one window repaints every other open window of the browser at once, including already-mounted syntax highlighting; a window refetches the theme when it becomes visible."
     },
     {
+      "id": "theme.browser-bar-color",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/lib/theme.test.ts", "tests/theme-switch.spec.ts"],
+      "components": [
+        "web/src/lib/theme.ts",
+        "web/src/components/ClockStrip.tsx",
+        "web/public/theme-bootstrap.js",
+        "web/public/sw.js"
+      ],
+      "notes": "theme-color follows the theme and the surface at the top of the page: a phone's landing page and drawer use the darker one, every other page, sign-in included, the page surface. The cached theme paints it before React and on the offline page. An installed iPhone app ignores theme-color (WebKit 325807)."
+    },
+    {
       "id": "story.settings-logging-level",
       "kind": "vitest",
       "risk": "medium",
