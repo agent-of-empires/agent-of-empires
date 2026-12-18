@@ -1094,6 +1094,248 @@ describe("SessionWizard served-profile authority", () => {
     });
   });
 
+  // Every way a Profile's defaults reach the form: the first load, a pick, and a change of the served Profile, each
+  // read in time, late, failed or superseded. Only Beta turns Yolo on, so a value from another Profile shows.
+  describe("each path of a Profile load", () => {
+    const sent = { data: { ...initialData, path: "/tmp/proj", tool: "claude", yoloMode: true } };
+    const restore = { ...sent, failure: { code: "create_failed", stage: "preparing", message: "x", reference: null } };
+    const launchButton = () => screen.getByText(/Launch session/).closest("button")!;
+    const flush = () => act(async () => {});
+    const form = async (props: object, late: string[], failing: string[]) => {
+      const reads = {
+        late: new Set(late),
+        failing: new Set(failing),
+        noProjects: false,
+        release: [] as (() => void)[],
+      };
+      vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
+      vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("opencode")]);
+      vi.mocked(fetchSettings).mockImplementation(async (p) => {
+        if (reads.late.has(p!)) await new Promise<void>((r) => reads.release.push(r));
+        return reads.failing.has(p!) ? null : (settings(p!) as never);
+      });
+      // Beta's Project turns Worktree off; every Profile's own default is on.
+      vi.mocked(fetchProjects).mockImplementation(async ({ profile }) => {
+        if (reads.noProjects) return null;
+        const overrides = profile === "Beta" ? { worktree_enabled: false } : undefined;
+        return [{ name: "proj", path: "/tmp/proj", scope: "global", pinned: false, overrides }] as never;
+      });
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+      onTestFinished(() => confirm.mockRestore());
+      const view = (served?: string) => (
+        <SessionWizard
+          onOpenSettingsTab={onOpenSettingsTab}
+          servedProfile={served}
+          onRetryServedProfile={async () => {}}
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+          onOpenCreating={onOpenCreating}
+          prefill={{ path: "/tmp/proj" }}
+          {...props}
+        />
+      );
+      const { rerender } = render(view("Alpha"));
+      await screen.findByText("Profile");
+      await flush();
+      return {
+        reads,
+        serve: async (p?: string) => (rerender(view(p)), flush()),
+        pick: async (p: string) => {
+          open("Profile");
+          fireEvent.click(screen.getByRole("radio", { name: p ? new RegExp(p) : /Server default/ }));
+          await flush();
+        },
+        toggle: (name: string) => fireEvent.click(screen.getByRole("switch", { name })),
+        agent: (name: string) => {
+          fireEvent.click(screen.getByTestId("wizard-agent-row"));
+          fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${name}`) }));
+          fireEvent.click(screen.getByRole("button", { name: "Done" }));
+        },
+        settle: async () => (reads.late.clear(), reads.release.forEach((r) => r()), flush()),
+      };
+    };
+    type Form = Awaited<ReturnType<typeof form>>;
+    const HELD = null;
+    const YOLO = "Yolo mode";
+    const prefill = { path: "/tmp/proj", tool: "claude", yoloMode: true };
+
+    it.each<[string, object, (f: Form) => Promise<unknown>, object | null, { late?: string; failing?: string }?]>([
+      // First load
+      [
+        "first load fails: the form's own values can launch",
+        {},
+        async () => {},
+        { yolo_mode: false },
+        { failing: "Alpha" },
+      ],
+      // A pick
+      ["pick read in time", {}, (f) => f.pick("Beta"), { profile: "Beta", yolo_mode: true, worktree_enabled: false }],
+      ["pick fails before the first load settles", {}, (f) => f.pick("Beta"), HELD, { late: "Alpha", failing: "Beta" }],
+      ["pick fails over another Profile", {}, (f) => f.pick("Beta"), HELD, { failing: "Beta" }],
+      [
+        "pick fails for the Profile already picked",
+        {},
+        async (f) => (await f.pick("Main"), f.reads.failing.add("Main"), f.pick("Main")),
+        HELD,
+      ],
+      [
+        "failed pick is retried",
+        {},
+        async (f) => (await f.pick("Beta"), f.reads.failing.clear(), f.pick("Beta")),
+        { profile: "Beta", yolo_mode: true },
+        { failing: "Beta" },
+      ],
+      [
+        "pick without its Project lookup changes nothing",
+        {},
+        async (f) => ((f.reads.noProjects = true), f.pick("Beta")),
+        { profile: undefined, yolo_mode: false },
+      ],
+      [
+        "pick superseded by another pick",
+        {},
+        async (f) => (await f.pick("Beta"), await f.pick("Main"), f.settle()),
+        { profile: "Main", yolo_mode: false, worktree_enabled: true },
+        { late: "Beta" },
+      ],
+      [
+        "pick superseded by Server default while no Profile is served",
+        {},
+        async (f) => (await f.serve(), await f.pick("Beta"), await f.pick(""), await f.serve("Alpha"), f.settle()),
+        { profile: undefined, yolo_mode: false },
+        { late: "Beta" },
+      ],
+      [
+        "edits made before a pick are reset, those made during it stay",
+        {},
+        async (f) => {
+          f.toggle("Create a worktree");
+          await f.pick("Main");
+          f.toggle(YOLO);
+          f.agent("opencode");
+          await f.settle();
+        },
+        { profile: "Main", yolo_mode: true, tool: "opencode", worktree_enabled: true },
+        { late: "Main" },
+      ],
+      // Server default
+      [
+        "Server default fails over another Profile",
+        {},
+        async (f) => (await f.pick("Beta"), f.reads.failing.add("Alpha"), f.pick("")),
+        HELD,
+      ],
+      [
+        "Server default fails after the served Profile changed during it",
+        {},
+        async (f) => {
+          await f.pick("Main");
+          f.reads.late.add("Alpha");
+          await f.pick("");
+          await f.serve("Beta");
+          await f.settle();
+        },
+        HELD,
+        { failing: "Beta" },
+      ],
+      [
+        "Server default with none served, then a failed read",
+        {},
+        async (f) => (
+          await f.pick("Beta"),
+          await f.serve(),
+          await f.pick(""),
+          f.reads.failing.add("Main"),
+          f.serve("Main")
+        ),
+        HELD,
+      ],
+      [
+        "Server default with none served keeps an edit made meanwhile",
+        {},
+        async (f) => (await f.pick("Main"), await f.serve(), await f.pick(""), f.toggle(YOLO), f.serve("Alpha")),
+        { profile: undefined, yolo_mode: true },
+      ],
+      [
+        "Server default with none served resets a reopened form",
+        { prefill: undefined, restore },
+        async (f) => (await f.pick("Beta"), await f.serve(), await f.pick(""), f.serve("Alpha")),
+        { profile: undefined, yolo_mode: false },
+      ],
+      [
+        "failed Server default on a reopened form, then another Profile served",
+        { prefill: undefined, restore },
+        async (f) => (await f.pick("Beta"), f.reads.failing.add("Alpha"), await f.pick(""), f.serve("Main")),
+        { profile: undefined, yolo_mode: false },
+      ],
+      // The served Profile changes
+      [
+        "served change leaves a picked Profile alone",
+        {},
+        async (f) => (await f.pick("Main"), f.serve("Beta")),
+        { profile: "Main", yolo_mode: false, worktree_enabled: true },
+      ],
+      [
+        "served change comes back while it loads: Launch waits for the reload",
+        {},
+        async (f) => (f.reads.late.add("Beta").add("Alpha"), await f.serve("Beta"), f.serve("Alpha")),
+        HELD,
+      ],
+      [
+        "served change comes back while it loads: its own values return",
+        {},
+        async (f) => (f.reads.late.add("Beta"), await f.serve("Beta"), await f.serve("Alpha"), f.settle()),
+        { yolo_mode: false, worktree_enabled: true },
+      ],
+      [
+        "the same Profile is served again and fails to load: its values stand",
+        {},
+        async (f) => (f.reads.failing.add("Alpha"), await f.serve(), f.serve("Alpha")),
+        { yolo_mode: false },
+      ],
+      [
+        "served change keeps what a reopened form sent",
+        { prefill: undefined, restore },
+        (f) => f.serve("Main"),
+        { yolo_mode: true },
+      ],
+      [
+        "served change after a reset replaces a reopened form",
+        { prefill: undefined, restore },
+        async (f) => (await f.pick("Beta"), await f.pick(""), f.serve("Beta")),
+        { yolo_mode: true, worktree_enabled: false },
+      ],
+      ["served change keeps prefilled values", { prefill }, (f) => f.serve("Main"), { yolo_mode: true }],
+      [
+        "served change keeps a prefilled Worktree choice",
+        { prefill: { path: "/tmp/proj", worktreeEnabled: false } },
+        (f) => f.serve("Main"),
+        { worktree_enabled: false },
+      ],
+      [
+        "served change after a reset does not bring prefilled values back",
+        { prefill },
+        async (f) => (await f.pick("Main"), await f.pick(""), f.serve("Main")),
+        { yolo_mode: false },
+      ],
+      [
+        "served change replaces a value edited before a reset",
+        {},
+        async (f) => (f.toggle(YOLO), await f.pick(""), f.toggle("Create a worktree"), f.serve("Beta")),
+        { yolo_mode: true },
+      ],
+    ])("%s", async (_, props, steps, sends, reads = {}) => {
+      const f = await form(props, reads.late ? [reads.late] : [], reads.failing ? [reads.failing] : []);
+      await steps(f);
+      await flush();
+      expect(launchButton().disabled).toBe(sends === HELD);
+      if (sends === HELD) return;
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalled());
+      expect(payload()).toMatchObject(sends);
+    });
+  });
+
   it("retries failed defaults from the title-only form", async () => {
     let fails = true;
     vi.mocked(fetchSettings).mockImplementation(async (p) => (p === "Beta" && fails ? null : (settings(p!) as never)));

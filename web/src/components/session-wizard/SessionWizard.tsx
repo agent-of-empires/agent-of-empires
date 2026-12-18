@@ -81,7 +81,7 @@ import { failureFields, failureView, type FailureAction } from "./createFailureV
 import { FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
 import { MCP_ACCESS_SUMMARY } from "../../lib/mcpAccess";
 import { LaunchFooter } from "./LaunchFooter";
-import { agentsView, applyEdits, initialData, reducer, type WizardData } from "./wizardReducer";
+import { agentsView, applyEdits, initialData, PROFILE_FIELDS, reducer, type WizardData } from "./wizardReducer";
 import { loadDraft, saveDraft, settleDraft } from "./sessionDraft";
 import { slugifyBranch } from "./sessionNames";
 import { buildCreateRequest, launchEligible } from "./createRequest";
@@ -585,7 +585,7 @@ export function SessionWizard({
   const [defaultsProfile, setDefaultsProfile] = useState<string | null>(null);
   // Each value the form holds is keyed by the Profile it was loaded for; handlers read these, not a render's state.
   const defaultsFor = useRef<string | null>(null);
-  const markDefaults = (profile: string | null) => {
+  const markDefaults = (profile: string) => {
     defaultsFor.current = profile;
     setDefaultsProfile(profile);
   };
@@ -605,6 +605,20 @@ export function SessionWizard({
     else if (replacing) dispatch({ type: "SET_FIELD", field: "sandboxImage", value: "" });
   };
   const servedRef = useLatestRef(servedProfile);
+  // What the form opened with outranks the defaults until a Profile pick resets it.
+  const openedRef = useRef<Pick<Props, "prefill" | "restore">>({ prefill, restore });
+  const editsSincePick = useRef(new Set<string>());
+  /** A pick resets what came before it, not choices made while it loaded. */
+  const keepEditsSincePick = (latest: WizardData) => {
+    openedRef.current = {};
+    const since = editsSincePick.current;
+    // A model or effort was chosen for the Agent shown then.
+    if (since.has("agentModel") || since.has("agentEffort")) since.add("tool");
+    for (const field of PROFILE_FIELDS) {
+      if (since.has(field)) dispatch({ type: "SET_FIELD", field, value: latest[field as keyof WizardData] });
+      else editedRef.current.delete(field);
+    }
+  };
   const selectedProfile = useRef<string | null>(null);
   const resetImplicitDefaults = useRef(false);
   const profileSwitchRef = useRef(0);
@@ -751,8 +765,8 @@ export function SessionWizard({
     const initialPath = state.data.path;
     const initialResolution = resolutionRef.current;
     const resetDefaults = resetImplicitDefaults.current;
-    const replacing = defaultsFor.current !== null;
-    const reseeding = replacing || (overridesFor.current !== null && overridesFor.current !== effectiveProfile);
+    const { prefill, restore } = resetDefaults ? {} : openedRef.current;
+    const reseeding = overridesFor.current !== null && overridesFor.current !== effectiveProfile;
     let loaded = false;
     const projectSeed =
       initialPath && !restore && !state.data.scratch && !state.data.importAcpSessionId
@@ -794,30 +808,34 @@ export function SessionWizard({
         // A restored form already holds what was sent.
         if (restore) return;
         // A chosen image, typed or from the draft, outranks the profile's.
-        seedImage(settings.sandbox?.default_image, reseeding);
-        const defaults = profileDefaults(settings, prefill?.tool ?? "", dataRef.current.tool);
+        seedImage(settings.sandbox?.default_image, defaultsFor.current !== null);
+        const latest = dataRef.current;
+        const defaults = profileDefaults(settings, prefill?.tool ?? "", latest.tool);
         dispatch({
           type: "APPLY_PROFILE_DEFAULTS",
           ...defaults,
-          yoloMode: resetDefaults ? defaults.yoloMode : (prefill?.yoloMode ?? defaults.yoloMode),
-          sandboxEnabled: resetDefaults
-            ? defaults.sandboxEnabled
-            : (prefill?.sandboxEnabled ?? defaults.sandboxEnabled),
+          yoloMode: prefill?.yoloMode ?? defaults.yoloMode,
+          sandboxEnabled: prefill?.sandboxEnabled ?? defaults.sandboxEnabled,
           skipIfDirty: !resetDefaults,
           // An edit or a restored draft marks the profile dirty before these arrive; only what it edited stays.
           edited: [...editedRef.current],
         });
+        if (resetDefaults) keepEditsSincePick(latest);
         resetImplicitDefaults.current = false;
       })
       .catch(() => {})
       .finally(() => {
         if (generation !== generations.current) return;
-        // A first load without settings keeps the form's own defaults; a later one would keep the last Profile's.
-        if (loaded || !replacing) markDefaults(effectiveProfile);
-        setDefaultsFailed(loaded || !replacing ? null : effectiveProfile);
+        // Without settings, the form's own first values or this Profile's earlier ones can launch, not another's.
+        const ready = loaded || (!resetDefaults && [null, effectiveProfile].includes(defaultsFor.current));
+        if (ready) markDefaults(effectiveProfile);
+        setDefaultsFailed(ready ? null : effectiveProfile);
       });
     return () => {
-      if (generation === generations.current) generations.current++;
+      if (generation !== generations.current) return;
+      generations.current++;
+      // The load left behind can have replaced some values, so the next one must finish before Launch.
+      setDefaultsProfile(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [servedProfile]);
@@ -837,9 +855,8 @@ export function SessionWizard({
     };
   }, [probePath]);
 
-  const directEdits = useRef({ sandboxEnabled: 0, useWorktree: 0, useWorkspace: 0 });
   const handleChange = useCallback((field: string, value: unknown) => {
-    if (field === "sandboxEnabled" || field === "useWorktree" || field === "useWorkspace") directEdits.current[field]++;
+    editsSincePick.current.add(field);
     editedRef.current.add(field);
     touchedRef.current = true;
     dispatch({ type: "SET_FIELD", field, value });
@@ -956,7 +973,7 @@ export function SessionWizard({
       if (!window.confirm("Selecting a profile will reset your settings to that profile's defaults. Continue?")) return;
     }
     setPanel(null);
-    const editsAtSelection = { ...directEdits.current };
+    editsSincePick.current.clear();
     dispatch({ type: "RESET_STRUCTURED_VIEW_DIRTY" });
     // Launch waits for this switch, and a response for a superseded profile is dropped.
     const switchId = ++profileSwitchRef.current;
@@ -967,7 +984,7 @@ export function SessionWizard({
       selectedProfile.current = null;
       resetImplicitDefaults.current = true;
       handleChange("profile", "");
-      markDefaults(null);
+      setDefaultsProfile(null);
       await retryServedProfile();
       return;
     }
@@ -993,7 +1010,7 @@ export function SessionWizard({
       }
       defaultsGeneration.current++;
       selectedProfile.current = profileName || null;
-      resetImplicitDefaults.current = false;
+      resetImplicitDefaults.current = !profileName && !settings;
       handleChange("profile", profileName);
       knownResolutionRef.current = needsProject ? normalizeProjectPathKey(latest.path) : null;
       resolutionRef.current++;
@@ -1006,17 +1023,10 @@ export function SessionWizard({
           ...profileDefaults(settings, "", latest.tool),
           commandMaps: commandMapsFromSettings(settings),
         });
-        // The confirmation resets earlier edits, not choices made while this read was pending.
-        for (const field of ["sandboxEnabled", "useWorktree", "useWorkspace"] as const) {
-          if (directEdits.current[field] !== editsAtSelection[field]) {
-            dispatch({ type: "SET_FIELD", field, value: latest[field] });
-          }
-        }
-      }
-      // As on load: a failed read must not leave another Profile's defaults ready to send.
-      const kept = settings || defaultsFor.current === null || defaultsFor.current === effectiveProfile;
-      if (kept) markDefaults(effectiveProfile);
-      setDefaultsFailed(kept ? null : effectiveProfile);
+        keepEditsSincePick(latest);
+        markDefaults(effectiveProfile);
+      } else setDefaultsProfile(null);
+      setDefaultsFailed(settings ? null : effectiveProfile);
     } finally {
       if (isCurrent()) setProfileSwitching(false);
     }

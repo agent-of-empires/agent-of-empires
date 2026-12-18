@@ -213,7 +213,7 @@ export const initialData: WizardData = {
 };
 
 // Tracked even without a profile so mount-time seeding does not stomp early edits.
-const PROFILE_FIELDS = [
+export const PROFILE_FIELDS = [
   "yoloMode",
   "sandboxEnabled",
   "useWorktree",
