@@ -2175,13 +2175,9 @@ mod tests {
                 .is_ok_and(|json| json["error"] == "elevation_required");
             match class {
                 Elevation::Elevated => {
-                    // The settings PATCHes answer through `reject_response`, which sets no
-                    // `AoE-Error-Code` header, so only their body carries the code.
-                    let header_expected = !(*method == "PATCH"
-                        && matches!(*path, "/api/settings" | "/api/profiles/{name}/settings"));
                     if status != axum::http::StatusCode::FORBIDDEN
                         || !refused_in_body
-                        || header_refused != header_expected
+                        || !header_refused
                     {
                         failures.push(format!(
                             "{method} {path} answered {status}, not elevation_required: {}",

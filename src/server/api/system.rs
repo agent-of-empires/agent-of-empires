@@ -732,9 +732,15 @@ fn first_leaf(patch: &serde_json::Value) -> Option<String> {
 }
 
 /// Map a schema [`PatchRejection`] to the HTTP response shape the dashboard
-/// expects. `elevation_required` mirrors the path-shape gate's 403 so the web
-/// client's interceptor fires the passphrase prompt unchanged.
+/// expects. `elevation_required` mirrors the path-shape gate's 403, header
+/// included, so the web client's interceptor fires the passphrase prompt unchanged.
 fn reject_response(rej: PatchRejection) -> axum::response::Response {
+    if matches!(rej, PatchRejection::NeedsElevation { .. }) {
+        return super::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::ElevationRequired,
+            rej.message(),
+        );
+    }
     let status = StatusCode::from_u16(rej.status_code()).unwrap_or(StatusCode::BAD_REQUEST);
     (
         status,
