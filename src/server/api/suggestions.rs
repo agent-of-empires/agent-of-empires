@@ -909,7 +909,7 @@ fn create_body(
 
 /// Most items one batch start takes: each create can run for minutes.
 const MAX_START_BATCH: usize = 25;
-/// Items of one batch started at once; results keep request order.
+/// Items of one batch started at once; a finished item frees its slot at once.
 const START_BATCH_CONCURRENCY: usize = 4;
 
 #[derive(Deserialize)]
@@ -949,18 +949,26 @@ async fn project_dir_guard(path: &str) -> tokio::sync::OwnedMutexGuard<()> {
     project_dir_lock(key).lock_owned().await
 }
 
-/// Runs `start` over `items` with bounded overlap, keeping request order.
+/// Runs `start` over `items` with bounded overlap and returns the results in
+/// request order.
 async fn start_in_order<T, F, Fut>(items: Vec<T>, start: F) -> Vec<serde_json::Value>
 where
     F: FnMut(T) -> Fut,
     Fut: std::future::Future<Output = serde_json::Value>,
 {
     use futures_util::StreamExt;
-    futures_util::stream::iter(items)
-        .map(start)
-        .buffered(START_BATCH_CONCURRENCY)
+    let mut start = start;
+    let mut done: Vec<(usize, serde_json::Value)> = futures_util::stream::iter(items)
+        .enumerate()
+        .map(|(index, item)| {
+            let run = start(item);
+            async move { (index, run.await) }
+        })
+        .buffer_unordered(START_BATCH_CONCURRENCY)
         .collect()
-        .await
+        .await;
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, value)| value).collect()
 }
 
 /// A handler's answer as its status and JSON body.
