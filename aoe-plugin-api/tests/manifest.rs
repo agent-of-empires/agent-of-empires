@@ -237,7 +237,7 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
         "CWD = \"{cwd}\"\nHOME_DIR = \"{home}/store\"\nLAUNCH = \"{launch_id}\"\nID = \"{instance_id}\"\n",
         "PLAIN = \"literal\"\n",
     ] {
-        let parsed = parse(40, &manifest(env));
+        let parsed = parse(54, &manifest(env));
         assert!(!parsed.agent_integrations[0]
             .launch
             .as_ref()
@@ -255,7 +255,7 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
         "PWD = \"{cwd}\"\n",
         "AOE_STORE = \"{instance_dir}\"\n",
     ] {
-        let errors = invalid(40, &manifest(env));
+        let errors = invalid(54, &manifest(env));
         assert!(
             errors.iter().any(|error| error.contains("launch.env")),
             "{env:?}: {errors:?}"
@@ -274,8 +274,14 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
             .any(|e| e.contains("must not also be a launch.env key")),
         "{errors:?}"
     );
-    // The key is part of schema 40, so a 39 manifest carrying it is rejected.
-    assert!(!invalid(39, &manifest("STORE = \"{cwd}\"\n")).is_empty());
+    // A host older than 54 never applies the map, so a nonempty one needs 54.
+    let errors = invalid(53, &manifest("STORE = \"{cwd}\"\n"));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("launch.env requires api_version >= 54")),
+        "{errors:?}"
+    );
 
     // A rejected name comes from the manifest unchecked, and the diagnostic
     // reaches install errors and the consent preview, so it is escaped rather
@@ -284,7 +290,7 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
         "STORE = \"{store\\u202e}\"\n",
         "STORE = \"{\\u001b}]8;;http://example.invalid\\u0007}\"\n",
     ] {
-        let errors = invalid(40, &manifest(env));
+        let errors = invalid(54, &manifest(env));
         let joined = errors.join("\n");
         assert!(joined.contains("launch.env"), "{env:?}: {joined}");
         assert!(

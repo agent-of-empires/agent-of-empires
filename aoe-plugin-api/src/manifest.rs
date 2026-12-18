@@ -2549,8 +2549,8 @@ impl PluginManifest {
                 .is_some_and(|launch| !launch.env.is_empty())
             {
                 check(
-                    self.api_version >= 40,
-                    format!("agent_integrations[{i}].launch.env requires api_version >= 40"),
+                    self.api_version >= 54,
+                    format!("agent_integrations[{i}].launch.env requires api_version >= 54"),
                 );
             }
             check(
