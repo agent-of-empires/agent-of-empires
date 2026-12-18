@@ -2286,26 +2286,39 @@ fn stage_remove_worktrees_and_branches(
                 }
             }
             let ws_path = Path::new(&ws_info.workspace_dir);
-            if !ws_path.exists() {
-                if let Err(e) = remove_kept_workspace_record(&request.session_id) {
+            match ws_path.try_exists() {
+                Ok(false) => {
+                    if let Err(e) = remove_kept_workspace_record(&request.session_id) {
+                        tracing::warn!(target: "session.delete",
+                            session_id = %request.session_id,
+                            error = %e,
+                            "perform_deletion: stale kept workspace record not removed"
+                        );
+                    }
+                }
+                Ok(true) => {
+                    if ws_info.cleanup_on_delete
+                        && !root_cleanup_allowed
+                        && !preserved_worktree_paths.is_empty()
+                    {
+                        messages.push(kept_workspace_message(
+                            &request.session_id,
+                            ws_path,
+                            format!(
+                                "Workspace directory kept: {} still holds a preserved worktree",
+                                ws_path.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) => {
                     tracing::warn!(target: "session.delete",
                         session_id = %request.session_id,
+                        path = %ws_path.display(),
                         error = %e,
-                        "perform_deletion: stale kept workspace record not removed"
+                        "perform_deletion: kept workspace dir not checked, record kept"
                     );
                 }
-            } else if ws_info.cleanup_on_delete
-                && !root_cleanup_allowed
-                && !preserved_worktree_paths.is_empty()
-            {
-                messages.push(kept_workspace_message(
-                    &request.session_id,
-                    ws_path,
-                    format!(
-                        "Workspace directory kept: {} still holds a preserved worktree",
-                        ws_path.display()
-                    ),
-                ));
             }
         }
     }
