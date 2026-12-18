@@ -6,7 +6,7 @@ use clap::{Args, Subcommand};
 use crate::cli::daemon_start::require_daemon;
 use crate::daemon::{
     ApiErrorCode, CreateGroupBody, DaemonClient, DaemonClientError, DeleteGroupBody,
-    DeleteGroupMode, GroupLocation, RuntimeHealth, RUNTIME_PROTOCOL_VERSION,
+    DeleteGroupMode, GroupLocation, HideGroupBody, RuntimeHealth, RUNTIME_PROTOCOL_VERSION,
 };
 use crate::session::config::resolve_default_profile;
 
@@ -24,6 +24,13 @@ pub enum GroupCommands {
 
     /// Move session to group
     Move(GroupMoveArgs),
+
+    /// Hide a group: it and every session in it, later ones included, move to the
+    /// Hidden section and keep running, notifying and taking sends
+    Hide(GroupHideArgs),
+
+    /// Unhide a group
+    Unhide(GroupHideArgs),
 }
 
 #[derive(Args)]
@@ -60,6 +67,12 @@ pub struct GroupDeleteArgs {
 }
 
 #[derive(Args)]
+pub struct GroupHideArgs {
+    /// Group path
+    name: String,
+}
+
+#[derive(Args)]
 pub struct GroupMoveArgs {
     /// Session ID or title
     identifier: String,
@@ -77,7 +90,22 @@ pub async fn run(profile: &str, command: GroupCommands) -> Result<()> {
         GroupCommands::Create(args) => create_group(profile, args).await,
         GroupCommands::Delete(args) => delete_group(profile, args).await,
         GroupCommands::Move(args) => move_session(profile, args).await,
+        GroupCommands::Hide(args) => hide_group(profile, args, true).await,
+        GroupCommands::Unhide(args) => hide_group(profile, args, false).await,
     }
+}
+
+async fn hide_group(profile: &str, args: GroupHideArgs, hidden: bool) -> Result<()> {
+    let name = args.name.trim();
+    let (client, epoch) = daemon_client().await?;
+    let body = HideGroupBody {
+        group: group_location(profile, name),
+        hidden,
+    };
+    client.hide_group(&body, &epoch).await?;
+    let verb = if hidden { "Hid" } else { "Unhid" };
+    println!("✓ {verb} group: {name}");
+    Ok(())
 }
 
 pub(super) async fn daemon_client() -> Result<(DaemonClient, String)> {

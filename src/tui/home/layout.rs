@@ -140,6 +140,15 @@ impl HomeView {
         self.rebuild_and_clamp_cursor();
     }
 
+    pub fn toggle_hidden_section(&mut self) {
+        self.hidden_section_collapsed = !self.hidden_section_collapsed;
+        let collapsed = self.hidden_section_collapsed;
+        Self::persist_app_state("hidden section", |s| {
+            s.hidden_section_collapsed = Some(collapsed)
+        });
+        self.rebuild_and_clamp_cursor();
+    }
+
     pub fn toggle_archived_section(&mut self) {
         self.archived_section_collapsed = !self.archived_section_collapsed;
         let collapsed = self.archived_section_collapsed;

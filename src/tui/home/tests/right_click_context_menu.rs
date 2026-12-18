@@ -44,7 +44,8 @@ fn right_click_on_session_opens_session_menu_and_moves_cursor() {
 
 /// Session-menu entries route through the same helpers as their keys: Rename like `r`,
 /// Archive like `z` (immediate, no dialog), Delete like `d`. Esc cancels without a dialog.
-/// The menu reads New Session / Rename / Archive / Snooze / Mark unread / Add project / Delete.
+/// The menu reads New Session / Rename / Archive / Snooze / Mark unread / Hide / Add project /
+/// Delete.
 #[test]
 #[serial]
 fn session_menu_entries_route_like_their_keys() {
@@ -56,7 +57,7 @@ fn session_menu_entries_route_like_their_keys() {
         ("archive", 2, KeyCode::Enter, |v, id| {
             v.get_instance(id).unwrap().is_archived()
         }),
-        ("delete", 6, KeyCode::Enter, |v, _| {
+        ("delete", 7, KeyCode::Enter, |v, _| {
             v.unified_delete_dialog.is_some()
         }),
         ("esc", 0, KeyCode::Esc, |v, _| {

@@ -135,6 +135,7 @@ pub(crate) fn instance() -> Value {
         "launch_executable": "/bin/claude",
         "archived_at": when,
         "ignored_at": when,
+        "hidden_at": when,
         "snoozed_until": when,
         "unread": true,
         "idle_dormant_since": when,

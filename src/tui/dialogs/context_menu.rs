@@ -46,6 +46,8 @@ pub enum ContextMenuAction {
     RestoreAll,
     /// Collapse or expand the section the menu was opened on.
     ToggleSectionCollapse,
+    /// Hide or unhide the session or group, or unhide the group hiding the session.
+    ToggleHidden,
     /// Restore a trashed session.
     Restore,
     RetryTrash,
@@ -176,6 +178,32 @@ impl ContextMenuDialog {
             items.push((ContextMenuAction::SwitchView, label));
         }
         Self::new(anchor, items)
+    }
+
+    /// Adds the hide row before Add project: `Unhide` for a session hidden on its own,
+    /// `Unhide group` for one its group hides, else `Hide`.
+    pub fn with_hide(mut self, hidden: bool, by_group: bool) -> Self {
+        let label = match (hidden, by_group) {
+            (true, _) => "Unhide",
+            (false, true) => "Unhide group",
+            (false, false) => "Hide",
+        };
+        let at = self
+            .items
+            .iter()
+            .position(|(action, _)| *action == ContextMenuAction::AddProject)
+            .unwrap_or(self.items.len());
+        self.items
+            .insert(at, (ContextMenuAction::ToggleHidden, label.into()));
+        self
+    }
+
+    /// Adds the group hide row.
+    pub fn with_group_hide(mut self, hidden: bool) -> Self {
+        let label = if hidden { "Unhide Group" } else { "Hide Group" };
+        self.items
+            .push((ContextMenuAction::ToggleHidden, label.into()));
+        self
     }
 
     /// Adds the row that steps the session's own `mcp.access` layer, labelled with the level
@@ -346,6 +374,15 @@ impl ContextMenuDialog {
                 (ContextMenuAction::RestoreAll, "Restore All"),
                 (ContextMenuAction::ToggleSectionCollapse, collapse_label),
             ],
+        )
+    }
+
+    /// Menu for the Hidden section header.
+    pub fn for_hidden_section(anchor: (u16, u16), collapsed: bool) -> Self {
+        let collapse_label = if collapsed { "Expand" } else { "Collapse" };
+        Self::new(
+            anchor,
+            vec![(ContextMenuAction::ToggleSectionCollapse, collapse_label)],
         )
     }
 

@@ -226,6 +226,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             patch(api::update_session_ignored).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/{id}/hidden",
+            patch(api::update_session_hidden).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/{id}/reclaim-ownership",
             post(api::reclaim_session_ownership).layer(read_only.clone()),
         )
@@ -351,6 +355,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/groups/collapse",
             patch(api::collapse_group).layer(read_only.clone()),
+        )
+        .route(
+            "/api/groups/hide",
+            patch(api::hide_group).layer(read_only.clone()),
         )
         .route("/api/reorder", post(api::reorder).layer(read_only.clone()))
         .route(

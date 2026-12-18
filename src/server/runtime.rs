@@ -256,6 +256,15 @@ impl NativeRuntime {
         let project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
         self.projection_runs.fetch_add(1, Ordering::Relaxed);
         let metadata = state.canonical_metadata.read().await;
+        for session in &mut sessions {
+            session.hidden |= metadata
+                .profiles
+                .iter()
+                .find(|profile| profile.name == session.profile)
+                .is_some_and(|profile| {
+                    crate::session::group_hides(&session.group_path, &profile.groups)
+                });
+        }
         let workspace_ordering =
             super::api::sessions::compute_merged_ordering(&sessions, &metadata.workspace_ordering);
         super::api::sessions::rank_by_workspace(&mut sessions, &workspace_ordering);

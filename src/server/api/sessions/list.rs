@@ -1547,6 +1547,8 @@ mod workspace_ordering_tests {
             pinned_at: None,
             archived_at: None,
             ignored_at: None,
+            hidden_at: None,
+            hidden: false,
             snoozed_until: None,
             unread: false,
         }

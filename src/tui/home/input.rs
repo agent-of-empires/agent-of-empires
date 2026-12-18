@@ -44,6 +44,7 @@ const DOUBLE_CLICK_THRESHOLD: std::time::Duration = std::time::Duration::from_mi
 /// resolve which one the cursor is on here instead of repeating the path checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarSection {
+    Hidden,
     Trash,
     Archived,
 }
@@ -4893,6 +4894,7 @@ impl HomeView {
                     // codebase disarms.
                     if crate::session::is_within_archived_section(path)
                         || crate::session::is_within_trash_section(path)
+                        || crate::session::is_hidden_section_path(path)
                     {
                         continue;
                     }
@@ -5196,6 +5198,7 @@ impl HomeView {
                     self.selected_session = None;
                     if crate::session::is_within_archived_section(path)
                         || crate::session::is_within_trash_section(path)
+                        || crate::session::is_hidden_section_path(path)
                     {
                         // The synthetic Archived section (and its Project-mode
                         // sub-folders) is not a real group and cannot be renamed, deleted,
@@ -5477,6 +5480,10 @@ impl HomeView {
         }
         if crate::session::is_trash_section_path(path) {
             self.toggle_trashed_section();
+            return;
+        }
+        if crate::session::is_hidden_section_path(path) {
+            self.toggle_hidden_section();
             return;
         }
         if self.group_by == GroupByMode::Project {
@@ -5984,6 +5991,11 @@ impl HomeView {
                         Some(ContextMenuDialog::for_archived_section(anchor, *collapsed));
                     return true;
                 }
+                if crate::session::is_hidden_section_path(path) {
+                    self.context_menu =
+                        Some(ContextMenuDialog::for_hidden_section(anchor, *collapsed));
+                    return true;
+                }
             }
             if let super::Item::Session { id, .. } = &self.flat_items[idx] {
                 if let Some(inst) = self.get_instance(id).filter(|inst| inst.is_trashed()) {
@@ -6011,7 +6023,24 @@ impl HomeView {
             self.context_menu = Some(if let Some(label) = project_label {
                 ContextMenuDialog::for_project_group(anchor, self.is_project_label_pinned(&label))
             } else if is_group {
-                ContextMenuDialog::for_group(anchor)
+                let menu = ContextMenuDialog::for_group(anchor);
+                match &self.selected_group {
+                    Some(path) if self.group_by == GroupByMode::Group => {
+                        let hidden = self
+                            .selected_group_profile
+                            .as_ref()
+                            .or(self.active_profile.as_ref())
+                            .and_then(|profile| self.group_trees.get(profile))
+                            .or_else(|| {
+                                (self.group_trees.len() == 1)
+                                    .then(|| self.group_trees.values().next())
+                                    .flatten()
+                            })
+                            .is_some_and(|tree| tree.group_hidden_at(path).is_some());
+                        menu.with_group_hide(hidden)
+                    }
+                    _ => menu,
+                }
             } else {
                 let (is_archived, is_snoozed, is_unread) = match &self.flat_items[idx] {
                     super::Item::Session { id, .. } => self
@@ -6058,7 +6087,12 @@ impl HomeView {
                                 .into_iter()
                                 .map(|link| (link.menu_label(), link.url, link.plugin_id))
                                 .collect::<Vec<_>>();
-                            menu.with_mcp_access(id, inst.mcp_access)
+                            let by_group = self
+                                .group_trees
+                                .get(&inst.source_profile)
+                                .is_some_and(|tree| tree.hides_group(&inst.group_path));
+                            menu.with_hide(inst.is_hidden(), by_group)
+                                .with_mcp_access(id, inst.mcp_access)
                                 .with_source_links(links)
                         }
                         None => menu,
@@ -6247,11 +6281,17 @@ impl HomeView {
             ContextMenuAction::RestoreAll => match self.section_at_cursor() {
                 Some(SidebarSection::Trash) => self.restore_all_from_trash(),
                 Some(SidebarSection::Archived) => self.unarchive_all(),
-                None => {}
+                Some(SidebarSection::Hidden) | None => {}
             },
+            ContextMenuAction::ToggleHidden => {
+                if let Err(e) = self.toggle_hidden_at_cursor() {
+                    self.info_dialog = Some(InfoDialog::new("Hide not changed", &e.to_string()));
+                }
+            }
             ContextMenuAction::Restore => self.restore_selected_from_trash(),
             ContextMenuAction::RetryTrash => self.retry_selected_trash(),
             ContextMenuAction::ToggleSectionCollapse => match self.section_at_cursor() {
+                Some(SidebarSection::Hidden) => self.toggle_hidden_section(),
                 Some(SidebarSection::Trash) => self.toggle_trashed_section(),
                 Some(SidebarSection::Archived) => self.toggle_archived_section(),
                 None => {}
@@ -6268,6 +6308,8 @@ impl HomeView {
                     Some(SidebarSection::Trash)
                 } else if crate::session::is_archived_section_path(path) {
                     Some(SidebarSection::Archived)
+                } else if crate::session::is_hidden_section_path(path) {
+                    Some(SidebarSection::Hidden)
                 } else {
                     None
                 }

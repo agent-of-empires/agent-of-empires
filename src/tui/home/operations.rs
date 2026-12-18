@@ -668,6 +668,55 @@ impl HomeView {
         Ok(())
     }
 
+    /// Queue a hide change for the cursor's row: a session's own mark, else the group that
+    /// hides it; or the cursor's group. Only canonical snapshots update the rows.
+    pub(super) fn toggle_hidden_at_cursor(&mut self) -> anyhow::Result<()> {
+        if let Some(id) = self.selected_session.clone() {
+            let Some(inst) = self.instances.get(&id) else {
+                return Ok(());
+            };
+            let hiding_group = self
+                .group_trees
+                .get(&inst.source_profile)
+                .and_then(|tree| tree.hiding_group(&inst.group_path));
+            if let (false, Some(path)) = (inst.is_hidden(), hiding_group) {
+                let group = crate::daemon::GroupLocation {
+                    profile: inst.source_profile.clone(),
+                    path: path.to_owned(),
+                };
+                return self.set_group_hidden(group, false);
+            }
+            let hidden = !inst.is_hidden();
+            return self.session_feed.submit(
+                id,
+                crate::daemon::SessionMutation::Hidden(crate::daemon::UpdateHiddenBody { hidden }),
+            );
+        }
+        let Some(path) = self.selected_group.clone() else {
+            return Ok(());
+        };
+        let group = self.canonical_group_location(&path)?;
+        let hidden = self
+            .group_trees
+            .get(&group.profile)
+            .is_none_or(|tree| tree.group_hidden_at(&path).is_none());
+        self.set_group_hidden(group, hidden)
+    }
+
+    fn set_group_hidden(
+        &mut self,
+        group: crate::daemon::GroupLocation,
+        hidden: bool,
+    ) -> anyhow::Result<()> {
+        self.submit_namespace_intent(
+            crate::daemon::NamespaceMutation::HideGroup(crate::daemon::HideGroupBody {
+                group,
+                hidden,
+            }),
+            super::NamespaceIntent::Plain,
+        )
+    }
+
     /// Queue the level the menu row named for the session the menu was opened on; only
     /// canonical snapshots update the row.
     pub(super) fn set_mcp_access_for(

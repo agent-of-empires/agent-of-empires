@@ -2207,6 +2207,7 @@ async fn test_moving_a_group_does_not_resurrect_a_peer_deleted_one() {
                 path: "gamma".to_string(),
                 collapsed: false,
                 archived_at: None,
+                hidden_at: None,
                 children: Vec::new(),
             });
             Ok(())

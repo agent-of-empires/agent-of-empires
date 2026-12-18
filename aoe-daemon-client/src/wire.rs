@@ -562,6 +562,12 @@ pub struct CollapseGroupBody {
     pub collapsed: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct HideGroupBody {
+    pub group: GroupLocation,
+    pub hidden: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeleteGroupMode {
@@ -1400,6 +1406,11 @@ pub struct UpdateIgnoredBody {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct UpdateHiddenBody {
+    pub hidden: bool,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct ReclaimOwnershipBody {
     /// True takes ownership back by clearing the manager link and the ignore
     /// marker together. Reserved so a future reclaim variant can reuse the
@@ -2084,6 +2095,13 @@ pub struct SessionResponse {
     /// #5833.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignored_at: Option<String>,
+    /// RFC3339 timestamp at which the session itself was hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_at: Option<String>,
+    /// Listed in the Hidden section, by `hidden_at` or by a hidden group above it.
+    /// Placement only: status, attention, notifications and sends are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     /// RFC3339 timestamp at which the session was moved to trash, or
     /// omitted when not trashed. Trashed rows are excluded from the
     /// default session list; the web client requests them with

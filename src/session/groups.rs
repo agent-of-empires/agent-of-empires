@@ -16,6 +16,10 @@ pub const ARCHIVED_SECTION_NAME: &str = "Archived";
 pub const TRASH_SECTION_PATH: &str = "__aoe_trash_section__";
 pub const TRASH_SECTION_NAME: &str = "Trash";
 
+/// Synthetic group path for the Hidden section, above Archived and Trash.
+pub const HIDDEN_SECTION_PATH: &str = "__aoe_hidden_section__";
+pub const HIDDEN_SECTION_NAME: &str = "Hidden";
+
 /// Synthetic group identity for the scratch bucket in project mode.
 pub const SCRATCH_GROUP_PATH: &str = "__aoe_scratch_group__";
 /// Capitalized so the bucket reads as a system group rather than a repo basename, matching the web
@@ -30,6 +34,22 @@ pub fn is_archived_section_path(path: &str) -> bool {
 #[inline]
 pub fn is_trash_section_path(path: &str) -> bool {
     path == TRASH_SECTION_PATH
+}
+
+#[inline]
+pub fn is_hidden_section_path(path: &str) -> bool {
+    path == HIDDEN_SECTION_PATH
+}
+
+/// Whether a session in group `path` is hidden by that group or one above it.
+pub fn group_hides(path: &str, groups: &[Group]) -> bool {
+    path_and_ancestors(path).any(|p| groups.iter().any(|g| g.path == p && g.hidden_at.is_some()))
+}
+
+fn path_and_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/')
+        .map(|(at, _)| &path[..at])
+        .chain((!path.is_empty()).then_some(path))
 }
 
 /// Exact match for the synthetic scratch bucket's sentinel identity path.
@@ -62,7 +82,10 @@ pub fn archived_project_sub_path(project_name: &str) -> String {
 /// Archived/Trash shelves (and anything nested under them) and the scratch bucket.
 #[inline]
 pub fn is_synthetic_project_header(path: &str) -> bool {
-    is_within_archived_section(path) || is_within_trash_section(path) || is_scratch_group_path(path)
+    is_within_archived_section(path)
+        || is_within_trash_section(path)
+        || is_hidden_section_path(path)
+        || is_scratch_group_path(path)
 }
 
 /// Map a project-mode group identity key to its human display label, for the sites that render a
@@ -365,6 +388,51 @@ impl GroupTree {
         self.groups_by_path.get(path).and_then(|g| g.archived_at)
     }
 
+    pub fn group_hidden_at(&self, path: &str) -> Option<Timestamp> {
+        self.groups_by_path.get(path).and_then(|g| g.hidden_at)
+    }
+
+    /// Repeating a value keeps the first timestamp.
+    pub fn set_hidden(&mut self, path: &str, hidden: bool) {
+        let Some(group) = self.groups_by_path.get_mut(path) else {
+            return;
+        };
+        if group.hidden_at.is_some() != hidden {
+            group.hidden_at = hidden.then(Timestamp::now);
+            self.rebuild_tree();
+        }
+    }
+
+    /// Whether a session in group `path` is hidden by that group or one above it.
+    pub fn hides_group(&self, path: &str) -> bool {
+        self.hiding_group(path).is_some()
+    }
+
+    /// The topmost hidden group at or above `path`.
+    pub fn hiding_group<'a>(&self, path: &'a str) -> Option<&'a str> {
+        path_and_ancestors(path).find(|p| {
+            self.groups_by_path
+                .get(*p)
+                .is_some_and(|g| g.hidden_at.is_some())
+        })
+    }
+
+    /// The hidden groups with no hidden group above them.
+    fn hidden_roots(&self) -> Vec<&Group> {
+        fn walk<'a>(groups: &'a [Group], out: &mut Vec<&'a Group>) {
+            for group in groups {
+                if group.hidden_at.is_some() {
+                    out.push(group);
+                } else {
+                    walk(&group.children, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.roots, &mut out);
+        out
+    }
+
     /// Rename a group and all its descendants to a new path.
     /// If the target path already exists, the old group is merged into it.
     pub fn rename_group(&mut self, old_path: &str, new_path: &str) {
@@ -461,6 +529,8 @@ impl Item {
 struct RowOrder<'a> {
     sort: SortOrder,
     pinned: &'a std::collections::HashSet<String>,
+    /// Inside the Hidden section, which lists hidden groups; elsewhere they are left out.
+    hidden_section: bool,
 }
 
 /// Sort a slice of session references by `order.sort`, then lift every row of a pinned
@@ -554,6 +624,7 @@ pub fn flatten_tree_all_profiles(
     let order = RowOrder {
         sort: sort_order,
         pinned: &pinned,
+        hidden_section: false,
     };
     sort_sessions(&mut ungrouped, order);
 
@@ -578,7 +649,7 @@ pub fn flatten_tree_all_profiles(
                 .collect()
         };
         let (listed, ranked) = (of_profile(instances), of_profile(ranked));
-        for root in tree.get_roots() {
+        for root in tree.get_roots().iter().filter(|g| g.hidden_at.is_none()) {
             all_roots.push((profile_name, root, listed.clone(), ranked.clone()));
         }
     }
@@ -625,6 +696,7 @@ pub fn flatten_tree(
     let order = RowOrder {
         sort: sort_order,
         pinned: &pinned,
+        hidden_section: false,
     };
     sort_sessions(&mut ungrouped, order);
 
@@ -637,7 +709,8 @@ pub fn flatten_tree(
 
     // Add groups and their sessions
     let roots = group_tree.get_roots();
-    let mut roots_to_iterate: Vec<&Group> = roots.iter().collect();
+    let mut roots_to_iterate: Vec<&Group> =
+        roots.iter().filter(|g| g.hidden_at.is_none()).collect();
     sort_groups(
         &mut roots_to_iterate,
         sort_order,
@@ -693,7 +766,11 @@ fn flatten_group(
     }
 
     // Recursively add child groups (sort them if needed)
-    let mut children_to_iterate: Vec<&Group> = group.children.iter().collect();
+    let mut children_to_iterate: Vec<&Group> = group
+        .children
+        .iter()
+        .filter(|g| order.hidden_section || g.hidden_at.is_none())
+        .collect();
     sort_groups(
         &mut children_to_iterate,
         order.sort,
@@ -740,6 +817,72 @@ fn append_section(
         return;
     }
     items.extend(members.into_iter().map(|inst| Item::Session {
+        id: inst.id.clone(),
+        depth: 1,
+    }));
+}
+
+/// Append the Hidden section: the hidden groups as headers, then the sessions hidden on
+/// their own. `hidden` holds the live hidden rows the filters keep; `trees` pairs each
+/// listed profile (`None` when one is shown) with its groups.
+pub fn append_hidden_section(
+    items: &mut Vec<Item>,
+    hidden: &[Instance],
+    trees: &[(Option<&str>, &GroupTree)],
+    collapsed: bool,
+    sort: SortOrder,
+) {
+    let mut roots: Vec<(Option<&str>, &Group)> = trees
+        .iter()
+        .flat_map(|(profile, tree)| tree.hidden_roots().into_iter().map(move |g| (*profile, g)))
+        .collect();
+    if hidden.is_empty() && roots.is_empty() {
+        return;
+    }
+    items.push(Item::Group {
+        path: HIDDEN_SECTION_PATH.to_string(),
+        name: HIDDEN_SECTION_NAME.to_string(),
+        depth: 0,
+        collapsed,
+        session_count: hidden.len(),
+        profile: None,
+        archived_at: None,
+    });
+    if collapsed {
+        return;
+    }
+    let pinned = pinned_workspaces(hidden);
+    let order = RowOrder {
+        sort,
+        pinned: &pinned,
+        hidden_section: true,
+    };
+    let of_profile = |profile: Option<&str>| -> Vec<Instance> {
+        hidden
+            .iter()
+            .filter(|i| profile.is_none_or(|p| i.source_profile == p))
+            .cloned()
+            .collect()
+    };
+    sort_groups(
+        &mut roots,
+        sort,
+        |(_, g)| &g.name,
+        |(_, g)| header_time(&g.path, hidden, sort),
+    );
+    for (profile, root) in roots {
+        let members = of_profile(profile);
+        flatten_group(root, &members, &members, items, 1, order, profile);
+    }
+    let by_group = |i: &Instance| {
+        trees
+            .iter()
+            .filter(|(p, _)| p.is_none_or(|p| i.source_profile == p))
+            .any(|(_, tree)| tree.hides_group(&i.group_path))
+    };
+    let mut loose: Vec<&Instance> = hidden.iter().filter(|i| !by_group(i)).collect();
+    sort_sessions(&mut loose, order);
+    items.extend(loose.into_iter().map(|inst| Item::Session {
         id: inst.id.clone(),
         depth: 1,
     }));
@@ -1024,5 +1167,50 @@ mod tests {
             "interaction wakes the session"
         );
         assert!(inst.last_accessed_at.is_some());
+
+        inst.status = crate::session::Status::Waiting;
+        inst.hide();
+        assert!(!inst.is_pinned(), "hide clears pin");
+        inst.touch_last_accessed();
+        assert!(inst.is_hidden(), "use does not unhide");
+        assert!(!inst.is_dismissed() && inst.needs_you());
+        assert!(inst.counts_toward_plugin_session_cap());
+        inst.archive();
+        assert!(inst.is_hidden(), "archive keeps the mark");
+        inst.pin();
+        assert!(!inst.is_hidden(), "pin clears hide");
+    }
+
+    /// A hidden group leaves the main flow with every session under it, one made after the
+    /// hide included, and heads the Hidden section above the rows hidden on their own.
+    #[test]
+    fn hidden_groups_and_sessions_list_in_the_hidden_section() {
+        let mut rows = vec![
+            inst("kept", "work"),
+            inst("old", "work/old"),
+            inst("alone", "work"),
+            inst("later", "work/old/new"),
+        ];
+        rows[2].hide();
+        let mut tree = GroupTree::new_with_groups(&rows, &[]);
+        tree.set_hidden("work/old", true);
+        let (hidden, shown): (Vec<Instance>, Vec<Instance>) = rows
+            .into_iter()
+            .partition(|i| i.is_hidden() || tree.hides_group(&i.group_path));
+        let mut items = flatten_tree(&tree, &shown, &shown, SortOrder::Name);
+        assert_eq!(group_names(&items), ["work"]);
+        assert_eq!(session_titles(&items, &shown), ["kept"]);
+
+        let start = items.len();
+        let trees = [(None, &tree)];
+        append_hidden_section(&mut items, &hidden, &trees, true, SortOrder::Name);
+        assert_eq!(group_names(&items[start..]), ["Hidden"], "folded");
+        items.truncate(start);
+        append_hidden_section(&mut items, &hidden, &trees, false, SortOrder::Name);
+        assert_eq!(group_names(&items[start..]), ["Hidden", "old", "new"]);
+        assert_eq!(
+            session_titles(&items[start..], &hidden),
+            ["old", "later", "alone"]
+        );
     }
 }

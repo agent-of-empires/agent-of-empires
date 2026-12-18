@@ -69,8 +69,12 @@ A Session whose `parent_session_id` names the Session that created or drives it.
 A Session that is trashed, snoozed, archived or ignored. The "do not bother me" states as one set.
 
 **Pin**:
-A user mark that lifts a Session's workspace to the top of its header in every Client, under every sort: every Session sharing the worktree rises with it, in the order it had among them. Lifted workspaces keep the sort's order among themselves, and a header holding one does not move. Pinning cancels Archive, Ignore and Snooze; Archive, Ignore and Snooze clear it.
+A user mark that lifts a Session's workspace to the top of its header in every Client, under every sort: every Session sharing the worktree rises with it, in the order it had among them. Lifted workspaces keep the sort's order among themselves, and a header holding one does not move. Pinning cancels Archive, Ignore, Snooze and Hidden; Archive, Ignore, Snooze and Hidden clear it.
 _Avoid_: favorite, star
+
+**Hidden**:
+A place in the list, not a state: a Session hidden on its own or by a hidden Group above it is listed in the folded Hidden section, below every Group and above the Archived ones. Nothing else changes: it runs, notifies, needs attention and takes every send, and using it does not unhide it. Archive and Snooze outrank it while set and keep the mark.
+_Avoid_: dismissed, ignored
 
 **Unread**:
 A Session with output the user has not looked at since it last changed.

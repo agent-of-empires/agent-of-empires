@@ -150,6 +150,7 @@ impl HomeView {
         let sections = (
             self.trashed_section_collapsed,
             self.archived_section_collapsed,
+            self.hidden_section_collapsed,
         );
         let subgroups = self.project_group_collapsed.clone();
         if trashed {
@@ -157,6 +158,11 @@ impl HomeView {
         } else if archived {
             self.archived_section_collapsed = false;
             self.expand_archived_subgroup(id);
+        } else if self
+            .get_instance(id)
+            .is_some_and(|inst| self.in_hidden_section(inst))
+        {
+            self.hidden_section_collapsed = false;
         }
         self.rebuild_flat_items();
         self.jump_to_session_id(id);
@@ -166,6 +172,7 @@ impl HomeView {
         (
             self.trashed_section_collapsed,
             self.archived_section_collapsed,
+            self.hidden_section_collapsed,
         ) = sections;
         self.project_group_collapsed = subgroups;
         self.rebuild_flat_items();
