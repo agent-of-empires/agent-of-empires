@@ -292,6 +292,9 @@ fn prompt_receipt(inst: &Instance, id: &str) -> Option<PromptReceipt> {
         .copied()
 }
 
+/// `error_code` of a plugin turn whose mode the adapter refused or does not advertise.
+const MODE_NOT_APPLIED: &str = "mode_not_applied";
+
 fn has_unconfirmed_queued_prompt(inst: &Instance) -> bool {
     inst.prompt_receipts.is_some()
         && inst
@@ -545,6 +548,17 @@ pub(crate) enum SendTurnError {
 }
 
 impl SendTurnError {
+    /// The adapter refused the plugin turn's mode or does not advertise it, so a retry
+    /// cannot succeed. A timeout is not a refusal.
+    pub(crate) fn mode_refusal(&self) -> Option<String> {
+        match self {
+            Self::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
+                crate::acp::acp_client::AcpError::ModeNotApplied(_),
+            )) => Some(self.to_string()),
+            _ => None,
+        }
+    }
+
     /// Whether the prompt reached the transcript before this error.
     pub(crate) fn published(&self) -> bool {
         matches!(
@@ -2163,7 +2177,7 @@ impl SessionService {
     /// the turn cannot be published twice concurrently and a direct prompt
     /// cannot decide its own disposition mid-delivery. A delivery failure
     /// leaves the field set; the reconciler tick retries once the worker is
-    /// live. Clearing writes memory first,
+    /// live, except after a mode refusal, which sets the turn's `error`. Clearing writes memory first,
     /// then disk: a crash (or failed persist) between the forward and the
     /// disk clear re-delivers after restart, which is the documented
     /// at-least-once contract.
@@ -2266,6 +2280,21 @@ impl SessionService {
                 if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
                     inst.abandon_first_turn_handoff(&turn_key);
                 }
+            }
+            if let Some(reason) = e.mode_refusal() {
+                tracing::warn!(target: "acp.supervisor", session = %id, "pending initial turn refused: {reason}");
+                self.mutate_instance_persisted(id, move |inst| {
+                    if let Some(turn) = inst
+                        .pending_initial_turn
+                        .as_mut()
+                        .filter(|turn| turn.key() == turn_key)
+                    {
+                        turn.error = Some(reason);
+                        turn.error_code = Some(MODE_NOT_APPLIED.to_string());
+                    }
+                })
+                .await;
+                return;
             }
             tracing::warn!(
                 target: "acp.supervisor",
@@ -3374,6 +3403,15 @@ impl SessionService {
             )
             .await
         {
+            if let Some(reason) = e.mode_refusal() {
+                // A retry cannot succeed: retire the rows so the queue behind them drains.
+                tracing::warn!(target: "acp.queue", session = %id, "queued prompts refused: {reason}");
+                if self.clear_prompt_ids(id, &sent_ids).await.is_ok() {
+                    self.acp_supervisor
+                        .publish_prompt_rejected(id, MODE_NOT_APPLIED, combined);
+                }
+                return;
+            }
             if !matches!(e, SendTurnError::AgentChanged) {
                 tracing::warn!(target: "acp.queue", session = %id, "queue drain delivery failed: {e}");
             }
