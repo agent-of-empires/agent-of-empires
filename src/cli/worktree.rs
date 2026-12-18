@@ -656,7 +656,21 @@ mod tests {
         else {
             panic!("relocation should succeed");
         };
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "stranded".into(),
+            main_repo_path: main.to_string_lossy().into_owned(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
         row.pre_trash_project_path = Some(worktree.to_string_lossy().into_owned());
+        let (orphans, _) = find_orphaned_worktrees(std::slice::from_ref(&row), &git).unwrap();
+        assert!(!orphans
+            .iter()
+            .any(|entry| entry.path == Path::new(&moved.project_path)));
+
+        // A refused recovery leaves a live row at the original path with no marker.
+        row.pre_trash_project_path = None;
         let (orphans, _) = find_orphaned_worktrees(std::slice::from_ref(&row), &git).unwrap();
         assert!(!orphans
             .iter()
