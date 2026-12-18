@@ -52,6 +52,9 @@ impl RestartPrompt for LocalDaemon {
     }
 
     async fn report_refusal(&self) {
+        if crate::acp::client::discovery::discover_env().is_some() {
+            return;
+        }
         if let Ok(socket) = crate::daemon::host_transport::local_socket_path() {
             send_replaced_binary_report(&socket, REPORT_TIMEOUT).await;
         }
@@ -60,7 +63,30 @@ impl RestartPrompt for LocalDaemon {
 
 const REPORT_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(crate) async fn send_replaced_binary_report(_socket: &Path, _timeout: Duration) {}
+/// Best effort: every failure is dropped so the refusal that follows is unchanged.
+pub(crate) async fn send_replaced_binary_report(socket: &Path, timeout: Duration) {
+    use crate::server::api::replaced_binary::ReplacedBinaryReport;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let report = ReplacedBinaryReport {
+        schema_version: crate::migrations::current_schema_version(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_version: crate::build_info::build_version().to_string(),
+        exe,
+    };
+    let send = async {
+        crate::daemon::local_unix_client(socket)?
+            .report_replaced_binary(&report)
+            .await
+    };
+    match tokio::time::timeout(timeout, send).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!(%error, "replaced-binary report failed"),
+        Err(_) => tracing::debug!("replaced-binary report timed out"),
+    }
+}
 
 /// Settle a startup migration `outcome`. A blocking daemon is restarted when
 /// the user agrees, then `retry` runs; any other outcome, or a declined offer,
@@ -74,14 +100,14 @@ pub(crate) async fn resolve_blocked_migration(
     let Err(error) = outcome else {
         return Ok(());
     };
-    if !error.is::<crate::migrations::DaemonBlocksMigration>()
-        || !offer_allowed(interactive, daemon.managed())
-        || !daemon.confirm()?
-    {
+    let blocked = error.is::<crate::migrations::DaemonBlocksMigration>();
+    if !blocked || !offer_allowed(interactive, daemon.managed()) || !daemon.confirm()? {
+        if blocked {
+            daemon.report_refusal().await;
+        }
         return Err(error);
     }
     daemon.restart().await?;
-    daemon.report_refusal().await;
     retry()
 }
 
