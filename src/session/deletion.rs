@@ -2344,8 +2344,19 @@ fn stage_remove_worktrees_and_branches(
                         session_id = %request.session_id,
                         path = %ws_path.display(),
                         error = %e,
-                        "perform_deletion: kept workspace dir not checked, record kept"
+                        "perform_deletion: workspace dir existence not checked"
                     );
+                    if ws_info.cleanup_on_delete && errors.is_empty() {
+                        messages.push(kept_workspace_message(
+                            &request.session_id,
+                            ws_path,
+                            format!(
+                                "Workspace directory may be kept: {} could not be checked",
+                                ws_path.display()
+                            ),
+                            true,
+                        ));
+                    }
                 }
             }
         }
