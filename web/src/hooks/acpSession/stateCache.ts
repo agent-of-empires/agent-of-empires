@@ -336,7 +336,7 @@ const storedLabels = new Map<string, Map<string, string>>();
 
 const labelOf = (row: ActivityRow) => (row.notSent ? "notSent" : row.unconfirmed ? "unconfirmed" : null);
 
-function storedLabelledRow({ attachments, ...row }: ActivityRow): ActivityRow {
+function storedLabelledRow({ attachments, unconfirmedMessage: _message, ...row }: ActivityRow): ActivityRow {
   const notKept = (attachments?.length ?? 0) + (row.attachmentsNotKept ?? 0);
   return notKept > 0 ? { ...row, attachmentsNotKept: notKept } : row;
 }

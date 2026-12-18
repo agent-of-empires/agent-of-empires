@@ -1047,6 +1047,9 @@ export interface ActivityRow {
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;
+  /** On a Not confirmed row: the receipt's message, raised once as the strip's error if the server row lands first.
+   *  Memory only, never stored. */
+  unconfirmedMessage?: string;
   /** On a Not sent or Not confirmed row: why, from the failed send (the Daemon's status and trimmed detail). */
   sendFailure?: string;
   /** On an optimistic `user_prompt` row: the last server row when it was sent, null for an empty transcript, unset if

@@ -168,12 +168,14 @@ function settleInflightPrompt(state: AcpState, id: string): AcpState {
 
 /**
  * Drop overlay rows whose same-id server row has landed in `activity`. A Not sent row stays, since the render labels
- * that row; a hidden restored carrier becomes an ordinary stored one.
+ * that row; a hidden restored carrier becomes an ordinary stored one. A dropped Not confirmed row that carries a
+ * receipt message raises it, unless a queue row explains the outcome.
  */
 function pruneOptimisticRows(state: AcpState): AcpState {
   if (state.optimisticRows.length === 0) return state;
   const serverIds = new Set(state.activity.map((r) => r.id));
   let changed = false;
+  let interactionError = state.interactionError;
   const kept: ActivityRow[] = [];
   for (const o of state.optimisticRows) {
     if (!serverIds.has(o.id)) kept.push(o);
@@ -183,9 +185,13 @@ function pruneOptimisticRows(state: AcpState): AcpState {
         kept.push(stored);
         changed = true;
       } else kept.push(o);
-    } else changed = true;
+    } else {
+      changed = true;
+      if (o.unconfirmedMessage && !state.queuedPrompts.some((q) => q.id === o.id))
+        interactionError = { message: o.unconfirmedMessage, target: undefined };
+    }
   }
-  return changed ? { ...state, optimisticRows: kept } : state;
+  return changed ? { ...state, optimisticRows: kept, interactionError } : state;
 }
 
 // A server prompt row proves the daemon has the prompt, so its own and merged ids stop being pending
@@ -267,7 +273,7 @@ function sentAfter(state: AcpState): string | null | undefined {
 function labelledPrompt(
   state: AcpState,
   send: { id: string; text: string; attachments?: AcpAttachment[]; reason?: string },
-  mark: { notSent: true } | { unconfirmed: true },
+  mark: { notSent: true } | { unconfirmed: true; unconfirmedMessage?: string },
 ): ActivityRow {
   return {
     id: send.id,
@@ -448,7 +454,13 @@ export function reducer(state: AcpState, action: Action): AcpState {
       };
     case "mark_prompt_not_sent":
     case "mark_prompt_unconfirmed": {
-      const mark = action.kind === "mark_prompt_not_sent" ? { notSent: true as const } : { unconfirmed: true as const };
+      const mark =
+        action.kind === "mark_prompt_not_sent"
+          ? { notSent: true as const }
+          : {
+              unconfirmed: true as const,
+              ...(action.message ? { unconfirmedMessage: action.message } : {}),
+            };
       let optimisticRows = state.optimisticRows;
       let interactionError = state.interactionError;
       if (optimisticRows.some((r) => r.id === action.id))
