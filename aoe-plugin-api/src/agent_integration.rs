@@ -422,6 +422,23 @@ impl AgentIntegrationContribution {
             self.container_config_dir(trust.config_dir_env_var.as_deref(), "/root".to_string());
         Some(format!("{dir}/{}", trust.file))
     }
+
+    /// Whether the declared hooks and trust files are one path, or one lies below the
+    /// other, in a sandbox or at their default host paths. Neither can be a directory.
+    pub fn hooks_and_trust_overlap(&self) -> bool {
+        let overlap = |a: &str, b: &str| {
+            let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
+            a.starts_with(b) || b.starts_with(a)
+        };
+        let (Some(hooks), Some(trust)) = (&self.hooks, &self.trust) else {
+            return false;
+        };
+        overlap(&hooks.settings_rel_path, &trust.file)
+            || self
+                .container_hooks_file()
+                .zip(self.container_trust_file())
+                .is_some_and(|(hooks, trust)| overlap(&hooks, &trust))
+    }
 }
 
 /// Where a trust pointer puts the project path.
