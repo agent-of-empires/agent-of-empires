@@ -80,6 +80,7 @@ pub async fn report_replaced_binary(
         .is_none_or(|held| held.report != report)
     {
         binary.last_id += 1;
+        binary.restart_failure = None;
         binary.held = Some(HeldReport {
             id: binary.last_id,
             report,
@@ -99,7 +100,7 @@ pub async fn restart_daemon(
             state,
             request.report_id,
             || crate::cli::serve::launch_is_replayable(std::process::id()),
-            |exe| crate::cli::serve::restart_command(exe).spawn(),
+            |exe| tokio::process::Command::from(crate::cli::serve::restart_command(exe)).spawn(),
         )
         .await;
         response
@@ -159,7 +160,7 @@ pub(crate) async fn restart_with(
     state: Arc<AppState>,
     report_id: u64,
     can_restart: impl FnOnce() -> bool + Send + 'static,
-    spawn: impl FnOnce(&Path) -> std::io::Result<std::process::Child> + Send + 'static,
+    spawn: impl FnOnce(&Path) -> std::io::Result<tokio::process::Child>,
 ) -> (Response, Option<tokio::task::JoinHandle<()>>) {
     let refuse = |code: &str, message: &str| {
         let response = api_error(StatusCode::CONFLICT, code, message.to_string());
@@ -203,15 +204,10 @@ pub(crate) async fn restart_with(
         }
         return unavailable("The reported binary is no longer an executable file");
     }
-    let spawn_exe = exe.clone();
-    let spawned = tokio::task::spawn_blocking(move || spawn(&spawn_exe))
-        .await
-        .map_err(std::io::Error::other)
-        .and_then(std::convert::identity);
-    match spawned {
+    match spawn(&exe) {
         Ok(child) => {
             lock(&state).restart_failure = None;
-            let watch = tokio::spawn(record_restart_exit(state, child));
+            let watch = tokio::spawn(record_restart_exit(state, report_id, child));
             let accepted = (StatusCode::ACCEPTED, Json(serde_json::json!({})));
             (accepted.into_response(), Some(watch))
         }
@@ -232,12 +228,14 @@ pub(crate) async fn restart_with(
     }
 }
 
-/// A restart that succeeds stops this Daemon, so an exit seen here is one that refused.
-async fn record_restart_exit(state: Arc<AppState>, mut child: std::process::Child) {
-    let exit = tokio::task::spawn_blocking(move || child.wait())
-        .await
-        .map_err(std::io::Error::other)
-        .and_then(std::convert::identity);
+/// A restart that succeeds stops this Daemon, so an exit seen here is one that refused. The wait
+/// is async because a blocking one would hold the runtime's shutdown until the restart kills it.
+async fn record_restart_exit(
+    state: Arc<AppState>,
+    report_id: u64,
+    mut child: tokio::process::Child,
+) {
+    let exit = child.wait().await;
     let mut binary = lock(&state);
     binary.restarting = false;
     let failure = match exit {
@@ -249,7 +247,13 @@ async fn record_restart_exit(state: Arc<AppState>, mut child: std::process::Chil
         target: "http.api.replaced_binary",
         "The restart through the reported binary ended with {failure}; this Daemon keeps running"
     );
-    binary.restart_failure = Some(failure);
+    if binary
+        .held
+        .as_ref()
+        .is_some_and(|held| held.id == report_id)
+    {
+        binary.restart_failure = Some(failure);
+    }
 }
 
 fn lock(state: &AppState) -> std::sync::MutexGuard<'_, ReplacedBinary> {
@@ -330,9 +334,12 @@ mod tests {
                 },
             }),
             restarting,
+            restart_failure: Some(STALE.into()),
             ..Default::default()
         }
     }
+
+    const STALE: &str = "exit status: 9";
 
     #[tokio::test]
     #[serial_test::serial]
@@ -350,7 +357,7 @@ mod tests {
             Vec::new(),
             Some("token".into()),
         );
-        let app = crate::server::test_support::build_router_for_test(state);
+        let app = crate::server::test_support::build_router_for_test(state.clone());
         let local = ConnectionPeer::UnixOwner {
             uid: nix::unistd::geteuid().as_raw(),
         };
@@ -392,6 +399,7 @@ mod tests {
             assert_eq!(status, StatusCode::NO_CONTENT);
             assert_eq!(about().await.1["replaced_binary"]["report_id"], report_id);
         }
+        state.replaced_binary.lock().unwrap().restart_failure = Some(STALE.into());
         post(local, None, newer(&good)).await;
         assert_eq!(
             about().await.1["replaced_binary"],
@@ -443,7 +451,7 @@ mod tests {
     fn restart_command_runs_serve_restart_with_null_stdio_and_without_the_daemon_instance_env() {
         let bins = tempfile::tempdir().unwrap();
         let out = bins.path().join("out");
-        let exe = bins.path().join("aoe-new");
+        let exe = file_with_mode(bins.path(), "aoe-new", 0o755);
         std::fs::write(
             &exe,
             format!(
@@ -454,7 +462,6 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut command = crate::cli::serve::restart_command(&exe);
         assert!(command
@@ -467,63 +474,102 @@ mod tests {
         );
     }
 
+    /// `exit: None` makes the spawn fail.
+    async fn restart(
+        state: &Arc<AppState>,
+        id: u64,
+        replayable: bool,
+        exit: Option<i32>,
+        on_spawn: impl FnOnce() + Send + 'static,
+    ) -> ((u16, String), Vec<PathBuf>) {
+        let spawned = Arc::new(Mutex::new(Vec::new()));
+        let record = spawned.clone();
+        let spawn = move |exe: &Path| {
+            record.lock().unwrap().push(exe.to_path_buf());
+            on_spawn();
+            let code = exit.ok_or_else(|| std::io::Error::other("spawn failed"))?;
+            let exit = format!("exit {code}");
+            tokio::process::Command::new("sh")
+                .args(["-c", &exit])
+                .spawn()
+        };
+        let (response, watch) = restart_with(state.clone(), id, move || replayable, spawn).await;
+        if let Some(watch) = watch {
+            watch.await.unwrap();
+        }
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await;
+        let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        let error = body["error"].as_str().unwrap_or("").to_string();
+        let spawned = spawned.lock().unwrap().clone();
+        ((status, error), spawned)
+    }
+
     #[tokio::test]
     #[serial_test::serial]
-    async fn restart_needs_the_displayed_idle_replayable_report_and_records_a_failed_exit() {
+    async fn restart_refuses_unless_the_displayed_report_is_idle_replayable_and_runnable() {
         let _home = crate::session::test_support::isolate_app_dir();
         let bins = tempfile::tempdir().unwrap();
         let exe = file_with_mode(bins.path(), "aoe-new", 0o755);
         let gone = bins.path().join("aoe-gone");
         let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let (busy, ok) = ((409, "daemon_restart_unavailable"), (202, ""));
-        let (changed, failed) = ((409, "report_changed"), (500, "daemon_restart_failed"));
-        let (have, lost, refused) = (Some(&exe), Some(&gone), Some("exit status: 3"));
-        // (held, restarting, requested id, replayable, child exit or spawn error, answer, failure)
-        let cases = [
-            (None, false, 1, true, Some(0), busy, None),
-            (have, true, 1, true, Some(0), busy, None),
-            (have, false, 2, true, Some(0), changed, None),
-            (have, false, 1, false, Some(0), busy, None),
-            (lost, false, 1, true, Some(0), busy, None),
-            (have, false, 1, true, None, failed, None),
-            (have, false, 1, true, Some(0), ok, None),
-            (have, false, 1, true, Some(3), ok, refused),
-        ];
-        for (held, restarting, id, replayable, exit, answer, failure) in cases {
+        let (have, lost, busy) = (Some(&exe), Some(&gone), "daemon_restart_unavailable");
+        for (held, restarting, id, replayable, error) in [
+            (None, false, 1, true, busy),
+            (have, true, 1, true, busy),
+            (have, false, 2, true, "report_changed"),
+            (have, false, 1, false, busy),
+            (lost, false, 1, true, busy),
+        ] {
             *state.replaced_binary.lock().unwrap() = holding(held, restarting);
-            let spawned = Arc::new(Mutex::new(Vec::new()));
-            let spawn = {
-                let spawned = spawned.clone();
-                move |exe: &Path| {
-                    spawned.lock().unwrap().push(exe.to_path_buf());
-                    let code = exit.ok_or_else(|| std::io::Error::other("spawn failed"))?;
-                    let exit = format!("exit {code}");
-                    std::process::Command::new("sh").args(["-c", &exit]).spawn()
-                }
-            };
-            let (response, watch) =
-                restart_with(state.clone(), id, move || replayable, spawn).await;
-            if let Some(watch) = watch {
-                watch.await.unwrap();
-            }
-            let status = response.status().as_u16();
-            let body = axum::body::to_bytes(response.into_body(), 1 << 16).await;
-            let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
-            assert_eq!(
-                (status, body["error"].as_str().unwrap_or("")),
-                answer,
-                "{held:?}"
-            );
-            let spawns = usize::from(matches!(status, 202 | 500));
-            assert_eq!(*spawned.lock().unwrap(), vec![exe.clone(); spawns]);
+            let answer = restart(&state, id, replayable, Some(0), || {}).await;
+            assert_eq!(answer, ((409, error.into()), Vec::new()), "{held:?}");
             let binary = state.replaced_binary.lock().unwrap();
             assert_eq!(
-                (
-                    binary.held.is_some(),
-                    binary.restarting,
-                    binary.restart_failure.as_deref()
-                ),
-                (held == have, restarting, failure)
+                (binary.held.is_some(), binary.restarting),
+                (held == have, restarting)
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn restart_spawns_the_reported_binary_and_records_a_refused_exit_against_its_report() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let bins = tempfile::tempdir().unwrap();
+        let exe = file_with_mode(bins.path(), "aoe-new", 0o755);
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let (failed, refused) = ("daemon_restart_failed", Some("exit status: 3"));
+        for (exit, replaced, answer, failure) in [
+            (None, false, (500, failed), Some(STALE)),
+            (Some(0), false, (202, ""), None),
+            (Some(3), false, (202, ""), refused),
+            (Some(3), true, (202, ""), None),
+        ] {
+            *state.replaced_binary.lock().unwrap() = holding(Some(&exe), false);
+            let reported = state.clone();
+            let on_spawn = move || {
+                if replaced {
+                    reported
+                        .replaced_binary
+                        .lock()
+                        .unwrap()
+                        .held
+                        .as_mut()
+                        .unwrap()
+                        .id = 2;
+                }
+            };
+            let (status, spawned) = restart(&state, 1, true, exit, on_spawn).await;
+            assert_eq!(
+                (status, spawned),
+                ((answer.0, answer.1.into()), vec![exe.clone()])
+            );
+            let binary = state.replaced_binary.lock().unwrap();
+            let after = (binary.held.is_some(), binary.restarting);
+            assert_eq!(
+                (after, binary.restart_failure.as_deref()),
+                ((true, false), failure)
             );
         }
     }
