@@ -1723,6 +1723,8 @@ A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /ap
 
 A prompt whose worker does not come up, or is lost, answers `503` with header `aoe-error-code: worker_not_ready` and a body that starts with `worker_not_ready`. The prompt may already be recorded. A transcript row proves only that, not that the agent received it. A resend counts as a new prompt and can be recorded twice; keep the same `prompt_id` so the transcript shows one row. If the worker limit prevents the start, the body starts with `worker_capacity_full` and the header is missing.
 
+A prompt that needed no start, because the worker was running when the Daemon checked, but finds no worker when it is forwarded answers `404` with the body `session has no running structured view` and no `aoe-error-code` header. As with `worker_not_ready`, the prompt may already be recorded; resend it with the same `prompt_id`. A session that does not exist answers `404` with the body `session not found`.
+
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
 
 ## CLI Terminal session stop
