@@ -112,8 +112,7 @@ pub enum ApiErrorCode {
     ProviderMethodNotFound,
     ProviderRejected,
     ProviderQueueFull,
-    /// Restore could not recreate the session's worktree, or a trash could not
-    /// move it back after losing a race.
+    /// Restore could not recreate the session's worktree.
     WorktreeRestoreFailed,
     /// The profile's default snooze duration is out of range.
     InvalidSnoozeDuration,

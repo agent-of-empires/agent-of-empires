@@ -69,16 +69,19 @@ pub(crate) fn find_orphaned_worktrees(
         .iter()
         .flat_map(|inst| {
             let aside = purge_aside(inst).map(|aside| aside.to_string_lossy().into_owned());
-            let holding = inst.worktree_info.as_ref().and_then(|_| {
-                let original = inst
-                    .pre_trash_project_path
-                    .as_deref()
-                    .unwrap_or(&inst.project_path);
-                crate::session::trash::trash_holding_path(Path::new(original), &inst.id)?
-                    .canonicalize()
-                    .ok()
-                    .map(|path| path.to_string_lossy().into_owned())
-            });
+            let holding = inst
+                .has_pending_trash()
+                .then(|| {
+                    let original = inst
+                        .pre_trash_project_path
+                        .as_deref()
+                        .unwrap_or(&inst.project_path);
+                    crate::session::trash::trash_holding_path(Path::new(original), &inst.id)?
+                        .canonicalize()
+                        .ok()
+                        .map(|path| path.to_string_lossy().into_owned())
+                })
+                .flatten();
             std::iter::once(inst.project_path.clone())
                 .chain(aside)
                 .chain(holding)

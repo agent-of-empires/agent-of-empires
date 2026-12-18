@@ -278,11 +278,7 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
     }
 }
 
-pub(crate) fn holding_matches_registered_worktree(
-    inst: &Instance,
-    holding: &Path,
-    original: &Path,
-) -> bool {
+fn holding_matches_registered_worktree(inst: &Instance, holding: &Path, original: &Path) -> bool {
     let Some(info) = inst.worktree_info.as_ref() else {
         return false;
     };
@@ -1826,95 +1822,5 @@ mod tests {
         ));
         assert!(PathBuf::from(&original).exists());
         assert!(!PathBuf::from(&reloc.new_project_path).exists());
-    }
-
-    /// A failed undo (original occupied) leaves the worktree in the holding
-    /// area; the guarded commit points the live row at it, and only while the
-    /// row is still the one the race left.
-    #[test]
-    #[serial_test::serial]
-    fn failed_undo_points_the_live_row_at_the_holding_path() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        if !git_available() {
-            return;
-        }
-        let (_tmp, mut inst) = real_worktree_instance();
-        let original = inst.project_path.clone();
-        inst.trash();
-        assert!(matches!(
-            relocate_worktree_to_trash(&mut inst),
-            RelocateOutcome::Relocated { .. }
-        ));
-        let reloc = TrashRelocation {
-            new_project_path: inst.project_path.clone(),
-            pre_trash_project_path: inst.pre_trash_project_path.clone(),
-        };
-        let mut live = inst.clone();
-        live.untrash();
-        live.project_path = original.clone();
-        live.pre_trash_project_path = None;
-        std::fs::create_dir_all(&original).unwrap();
-        assert!(matches!(
-            undo_raced_relocation(&live, &reloc),
-            RestoreOutcome::Failed { .. }
-        ));
-        assert!(holding_matches_registered_worktree(
-            &live,
-            Path::new(&reloc.new_project_path),
-            Path::new(&original)
-        ));
-
-        let generation = live.lifecycle_generation;
-        let mut shifted = live.clone();
-        shifted.pre_trash_project_path = Some("/stale".into());
-        let mut rows = vec![shifted];
-        assert!(
-            !crate::session::claim::commit_failed_undo(&mut rows, &inst.id, generation, &reloc),
-            "a row that already carries a marker is not repointed"
-        );
-
-        let storage = crate::session::Storage::new_unwatched("failed-undo").unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(live.clone());
-                Ok(())
-            })
-            .unwrap();
-        let stored = || storage.load().unwrap().remove(0);
-        let refused = crate::session::claim::recover_failed_undo(
-            &storage,
-            &live,
-            &reloc,
-            generation + 1,
-            "busy",
-        );
-        assert!(refused.contains("left unchanged"), "{refused}");
-        assert_eq!(
-            stored().project_path,
-            original,
-            "newer owner stays untouched"
-        );
-
-        let repointed =
-            crate::session::claim::recover_failed_undo(&storage, &live, &reloc, generation, "busy");
-        assert!(repointed.contains("Trash then Restore"), "{repointed}");
-        let mut row = stored();
-        assert_eq!(row.project_path, reloc.new_project_path);
-        assert_eq!(
-            row.pre_trash_project_path.as_deref(),
-            Some(original.as_str())
-        );
-
-        row.trash();
-        assert!(matches!(
-            relocate_worktree_to_trash(&mut row),
-            RelocateOutcome::Skipped
-        ));
-        std::fs::remove_dir(&original).unwrap();
-        assert!(matches!(
-            restore_worktree_location(&mut row),
-            RestoreOutcome::Restored { .. }
-        ));
-        assert_eq!(row.project_path, original);
     }
 }

@@ -9,8 +9,8 @@ use crate::daemon::{
 };
 use crate::server::api::api_error_with_code_header;
 use crate::session::rename_transaction::{
-    apply_worktree_edit, ensure_container_released, ensure_idle, ensure_not_in_trash_holding,
-    ensure_unique, rekey_tmux, rekey_warning, RenameRefusal, WorktreeChange,
+    apply_worktree_edit, ensure_container_released, ensure_idle, ensure_unique, rekey_tmux,
+    rekey_warning, RenameRefusal, WorktreeChange,
 };
 use crate::session::worktree_edit::{self, WorktreeEditError};
 use crate::session::worktree_reconcile::{inspect_worktree_path, WorktreePathResolution};
@@ -332,7 +332,7 @@ fn observe_recovered_worktree(
 }
 
 #[cfg(test)]
-pub(super) type WorktreeObservationHook = (String, Box<dyn FnOnce() + Send>);
+type WorktreeObservationHook = (String, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
 pub(super) static AFTER_WORKTREE_OBSERVATION: std::sync::Mutex<Option<WorktreeObservationHook>> =
     std::sync::Mutex::new(None);
@@ -341,10 +341,7 @@ pub(super) static BEFORE_RECOVERED_COMMIT: std::sync::Mutex<Option<WorktreeObser
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
-pub(super) fn notify_recovery_hook(
-    hook: &std::sync::Mutex<Option<WorktreeObservationHook>>,
-    id: &str,
-) {
+fn notify_recovery_hook(hook: &std::sync::Mutex<Option<WorktreeObservationHook>>, id: &str) {
     let hook = {
         let mut slot = hook.lock().unwrap();
         if slot.as_ref().is_some_and(|(target, _)| target == id) {
@@ -605,7 +602,6 @@ async fn edit_session(
                     rename_branch,
                 ),
             };
-            ensure_not_in_trash_holding(&before, change)?;
             if allow_unchanged {
                 ensure_idle(before.status.blocks_worktree_edit(), change, false)?;
             } else {
@@ -962,7 +958,6 @@ fn session_edit_error(
                 ApiErrorCode::SessionRunning
             }
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
-            RenameRefusal::InTrashHolding => ApiErrorCode::WorktreeEditConflict,
         };
         return if cli_worktree {
             api_error_with_code_header(code, refusal.to_string())

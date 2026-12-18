@@ -784,11 +784,6 @@ pub async fn touch_session_access(
     drop(namespace);
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
 }
-#[cfg(test)]
-pub(super) static BEFORE_TRASH_COMMIT: std::sync::Mutex<
-    Option<super::rename::WorktreeObservationHook>,
-> = std::sync::Mutex::new(None);
-
 /// Recheck ownership under identity and lifecycle exclusion before relocation.
 pub async fn trash_session(
     State(state): State<Arc<AppState>>,
@@ -932,16 +927,14 @@ pub async fn trash_session(
                 new_project_path: instance.project_path.clone(),
                 pre_trash_project_path: instance.pre_trash_project_path.clone(),
             });
-        let mut superseded_at = None;
-        #[cfg(test)]
-        super::rename::notify_recovery_hook(&BEFORE_TRASH_COMMIT, &worker_id);
+        let mut superseded = false;
         let committed = store.update(|rows, _| {
             if let Some(relocation) = &relocation {
                 match crate::session::claim::commit_trash_relocation(rows, &worker_id, generation, relocation) {
                     crate::session::claim::RelocationCommit::Persisted => {}
                     crate::session::claim::RelocationCommit::AlreadyGone => return Err(LifecycleTargetError::Missing.into()),
                     crate::session::claim::RelocationCommit::Superseded => {
-                        superseded_at = rows.iter().find(|row| row.id == worker_id).map(|row| row.lifecycle_generation);
+                        superseded = true;
                         return Ok(());
                     }
                 }
@@ -965,21 +958,11 @@ pub async fn trash_session(
             }
             Ok(())
         });
-        if let Some((relocation, observed)) = relocation.zip(superseded_at) {
+        if let Some(relocation) = relocation.filter(|_| superseded) {
             if let crate::session::trash::RestoreOutcome::Failed { reason } =
                 crate::session::trash::undo_raced_relocation(&instance, &relocation)
             {
                 tracing::warn!(target: "session.trash", session = %worker_id, %reason, "could not move superseded trash relocation back");
-                if let Err(error) = committed {
-                    let (holding, original) = (&relocation.new_project_path, &relocation.pre_trash_project_path);
-                    tracing::warn!(target: "session.trash", session = %worker_id, %error, %holding, ?original, "trash commit failed with the worktree stranded at the holding path");
-                    let original = original.as_deref().unwrap_or_default();
-                    return Err(LifecycleTargetError::WorktreeRecoveryPending(format!(
-                        "The trash commit failed and the worktree could not be moved back; the session was not repointed. The worktree is at {holding} and the session still points at {original}."
-                    )).into());
-                }
-                let message = crate::session::claim::recover_failed_undo(store, &instance, &relocation, observed, &reason);
-                return Err(LifecycleTargetError::WorktreeRecoveryPending(message).into());
             }
             committed?;
             return Err(LifecycleTargetError::Busy.into());
@@ -1455,10 +1438,6 @@ pub(super) enum LifecycleTargetError {
     /// The same refusal, found after a structured worker was stopped.
     #[error("{0}")]
     HostOnlyRefusedAfterStop(String),
-    /// A lost trash race left the worktree in the holding area; the message says
-    /// whether the row was repointed at it (Trash then Restore finish the move).
-    #[error("{0}")]
-    WorktreeRecoveryPending(String),
     /// An archived or trashed session refuses to launch or resume (#4116).
     #[error(transparent)]
     Blocked(#[from] crate::session::StartBlocked),
@@ -1501,12 +1480,6 @@ pub(crate) fn lifecycle_rejection(
         Some(LifecycleTargetError::HostOnlyRefused(message)) => {
             return Some(crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
-                message.clone(),
-            ))
-        }
-        Some(LifecycleTargetError::WorktreeRecoveryPending(message)) => {
-            return Some(crate::server::api::api_error_with_code_header(
-                crate::daemon::ApiErrorCode::WorktreeRestoreFailed,
                 message.clone(),
             ))
         }

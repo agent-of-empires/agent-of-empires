@@ -201,8 +201,6 @@ pub(crate) fn reconcile_and_persist_locked(
                     return Ok(false);
                 }
                 instances[index].project_path = new_path.clone();
-                // A row left at a trash holding path by a failed undo carries a marker.
-                instances[index].pre_trash_project_path = None;
                 Ok(true)
             })?;
             if let Some(owner) = claimed_by {
@@ -225,7 +223,6 @@ pub(crate) fn reconcile_and_persist_locked(
                 return Ok(WorktreePathResolution::Current);
             }
             inst.project_path = found.to_string_lossy().into_owned();
-            inst.pre_trash_project_path = None;
             tracing::info!(
                 target: "session.worktree",
                 session = %inst.id,
