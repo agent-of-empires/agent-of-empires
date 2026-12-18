@@ -2918,6 +2918,12 @@ Allow once
                 "folder_trust_prompt",
                 Status::Waiting,
             ),
+            // Text below a live menu with `1.` or `\u{276f}` inside is not a new dialog.
+            (
+                format!("{CLAUDE_LOGIN_SETUP}\n claude v2.1.349 \u{b7} $1.23\n"),
+                "setup_screen",
+                Status::Waiting,
+            ),
             // A stale menu above the live one: the live heading decides.
             (
                 format!("{CLAUDE_LOGIN_SETUP}\n\u{276f} /login\n{box_}\n{CLAUDE_LOGIN_SETUP}"),
