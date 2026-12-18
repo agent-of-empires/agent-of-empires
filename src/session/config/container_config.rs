@@ -3442,6 +3442,7 @@ fn validate_managed_container_environment(
     environment: &[EnvEntry],
     active_agent: Option<&crate::agents::AgentDef<'_>>,
     container_home: &str,
+    mounts: &[AgentConfigMount],
 ) -> Result<()> {
     let require_path = |key: &str, expected: &str| -> Result<()> {
         if let Some(actual) = environment
@@ -3461,7 +3462,7 @@ fn validate_managed_container_environment(
     require_path("HOME", container_home)?;
     if let Some(agent) = active_agent {
         for &(key, expected) in agent.container_env.iter().filter(|(key, _)| {
-            agent_config_mounts()
+            mounts
                 .iter()
                 .any(|mount| mount.config_dir_env_var.as_deref() == Some(*key))
         }) {
@@ -3606,11 +3607,17 @@ pub(crate) fn build_container_config(
             value: CONTAINER_HOME.to_string(),
         });
     }
-    validate_managed_container_environment(&environment, active_agent, CONTAINER_HOME)?;
+    let mounts = launch_config_mounts(plugin_agent.as_ref().map(|agent| agent.contribution()));
+    validate_managed_container_environment(&environment, active_agent, CONTAINER_HOME, &mounts)?;
     if let Some(agent) = &plugin_agent {
         agent
             .with_definition(|agent| {
-                validate_managed_container_environment(&environment, Some(agent), CONTAINER_HOME)
+                validate_managed_container_environment(
+                    &environment,
+                    Some(agent),
+                    CONTAINER_HOME,
+                    &mounts,
+                )
             })
             .transpose()?;
     }
@@ -3707,7 +3714,6 @@ pub(crate) fn build_container_config(
     // Bind only the resolved agent's config, including declared custom roots.
     let declared_config_dir =
         profile_session_config.agent_config_dir_for(agent_selection.tool, &home);
-    let mounts = launch_config_mounts(plugin_agent.as_ref().map(|agent| agent.contribution()));
     let mut active_sandbox_config: Option<(&AgentConfigMount, PathBuf)> = None;
     let auto_propagate = launch_config.global.skills.auto_propagate;
     let mut shared_credential_mounts = Vec::new();
@@ -7796,6 +7802,55 @@ sandbox = "pane_scoped"
         assert_eq!(read("CLAUDE.md"), "first", "an undeclared file is not");
     }
 
+    /// A takeover's `config_dir_env_var` is enforced like a fallback row's.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_config_dir_env_var_is_validated() {
+        let temporary = TempDir::new().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let manifest = claude_takeover(54, ".claude", "capabilities = [\"session.integration\"]\n")
+            .replace(
+                "[[agent_integrations.sandbox_mounts]]",
+                "[agent_integrations.launch.container_env]\nCLAUDE_NEXT_DIR = \"/root/.claude\"\n\
+                 [[agent_integrations.sandbox_mounts]]",
+            )
+            .replace(
+                "copy_files =",
+                "config_dir_env_var = \"CLAUDE_NEXT_DIR\"\ncopy_files =",
+            );
+        crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
+        let agent = declared_sandbox_agent(
+            "claude",
+            Some("claude-next"),
+            &super::super::SessionConfig::default(),
+        )
+        .unwrap();
+        let mounts = launch_config_mounts(Some(agent.contribution()));
+        let check = |value: &str| {
+            let literal = |key: &str, value: &str| EnvEntry::Literal {
+                key: key.to_string(),
+                value: value.to_string(),
+            };
+            let environment = [literal("HOME", "/root"), literal("CLAUDE_NEXT_DIR", value)];
+            agent
+                .with_definition(|def| {
+                    validate_managed_container_environment(
+                        &environment,
+                        Some(def),
+                        "/root",
+                        &mounts,
+                    )
+                })
+                .unwrap()
+        };
+        let error = check("/data").unwrap_err().to_string();
+        assert!(error.contains("CLAUDE_NEXT_DIR"), "{error}");
+        check("/root/.claude").unwrap();
+    }
+
     /// A stored command keeps the execution and store owner its tool's own
     /// identity names, so a takeover of that tool cannot reattribute it to a
     /// command that does not select the declaration.
@@ -8635,8 +8690,13 @@ volume_ignores = ["target", "node_modules"]
                 "PRIME_AGENT_CODING_AGENT_DIR",
             ),
         ] {
-            let error =
-                validate_managed_container_environment(&environment, agent, "/root").unwrap_err();
+            let error = validate_managed_container_environment(
+                &environment,
+                agent,
+                "/root",
+                agent_config_mounts(),
+            )
+            .unwrap_err();
             assert!(error.to_string().contains(rejected_key));
             assert!(error
                 .to_string()
@@ -8650,6 +8710,7 @@ volume_ignores = ["target", "node_modules"]
             ],
             claude,
             "/root",
+            agent_config_mounts(),
         )
         .unwrap();
         validate_managed_container_environment(
@@ -8659,6 +8720,7 @@ volume_ignores = ["target", "node_modules"]
             ],
             claude,
             "/root",
+            agent_config_mounts(),
         )
         .unwrap();
         validate_managed_container_environment(
@@ -8668,6 +8730,7 @@ volume_ignores = ["target", "node_modules"]
             ],
             prime,
             "/root",
+            agent_config_mounts(),
         )
         .unwrap();
     }
