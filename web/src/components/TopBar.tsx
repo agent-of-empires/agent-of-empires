@@ -156,12 +156,8 @@ export function TopBar({
       }`}
     >
       {/* Left zone: widens to the sidebar column when it's visible, so the header lines up with the sidebar on the
-         canvas. It narrows below that when the center needs its minimum. */}
-      <div
-        className={`flex items-center gap-2 px-3 ${
-          sidebarColumnVisible ? "min-w-0 md:w-[var(--aoe-sidebar-width)]" : ""
-        }`}
-      >
+         canvas. It narrows below that when the center needs its minimum, but never below its own controls. */}
+      <div className={`flex items-center gap-2 px-3 ${sidebarColumnVisible ? "md:w-[var(--aoe-sidebar-width)]" : ""}`}>
         {phoneFloat && (
           // A phone opens the session list as a drawer from here, as Muse and Claude's app do, carrying its counts.
           <button
@@ -367,9 +363,10 @@ export function TopBar({
         <TopBarPluginStrip floating={phoneFloat} sidebarVisible={sidebarColumnVisible} />
       </div>
 
-      {/* Right zone: widens to the right-panel column when it's visible, so its controls sit over the panel. */}
+      {/* Right zone: widens to the right-panel column when it's visible, so its controls sit over the panel. Like
+         the left zone it gives up that width, never its controls, when a wide panel leaves the center short. */}
       <div
-        className={`flex items-center justify-end gap-1.5 px-3 shrink-0 ${
+        className={`flex items-center justify-end gap-1.5 px-3 ${
           rightColumnVisible ? "md:w-[var(--aoe-right-panel-width)]" : ""
         }`}
       >
