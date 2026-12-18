@@ -2745,6 +2745,7 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
+                client: None,
             })
             .await
             .unwrap();

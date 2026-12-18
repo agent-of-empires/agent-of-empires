@@ -16,7 +16,9 @@ use super::api_error;
 use super::validate_profile_name;
 use super::AppState;
 use crate::server::auth::AuthenticatedTokenHash;
-use crate::server::auth::{handler_elevated, AuthenticatedBrowserSession};
+use crate::server::auth::{
+    handler_elevated, AuthenticatedBrowserSession, AuthenticatedDeviceClient,
+};
 use crate::server::principal::{authorize, Capability, Principal};
 use crate::session::config::settings_schema::{
     clear_path, rewrite_plugin_sections, runtime_schema, strip_local_only, validate_patch,
@@ -38,24 +40,18 @@ pub struct DashboardPresenceBody {
 }
 
 /// `POST /api/presence`. Record or clear one dashboard window's foreground
-/// presence. The device-binding header is already attached to authenticated
-/// dashboard requests. Hashing it gives each browser an ephemeral server-side
-/// key without retaining the secret itself. Older clients without that header
-/// fall back to their authenticated token owner.
+/// presence. Device identity comes from the validated device-binding header.
+/// Older clients without that header fall back to their authenticated token owner.
 pub async fn post_dashboard_presence(
     State(state): State<Arc<AppState>>,
     owner: Option<Extension<AuthenticatedTokenHash>>,
-    headers: HeaderMap,
+    device: Option<Extension<AuthenticatedDeviceClient>>,
     Json(body): Json<DashboardPresenceBody>,
 ) -> StatusCode {
     let Some(Extension(owner)) = owner else {
         return StatusCode::NO_CONTENT;
     };
-    let client = headers
-        .get("x-aoe-device-binding")
-        .and_then(|value| value.to_str().ok())
-        .map(crate::server::push::sha256_token)
-        .unwrap_or(owner.0);
+    let client = device.map(|Extension(device)| device.0).unwrap_or(owner.0);
     state.set_web_presence(
         crate::server::state::WebPresenceKey {
             client,
