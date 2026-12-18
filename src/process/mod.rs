@@ -1744,6 +1744,14 @@ impl<'a> HandleReservation<'a> {
         });
         Self { granted, pool }
     }
+
+    /// Gives everything above `keep` back to the pool.
+    fn shrink_to(&mut self, keep: usize) {
+        let excess = self.granted.saturating_sub(keep);
+        self.pool
+            .fetch_sub(excess, std::sync::atomic::Ordering::SeqCst);
+        self.granted -= excess;
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1999,7 +2007,7 @@ impl RunnerProcessGuard {
         {
             let mut stop = self.stop.lock();
             if stop.is_none() {
-                let reservation = HandleReservation::take(
+                let mut reservation = HandleReservation::take(
                     &RESERVED_HANDLES,
                     MAX_DESCENDANT_HANDLES,
                     platform::descriptor_budget(),
@@ -2015,9 +2023,10 @@ impl RunnerProcessGuard {
                         "some descendants could not be captured; a setsid child may survive"
                     );
                 }
+                reservation.shrink_to(descendants.len());
                 *stop = Some(StopState {
+                    reservation: (!descendants.is_empty()).then_some(reservation),
                     descendants,
-                    reservation: Some(reservation),
                     term_sent: false,
                     killed_at: None,
                 });
