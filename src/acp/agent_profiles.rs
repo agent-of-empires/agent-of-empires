@@ -854,6 +854,24 @@ mod tests {
     }
 
     #[test]
+    fn startup_mode_prefers_explicit_then_yolo_then_initial() {
+        let execution = Execution {
+            yolo_mode_id: Some("yolo".into()),
+            initial_mode: Some("init".into()),
+            ..Default::default()
+        };
+        let bare = Execution::default();
+        for (exec, explicit, yolo, want) in [
+            (&execution, Some("x"), true, Some("x")),
+            (&execution, None, true, Some("yolo")),
+            (&execution, None, false, Some("init")),
+            (&bare, None, true, None),
+        ] {
+            assert_eq!(exec.startup_mode(explicit, yolo), want);
+        }
+    }
+
+    #[test]
     fn is_clear_command_matches_an_alias_and_its_argument_cluster() {
         // (profile, text, matches)
         let cases: [(&AgentProfile, &str, bool); 13] = [

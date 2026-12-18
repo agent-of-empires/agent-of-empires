@@ -2583,7 +2583,10 @@ time.sleep(60)
              [agent_integrations.profile]\nyolo_mode_id = \"zeta-yolo\"\n\
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n[agent_integrations.acp.proxy]\n\
-             command = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n";
+             command = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n\
+             [agent_integrations.acp.profile]\ninitial_mode = \"zeta-safe\"\n\
+             [[agent_integrations.acp.profile.modes]]\nid = \"zeta-safe\"\n\
+             approval_class = \"interactive\"\n";
         let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
             manifest: toml::from_str(manifest).unwrap(),
             enabled: true,
@@ -2601,6 +2604,10 @@ time.sleep(60)
         assert_eq!(
             resolved.execution.yolo_mode_id.as_deref(),
             Some("zeta-yolo")
+        );
+        assert_eq!(
+            resolved.execution.initial_mode.as_deref(),
+            Some("zeta-safe")
         );
         // A neutral boot runs the adapter raw, so it pins core's fields instead.
         assert!(resolved.profile.execution.yolo_mode_id.is_none());
