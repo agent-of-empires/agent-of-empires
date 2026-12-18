@@ -121,16 +121,19 @@ describe("the Hidden section", () => {
     // Needs you lists the waiting hidden row, under its Group's header in the section.
     toggleFilter();
     fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
-    expect(within(section).getAllByTestId("sidebar-session-row").map((r) => r.textContent)).toEqual([
-      expect.stringContaining("asks"),
-    ]);
+    expect(
+      within(section)
+        .getAllByTestId("sidebar-session-row")
+        .map((r) => r.textContent),
+    ).toEqual([expect.stringContaining("asks")]);
     expect(within(section).getByTestId("sidebar-group-header").textContent).toContain("old");
     toggleFilter();
 
     fireEvent.click(toggle);
-    expect(within(section).getAllByTestId("sidebar-session-row").map((r) => r.textContent)).toEqual([
-      expect.stringContaining("asks"),
-      expect.stringContaining("quiet"),
-    ]);
+    expect(
+      within(section)
+        .getAllByTestId("sidebar-session-row")
+        .map((r) => r.textContent),
+    ).toEqual([expect.stringContaining("asks"), expect.stringContaining("quiet")]);
   });
 });
