@@ -100,7 +100,7 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
         events.push(Event::MonitorArmed {
             description: monitor.description.clone(),
             timeout_ms: None,
-            tool_call_id: None,
+            tool_call_id: lifecycle.tool_call_id.clone(),
         });
     }
     events
@@ -1678,6 +1678,7 @@ mod tests {
             envelope: aoe_meta::Envelope::from_meta(&meta).unwrap().unwrap(),
             task_open,
             run_open,
+            tool_call_id: None,
         }
     }
 
