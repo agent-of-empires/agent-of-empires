@@ -2208,6 +2208,8 @@ async fn handle_live_ws_inner(
     // Sender task: sole socket writer; also emits keepalive pings.
     let send_stop = capture_stop.clone();
     let send_shutdown = shutdown.clone();
+    let close_sent = Arc::new(AtomicBool::new(false));
+    let send_close_sent = close_sent.clone();
     let send_task = tokio::spawn(async move {
         let interrupted = tokio::select! {
             biased;
@@ -2224,7 +2226,11 @@ async fn handle_live_ws_inner(
                         _ = ping.tick() => Message::Ping(vec![].into()),
                     };
                     let closing = matches!(message, Message::Close(_));
-                    if ws_sender.send(message).await.is_err() || closing {
+                    if ws_sender.send(message).await.is_err() {
+                        break;
+                    }
+                    if closing {
+                        send_close_sent.store(true, Ordering::Release);
                         break;
                     }
                 }
@@ -2252,7 +2258,20 @@ async fn handle_live_ws_inner(
     loop {
         tokio::select! {
             biased;
-            _ = capture_stop.cancelled() => break,
+            _ = capture_stop.cancelled() => {
+                if close_sent.load(Ordering::Acquire) {
+                    // Drain racing input until the peer acknowledges the close.
+                    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                        while let Some(Ok(message)) = ws_receiver.next().await {
+                            if matches!(message, Message::Close(_)) {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                }
+                break;
+            }
             msg = ws_receiver.next() => {
                 match msg {
                     Some(Ok(Message::Binary(data))) => {
