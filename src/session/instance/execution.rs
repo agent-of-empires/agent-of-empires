@@ -3873,7 +3873,11 @@ mod tests {
             .native_launch_inputs(&agent, &crate::session::config::Config::default())
             .unwrap();
         let dir = inputs.environment.get("PI_CODING_AGENT_DIR").unwrap();
-        assert_eq!(dir, &temp.path().join("pi").display().to_string());
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(
+            dir,
+            &std::path::Path::new(&home).join("pi").display().to_string()
+        );
     }
 
     #[test]

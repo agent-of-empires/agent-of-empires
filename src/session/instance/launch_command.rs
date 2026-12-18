@@ -3508,13 +3508,16 @@ mod tests {
         let cwd = crate::session::capture::canonicalize_or_raw(temp.path());
         let note = shell_escape(&format!("it's {} in {}", inst.id, cwd.display()));
         let rest = prefix
-            .strip_prefix(&format!("A_NOTE={note} C_ID="))
+            .strip_prefix(&format!("A_NOTE={note} C_ID='"))
             .expect(&prefix);
         assert!(
             !prefix.contains(crate::hooks::SESSION_SOURCE_ENV),
             "{prefix}"
         );
-        assert!(uuid::Uuid::parse_str(rest.trim_end()).is_ok(), "{prefix}");
+        assert!(
+            uuid::Uuid::parse_str(rest.trim_end().trim_end_matches('\'')).is_ok(),
+            "{prefix}"
+        );
     }
 
     #[test]
@@ -3553,7 +3556,12 @@ mod tests {
             .sandbox_launch_environment(Some(&mounted), None, "default", Some("L1"), &config)
             .unwrap()
             .env;
-        assert!(env.contains(&("DIR".to_owned(), "/tmp/aoe-hooks/declared-env".to_owned())));
+        let mounted_dir = format!(
+            "{}/{}",
+            crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
+            inst.id
+        );
+        assert!(env.contains(&("DIR".to_owned(), mounted_dir)), "{env:?}");
     }
 
     fn prepared_launch(row: &Instance) -> PreparedLaunch {
