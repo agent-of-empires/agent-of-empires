@@ -51,7 +51,7 @@ pub struct AgentIntegrationContribution {
     /// agent's own config directory, and only after the user asks for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<AgentExtensionDeclaration>,
-    /// Requires API 53: the config directories the sandbox seeds into its store
+    /// Requires API 54: the config directories the sandbox seeds into its store
     /// for this agent. Honoured only when a reserved-namespace plugin takes over
     /// a bundled tool, whose fallback rows it must match on `host_dir` and
     /// `container_dir`. Omitting it inherits the fallback; a non-empty array replaces it.

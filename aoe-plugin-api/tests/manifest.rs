@@ -1904,7 +1904,7 @@ fn session_name_flag_and_cheap_model_require_api_52() {
 }
 
 #[test]
-fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_53() {
+fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
     let body = |mount: &str, env: &str| {
         format!(
             "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
@@ -1920,14 +1920,14 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_53() {
         env,
     );
     assert_eq!(
-        parse(53, &valid).agent_integrations[0].sandbox_mounts[0]
+        parse(54, &valid).agent_integrations[0].sandbox_mounts[0]
             .copy_files
             .len(),
         2
     );
     assert!(invalid(52, &valid)
         .iter()
-        .any(|m| m.contains("sandbox_mounts requires api_version >= 53")));
+        .any(|m| m.contains("sandbox_mounts requires api_version >= 54")));
 
     for (bad, want) in [
         ("copy_files = [\"../a\"]\n", "copy_files entry"),
@@ -1970,7 +1970,7 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_53() {
         } else {
             body(bad, env)
         };
-        let errors = invalid(53, &manifest);
+        let errors = invalid(54, &manifest);
         assert!(
             errors.iter().any(|error| error.contains(want)),
             "{bad}: {errors:?}"
