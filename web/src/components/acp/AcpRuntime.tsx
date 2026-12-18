@@ -215,10 +215,10 @@ export function AcpRuntime({
   );
 
   // A send nothing kept goes back in the Session's composer on screen when it settles (after a reopen, another
-  // runtime's) if that holds nothing. Its row then shows only if the Daemon published it (the server row stays labelled
-  // Not sent, text in the composer too). Otherwise it stays in the transcript, labelled Not sent: over newer text (here,
-  // or saved by another tab), a recalled message or staged files (or files not loaded yet), and with no composer
-  // mounted, where only a stored draft could take it and nothing confirms that write.
+  // runtime's) if that holds nothing; a Daemon-published row stays, labelled Not sent. Otherwise it stays in the
+  // transcript, labelled Not sent: over newer text (here, or saved by another tab), a recalled message or staged files
+  // (or files not loaded yet), and with no composer mounted, where only a stored draft could take it and nothing
+  // confirms that write.
   const {
     sendPrompt: send,
     forgetUnsentPrompt,

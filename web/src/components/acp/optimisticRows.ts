@@ -1,7 +1,7 @@
 import type { ActivityRow } from "../../lib/acpTypes";
 
-/** Optimistic rows on the windowed transcript. A Not sent one whose same-id server row has landed (refused after
- *  publishing) labels that row instead of showing twice; a restored one is never a row of its own. One still awaiting its answer goes last. A Not sent or Not confirmed one
+/** Optimistic rows on the windowed transcript. A Not sent one whose server row has landed labels that row; a restored
+ *  one is never a row. One still awaiting its answer goes last. A Not sent or Not confirmed one
  *  stays right after the row it was sent after (`afterId`; null for an empty transcript, so first), hidden while that
  *  row is outside the window or older history that may hold it can still load. One sent before any history loaded
  *  (`afterId` unset), or whose row is gone once all history is loaded, goes last. */

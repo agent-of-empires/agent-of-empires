@@ -440,8 +440,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
         optimisticRows = optimisticRows.map((r) =>
           r.id === action.id ? { ...r, ...mark, ...(action.reason ? { sendFailure: action.reason } : {}) } : r,
         );
-      // Gone from the view's cache meanwhile. A landed server row means the Daemon ran an unconfirmed send, so it needs
-      // no row; a refusal after publishing still needs its Not sent row, which labels the server row at render.
+      // Gone from the view's cache meanwhile. A landed server row needs no unconfirmed row; a refused one keeps its Not
+      // sent row, which labels the server row.
       else if (
         action.kind === "mark_prompt_not_sent" ||
         !state.activity.some(
