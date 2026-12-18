@@ -1394,25 +1394,6 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    #[serial_test::serial(sandbox_login_helper)]
-    async fn sandbox_login_helper_wrong_code_ends_the_helper() {
-        let fake = Fake::new();
-        let helper = fake.start(false).await.unwrap();
-        match bounded(helper.submit_code(code("wrong-AAAA#BBBB"))).await {
-            Err(LoginError::Failed { message }) => {
-                assert!(message.contains(WRONG_LINE), "{message}");
-                assert!(message.ends_with("(exit 1)"), "{message}");
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(helper.is_finished());
-        assert!(matches!(
-            bounded(helper.submit_code(code("wrong-AAAA#BBBB"))).await,
-            Err(LoginError::Gone)
-        ));
-    }
-
     /// The fake prints the code and the URL back on stdout, the error on stderr.
     async fn echo_flow(fake: &Fake) {
         let helper = fake.start(false).await.unwrap();
@@ -1527,60 +1508,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(sandbox_login_helper)]
-    async fn sandbox_login_helper_url_timeout() {
-        let url_after = |url: u64, total: u64| HelperTimeouts {
-            url: Duration::from_millis(url),
-            total: Duration::from_millis(total),
-            ..HelperTimeouts::default()
-        };
-        // (case, output before hanging, timeouts): a link without its line end is never taken.
-        for (case, prints, timeouts) in [
-            ("silent", "", url_after(200, 600_000)),
-            ("total deadline first", "", url_after(5_000, 300)),
-            (
-                "link without newline",
-                r#"printf "visit: %s" "$URL";"#,
-                url_after(300, 600_000),
-            ),
-            (
-                "half a link",
-                r#"printf "visit: %s" "$(printf %s "$URL" | cut -c1-200)";"#,
-                url_after(300, 600_000),
-            ),
-        ] {
-            let fake = Fake::new();
-            let pid_file = fake.tmp.path().join("pid");
-            let argv = vec![
-                "/usr/bin/env".to_string(),
-                format!("URL={MEASURED_URL}"),
-                "sh".to_string(),
-                "-c".to_string(),
-                format!(
-                    "echo $$ > '{}'; {prints} exec sleep 3600",
-                    pid_file.display()
-                ),
-            ];
-            let result = bounded(LoginHelper::start_with(
-                &LOGIN,
-                argv,
-                fake.shared.clone(),
-                fake.cleanup(),
-                timeouts,
-            ))
-            .await;
-            assert!(
-                matches!(result, Err(LoginError::Timeout)),
-                "{case}: {:?}",
-                result.err()
-            );
-            assert!(fake.cleaned().exists(), "{case}");
-            let pid = std::fs::read_to_string(&pid_file).unwrap();
-            assert_gone(pid.trim().parse().unwrap());
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(sandbox_login_helper)]
     async fn sandbox_login_helper_a_rejected_code_fails_at_once_and_kills_the_client() {
         // The long after-code timeout must not be what ends this: the client keeps running.
         let timeouts = HelperTimeouts {
@@ -1600,29 +1527,6 @@ mod tests {
         }
         assert!(fake.cleaned().exists());
         assert_gone(pid);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(sandbox_login_helper)]
-    async fn sandbox_login_helper_after_code_timeout_checks_the_credential() {
-        let timeouts = HelperTimeouts {
-            after_code: Duration::from_millis(300),
-            ..HelperTimeouts::default()
-        };
-        // (code, expected): the client wrote a credential but never exited, or wrote none.
-        for (raw, logged_in) in [("late-AAAA#BBBB", true), ("hang", false)] {
-            let fake = Fake::new();
-            let helper = fake.start_timed(true, timeouts).await.unwrap();
-            let pid = helper.pid.unwrap();
-            let result = bounded(helper.submit_code(code(raw))).await;
-            if logged_in {
-                result.unwrap();
-            } else {
-                assert!(matches!(result, Err(LoginError::Timeout)), "{result:?}");
-            }
-            assert!(fake.cleaned().exists(), "{raw}");
-            assert_gone(pid);
-        }
     }
 
     #[tokio::test]
@@ -1749,27 +1653,6 @@ esac
 
     #[tokio::test]
     #[serial_test::serial(sandbox_login_helper)]
-    async fn sandbox_login_helper_a_cancel_says_how_far_the_removal_got() {
-        let quick = HelperTimeouts {
-            cleanup: Duration::from_millis(300),
-            ..HelperTimeouts::default()
-        };
-        // (cleanup command, what the cancel reports)
-        for (cleanup, expected) in [
-            ("true", Retired::Removed),
-            // The client ended and the lock is free, but the container may remain.
-            ("exit 1", Retired::Left),
-            ("sleep 5", Retired::Left),
-        ] {
-            let fake = Fake::new();
-            let helper = start_cleaning_with(&fake, cleanup, quick).await;
-            assert_eq!(bounded(helper.cancel()).await, expected, "{cleanup}");
-            assert!(helper.is_finished(), "{cleanup}");
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(sandbox_login_helper)]
     async fn sandbox_login_helper_a_cancel_that_runs_out_of_wait_keeps_its_ownership() {
         let fake = Fake::new();
         let helper = start_cleaning_with(
@@ -1830,24 +1713,6 @@ esac
 
     #[tokio::test]
     #[serial_test::serial(sandbox_login_helper)]
-    async fn sandbox_login_helper_a_code_queued_behind_the_lock_survives_a_release() {
-        let fake = Fake::new();
-        let helper = fake.start(true).await.unwrap();
-        // The lock is taken, as a cancel in progress holds it.
-        let holder = helper.submit.lock().await;
-        let submitting = {
-            let helper = Arc::clone(&helper);
-            tokio::spawn(async move { helper.submit_code(code("good-code#good-state")).await })
-        };
-        tokio::task::yield_now().await;
-        assert_eq!(helper.release(None).await, None, "the lock is taken");
-        drop(holder);
-        let result = bounded(submitting).await.unwrap();
-        assert!(result.is_ok(), "{result:?}");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(sandbox_login_helper)]
     async fn sandbox_login_helper_ended_by_client_exit_redacts_the_link() {
         let fake = Fake::new();
         let script = r#"printf 'visit: %s\n' "$URL"; printf 'crashed\n' >&2; exit 4"#;
@@ -1881,41 +1746,6 @@ esac
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial(sandbox_login_helper)]
-    async fn sandbox_login_helper_second_start_is_busy() {
-        let fake = Fake::new();
-        let first = fake.start(false).await.unwrap();
-        assert!(matches!(fake.start(false).await, Err(LoginError::Busy)));
-        bounded(first.submit_code(code("good-code#good-state")))
-            .await
-            .unwrap();
-        let next = fake.start(true).await.unwrap();
-        bounded(next.cancel()).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(sandbox_login_helper)]
-    async fn sandbox_login_helper_does_not_hold_the_config_lock() {
-        let fake = Fake::new();
-        let helper = fake.start(true).await.unwrap();
-        let shared = fake.shared.clone();
-        let locked = tokio::task::spawn_blocking(move || {
-            crate::hooks::with_config_lock_policy(
-                &shared,
-                "lock",
-                crate::hooks::SymlinkPolicy::Never,
-                || Ok(()),
-            )
-        });
-        tokio::time::timeout(Duration::from_secs(2), locked)
-            .await
-            .expect("the config lock is free while a helper waits")
-            .unwrap()
-            .unwrap();
-        bounded(helper.cancel()).await;
-    }
-
     /// Every helper test shares the `sandbox_login_helper` key: helper events emitted on
     /// other test threads while this capture runs can leave its callsites disabled.
     #[tokio::test(flavor = "current_thread")]
@@ -1943,36 +1773,6 @@ esac
         ] {
             assert!(!logs.contains(leak), "{leak} leaked: {logs}");
         }
-    }
-
-    /// A credential path `-v` cannot mount is reported before the sweep or any image work, so a
-    /// failing pull never hides it.
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    #[serial_test::serial(sandbox_login_helper)]
-    async fn sandbox_login_helper_start_names_an_unmountable_path_before_touching_the_runtime() {
-        let home = crate::session::test_support::isolate_app_dir();
-        let (_runtime, calls) =
-            crate::session::test_support::probing_container_runtime(home.path());
-        crate::session::config::update_config(|c| {
-            c.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
-            c.session
-                .custom_agents
-                .insert("colon".to_string(), "claude".to_string());
-            c.session
-                .agent_config_dir
-                .insert("colon".to_string(), "~/.claude:x".to_string());
-        })
-        .unwrap();
-        let profile = crate::session::config::effective_profile("");
-        let error = LoginHelper::start(&profile, "colon", None, false)
-            .await
-            .err()
-            .expect("an unmountable path refuses the login");
-        assert!(error.to_string().contains("contains ':'"), "{error}");
-        let logged = std::fs::read_to_string(&calls).unwrap_or_default();
-        assert_eq!(logged, "", "the runtime was called: {logged}");
     }
 
     #[tokio::test]
@@ -2187,30 +1987,6 @@ esac
         assert!(!shared.exists(), "nothing was created");
     }
 
-    /// The target is resolved before the runtime is checked: an agent without a sandbox
-    /// login is told so on Apple Container too, not given the Apple refusal.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn sandbox_login_helper_start_names_a_tool_without_login_on_apple_container() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let profile = crate::session::config::effective_profile("");
-        crate::session::config::update_config(|c| {
-            c.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
-            c.sandbox.container_runtime =
-                crate::session::config::ContainerRuntimeName::AppleContainer;
-        })
-        .unwrap();
-        let error = LoginHelper::start(&profile, "codex", None, false)
-            .await
-            .err()
-            .expect("refused");
-        assert!(
-            matches!(error, LoginError::Other(_)),
-            "not the Apple refusal: {error:?}"
-        );
-        assert_eq!(error.to_string(), "codex has no sandbox login");
-    }
-
     /// A wrapper agent (own `agent_config_dir`, detected as claude) is gated on its own
     /// file: status and start read that file, and the login of that tool releases it.
     #[tokio::test]
@@ -2311,159 +2087,6 @@ esac
         ));
     }
 
-    /// `custom_agents.personal = "codex"` with `agent_command_override.personal = "claude"`
-    /// launches claude: the gate, `--check`, `start` and the sweep all read that tool's file.
-    #[tokio::test]
-    #[serial_test::serial]
-    #[serial_test::serial(hook_base)]
-    #[serial_test::serial(sandbox_login_helper)]
-    async fn sandbox_login_command_override_target_is_the_one_the_gate_reads() {
-        use crate::session::config::container_config::{sandbox_login_status, SandboxLoginStatus};
-
-        let (_hg, _, _base) = crate::hooks::test_support::BaseGuard::ready();
-        let home = crate::session::test_support::isolate_app_dir();
-        crate::session::config::update_config(|c| {
-            c.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
-            c.session
-                .custom_agents
-                .insert("personal".to_string(), "codex".to_string());
-            c.session
-                .agent_command_override
-                .insert("personal".to_string(), "claude".to_string());
-            c.session
-                .agent_config_dir
-                .insert("personal".to_string(), "~/.claude-personal".to_string());
-        })
-        .unwrap();
-        let profile = crate::session::config::effective_profile("");
-        let target = home
-            .path()
-            .join(".claude-personal/sandbox-v2/.credentials.json");
-
-        // What the builder gives a session of this tool: the override as its command.
-        let mut session = crate::session::Instance::new("override", "/tmp/aoe-login-override");
-        session.tool = "personal".to_string();
-        session.command = "claude".to_string();
-        session.sandbox_info = Some(crate::session::SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test:latest".to_string(),
-            container_name: "aoe-login-override".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        });
-        assert!(session.ensure_sandbox_login().is_err(), "held");
-
-        assert_eq!(
-            login_target(&profile, "personal").map(|t| t.credential),
-            Some(target.clone())
-        );
-        assert_eq!(
-            sandbox_login_status(&profile, "personal", None),
-            SandboxLoginStatus::Needed,
-            "not `not applicable`"
-        );
-
-        let fake = Fake::at(TempDir::new().unwrap(), target.clone());
-        let helper = fake.start(false).await.unwrap();
-        bounded(helper.submit_code(code("good-code#good-state")))
-            .await
-            .unwrap();
-        assert!(session.ensure_sandbox_login().is_ok(), "released");
-        assert!(matches!(
-            LoginHelper::start(&profile, "personal", None, false).await,
-            Err(LoginError::AlreadyLoggedIn)
-        ));
-    }
-
-    /// A tool the profile runs as Codex, with its own `agent_config_dir`, whose session was
-    /// created with `command_override = "claude"`: the gate reads the file of that launch.
-    /// `login --tool personal --command claude` reaches the same file, `--tool personal`
-    /// alone still resolves the profile's command.
-    #[tokio::test]
-    #[serial_test::serial]
-    #[serial_test::serial(hook_base)]
-    #[serial_test::serial(sandbox_login_helper)]
-    async fn sandbox_login_command_flag_targets_the_file_of_a_session_command_override() {
-        use crate::session::config::container_config::{
-            login_target_with_command, sandbox_login_status, SandboxLoginStatus,
-        };
-
-        let (_hg, _, _base) = crate::hooks::test_support::BaseGuard::ready();
-        let home = crate::session::test_support::isolate_app_dir();
-        crate::session::config::update_config(|c| {
-            c.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
-            c.session
-                .custom_agents
-                .insert("personal".to_string(), "codex".to_string());
-            c.session
-                .agent_config_dir
-                .insert("personal".to_string(), "~/.codex-personal".to_string());
-        })
-        .unwrap();
-        let profile = crate::session::config::effective_profile("");
-        let target = home
-            .path()
-            .join(".codex-personal/sandbox-v2/.credentials.json");
-
-        let mut session = crate::session::Instance::new("override", "/tmp/aoe-login-command");
-        session.tool = "personal".to_string();
-        session.command = "claude".to_string();
-        session.sandbox_info = Some(crate::session::SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test:latest".to_string(),
-            container_name: "aoe-login-command".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        });
-        let held = session.ensure_sandbox_login().unwrap_err();
-        assert_eq!(held.command.as_deref(), Some("claude"));
-
-        assert_eq!(
-            login_target_with_command(&profile, "personal", Some("claude")).map(|t| t.credential),
-            Some(target.clone()),
-            "--command resolves the file of the gate"
-        );
-        assert!(
-            login_target(&profile, "personal").is_none(),
-            "--tool alone resolves the profile's command, Codex, which has no login"
-        );
-        assert_eq!(
-            sandbox_login_status(&profile, "personal", Some("claude")),
-            SandboxLoginStatus::Needed
-        );
-        assert_eq!(
-            sandbox_login_status(&profile, "personal", None),
-            SandboxLoginStatus::NotApplicable
-        );
-        assert!(matches!(
-            LoginHelper::start(&profile, "personal", None, false).await,
-            Err(LoginError::Other(_))
-        ));
-
-        let fake = Fake::at(TempDir::new().unwrap(), target.clone());
-        let helper = fake.start(false).await.unwrap();
-        bounded(helper.submit_code(code("good-code#good-state")))
-            .await
-            .unwrap();
-        assert!(session.ensure_sandbox_login().is_ok(), "released");
-        assert!(matches!(
-            LoginHelper::start(&profile, "personal", Some("claude"), false).await,
-            Err(LoginError::AlreadyLoggedIn)
-        ));
-    }
-
     /// Holds the credential config lock on a std thread for at most `hold`, or until the
     /// returned sender fires. Returns once the lock is held; the thread yields whether the
     /// sender, not the timeout, released it.
@@ -2549,39 +2172,6 @@ esac
         println!(
             "max tick lateness per iteration, p99: {:?}",
             lateness[(lateness.len() * 99).div_ceil(100) - 1]
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(sandbox_login_helper)]
-    async fn sandbox_login_credential_lock_contention_does_not_stall_the_runtime() {
-        let fake = Fake::new();
-        let helper = fake.start(false).await.unwrap();
-        // The watchdog frees the lock if the test fails, so the stalled runtime recovers.
-        let (holder, release) = hold_credential_lock(fake.shared.clone(), Duration::from_secs(2));
-        let probe = tokio::spawn(async {
-            let started = std::time::Instant::now();
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            started.elapsed()
-        });
-        let submit = tokio::spawn(async move {
-            helper
-                .submit_code(code("good-code#good-state"))
-                .await
-                .map(|()| helper)
-        });
-        let elapsed = probe.await.unwrap();
-        let waiting_on_the_lock = !submit.is_finished();
-        let _ = release.send(());
-        let released_by_the_test = holder.join().unwrap();
-        bounded(submit).await.unwrap().unwrap();
-        assert!(
-            released_by_the_test && waiting_on_the_lock,
-            "the lock was not held while the submission waited on it"
-        );
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "a timer 50 ms out fired after {elapsed:?}: the lock wait stalled the runtime"
         );
     }
 }

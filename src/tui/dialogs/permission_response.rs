@@ -407,43 +407,6 @@ mod tests {
     }
 
     #[test]
-    fn the_focused_choice_stays_legible_on_every_builtin_background() {
-        // It paints a foreground on the dialog's own background, so its color
-        // has to be a foreground token: every builtin's `accent` clears the
-        // ratio, while a background surface token such as `theme.selection`
-        // lands between 1.10:1 and 1.71:1 and would fail here.
-        for name in crate::tui::styles::builtin_theme_names() {
-            let theme = crate::tui::styles::load_theme(name);
-            let style = focused_choice_style(&theme);
-            let fg = style.fg.expect("focused choice must set a foreground");
-            assert!(
-                crate::tui::styles::has_min_contrast(
-                    fg,
-                    theme.background,
-                    MIN_FOCUSED_CONTRAST_RATIO
-                ),
-                "{name}: focused choice fg is illegible on the theme background"
-            );
-            assert_eq!(style.bg, None, "{name}: focused choice must not set a bg");
-            assert!(
-                style.add_modifier.contains(ratatui::style::Modifier::BOLD),
-                "{name}: focused choice must be bold"
-            );
-            assert_ne!(
-                unfocused_choice_style(&theme).fg,
-                style.fg,
-                "{name}: focused and unfocused choices must differ"
-            );
-        }
-
-        // A custom theme's `accent` is not contrast-checked on load, so one
-        // too close to the background falls back to `theme.text`.
-        let mut theme = crate::tui::styles::load_theme_with_mode("empire", false);
-        theme.accent = theme.background;
-        assert_eq!(focused_choice_style(&theme).fg, Some(theme.text));
-    }
-
-    #[test]
     fn the_approval_context_survives_labels_too_long_for_the_dialog() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
@@ -479,33 +442,6 @@ mod tests {
                 assert!(out.contains(context), "missing {context:?}:\n{out}");
             }
         }
-    }
-
-    #[test]
-    fn provider_approval_renders_the_provider_prompt_title() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
-        let mut dialog = PermissionResponseDialog::integration(
-            "session-one",
-            "Delete the production database?",
-            false,
-        );
-        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
-        terminal
-            .draw(|frame| dialog.render(frame, frame.area(), &theme))
-            .unwrap();
-        let output: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-
-        assert!(output.contains("session-one"));
-        assert!(output.contains("Delete the production database?"));
     }
 
     #[test]

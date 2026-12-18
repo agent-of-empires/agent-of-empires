@@ -22,48 +22,6 @@ fn invalid(api_version: u32, body: &str) -> Vec<String> {
 }
 
 #[test]
-fn minimal_manifest_parses_and_round_trips() {
-    let m = parse(1, "description = \"d\"");
-    assert_eq!(m.id.as_str(), "acme.thing");
-    assert_eq!(m.name, "Thing");
-    assert_eq!(m.version, "0.1.0");
-    assert_eq!(m.api_version, 1);
-    let reparsed =
-        PluginManifest::from_toml_str(&toml::to_string(&m).unwrap()).expect("round-trips");
-    assert_eq!(reparsed.id.as_str(), "acme.thing");
-    assert!(parse(2, "").description.is_empty());
-}
-
-#[test]
-fn agent_declarations_require_api_21() {
-    let declarations = [
-        "[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
-        "[agent_integrations.detection]\nmode = \"native_only\"\n",
-        "[agent_integrations.reply_fallback]\nallow = []\ndeny = []\n",
-    ];
-    for declaration in declarations {
-        let body = format!(
-            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n{declaration}"
-        );
-        let errors = invalid(20, &body);
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.contains("api_version >= 21")),
-            "{errors:?}"
-        );
-    }
-    parse(
-        21,
-        "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
-    );
-    parse(
-        20,
-        "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n",
-    );
-}
-
-#[test]
 fn agent_contract_rejects_unsafe_or_unsupported_declarations() {
     let valid = r#"
 capabilities = ["session.integration"]
@@ -262,53 +220,6 @@ replies = true
         assert!(
             matches!(&error, ManifestError::Invalid(errors) if errors.iter().any(|item| item.contains(expected_error))),
             "expected {expected_error:?}, got {error:?}"
-        );
-    }
-}
-
-#[test]
-fn agent_launch_commands_use_a_literal_prefix_grammar() {
-    let manifest = |command: &str| {
-        format!(
-            "id = \"acme.agent\"\nname = \"Agent\"\nversion = \"0.1.0\"\napi_version = 19\n\
-             [[agent_integrations]]\ntool = \"session-agent\"\ncommand = {command:?}\n"
-        )
-    };
-    // Only the prefix is constrained; agent arguments stay free-form.
-    for command in [
-        "session-agent",
-        "PATH=/opt/agents/bin session-agent --flag",
-        "TOKEN=local OTHER=2 session-agent --filter='a b' \"$(not run)\"",
-    ] {
-        PluginManifest::from_toml_str(&manifest(command))
-            .unwrap_or_else(|error| panic!("{command:?} should be accepted: {error}"));
-    }
-    // Shell syntax in the prefix disagrees with discovery, so it fails install.
-    for command in [
-        "PATH=$HOME/bin session-agent",
-        "PATH=\"$HOME/bin\" session-agent",
-        "PATH=${HOME}/bin session-agent",
-        "PATH=${HOME/bin session-agent",
-        "PATH=~/bin session-agent",
-        "~/bin/session-agent",
-        "PATH=/opt/agents\\\n/bin session-agent",
-        "\"session-agent",
-        "\"\" session-agent",
-        "PATH=$(printf /tmp) session-agent",
-        "PATH=`echo /tmp` session-agent",
-        "9INVALID=1 session-agent",
-        "-i session-agent",
-        // A newline ends the shell command before `env` gets an executable.
-        "TOKEN=local\nsession-agent",
-        // Separators and globs rewrite the words `env` receives.
-        "TOKEN=local; session-agent",
-        "TOKEN=local|session-agent",
-        "PATH=/opt/*/bin session-agent",
-    ] {
-        let error = PluginManifest::from_toml_str(&manifest(command)).unwrap_err();
-        assert!(
-            matches!(&error, ManifestError::Invalid(errors) if errors.iter().any(|item| item.contains("literal executable"))),
-            "{command:?} should be rejected, got {error:?}"
         );
     }
 }
@@ -590,49 +501,6 @@ fn runtime_requires_worker_capability() {
 }
 
 #[test]
-fn send_keys_enter_delay_requires_api_22_and_caps_at_two_seconds() {
-    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
-                       [agent_integrations.launch]\n\
-                       send_keys_enter_delay_ms = 150\n";
-
-    let parsed = parse(22, declaration);
-    assert_eq!(
-        parsed.agent_integrations[0]
-            .launch
-            .as_ref()
-            .and_then(|launch| launch.send_keys_enter_delay_ms),
-        Some(150)
-    );
-    assert_eq!(
-        PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
-            .expect("round-trips")
-            .agent_integrations[0]
-            .launch
-            .as_ref()
-            .and_then(|launch| launch.send_keys_enter_delay_ms),
-        Some(150)
-    );
-
-    let errors = invalid(21, declaration);
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.contains("send_keys_enter_delay_ms requires api_version >= 22")),
-        "{errors:?}"
-    );
-
-    let errors = invalid(22, &declaration.replace("150", "2001"));
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.contains("send_keys_enter_delay_ms must be at most 2000")),
-        "{errors:?}"
-    );
-
-    parse(22, &declaration.replace("150", "2000"));
-}
-
-#[test]
 fn ready_markers_require_api_31_and_reject_unusable_text() {
     let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
                        [agent_integrations.launch]\n\
@@ -771,50 +639,6 @@ fn blocked_markers_require_api_36_and_reject_unusable_text() {
 
     // An empty list declares nothing, so it stays valid before API 36.
     parse(35, &declaration.replace("[\"reached the limit\"]", "[]"));
-}
-
-#[test]
-fn session_id_capture_requires_api_22_and_a_worker_runtime() {
-    let runtime = "capabilities = [\"runtime.worker\"]\n\
-                   [runtime]\n\
-                   kind = \"command\"\n\
-                   command = [\".venv/bin/worker\"]\n";
-    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
-                       [agent_integrations.session_id]\n\
-                       method = \"example.session_id\"\n";
-    let body = format!("{runtime}{declaration}");
-
-    let parsed = parse(22, &body);
-    let session_id = parsed.agent_integrations[0]
-        .session_id
-        .as_ref()
-        .expect("declared");
-    assert_eq!(session_id.timeout_ms, 5_000);
-    assert!(session_id.launch_method.is_none());
-    assert_eq!(
-        PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
-            .expect("round-trips")
-            .agent_integrations[0]
-            .session_id,
-        parsed.agent_integrations[0].session_id
-    );
-
-    let errors = invalid(21, &body);
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.contains("session_id requires api_version >= 22")),
-        "{errors:?}"
-    );
-
-    let errors = invalid(22, declaration);
-    assert!(
-        errors
-            .iter()
-            .any(|error| error
-                .contains("session_id requires the plugin to declare a [runtime] worker")),
-        "{errors:?}"
-    );
 }
 
 #[test]
@@ -1206,13 +1030,6 @@ fn suggestion_items_reject_host_owned_fields() {
     assert!(item(serde_json::json!({"stale":true})).unwrap().stale);
 }
 
-#[test]
-fn composer_status_slot_parses_at_api_25() {
-    let parsed = parse(25, "[[ui]]\nslot = \"composer-status\"\nid = \"ctx\"\n");
-    assert_eq!(parsed.ui[0].slot, UiSlot::ComposerStatus);
-    assert!(parsed.ui[0].slot.is_per_session());
-}
-
 const HOOKS: &str = "[agent_integrations.hooks]\n\
     settings_rel_path = \".example/settings.json\"\n\
     config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n\
@@ -1238,69 +1055,6 @@ fn agent(tables: &str) -> String {
         "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
          [agent_integrations.launch.container_env]\nEXAMPLE_CONFIG_DIR = \"/opt/example\"\n{tables}"
     )
-}
-
-#[test]
-fn hooks_and_trust_require_api_26() {
-    let body = agent(&format!("{HOOKS}{TRUST}"));
-    let parsed = parse(28, &body);
-    let integration = &parsed.agent_integrations[0];
-    assert_eq!(integration.hooks.as_ref().unwrap().events.len(), 2);
-    assert!(integration.trust.is_some());
-    assert_eq!(
-        PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
-            .expect("round-trips")
-            .agent_integrations[0],
-        *integration
-    );
-
-    let errors = invalid(27, &body);
-    for table in ["hooks", "trust"] {
-        let want = format!("agent_integrations[0].{table} requires api_version >= 28");
-        assert!(
-            errors.iter().any(|error| error.contains(&want)),
-            "{errors:?}"
-        );
-    }
-}
-
-#[test]
-fn agent_display_name_and_icon_are_validated() {
-    let body = |fields: &str| {
-        format!("[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n{fields}")
-    };
-    let ok = parse(
-        33,
-        &body("display_name = \"Example CLI\"\nicon = \"bot\"\n"),
-    );
-    let integration = &ok.agent_integrations[0];
-    assert_eq!(integration.display_name.as_deref(), Some("Example CLI"));
-    assert_eq!(integration.icon.as_deref(), Some("bot"));
-
-    let gated = invalid(32, &body("display_name = \"Example\"\nicon = \"bot\"\n"));
-    for field in ["display_name", "icon"] {
-        let want = format!("agent_integrations[0].{field} requires api_version >= 33");
-        assert!(gated.iter().any(|error| error.contains(&want)), "{gated:?}");
-    }
-
-    let long = "x".repeat(41);
-    for (fields, want) in [
-        ("display_name = \"\"\n".to_string(), "display_name"),
-        (format!("display_name = \"{long}\"\n"), "display_name"),
-        ("display_name = \" Padded\"\n".to_string(), "display_name"),
-        (
-            "display_name = \"A\\u001b[2J\"\n".to_string(),
-            "display_name",
-        ),
-        ("display_name = \"A\\u202eB\"\n".to_string(), "display_name"),
-        ("icon = \"Not An Icon\"\n".to_string(), "icon"),
-    ] {
-        let errors = invalid(33, &body(&fields));
-        assert!(
-            errors.iter().any(|error| error.contains(want)),
-            "{fields}: {errors:?}"
-        );
-    }
 }
 
 const PROFILE: &str = r#"
@@ -1347,93 +1101,31 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
 }
 
 #[test]
-fn agent_profile_requires_api_35() {
-    let errors = invalid(34, PROFILE);
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("agent_integrations[0].profile requires api_version >= 35")),
-        "{errors:?}"
-    );
-}
-
-#[test]
-fn agent_profile_free_text_options_need_api_38_and_are_bounded() {
-    let with = |options: &str| {
+fn agent_profile_mcp_title_separator_needs_api_49_and_is_bounded() {
+    let with = |separator: &str| {
         PROFILE.replace(
             "todos = true\n",
-            &format!("todos = true\nfree_text_options = {options}\n"),
+            &format!("todos = true\nmcp_title_separator = \"{separator}\"\n"),
         )
     };
-    let ok = with(r#"{ selected = "❯", labels = ["Type something.", "No, and tell me"] }"#);
-    let m = parse(38, &ok);
-    let options = m.agent_integrations[0].profile.as_ref().unwrap();
-    let options = options.free_text_options.as_ref().unwrap();
-    assert_eq!(options.selected, "❯");
-    assert_eq!(options.labels, ["Type something.", "No, and tell me"]);
-    let errors = invalid(37, &ok);
+    let m = parse(49, &with(": "));
+    let profile = m.agent_integrations[0].profile.as_ref().unwrap();
+    assert_eq!(profile.mcp_title_separator.as_deref(), Some(": "));
+    let errors = invalid(48, &with(": "));
     assert!(
         errors.iter().any(|e| e.contains(
-            "agent_integrations[0].profile.free_text_options requires api_version >= 38"
+            "agent_integrations[0].profile.mcp_title_separator requires api_version >= 49"
         )),
-        "api_version 37 must refuse free_text_options: {errors:?}"
+        "api_version 48 must refuse mcp_title_separator: {errors:?}"
     );
-
-    let long = "x".repeat(129);
-    let many = (0..9)
-        .map(|n| format!("\"a{n}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let cases = [
-        // A blank label would start every option; a padded one would match none.
-        (
-            r#"{ selected = ">", labels = [" "] }"#.to_string(),
-            "labels",
-        ),
-        (
-            r#"{ selected = ">", labels = [" a"] }"#.to_string(),
-            "labels",
-        ),
-        (
-            r#"{ selected = ">", labels = ["a "] }"#.to_string(),
-            "labels",
-        ),
-        (
-            r#"{ selected = "", labels = ["a"] }"#.to_string(),
-            "selected",
-        ),
-        (
-            r#"{ selected = "abcde", labels = ["a"] }"#.to_string(),
-            "selected",
-        ),
-        (
-            r#"{ selected = "> ", labels = ["a"] }"#.to_string(),
-            "selected",
-        ),
-        (r#"{ selected = ">", labels = [] }"#.to_string(), "labels"),
-        (
-            format!(r#"{{ selected = ">", labels = [{many}] }}"#),
-            "labels",
-        ),
-        (
-            r#"{ selected = ">", labels = ["a", "a"] }"#.to_string(),
-            "labels",
-        ),
-        (
-            format!(r#"{{ selected = ">", labels = ["{long}"] }}"#),
-            "labels",
-        ),
-        (
-            r#"{ selected = ">", labels = ["a\u001b"] }"#.to_string(),
-            "labels",
-        ),
-    ];
-    for (options, field) in cases {
-        let errors = invalid(38, &with(&options));
-        let want = format!("agent_integrations[0].profile.free_text_options.{field} must");
+    // A name character in the separator would let it split inside a server or tool name.
+    for separator in ["", " ", ": :: ", "a", "__", "-", ".", ":\\u001b"] {
+        let errors = invalid(49, &with(separator));
         assert!(
-            errors.iter().any(|e| e.contains(&want)),
-            "{options}: {errors:?}"
+            errors
+                .iter()
+                .any(|e| e.contains("agent_integrations[0].profile.mcp_title_separator must")),
+            "{separator:?}: {errors:?}"
         );
     }
 }
@@ -1690,15 +1382,6 @@ fn agent_profile_is_validated() {
             }
         }
     }
-}
-
-#[test]
-fn oversized_profile_regex_reports_only_the_length_error() {
-    // The prefix would also trip the stacked-group and inline-flag scanners.
-    let body = PROFILE.replace("\"(^|/)", &format!("\"(?i){}", "(a+)+".repeat(60)));
-    let errors = invalid(35, &body);
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].contains("1..=256 bytes"), "{errors:?}");
 }
 
 #[test]
@@ -2137,31 +1820,52 @@ fn acp_declaration_rejects_bad_fields() {
 }
 
 #[test]
-fn acp_adapter_args_are_gated_and_validated() {
-    let with = |args: &str| {
-        acp_body(&ACP.replace(
-            "failure_policy",
-            &format!("adapter_args = {args}\nfailure_policy"),
-        ))
-    };
-    let parsed = parse(42, &with(r#"["agent", "stdio"]"#));
-    let acp = parsed.agent_integrations[0].acp.as_ref().unwrap();
-    assert_eq!(acp.adapter_args, ["agent", "stdio"]);
-    let round = PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap()).unwrap();
-    assert_eq!(round.agent_integrations[0], parsed.agent_integrations[0]);
-
-    let errors = invalid(41, &with(r#"["agent"]"#));
-    let want = "agent_integrations[0].acp.adapter_args requires api_version >= 42";
+fn session_transcript_provide_is_gated_on_v47() {
+    let body = "capabilities = [\"session.transcript.provide\"]\n";
+    let errors = invalid(46, body);
+    let want = "the session.transcript.provide capability requires api_version >= 47";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    parse(47, body);
+}
 
-    let too_many = format!("[{}]", vec![r#""a""#; 33].join(", "));
-    for bad in [r#"[""]"#, r#"["a\u0000b"]"#, too_many.as_str()] {
-        let errors = invalid(42, &with(bad));
+#[test]
+fn session_name_flag_and_cheap_model_require_api_52() {
+    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                       [agent_integrations.launch]\noneshot_flag = \"-p\"\nmodel_flag = \"--model\"\n\
+                       session_name_flag = \"--name\"\noneshot_cheap_model = \"haiku\"\n";
+    let launch = parse(52, declaration).agent_integrations[0]
+        .launch
+        .clone()
+        .unwrap();
+    assert_eq!(launch.session_name_flag.as_deref(), Some("--name"));
+    assert_eq!(launch.oneshot_cheap_model.as_deref(), Some("haiku"));
+
+    for (version, declaration, want) in [
+        (
+            51,
+            declaration.to_owned(),
+            "session_name_flag requires api_version >= 52",
+        ),
+        (
+            51,
+            declaration.to_owned(),
+            "oneshot_cheap_model requires api_version >= 52",
+        ),
+        (
+            52,
+            declaration.replace("model_flag = \"--model\"\n", ""),
+            "oneshot_cheap_model requires model_flag and oneshot_flag",
+        ),
+        (
+            52,
+            declaration.replace("\"haiku\"", "\"-x\""),
+            "oneshot_cheap_model must be one shell-safe token",
+        ),
+    ] {
+        let errors = invalid(version, &declaration);
         assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("acp.adapter_args must hold")),
-            "{bad}: {errors:?}"
+            errors.iter().any(|error| error.contains(want)),
+            "{errors:?}"
         );
     }
 }

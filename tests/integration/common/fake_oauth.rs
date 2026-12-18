@@ -74,14 +74,14 @@ pub struct FakeOAuthOptions {
     pub revocation: bool,
     pub refresh_unavailable: bool,
     pub refresh_delay: Duration,
+    /// `expires_in` of a token from the refresh grant. The client stamps it with
+    /// the real clock, so a test that moves its clock past 3600 needs more.
+    pub refreshed_expires_in: u64,
     pub hold_refresh: bool,
     pub hold_code_exchange: bool,
     pub hold_revocation: bool,
     pub reissue_tokens: bool,
-    pub hold_registration: bool,
     pub refresh_revocation_unavailable: bool,
-    pub slash_mount: bool,
-    pub open_session: bool,
 }
 
 impl Default for FakeOAuthOptions {
@@ -100,14 +100,12 @@ impl Default for FakeOAuthOptions {
             revocation: false,
             refresh_unavailable: false,
             refresh_delay: Duration::ZERO,
+            refreshed_expires_in: 3600,
             hold_refresh: false,
             hold_code_exchange: false,
             hold_revocation: false,
             reissue_tokens: false,
-            hold_registration: false,
             refresh_revocation_unavailable: false,
-            slash_mount: false,
-            open_session: false,
         }
     }
 }
@@ -149,30 +147,11 @@ struct Fake {
     arrived: Semaphore,
     release: Semaphore,
     stream_release: Semaphore,
-    stream_closed: Semaphore,
-    unauthenticated_status: Mutex<Option<StatusCode>>,
 }
 
 impl Fake {
     fn resource(&self) -> String {
-        let slash = if self.options.slash_mount { "/" } else { "" };
-        format!("{}/mcp{slash}", self.base)
-    }
-}
-
-async fn redirect_to_slash() -> Response {
-    (
-        StatusCode::TEMPORARY_REDIRECT,
-        [(header::LOCATION, "/mcp/")],
-    )
-        .into_response()
-}
-
-struct StreamClosed(Arc<Fake>);
-
-impl Drop for StreamClosed {
-    fn drop(&mut self) {
-        self.0.stream_closed.add_permits(1);
+        format!("{}/mcp", self.base)
     }
 }
 
@@ -194,17 +173,9 @@ impl FakeOAuth {
             arrived: Semaphore::new(0),
             release: Semaphore::new(0),
             stream_release: Semaphore::new(0),
-            stream_closed: Semaphore::new(0),
-            unauthenticated_status: Mutex::default(),
         });
-        let mounted = if fake.options.slash_mount {
-            Router::new()
-                .route("/mcp/", any(mcp))
-                .route("/mcp", any(redirect_to_slash))
-        } else {
-            Router::new().route("/mcp", any(mcp))
-        };
-        let app = mounted
+        let app = Router::new()
+            .route("/mcp", any(mcp))
             .route(
                 "/.well-known/oauth-protected-resource/mcp",
                 get(resource_metadata),
@@ -256,10 +227,6 @@ impl FakeOAuth {
         *self.fake.mcp_answer.lock().unwrap() = answer;
     }
 
-    pub fn set_unauthenticated_status(&self, status: Option<StatusCode>) {
-        *self.fake.unauthenticated_status.lock().unwrap() = status;
-    }
-
     pub fn accepts_access_token(&self, token: &str) -> bool {
         self.fake
             .ledger
@@ -279,10 +246,6 @@ impl FakeOAuth {
 
     pub fn release_stream(&self) {
         self.fake.stream_release.add_permits(1);
-    }
-
-    pub async fn stream_closed(&self) {
-        self.fake.stream_closed.acquire().await.unwrap().forget();
     }
 
     pub fn authorized_initializes(&self) -> usize {
@@ -357,18 +320,10 @@ async fn mcp(
     let authorized =
         bearer.is_some_and(|token| fake.ledger.lock().unwrap().access_tokens.contains(token));
     if !authorized {
-        if let Some(status) = *fake.unauthenticated_status.lock().unwrap() {
-            return status.into_response();
-        }
         return match challenge(&fake) {
             Some(value) => (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, value)],
-            )
-                .into_response(),
-            None if fake.options.open_session => (
-                [("mcp-session-id", SESSION_ID)],
-                Json(json!({ "jsonrpc": "2.0", "id": 1, "result": {} })),
             )
                 .into_response(),
             None => Json(json!({ "jsonrpc": "2.0", "id": 1, "result": {} })).into_response(),
@@ -416,21 +371,20 @@ async fn mcp(
 }
 
 fn event_stream(fake: Arc<Fake>, id: serde_json::Value) -> Response {
-    let closed = StreamClosed(fake);
     let first =
         format!("event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}\n\n");
-    let events = futures_util::stream::unfold((0u8, closed), move |(step, closed)| {
+    let events = futures_util::stream::unfold((0u8, fake), move |(step, fake)| {
         let first = first.clone();
         async move {
             let event = match step {
                 0 => first,
                 1 => {
-                    closed.0.stream_release.acquire().await.ok()?.forget();
+                    fake.stream_release.acquire().await.ok()?.forget();
                     SECOND_EVENT.to_string()
                 }
                 _ => return None,
             };
-            Some((Ok::<_, std::convert::Infallible>(event), (step + 1, closed)))
+            Some((Ok::<_, std::convert::Infallible>(event), (step + 1, fake)))
         }
     });
     (
@@ -504,12 +458,6 @@ async fn register(
             .all(|grant| supported.contains(&grant.as_str()))
     {
         return oauth_error("invalid_client_metadata");
-    }
-    if fake.options.hold_registration {
-        fake.arrived.add_permits(1);
-        if let Ok(permit) = fake.release.acquire().await {
-            permit.forget();
-        }
     }
     let mut ledger = fake.ledger.lock().unwrap();
     let client_id = ledger.mint("client");
@@ -679,7 +627,12 @@ fn issue(fake: &Fake, form: &HashMap<String, String>) -> Response {
     ledger.issued.push(access_token.clone());
     let mut response = json!({ "access_token": access_token, "token_type": "Bearer" });
     if !fake.options.omit_expiry_and_refresh {
-        response["expires_in"] = json!(3600);
+        let expires_in = if param("grant_type") == "refresh_token" {
+            fake.options.refreshed_expires_in
+        } else {
+            3600
+        };
+        response["expires_in"] = json!(expires_in);
     }
     if issue_refresh {
         let refresh_token = if fake.options.reissue_tokens {

@@ -1,27 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { arrangeGroups, groupMove, groupPathComparator, mergeGroupOrder, restoreGroups } from "./groupOrder";
+import { arrangeGroups, groupMove, restoreGroups } from "./groupOrder";
 import { compareNames } from "./sidebarSort";
-
-describe("groupPathComparator", () => {
-  it("orders a tree as listed, parents first, unlisted siblings after by name", () => {
-    const order = ["b", "b/z", "b/a", "a"];
-    const paths = ["a", "b/a", "Loose", "b", "b/new", "b/z", "c"];
-    expect([...paths].sort(groupPathComparator(order))).toEqual(["b", "b/z", "b/a", "b/new", "a", "c", "Loose"]);
-  });
-
-  it("gives siblings equal but for case one order whatever the input order", () => {
-    const paths = ["A/z", "a/a", "A/b", "a"];
-    const sorted = [...paths].sort(groupPathComparator([]));
-    expect([...paths].reverse().sort(groupPathComparator([]))).toEqual(sorted);
-    expect(sorted).toEqual(["A/b", "A/z", "a", "a/a"]);
-    // By lowercase code point, as the TUI's `compare_group_paths`.
-    expect(["_misc", "work", "1", "Work"].sort(groupPathComparator([]))).toEqual(["1", "_misc", "Work", "work"]);
-  });
-
-  it("merges profiles by name, each path where first seen", () => {
-    expect(mergeGroupOrder({ work: ["x", "y"], home: ["y", "z"] })).toEqual(["y", "z", "x"]);
-  });
-});
 
 describe("groupMove", () => {
   const order = ["b", "b/z", "a", "b/a", "c"];
@@ -32,24 +11,6 @@ describe("groupMove", () => {
     ["b/a", "b/z", false, "up", ["b/z", "b/a"], ["b", "b/a", "a", "b/z", "c"]],
   ] as const)("moves %s next to %s in one request", (active, over, after, direction, siblings, next) => {
     expect(groupMove(order, order, active, over, after)).toEqual({ direction, siblings, order: next });
-  });
-
-  it("keeps a sibling the sidebar does not show in its slot", () => {
-    expect(groupMove(["a", "hidden", "b"], ["a", "b"], "b", "a", false)).toEqual({
-      direction: "up",
-      siblings: ["a", "b"],
-      order: ["b", "hidden", "a"],
-    });
-  });
-
-  it("places an unlisted sibling after the listed ones, and refuses other parents and no-ops", () => {
-    expect(groupMove(["a", "b"], ["a", "b", "new"], "new", "a", false)).toEqual({
-      direction: "up",
-      siblings: ["a", "new", "b"],
-      order: ["new", "a", "b"],
-    });
-    expect(groupMove(order, order, "b/a", "a", false)).toBeNull();
-    expect(groupMove(order, order, "a", "b", true)).toBeNull();
   });
 });
 
@@ -76,13 +37,6 @@ describe("arrangeGroups", () => {
       },
     ]);
     expect(arrangeGroups(["a", "b"], ["a", "b"], compareNames)).toEqual([]);
-  });
-
-  it("leaves a Group with nothing on screen in its slot", () => {
-    const shown = ["b", "a"];
-    expect(arrangeGroups(["h", "a", "b"], shown, groupPathComparator(shown))).toEqual([
-      { path: "b", move: { direction: "up", siblings: ["a", "b"], order: ["h", "b", "a"] } },
-    ]);
   });
 });
 

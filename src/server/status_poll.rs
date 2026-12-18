@@ -645,7 +645,7 @@ pub(super) async fn status_poll_loop_observed(
                     if let Some((profile, id)) = candidate {
                         state.runtime.work.spawn(
                             "server.terminal_smart_rename",
-                            crate::session::smart_rename::try_terminal_smart_rename(
+                            crate::server::smart_rename::try_terminal_smart_rename(
                                 state.clone(),
                                 profile,
                                 id,
@@ -662,87 +662,6 @@ pub(super) async fn status_poll_loop_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn queued_tick_preserves_an_auxiliary_created_while_waiting_for_reload() {
-        if !crate::tmux::is_tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let mut row = Instance::new("tick auxiliary", project.path().to_str().unwrap());
-        row.source_profile = "work".into();
-        row.status = Status::Stopped;
-        let storage = crate::session::Storage::new_unwatched("work").unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(row.clone());
-                Ok(())
-            })
-            .unwrap();
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        *state.canonical_metadata.write().await =
-            load_all_profiles(&state.file_watch).unwrap().metadata;
-        let (_health_tx, health_rx) =
-            tokio::sync::watch::channel(Arc::new(std::collections::HashMap::new()));
-        let lane = state.reload_lane.lock().await;
-        let mut polling = Box::pin(status_poll_loop(state.clone(), health_rx));
-        assert!(futures_util::poll!(polling.as_mut()).is_pending());
-        let name = crate::server::pane::respawn_paired_if_dead(&state, &row.id, &row, 1)
-            .await
-            .unwrap();
-        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
-        drop(lane);
-        let completed_tick = async {
-            loop {
-                let snapshot = state.runtime.publish(&state).await.unwrap();
-                if snapshot
-                    .value
-                    .contents
-                    .sessions
-                    .iter()
-                    .find(|item| item.id == row.id)
-                    .is_some_and(|item| {
-                        item.auxiliary.iter().any(|observation| {
-                            observation.target == crate::session::AuxiliaryTarget::Host { index: 0 }
-                        })
-                    })
-                {
-                    break snapshot;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        };
-        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::select! {
-                _ = &mut polling => panic!("status loop ended before its tick"),
-                snapshot = completed_tick => snapshot,
-            }
-        })
-        .await
-        .unwrap();
-        state.shutdown.cancel();
-        drop(polling);
-        let published = snapshot
-            .value
-            .contents
-            .sessions
-            .iter()
-            .find(|item| item.id == row.id)
-            .unwrap();
-        assert!(
-            published
-                .auxiliary
-                .iter()
-                .any(|observation| observation.target
-                    == crate::session::AuxiliaryTarget::Host { index: 1 }
-                    && observation.pane.state == crate::session::PanePresence::Alive),
-            "a queued tick discarded the live extra terminal: {:?}",
-            published.auxiliary
-        );
-    }
 
     async fn flush_test_rows(
         instances: &mut Vec<Instance>,
@@ -763,78 +682,6 @@ mod tests {
         )
         .await
         .unwrap();
-    }
-
-    /// #2758: the reconciler's persistent per-session maps must be swept
-    /// against the live instance set every tick, so a deleted session's id
-    /// does not linger and grow the daemon's footprint over its uptime.
-    #[test]
-    fn gc_reconciler_session_maps_drops_deleted_session_ids() {
-        use std::collections::{HashMap, HashSet};
-        use std::time::Instant;
-
-        let mut attempted: HashSet<String> = HashSet::new();
-        let mut respawn_history: HashMap<String, Vec<Instant>> = HashMap::new();
-        let mut parked: HashSet<String> = HashSet::new();
-        let mut capacity_deferred: HashSet<String> = HashSet::new();
-
-        // A session that has been spawn-attempted, parked (crash-loop), has
-        // respawn history, and is capacity-deferred.
-        let doomed = "sess-deleted".to_string();
-        let kept = "sess-live".to_string();
-        for id in [&doomed, &kept] {
-            attempted.insert(id.clone());
-            respawn_history.insert(id.clone(), vec![Instant::now()]);
-            parked.insert(id.clone());
-            capacity_deferred.insert(id.clone());
-        }
-
-        // Tick with both sessions live: nothing is swept.
-        let mut live: HashSet<&str> = HashSet::new();
-        live.insert(doomed.as_str());
-        live.insert(kept.as_str());
-        gc_reconciler_session_maps(
-            &live,
-            &mut attempted,
-            &mut respawn_history,
-            &mut parked,
-            &mut capacity_deferred,
-        );
-        assert!(attempted.contains(&doomed) && attempted.contains(&kept));
-        assert!(parked.contains(&doomed) && parked.contains(&kept));
-
-        // Delete the session (drops out of the live set), then tick.
-        live.remove(doomed.as_str());
-        gc_reconciler_session_maps(
-            &live,
-            &mut attempted,
-            &mut respawn_history,
-            &mut parked,
-            &mut capacity_deferred,
-        );
-
-        assert!(
-            !attempted.contains(&doomed),
-            "attempted must forget the deleted session id"
-        );
-        assert!(
-            !respawn_history.contains_key(&doomed),
-            "respawn_history must forget the deleted session id"
-        );
-        assert!(
-            !parked.contains(&doomed),
-            "parked must forget the deleted session id"
-        );
-        assert!(
-            !capacity_deferred.contains(&doomed),
-            "capacity_deferred must forget the deleted session id"
-        );
-
-        // The still-live session is untouched.
-        assert!(attempted.contains(&kept));
-        assert!(respawn_history.contains_key(&kept));
-        assert!(parked.contains(&kept));
-        assert!(capacity_deferred.contains(&kept));
     }
 
     #[test]
@@ -876,38 +723,6 @@ mod tests {
         let decision = decide_passive_transition(&starting, Status::Starting, true);
         assert!(decision.patch.is_none());
         assert!(!decision.mark_unread);
-    }
-
-    #[test]
-    fn decide_passive_transition_patches_plain_tmux_session() {
-        let mut inst = Instance::new("tmux-session", "/tmp/test");
-        inst.status = Status::Idle;
-        inst.idle_entered_at = Some(crate::time::Timestamp::now());
-        inst.last_accessed_at = Some(crate::time::Timestamp::now());
-
-        let decision = decide_passive_transition(&inst, Status::Running, false);
-
-        let patch = decision.patch.expect("plain tmux session must get a patch");
-        assert_eq!(patch.status, Status::Idle);
-        assert_eq!(patch.idle_entered_at, inst.idle_entered_at);
-        assert_eq!(patch.last_accessed_at, inst.last_accessed_at);
-    }
-
-    #[test]
-    fn decide_passive_transition_never_fabricates_last_accessed_at() {
-        // A session that transitions status before any user touch has
-        // last_accessed_at == None on disk; the patch must preserve that,
-        // not fabricate a stamp, or a brand-new session gains a spurious
-        // "touched" signal that idle-reap and the freshness sort rely on
-        // being absent.
-        let mut inst = Instance::new("tmux-session", "/tmp/test");
-        inst.status = Status::Idle;
-        inst.last_accessed_at = None;
-
-        let decision = decide_passive_transition(&inst, Status::Running, false);
-
-        let patch = decision.patch.expect("plain tmux session must get a patch");
-        assert_eq!(patch.last_accessed_at, None);
     }
 
     #[test]

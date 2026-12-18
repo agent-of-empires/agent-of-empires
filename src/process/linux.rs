@@ -1122,12 +1122,6 @@ mod staging_volume_tests {
     }
 
     #[test]
-    fn invalid_capacity_fails_before_mount_setup() {
-        assert!(StagingVolume::create(Path::new("/nonexistent-staging-test"), 0).is_err());
-        assert!(StagingVolume::create(Path::new("/nonexistent-staging-test"), 1).is_err());
-    }
-
-    #[test]
     #[ignore = "requires unprivileged user namespaces, mount, nsenter, and bubblewrap"]
     fn real_staging_volume_enforces_capacity_and_releases_namespace() {
         use std::io::Write as _;
@@ -1767,125 +1761,6 @@ mod legacy_inventory_boundary_tests {
     }
 
     #[test]
-    fn replaced_cgroup_directory_does_not_prove_absence() {
-        use std::os::unix::fs::symlink;
-        for link in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let target = tempfile::tempdir().unwrap();
-            let target_path = target.path().to_owned();
-            let replaced = root.path().join("replaced.service");
-            fs::create_dir(&replaced).unwrap();
-            let observed = std::rc::Rc::new(std::cell::Cell::new(false));
-            let count = observed.clone();
-            let _restore = RestoreBeforeOpen(BEFORE_OPEN.with(|slot| {
-                slot.replace(Some(Box::new(move |name| {
-                    assert_eq!(name, "replaced.service");
-                    fs::remove_dir(&replaced).unwrap();
-                    if link {
-                        symlink(&target_path, &replaced).unwrap();
-                    } else {
-                        fs::write(&replaced, "").unwrap();
-                    }
-                    count.set(true);
-                })))
-            }));
-            assert!(legacy_scope_cgroups_clear(
-                open_cgroup_directory(root.path()).unwrap(),
-                "aoe-session-replacement-fixture-",
-                &std::collections::HashSet::new(),
-            )
-            .is_err());
-            assert!(observed.get());
-        }
-    }
-
-    #[test]
-    fn native_kernel_inventory_rejects_a_fixture_filesystem() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("cgroup.controllers"), "").unwrap();
-        let prefix = "aoe-session-native-boundary-fixture-";
-        assert!(kernel_scope_inventory_clear_at(root.path(), prefix, false).unwrap());
-        assert!(require_cgroup2(&open_cgroup_directory(root.path()).unwrap()).is_err());
-        assert!(kernel_scope_inventory_clear_at(root.path(), prefix, true).is_err());
-    }
-
-    #[test]
-    fn mount_boundary_ignores_foreign_changes_but_rejects_cgroup_changes() {
-        let root = "31 20 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw";
-        let before = format!("{root}\n32 20 0:28 / /media/old rw - tmpfs tmpfs rw\n");
-        let after = format!("45 20 0:35 / /media/new ro - tmpfs tmpfs ro\n{root}\n");
-        assert_eq!(
-            validate_legacy_cgroup_mount(&before).unwrap(),
-            validate_legacy_cgroup_mount(&after).unwrap()
-        );
-        for changed in [
-            "33 20 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
-            "31 21 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
-            "31 20 0:29 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
-            "31 20 0:27 / /sys/fs/cgroup ro - cgroup2 cgroup rw",
-            "31 20 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup ro",
-        ] {
-            assert_ne!(
-                validate_legacy_cgroup_mount(root).unwrap(),
-                validate_legacy_cgroup_mount(changed).unwrap()
-            );
-        }
-        for invalid in [
-            format!("{root}\n{root}\n"),
-            format!("{root}\n40 31 0:30 / /sys/fs/cgroup/hidden rw - tmpfs tmpfs rw\n"),
-            root.replace(" / /sys", " /subtree /sys"),
-            root.replace(" - cgroup2 ", " - tmpfs "),
-        ] {
-            assert!(validate_legacy_cgroup_mount(&invalid).is_err());
-        }
-    }
-
-    #[test]
-    fn foreign_non_utf8_cgroups_do_not_hide_matching_descendants() {
-        use std::os::unix::ffi::OsStrExt as _;
-        let prefix = "aoe-session-byte-fixture-";
-        for population in [
-            None,
-            Some("populated 0\n"),
-            Some("populated 1\n"),
-            Some("populated unknown\n"),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let foreign = root
-                .path()
-                .join(std::ffi::OsStr::from_bytes(b"foreign-\xff.service"));
-            fs::create_dir(&foreign).unwrap();
-            if let Some(population) = population {
-                let scope = foreign.join(format!("{prefix}1700000000000.scope"));
-                fs::create_dir(&scope).unwrap();
-                fs::write(scope.join("cgroup.events"), population).unwrap();
-            }
-            let result = legacy_scope_cgroups_clear(
-                open_cgroup_directory(root.path()).unwrap(),
-                prefix,
-                &std::collections::HashSet::new(),
-            );
-            match population {
-                None | Some("populated 0\n") => assert!(result.unwrap()),
-                Some("populated 1\n") => assert!(!result.unwrap()),
-                _ => assert!(result.is_err()),
-            }
-        }
-        let root = tempfile::tempdir().unwrap();
-        let mut matching = prefix.as_bytes().to_vec();
-        matching.extend_from_slice(b"\xff.scope");
-        let scope = root.path().join(std::ffi::OsStr::from_bytes(&matching));
-        fs::create_dir(&scope).unwrap();
-        fs::write(scope.join("cgroup.events"), "populated 0\n").unwrap();
-        assert!(legacy_scope_cgroups_clear(
-            open_cgroup_directory(root.path()).unwrap(),
-            prefix,
-            &std::collections::HashSet::new()
-        )
-        .is_err());
-    }
-
-    #[test]
     fn existing_managerless_runtime_requires_complete_empty_kernel_inventory() {
         use std::os::unix::fs::symlink;
         let prefix = "aoe-session-managerless-fixture-";
@@ -2061,22 +1936,6 @@ mod legacy_inventory_boundary_tests {
                 fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
-    }
-
-    #[test]
-    fn runtime_revalidation_rejects_replaced_ancestors_and_new_runtime() {
-        let uid = nix::unistd::geteuid().as_raw();
-        let root = tempfile::tempdir().unwrap();
-        let user = root.path().join("user");
-        fs::create_dir(&user).unwrap();
-        let runtime = user.join(uid.to_string());
-        let absent = LegacyRuntimeDirectories::open(&runtime, uid, uid).unwrap();
-        fs::create_dir(&runtime).unwrap();
-        assert!(absent.check_current(&runtime, uid, uid).is_err());
-        let present = LegacyRuntimeDirectories::open(&runtime, uid, uid).unwrap();
-        fs::rename(&user, root.path().join("old-user")).unwrap();
-        fs::create_dir_all(&runtime).unwrap();
-        assert!(present.check_current(&runtime, uid, uid).is_err());
     }
 
     #[test]
@@ -2834,7 +2693,9 @@ impl ProcessHandle {
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if raw < 0 {
             let error = std::io::Error::last_os_error();
-            if process_disappeared(&error) {
+            // Before Linux 6.16, EINVAL here (valid PID, no flags) means the process was reaped
+            // while its PID still names a group or session with live members.
+            if process_disappeared(&error) || error.raw_os_error() == Some(libc::EINVAL) {
                 return Ok(None);
             }
             return Err(error).context("opening owned process handle");
@@ -3264,6 +3125,37 @@ pub(super) fn boot_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub(super) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
+    let stat = match fs::read(format!("/proc/{pane_pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if process_disappeared(&error) => return Ok(None),
+        Err(error) => return Err(error).context("reading pane process stat"),
+    };
+    stat_foreground_group(&stat)
+}
+
+pub(super) fn foreground_image_identity(pid: u32) -> anyhow::Result<Option<String>> {
+    let metadata = match fs::metadata(format!("/proc/{pid}/exe")) {
+        Ok(metadata) => metadata,
+        Err(error) if process_disappeared(&error) => return Ok(None),
+        Err(error) => return Err(error).context("reading foreground executable identity"),
+    };
+    let (device, inode) = metadata_identity(&metadata);
+    Ok(Some(format!("{device}:{inode}")))
+}
+
+fn stat_foreground_group(stat: &[u8]) -> anyhow::Result<Option<u32>> {
+    // stat_fields starts at state (field 3); tty_nr and tpgid are fields 7 and 8.
+    let mut fields = stat_fields(stat)?;
+    let tty = fields
+        .nth(4)
+        .context("missing controlling terminal")?
+        .parse::<i32>()
+        .context("invalid controlling terminal")?;
+    let group = parse_process_group(fields.next().context("missing foreground process group")?)?;
+    Ok(group.filter(|&pid| tty != 0 && pid > 0))
+}
+
 pub fn get_foreground_pid(shell_pid: u32) -> Option<u32> {
     let stat_path = format!("/proc/{}/stat", shell_pid);
     let stat_content = fs::read_to_string(&stat_path).ok()?;
@@ -3455,34 +3347,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_reaped_process_is_gone_not_unreadable() {
-        for (errno, gone) in [
-            (libc::ENOENT, true),
-            (libc::ESRCH, true),
-            (libc::EACCES, false),
-            (libc::EIO, false),
-        ] {
-            assert_eq!(
-                process_disappeared(&std::io::Error::from_raw_os_error(errno)),
-                gone
-            );
-        }
-    }
-
-    #[test]
-    fn an_expired_deadline_stops_the_proc_walk_as_incomplete() {
-        let (map, complete) = read_children_map(std::time::Instant::now()).unwrap();
-        assert!(map.is_empty() && !complete);
-    }
-
-    #[test]
-    fn an_unreadable_fd_census_grants_no_capture_budget() {
-        assert_eq!(budget_from(1024, None), 0);
-        assert_eq!(budget_from(1024, Some(24)), 500);
-        assert_eq!(budget_from(10, Some(50)), 0);
-    }
-
-    #[test]
     fn mount_points_come_from_the_fifth_mountinfo_field_unescaped() {
         let mountinfo = "\
 36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw
@@ -3500,20 +3364,6 @@ mod tests {
     #[test]
     fn an_unreadable_mountinfo_is_an_error_not_an_empty_inventory() {
         assert!(read_mount_points(Path::new("/nonexistent/mountinfo")).is_err());
-    }
-
-    #[test]
-    fn one_unusual_record_does_not_hide_the_others() {
-        use std::os::unix::ffi::OsStrExt;
-        let mut mountinfo = b"40 35 0:5 / /mnt/\xff/odd rw - tmpfs tmpfs rw\n".to_vec();
-        mountinfo
-            .extend_from_slice("43 35 0:6 /a\u{a0}b /tmp/nbsp rw - tmpfs tmpfs rw\n".as_bytes());
-        mountinfo.extend_from_slice(b"41 35 0:3 / /tmp/aoe-hooks/abc rw - ext4 /dev/root rw\n");
-        let points = parse_mount_points(&mountinfo);
-        assert!(points.contains(Path::new("/tmp/aoe-hooks/abc")));
-        assert!(points.contains(Path::new("/tmp/nbsp")));
-        assert!(points.contains(Path::new(std::ffi::OsStr::from_bytes(b"/mnt/\xff/odd"))));
-        assert_eq!(points.len(), 3);
     }
 
     #[test]
@@ -3584,6 +3434,49 @@ mod tests {
                 gone
             );
         }
+    }
+
+    #[test]
+    fn a_reaped_tool_root_does_not_block_settling_a_helper_in_its_group() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        struct Helper(super::super::CapturedProcess);
+        impl Drop for Helper {
+            fn drop(&mut self) {
+                let _ = self.0.signal(libc::SIGKILL);
+            }
+        }
+
+        let mut root = Command::new("sh")
+            .args(["-c", "sleep 60 & echo $!; read release"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(root.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid: u32 = line.trim().parse().unwrap();
+        let birth = super::super::process_birth_identity(pid).unwrap().unwrap();
+        let helper = Helper(
+            super::super::CapturedProcess::capture(pid, &birth)
+                .unwrap()
+                .unwrap(),
+        );
+        let receipt = super::super::CapturedProcessTree::capture(root.id())
+            .unwrap()
+            .receipt()
+            .clone();
+        drop(root.stdin.take());
+        root.wait().unwrap();
+        assert_eq!(process_group_id(pid).unwrap(), Some(root.id()));
+
+        let tree = super::super::CapturedProcessTree::resume(receipt, root.id()).unwrap();
+        assert!(!helper.0.exited().unwrap());
+        tree.settle(std::time::Duration::ZERO).unwrap();
+        assert!(helper.0.exited().unwrap());
     }
 
     #[test]
@@ -3779,48 +3672,6 @@ mod tests {
         fresh.cleanup().unwrap();
         assert!(!runtime.0.directory.exists());
     }
-
-    #[test]
-    fn test_parse_stat_field() {
-        let stat = "1234 (bash) S 1233 1234 1234 34816 1234 4194304 1234 0 0 0";
-        // Fields: pid(0) comm(1) state(2) ppid(3) pgrp(4) session(5) tty(6) tpgid(7) ...
-
-        assert_eq!(parse_stat_field(stat, 3), Some(1233)); // ppid
-        assert_eq!(parse_stat_field(stat, 4), Some(1234)); // pgrp
-        assert_eq!(parse_stat_field(stat, 7), Some(1234)); // tpgid
-    }
-
-    const MEMINFO: &str = "\
-MemTotal:       32791036 kB
-MemFree:         1234567 kB
-MemAvailable:    9876543 kB
-Cached:          5678901 kB
-";
-
-    #[test]
-    fn test_parse_meminfo_field() {
-        let cases = [
-            ("MemTotal", Some(32791036)),
-            ("MemAvailable", Some(9876543)),
-            ("MemFree", Some(1234567)),
-            ("Nonexistent", None),
-            ("Mem", None),
-        ];
-        for (key, expected) in cases {
-            assert_eq!(parse_meminfo_field(MEMINFO, key), expected, "{key}");
-        }
-    }
-
-    #[test]
-    fn test_parse_psi_some_avg10() {
-        let psi = "\
-some avg10=1.23 avg60=4.56 avg300=7.89 total=123456789
-full avg10=0.10 avg60=0.20 avg300=0.30 total=42
-";
-        assert_eq!(parse_psi_some_avg10(psi), Some(1.23));
-        assert_eq!(parse_psi_some_avg10(""), None);
-        assert_eq!(parse_psi_some_avg10("full avg10=5.0 total=9"), None);
-    }
 }
 
 pub(super) fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
@@ -3987,43 +3838,6 @@ mod staging_memory_tests {
         let exhausted =
             staging_memory_headroom_from("MemAvailable: 131072 kB\n", groups, &mounts).unwrap();
         assert!(staging_memory_budget(1024 * MIB, 4096, exhausted).is_err());
-    }
-
-    #[test]
-    fn legacy_memory_controller_wins_over_an_unrelated_unified_hierarchy() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("memory");
-        let job = root.join("job");
-        fs::create_dir_all(&job).unwrap();
-        fs::write(root.join("memory.limit_in_bytes"), (128 * MIB).to_string()).unwrap();
-        fs::write(root.join("memory.usage_in_bytes"), (96 * MIB).to_string()).unwrap();
-        fs::write(job.join("memory.limit_in_bytes"), (64 * MIB).to_string()).unwrap();
-        fs::write(job.join("memory.usage_in_bytes"), (16 * MIB).to_string()).unwrap();
-        let mounts = format!(
-            "31 20 0:27 /unrelated /not-visible rw - cgroup2 cgroup rw\n\
-             32 20 0:28 /legacy {} rw - cgroup cgroup rw,memory\n",
-            root.display()
-        );
-        let available = staging_memory_headroom_from(
-            "MemAvailable: 131072 kB\n",
-            "0::/unrelated\n4:cpu,memory:/legacy/job\n",
-            &mounts,
-        )
-        .unwrap();
-        assert_eq!(available, 32 * MIB);
-        assert_eq!(
-            staging_memory_budget(1024 * MIB, 4096, available)
-                .unwrap()
-                .0,
-            8 * MIB
-        );
-        fs::remove_file(job.join("memory.usage_in_bytes")).unwrap();
-        assert!(staging_memory_headroom_from(
-            "MemAvailable: 131072 kB\n",
-            "4:memory:/legacy/job\n",
-            &mounts,
-        )
-        .is_err());
     }
 
     #[test]

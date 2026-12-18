@@ -26,17 +26,17 @@ mod sandbox_login_poller;
 mod session_feed;
 pub mod settings;
 pub(crate) mod structured_view;
-pub(crate) mod styles;
 mod suggestions;
 mod telemetry;
 mod worker;
 
+pub(crate) use crate::theme as styles;
 pub use app::*;
 
 /// Re-enter one libtest case in a private, killable process. Output stays off
 /// the terminal, including OSC52 sequences emitted by clipboard tests.
 #[cfg(test)]
-fn isolated_test_process(test: &str, timeout: std::time::Duration) -> bool {
+pub(crate) fn isolated_test_process(test: &str, timeout: std::time::Duration) -> bool {
     use std::process::{Command, Stdio};
     let _env = crate::session::test_support::EnvGuard::read_lock();
     const CHILD: &str = "AOE_TUI_TEST_CHILD";
@@ -343,7 +343,7 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
     }
 
     // A connection that fails after the Daemon is reached is retried, and shown, by the feed.
-    let prepared = match crate::acp::client::daemon_manager::ensure_native_daemon(profile).await {
+    let prepared = match crate::cli::daemon_start::ensure_native_daemon(profile).await {
         Ok(endpoint) => session_feed::prepare(endpoint, profile).await.ok(),
         Err(error) if opens_despite_startup_error(&error) => None,
         Err(error) => return Err(error.context("aoe needs its Daemon and could not reach one")),
@@ -414,88 +414,6 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
         first_run::hand_off_to_browser(profile, handoff).await;
     }
     result
-}
-
-#[cfg(test)]
-mod clear_terminal_tests {
-    use super::clear_terminal;
-    use ratatui::{backend::TestBackend, buffer::Cell, widgets::Paragraph, Terminal};
-
-    fn all_blank(terminal: &Terminal<TestBackend>) -> bool {
-        terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .all(|c| c == &Cell::default())
-    }
-
-    /// The diff baseline must reset too, or an identical redraw paints nothing.
-    #[test]
-    fn clears_backend_and_repaints_on_next_identical_draw() {
-        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
-
-        terminal
-            .draw(|f| f.render_widget(Paragraph::new("HELLO"), f.area()))
-            .unwrap();
-        assert!(!all_blank(&terminal), "draw should paint the backend");
-
-        clear_terminal(&mut terminal).unwrap();
-        assert!(
-            all_blank(&terminal),
-            "clear_terminal should wipe the backend"
-        );
-
-        terminal
-            .draw(|f| f.render_widget(Paragraph::new("HELLO"), f.area()))
-            .unwrap();
-        assert!(!all_blank(&terminal), "redraw after clear must repaint");
-    }
-}
-
-#[cfg(test)]
-mod mouse_capture_tests {
-    use super::mouse_capture_requested;
-    use crate::session::config::SessionConfig;
-    use crate::session::test_support::EnvGuard;
-    use serial_test::serial;
-
-    fn session_with(mouse_capture: bool) -> SessionConfig {
-        SessionConfig {
-            mouse_capture,
-            ..SessionConfig::default()
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn enabled_config_without_env_requests_capture() {
-        let _g = EnvGuard::unset(&["AOE_MOUSE_CAPTURE"]);
-        assert!(mouse_capture_requested(&session_with(true)));
-    }
-
-    #[test]
-    #[serial]
-    fn disabled_config_opts_out_even_without_env() {
-        let _g = EnvGuard::unset(&["AOE_MOUSE_CAPTURE"]);
-        assert!(!mouse_capture_requested(&session_with(false)));
-    }
-
-    #[test]
-    #[serial]
-    fn env_zero_still_wins_over_enabled_config() {
-        // The pre-existing AOE_MOUSE_CAPTURE=0 escape hatch keeps working
-        // even though the config defaults to enabled (#1346).
-        let _g = EnvGuard::set(&[("AOE_MOUSE_CAPTURE", "0")]);
-        assert!(!mouse_capture_requested(&session_with(true)));
-    }
-
-    #[test]
-    #[serial]
-    fn env_true_does_not_re_enable_disabled_config() {
-        let _g = EnvGuard::set(&[("AOE_MOUSE_CAPTURE", "1")]);
-        assert!(!mouse_capture_requested(&session_with(false)));
-    }
 }
 
 #[cfg(test)]

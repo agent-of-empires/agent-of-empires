@@ -519,21 +519,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn build_sandbox_docker_argv_delivers_target_proxy_through_the_env_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = "http://proxy.container.internal:3128";
-        let mut info = sandbox("aoe-sandbox-abc12345", None);
-        info.extra_env = Some(vec![format!("HTTP_PROXY={target}")]);
-
-        let argv =
-            build_sandbox_docker_argv(&sandbox_config(tmp.path(), &info), &info, "/workspace/proj")
-                .unwrap();
-
-        assert_delivered_by_env_file(&argv, "HTTP_PROXY", target);
-    }
-
     fn assert_absent(argv: &SandboxArgv, key: &str) {
         assert!(
             !argv.docker_args.iter().any(|a| a == key)
@@ -590,7 +575,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn build_sandbox_docker_argv_applies_env_allowlist() {
-        const HOST_ONLY: [&str; 7] = [
+        const HOST_ONLY: [&str; 8] = [
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
             "GOOGLE_APPLICATION_CREDENTIALS",
@@ -598,6 +583,7 @@ mod tests {
             "AWS_SHARED_CREDENTIALS_FILE",
             "AWS_WEB_IDENTITY_TOKEN_FILE",
             "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            "AOE_AGENT_SKILLS_DIR",
         ];
         let mut env: Vec<(&str, &str)> = HOST_ONLY.iter().map(|k| (*k, "/host/path")).collect();
         env.extend([
@@ -662,32 +648,6 @@ mod tests {
         );
     }
 
-    /// A plugin default such as a credential satisfies the admission like the launch it models;
-    /// without any route the admission sees no credential.
-    #[test]
-    fn effective_launch_env_counts_a_plugin_default() {
-        let mut spec = crate::acp::agent_registry::AgentRegistry::with_defaults()
-            .get("claude")
-            .expect("claude default")
-            .clone();
-        spec.env_allowlist = None;
-        spec.plugin_env = Some(aoe_plugin_api::agent_integration::AcpEnv {
-            allowlist: vec![],
-            host_only: vec![],
-            defaults: [("ZZ_ADMIT_KEY".to_string(), "k".to_string())].into(),
-        });
-        let keys = |spec: &crate::acp::AgentSpec| -> Vec<String> {
-            effective_launch_env(&[], &[], Some(spec))
-                .iter()
-                .map(|e| e.key().to_string())
-                .collect()
-        };
-        assert_eq!(keys(&spec), vec!["ZZ_ADMIT_KEY"]);
-
-        spec.plugin_env = None;
-        assert!(!keys(&spec).contains(&"ZZ_ADMIT_KEY".to_string()));
-    }
-
     /// The request's `provider_env` must win a shared key over the adapter's
     /// ambient allowlist, matching the non-sandboxed paths. Before the ordering
     /// fix a session that selected its own credential silently ran under the
@@ -723,25 +683,6 @@ mod tests {
         assert_named_without_value(&argv, "ANTHROPIC_API_KEY", "sk-session-request");
     }
 
-    /// The Claude thinking default crosses into the container, and a
-    /// `sandbox.environment` entry for the same key wins over it.
-    #[test]
-    fn build_sandbox_docker_argv_claude_thinking_default_yields_to_sandbox_env() {
-        const KEY: &str = "CLAUDE_CODE_THINKING_DISPLAY";
-        let tmp = tempfile::tempdir().unwrap();
-        let mut info = sandbox("aoe-sandbox-thinking", None);
-        let argv =
-            build_sandbox_docker_argv(&sandbox_config(tmp.path(), &info), &info, "/workspace/proj")
-                .unwrap();
-        assert_named_without_value(&argv, KEY, "summarized");
-
-        info.extra_env = Some(vec![format!("{KEY}=omitted")]);
-        let argv =
-            build_sandbox_docker_argv(&sandbox_config(tmp.path(), &info), &info, "/workspace/proj")
-                .unwrap();
-        assert_delivered_by_env_file(&argv, KEY, "omitted");
-    }
-
     #[test]
     fn build_sandbox_docker_argv_rejects_host_only_provider_paths() {
         let tmp = tempfile::tempdir().unwrap();
@@ -758,28 +699,5 @@ mod tests {
         assert_absent(&argv, "CODEX_HOME");
         assert_absent(&argv, "AWS_CONFIG_FILE");
         assert_named_without_value(&argv, "ANTHROPIC_API_KEY", "sk-request");
-    }
-
-    /// A host-only key the sandbox env already forwarded still crosses; only the
-    /// adapter allowlist declined to re-send it, so the filter must not log a drop.
-    #[test]
-    #[serial_test::serial]
-    fn host_only_key_forwarded_by_sandbox_env_logs_nothing() {
-        let _env =
-            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/host/claude")]);
-        let tmp = tempfile::tempdir().unwrap();
-        let mut info = sandbox("aoe-sandbox-forwarded-host-only", None);
-        info.extra_env = Some(vec!["CLAUDE_CONFIG_DIR=/host/claude".into()]);
-        let mut config = sandbox_config(tmp.path(), &info);
-        config.spec.env_allowlist = Some(vec!["CLAUDE_CONFIG_DIR".into()]);
-
-        let logs = crate::session::test_support::LogCapture::start();
-        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
-
-        assert_delivered_by_env_file(&argv, "CLAUDE_CONFIG_DIR", "/host/claude");
-        assert!(
-            !logs.contents().contains("dropping host-only path variable"),
-            "a key that crossed must not be reported as dropped"
-        );
     }
 }

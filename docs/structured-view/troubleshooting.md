@@ -76,7 +76,7 @@ Some adapters finish a turn, stream the final message and end-of-turn usage, but
 - A new session whose agent hasn't started after 30 seconds offers **Restart** on its startup line, which replaces the start in progress. A message you sent while it was starting is delivered once after Restart. If the replacement fails to start, that message is stopped; send it again once the agent is ready.
 - A repeatedly-failing worker is parked with a red "session parked" banner: retry from the dashboard or run `aoe acp restart <session>`.
 
-The view auto-reconnects with exponential backoff if the WebSocket drops and resumes the transcript where it left off. A **Reconnecting…** line shows only once a drop outlasts two seconds, and not while the dashboard's Daemon unreachable banner already says so; once the attempts are exhausted it offers **Reconnect**, and returning the tab to the foreground reconnects immediately.
+The view auto-reconnects with exponential backoff if the WebSocket drops and resumes the transcript where it left off. A **Reconnecting…** line shows only once a drop outlasts two seconds, and not while the dashboard's Daemon unreachable banner already says so; once the attempts are exhausted, a **Connection lost** card at the end of the transcript offers **Reconnect**, and returning the tab to the foreground reconnects immediately. The card doesn't show while the Daemon itself is unreachable, since its banner says so; while an out-of-date adapter or a gone container has its card, **Reconnect** shows in the line above the transcript instead.
 
 ### Approval card vanished without resolving
 
@@ -131,14 +131,38 @@ rate_limit_failover_accounts = ["claude-a", "claude-b"]
 When a host session parks on a rate limit, the first listed account other than its own that is not known to be limited takes over. The session swaps exactly as in [Switching accounts manually](#switching-accounts-manually): the conversation is carried over, and the interrupted prompt is re-sent once as the next turn. The timed auto-resume does not also fire for that park.
 
 - The swap starts within a couple of seconds of the park. Until it lands, the session list carries `rate_limit_failover_to` with the account it is moving to, so a client can show the switch instead of the choice. The field is absent when failover is off, already tried, or no account has headroom. A session parked while the whole pool was limited fails over on a later pass once an account frees up, as long as its timed resume has not fired.
-- Limits are remembered per account, by its config directory, and shared by every session. A limit on one session's account keeps the other sessions from failing over into it, and an entry lapses at the reported reset. Each quota window the agent names (five-hour, seven-day) keeps its own deadline, and an account has headroom again only once every window has reset. An account that turns out to be rate limited when the session moves to it gets that limit recorded against itself, and the session stays on its own park and tries the next account. With the failover on, a park with no reset from the agent or its message follows the one-hour, doubling schedule of auto-resume, unless its account already has a reported deadline in force for the same window, which then applies instead; an estimate never shortens a reported deadline.
+- Limits are remembered per account, by its config directory, and shared by every session. A limit on one session's account keeps the other sessions from failing over into it, and an entry lapses at the reported reset, or earlier once any session finishes a turn that reached the model on that account (except a window of one model, such as a weekly Opus limit). Each quota window the agent names (five-hour, seven-day) keeps its own deadline, and an account has headroom again only once every window has reset. An account that turns out to be rate limited when the session moves to it gets that limit recorded against itself, and the session stays on its own park and tries the next account. With the failover on, a park with no reset from the agent or its message follows the one-hour, doubling schedule of auto-resume, unless its account already has a reported deadline in force for the same window, which then applies instead; an estimate never shortens a reported deadline.
 - An account that fails to log in (a worker failing with `Authentication required`) is skipped for an hour.
 - Names that run another agent than the session, or have no `[session.agent_config_dir]` entry that resolves, are ignored with a warning: a pool account never falls back to the environment or the default directory.
 - The normal banner stays, and nothing changes, for sandboxed sessions, agents without a transcript layout (only Claude has one), a session with no recorded conversation, and when no listed account has headroom. A pool that is entirely limited leaves the session parked with the banner; with `rate_limit_auto_resume` on (default off) it waits for the reset under the usual auto-resume budget and ends in "Auto-resume stopped".
 - At most two failover restarts run at once; others retry on the next pass.
 - A swap that fails for a reason that may pass (a worker still stopping, a failed start) is attempted up to three times in all, with a growing delay between attempts, and the account change is undone so the session stays on its own account. After that, or after a refusal by design, the session stays parked, and the usual auto-resume schedule applies if `rate_limit_auto_resume` is on.
-- The session stays on the new account; there is no automatic switch back.
+- The session stays on the new account until it is started or restarted; see the preference order below for moving back.
 - The setting is local-only: the web dashboard does not show or write it.
+
+#### Using the pool as a preference order
+
+With `rate_limit_prefer_first_account = true` next to `rate_limit_failover = true`, the list order decides where sessions run. Put the smallest plan first and the largest last, so the largest stays the fallback. Every account needs its own `[session.agent_config_dir]` entry, the built-in `claude` too, or the pool ignores it:
+
+```toml
+[acp]
+rate_limit_failover = true
+rate_limit_prefer_first_account = true
+rate_limit_failover_accounts = ["claude", "claude-small", "claude-large"]
+
+[session.agent_detect_as]
+claude-small = "claude"
+claude-large = "claude"
+
+[session.agent_config_dir]
+claude = "~/.claude"
+claude-small = "~/.claude-small"
+claude-large = "~/.claude-large"
+```
+
+- A new structured host session, a start or restart of one on a pool account, and a prompt that wakes one, runs on the first listed account that is not known to be limited or logged out. A session that failed over to a later account moves back up on its next start, restart or wake once an earlier account has reset. Sessions a plugin creates start and stay on the agent it names, and so do sessions created with their own launch command while both settings are on. When every account is limited, or the move cannot carry the conversation, the session stays where it is.
+- Naming one account of the pool when you create, restart or switch the account of a session pins the session to it: the order no longer moves it. Choosing the agent the pool stands for, its first built-in agent such as `claude` or its first account when it lists no built-in one, frees the session again and lets the order pick.
+- Forks and imports created while both settings are on are pinned to the account their conversation was recorded on. Older ones are not pinned: one that never started stays put until its first start has seeded its conversation, and from then on it moves on its next start, restart or wake like any other session.
 
 You are responsible for complying with the agent provider's terms for the accounts you configure.
 

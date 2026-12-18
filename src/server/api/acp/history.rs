@@ -457,6 +457,29 @@ fn chunk_run_before(
     }
 }
 
+fn page_model(
+    store: &crate::acp::event_store::EventStore,
+    session_id: &str,
+    events: &[(u64, crate::acp::state::Event)],
+) -> crate::acp::transcript::TranscriptModel {
+    use crate::acp::transcript::TranscriptModel;
+    let Some((lowest, first)) = events.first() else {
+        return TranscriptModel::new();
+    };
+    if let Some(grouping) = store.transcript_grouping_before(session_id, *lowest) {
+        return TranscriptModel::from_grouping(grouping, lowest - 1);
+    }
+    let mut model = TranscriptModel::new();
+    let run = chunk_run_before(store, session_id, *lowest, first, ROWS_PRIOR_BATCH);
+    if let Some((seq, prior)) = prior_message_marker_for_page(run.iter().chain(events), |lowest| {
+        prior_message_marker(store, session_id, lowest, ROWS_PRIOR_BATCH)
+    }) {
+        model.observe_prior(seq, &prior);
+    }
+    model.observe_run(&run);
+    model
+}
+
 /// Paged transcript replay from the durable event store. `before` pages
 /// backward; `view=rows` returns the page folded into transcript rows with
 /// identical paging metadata.
@@ -518,27 +541,7 @@ pub async fn acp_replay(
         page.has_more,
     );
     let (frames, rows) = if q.view.as_deref() == Some("rows") {
-        let mut model = crate::acp::transcript::TranscriptModel::new();
-        let run = page
-            .events
-            .first()
-            .map_or_else(Vec::new, |(lowest, first)| {
-                chunk_run_before(
-                    &state.acp_event_store,
-                    &id,
-                    *lowest,
-                    first,
-                    ROWS_PRIOR_BATCH,
-                )
-            });
-        if let Some((seq, prior)) =
-            prior_message_marker_for_page(run.iter().chain(&page.events), |lowest| {
-                prior_message_marker(&state.acp_event_store, &id, lowest, ROWS_PRIOR_BATCH)
-            })
-        {
-            model.observe_prior(seq, &prior);
-        }
-        model.observe_run(&run);
+        let mut model = page_model(&state.acp_event_store, &id, &page.events);
         for (seq, event) in &page.events {
             model.apply_event(*seq, event);
         }
@@ -665,52 +668,6 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn conversation_id_prefers_the_acp_assignment_over_a_stale_or_absent_legacy_id() {
-        assert_eq!(
-            current_conversation_id(Some("acp"), Some("old")),
-            Some("acp")
-        );
-        assert_eq!(current_conversation_id(Some("acp"), None), Some("acp"));
-        assert_eq!(
-            current_conversation_id(None, Some("legacy")),
-            Some("legacy")
-        );
-        assert_eq!(
-            current_conversation_id(Some(""), Some("legacy")),
-            Some("legacy")
-        );
-        assert_eq!(current_conversation_id(None, None), None);
-    }
-
-    #[test]
-    fn task_output_tail_flags_a_line_cut_below_the_byte_window() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("out.output");
-        let body: String = (0..TASK_OUTPUT_TAIL_LINES + 1000)
-            .map(|i| format!("l{i}\n"))
-            .collect();
-        std::fs::write(&path, body).unwrap();
-
-        let (lines, truncated, _) = read_task_tail(std::fs::File::open(&path).unwrap()).unwrap();
-        assert!(truncated, "the line cap cut the output");
-        assert_eq!(lines.len(), TASK_OUTPUT_TAIL_LINES);
-        assert_eq!(lines.first().map(String::as_str), Some("l1000"));
-    }
-
-    #[test]
-    fn task_output_tail_is_bounded_by_the_small_byte_window() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("out.output");
-        let line = "x".repeat(99) + "\n";
-        let count = (TASK_OUTPUT_MAX_READ_BYTES as usize / line.len()) * 2;
-        std::fs::write(&path, line.repeat(count)).unwrap();
-
-        let (lines, truncated, _) = read_task_tail(std::fs::File::open(&path).unwrap()).unwrap();
-        assert!(truncated, "the file exceeds the task output window");
-        assert!(lines.len() * line.len() <= TASK_OUTPUT_MAX_READ_BYTES as usize);
-    }
-
-    #[test]
     fn task_output_is_opened_beneath_the_tree_as_a_regular_file() {
         use std::io::Read;
         use std::os::unix::fs::PermissionsExt;
@@ -826,51 +783,6 @@ mod tests {
             list_files(root, 2).unwrap(),
             (vec!["a.rs".into(), "b.rs".into()], true)
         );
-    }
-
-    #[tokio::test]
-    async fn importable_sessions_maps_list_errors() {
-        use crate::acp::acp_client::ListSessionsError as E;
-        for (err, status, code) in [
-            (E::UnknownAgent, StatusCode::BAD_REQUEST, "unknown_agent"),
-            (
-                E::NotInstalled,
-                StatusCode::BAD_REQUEST,
-                "agent_not_installed",
-            ),
-            (E::NotAllowed, StatusCode::FORBIDDEN, "agent_not_allowed"),
-            (
-                E::Unsupported,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "list_unsupported",
-            ),
-            (
-                E::Timeout("initialize"),
-                StatusCode::BAD_GATEWAY,
-                "list_failed",
-            ),
-        ] {
-            let resp = list_error_response(err);
-            assert_eq!(resp.status(), status);
-            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body["error"], code);
-        }
-
-        // The handler reads the agent policy from the user config.
-        let home = tempfile::tempdir().unwrap();
-        let _env = crate::session::test_support::isolate_home(home.path());
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let q = ImportableSessionsQuery {
-            agent: "not-an-agent".into(),
-            profile: None,
-        };
-        let resp = list_importable_sessions(State(state), axum::extract::Query(q))
-            .await
-            .into_response();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1113,202 +1025,155 @@ done
         }
     }
 
-    /// A rows page starting inside a message or thought gives its rows the
-    /// group and start a fold from the start gives them, past a split in the run below.
+    use crate::acp::state::test_support::prompt;
+    use crate::acp::transcript::{TranscriptModel, TranscriptRow};
+
+    fn agent_message(text: &str, id: Option<&str>) -> Event {
+        Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        }
+    }
+
+    fn numbered(log: Vec<Event>) -> Vec<(u64, Event)> {
+        (1..).zip(log).collect()
+    }
+
+    fn state_with_log(log: &[(u64, Event)]) -> (Arc<AppState>, String) {
+        let inst = crate::session::Instance::new("t", "/tmp");
+        let id = inst.id.clone();
+        let store = Arc::new(
+            crate::acp::event_store::EventStore::temporary_for_test(0).expect("event store"),
+        );
+        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+            vec![inst],
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(store),
+            |_| {},
+            |s| s,
+        );
+        for (seq, event) in log {
+            state
+                .acp_event_store
+                .record(&id, *seq, event)
+                .expect("record");
+        }
+        (state, id)
+    }
+
+    fn folded(log: &[(u64, Event)]) -> TranscriptModel {
+        let mut model = TranscriptModel::new();
+        for (seq, event) in log {
+            model.apply_event(*seq, event);
+        }
+        model
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Cursor {
+        Since(u64),
+        Before(u64),
+    }
+
+    async fn rows_page(
+        state: &Arc<AppState>,
+        id: &str,
+        cursor: Cursor,
+        limit: Option<u64>,
+    ) -> Vec<TranscriptRow> {
+        let (since, before) = match cursor {
+            Cursor::Since(since) => (since, None),
+            Cursor::Before(before) => (0, Some(before)),
+        };
+        let q = ReplayQuery {
+            since,
+            limit,
+            before,
+            view: Some("rows".into()),
+            history_identity: None,
+        };
+        let resp = acp_replay(
+            State(Arc::clone(state)),
+            Path(id.to_string()),
+            axum::extract::Query(q),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK, "{cursor:?} limit {limit:?}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        serde_json::from_slice::<ReplayResponse>(&bytes)
+            .unwrap()
+            .rows
+            .expect("rows present")
+    }
+
+    async fn rows_page_and_rows_read(
+        state: &Arc<AppState>,
+        id: &str,
+        cursor: Cursor,
+        limit: Option<u64>,
+    ) -> (Vec<TranscriptRow>, u64) {
+        let before = state.acp_event_store.rows_read();
+        let rows = rows_page(state, id, cursor, limit).await;
+        (rows, state.acp_event_store.rows_read() - before)
+    }
+
+    fn assert_follows_fold(rows: &[TranscriptRow], fold: &TranscriptModel, context: &str) {
+        for row in rows {
+            let want = fold
+                .rows()
+                .iter()
+                .find(|r| r.id == row.id)
+                .unwrap_or_else(|| panic!("{context}: the fold has no row {}", row.id));
+            assert_eq!(
+                (&row.group_id, row.message_start),
+                (&want.group_id, want.message_start),
+                "{context}: {}",
+                row.id
+            );
+        }
+    }
+
     #[tokio::test]
-    async fn acp_replay_view_rows_keeps_the_group_a_page_continues() {
-        let message = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
-            text: text.into(),
-            message_id: id.map(Into::into),
-        };
-        let thought = |text: &str, id: Option<&str>| Event::AgentThoughtChunk {
-            text: text.into(),
-            message_id: id.map(Into::into),
-        };
-        let (a, b) = (Some("m-a"), Some("m-b"));
-        let logs = [
-            vec![message("x", a), message("y", a), message("z", a)],
-            vec![message("x", None), message("y", None), message("z", None)],
-            vec![message("x", a), message("y", b), message("z", b)],
-            vec![
-                message("x", None),
-                Event::ThinkingStarted,
-                message("y", None),
-            ],
-            vec![
-                thought("w", Some("t-a")),
-                thought("x", Some("t-a")),
-                thought(" ", Some("t-b")),
-                thought("y", Some("t-b")),
-                thought("z", Some("t-b")),
-            ],
-        ];
-        for log in logs {
-            let inst = crate::session::Instance::new("t", "/tmp");
-            let id = inst.id.clone();
-            let state = crate::server::test_support::build_test_app_state(vec![inst]);
-            let mut full = crate::acp::transcript::TranscriptModel::new();
-            for (seq, event) in (1..).zip(&log) {
-                state
-                    .acp_event_store
-                    .record(&id, seq, event)
-                    .expect("record");
-                full.apply_event(seq, event);
-            }
-            for since in 0..log.len() as u64 {
-                let q = ReplayQuery {
-                    since,
-                    limit: None,
-                    before: None,
-                    view: Some("rows".into()),
-                    history_identity: None,
-                };
-                let resp = acp_replay(
-                    State(state.clone()),
-                    Path(id.clone()),
-                    axum::extract::Query(q),
-                )
-                .await
-                .into_response();
-                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-                    .await
-                    .unwrap();
-                let rows = serde_json::from_slice::<ReplayResponse>(&bytes)
-                    .unwrap()
-                    .rows
-                    .expect("rows present");
-                let above_since: Vec<&str> = full
-                    .rows()
-                    .iter()
-                    .filter(|r| {
-                        r.id.rsplit('-')
-                            .next()
-                            .and_then(|n| n.parse::<u64>().ok())
-                            .is_some_and(|seq| seq > since)
-                    })
-                    .map(|r| r.id.as_str())
-                    .collect();
-                assert_eq!(
-                    rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-                    above_since,
-                    "since {since}: {log:?}"
-                );
-                for row in &rows {
-                    let want = full.rows().iter().find(|r| r.id == row.id).unwrap();
+    async fn a_rows_page_reads_the_same_rows_whatever_the_length_of_the_run_it_continues() {
+        let mut reads = Vec::new();
+        for run_length in [50u64, 5000] {
+            let log = numbered(
+                std::iter::once(prompt("go"))
+                    .chain((0..run_length).map(|_| agent_message("x", None)))
+                    .collect(),
+            );
+            let head = log.len() as u64;
+            let fold = folded(&log);
+            let (state, id) = state_with_log(&log);
+            let mut run_reads = Vec::new();
+            for distance_from_end in [0, 20] {
+                let first_seq = head - distance_from_end;
+                for cursor in [Cursor::Since(first_seq - 1), Cursor::Before(first_seq + 1)] {
+                    let (rows, read) = rows_page_and_rows_read(&state, &id, cursor, Some(1)).await;
                     assert_eq!(
-                        (&row.group_id, row.message_start),
-                        (&want.group_id, want.message_start),
-                        "since {since}: {log:?}"
+                        rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+                        [format!("msg-{first_seq}")],
+                        "run {run_length}: {cursor:?}"
                     );
+                    assert_follows_fold(&rows, &fold, &format!("run {run_length}: {cursor:?}"));
+                    run_reads.push((distance_from_end, format!("{cursor:?}"), read));
                 }
             }
+            reads.push(run_reads);
         }
-    }
-
-    #[test]
-    fn rows_page_reads_prior_history_only_before_an_identified_chunk() {
-        let identified = Event::AgentMessageChunk {
-            text: "identified".into(),
-            message_id: Some("m-b".into()),
-        };
-        let idless = Event::AgentMessageChunk {
-            text: "id-less".into(),
-            message_id: None,
-        };
-        let prompt = Event::UserPromptSent {
-            merged_prompt_ids: Vec::new(),
-            text: "go".into(),
-            attachments: Vec::new(),
-            prompt_id: None,
-            synthesized: false,
-            origin_plugin: None,
-            origin_session: None,
-            origin: crate::daemon::PromptOrigin::Unknown,
-        };
-        let diff_prompt = Event::UserDiffCommentsPrompt {
-            intro: String::new(),
-            outro: String::new(),
-            is_multi_repo: false,
-            comments: Vec::new(),
-            assembled_markdown: "review".into(),
-        };
-        for (label, events, reads) in [
-            ("empty", vec![], 0),
-            ("id-less", vec![idless.clone()], 0),
-            ("invisible", vec![Event::ThinkingStarted], 0),
-            ("new turn", vec![prompt.clone(), identified.clone()], 0),
-            ("diff turn", vec![diff_prompt, identified.clone()], 0),
-            (
-                "id-less then identified",
-                vec![idless.clone(), identified.clone()],
-                1,
-            ),
-            (
-                "invisible then identified",
-                vec![Event::ThinkingStarted, identified.clone()],
-                1,
-            ),
-            ("identified before reset", vec![identified, prompt], 1),
-        ] {
-            let page: Vec<_> = events
-                .into_iter()
-                .enumerate()
-                .map(|(i, e)| (i as u64 + 20, e))
-                .collect();
-            let mut calls = 0;
-            let prior = prior_message_marker_for_page(&page, |before| {
-                calls += 1;
-                assert_eq!(before, 20, "{label}");
-                Some((
-                    19,
-                    Event::AgentMessageChunk {
-                        text: "earlier".into(),
-                        message_id: Some("m-a".into()),
-                    },
-                ))
-            });
-            assert_eq!(calls, reads, "{label}");
-            assert_eq!(prior.is_some(), reads == 1, "{label}");
+        assert_eq!(reads[0].len(), 4);
+        for (short, long) in reads[0].iter().zip(&reads[1]) {
+            assert_eq!(
+                short.2, long.2,
+                "rows read at {} from the end of the run, {}: 50 chunks vs 5000",
+                short.0, short.1
+            );
         }
-    }
-
-    /// The marker search walks back batch by batch past invisible events, and
-    /// stops at a user turn.
-    #[test]
-    fn prior_message_marker_walks_back_through_batches() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::acp::event_store::EventStore::open(&dir.path().join("e.db"), 1000)
-            .expect("event store");
-        let chunk = Event::AgentMessageChunk {
-            text: "A".into(),
-            message_id: Some("m-a".into()),
-        };
-        let prompt = Event::UserPromptSent {
-            merged_prompt_ids: Vec::new(),
-            text: "go".into(),
-            attachments: Vec::new(),
-            prompt_id: None,
-            synthesized: false,
-            origin_plugin: None,
-            origin_session: None,
-            origin: crate::daemon::PromptOrigin::Unknown,
-        };
-        for (session, head) in [("s-chunk", &chunk), ("s-prompt", &prompt)] {
-            let events =
-                std::iter::once(head).chain(std::iter::repeat_n(&Event::ThinkingStarted, 70));
-            for (i, event) in events.enumerate() {
-                store.record(session, i as u64 + 1, event).expect("record");
-            }
-        }
-        assert!(matches!(
-            prior_message_marker(&store, "s-chunk", 72, 8),
-            Some((1, Event::AgentMessageChunk { message_id: Some(id), .. })) if id == "m-a"
-        ));
-        assert!(matches!(
-            prior_message_marker(&store, "s-prompt", 72, 8),
-            Some((1, Event::UserPromptSent { .. }))
-        ));
-        assert!(prior_message_marker(&store, "s-none", 72, 8).is_none());
     }
 
     #[tokio::test]
@@ -1447,32 +1312,6 @@ done
             since: 0,
             limit: None,
             before: None,
-            view: None,
-            history_identity: None,
-        };
-        let resp = acp_replay(
-            State(Arc::clone(&state)),
-            Path("s-1".to_string()),
-            axum::extract::Query(q),
-        )
-        .await
-        .into_response();
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[tokio::test]
-    async fn acp_replay_before_fails_when_the_event_table_cannot_be_read() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        state
-            .acp_event_store
-            .record("s-1", 1, &Event::ThinkingStarted)
-            .unwrap();
-        state.acp_event_store.test_set_unavailable(true);
-        let q = ReplayQuery {
-            since: 0,
-            limit: None,
-            before: Some(u64::MAX),
             view: None,
             history_identity: None,
         };

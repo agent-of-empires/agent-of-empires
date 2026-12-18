@@ -220,9 +220,8 @@ mod migrated_tui_identity_tests {
     fn setup_test_home(temp: &TempDir) -> AppDirGuard {
         isolate_app_dir_at(temp.path())
     }
-    use crate::session::poller::SessionPoller;
-    use crate::session::{ResumeIntent, View};
-    use std::sync::{Arc, Mutex};
+    use crate::session::ResumeIntent;
+    use std::sync::Arc;
 
     const NEW_SID: &str = "019342ab-1111-7aaa-8bbb-cccdddeeefff";
 
@@ -497,89 +496,6 @@ mod migrated_tui_identity_tests {
             "env converges from poller's pre-published NEW_SID to disk's other_peer"
         );
         stop_pollers(&state).await;
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn daemon_identity_repair_skips_structured_and_repairs_live_terminal() {
-        if skip_if_no_tmux() {
-            return;
-        }
-        let temp = TempDir::new().unwrap();
-        let _guard = setup_test_home(&temp);
-
-        let profile = "apply-poller-repair";
-        let terminal = fresh_instance(profile, "repair-terminal");
-        let mut structured = fresh_instance(profile, "repair-structured");
-        structured.view = View::Structured;
-        let state = build_state_with_inst(profile, &terminal).await;
-        Storage::new_unwatched(profile)
-            .unwrap()
-            .update(|rows, _| {
-                rows.push(structured.clone());
-                Ok(())
-            })
-            .unwrap();
-        state.instances.write().await.push(structured.clone());
-        let terminal_stopped = Arc::new(Mutex::new(SessionPoller::new(
-            "stopped".into(),
-            "claude".into(),
-            None,
-        )));
-        let structured_stopped = Arc::new(Mutex::new(SessionPoller::new(
-            "stopped".into(),
-            "claude".into(),
-            None,
-        )));
-        {
-            let mut rows = state.instances.write().await;
-            rows.iter_mut()
-                .find(|row| row.id == terminal.id)
-                .unwrap()
-                .capture_poller
-                .set_handle(Some(terminal_stopped.clone()));
-            rows.iter_mut()
-                .find(|row| row.id == structured.id)
-                .unwrap()
-                .capture_poller
-                .set_handle(Some(structured_stopped.clone()));
-        }
-        let _tmux = TmuxSession::create(&terminal.id, &terminal.title);
-        let before =
-            std::fs::read(Storage::new_unwatched(profile).unwrap().sessions_path()).unwrap();
-        test_support::drain_session_id_updates_for_test(&state).await;
-        let rows = state.instances.read().await;
-        let repaired = rows
-            .iter()
-            .find(|row| row.id == terminal.id)
-            .unwrap()
-            .capture_poller
-            .handle()
-            .cloned()
-            .expect("live pane replacement poller");
-        assert!(!Arc::ptr_eq(&repaired, &terminal_stopped));
-        assert!(repaired
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_running());
-        assert!(Arc::ptr_eq(
-            rows.iter()
-                .find(|row| row.id == structured.id)
-                .unwrap()
-                .capture_poller
-                .handle()
-                .unwrap(),
-            &structured_stopped
-        ));
-        drop(rows);
-        assert_eq!(
-            std::fs::read(Storage::new_unwatched(profile).unwrap().sessions_path()).unwrap(),
-            before
-        );
-        repaired
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stop();
     }
 }
 

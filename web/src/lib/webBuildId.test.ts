@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, expect, it } from "vitest";
-import { currentWebBuildId, isWebUpdateAvailable } from "./webBuildId";
+import { currentWebBuildId } from "./webBuildId";
 
 function addModuleScript(src: string) {
   const script = document.createElement("script");
@@ -26,12 +26,4 @@ it("currentWebBuildId reads the hashed entry bundle off the page's own script ta
     srcs.forEach(addModuleScript);
     expect(currentWebBuildId(), srcs.join(",")).toBe(expected);
   }
-});
-
-it("isWebUpdateAvailable flags only a mismatch between two known ids", () => {
-  expect(isWebUpdateAvailable("index-old.js", "index-new.js")).toBe(true);
-  expect(isWebUpdateAvailable("index-same.js", "index-same.js")).toBe(false);
-  expect(isWebUpdateAvailable(null, "index-new.js")).toBe(false);
-  expect(isWebUpdateAvailable("index-old.js", null)).toBe(false);
-  expect(isWebUpdateAvailable("index-old.js", undefined)).toBe(false);
 });

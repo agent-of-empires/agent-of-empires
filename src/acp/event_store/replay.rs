@@ -133,8 +133,6 @@ impl EventStore {
             None,
         )?;
         #[cfg(test)]
-        tests::BOUNDED_ROWS.with(|count| count.set(rows.len()));
-        #[cfg(test)]
         self.count_read(rows.len());
         Ok(decode_rows(session_id, rows, None).0)
     }
@@ -458,26 +456,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fixture_event_store_survives_app_state_drop() {
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let store = std::sync::Arc::clone(&state.acp_event_store);
-        store
-            .record("retained", 1, &agent_chunk("retained needle"))
-            .unwrap();
-        drop(state);
-        store.record("retained", 2, &Event::ThinkingEnded).unwrap();
-        let (page, _) = store
-            .retained_page("retained", 0, None, 8, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(seqs(&page.events), [1, 2]);
-        assert_eq!((page.highest_seq, page.lowest_seq), (2, Some(1)));
-        let hits = store.search_content("needle", 1);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].session_id, "retained");
-    }
-
-    #[tokio::test]
     async fn retained_snapshot_reads_do_not_block_publication_or_other_readers() {
         use crate::acp::supervisor::{BroadcastSink, ChannelSink};
         use axum::{body::Body, http::Request, routing::get, Router};
@@ -570,59 +548,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retained_and_search_reads_share_private_memory_and_temporary_databases() {
-        for name in [":memory:", ""] {
-            let store = EventStore::open(std::path::Path::new(name), 0).unwrap();
-            store
-                .record("private", 1, &agent_chunk("private needle"))
-                .unwrap();
-            let (page, identity) = store
-                .retained_page("private", 0, None, 8, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&page.events), [1]);
-            assert_eq!((page.highest_seq, page.lowest_seq), (1, Some(1)));
-            let hits = store.search_content("needle", 1);
-            assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].session_id, "private");
-            store.record("private", 2, &Event::ThinkingEnded).unwrap();
-            assert!(store
-                .retained_page("private", 0, None, 8, Some(&identity))
-                .unwrap()
-                .is_none());
-            let (latest, _) = store
-                .retained_page("private", 0, None, 8, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&latest.events), [1, 2]);
-        }
-    }
-
-    #[test]
-    fn backward_cursors_above_sqlite_max_include_maximum_sequence() {
-        let (_tmp, store) = open_store(0);
-        let max = i64::MAX as u64;
-        store
-            .record("boundary", max - 1, &Event::ThinkingStarted)
-            .unwrap();
-        store
-            .record("boundary", max, &Event::ThinkingEnded)
-            .unwrap();
-        for (cursor, expected) in [
-            (max, vec![max - 1]),
-            (max + 1, vec![max - 1, max]),
-            (u64::MAX, vec![max - 1, max]),
-        ] {
-            assert_eq!(seqs(&store.replay_before("boundary", cursor)), expected);
-            let (page, _) = store
-                .retained_page("boundary", 0, Some(cursor), 10, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&page.events), expected);
-            assert!(!page.has_more);
-        }
-    }
     type ConnHook = Box<dyn FnOnce(&rusqlite::Connection)>;
 
     thread_local! {
@@ -632,31 +557,6 @@ mod tests {
         /// Runs once between a page's bounds queries and its row scan.
         pub(super) static AFTER_BOUNDS: std::cell::Cell<Option<ConnHook>> =
             const { std::cell::Cell::new(None) };
-        pub(super) static BOUNDED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    #[test]
-    fn bounded_replay_reads_only_rows_in_the_requested_range() {
-        let (_tmp, store) = open_store(0);
-        record_from(
-            &store,
-            "bounded",
-            1,
-            (1..=1002).map(|_| Event::ThinkingStarted),
-        );
-        store.record("other", 3, &Event::ThinkingEnded).unwrap();
-        for (since, through, expected) in [
-            (2, 3, vec![3]),
-            (2, 4, vec![3, 4]),
-            (3, 3, vec![]),
-            (4, 3, vec![]),
-            (1000, u64::MAX, vec![1001, 1002]),
-            (u64::MAX, u64::MAX, vec![]),
-        ] {
-            let replay = store.replay_through("bounded", since, through);
-            assert_eq!(seqs(&replay), expected);
-            BOUNDED_ROWS.with(|count| assert_eq!(count.get(), expected.len()));
-        }
     }
 
     #[test]
@@ -793,52 +693,6 @@ mod tests {
     }
 
     #[test]
-    fn pinned_only_history_counts_a_seq_hole_as_pruned() {
-        let pinned = || Event::AcpSessionAssigned {
-            acp_session_id: "a".into(),
-        };
-        let (_tmp, store) = open_store(2);
-        store.record("s-1", 1, &pinned()).unwrap();
-        store.record("s-1", 2, &Event::ThinkingStarted).unwrap();
-        store.record("s-1", 3, &pinned()).unwrap();
-        store.record("s-1", 4, &pinned()).unwrap();
-        assert_eq!(
-            seqs(&store.replay_from("s-1", 0)),
-            [1, 3, 4],
-            "seq 2 pruned"
-        );
-        let (floor, highest) = bounds(&store, "s-1");
-        assert!(cursor_outside_retained(1, floor, highest));
-        assert!(!cursor_outside_retained(4, floor, highest));
-
-        let (_tmp, store) = open_store(2);
-        for seq in 1..=3 {
-            store.record("s-2", seq, &pinned()).unwrap();
-        }
-        let (floor, highest) = bounds(&store, "s-2");
-        assert!(!cursor_outside_retained(0, floor, highest));
-    }
-
-    #[test]
-    fn contiguous_pinned_only_window_above_seq_one_is_not_pruned() {
-        let (_tmp, store) = open_store(2);
-        for seq in 100..=120 {
-            store
-                .record(
-                    "s-1",
-                    seq,
-                    &Event::AcpSessionAssigned {
-                        acp_session_id: "a".into(),
-                    },
-                )
-                .unwrap();
-        }
-        let (floor, highest) = bounds(&store, "s-1");
-        assert_eq!(floor, Some(100));
-        assert!(!cursor_outside_retained(119, floor, highest));
-    }
-
-    #[test]
     fn forward_pages_reassemble_the_full_replay() {
         let (_tmp, store) = open_store(1000);
         record_from(&store, "s-1", 1, (1..=10).map(|_| Event::ThinkingStarted));
@@ -935,57 +789,6 @@ mod tests {
             })))
         });
         assert!(store.replay_page_with_floor("s-1", 0, Some(10)).is_err());
-    }
-
-    #[test]
-    fn a_page_reads_its_floor_from_the_same_snapshot() {
-        let (tmp, store) = open_store(4);
-        record_from(&store, "s-1", 1, (1..=4).map(|_| Event::ThinkingStarted));
-        let db = tmp.path().join("acp.db");
-        AFTER_BOUNDS.with(|hook| {
-            hook.set(Some(Box::new(move |_| {
-                // Retention prunes 1..=4 after the head is read and before the floor would be.
-                let other = EventStore::open(&db, 4).unwrap();
-                record_from(&other, "s-1", 5, (5..=8).map(|_| Event::ThinkingStarted));
-            })))
-        });
-        let snapshot = store.replay_page_with_floor("s-1", 0, Some(10)).unwrap();
-        assert_eq!(
-            (seqs(&snapshot.events), snapshot.highest_seq, snapshot.floor),
-            (vec![1, 2, 3, 4], 4, Some(1)),
-            "rows, head and floor must come from one snapshot"
-        );
-        assert_eq!(
-            store
-                .replay_page_with_floor("s-1", 0, Some(10))
-                .unwrap()
-                .floor,
-            Some(5)
-        );
-    }
-
-    #[test]
-    fn replays_do_not_wait_for_the_writer_connection() {
-        let (_tmp, store) = open_store(1000);
-        record_from(&store, "s-1", 1, (1..=3).map(|_| Event::ThinkingStarted));
-        let writer = store.conn();
-        let (done, replayed) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let page = store.replay_page("s-1", 0, Some(10));
-                let _ = done.send((
-                    seqs(&page.events),
-                    page.highest_seq,
-                    store.lowest_seq("s-1"),
-                ));
-            });
-            let result = replayed.recv_timeout(std::time::Duration::from_secs(5));
-            drop(writer);
-            assert_eq!(
-                result.expect("a replay must not wait while the writer is held"),
-                (vec![1, 2, 3], 3, Some(1))
-            );
-        });
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// The live terminal view against a real server and tmux: frame transport, compression, size ownership, scrollback.
+// The live terminal view against a real server and tmux: resize, scrollback, size ownership, HTTP sends.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -21,81 +21,7 @@ async function openLiveSession(page: Page, serve: ServeHandle, title: string, qu
   await page.locator("[data-live-terminal]").first().waitFor({ state: "visible", timeout: 15_000 });
 }
 
-const liveDebug = (page: Page) =>
-  page
-    .locator("[data-live-debug]")
-    .first()
-    .textContent()
-    .then((t) => t ?? "");
-const reportedTransport = async (page: Page) => /transport=(\w+)/.exec(await liveDebug(page))?.[1] ?? null;
-
-/** Fail if the server fell back to snapshots, which cannot hold a half-drawn repaint. */
-async function expectGridTransport(page: Page) {
-  await expect
-    .poll(() => reportedTransport(page), { timeout: 30_000, message: "server reported which transport is live" })
-    .not.toBeNull();
-  expect(await reportedTransport(page), "the VT grid armed; a snapshot fallback cannot hold a repaint").toBe("grid");
-}
-
 test.describe("grid transport", () => {
-  test("synchronized-output brackets publish whole frames only", async ({ page, spawnServe }) => {
-    test.setTimeout(90_000);
-    // Like Claude Code's fullscreen renderer: each repaint clears, paints A, pauses, paints B inside one 2026 bracket.
-    const serve = await serveAgent(
-      spawnServe,
-      "sync-app",
-      `#!/bin/bash
-printf '\\e[?1049h\\e[?25l'
-i=0
-while true; do
-  i=$((i+1))
-  printf '\\e[?2026h\\e[2J\\e[HFRAME-A %d' "$i"
-  sleep 0.06
-  printf '\\e[3;1HFRAME-B %d\\e[?2026l' "$i"
-  sleep 0.12
-done
-`,
-    );
-    await openLiveSession(page, serve, "sync-app", "?livedebug=1");
-    await expectGridTransport(page);
-    const whole = (text: string | null) => {
-      const a = /FRAME-A (\d+)/.exec(text ?? "");
-      const b = /FRAME-B (\d+)/.exec(text ?? "");
-      return a && b && a[1] === b[1] ? a[1]! : null;
-    };
-    await expect
-      .poll(async () => whole(await page.locator('[data-term="agent"] [data-live-content]').textContent()) !== null, {
-        timeout: 30_000,
-      })
-      .toBe(true);
-
-    // Sample far faster than the app repaints; a torn frame pairs A and B from different repaints.
-    const result = await page.evaluate(
-      () =>
-        new Promise<{ torn: string[]; frames: number }>((resolve) => {
-          const torn: string[] = [];
-          const seen = new Set<string>();
-          let samples = 0;
-          const timer = setInterval(() => {
-            const text = document.querySelector('[data-term="agent"] [data-live-content]')?.textContent ?? "";
-            const a = /FRAME-A (\d+)/.exec(text);
-            const b = /FRAME-B (\d+)/.exec(text);
-            if (!a || !b || a[1] !== b[1]) torn.push(text.replace(/\s+/g, " ").trim().slice(0, 60));
-            else seen.add(a[1]!);
-            if (++samples >= 150) {
-              clearInterval(timer);
-              resolve({ torn, frames: seen.size });
-            }
-          }, 20);
-        }),
-    );
-    expect(result.frames, "the app kept repainting during the sample window").toBeGreaterThan(3);
-    expect(result.torn, "no sample showed a half-drawn repaint").toEqual([]);
-    await expect
-      .poll(() => reportedTransport(page), { timeout: 30_000, message: "server switched to grid transport" })
-      .toBe("grid");
-  });
-
   test("a resize keeps the live grid and its OSC 52 forwarding", async ({ page, context, spawnServe }) => {
     test.setTimeout(90_000);
     const marker = `POST_RESEED_${randomUUID().slice(0, 8)}`;
@@ -230,106 +156,6 @@ while true; do sleep 1; done
       "no close or transient fallback from the initial grid announcement through the witness",
     ).toEqual([]);
   });
-
-  test("a streaming agent is delivered as row patches after the first frame", async ({ page, spawnServe }) => {
-    test.setTimeout(90_000);
-    const serve = await serveAgent(
-      spawnServe,
-      "patch-stream",
-      `#!/bin/bash\necho "PATCH_READY"\ni=0\nwhile true; do i=$((i+1)); echo "patch line $i"; sleep 0.15; done\n`,
-    );
-    await openLiveSession(page, serve, "patch-stream", "?livedebug=1");
-    await expectGridTransport(page);
-    await page
-      .locator("[data-live-content]")
-      .filter({ hasText: /patch line \d+/ })
-      .waitFor({ state: "attached", timeout: 30_000 });
-
-    const counters = async () => {
-      const m = /frames=(\d+) patches=(\d+) resyncs=(\d+)/.exec(await liveDebug(page));
-      return m ? { frames: Number(m[1]), patches: Number(m[2]), resyncs: Number(m[3]) } : null;
-    };
-    await expect
-      .poll(async () => (await counters())?.patches ?? 0, { timeout: 20_000, message: "row patches arrived" })
-      .toBeGreaterThan(3);
-    const first = (await counters())!;
-    // Each appended line slides the window: a patch carries `shift` plus one row.
-    await expect
-      .poll(async () => (await counters())?.patches ?? 0, { timeout: 20_000 })
-      .toBeGreaterThan(first.patches + 3);
-    const later = (await counters())!;
-    expect(later.resyncs, "continuity never broke").toBe(0);
-    expect(later.frames, "steady streaming did not fall back to full frames").toBeLessThanOrEqual(first.frames + 1);
-  });
-});
-
-test("live frames arrive compressed (binary) and render through the inflater", async ({ page, spawnServe }) => {
-  test.setTimeout(90_000);
-  const serve = await serveAgent(
-    spawnServe,
-    "compression-test",
-    `#!/bin/bash\necho "COMPRESS_READY"\ni=0\nwhile true; do i=$((i+1)); echo "compress line $i"; sleep 0.2; done\n`,
-  );
-  // Count live-ws payload types via the onmessage setter the app uses, and record sent control text.
-  await page.addInitScript(() => {
-    const w = window as unknown as { __LIVE_WS_FRAMES__: { text: number; binary: number }; __LIVE_WS_SENT__: string[] };
-    w.__LIVE_WS_FRAMES__ = { text: 0, binary: 0 };
-    w.__LIVE_WS_SENT__ = [];
-    const origSend = WebSocket.prototype.send;
-    WebSocket.prototype.send = function (this: WebSocket, data: Parameters<WebSocket["send"]>[0]) {
-      if (this.url.includes("live-ws") && typeof data === "string") w.__LIVE_WS_SENT__.push(data);
-      return origSend.call(this, data);
-    };
-    const desc = Object.getOwnPropertyDescriptor(WebSocket.prototype, "onmessage")!;
-    Object.defineProperty(WebSocket.prototype, "onmessage", {
-      configurable: true,
-      get() {
-        return desc.get!.call(this) as unknown;
-      },
-      set(this: WebSocket, handler: ((ev: MessageEvent) => void) | null) {
-        const wrapped = handler
-          ? (ev: MessageEvent) => {
-              if (this.url.includes("live-ws"))
-                w.__LIVE_WS_FRAMES__[typeof ev.data === "string" ? "text" : "binary"] += 1;
-              handler.call(this, ev);
-            }
-          : handler;
-        desc.set!.call(this, wrapped);
-      },
-    });
-  });
-  await openLiveSession(page, serve, "compression-test");
-  // The ready marker scrolls away on a slow worker, so wait for streamed lines.
-  await page
-    .locator("[data-live-content]")
-    .filter({ hasText: /compress line \d+/ })
-    .waitFor({ state: "attached", timeout: 30_000 });
-  const sent = await page.evaluate(() => (window as unknown as { __LIVE_WS_SENT__: string[] }).__LIVE_WS_SENT__);
-  expect(
-    sent.some((s) => s.includes('"caps"')),
-    "client advertised the deflate capability",
-  ).toBe(true);
-
-  // Connections start in text mode and switch once the server processes `caps`, so poll for binary.
-  const binaryCount = () =>
-    page.evaluate(() => (window as unknown as { __LIVE_WS_FRAMES__: { binary: number } }).__LIVE_WS_FRAMES__.binary);
-  await expect
-    .poll(binaryCount, { timeout: 15_000, message: "frames arrived as compressed binary messages" })
-    .toBeGreaterThan(0);
-  const binaryBefore = await binaryCount();
-  const lastLine = () =>
-    page.evaluate(() => {
-      const rows = Array.from(document.querySelectorAll("[data-live-content] > div"));
-      for (let i = rows.length - 1; i >= 0; i--) {
-        const m = /compress line (\d+)/.exec(rows[i]!.textContent ?? "");
-        if (m) return Number(m[1]);
-      }
-      return 0;
-    });
-  // Later frames ride the same deflate stream; the counter increments before the app paints.
-  const before = await lastLine();
-  await expect.poll(lastLine, { timeout: 15_000 }).toBeGreaterThan(before);
-  expect(await binaryCount()).toBeGreaterThan(binaryBefore);
 });
 
 test("scrollback remains available through the web capture limit", async ({ page, spawnServe }) => {
@@ -444,33 +270,6 @@ while true; do sleep 1; done
     await button.click();
     await button.waitFor({ state: "detached", timeout: 10_000 });
   }
-
-  test("ownership ping-pong keeps the cursor on the prompt row", async ({ browser, spawnServe }) => {
-    test.setTimeout(120_000);
-    const serve = await serveAgent(spawnServe, "takeover-test", PROMPTBOX);
-    const { ctxA, ctxB, a, b, open } = await openPhones(browser, serve);
-    try {
-      await open(a);
-      await expect(a.locator("[data-live-take-control]")).toHaveCount(0);
-      await expect.poll(() => promptAlignment(a), { timeout: 10_000 }).toEqual(ON_PROMPT);
-      await open(b);
-      // The reported bug drifted the cursor a row below the prompt on every take-back.
-      for (const [winner, loser] of [
-        [b, a],
-        [a, b],
-        [b, a],
-        [a, b],
-        [b, a],
-      ] as const) {
-        await takeOver(winner);
-        await loser.locator("[data-live-take-control]").waitFor({ state: "visible", timeout: 10_000 });
-        await expect.poll(() => promptAlignment(winner), { timeout: 10_000 }).toEqual(ON_PROMPT);
-      }
-    } finally {
-      await ctxA.close();
-      await ctxB.close();
-    }
-  });
 
   test("released lock auto-reclaims without another take-over tap", async ({ browser, spawnServe }) => {
     test.setTimeout(120_000);

@@ -1,13 +1,43 @@
 import { useLayoutEffect, useRef } from "react";
 import type { PluginPage } from "../../lib/api";
-import { usePluginPages } from "../../lib/pluginUiContext";
-import { inSidebar, pluginPagePath } from "../../lib/pluginPages";
+import { countText } from "../../lib/countText";
+import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
+import { inSidebar, listedPluginPages, pageCount, pageName, pluginPagePath } from "../../lib/pluginPages";
 import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
 import { requestNavigate } from "../../lib/sessionRoute";
+import { CornerCount } from "../CornerCount";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
+import { COUNT_PILL } from "../sidebar/styles";
 
 /** Idle color for a sidebar action row. The open page replaces it with the session row's active fill. */
 export const sidebarRowIdleClass = "text-text-secondary hover:bg-surface-800 hover:text-text-primary";
+
+/** The page's icon with its count on the corner, where a control shows no title. */
+function PageIconCount({ page }: { page: PluginPage }) {
+  const count = pageCount(usePluginUiEntries(), page);
+  return (
+    <span className="relative">
+      <PluginIdentityIcon icon={page.icon} />
+      {/* Within a 32px button's edge, where TopBarPluginStrip clips. */}
+      <CornerCount count={count?.count ?? 0} testId="plugin-page-count" right="-right-2" />
+    </span>
+  );
+}
+
+/** The page's count as an accent pill at the end of a row. Decorative: the row's name carries it. */
+export function PageRowCount({ page }: { page: PluginPage }) {
+  const count = pageCount(usePluginUiEntries(), page);
+  if (!count) return null;
+  return (
+    <span
+      aria-hidden="true"
+      data-testid="plugin-page-count"
+      className={`ml-auto ${COUNT_PILL} font-mono bg-brand-600 text-text-on-brand`}
+    >
+      {countText(count.count)}
+    </span>
+  );
+}
 
 type HandoffTarget = "header" | "sidebar";
 
@@ -46,6 +76,7 @@ export function PluginPageButton({
   onFocusMissed?: (el: HTMLButtonElement) => void;
 }) {
   const path = pluginPagePath(page);
+  const name = pageName(usePluginUiEntries(), page);
   const sidebarPage = inSidebar(page);
   const ref = useRef<HTMLButtonElement | null>(null);
   // Showing the sidebar removes this button in the same commit the row is there to take focus.
@@ -73,11 +104,11 @@ export function PluginPageButton({
           ? "text-text-primary bg-surface-700/60"
           : "text-text-muted hover:text-text-secondary hover:bg-surface-700/50"
       }`}
-      aria-label={page.title}
+      aria-label={name}
       aria-current={current ? "page" : undefined}
-      title={page.title}
+      title={name}
     >
-      <PluginIdentityIcon icon={page.icon} />
+      <PageIconCount page={page} />
     </button>
   );
 }
@@ -96,6 +127,7 @@ function SidebarPageRow({
   visible: boolean;
 }) {
   const path = pluginPagePath(page);
+  const name = pageName(usePluginUiEntries(), page);
   const ref = useRef<HTMLButtonElement | null>(null);
   // Hiding the sidebar remounts this row. Blur before arming: the row would still hold focus, and takeHandoff
   // leaves a control that holds it. The header button takes the handoff in its layout effect, after this cleanup.
@@ -119,12 +151,13 @@ function SidebarPageRow({
       type="button"
       onClick={() => requestNavigate(path)}
       className={`${rowClass} ${current ? sessionRowChromeClass(true, false) : sidebarRowIdleClass} ${compact ? "justify-center" : ""}`}
-      aria-label={compact ? page.title : undefined}
+      aria-label={compact || name !== page.title ? name : undefined}
       aria-current={current ? "page" : undefined}
-      title={compact ? page.title : undefined}
+      title={compact || name !== page.title ? name : undefined}
     >
-      <PluginIdentityIcon icon={page.icon} />
+      {compact ? <PageIconCount page={page} /> : <PluginIdentityIcon icon={page.icon} />}
       {!compact && <span className="truncate">{page.title}</span>}
+      {!compact && <PageRowCount page={page} />}
     </button>
   );
 }
@@ -140,10 +173,10 @@ export function PluginPageSidebarRows({
   /** False while the sidebar column is collapsed. The key changes, so a focused row remounts and hands focus to its header button. */
   visible?: boolean;
 }) {
-  const pages = usePluginPages()?.filter(inSidebar);
+  const pages = listedPluginPages(usePluginPages()).filter(inSidebar);
   const pathname = window.location.pathname;
 
-  if (!pages?.length) return null;
+  if (!pages.length) return null;
   return pages.map((page) => {
     const path = pluginPagePath(page);
     return (
@@ -160,33 +193,38 @@ export function PluginPageSidebarRows({
   });
 }
 
+function DrawerPageRow({ page }: { page: PluginPage }) {
+  const path = pluginPagePath(page);
+  const current = window.location.pathname === path;
+  const name = pageName(usePluginUiEntries(), page);
+  return (
+    <button
+      type="button"
+      // Navigating closes the drawer (App's navigate listener).
+      onClick={() => requestNavigate(path)}
+      className={`w-full h-11 px-2 flex items-center gap-3 rounded-xl text-[15px] cursor-pointer active:bg-surface-800 transition-colors ${
+        current ? sessionRowChromeClass(true, false) : "text-text-secondary"
+      }`}
+      aria-label={name !== page.title ? name : undefined}
+      aria-current={current ? "page" : undefined}
+    >
+      <PluginIdentityIcon icon={page.icon} className="size-[18px]" />
+      <span className="truncate">{page.title}</span>
+      <PageRowCount page={page} />
+    </button>
+  );
+}
+
 /** A phone's drawer lists every plugin page above its footer controls. */
 export function PluginPageDrawerRows() {
-  const pages = usePluginPages();
-  const pathname = window.location.pathname;
+  const pages = listedPluginPages(usePluginPages());
 
-  if (!pages?.length) return null;
+  if (!pages.length) return null;
   return (
     <nav aria-label="Plugin pages" className="flex w-full flex-col">
-      {pages.map((page) => {
-        const path = pluginPagePath(page);
-        const current = pathname === path;
-        return (
-          <button
-            key={path}
-            type="button"
-            // Navigating closes the drawer (App's navigate listener).
-            onClick={() => requestNavigate(path)}
-            className={`w-full h-11 px-2 flex items-center gap-3 rounded-xl text-[15px] cursor-pointer active:bg-surface-800 transition-colors ${
-              current ? sessionRowChromeClass(true, false) : "text-text-secondary"
-            }`}
-            aria-current={current ? "page" : undefined}
-          >
-            <PluginIdentityIcon icon={page.icon} className="size-[18px]" />
-            <span className="truncate">{page.title}</span>
-          </button>
-        );
-      })}
+      {pages.map((page) => (
+        <DrawerPageRow key={pluginPagePath(page)} page={page} />
+      ))}
     </nav>
   );
 }

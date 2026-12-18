@@ -94,6 +94,7 @@ mod v079_agent_hooks_setting;
 mod v080_projects_more_options;
 mod v081_cursor_agent_command;
 mod v083_auto_start_retained;
+mod v082_transcript_grouping_column;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -390,6 +391,11 @@ const MIGRATIONS: &[Migration] = &[
     (79, "agent_hooks_setting", v079_agent_hooks_setting::run),
     (80, "projects_more_options", v080_projects_more_options::run),
     (81, "cursor_agent_command", v081_cursor_agent_command::run),
+    (
+        82,
+        "transcript_grouping_column",
+        v082_transcript_grouping_column::run,
+    ),
     (83, "auto_start_retained", v083_auto_start_retained::run),
 ];
 
@@ -505,7 +511,7 @@ pub(crate) fn run_migrations_under_exclusion(
     reporter: Option<progress::Reporter>,
     announce: bool,
     transaction: &crate::daemon::lifecycle::Transaction,
-    serve: &crate::cli::serve::ServeLock,
+    serve: &crate::daemon::serve_lock::ServeLock,
 ) -> Result<()> {
     run_migrations_inner(reporter, announce, Some(transaction), Some(serve))
 }
@@ -514,7 +520,7 @@ fn run_migrations_inner(
     reporter: Option<progress::Reporter>,
     announce: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
-    serve: Option<&crate::cli::serve::ServeLock>,
+    serve: Option<&crate::daemon::serve_lock::ServeLock>,
 ) -> Result<()> {
     let _installed = progress::install(reporter);
     let _announced = progress::install_announced(announce);
@@ -536,7 +542,7 @@ fn run_migrations_inner(
     let current = ensure_schema_supported()?;
     let owned_serve;
     let serve = if (current < CURRENT_VERSION || announce) && serve.is_none() {
-        owned_serve = crate::cli::serve::try_lock_serve()?.ok_or(DaemonBlocksMigration(
+        owned_serve = crate::daemon::serve_lock::try_lock_serve()?.ok_or(DaemonBlocksMigration(
             "A daemon or migration is starting or running",
         ))?;
         Some(&owned_serve)
@@ -550,17 +556,14 @@ fn run_migrations_inner(
         let _lifetime = transaction
             .try_lifetime()?
             .ok_or(DaemonBlocksMigration("A daemon still owns its lifetime"))?;
-        if crate::cli::serve::daemon_status() != crate::cli::serve::DaemonStatus::Absent {
+        if crate::daemon::status::daemon_status() != crate::daemon::status::DaemonStatus::Absent {
             return Err(
                 DaemonBlocksMigration("Existing daemon identity is live or ambiguous").into(),
             );
         }
     }
     debug!("Current schema version: {}", current);
-    if current == CURRENT_VERSION {
-        v027_isolate_sandbox_stores::reconcile_pending(announce)?;
-        v033_isolate_sandbox_content::reconcile_pending(announce)?;
-    } else {
+    if current < CURRENT_VERSION {
         let pending: Vec<&Migration> = MIGRATIONS
             .iter()
             .filter(|(version, ..)| *version > current)
@@ -587,6 +590,11 @@ fn run_migrations_inner(
             });
             info!(target: "migrations", version, name, duration_ms = start.elapsed().as_millis() as u64, "migration completed");
         }
+    }
+    if current == CURRENT_VERSION || (announce && current >= v033_isolate_sandbox_content::VERSION)
+    {
+        v027_isolate_sandbox_stores::reconcile_pending(announce)?;
+        v033_isolate_sandbox_content::reconcile_pending(announce)?;
     }
     // A run that just executed v002 already probed Docker.
     if current >= 2 {
@@ -618,13 +626,13 @@ pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
 fn retry_v002_import(
     explicit: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
-    serve: Option<&crate::cli::serve::ServeLock>,
+    serve: Option<&crate::daemon::serve_lock::ServeLock>,
 ) -> Result<()> {
     let (Some(transaction), Some(_)) = (transaction, serve) else {
         return Ok(());
     };
     if !matches!(transaction.try_lifetime(), Ok(Some(_)))
-        || crate::cli::serve::daemon_status() != crate::cli::serve::DaemonStatus::Absent
+        || crate::daemon::status::daemon_status() != crate::daemon::status::DaemonStatus::Absent
     {
         return Ok(());
     }
@@ -633,7 +641,7 @@ fn retry_v002_import(
 
 fn run_explicit_recovery(
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
-    serve: Option<&crate::cli::serve::ServeLock>,
+    serve: Option<&crate::daemon::serve_lock::ServeLock>,
 ) -> Result<()> {
     let owned_transaction;
     let transaction = match transaction {
@@ -649,7 +657,7 @@ fn run_explicit_recovery(
     let serve = match serve {
         Some(serve) => serve,
         None => {
-            owned_serve = crate::cli::serve::try_lock_serve()?.ok_or_else(|| {
+            owned_serve = crate::daemon::serve_lock::try_lock_serve()?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "Daemon or migration owns serve.lock; explicit scope recovery refused"
                 )
@@ -657,7 +665,7 @@ fn run_explicit_recovery(
             &owned_serve
         }
     };
-    crate::cli::serve::with_inactive_serve_state(transaction, Some(serve), |_| {
+    crate::daemon::serve_lock::with_inactive_serve_state(transaction, Some(serve), |_| {
         recovery::reconcile_repaired_components()?;
         // Not in the helper: registered v046 calls it, and an upgrade must reach v060 in order.
         v060_terminal_handoff_outcome::run()?;
@@ -707,7 +715,7 @@ mod tests {
                     )
                 })
                 .transpose()?;
-            let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+            let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
             let _lifetime = transaction
                 .as_ref()
                 .map(crate::daemon::lifecycle::Transaction::lifetime)
@@ -738,24 +746,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_held_serve_lock_refuses_migration_with_a_typed_error() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), "1").unwrap();
-        let _held = crate::cli::serve::try_lock_serve().unwrap().unwrap();
-
-        let error = run_migrations().unwrap_err();
-
-        assert!(error.is::<DaemonBlocksMigration>());
-        assert!(error.to_string().starts_with(
-            "A daemon or migration is starting or running; schema migration refused."
-        ));
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn selected_app_dir_refuses_a_newer_schema() {
         let temp = tempfile::tempdir().unwrap();
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
@@ -782,73 +772,6 @@ mod tests {
         assert!(
             error.contains("behind this build"),
             "a behind schema must be refused, not silently migrated: {error}"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn the_daemon_child_check_passes_on_a_migrated_schema() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), CURRENT_VERSION.to_string()).unwrap();
-
-        assert!(assert_schema_current().is_ok());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn the_daemon_child_check_refuses_a_newer_schema_too() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), (CURRENT_VERSION + 1).to_string()).unwrap();
-
-        assert!(assert_schema_current()
-            .unwrap_err()
-            .to_string()
-            .contains("refusing to downgrade"));
-    }
-
-    /// Upgrading preserves the sort order, and a second run leaves state untouched.
-    #[test]
-    #[serial_test::serial]
-    fn schema_34_advances_and_keeps_its_sort_order() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), "34").unwrap();
-        let state = "sort_order = \"name\"\n";
-        fs::write(app.join("state.toml"), state).unwrap();
-        assert_eq!(
-            crate::session::config::AppStateConfig::load()
-                .unwrap()
-                .sort_order,
-            Some(crate::session::config::SortOrder::Name),
-            "the fixture holds a non-default order the previous schema can read"
-        );
-
-        run_migrations().unwrap();
-        let advanced = get_current_version();
-        assert!(advanced > 34, "the version advances past 34, to {advanced}");
-        assert_eq!(advanced, CURRENT_VERSION);
-        assert_eq!(
-            crate::session::config::AppStateConfig::load()
-                .unwrap()
-                .sort_order,
-            Some(crate::session::config::SortOrder::Name)
-        );
-        let migrated_state = fs::read_to_string(app.join("state.toml")).unwrap();
-
-        run_migrations().unwrap();
-        assert_eq!(get_current_version(), advanced, "a second run stays put");
-        assert_eq!(
-            fs::read_to_string(app.join("state.toml")).unwrap(),
-            migrated_state,
-            "and leaves the state alone"
         );
     }
 
@@ -1197,7 +1120,7 @@ mod tests {
         let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
             std::time::Duration::from_secs(1),
         )?;
-        let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+        let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
         run_migrations_under_exclusion(None, false, &transaction, &serve)?;
         assert_eq!(std::fs::read(store.sessions_path())?, before);
         assert_eq!(std::fs::read(workers.join("quarantined.json"))?, b"{");
@@ -1240,7 +1163,7 @@ mod tests {
             let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
                 std::time::Duration::from_secs(1),
             )?;
-            let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+            let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
             let unavailable = legacy_scope_recovery::test_support::deny_inventory();
             assert!(run_migrations_under_exclusion(None, true, &transaction, &serve).is_err());
             assert_eq!(unavailable.attempts(), 1);

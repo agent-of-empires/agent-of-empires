@@ -20,7 +20,7 @@ Every plugin declares identity, what it contributes, and, with a worker, how to 
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 46
+api_version = 53
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 
@@ -40,6 +40,8 @@ default = true
 slot = "pane"
 id = "my_plugin_pane"
 ```
+
+A dashboard page can follow a setting like `enabled`: set `visible_when` on its `[[ui]]` entry. See [Pages](../plugin-api.md#pages).
 
 Pick an `id` outside the reserved `aoe.*` and `agent-of-empires.*` namespaces, set `api_version` to the schema version you target, and set `aoe_version` to the host range you have tested.
 

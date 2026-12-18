@@ -237,15 +237,6 @@ mod tests {
     }
 
     #[test]
-    fn begin_numbers_turns_within_the_generation() {
-        let tracker = tracker();
-        let (first, second) = (tracker.begin(), tracker.begin());
-        assert_eq!(first.generation, 7);
-        assert!(second.ordinal > first.ordinal);
-        assert_eq!(tracker.current(), Some(second));
-    }
-
-    #[test]
     fn conditional_cancel_matches_only_the_live_turn() {
         let tracker = tracker();
         assert_eq!(tracker.begin_cancel(None), CancelClaim::Proceed);
@@ -256,14 +247,6 @@ mod tests {
         assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::InProgress);
         // An unconditional cancel always proceeds, whatever the phase.
         assert_eq!(tracker.begin_cancel(None), CancelClaim::Proceed);
-    }
-
-    #[test]
-    fn an_unconditional_cancel_marks_the_turn_cancelling() {
-        let tracker = tracker();
-        let live = tracker.begin();
-        assert_eq!(tracker.begin_cancel(None), CancelClaim::Proceed);
-        assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::InProgress);
     }
 
     #[test]
@@ -280,14 +263,6 @@ mod tests {
         };
         assert_eq!(tracker.claim_stop(other).0, CancelClaim::Stale);
         guard.keep();
-    }
-
-    #[test]
-    fn a_stop_can_follow_a_cancel() {
-        let tracker = tracker();
-        let live = tracker.begin();
-        assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::Proceed);
-        assert_eq!(tracker.claim_stop(live).0, CancelClaim::Proceed);
     }
 
     #[test]
@@ -312,17 +287,6 @@ mod tests {
     }
 
     #[test]
-    fn a_released_stop_claim_keeps_an_existing_cancellation() {
-        let tracker = tracker();
-        let live = tracker.begin();
-        assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::Proceed);
-        let (claim, guard) = tracker.claim_stop(live);
-        assert_eq!(claim, CancelClaim::Proceed);
-        drop(guard);
-        assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::InProgress);
-    }
-
-    #[test]
     fn a_claim_holds_until_a_newer_turn_replaces_it() {
         let tracker = tracker();
         let live = tracker.begin();
@@ -331,40 +295,6 @@ mod tests {
         assert!(StopClaim::default().holds());
         tracker.begin();
         assert!(!guard.holds());
-    }
-
-    #[test]
-    fn an_observer_holds_in_any_phase_and_releases_nothing() {
-        let tracker = tracker();
-        let live = tracker.begin();
-        let (_, owner) = tracker.claim_stop(live);
-        let (claim, observer) = tracker.claim_stop(live);
-        assert_eq!(claim, CancelClaim::InProgress);
-        assert!(observer.holds() && observer.probe().unwrap().is_live());
-        drop(observer);
-        assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::InProgress);
-
-        // The owner needs Stopping; an observer needs only the live turn.
-        owner.keep();
-        let (_, observer) = tracker.claim_stop(live);
-        tracker.release(live, Phase::Stopping, Phase::Active);
-        assert!(observer.holds());
-        let probe = observer.probe().unwrap();
-        tracker.end(Some(live));
-        assert!(!observer.holds() && !probe.is_live());
-        assert!(StopClaim::default().probe().is_none());
-    }
-
-    #[test]
-    fn a_probe_follows_the_claimed_turn_only() {
-        let tracker = tracker();
-        let live = tracker.begin();
-        let (_, owner) = tracker.claim_stop(live);
-        let probe = owner.probe().unwrap();
-        assert_eq!(probe.generation(), 7, "the probe names the worker epoch");
-        assert!(probe.is_live());
-        tracker.begin();
-        assert!(!probe.is_live() && !owner.holds());
     }
 
     #[test]

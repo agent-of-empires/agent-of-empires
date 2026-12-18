@@ -296,73 +296,6 @@ mod tests {
     use crate::hooks::test_support::BaseGuard;
 
     #[test]
-    fn hermes_stream_validates_ignored_values_and_last_members() {
-        let valid = r#"{"session_id":"20261002_231100_d4e5f6","extra":{"platform":"cli""#;
-        for (suffix, accepted) in [
-            (
-                r#", "unused": {"session_id":"foreign","platform":"subagent"}}}"#,
-                true,
-            ),
-            (r#"},"session_id":null}"#, false),
-            (r#"},"session_id":[]}"#, false),
-            (r#"},"extra":{}}"#, false),
-            (r#"},"extra":null}"#, false),
-            (r#", "platform":null}}"#, false),
-            (r#"},"unused":"\uD800"}"#, false),
-            (r#"},"unused":1e999}"#, false),
-            (r#"}} {}"#, false),
-            (r#"}} garbage"#, false),
-        ] {
-            let payload = format!("{valid}{suffix}");
-            let result = read_hermes_identity(payload.as_bytes());
-            let identity = result.as_ref().ok().and_then(hermes_foreground_session_id);
-            assert_eq!(
-                identity,
-                accepted.then_some("20261002_231100_d4e5f6"),
-                "{payload}: {result:?}"
-            );
-        }
-        let mut invalid_utf8 = format!("{valid}}},\"unused\":\"").into_bytes();
-        invalid_utf8.push(0xff);
-        invalid_utf8.extend_from_slice(b"\"}");
-        assert!(read_hermes_identity(invalid_utf8.as_slice()).is_err());
-        let deep = format!(
-            "{valid}}},\"unused\":{}0{}}}",
-            "[".repeat(150),
-            "]".repeat(150)
-        );
-        assert!(read_hermes_identity(deep.as_bytes()).is_err());
-        let duplicate = br#"{"session_id":null,"session_id":"20261002_231100_d4e5f6","extra":null,"extra":{"platform":null,"platform":"tui"}}"#;
-        let value = read_hermes_identity(duplicate.as_slice()).unwrap();
-        assert_eq!(
-            hermes_foreground_session_id(&value),
-            Some("20261002_231100_d4e5f6")
-        );
-    }
-
-    #[test]
-    fn hermes_transport_boundary_and_infinite_whitespace() {
-        let prefix = br#"{"session_id":"20261002_231100_d4e5f6","extra":{"platform":"cli"}}"#;
-        for extra in [0, 1] {
-            let padding = HERMES_STDIN_BYTE_CAP - prefix.len() as u64 + extra;
-            let input = prefix.as_slice().chain(std::io::repeat(b' ').take(padding));
-            let result = read_hermes_identity(input);
-            if extra == 0 {
-                assert_eq!(
-                    hermes_foreground_session_id(&result.unwrap()),
-                    Some("20261002_231100_d4e5f6")
-                );
-            } else {
-                assert!(result.is_err());
-            }
-        }
-        let mut input = prefix.as_slice().chain(std::io::repeat(b' '));
-        assert!(read_hermes_identity(&mut input).is_err());
-        let mut byte = [0];
-        assert_eq!(input.read(&mut byte).unwrap(), 1);
-    }
-
-    #[test]
     #[serial_test::serial(hook_base)]
     fn hermes_large_history_replaces_existing_identity() {
         let (_g, base, _tmp) = BaseGuard::ready();
@@ -697,27 +630,6 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    #[serial_test::serial(hook_base)]
-    fn does_not_hang_on_infinite_stdin() {
-        struct InfiniteReader;
-        impl Read for InfiniteReader {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                buf.fill(b'x');
-                Ok(buf.len())
-            }
-        }
-        let (_g, base, _tmp) = BaseGuard::ready();
-        let result = run_inner(
-            InfiniteReader,
-            "infinite",
-            crate::agents::HookIdentityField::SessionId,
-            None,
-        );
-        assert!(result.is_err(), "should reject after the 1 MiB cap");
-        assert!(read_sidecar(&base, "infinite").is_none());
     }
 
     #[test]

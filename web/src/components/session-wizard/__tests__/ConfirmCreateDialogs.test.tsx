@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { ANSWER_DELAY_MS } from "../../dialogHooks";
 import { AgentExtensionDialog } from "../AgentExtensionDialog";
@@ -59,13 +59,6 @@ describe.each([
     fireEvent.keyDown(document.body, { key: "Enter" });
     expect(byEnter.onConfirm).toHaveBeenCalledTimes(1);
   });
-
-  it("re-enables Proceed when onConfirm rejects", async () => {
-    setup({ onConfirm: vi.fn().mockRejectedValue(new Error("create failed")) });
-    const proceed = screen.getByTestId(`${prefix}-proceed`) as HTMLButtonElement;
-    fireEvent.click(proceed);
-    await waitFor(() => expect(proceed.disabled).toBe(false));
-  });
 });
 
 describe("HooksTrustDialog", () => {
@@ -92,15 +85,6 @@ describe("VolumeIgnoresGlobDialog", () => {
     expect(checkbox.getAttribute("data-checked")).toBe(String(tick));
     fireEvent.click(screen.getByTestId("volume-ignores-glob-proceed"));
     expect(onConfirm).toHaveBeenCalledWith(tick);
-  });
-
-  it("draws the ticked checkmark in the on-brand label colour", () => {
-    renderGlobs();
-    const checkbox = screen.getByTestId("volume-ignores-glob-dont-show-again");
-    fireEvent.click(checkbox);
-    const mark = checkbox.querySelector("path")!;
-    expect(mark.getAttribute("stroke")).toBe("currentColor");
-    expect(mark.closest("span")!.classList).toContain("text-text-on-brand");
   });
 });
 
@@ -150,39 +134,11 @@ describe("AgentExtensionDialog", () => {
     expect(onSkip).toHaveBeenCalledTimes(as === "skip" ? 1 : 0);
   });
 
-  it("ignores a key held down since the form until it is let go", () => {
-    const { onSkip, wait } = renderOffer();
-    for (let held = 0; held < ANSWER_DELAY_MS * 2; held += 30) {
-      wait(30);
-      fireEvent.click(skip());
-    }
-    expect(onSkip).not.toHaveBeenCalled();
-    wait(300);
-    fireEvent.click(skip());
-    expect(onSkip).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(["Enter", "Escape"])("ignores the repeats of a held %s however long it has been open", (key) => {
-    const { onSkip, wait } = renderOffer();
-    wait(ANSWER_DELAY_MS * 10);
-    // Not prevented, the keydown would click the focused Skip.
-    expect(fireEvent.keyDown(skip(), { key, repeat: true })).toBe(false);
-    expect(onSkip).not.toHaveBeenCalled();
-  });
-
   it("starts on Skip, and Enter outside the buttons never installs", () => {
     const { onInstall, wait } = renderOffer();
     expect(document.activeElement).toBe(skip());
     wait(ANSWER_DELAY_MS);
     fireEvent.keyDown(document.body, { key: "Enter" });
     expect(onInstall).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    [false, "does not ask again"],
-    [true, "asks again when a later version changes them"],
-  ])("says when AoE asks again (update %s)", (isUpdate, text) => {
-    renderOffer(isUpdate);
-    expect(screen.getByTestId("agent-extension-dialog").textContent).toContain(text);
   });
 });

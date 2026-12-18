@@ -159,7 +159,10 @@ impl<'a> DefinitionData<'a> {
             spans_agent_generations: false,
             instruction_flag: launch.instruction_flag.as_deref(),
             oneshot_flag: launch.oneshot_flag.as_deref(),
+            oneshot_flag_takes_prompt: launch.oneshot_flag_takes_prompt,
             model_flag: launch.model_flag.as_deref(),
+            session_name_flag: launch.session_name_flag.as_deref(),
+            oneshot_cheap_model: launch.oneshot_cheap_model.as_deref(),
             set_default_command: false,
             detect_status: if status || entry.detection.is_some() {
                 crate::tmux::status_detection::detect_native_only_status
@@ -199,7 +202,6 @@ impl<'a> DefinitionData<'a> {
 mod tests {
     use super::*;
 
-    /// Mirrors the built-in Claude table in `src/agents.rs`.
     const CLAUDE_SHAPED_HOOKS: &str = r#"
 [agent_integrations.hooks]
 settings_rel_path = ".claude/settings.json"
