@@ -5395,4 +5395,59 @@ Final prose line.\n";
         let pane = "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m";
         assert_eq!(detect_claude_status(pane), Status::Running);
     }
+
+    #[test]
+    fn antigravity_reads_dialogs_and_the_running_footer_over_quoted_prose() {
+        let rule = "\u{2500}".repeat(8);
+        let quoted = "Also: \u{2191}/\u{2193} Navigate \u{b7} enter Confirm, approval required, ctrl+k approve, esc to cancel, (y/n)";
+        let detect_agy = |screen: &str| {
+            let clean = strip_ansi(screen);
+            let d = super::super::detect::detect(
+                "antigravity",
+                &clean,
+                &Observation::new("", None, true),
+            )
+            .expect("antigravity has a manifest");
+            (d.rule, d.status, d.mode.map(str::to_owned))
+        };
+        let composer = |footer: &str| {
+            format!("{quoted}\n{rule}\n>\n{rule} ctx 54% \u{2500}\u{2500}\n{footer}")
+        };
+        let run_command = "\
+Run this command?
+> 1. Yes, run command
+  4. No, cancel
+  \u{2191}/\u{2193} Navigate \u{b7} tab Amend \u{b7} ctrl+g edit/expand command
+esc to cancel                    Gemini 3.1 Pro \u{b7} low";
+        let subagent_approval = format!(
+            " \u{2503} writer needs approval for Bash\n \u{2503} ctrl+k approve \u{b7} alt+j manage\n{rule}\n>\n{rule}\n  \u{25cf} Agent(writer: File Writer)  Blocked \u{b7} Bash \u{b7} 1s\n{rule}\n? for shortcuts"
+        );
+
+        for (screen, want) in [
+            (
+                run_command.to_string(),
+                ("dialog_hint", Some(Status::Waiting), None),
+            ),
+            (
+                subagent_approval,
+                ("approval_required", Some(Status::Waiting), None),
+            ),
+            (
+                composer(
+                    "esc to cancel   auto \u{b7} Orchestrator \u{b7} Gemini 4 Carbon \u{b7} high",
+                ),
+                (
+                    "composer_cancel_hint",
+                    Some(Status::Running),
+                    Some("auto".to_string()),
+                ),
+            ),
+            (
+                composer("? for shortcuts   plan \u{b7} Gemini 4 Neon \u{b7} high"),
+                ("no_rule", Some(Status::Idle), Some("plan".to_string())),
+            ),
+        ] {
+            assert_eq!(detect_agy(&screen), want, "{screen}");
+        }
+    }
 }
