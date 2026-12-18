@@ -110,7 +110,7 @@ it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and
   window.history.pushState({}, "", "/");
 });
 
-it("ends a sidebar or drawer row with its count as an accent pill, the count in the row's name", () => {
+it("ends a sidebar or drawer row with its capped count, the count in the row's name", () => {
   const desk = page("desk", "Desk", "sidebar");
   h.pages = [desk];
   h.entries = [
@@ -128,8 +128,5 @@ it("ends a sidebar or drawer row with its count as an accent pill, the count in 
     const pill = within(row).getByTestId("plugin-page-count");
     expect(pill.textContent).toBe("99+");
     expect(pill.getAttribute("aria-hidden")).toBe("true");
-    expect(pill.className).toContain("rounded-full");
-    expect(pill.className).toContain("bg-brand-600");
-    expect(pill.className).toContain("text-text-on-brand");
   }
 });

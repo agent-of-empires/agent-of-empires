@@ -32,7 +32,7 @@ export function PageRowCount({ page }: { page: PluginPage }) {
     <span
       aria-hidden="true"
       data-testid="plugin-page-count"
-      className={`ml-auto ${COUNT_PILL} bg-brand-600 text-text-on-brand`}
+      className={`ml-auto ${COUNT_PILL} font-mono bg-brand-600 text-text-on-brand`}
     >
       {countText(count.count)}
     </span>
