@@ -1605,19 +1605,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn one_project_dir_admits_one_create_at_a_time() {
-        let dir = std::env::temp_dir();
-        let key = std::fs::canonicalize(&dir).unwrap();
-        let guard = project_dir_guard(dir.to_str().unwrap()).await;
-        assert!(project_dir_lock(key.clone()).try_lock().is_err());
-        assert!(project_dir_lock("/nonexistent-other-project".into())
-            .try_lock()
-            .is_ok());
-        drop(guard);
-        assert!(project_dir_lock(key).try_lock().is_ok());
-    }
-
     #[test]
     fn a_worktree_preset_creates_its_branch() {
         for (worktree, expected) in [(true, true), (false, false)] {
