@@ -3640,7 +3640,8 @@ mod tests {
 id = "cron"
 name = "Cron"
 version = "1.0.0"
-api_version = 44
+api_version = 47
+capabilities = ["session.transcript.provide"]
 [[agent_integrations]]
 tool = "pane"
 command = "pane-cli"
@@ -3688,8 +3689,6 @@ command = "pane-cli"
         }
     }
 
-    /// A turn belongs to the plugin that provides the row's agent. Another holder of the grant
-    /// must not take the turn id the integrating plugin's own turn would use.
     #[tokio::test]
     async fn transcript_append_refuses_a_plugin_that_does_not_provide_the_agent() {
         let _registry = declaring_registry();
@@ -3709,6 +3708,176 @@ command = "pane-cli"
         .expect_err("only the declaring plugin may append");
         assert_eq!(kind(&err), "plugin_not_declaring");
         assert_eq!(deps.session_service.acp_event_store.highest_seq("pane"), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn transcript_append_accepts_a_wrapped_agent_override() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_command_override
+                .insert("pane".into(), "nono run -- pane-cli".into());
+        })
+        .unwrap();
+        let _registry = declaring_registry();
+        let pane = declared_pane("pane");
+        assert!(
+            crate::plugin::agent_integration::transcript_provided(&pane),
+            "a wrapped pane is advertised as plugin-fed"
+        );
+        let (deps, _state, _dir) = test_deps(vec![pane]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let appended = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "pane",
+                "turn-1",
+                serde_json::json!([{"kind": "agent", "text": "hi"}]),
+            ),
+        )
+        .await
+        .expect("the wrapping override keeps plugin ownership");
+        assert_eq!(appended["appended"], true, "{appended}");
+    }
+
+    /// The prompt opens the turn, so a card pairs the question with its answer.
+    #[tokio::test]
+    async fn a_user_entry_opens_the_recorded_turn() {
+        let _registry = declaring_registry();
+        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let appended = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "pane",
+                "turn-1",
+                serde_json::json!([
+                    {"kind": "user", "text": "what changed?"},
+                    {"kind": "agent", "text": "two files"},
+                ]),
+            ),
+        )
+        .await
+        .expect("append");
+        assert_eq!(appended["appended"], true, "{appended}");
+        let events: Vec<Event> = deps
+            .session_service
+            .acp_event_store
+            .replay_from("pane", 0)
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
+        assert!(
+            matches!(&events[0], Event::UserPromptSent { text, .. } if text == "what changed?"),
+            "the prompt opens the turn: {events:?}"
+        );
+
+        // A prompt after the turn opened has no question before it.
+        let err = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "pane",
+                "turn-2",
+                serde_json::json!([
+                    {"kind": "agent", "text": "two files"},
+                    {"kind": "user", "text": "and now?"},
+                ]),
+            ),
+        )
+        .await
+        .expect_err("a user entry must open the turn");
+        assert_eq!(kind(&err), "invalid_user_entry");
+    }
+
+    #[tokio::test]
+    async fn transcript_append_rejects_a_turn_it_cannot_record() {
+        let _registry = declaring_registry();
+        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let cases = [
+            (
+                "empty entries",
+                append_params("pane", "turn-1", serde_json::json!([])),
+                "invalid_entries",
+            ),
+            (
+                "blank turn id",
+                append_params(
+                    "pane",
+                    "  ",
+                    serde_json::json!([{"kind": "agent", "text": "x"}]),
+                ),
+                "invalid_turn_id",
+            ),
+            (
+                "blank agent text",
+                append_params(
+                    "pane",
+                    "turn-2",
+                    serde_json::json!([{"kind": "agent", "text": " "}]),
+                ),
+                "invalid_text",
+            ),
+            (
+                "tool without a name",
+                append_params(
+                    "pane",
+                    "turn-3",
+                    serde_json::json!([{"kind": "tool", "id": "t1", "name": ""}]),
+                ),
+                "invalid_tool",
+            ),
+            (
+                // One tool entry publishes two frames and the turn end one more, so the cap
+                // has to leave the frame channel room for a whole call.
+                "more entries than one call can publish",
+                append_params(
+                    "pane",
+                    "turn-4",
+                    Value::Array(
+                        std::iter::repeat_n(
+                            serde_json::json!({"kind": "agent", "text": "x"}),
+                            MAX_TRANSCRIPT_ENTRIES + 1,
+                        )
+                        .collect(),
+                    ),
+                ),
+                "invalid_entries",
+            ),
+            (
+                "more bytes than one call may hold",
+                append_params(
+                    "pane",
+                    "turn-5",
+                    Value::Array(
+                        (0..MAX_TRANSCRIPT_CALL_BYTES / MAX_TRANSCRIPT_TEXT_BYTES + 1)
+                            .map(|_| {
+                                serde_json::json!({
+                                    "kind": "agent",
+                                    "text": "x".repeat(MAX_TRANSCRIPT_TEXT_BYTES),
+                                })
+                            })
+                            .collect(),
+                    ),
+                ),
+                "invalid_size",
+            ),
+        ];
+        for (what, params, want) in cases {
+            let err = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+                .await
+                .expect_err(what);
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{what}");
+            assert_eq!(kind(&err), want, "{what}");
+        }
     }
 
     #[tokio::test]
@@ -3794,6 +3963,46 @@ command = "pane-cli"
         assert!(
             text.contains("reading the file\n\ndone"),
             "each agent entry keeps its own message boundary: {read}"
+        );
+    }
+
+    /// A provider reuses its tool ids per turn, so the recorded card has to name the turn:
+    /// two turns reporting tool `1` must stay two cards.
+    #[tokio::test]
+    async fn a_tool_id_a_later_turn_reuses_does_not_patch_an_earlier_card() {
+        let _registry = declaring_registry();
+        let (deps, state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let mut frames = state.acp_events_tx.subscribe();
+        for turn in ["turn-1", "turn-2"] {
+            let appended = dispatch(
+                &deps,
+                &ctx,
+                "sessions.transcript.append",
+                &append_params(
+                    "pane",
+                    turn,
+                    serde_json::json!([{"kind": "tool", "id": "1", "name": "Read"}]),
+                ),
+            )
+            .await
+            .expect("append");
+            assert_eq!(appended["appended"], true, "{appended}");
+        }
+
+        let mut ids = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            match &*frame.event {
+                Event::ToolCallStarted { tool_call } => ids.push(tool_call.id.clone()),
+                Event::ToolCallCompleted { tool_call_id, .. } => ids.push(tool_call_id.clone()),
+                _ => {}
+            }
+        }
+        assert_eq!(ids.len(), 4, "two turns of one tool each: {ids:?}");
+        assert_eq!(
+            ids,
+            vec!["turn-1#0", "turn-1#0", "turn-2#0", "turn-2#0"],
+            "each turn records its own card"
         );
     }
 }

@@ -1643,6 +1643,41 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_only_turn_is_identified_without_agent_text() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let tool = |id: &str| {
+            vec![
+                Event::ToolCallStarted {
+                    tool_call: serde_json::from_value(serde_json::json!({
+                        "id": id, "name": "Bash", "kind": "other",
+                        "args_preview": "ls", "started_at": "2026-01-01T00:00:00Z"
+                    }))
+                    .unwrap(),
+                },
+                Event::ToolCallCompleted {
+                    tool_call_id: id.into(),
+                    is_error: false,
+                    content: "ok".into(),
+                    output: Vec::new(),
+                    completed_at: crate::time::Timestamp::now(),
+                    async_subagent: false,
+                },
+            ]
+        };
+        let first = store
+            .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
+            .unwrap();
+        assert!(matches!(first, TurnAppend::Appended { .. }));
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
+                .unwrap(),
+            TurnAppend::Duplicate,
+            "a turn with no agent text is still one turn"
+        );
+    }
+
+    #[test]
     fn a_re_pushed_turn_is_refused_after_retention_drops_its_rows() {
         // One kept row: recording the second turn prunes the first turn's block.
         let store = EventStore::temporary_for_test(1).unwrap();

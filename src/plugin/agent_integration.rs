@@ -1446,14 +1446,10 @@ pub(crate) fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
 }
 
 fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
+    let replaced = |command: &String| !command.trim().is_empty();
     match effective_config(instance) {
         Ok(config) => {
-            if config
-                .session
-                .custom_agents
-                .get(tool)
-                .is_some_and(|command| !command.trim().is_empty())
-            {
+            if config.session.custom_agents.get(tool).is_some_and(replaced) {
                 CustomOwnership::Custom
             } else {
                 CustomOwnership::Plugin
