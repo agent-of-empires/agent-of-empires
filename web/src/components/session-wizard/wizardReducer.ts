@@ -158,7 +158,8 @@ export type Action =
   /** `path`, when set, drops the seed if the selected path has since changed. */
   /** A confirmed profile pick drops the hand-set view; edits made afterward still win over its response. */
   | { type: "RESET_STRUCTURED_VIEW_DIRTY" }
-  | { type: "SEED_PROJECT_OVERRIDES"; overrides: ProjectOverrides | undefined; path?: string };
+  | { type: "SEED_PROJECT_OVERRIDES"; overrides: ProjectOverrides | undefined; path?: string }
+  | { type: "SET_SERVED_PROFILE"; profile: string };
 
 export const initialData: WizardData = {
   path: "",
@@ -398,6 +399,8 @@ function reduce(state: WizardState, action: Action): WizardState {
       return { ...state, data: setField(state.data, action.field, action.value), error: null };
     case "RESET_STRUCTURED_VIEW_DIRTY":
       return { ...state, data: { ...state.data, structuredViewDirty: false } };
+    case "SET_SERVED_PROFILE":
+      return action.profile === state.servedProfile ? state : { ...state, servedProfile: action.profile };
     case "SEED_PROJECT_OVERRIDES": {
       if (state.data.importAcpSessionId || state.data.scratch) return state;
       // A manual toggle wins; still record the override for a later profile reset.

@@ -880,6 +880,54 @@ describe("SessionWizard served-profile authority", () => {
     expect(payload().profile).toBe(chosen || undefined);
     expect(payload().yolo_mode).toBe(!chosen);
   });
+
+  // What Alpha left on the form must not reach a create that says Beta.
+  it.each([
+    ["drops a default Agent Beta's list does not offer", { default_tool: "opencode" }, { tool: "claude" }],
+    ["clears Alpha's project override when Beta has none", {}, { worktree_enabled: true }],
+    ["holds Launch when Beta's defaults fail to load", null, null],
+  ])("after the served Profile changes from Alpha to Beta, %s", async (_, beta, sent) => {
+    let served = "Alpha";
+    vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
+    // An implicit form asks for the served Profile's agents without naming it.
+    vi.mocked(fetchProfileAgents).mockImplementation(async () =>
+      served === "Alpha" ? [agent("claude"), agent("opencode")] : [agent("claude")],
+    );
+    vi.mocked(fetchSettings).mockImplementation(async (p) => {
+      if (p === "Alpha") return settings(p) as never;
+      return beta && ({ ...settings(p!), session: { ...settings(p!).session, ...beta } } as never);
+    });
+    vi.mocked(fetchProjects).mockImplementation(async ({ profile }) =>
+      profile === "Alpha"
+        ? [{ name: "proj", path: "/tmp/proj", scope: "global", pinned: false, overrides: { worktree_enabled: false } }]
+        : [],
+    );
+    const view = () => (
+      <SessionWizard
+        onOpenSettingsTab={onOpenSettingsTab}
+        servedProfile={served}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onOpenCreating={onOpenCreating}
+        // No Agent: a prefilled one would outrank the Profile default.
+        prefill={{ path: "/tmp/proj" }}
+      />
+    );
+    const { rerender } = render(view());
+    const launchButton = () => screen.getByText(/Launch session/).closest("button")!;
+    await waitFor(() => expect(launchButton().disabled).toBe(false));
+    served = "Beta";
+    rerender(view());
+    if (!sent) {
+      await screen.findByText("Could not load the defaults for profile Beta. Choose a Profile to retry.");
+      expect(launchButton().disabled).toBe(true);
+      return;
+    }
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("Beta"));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload()).toMatchObject(sent);
+  });
 });
 // #4517: only a sandboxed launch has to wait on the Docker probe.
 describe("SessionWizard Docker readiness", () => {

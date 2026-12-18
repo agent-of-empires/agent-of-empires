@@ -580,6 +580,8 @@ export function SessionWizard({
     sent?: WizardData;
   } | null>(null);
   const [defaultsProfile, setDefaultsProfile] = useState<string | null>(null);
+  // A served Profile whose defaults failed to load over another's: Launch would send the other's.
+  const [defaultsFailed, setDefaultsFailed] = useState<string | null>(null);
   const defaultsReady = defaultsProfile !== null && defaultsProfile === (state.data.profile || servedProfile);
   const defaultsGeneration = useRef(0);
   const selectedProfile = useRef<string | null>(null);
@@ -595,6 +597,8 @@ export function SessionWizard({
   useEffect(() => {
     dataRef.current = state.data;
   }, [state.data]);
+  // The Daemon can serve another Profile while the form is open; agent lists answer for the new one.
+  useEffect(() => dispatch({ type: "SET_SERVED_PROFILE", profile: servedProfile ?? "" }), [servedProfile]);
   // Saved as the form closes: Esc, the backdrop, Close and the app all close it by unmounting.
   useEffect(
     () => () => {
@@ -726,6 +730,8 @@ export function SessionWizard({
     const initialPath = state.data.path;
     const initialResolution = resolutionRef.current;
     const resetDefaults = resetImplicitDefaults.current;
+    const replacing = defaultsProfile !== null;
+    let loaded = false;
     const projectSeed =
       initialPath && !restore && !state.data.scratch && !state.data.importAcpSessionId
         ? fetchProjects({ profile: effectiveProfile }).then((projects) => {
@@ -742,10 +748,15 @@ export function SessionWizard({
               return;
             }
             const overrides = overridesForPath(projects, initialPath);
+            // Seeding nothing would reset a prefilled override; after another served Profile, it clears that one's.
             if (
               overrides?.worktree_enabled !== undefined ||
               overrides?.sandbox_enabled !== undefined ||
-              overrides?.default_tool !== undefined
+              overrides?.default_tool !== undefined ||
+              (replacing &&
+                (current.projectWorktreeOverride !== undefined ||
+                  current.projectSandboxOverride !== undefined ||
+                  current.projectToolOverride !== undefined))
             ) {
               dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides, path: initialPath });
             }
@@ -756,6 +767,7 @@ export function SessionWizard({
     void Promise.all([fetchSettings(effectiveProfile), projectSeed])
       .then(([settings]) => {
         if (generation !== generations.current || !settings) return;
+        loaded = true;
         setCommandMaps(commandMapsFromSettings(settings));
         // A restored form already holds what was sent.
         if (restore) return;
@@ -779,7 +791,10 @@ export function SessionWizard({
       })
       .catch(() => {})
       .finally(() => {
-        if (generation === generations.current) setDefaultsProfile(effectiveProfile);
+        if (generation !== generations.current) return;
+        // A first load without settings keeps the form's own defaults; a later one would keep the last Profile's.
+        if (loaded || !replacing) setDefaultsProfile(effectiveProfile);
+        setDefaultsFailed(loaded || !replacing ? null : effectiveProfile);
       });
     return () => {
       if (generation === generations.current) generations.current++;
@@ -2027,6 +2042,9 @@ export function SessionWizard({
               // A deleted Profile also fails the project lookup, which reselecting can't fix.
               (!nameOnly && agentsStatus === "missing" ? profileMissingError(agentsKey) : null) ??
               (projectUnresolved ? REGISTRY_UNRESOLVED_ERROR : null) ??
+              (defaultsFailed && !defaultsReady && defaultsFailed === (d.profile || servedProfile)
+                ? `Could not load the defaults for profile ${defaultsFailed}. Choose a Profile to retry.`
+                : null) ??
               (!nameOnly && agentsStatus === "failed" ? AGENTS_UNAVAILABLE_ERROR : null) ??
               (unknownOutcome ? UNKNOWN_OUTCOME_ERROR : null)
             }
