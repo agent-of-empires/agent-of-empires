@@ -69,8 +69,7 @@ pub(crate) fn find_orphaned_worktrees(
         .iter()
         .flat_map(|inst| {
             let aside = purge_aside(inst).map(|aside| aside.to_string_lossy().into_owned());
-            let holding = inst
-                .has_pending_trash()
+            let holding = (inst.has_pending_trash() || inst.pre_trash_project_path.is_some())
                 .then(|| {
                     let original = inst
                         .pre_trash_project_path
