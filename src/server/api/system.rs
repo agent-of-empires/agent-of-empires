@@ -2490,6 +2490,7 @@ pub struct ServerAbout {
     /// The Daemon's OS from its build target, as `std::env::consts::OS` names it
     /// (`"linux"`, `"macos"`), so a Client can offer settings that apply on one OS only.
     pub platform: &'static str,
+    pub replaced_binary: Option<super::replaced_binary::ReplacedBinaryStatus>,
 }
 
 pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> {
@@ -2540,6 +2541,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         sleep_inhibit,
         create_boot_id: state.create_progress.boot_id().to_string(),
         platform: std::env::consts::OS,
+        replaced_binary: None,
     })
 }
 

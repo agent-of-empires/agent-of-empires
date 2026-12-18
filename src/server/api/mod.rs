@@ -20,6 +20,7 @@ pub(crate) mod plugin_settings;
 pub mod plugins;
 mod projects;
 mod queue;
+pub(crate) mod replaced_binary;
 mod sandbox_image;
 mod sandbox_login;
 pub(crate) mod sessions;
@@ -71,6 +72,7 @@ pub use plugins::{
     start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
+pub use replaced_binary::{report_replaced_binary, restart_daemon};
 #[cfg(test)]
 pub(crate) use sandbox_image::status_generation_for_test as sandbox_image_status_generation_for_test;
 pub(crate) use sandbox_image::{

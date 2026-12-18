@@ -166,6 +166,8 @@ pub struct AppState {
     pub(crate) sidebar_view_lane: Arc<tokio::sync::Mutex<()>>,
     /// The web plugin sort marker, kept out of `state.toml` so a Daemon restart drops it.
     pub(crate) web_plugin_sort: std::sync::Mutex<Option<String>>,
+    pub(crate) replaced_binary:
+        std::sync::Mutex<Option<super::api::replaced_binary::ReplacedBinaryReport>>,
     pub(crate) canonical_metadata: RwLock<super::reload::CanonicalMetadata>,
     pub(crate) canonical_health: RwLock<crate::daemon::RuntimeHealth>,
     pub(crate) canonical_diagnostics: std::sync::RwLock<Vec<crate::daemon::OwnerLoadDiagnostic>>,

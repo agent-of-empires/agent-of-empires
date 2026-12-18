@@ -1115,6 +1115,10 @@ pub(crate) fn recorded_launch() -> Option<ServeLaunch> {
     managed_launch(daemon_pid()?).ok()
 }
 
+pub(crate) fn restart_command(exe: &std::path::Path) -> std::process::Command {
+    std::process::Command::new(exe)
+}
+
 /// The `serve.launch` record when it proves aoe launched `pid` and replay can use it. Replay
 /// reconciles older schemas first, so judge the record in that upgraded shape.
 fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
