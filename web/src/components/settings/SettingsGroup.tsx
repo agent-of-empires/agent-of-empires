@@ -14,6 +14,8 @@ export function SettingsGroup({
   description,
   restartId,
   testId,
+  anchor,
+  label,
   children,
 }: {
   title: string;
@@ -22,12 +24,16 @@ export function SettingsGroup({
    *  and are described by; the rest say "Applies now". */
   restartId?: string;
   testId?: string;
+  /** A settings search row's id: a hit scrolls to and highlights this heading. */
+  anchor?: string;
+  /** Names the section as a region, for a list that needs a shorter name than its heading. */
+  label?: string;
   children: ReactNode;
 }) {
   return (
-    <section className={`space-y-2.5 ${WIDE_SECTION}`} data-testid={testId}>
+    <section className={`space-y-2.5 ${WIDE_SECTION}`} data-testid={testId} aria-label={label}>
       <div className="space-y-1">
-        <h3 className={SECTION_HEADING}>
+        <h3 className={SECTION_HEADING} data-settings-anchor={anchor}>
           {title}
           {restartId && (
             <span id={restartId} className={SETTING_TAG}>
