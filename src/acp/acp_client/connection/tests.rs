@@ -5,6 +5,7 @@ use super::prompt::{SelectProbe, SELECT_PROBE};
 use super::*;
 use crate::acp::acp_client::commands::PromptInput;
 use crate::acp::acp_client::reset::ResetSessionOutcome;
+use crate::acp::acp_client::AcpClient;
 use crate::acp::acp_client::CancelOutcome;
 use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
 use crate::acp::agent_compat::ProxyCompat;
@@ -561,6 +562,7 @@ async fn spawn_fake_connection_with(
         default_mode,
         config_options,
         None,
+        None,
         on_prompt,
     )
     .await;
@@ -578,6 +580,7 @@ async fn spawn_fake_connection_raw(
     init_extra: &'static str,
     default_mode: Option<&'static str>,
     config_options: Option<&'static str>,
+    session_modes: Option<&'static str>,
     proxy: Option<ProxySpec>,
     on_prompt: impl Fn(&serde_json::Value) -> Vec<String> + Send + 'static,
 ) -> (Result<(), AcpError>, FakeConnection) {
@@ -638,6 +641,9 @@ async fn spawn_fake_connection_raw(
     let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let cancels_read = cancels.clone();
     let options_json = config_options.unwrap_or("[]");
+    let modes_json = session_modes
+        .map(|modes| format!(r#","modes":{modes}"#))
+        .unwrap_or_default();
     let received = Arc::new(Mutex::new(Vec::new()));
     let received_frames = received.clone();
     let agent = tokio::spawn(async move {
@@ -659,9 +665,17 @@ async fn spawn_fake_connection_raw(
                     };
                     new_sessions += 1;
                     vec![format!(
-                        r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"{native}","configOptions":{options_json}}}}}"#
+                        r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"{native}","configOptions":{options_json}{modes_json}}}}}"#
                     )]
                 }
+                // "plan" is accepted, "reject" refused, anything else never answered.
+                Some("session/set_mode") => match msg["params"]["modeId"].as_str() {
+                    Some("plan") => vec![format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#)],
+                    Some("reject") => vec![format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"refused"}}}}"#
+                    )],
+                    _ => continue,
+                },
                 Some("session/set_config_option") => {
                     let value = msg["params"]["value"].as_str().unwrap_or_default();
                     recorded.lock().await.push(value.to_string());
@@ -709,6 +723,49 @@ async fn spawn_fake_connection_raw(
         _cwd: temp,
     };
     (ready, fake)
+}
+
+const ADVERTISED_MODES: &str = r#"{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"reject","name":"Reject"},{"id":"slow","name":"Slow"}]}"#;
+
+/// `set_mode_confirmed` is `Ok` only when the adapter accepts the mode. A
+/// refused or unadvertised mode is `ModeNotApplied`; only silence is
+/// `ModeUnanswered`, which a caller may retry.
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_mode_is_applied_only_when_the_adapter_accepts_it() {
+    let (ready, fake) = spawn_fake_connection_raw(
+        "s-confirm",
+        None,
+        false,
+        "",
+        None,
+        None,
+        Some(ADVERTISED_MODES),
+        None,
+        |_| vec![],
+    )
+    .await;
+    ready.expect("handshake ok");
+    let (client, _events) = AcpClient::fake(
+        crate::acp::state::AcpSessionId("s-confirm".into()),
+        Some(fake.cmd_tx.clone()),
+    );
+    // (mode, expected: Ok, ModeNotApplied or ModeUnanswered)
+    for (mode, want) in [
+        ("plan", "applied"),
+        ("reject", "not applied"),
+        ("yolo", "not applied"),
+        ("slow", "unanswered"),
+    ] {
+        let got = match client.set_mode_confirmed(mode).await {
+            Ok(()) => "applied",
+            Err(AcpError::ModeNotApplied(_)) => "not applied",
+            Err(AcpError::ModeUnanswered) => "unanswered",
+            Err(other) => panic!("{mode}: {other:?}"),
+        };
+        assert_eq!(got, want, "{mode}");
+    }
+    fake.agent.abort();
+    fake.connection.abort();
 }
 
 /// A limit that ends an agent-initiated turn must end the connection, or the
@@ -2162,6 +2219,7 @@ async fn launched_proxy_hello_is_held_to_its_spec() {
             init_extra,
             None,
             None,
+            None,
             proxy,
             |_| vec![],
         )
@@ -2195,9 +2253,18 @@ fn tool_call_frame(id: &str, aoe: &str) -> String {
 /// broken frame ends the integration.
 #[tokio::test]
 async fn proxy_hello_and_primitives_shape_the_event_stream() {
-    let (ready, fake) =
-        spawn_fake_connection_raw("s-h", None, false, BAD_HELLO, None, None, None, |_| vec![])
-            .await;
+    let (ready, fake) = spawn_fake_connection_raw(
+        "s-h",
+        None,
+        false,
+        BAD_HELLO,
+        None,
+        None,
+        None,
+        None,
+        |_| vec![],
+    )
+    .await;
     assert!(
         matches!(&ready, Err(AcpError::IncompatibleAgent(e))
             if matches!(e.detail, StartupErrorDetail::InvalidProxyHello { .. })),
@@ -2206,9 +2273,18 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
     fake.agent.abort();
     fake.connection.abort();
 
-    let (ready, mut fake) =
-        spawn_fake_connection_raw("s-h", None, false, GOOD_HELLO, None, None, None, |_| vec![])
-            .await;
+    let (ready, mut fake) = spawn_fake_connection_raw(
+        "s-h",
+        None,
+        false,
+        GOOD_HELLO,
+        None,
+        None,
+        None,
+        None,
+        |_| vec![],
+    )
+    .await;
     ready.expect("valid hello accepted");
     let frames = [
         tool_call_frame("t1", ""),
@@ -2281,9 +2357,18 @@ async fn closing_the_transport_after_a_hello_loses_the_integration() {
         ("deliberate close", GOOD_HELLO, true, false, false),
     ];
     for (name, hello, deliberate, proxy_exited, startup_error) in cases {
-        let (ready, fake) =
-            spawn_fake_connection_raw("s-x", None, false, hello, None, None, None, |_| vec![])
-                .await;
+        let (ready, fake) = spawn_fake_connection_raw(
+            "s-x",
+            None,
+            false,
+            hello,
+            None,
+            None,
+            None,
+            None,
+            |_| vec![],
+        )
+        .await;
         ready.expect(name);
         if deliberate {
             fake.shutdown.cancel();
