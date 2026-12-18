@@ -320,7 +320,13 @@ pub(super) async fn establish(
             seed_history_replay,
             fork_from,
             prior_conversation,
+            logged_subagents,
         } => {
+            *session
+                .shared
+                .logged_subagents
+                .lock()
+                .expect("logged subagents mutex poisoned") = logged_subagents;
             let fork_capable = init.agent_capabilities.session_capabilities.fork.is_some();
             session
                 .fresh(
@@ -639,7 +645,15 @@ impl Session {
             // The replay precedes the reply, and holds no lease.
             self.shared.aoe.set_loading_history(true);
             let loaded = self.load_request(req).await;
-            self.shared.aoe.set_loading_history(false);
+            // Notifications hold the gate while handling, so a frame is either
+            // replayed before this or live after the replayed children publish.
+            // A failed load keeps the flag until its cleanup below: holding the
+            // gate there would deadlock with a frame holding the ingress fence.
+            if loaded.is_ok() {
+                let _gate = self.shared.aoe.lifecycle_gate.lock().await;
+                self.shared.aoe.set_loading_history(false);
+                self.shared.publish_replayed_subagents().await;
+            }
             match loaded {
                 Ok(resp) => {
                     self.session_from_storage = true;
@@ -671,6 +685,7 @@ impl Session {
                         stored_id = %stored,
                         "session/load failed for imported session; failing import (no session/new fallback): {e}"
                     );
+                    self.shared.aoe.set_loading_history(false);
                     return Err(e);
                 }
                 Err(e) => {
@@ -685,6 +700,8 @@ impl Session {
                         let _guard = ingress.fence.write().await;
                         ingress.finish(None)?;
                     }
+                    self.shared.discard_replayed_subagents();
+                    self.shared.aoe.set_loading_history(false);
                     self.shared
                         .suppress_history_replay
                         .store(false, Ordering::Relaxed);

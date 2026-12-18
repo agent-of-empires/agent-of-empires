@@ -724,6 +724,7 @@ impl AcpClient {
                 seed_history_replay: config.seed_history_replay,
                 fork_from: config.fork_from.clone(),
                 prior_conversation: config.prior_conversation,
+                logged_subagents: config.logged_subagents.clone(),
             },
             session_id: session_id.clone(),
             cwd: config.cwd.clone(),
@@ -1225,6 +1226,13 @@ impl AcpClient {
             unreachable!("checked above");
         };
         Ok(resolver)
+    }
+
+    /// Whether the agent reports its subagents as child sessions.
+    pub fn supports_subagents(&self) -> bool {
+        self.reattach
+            .as_ref()
+            .is_some_and(|spec| launch_profile(&spec.agent_key, spec.degraded).supports_subagents)
     }
 
     /// Spawn tailers for sub-agents that survived a daemon restart, from

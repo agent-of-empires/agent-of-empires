@@ -70,6 +70,7 @@ pub struct CompletedTurn {
 #[derive(Debug, Clone)]
 pub struct UnresolvedBackgroundAgentLaunch {
     pub agent_id: String,
+    pub tool_call_id: String,
     pub output_file: String,
 }
 
@@ -158,6 +159,36 @@ const OPEN_SUBAGENTS_SQL: &str = "SELECT latest.event_json
      WHERE json_extract(latest.event_json, '$.SubagentUpdated.subagent.state')
            IN ('running', 'requires_action')
      ORDER BY latest.seq ASC";
+
+/// The latest snapshot of each working subagent, by first announcement, after
+/// the last `AgentSwitched`. A subagent's own children are left out.
+const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
+       SELECT json_extract(event_json, '$.SubagentUpdated.subagent.session_id') AS id,
+              MIN(seq) AS first, MAX(seq) AS last
+       FROM acp_events
+       WHERE session_id = ?1
+         AND discriminant = 'SubagentUpdated'
+         AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                             WHERE session_id = ?1
+                               AND discriminant = 'AgentSwitched'), 0)
+       GROUP BY id)
+     SELECT e.event_json
+     FROM g JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
+     WHERE json_extract(e.event_json, '$.SubagentUpdated.subagent.state')
+           IN ('running', 'requires_action')
+       AND json_extract(e.event_json, '$.SubagentUpdated.subagent.parent_session_id')
+           NOT IN (SELECT id FROM g)
+     ORDER BY g.first ASC";
+
+/// Every subagent the log holds after the last `AgentSwitched`.
+const LOGGED_SUBAGENT_IDS_SQL: &str = "SELECT DISTINCT
+            json_extract(event_json, '$.SubagentUpdated.subagent.session_id')
+     FROM acp_events
+     WHERE session_id = ?1
+       AND discriminant = 'SubagentUpdated'
+       AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                           WHERE session_id = ?1
+                             AND discriminant = 'AgentSwitched'), 0)";
 
 /// The agents of workflow run `run_id` the log has launched, and those of
 /// them it has completed.
@@ -550,6 +581,36 @@ impl EventStore {
         .collect()
     }
 
+    /// The session's working subagents, oldest first, for the session list.
+    pub fn active_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
+        query_strings(
+            &self.conn(),
+            ACTIVE_SUBAGENTS_SQL,
+            "active_subagents",
+            session_id,
+        )
+        .iter()
+        .filter_map(
+            |json| match decode_logged(json, session_id, "active_subagents")? {
+                Event::SubagentUpdated { subagent, .. } => Some(subagent),
+                _ => None,
+            },
+        )
+        .collect()
+    }
+
+    /// Every subagent the log holds, so a `session/load` replay leaves them as logged.
+    pub fn logged_subagent_ids(&self, session_id: &str) -> std::collections::HashSet<String> {
+        query_strings(
+            &self.conn(),
+            LOGGED_SUBAGENT_IDS_SQL,
+            "logged_subagent_ids",
+            session_id,
+        )
+        .into_iter()
+        .collect()
+    }
+
     /// `None` when the query failed.
     fn has_open_subagent(&self, session_id: &str) -> Option<bool> {
         logged(
@@ -639,7 +700,8 @@ impl EventStore {
         let sql = format!(
             "SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id'),\
                     json_extract(event_json, '$.BackgroundAgentLaunched.output_file'),\
-                    json_extract(event_json, '$.BackgroundAgentLaunched.workflow') IS NOT NULL\
+                    json_extract(event_json, '$.BackgroundAgentLaunched.workflow') IS NOT NULL,\
+                    json_extract(event_json, '$.BackgroundAgentLaunched.tool_call_id')\
              {UNRESOLVED_BACKGROUND_AGENT_WHERE}"
         );
         let Some(mut stmt) = logged(conn.prepare(&sql), what, session_id) else {
@@ -651,6 +713,7 @@ impl EventStore {
             let launch = UnresolvedBackgroundAgentLaunch {
                 agent_id: row.get(0)?,
                 output_file: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                tool_call_id: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
             };
             Ok((!row.get::<_, bool>(2)?).then_some(launch))
         });
@@ -1285,6 +1348,50 @@ mod tests {
             record_from(&store, &id, 1, root_done().into_iter().chain(events));
             assert_eq!(store.holds_live_work(&id), Some(holds), "case {i}");
         }
+    }
+
+    /// Only working children come back, in announcement order, without a
+    /// subagent's own children.
+    #[test]
+    fn active_subagents_stay_in_announcement_order() {
+        use crate::acp::state::SubagentState;
+        let (_tmp, store) = open_store(1000);
+        let child = |id: &str, state| Event::SubagentUpdated {
+            subagent: SubagentRecord {
+                session_id: id.into(),
+                parent_session_id: "root".into(),
+                parent_tool_call_id: None,
+                title: None,
+                description: None,
+                state,
+                stop_reason: None,
+                error: None,
+                cancel_capable: true,
+                model: None,
+                background: true,
+                runs: 0,
+            },
+            at: crate::time::Timestamp::now(),
+        };
+        let ids = ["a", "b", "c"];
+        let announced = ids.iter().map(|id| child(id, SubagentState::Running));
+        let grandchild = match child("g", SubagentState::Running) {
+            Event::SubagentUpdated { mut subagent, at } => {
+                subagent.parent_session_id = "b".into();
+                Event::SubagentUpdated { subagent, at }
+            }
+            other => other,
+        };
+        let events = announced.chain([
+            grandchild,
+            child("b", SubagentState::Idle),
+            child("a", SubagentState::RequiresAction),
+        ]);
+        record_from(&store, "s", 1, events);
+        let active = store.active_subagents("s");
+        let got: Vec<_> = active.iter().map(|c| c.session_id.as_str()).collect();
+        assert_eq!(got, ["a", "c"]);
+        assert_eq!(active[0].state, SubagentState::RequiresAction);
     }
 
     /// An agent-initiated turn (a Monitor or background finish waking the

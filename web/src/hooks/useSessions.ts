@@ -66,6 +66,9 @@ function mergeSession(session: SessionResponse, previous: SessionResponse): Sess
     structured_view_off: session.structured_view_off ?? previous.structured_view_off,
     // Only the list sets it.
     queue_reason: session.queue_reason ?? previous.queue_reason,
+    // Likewise only the list overlays the subagent rows.
+    subagents: session.subagents ?? previous.subagents,
+    subagents_total: session.subagents_total ?? previous.subagents_total,
   };
 }
 

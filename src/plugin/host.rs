@@ -1489,7 +1489,9 @@ async fn serve_connection(
         let params = request.params;
         let method_log = method.clone();
         let request_id = request.id;
-        let concurrent = crate::plugin::session_api::handles(&method) || {
+        let confirm = method == aoe_plugin_api::MCP_CONFIRM_METHOD;
+        let held = (requests.pending.clone(), requests.generation);
+        let concurrent = confirm || crate::plugin::session_api::handles(&method) || {
             #[cfg(test)]
             {
                 method == TEST_HOLD_METHOD
@@ -1511,6 +1513,26 @@ async fn serve_connection(
                     if method == TEST_HOLD_METHOD {
                         TEST_HOLD.acquire().await.unwrap().forget();
                         return Ok(serde_json::json!({ "held": true }));
+                    }
+                    if confirm {
+                        invocation_ctx.require(aoe_plugin_api::MCP_CONFIRM_CAPABILITY)?;
+                        let deps = invocation_deps.as_ref().ok_or_else(|| {
+                            crate::plugin::host_api::DispatchError::with_kind(
+                                codes::SERVICE_UNAVAILABLE,
+                                "service_unavailable",
+                                "the daemon has no user to ask",
+                            )
+                        })?;
+                        let (pending, generation) = held;
+                        let plugin = invocation_ctx.plugin_id.clone();
+                        let held = |id: &str| pending.held_by(id, &plugin, generation);
+                        return crate::plugin::ask_user::AskUser::confirm(
+                            deps.session_service.as_ref(),
+                            &plugin,
+                            &held,
+                            &params,
+                        )
+                        .await;
                     }
                     if crate::plugin::session_api::handles(&method) {
                         match invocation_deps {

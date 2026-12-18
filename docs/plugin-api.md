@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `52`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `53`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -21,7 +21,7 @@ Schema 44 adds the page input hints `input.touch`, `input.key`, and `input.focus
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 52
+api_version = 53
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -32,7 +32,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `52`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `53`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -370,6 +370,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.integration` | Provider-native status and user-requested replies for an agent (`api_version >= 19`). Launch-only agent metadata does not require this capability. |
 | `mcp.rewrite` | Serving the `mcp.rewrite` hook. The worker receives each session's resolved MCP server definitions **including secret env and header values**, and returns the set AoE forwards to the agent (`api_version >= 24`). A distinct, high-severity grant, never implied by another. See [Hooks](#hooks). |
 | `mcp.serve` | Serving MCP servers from the plugin's worker (`api_version >= 26`, requires a `[runtime]` worker). Gives the plugin an authenticated per-session MCP endpoint, so it can answer tool calls an agent makes in that session; the worker never sees the credentials. A distinct, high-severity grant, never implied by another. |
+| `mcp.confirm` | Asking the user of the session that made an MCP tool call to allow or deny something, from inside that call, via `mcp.call.confirm` (`api_version >= 53`, requires `mcp.serve`). The host shows the prompt in that session's transcript with a push notification and returns the answer; it applies nothing itself. See [Asking the user from a tool call](#asking-the-user-from-a-tool-call-api_version--53). Prompted at install like any capability, not high severity: it cannot act by itself, only interrupt you. |
 | `session.transcript.read` | Reading agent text from **any** session via `sessions.last_turn.get`: a structured session's own turns, and the turns a pane session's plugin provides. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
 | `session.transcript.provide` | Recording the turns of a **pane** session's agent through `sessions.transcript.append`, so a Client can read them as cards. A write grant, distinct from `session.transcript.read`, and never implied by it (`api_version >= 47`). See [Providing a pane transcript](#providing-a-pane-transcript). |
 | `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
@@ -755,6 +756,54 @@ Limits:
 
 Any plugin holding `mcp.rewrite` sees the entries from `mcp.session.servers`, with credential references instead of values and `plugin` set. An agent that does not expand references gets none of the plugin-served entries: they are dropped before any hook runs, so no hook sees them. Pi never connects MCP servers, so for a Pi session the host does not ask `mcp.serve` plugins for servers at all. For other agents a hook can replace them by key like any entry. Entries a hook adds with `serve` get their credential only after the last hook. See [Hooks](#hooksmcp_rewrite-api_version--24). If that hook fails for a sandboxed session, the session gets no MCP servers at all, plugin-served ones included.
 
+### Asking the user from a tool call (`api_version >= 53`)
+
+A plugin with `mcp.confirm` can ask the user of the session that made an `mcp.tools.call` to allow or deny something before it acts. While handling the call, the worker sends the host `mcp.call.confirm`; the host shows a **Plugin request** card in that session's transcript, sends a push notification, and replies once the user answers or the wait ends. The host applies nothing: on `accepted` the worker does the work and returns its result from the same tool call.
+
+```json
+{ "jsonrpc": "2.0", "id": 41, "method": "mcp.call.confirm", "params": {
+  "request_id": "h-118",
+  "title": "Schedule a wakeup for another session",
+  "summary": "Once at 2026-12-13 09:00 CET",
+  "details": [ { "label": "Conditions", "value": "none" } ],
+  "verbatim": { "label": "Message", "text": "Check whether the PR is merged.\nIf so, rebase." },
+  "sessions": [ { "label": "Target", "session_id": "3f2c…" } ],
+  "timeout_s": 300
+} }
+```
+
+| Param | Limits | Meaning |
+|---|---|---|
+| `request_id` | required | The `h-<n>` id of an `mcp.tools.call` this worker instance received and has not answered. The prompt goes to that call's session; there is no session param. |
+| `title` | required, 1 to 80 characters | What the plugin wants to do. |
+| `summary` | 300 characters | One more line. |
+| `details` | 12 rows, `label` 40 and `value` 500 characters | Key/value facts. |
+| `verbatim` | `label` 40 characters, `text` 10 KiB and 200 lines | Text the user must read in full, shown monospace with its newlines. |
+| `sessions` | 4 entries, `label` 40 characters | Sessions the action touches. Each `session_id` must be a live session of the calling session's profile; the dashboard shows its title as a link. |
+| `timeout_s` | 30 to 540, default 300 | How long to wait, cut further so 30 s of the call's 600 s ceiling stay for the reply. |
+
+Text fields are single lines except `verbatim.text`: line breaks and tabs become spaces there, and control, bidirectional, zero-width, tag and private-use characters become a visible `⟦U+XXXX⟧` everywhere; trailing whitespace of `verbatim.text` is dropped. Limits apply after that and a field over its limit is refused, not cut. The dashboard renders every field as plain text inside a box captioned "From the plugin", under a header naming the plugin by name and id and the tool (`<server>.<tool>`); the Allow and Deny labels are fixed.
+
+The result is `{ "prompt_id", "outcome" }`, where `outcome` is `accepted`, `denied`, `timed_out` (the wait ended; the prompt is withdrawn), `cancelled` (the daemon saw the agent drop the call, or the worker instance ended) or `unavailable` (the session was trashed, archived or deleted before the user answered; an answer already given stands). Errors carry `data.kind`:
+
+| `data.kind` | Meaning |
+|---|---|
+| `capability_missing` | The manifest lacks, or the user has not approved, `mcp.confirm`. |
+| `unknown_call` | `request_id` is not an open `mcp.tools.call` this worker instance received. |
+| `no_session` | The call was made with the daemon token, so there is no session to ask. |
+| `already_asked` | This call already asked; one prompt per tool call. |
+| `too_many_pending` | One open prompt per plugin and session, three per session across plugins, eight per plugin. |
+| `rate_limited` | Ten prompts per plugin and session or sixty per plugin in a rolling hour, or a deny of this plugin in this session in the last two minutes. `data.retry_after_s` says when to try again. |
+| `invalid_params` | `data.field` names the field that breaks a limit. |
+| `session_unavailable` | The calling session is trashed, archived or gone. |
+| `not_structured` | The calling session is in the terminal view, which has no answer control. |
+| `call_ending` | Less than 10 s of the wait would be left once 30 s of the call's ceiling are kept for the reply. |
+| `read_only`, `cityhall_mode` | The daemon cannot take answers. |
+
+While a prompt is open the session shows `Waiting`, and the host sends the agent a progress notification every 30 s, when the agent asked for progress, so its client keeps the call open. Plugin endpoints are stateless, so an MCP `notifications/cancelled` cannot reach the call: the prompt is withdrawn only once the HTTP server notices the agent closed the connection, which it does when it next writes to it. That usually means the next progress notification, so withdrawal within about 30 s is likely but not guaranteed. An agent that asked for no progress gets one JSON reply and nothing is written before it, so a call it drops keeps its prompt open until the prompt times out, and the user can still allow it. Allowing needs a recent passphrase on a login-gated daemon, denying never does (`POST /api/sessions/{id}/plugin-prompts/{prompt_id}` in the [HTTP API](api.md#post-apisessionsidplugin-promptsprompt_id)). No worker method, plugin page or session MCP tool can answer a prompt. Prompts live in memory: a worker or daemon restart ends the call and the prompt with it, and nothing was allowed. A worker that applied an allowed action and then died before replying leaves the agent with a failed call, so make the action idempotent and visible in your own state. Terminal-view sessions get no plugin servers, so every prompt lands in a structured view; the TUI has no answer control yet, so a user there sees the push notification and answers in the dashboard.
+
+A worker process with `process.spawn` or filesystem access runs as you and can reach the daemon's owner socket like any of your processes, so these rules keep honest plugins and confused agents from answering, not a hostile process that already runs as you.
+
 ## Provider calls (`api_version >= 30`)
 
 A worker can expose methods that the daemon calls on request, for `aoe plugin call <id> <name> [--params <JSON>]`, `POST /api/plugins/{id}/provider-calls/{name}` (the body is the params) and the plugin's own pages through [`request`](#page-bridge). Only an enabled, granted plugin is called, and only for a name its manifest declares.
@@ -812,6 +861,8 @@ A pane session's agent writes to its terminal, so the Daemon sees no ACP events 
 Only a **pane** session accepts an append. A worker's runtime records its own transcript from the agent's own events, and a call against one is refused with `worker_runtime` rather than mixed into that log.
 
 Only the plugin that provides the session's agent may append: the one whose `[[agent_integrations]]` entry supplies the row's tool. A `custom_agents` entry launches another program and owns nothing; an `agent_command_override` wraps the plugin's program and keeps ownership. Another holder of `session.transcript.provide` is refused with `plugin_not_declaring`, so no plugin can take the turn id the integrating plugin's own turn would use.
+
+The append needs both the `session.transcript.provide` grant and ownership by the plugin whose `[[agent_integrations]]` entry supplies the session's tool. A plugin without the matching entry is refused with `plugin_not_declaring` and writes no turn. The Daemon's surface document reports `structured.transcript: plugin` when that owning plugin holds the grant and the session's configuration leaves the tool to the plugin rather than launching a `custom_agents` command under it. An `agent_command_override` still counts as the plugin's program, wrapped. The report does not follow the pane's live status: a stopped or archived pane keeps the turns it recorded, so the document keeps naming its source.
 
 **Request.** `{ session_id, turn_id, entries }`.
 
@@ -1030,7 +1081,7 @@ A page `id` uses only letters, digits, `-` and `_`, and is unique among the plug
 
 The entry must be one self-contained file: inline every script and style, and embed images, video and audio as `data:` or `blob:` URLs. The host serves only that file, at `GET /api/plugins/{id}/pages/{page_id}` for an active plugin, uncached. Its policy sandboxes the document (`sandbox allow-scripts allow-downloads`), so it gets an opaque origin even when the URL is opened directly, runs the inline script and style and `data:`/`blob:` images, video and audio, and blocks every other resource load, connection and form submission. On a click, the page may show a video or any other element full screen; older hosts refuse it, so check `document.fullscreenEnabled`. A script tag whose src is `/plugin-page-bridge.js`, quoted or not, is replaced with the script when the page is served, so the opaque document does not fetch the host. Load it to forward touches, host shortcuts, and focus. Schema 44 adds those hints. Do not raise `api_version` only to load the script. Set it to 44 when the plugin requires a host that accepts them. As a second layer, the URL refuses any query string and any request whose `Sec-Fetch-Dest` is present and not `iframe`, and only the dashboard may frame it. Browsers send `Sec-Fetch-Dest` only over HTTPS or to localhost, so a dashboard reached over plain HTTP by LAN IP relies on the sandbox alone.
 
-The dashboard opens a page at `/plugins/{id}/{page_id}`, from its TopBar button (with the `status-bar` badges, collapsed into a "+N" popover when the header is too narrow), its row under Search in the sidebar when `placement = "sidebar"` (in the TopBar instead while the sidebar is hidden), its row in the session drawer on a phone, or the command palette, in an iframe with `sandbox="allow-scripts allow-downloads"` and nothing else. A sidebar page opens inside the session layout with the sidebar and no Back button, and a header page takes the full width with Back. The page cannot read dashboard storage or cookies, call the API, submit forms, open windows or navigate the dashboard; the bridge is its only sanctioned data path. A page navigating its own frame with data in the URL is not blocked in every browser, an accepted residual channel ([ADR 0005](adr/0005-plugin-pages-for-the-session-board.md)). A page opens an external link through the bridge method [`openUrl`](#page-bridge) and cannot open windows itself. It can save a file by clicking an `<a download>` on a `blob:` URL. `allow-downloads` does not require a user gesture, so a page can also start a download from script; the browser's own download protections apply and vary by browser, and Safari can block a download started after an `await`. Start downloads from a click handler. A manifest with `api_version >= 18` can rely on downloads being allowed. A page that reloads itself more than 60 seconds after opening loses its authentication when device binding is on; reopen it from the dashboard instead.
+The dashboard opens a page at `/plugins/{id}/{page_id}`, from its TopBar button (with the `status-bar` badges, collapsed into a "+N" popover when the header is too narrow), its row under Search in the sidebar when `placement = "sidebar"` (in the TopBar instead while the sidebar is hidden), its row in the session drawer on a phone, or the command palette, in an iframe with `sandbox="allow-scripts allow-downloads"` and nothing else. A sidebar page opens inside the session layout with the sidebar and no Back button, and a header page takes the full width with Back. While an on-screen keyboard is open, the iframe ends where the keyboard starts, unless a session is open below the page. The page cannot read dashboard storage or cookies, call the API, submit forms, open windows or navigate the dashboard; the bridge is its only sanctioned data path. A page navigating its own frame with data in the URL is not blocked in every browser, an accepted residual channel ([ADR 0005](adr/0005-plugin-pages-for-the-session-board.md)). A page opens an external link through the bridge method [`openUrl`](#page-bridge) and cannot open windows itself. It can save a file by clicking an `<a download>` on a `blob:` URL. `allow-downloads` does not require a user gesture, so a page can also start a download from script; the browser's own download protections apply and vary by browser, and Safari can block a download started after an `await`. Start downloads from a click handler. A manifest with `api_version >= 18` can rely on downloads being allowed. A page that reloads itself more than 60 seconds after opening loses its authentication when device binding is on; reopen it from the dashboard instead.
 
 With `visible_when` set, the page is listed only while that setting is on: otherwise it is missing from the sidebar, the TopBar, the phone drawer and the command palette, and a direct link still opens it. A change shows on the dashboard's next poll, with no reload or restart. The host reads the global value, the same for every profile; a setting never changed uses its declared `default`, or off without one. A `per_project` override is ignored, since pages are not tied to a project. `GET /api/plugins/ui-state` still lists the page, with `hidden: true`.
 

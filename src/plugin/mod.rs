@@ -2,6 +2,7 @@
 
 mod agent_definition;
 pub mod agent_integration;
+pub(crate) mod ask_user;
 pub mod auto_update;
 pub(crate) mod bundled_agents;
 pub mod changelog;

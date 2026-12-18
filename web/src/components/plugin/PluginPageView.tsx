@@ -27,6 +27,7 @@ import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/
 import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
+import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { setPluginPageTextFocused } from "../../lib/editingFocus";
 import { usePersistedFlag } from "../usePersistedFlag";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
@@ -248,6 +249,9 @@ export function PluginPageView({
   const [wantsMaximized, setMaximized] = useState(false);
   const splitOpen = shown !== null;
   const maximized = splitOpen && wantsMaximized;
+  const { keyboardHeight } = useMobileKeyboard();
+  // A session below the page is where the keyboard opens, and clears it by itself.
+  const coveredHeight = splitOpen && side === "below" ? 0 : keyboardHeight;
   const selectionRef = useRef({ sessionId: shown, splitView });
   const openSessionRef = useRef<(id: string) => void>(navigateToSession);
   useEffect(() => {
@@ -498,6 +502,10 @@ export function PluginPageView({
             // Invisible until loaded: WebKit paints a loading frame white over any background.
             // No pointer events mid-drag: the frame would swallow the divider's mousemoves.
             className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
+            // The hook leaves out the home indicator, which the frame reaches under.
+            style={
+              coveredHeight > 0 ? { marginBottom: `calc(${coveredHeight}px + var(--safe-area-bottom))` } : undefined
+            }
             data-aoe-plugin-page=""
             data-testid="plugin-page-frame"
           />

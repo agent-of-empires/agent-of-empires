@@ -5,7 +5,7 @@
 //! and adds its own `impl Instance` block.
 
 use crate::session::CaptureStorage;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -876,9 +876,10 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub queued_prompt_next_seq: u64,
 
-    /// Digests of submission IDs that left the queue or began a worker handoff.
+    /// Digests of submission IDs that left the queue or began a worker handoff, oldest first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) prompt_receipts: Option<BTreeMap<String, crate::acp::dispatch::PromptReceipt>>,
+    pub(crate) prompt_receipts:
+        Option<indexmap::IndexMap<String, crate::acp::dispatch::PromptReceipt>>,
 
     /// Explicit ACP approval-mode id this session should run under (#2897),
     /// applied via `session/set_mode` after every worker (re)spawn, taking

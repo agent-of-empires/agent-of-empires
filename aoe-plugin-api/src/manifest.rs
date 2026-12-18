@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{CapabilityId, PluginId, API_VERSION, MCP_SERVE_CAPABILITY};
+use crate::{CapabilityId, PluginId, API_VERSION, MCP_CONFIRM_CAPABILITY, MCP_SERVE_CAPABILITY};
 
 /// Parsed and validated `aoe-plugin.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2940,6 +2940,22 @@ impl PluginManifest {
                 "the mcp.serve capability requires a runtime worker".into(),
             );
         }
+        if self
+            .capabilities
+            .iter()
+            .any(|c| c.as_str() == MCP_CONFIRM_CAPABILITY)
+        {
+            check(
+                self.api_version >= 53,
+                "the mcp.confirm capability requires api_version >= 53".into(),
+            );
+            check(
+                self.capabilities
+                    .iter()
+                    .any(|c| c.as_str() == MCP_SERVE_CAPABILITY),
+                "the mcp.confirm capability requires mcp.serve".into(),
+            );
+        }
         if self.api_version < 29 {
             check(
                 self.ui.iter().all(|u| !u.lazy),
@@ -3373,6 +3389,29 @@ mod tests {
             ),
         ]);
         PluginManifest::from_toml_str(&toml(26, true)).expect("v26 mcp.serve parses");
+    }
+
+    #[test]
+    fn mcp_confirm_capability_is_validated() {
+        let toml = |v: u32, caps: &str| {
+            format!(
+                "id = \"acme.gate\"\nname = \"Gate\"\nversion = \"1.0.0\"\napi_version = {v}\ncapabilities = [{caps}]\n[runtime]\nkind = \"command\"\ncommand = [\"bin/worker\"]\n"
+            )
+        };
+        let all = "\"runtime.worker\", \"mcp.serve\", \"mcp.confirm\"";
+        rejects(&[
+            (
+                "mcp.confirm below v53",
+                toml(52, all),
+                "mcp.confirm capability requires api_version >= 53",
+            ),
+            (
+                "mcp.confirm without mcp.serve",
+                toml(53, "\"runtime.worker\", \"mcp.confirm\""),
+                "mcp.confirm capability requires mcp.serve",
+            ),
+        ]);
+        PluginManifest::from_toml_str(&toml(53, all)).expect("v53 mcp.confirm parses");
     }
 
     #[test]

@@ -1431,8 +1431,8 @@ curl -sS \
 
 What this Session's runtime can serve each Client, so a Client attaches to a
 surface that exists instead of inferring one from the view. Every value comes
-from the runtime alone: no `[[agent_integrations]]` declaration changes the
-document, and the read touches no instance directory.
+from the runtime and the agent's `[[agent_integrations]]` declaration, and the
+read touches no instance directory.
 
 **Response fields**
 
@@ -1446,12 +1446,10 @@ document, and the read touches no instance directory.
 `live_send` and `attachment` are `single` and `many` today: they are constants
 until the attachment record exists, which is a later change.
 
-On a `worker` runtime, `structured.transcript`, `prompt` and `plan` name
-`worker`, because that runtime's event log and ACP dispatch carry them. On a
-`pane` runtime all three are `none` today: core parses no provider transcript
-into its event log, and this surface has no way to deliver a composer prompt
-into a pane. A terminal prompt still reaches the pane by other paths, such as a
-keystroke or `create_session`'s initial prompt.
+`structured.transcript` is `worker` on a `worker` runtime, `plugin` on a `pane`
+runtime whose agent integration declares `session.transcript.provide`, and
+`none` where nothing feeds one. `prompt` and `plan` name `worker` where the
+Daemon's event log and ACP dispatch carry them, and `none` where nothing does.
 `approvals` is `control` on a `worker` runtime and `none` on a `pane` runtime: a
 pane integration's prompt is read and answered by the TUI in process, so the
 Daemon serves no approval path a Client could reach. `keys` is false, because a
@@ -1665,6 +1663,10 @@ Answer what the session asked for through `request_access`, `request_link`, `req
 
 Accepting an escalation stores the level as the session's own `mcp.access`; accepting a link stores it on both sessions (`mcp_links`), and refuses with `409 link_unavailable` when either is trashed, archived, sandboxed or in another profile. Accepting needs a recent passphrase on a login-gated server (`403 elevation_required`); denying does not. `404` when nothing is pending or the session is trashed or archived. Writing the session's `mcp.access` by any route settles a pending escalation that level covers as accepted; a link, adoption, search or wider escalation stays pending.
 
+## POST /api/sessions/{id}/plugin-prompts/{prompt_id}
+
+Answer a plugin prompt: what a plugin's MCP tool asked the session's user from inside a tool call ([plugin API](plugin-api.md#asking-the-user-from-a-tool-call-api_version--53)). The session response lists open ones as `plugin_prompts`, oldest first, each `{id, plugin_id, plugin_name, tool, title, summary?, details?, verbatim?, sessions?, created_at, expires_at}`; every text field is plugin text, so render it as plain text. The JSON body is `{ "accept": bool }`. The Daemon only passes the answer to the plugin, which applies an allowed request itself. Allowing needs a recent passphrase on a login-gated server (`403 elevation_required`); denying does not. `404` when the prompt has already ended (answered, timed out or withdrawn) or the session is trashed or archived.
+
 ## DELETE /api/sessions/{id}/mcp-links/{peer}
 
 End the link between two sessions, from either side. It only narrows reach, so it needs no passphrase.
@@ -1791,9 +1793,11 @@ Only IDs explicitly reported in `deleted` authorize removing local drafts, cache
 Give each new submission a fresh `prompt_id` in `POST /api/sessions/{id}/acp/prompt`.
 Keep that ID when retrying a lost reply, including when falling back to
 `POST /api/sessions/{id}/queue`, whose field is named `id`. New IDs must be
-1 to 256 bytes. The Daemon remembers
-accepted IDs for the life of their Session, including after restart or transcript
-pruning. A request refused before admission can retry with the same ID.
+1 to 256 bytes. The Daemon remembers accepted IDs across restart and transcript
+pruning. Per Session it keeps the newest 1,000 IDs whose outcome is `delivered`
+or `cleared`. A retry with an older ID is admitted as a new prompt. IDs still
+`delivery_unknown` are always kept. A request refused before admission can retry
+with the same ID.
 Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
 the upgrade onward.
 

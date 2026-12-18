@@ -1,11 +1,11 @@
 ---
 name: record-pr-demo
-description: Record a demo video of a PR's change by driving real Chromium against a real `aoe serve` with real tmux sessions, then attach the MP4 to a PR comment, where it plays inline. Use when asked for a demo, video, GIF or recording of a PR or branch, or to show a dashboard change working.
+description: Record a demo video of a PR's change by driving real Chromium against a real `aoe serve` with real tmux sessions, then attach the MP4 to the PR description, where it plays inline. Use when asked for a demo, video, GIF or recording of a PR or branch, or to show a dashboard change working.
 ---
 
 # Record a PR demo
 
-Each clip is evidence a reviewer can watch: a real daemon, real sessions, real browser input, no mocked API. If a behavior cannot be shown for real, say so rather than staging it; where one input truly cannot be produced (a dropped touch end), simulate only that input and say so in the PR comment.
+Each clip is evidence a reviewer can watch: a real daemon, real sessions, real browser input, no mocked API. If a behavior cannot be shown for real, say so rather than staging it; where one input truly cannot be produced (a dropped touch end), simulate only that input and say so in the PR description.
 
 Files beside this one:
 
@@ -89,7 +89,7 @@ Read every contact sheet it prints. Done when each clip visibly shows its behavi
 
 Posting is outward-facing: confirm with the user before this step.
 
-Write the comment to `<out-dir>/body.md`, referencing each clip by relative path, and post it with one `--attach` per clip (gh 2.103 or later):
+Save the PR's current description to `<out-dir>/body.md`, add the demo to it with each clip referenced by relative path, and update the PR with one `--attach` per clip (gh 2.103 or later):
 
 ```md
 **Demo** (real Chromium, debug `aoe serve` at <sha>, real tmux sessions)
@@ -100,10 +100,11 @@ Write the comment to `<out-dir>/body.md`, referencing each clip by relative path
 ```
 
 ```sh
-gh pr comment <N> --body-file <out-dir>/body.md --attach <out-dir>/<clip>.mp4
+gh pr view <N> --json body --jq .body > <out-dir>/body.md   # then add the demo
+gh pr edit <N> --body-file <out-dir>/body.md --attach <out-dir>/<clip>.mp4
 ```
 
-`gh` uploads each file to GitHub's attachment storage and rewrites its reference to the uploaded URL, which renders as a video player. A video reference must be alone in its paragraph. `gh pr create` and `gh pr edit` take `--attach` the same way. Never commit clips to a branch of the repo.
+`gh` uploads each file to GitHub's attachment storage and rewrites its reference to the uploaded URL, which renders as a video player. A video reference must be alone in its paragraph. `gh pr create` takes `--attach` the same way. If `gh` refuses the upload, as it can for a contributor without write access, paste the text of `body.md` into the PR description on GitHub and replace each local reference by dragging its file there, also any that `gh` did upload. For a change without motion, attach a PNG (`page.screenshot()`) instead of a clip. Never commit clips to a branch of the repo.
 
 ## 7. Clean up
 

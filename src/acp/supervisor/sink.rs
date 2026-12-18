@@ -117,6 +117,10 @@ pub trait BroadcastSink: Send + Sync + 'static {
     fn open_subagents(&self, _session_id: &str) -> Vec<SubagentRecord> {
         Vec::new()
     }
+    /// Every subagent the log holds, read before each launch.
+    fn logged_subagent_ids(&self, _session_id: &str) -> std::collections::HashSet<String> {
+        Default::default()
+    }
     /// The same rows, carrying `output_file` so `Supervisor::attach` can
     /// resume tailing a sub-agent that survived a daemon restart.
     fn unresolved_background_agent_launches(
@@ -610,6 +614,10 @@ impl BroadcastSink for ChannelSink {
 
     fn open_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
         self.flushed_store().open_subagents(session_id)
+    }
+
+    fn logged_subagent_ids(&self, session_id: &str) -> std::collections::HashSet<String> {
+        self.flushed_store().logged_subagent_ids(session_id)
     }
 
     fn unresolved_background_agent_launches(

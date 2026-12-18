@@ -2,7 +2,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { NavigationType } from "react-router-dom";
 import { Users } from "lucide-react";
-import { CARD, CAPTION, PHONE_BANNER_CARD } from "../lib/surfaces";
+import { CARD, PHONE_BANNER_CARD } from "../lib/surfaces";
+import { restartForAll, visibleFields } from "../lib/settingRow";
 
 import { useServerDown } from "../lib/connectionState";
 import { useIsWideViewport } from "../hooks/useIsWideViewport";
@@ -32,6 +33,7 @@ import { dispatchThemePickerChanged } from "../hooks/useResolvedTheme";
 import { loadSettings, saveField, useProfileSettings } from "../lib/settingsStore";
 import type { ProfileInfo, SettingsFieldDescriptor } from "../lib/types";
 import { SchemaSection } from "./settings/SchemaSection";
+import { SettingsGroup } from "./settings/SettingsGroup";
 import { SelectField } from "./settings/FormFields";
 import { DiffSettings } from "./settings/DiffSettings";
 import { PanelsSettings } from "./settings/PanelsSettings";
@@ -579,6 +581,56 @@ export function SettingsView({
       return <div className="text-sm text-text-secondary">Loading settings...</div>;
     }
 
+    // A schema section under its own heading. The heading carries "Needs restart" when most open rows need it.
+    const titled = ({
+      title,
+      description,
+      section,
+      values,
+      onlyFields,
+      hideFields,
+      advancedSubtitle,
+      testId,
+      loaded = true,
+      guard = null,
+    }: {
+      title: string;
+      description?: string;
+      section: string;
+      values: Record<string, unknown>;
+      onlyFields?: readonly string[];
+      hideFields?: readonly string[];
+      advancedSubtitle?: string;
+      testId?: string;
+      /** False while the settings load: the heading shows, the rows wait. */
+      loaded?: boolean;
+      /** The schema's loading or error notice, shown in place of the rows. */
+      guard?: ReactNode;
+    }) => {
+      const restartId =
+        !guard && restartForAll(visibleFields(schema, section, onlyFields, hideFields))
+          ? `settings-restart-${section}-${title.replace(/\W+/g, "-")}`
+          : undefined;
+      return (
+        <SettingsGroup title={title} description={description} restartId={restartId} testId={testId}>
+          {guard ??
+            (loaded && (
+              <SchemaSection
+                section={section}
+                schema={schema}
+                focusRequest={focusRequest}
+                values={values}
+                onSaveField={sendSave}
+                onlyFields={onlyFields}
+                hideFields={hideFields}
+                advancedSubtitle={advancedSubtitle}
+                restartAbove={restartId}
+              />
+            ))}
+        </SettingsGroup>
+      );
+    };
+
     // The spinner/retry shown in place of a SchemaSection while the schema
     // loads or after it fails. Returns null once the schema is ready.
     const schemaGuard = () => {
@@ -649,13 +701,10 @@ export function SettingsView({
                   onlyFields={fieldsOnTab(schema, "session", "defaults")}
                   advancedSubtitle="Session-id polling and other session tuning."
                 />
-                <div className="space-y-4">
-                  <h4 className={CAPTION}>Structured view</h4>
-                  <p className="text-meta text-text-secondary">
-                    Defaults for structured-view (ACP) sessions: which agent starts, how many workers run at once, how
-                    much history is replayed on reconnect, and the per-agent model, mode, and thinking defaults below.
-                    These apply when a session renders in the structured view instead of a raw terminal.
-                  </p>
+                <SettingsGroup
+                  title="Structured view"
+                  description="Defaults for structured-view (ACP) sessions: which agent starts, how many workers run at once, how much history is replayed on reconnect, and the per-agent model, mode, and thinking defaults below. These apply when a session renders in the structured view instead of a raw terminal."
+                >
                   <StructuredViewDisplaySettings />
                   <SchemaSection
                     section="acp"
@@ -670,7 +719,7 @@ export function SettingsView({
                     onAfterSave={() => onServerAboutRefresh()}
                     advancedSubtitle="Replay retention caps and daemon watchdog tuning. Touch only when triaging a specific failure mode."
                   />
-                </div>
+                </SettingsGroup>
               </>
             )}
           </div>
@@ -778,10 +827,15 @@ export function SettingsView({
                   )))}
               <PanelsSettings />
             </div>
-            <div className="space-y-4">
-              <h4 className={CAPTION}>Diff</h4>
-              {settings ? <DiffSettings /> : <div className="text-sm text-text-secondary">Loading settings...</div>}
-            </div>
+            <SettingsGroup title="Diff">
+              {settings ? (
+                <div className={`${CARD} py-3`}>
+                  <DiffSettings />
+                </div>
+              ) : (
+                <div className="text-sm text-text-secondary">Loading settings...</div>
+              )}
+            </SettingsGroup>
           </div>
         );
 
@@ -800,8 +854,7 @@ export function SettingsView({
         const sessionHere = fieldsOnTab(schema, "session", "idle-and-sleep");
         return (
           <div className="space-y-6">
-            <div className="space-y-4">
-              <h4 className={CAPTION}>Idle</h4>
+            <SettingsGroup title="Idle">
               <SchemaSection
                 section="session"
                 schema={schema}
@@ -819,33 +872,23 @@ export function SettingsView({
                 onlyFields={fieldsOnTab(schema, "acp", "idle-and-sleep")}
                 onAfterSave={() => onServerAboutRefresh()}
               />
-            </div>
-            <div className="space-y-4">
-              <h4 className={CAPTION}>Sleep</h4>
-              <SchemaSection
-                section="session"
-                schema={schema}
-                focusRequest={focusRequest}
-                values={session}
-                onSaveField={sendSave}
-                onlyFields={sessionHere.filter((f) => SLEEP_FIELDS.includes(f))}
-                advancedSubtitle="When the computer may sleep again."
-              />
-            </div>
+            </SettingsGroup>
+            {titled({
+              title: "Sleep",
+              section: "session",
+              values: session,
+              onlyFields: sessionHere.filter((f) => SLEEP_FIELDS.includes(f)),
+              advancedSubtitle: "When the computer may sleep again.",
+            })}
             {/* Unknown until /api/about answers, so the section appears then rather than showing and vanishing. */}
-            {sectionShownOn("idle-and-sleep", "systemd", daemonPlatform) && (
-              <div className="space-y-4" data-testid="settings-keep-sessions-running">
-                <h4 className={CAPTION}>Keep Sessions running</h4>
-                <SchemaSection
-                  section="systemd"
-                  schema={schema}
-                  focusRequest={focusRequest}
-                  values={settings?.systemd ?? {}}
-                  onSaveField={sendSave}
-                  advancedSubtitle="The slice, and memory and process limits per Session."
-                />
-              </div>
-            )}
+            {sectionShownOn("idle-and-sleep", "systemd", daemonPlatform) &&
+              titled({
+                title: "Keep Sessions running",
+                testId: "settings-keep-sessions-running",
+                section: "systemd",
+                values: settings?.systemd ?? {},
+                advancedSubtitle: "The slice, and memory and process limits per Session.",
+              })}
           </div>
         );
       }
@@ -860,16 +903,7 @@ export function SettingsView({
               values={settings?.updates ?? {}}
               onSaveField={sendSave}
             />
-            <div className="space-y-4">
-              <h4 className={CAPTION}>Daemon</h4>
-              <SchemaSection
-                section="serve"
-                schema={schema}
-                focusRequest={focusRequest}
-                values={settings?.serve ?? {}}
-                onSaveField={sendSave}
-              />
-            </div>
+            {titled({ title: "Daemon", section: "serve", values: settings?.serve ?? {} })}
           </div>
         );
 
@@ -935,36 +969,15 @@ export function SettingsView({
         return (
           <div className="space-y-6">
             <NotificationSettings />
-            <div className="space-y-4">
-              <div>
-                <h4 className={CAPTION}>Server defaults</h4>
-                <p className="px-1 -mt-1 text-[13px] md:text-body text-text-secondary">
-                  What sends a push notification, for every browser.
-                </p>
-              </div>
-              {settings && (
-                <SchemaSection
-                  section="web"
-                  schema={schema}
-                  focusRequest={focusRequest}
-                  values={web}
-                  onSaveField={sendSave}
-                  hideFields={[...fieldsOnTab(schema, "web", "layout"), ...fieldsOnTab(schema, "web", "web-terminal")]}
-                />
-              )}
-            </div>
-            <div className="space-y-4">
-              <h4 className={CAPTION}>Sounds</h4>
-              {settings && (
-                <SchemaSection
-                  section="sound"
-                  schema={schema}
-                  focusRequest={focusRequest}
-                  values={settings.sound ?? {}}
-                  onSaveField={sendSave}
-                />
-              )}
-            </div>
+            {titled({
+              title: "Server defaults",
+              description: "What sends a push notification, for every browser.",
+              section: "web",
+              values: web,
+              hideFields: [...fieldsOnTab(schema, "web", "layout"), ...fieldsOnTab(schema, "web", "web-terminal")],
+              loaded: !!settings,
+            })}
+            {titled({ title: "Sounds", section: "sound", values: settings?.sound ?? {}, loaded: !!settings })}
           </div>
         );
       }
@@ -973,25 +986,15 @@ export function SettingsView({
         return (
           <div className="space-y-6">
             <TerminalSettings />
-            <div className="space-y-4">
-              <div>
-                <h3 className={CAPTION}>Every browser</h3>
-                <p className="px-1 -mt-1 text-[13px] md:text-body text-text-secondary">
-                  Saved by AoE, so each browser you use shows the same.
-                </p>
-              </div>
-              {schemaGuard() ??
-                (settings && (
-                  <SchemaSection
-                    section="web"
-                    schema={schema}
-                    focusRequest={focusRequest}
-                    values={web}
-                    onSaveField={sendSave}
-                    onlyFields={fieldsOnTab(schema, "web", "web-terminal")}
-                  />
-                ))}
-            </div>
+            {titled({
+              title: "Every browser",
+              description: "Saved by AoE, so each browser you use shows the same.",
+              section: "web",
+              values: web,
+              onlyFields: fieldsOnTab(schema, "web", "web-terminal"),
+              loaded: !!settings,
+              guard: schemaGuard(),
+            })}
           </div>
         );
       case "security":
@@ -1058,7 +1061,7 @@ export function SettingsView({
   const pageIntro = settingsPage(activeTab).intro;
 
   return (
-    // On a wide screen the nav sits on the canvas and the section in a card, as a Session's views do.
+    // On a wide screen the nav and the page share the canvas; each section is one card of rows.
     <div
       className="flex-1 flex flex-col overflow-hidden bg-surface-900 md:bg-transparent"
       onFocus={(e) => (lastFocused.current = e.target)}
@@ -1161,14 +1164,17 @@ export function SettingsView({
 
         {/* Content area. Owns its bottom home-indicator clearance now that the
             App root no longer reserves it (see index.css .safe-area-inset). */}
-        <div
-          className="flex-1 overflow-y-auto md:mr-2 md:mb-2 md:rounded-xl md:border md:border-surface-700/45 md:bg-surface-900 md:shadow-md"
-          style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
-        >
-          {/* Skills renders its own two-pane layout and needs the full window
-              width; every other tab keeps a generous but capped width so
-              label-to-control gaps don't stretch across an ultrawide monitor. */}
-          <div className={activeTab === "skills" ? "p-4 md:p-6 space-y-5" : "p-4 md:p-6 max-w-5xl mx-auto space-y-5"}>
+        <div className="flex-1 overflow-y-auto" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
+          {/* Skills renders its own two-pane layout and needs the full window width. Every other page is one
+              column beside the nav, so a control stays near its label on a wide screen. */}
+          <div
+            data-testid="settings-page"
+            className={
+              activeTab === "skills"
+                ? "p-4 md:p-6 space-y-5"
+                : "p-4 md:px-8 md:py-8 lg:px-12 md:max-lg:max-w-[calc(760px+4rem)] lg:max-w-[calc(760px+6rem)] space-y-5"
+            }
+          >
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
               <div className="flex items-center gap-3">
                 {/* A phone's header carries the section's name. */}

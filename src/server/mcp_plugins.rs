@@ -9,7 +9,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ResultType, ServerCapabilities, ServerConfig,
+    ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ResultType,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -20,6 +21,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use super::auth::AuthenticatedPluginCaller;
+use super::plugin_prompts::PluginPrompts;
 use super::state::AppState;
 use crate::plugin::worker_call::WorkerCall;
 use crate::plugin::worker_requests::{CallTicket, WorkerRef, WorkerRequestError};
@@ -39,6 +41,9 @@ pub const MCP_SERVE_START_WAIT: Duration = Duration::from_secs(5);
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const CALL_FAILED_TEXT: &str = "The plugin MCP server could not complete this call.";
 const LIST_FAILED_TEXT: &str = "The plugin MCP server is unavailable.";
+/// How often a call waiting on a plugin prompt tells its client it is alive; clients abort a
+/// call that stays silent for a few minutes.
+const PROMPT_KEEPALIVE: Duration = Duration::from_secs(30);
 
 /// Serves `/mcp/plugins/{plugin}/{server}`. Plugin and server come from the authenticated
 /// caller, which auth parsed from the raw path, never from a percent-decoded `Path`.
@@ -67,7 +72,7 @@ pub(super) async fn plugin_endpoint(
     let Some(host) = state.plugin_host.clone() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    forward(host, caller, manifest_hash, request).await
+    forward(host, Some(state), caller, manifest_hash, request).await
 }
 
 /// The manifest hash of `plugin` when it is among `manifests` and declares `mcp.serve`; the
@@ -86,14 +91,17 @@ fn serves_mcp<'a>(
         .map(|(_, hash)| hash.to_string())
 }
 
+/// `state` records each forwarded tool call so its worker may ask the user during it.
 async fn forward(
     worker: Arc<dyn WorkerCall>,
+    state: Option<Arc<AppState>>,
     caller: AuthenticatedPluginCaller,
     manifest_hash: String,
     request: Request,
 ) -> Response {
     let handler = PluginServerHandler {
         worker,
+        state,
         caller: Arc::new(caller),
         manifest_hash: Arc::from(manifest_hash),
     };
@@ -125,6 +133,7 @@ impl WorkerResult for CallToolResult {
 #[derive(Clone)]
 struct PluginServerHandler {
     worker: Arc<dyn WorkerCall>,
+    state: Option<Arc<AppState>>,
     caller: Arc<AuthenticatedPluginCaller>,
     /// The manifest the endpoint was admitted under.
     manifest_hash: Arc<str>,
@@ -170,11 +179,12 @@ impl PluginServerHandler {
 
     async fn request<T: WorkerResult>(
         &self,
+        ticket: &CallTicket,
         method: &'static str,
         params: Value,
         context: &RequestContext<RoleServer>,
     ) -> Result<T, Failure> {
-        let result = self.exchange(method, params, context).await;
+        let result = self.exchange(ticket, method, params, context).await;
         let (plugin, server) = (&self.caller.plugin, &self.caller.server);
         match &result {
             Ok(_) => {}
@@ -193,18 +203,18 @@ impl PluginServerHandler {
         result
     }
 
+    /// `ticket`'s envelope id is what the worker sees, so `mcp.cancel` names this request
+    /// unambiguously, and the ticket records which worker instance received it.
     async fn exchange<T: WorkerResult>(
         &self,
+        ticket: &CallTicket,
         method: &'static str,
         params: Value,
         context: &RequestContext<RoleServer>,
     ) -> Result<T, Failure> {
         let plugin = self.caller.plugin.as_str();
-        // The ticket's envelope id is what the worker sees, so `mcp.cancel` names this request
-        // unambiguously, and the ticket records which worker instance received it.
-        let ticket = self.worker.new_ticket();
         let call = self.worker.call_as(
-            &ticket,
+            ticket,
             WorkerRef {
                 plugin_id: plugin,
                 manifest_hash: &self.manifest_hash,
@@ -214,16 +224,37 @@ impl PluginServerHandler {
             MCP_SERVE_START_WAIT,
             MCP_SERVE_CALL_TIMEOUT,
         );
-        let reply = tokio::select! {
-            reply = call => reply,
-            // rmcp cancels the context when the HTTP client goes away mid-request.
-            () = context.ct.cancelled() => {
-                self.cancel(&ticket).await;
-                return Err(Failure::Cancelled);
+        tokio::pin!(call);
+        let mut beats = tokio::time::interval_at(
+            tokio::time::Instant::now() + PROMPT_KEEPALIVE,
+            PROMPT_KEEPALIVE,
+        );
+        let token = context.meta.get_progress_token();
+        let mut sent = 0.0;
+        let reply = loop {
+            tokio::select! {
+                reply = &mut call => break reply,
+                // rmcp cancels the context when the HTTP client goes away mid-request.
+                () = context.ct.cancelled() => {
+                    self.cancel(ticket).await;
+                    return Err(Failure::Cancelled);
+                }
+                _ = beats.tick() => {
+                    let waiting = self
+                        .state
+                        .as_ref()
+                        .is_some_and(|s| s.plugin_prompts.waits_on_call(ticket.id()));
+                    if let (true, Some(token)) = (waiting, &token) {
+                        sent += 1.0;
+                        let progress = ProgressNotificationParam::new(token.clone(), sent)
+                            .with_message("Waiting for the user");
+                        let _ = context.peer.notify_progress(progress).await;
+                    }
+                }
             }
         };
         if matches!(reply, Err(WorkerRequestError::Timeout)) {
-            self.cancel(&ticket).await;
+            self.cancel(ticket).await;
         }
         let value = reply.map_err(Failure::Worker)?;
         if serde_json::to_vec(&value).map_or(true, |bytes| bytes.len() > MAX_RESULT_BYTES) {
@@ -264,7 +295,8 @@ impl ServerHandler for PluginServerHandler {
             Some(cursor) => self.params(json!({"cursor": cursor})),
             None => self.params(json!({})),
         };
-        self.request("mcp.tools.list", params, &context)
+        let ticket = self.worker.new_ticket();
+        self.request(&ticket, "mcp.tools.list", params, &context)
             .await
             .map_err(|_| ErrorData::internal_error(LIST_FAILED_TEXT, None))
     }
@@ -274,12 +306,23 @@ impl ServerHandler for PluginServerHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let ticket = self.worker.new_ticket();
+        let _call = self.state.as_ref().map(|state| {
+            PluginPrompts::open_call(
+                state,
+                ticket.id(),
+                &self.caller.plugin,
+                self.caller.session.as_deref(),
+                format!("{}.{}", self.caller.server, request.name),
+                std::time::Instant::now() + MCP_SERVE_CALL_TIMEOUT,
+            )
+        });
         let params = self.params(json!({
             "name": request.name,
             "arguments": request.arguments.unwrap_or_default(),
         }));
         let result = self
-            .request::<CallToolResult>("mcp.tools.call", params, &context)
+            .request::<CallToolResult>(&ticket, "mcp.tools.call", params, &context)
             .await
             .unwrap_or_else(|_| CallToolResult::error(vec![ContentBlock::text(CALL_FAILED_TEXT)]));
         Ok(result.into())
@@ -947,7 +990,13 @@ mod tests {
         let app = axum::Router::new().route(
             "/mcp/plugins/{plugin}/{server}",
             any(move |req: axum::extract::Request| {
-                forward(worker.clone(), caller.clone(), FAKE_HASH.to_string(), req)
+                forward(
+                    worker.clone(),
+                    None,
+                    caller.clone(),
+                    FAKE_HASH.to_string(),
+                    req,
+                )
             }),
         );
         Fake { app, calls, notes }

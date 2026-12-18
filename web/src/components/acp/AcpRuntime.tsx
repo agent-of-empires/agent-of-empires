@@ -23,6 +23,7 @@ import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   clearDraft,
   exclusiveRestore,
+  getDraft,
   getDraftAttachments,
   notifyAttachmentRestoreFailure,
   setDraftAttachments,
@@ -215,8 +216,9 @@ export function AcpRuntime({
 
   // A send nothing kept goes back in the Session's composer on screen when it settles (after a reopen, another
   // runtime's) if that holds nothing, its row dropped so the text shows once. Otherwise it stays in the transcript,
-  // labelled Not sent: over newer text, a recalled message or staged files (or files not loaded yet), and with no
-  // composer mounted, where only a stored draft could take it and nothing confirms that write.
+  // labelled Not sent: over newer text (here, or saved by another tab), a recalled message or staged files (or files
+  // not loaded yet), and with no composer mounted, where only a stored draft could take it and nothing confirms that
+  // write.
   const {
     sendPrompt: send,
     forgetUnsentPrompt,
@@ -246,6 +248,7 @@ export function AcpRuntime({
         owner &&
         field &&
         !field.occupied() &&
+        [outcome.text, ""].includes(getDraft(sessionId)) &&
         owner.attachmentsLoaded.current &&
         owner.attachments.current.length === 0
       ) {

@@ -104,6 +104,7 @@ pub(crate) async fn project_sessions(
             );
             session.acp_worker_start = acp_worker_start;
             session.access_request = state.access_requests.get(&inst.id).map(Box::new);
+            session.plugin_prompts = state.plugin_prompts.for_session(&inst.id);
             // Archived and trashed rows render stopped; skip the resume check.
             if !inst.is_archived() && !inst.is_trashed() {
                 session.context_resume = Some(context_resume_with(inst, || {
@@ -115,6 +116,24 @@ pub(crate) async fn project_sessions(
                 }));
             }
             if structured_live {
+                // Children work only under a running worker; stopped sessions
+                // skip the scan.
+                if acp_worker_state == crate::daemon::AcpWorkerState::Running {
+                    let mut active = state.acp_event_store.active_subagents(&inst.id);
+                    session.subagents_total = active.len();
+                    session.subagents = active
+                        .split_off(active.len().saturating_sub(5))
+                        .into_iter()
+                        .map(|child| SubagentSummary {
+                            title: child
+                                .title
+                                .or(child.description)
+                                .unwrap_or_else(|| "Subagent".into()),
+                            id: child.session_id,
+                            state: child.state.wire_str().into(),
+                        })
+                        .collect();
+                }
                 session.pending_approvals = settleable_approvals(state, &inst.id, acp_worker_state)
                     .into_iter()
                     .map(|approval| PendingApproval {
@@ -1457,6 +1476,7 @@ mod workspace_ordering_tests {
             mcp_access: aoe_daemon_client::McpAccess::Inherit,
             mcp_links: Vec::new(),
             access_request: None,
+            plugin_prompts: Vec::new(),
             sandbox_container_name: None,
             outside_repository: false,
             scratch: false,
@@ -1515,6 +1535,8 @@ mod workspace_ordering_tests {
             next_wakeup_reason: None,
             monitor_active: false,
             monitor_description: None,
+            subagents: Vec::new(),
+            subagents_total: 0,
             urgent: false,
             pinned_at: None,
             archived_at: None,

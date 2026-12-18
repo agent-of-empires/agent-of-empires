@@ -3279,6 +3279,27 @@ describe("server queue", () => {
       expect(result.current.state.interactionError).toBeNull();
     });
 
+    it("says why in the strip of a view reopened while the send was out", async () => {
+      serverQueue.set("f2", row("f2", "failing"));
+      promptFailures.set("failing", 400);
+      const held = Promise.withResolvers<void>();
+      promptPostHeld = held.promise;
+      const first = await openSession("sess-f2");
+      const queued = first.result.current.state.queuedPrompts.find((q) => q.id === "f2")!;
+      calls.length = 0;
+      const send = first.result.current.sendQueuedNow(queued);
+      await waitFor(() => expect(posts("/acp/prompt")).toHaveLength(1));
+      first.unmount();
+      const reopened = await openSession("sess-f2");
+      await act(async () => {
+        held.resolve();
+        await send;
+      });
+      await flushAsync();
+      expect(reopened.result.current.state.interactionError?.message).toBe("Could not send prompt (400). rejected");
+      expect(reopened.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["f2"]);
+    });
+
     it("drops the row quietly when the drain claimed it first", async () => {
       serverQueue.set("r1", row("r1", "raced"));
       const result = await sendNow("r1", () => serverQueue.delete("r1"));

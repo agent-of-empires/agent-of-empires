@@ -88,6 +88,9 @@ pub struct SpawnConfig {
     pub seed_history_replay: bool,
     /// A conversation existed before this launch, so replacing it must be announced.
     pub prior_conversation: bool,
+    /// Subagents the event log holds, read before each launch: a
+    /// `session/load` replay leaves them as logged.
+    pub logged_subagents: std::collections::HashSet<String>,
     /// Exported as `AOE_ARTIFACT_DIR` to host agents (#2587).
     pub artifact_dir: Option<PathBuf>,
     /// `(wrapper, base)` when an `agent_detect_as` wrapper runs its base

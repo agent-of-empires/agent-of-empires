@@ -198,6 +198,8 @@ export function MobileMainPane({
                   accessRequest={session.access_request}
                   accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
                   accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
+                  pluginPrompts={session.plugin_prompts}
+                  sessionTitle={(id) => sessions.find((s) => s.id === id)?.title}
                   onSessionMutation={onSessionMutation}
                   settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                   agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}

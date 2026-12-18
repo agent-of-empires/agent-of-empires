@@ -1,6 +1,9 @@
 //! MCP server naming rules and limits for plugin-served servers.
 
 pub const MCP_SERVE_CAPABILITY: &str = "mcp.serve";
+/// Asking the calling session's user from inside a served tool call (`mcp.call.confirm`).
+pub const MCP_CONFIRM_CAPABILITY: &str = "mcp.confirm";
+pub const MCP_CONFIRM_METHOD: &str = "mcp.call.confirm";
 pub const MCP_SERVE_MAX_PER_PLUGIN: usize = 64;
 
 const MAX_NAME_LEN: usize = 128;
