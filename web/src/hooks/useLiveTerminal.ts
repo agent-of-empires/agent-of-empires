@@ -472,14 +472,20 @@ export function useLiveTerminal(
     const onResume = () => {
       // A hidden page redials when it becomes visible, not on the network event it saw meanwhile.
       if (document.visibilityState !== "visible") return;
+      // A pagehide-only resume consumes the hide so the next short hide is measured on its own.
+      hiddenAt = 0;
       tryAutoReconnect(true);
+    };
+    const onHide = () => {
+      // A hide gives the next show its own dial, even inside this resume's grace.
+      if (hiddenAt !== 0) return;
+      hiddenAt = Date.now();
+      resumeEpoch += 1;
+      resumeWindowEnd = 0;
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        // A hide gives the next show its own dial, even inside this resume's grace.
-        hiddenAt = Date.now();
-        resumeEpoch += 1;
-        resumeWindowEnd = 0;
+        onHide();
         return;
       }
       if (document.visibilityState !== "visible") return;
@@ -490,6 +496,7 @@ export function useLiveTerminal(
       tryAutoReconnect(suspended);
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopPagehide = listen(onHide, [window, "pagehide"]);
     const stopNetwork = listen(onResume, [window, "online"], [window, "pageshow"]);
 
     return () => {
@@ -499,6 +506,7 @@ export function useLiveTerminal(
       disposeInflater();
       stopProbe();
       stopVisibility();
+      stopPagehide();
       stopNetwork();
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       const ws = wsRef.current;

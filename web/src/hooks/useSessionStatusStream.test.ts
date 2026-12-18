@@ -148,4 +148,61 @@ describe("useSessionStatusStream", () => {
     expect(FakeSocket.all[1]!.close).not.toHaveBeenCalled();
     expect(handlers.onResync).not.toHaveBeenCalled();
   });
+
+  it("redials a backoff dial left CONNECTING when the page resumes", () => {
+    mount();
+    const first = FakeSocket.all[0]!;
+    act(() => first.onopen?.());
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    act(() => void vi.advanceTimersByTime(5_000));
+    act(() => first.onclose?.());
+    act(() => void vi.advanceTimersByTime(200));
+    const hiddenDial = FakeSocket.all[1]!;
+    expect(hiddenDial).toBeDefined();
+
+    // A dial that began while hidden has not proved itself. Its age must not consume this resume.
+    act(() => void vi.advanceTimersByTime(1_000));
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+
+    expect(hiddenDial.close).toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(3);
+  });
+
+  it("keeps a stream that opened while hidden through the resume", () => {
+    mount();
+    const first = FakeSocket.all[0]!;
+    act(() => first.onopen?.());
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    act(() => void vi.advanceTimersByTime(5_000));
+    act(() => first.onclose?.());
+    act(() => void vi.advanceTimersByTime(200));
+    const replacement = FakeSocket.all[1]!;
+    act(() => replacement.onopen?.());
+
+    // This replacement completed its handshake while hidden; returning must not replace it again.
+    act(() => void vi.advanceTimersByTime(1_000));
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+
+    expect(replacement.close).not.toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  it("redials on pageshow after a pagehide without a visibilitychange", () => {
+    mount();
+    const first = FakeSocket.all[0]!;
+    act(() => first.onopen?.());
+
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    act(() => void vi.advanceTimersByTime(5_000));
+    act(() => window.dispatchEvent(new Event("pageshow")));
+
+    expect(first.close).toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(2);
+  });
 });

@@ -5,7 +5,7 @@ import type { StatusSoundEvent } from "../lib/statusSounds";
 import { useServerDown } from "../lib/connectionState";
 import { retryDelayMs } from "../lib/wsBackoff";
 import { acpSocketProtocols } from "./acpSession/useAcpConnection";
-import { hiddenLongEnough, listen, RESUME_DIAL_GRACE_MS } from "./domEvents";
+import { hiddenLongEnough, listen } from "./domEvents";
 import { useLatestRef } from "./useLatestRef";
 import { useSnapshotStore } from "./useSnapshotStore";
 
@@ -50,11 +50,11 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
     let stopped = false;
-    let dialedAt = 0;
+    let openedAt = 0;
 
     const connect = () => {
       timer = undefined;
-      dialedAt = Date.now();
+      openedAt = 0;
       const protocol = window.location.protocol === "https:" ? "wss" : "ws";
       const socket = new WebSocket(
         `${protocol}://${window.location.host}/api/sessions/status/ws`,
@@ -62,7 +62,10 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       );
       ws = socket;
       socket.onopen = () => {
-        if (!stopped && ws === socket) setOutage(() => null);
+        if (!stopped && ws === socket) {
+          openedAt = Date.now();
+          setOutage(() => null);
+        }
       };
       socket.onmessage = (e) => {
         if (stopped || ws !== socket) return;
@@ -106,6 +109,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       socket.onclose = () => {
         if (stopped || ws !== socket) return;
         ws = null;
+        openedAt = 0;
         markClosed();
         timer = setTimeout(connect, retryDelayMs(++attempt));
       };
@@ -134,27 +138,30 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     };
 
     let hiddenAt = 0;
+    const hide = () => {
+      if (hiddenAt === 0) hiddenAt = Date.now();
+    };
     // A socket the browser still reports open can be dead after a suspend, so a suspend-length resume
-    // redials it. The events of one wake arrive together, so the redial they cause is the only one.
+    // redials it. A replacement that completed its handshake while hidden is already fresh.
     const resume = () => {
       if (document.visibilityState !== "visible") return;
       if (hiddenAt === 0) return;
-      const suspended = hiddenLongEnough(hiddenAt);
-      // Consume the hide even when the grace absorbs this resume, so a later network event cannot answer it.
+      const hiddenStarted = hiddenAt;
       hiddenAt = 0;
-      if (!suspended) return;
-      if (Date.now() - dialedAt < RESUME_DIAL_GRACE_MS) return;
+      if (!hiddenLongEnough(hiddenStarted)) return;
+      if (openedAt > hiddenStarted) return;
       redial();
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        hiddenAt = Date.now();
+        hide();
         return;
       }
       if (document.visibilityState !== "visible") return;
       resume();
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopPagehide = listen(hide, [window, "pagehide"]);
     // A page back from the bfcache can show a pageshow or an online without a visibilitychange, so both
     // reach the same resume decision.
     const stopNetwork = listen(resume, [window, "pageshow"], [window, "online"]);
@@ -163,6 +170,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     return () => {
       stopped = true;
       stopVisibility();
+      stopPagehide();
       stopNetwork();
       clearTimeout(timer);
       ws?.close();
