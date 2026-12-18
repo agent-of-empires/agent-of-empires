@@ -629,6 +629,10 @@ impl Shared {
             if failed_main_turn && matches!(event, Event::ThinkingStarted) {
                 continue;
             }
+            // A proxy ends a monitor by its call id, which Claude's own task id must not replace.
+            if self.aoe.is_proxied() && matches!(event, Event::MonitorTaskStarted { .. }) {
+                continue;
+            }
             if let Event::BackgroundAgentLaunched {
                 agent_id,
                 output_file,
@@ -845,6 +849,89 @@ mod tests {
             .seed_user_replay
             .store(seed_user_replay, Ordering::Relaxed);
         user_chunk_events(shared, event_rx, local_prompt_signals).await
+    }
+
+    /// Claude's private results reach the Worker with and without a proxy. Behind one, the typed
+    /// end names the call; without one, `TaskStop` names Claude's task id.
+    #[tokio::test]
+    async fn a_monitor_ends_by_its_call_behind_a_proxy_and_by_its_task_without_one() {
+        use serde_json::json;
+        for proxied in [true, false] {
+            let (shared, mut event_rx) = echo_shared(false);
+            shared.aoe.begin_connection(proxied);
+            let tmp = tempfile::tempdir().unwrap();
+            let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
+                .unwrap();
+            let started = |call: &str| {
+                let mut update = json!({
+                    "sessionUpdate": "tool_call", "toolCallId": call, "title": "Monitor",
+                    "rawInput": {"command": "tail -f log", "persistent": true},
+                });
+                if proxied {
+                    update["_meta"] = json!({"aoe": {
+                        "v": 3, "key": format!("arm-{call}"), "monitor": {"description": "log"},
+                    }});
+                }
+                update
+            };
+            let answered = |call: &str, tool: &str, response: serde_json::Value| {
+                json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": call,
+                    "_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}},
+                })
+            };
+            let ran = |call: &str, task: &str| {
+                answered(call, "Monitor", json!({"taskId": task, "persistent": true}))
+            };
+            // A monitor that ends by itself leaves no private `TaskStop` beside the typed end.
+            let ended = |call: &str, task: &str| {
+                if proxied {
+                    return json!({
+                        "sessionUpdate": "tool_call_update", "toolCallId": call,
+                        "_meta": {"aoe": {
+                            "v": 3, "key": format!("end-{call}"),
+                            "background_task": {"id": call, "state": "ended"},
+                        }},
+                    });
+                }
+                let message = format!("Successfully stopped task: {task}");
+                let response = json!({"message": message, "task_id": task});
+                answered(&format!("stop-{call}"), "TaskStop", response)
+            };
+            let mut seq = 0;
+            let mut waits = Vec::new();
+            for updates in [
+                vec![
+                    started("call-a"),
+                    started("call-b"),
+                    ran("call-a", "task-a"),
+                    ran("call-b", "task-b"),
+                ],
+                vec![ended("call-a", "task-a")],
+                vec![ended("call-b", "task-b")],
+            ] {
+                for update in updates {
+                    let update: SessionUpdate = serde_json::from_value(update).unwrap();
+                    let admitted = Admitted {
+                        notification: SessionNotification::new("native", update),
+                        from_child: false,
+                        announced: false,
+                        delegation: None,
+                    };
+                    shared.handle_notification(admitted, true).await;
+                    while let Ok(event) = event_rx.try_recv() {
+                        seq += 1;
+                        store.record("s", seq, &event).unwrap();
+                    }
+                }
+                waits.push(store.awaits_background_wake("s", 0));
+            }
+            assert_eq!(
+                waits,
+                [Some(true), Some(true), Some(false)],
+                "proxied={proxied}, after both started, after each end"
+            );
+        }
     }
 
     /// Nothing sees the task end, so only its own stop may end it, and no monitor is shown.
