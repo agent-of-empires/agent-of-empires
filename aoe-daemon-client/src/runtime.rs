@@ -146,6 +146,9 @@ pub struct RuntimeInfo {
     /// Supports profile-fenced worktree name edits with a committed outcome.
     #[serde(default)]
     pub cli_set_worktree_name: bool,
+    /// Supports CLI project attachment with a selected-profile fence.
+    #[serde(default)]
+    pub cli_attach_project: bool,
     /// Honours `cli.no_sandbox`.
     #[serde(default)]
     pub cli_no_sandbox: bool,

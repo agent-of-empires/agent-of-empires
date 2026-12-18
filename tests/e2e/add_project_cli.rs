@@ -80,13 +80,22 @@ fn add_project_gates_an_existing_branch_behind_the_opt_in() {
         "a refusal must not half-convert the session"
     );
 
-    h.run_cli_ok(&[
-        "session",
-        "add-project",
-        "Branchy",
-        frontend.to_str().unwrap(),
-        "--attach-existing-branch",
-    ]);
+    let attached = h
+        .cli_command(&[
+            "session",
+            "add-project",
+            "Branchy",
+            "./frontend",
+            "--attach-existing-branch",
+        ])
+        .current_dir(h.home_path())
+        .output()
+        .unwrap();
+    assert!(
+        attached.status.success(),
+        "{}",
+        String::from_utf8_lossy(&attached.stderr)
+    );
 
     let sessions = h.read_sessions();
     let session = session_by_title(&sessions, "Branchy");

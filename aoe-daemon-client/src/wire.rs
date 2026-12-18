@@ -411,6 +411,8 @@ pub struct AttachProjectBody {
     pub project: String,
     #[serde(default)]
     pub attach_existing_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_profile: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

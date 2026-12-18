@@ -416,6 +416,7 @@ async fn run(
                 command @ (cli::session::SessionCommands::Pin(_)
                 | cli::session::SessionCommands::Unpin(_)
                 | cli::session::SessionCommands::SetBase(_)
+                | cli::session::SessionCommands::AddProject(_)
                 | cli::session::SessionCommands::SetWorktreeName(_)
                 | cli::session::SessionCommands::Start(_)
                 | cli::session::SessionCommands::Stop(_)),

@@ -63,6 +63,8 @@ Add a repository without recreating the session:
 aoe session add-project <session> frontend
 ```
 
+The Daemon resolves registered project names in the session's profile. For a remote Daemon, use a registered name or an absolute path on its host. Relative paths work only with the local Daemon. If the command reports an unconfirmed outcome, check the session on the same Daemon before trying again.
+
 Web and TUI: choose **Add project** on the session's context menu, or use the command palette. The result is the same workspace shape as `--project`, reported in `aoe list --json` as `workspace_repos`.
 
 What that means for the session depends on the shape it started in:

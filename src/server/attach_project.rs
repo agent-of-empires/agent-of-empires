@@ -22,6 +22,8 @@ pub(crate) enum WorkerOutcome {
 #[derive(Debug)]
 pub(crate) enum AttachError {
     NotFound,
+    Refused(crate::daemon::ApiErrorCode),
+    Unconfirmed,
     /// A turn is in flight.
     TurnInFlight,
     /// Validation, git, or persistence failure from the session-domain half.
@@ -32,6 +34,8 @@ impl std::fmt::Display for AttachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AttachError::NotFound => write!(f, "session not found"),
+            AttachError::Refused(code) => f.write_str(code.as_str()),
+            AttachError::Unconfirmed => f.write_str("attachment outcome unconfirmed"),
             AttachError::TurnInFlight => write!(
                 f,
                 "the agent is mid-turn; wait for it to finish or cancel the turn, \
@@ -49,6 +53,7 @@ pub(crate) async fn attach_project(
     id: &str,
     repo_path: &Path,
     on_existing: ExistingBranch,
+    strict: bool,
 ) -> Result<(AttachOutcome, WorkerOutcome), AttachError> {
     let Some(_submission) = state
         .session_service
@@ -59,14 +64,26 @@ pub(crate) async fn attach_project(
     };
     let lock = state.instance_lock(id).await;
     let _guard = lock.lock().await;
-    let profile = state
-        .instances
-        .read()
-        .await
-        .iter()
-        .find(|row| row.id == id)
-        .map(|row| row.source_profile.clone())
-        .ok_or(AttachError::NotFound)?;
+    let profile = {
+        use crate::daemon::ApiErrorCode;
+        let rows = state.instances.read().await;
+        let row = rows
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or(AttachError::NotFound)?;
+        if strict {
+            if row.is_trashed() {
+                return Err(AttachError::Refused(ApiErrorCode::SessionTrashed));
+            }
+            if row.is_archived() {
+                return Err(AttachError::Refused(ApiErrorCode::SessionArchived));
+            }
+            if row.status.blocks_worktree_edit() {
+                return Err(AttachError::Refused(ApiErrorCode::SessionRunning));
+            }
+        }
+        row.source_profile.clone()
+    };
     let was_running = matches!(
         state.acp_supervisor.worker_state(id).await,
         crate::daemon::AcpWorkerState::Running
@@ -108,18 +125,39 @@ pub(crate) async fn attach_project(
             .shutdown_and_wait(id, std::time::Duration::from_secs(5))
             .await
             .map_err(|error| {
-                AttachError::Rejected(anyhow::anyhow!(
-                    "could not stop the current worker: {error}"
-                ))
+                let error = anyhow::anyhow!("could not stop the current worker: {error}");
+                if strict {
+                    unconfirmed(id, &error)
+                } else {
+                    AttachError::Rejected(error)
+                }
             })?;
     }
     let quiesced = if restarts {
-        let instance = instance.clone();
-        run_blocking(state, &profile, id, move |storage| {
-            crate::session::attach_project::quiesce_for_conversion(storage, &instance)
+        let mut instance = instance.clone();
+        let quiesced = run_blocking(state, &profile, id, move |storage| {
+            if strict && !instance.is_structured() {
+                instance.last_error_check = None;
+                instance.detection = Default::default();
+                crate::tmux::refresh_session_cache();
+                instance.update_status_once(None, None);
+                if instance.status.blocks_worktree_edit() {
+                    return Ok(None);
+                }
+            }
+            crate::session::attach_project::quiesce_for_conversion(storage, &instance).map(Some)
         })
         .await
-        .map_err(AttachError::Rejected)?
+        .map_err(|error| {
+            if strict {
+                unconfirmed(id, &error)
+            } else {
+                AttachError::Rejected(error)
+            }
+        })?;
+        quiesced.ok_or(AttachError::Refused(
+            crate::daemon::ApiErrorCode::SessionRunning,
+        ))?
     } else {
         crate::session::attach_project::Quiesced::default()
     };
@@ -146,12 +184,16 @@ pub(crate) async fn attach_project(
                 let warnings =
                     restore_after_failure(state, id, &profile, quiesced, was_running && restarts)
                         .await;
-                if !warnings.is_empty() {
+                if !warnings.is_empty() && !strict {
                     return Err(AttachError::Rejected(error.context(format!(
                         "restoring the previous session after the failed attachment also failed: {}", warnings.join("; ")))));
                 }
             }
-            return Err(AttachError::Rejected(error));
+            return Err(if strict {
+                unconfirmed(id, &error)
+            } else {
+                AttachError::Rejected(error)
+            });
         }
     };
     // Every write above has already adopted a complete canonical profile.
@@ -160,24 +202,30 @@ pub(crate) async fn attach_project(
         return Ok((outcome, WorkerOutcome::NotRunning));
     }
     let resume_id = id.to_owned();
-    let pane_warnings = run_blocking(state, &profile, id, move |storage| {
+    let (pane_warnings, pane_failure) = run_blocking(state, &profile, id, move |storage| {
         Ok(crate::session::attach_project::resume_after_conversion(
             storage, &resume_id, quiesced,
         ))
     })
     .await
-    .unwrap_or_else(|error| vec![format!("{error:#}")]);
-    if !pane_warnings.is_empty() {
-        let message = pane_warnings.join("; ");
-        outcome.warnings.extend(pane_warnings);
+    .unwrap_or_else(|error| (Vec::new(), Some(format!("{error:#}"))));
+    outcome.warnings.extend(pane_warnings);
+    if let Some(message) = pane_failure {
         return Ok((outcome, WorkerOutcome::RestartFailed(message)));
     }
     let worker = if was_running {
         spawn_worker(state, id).await
+    } else if quiesced.pane_was_live {
+        WorkerOutcome::Restarted
     } else {
         WorkerOutcome::NotRunning
     };
     Ok((outcome, worker))
+}
+
+fn unconfirmed(id: &str, error: &anyhow::Error) -> AttachError {
+    tracing::warn!(target: "session.attach", session = %id, error = %format_args!("{error:#}"), "attachment outcome unconfirmed");
+    AttachError::Unconfirmed
 }
 
 /// Include queued worker events before deciding whether attachment is safe.
@@ -231,14 +279,15 @@ async fn restore_after_failure(
     respawn_worker: bool,
 ) -> Vec<String> {
     let resume_id = id.to_owned();
-    let mut warnings = run_blocking(state, profile, id, move |storage| {
+    let (mut warnings, pane_failure) = run_blocking(state, profile, id, move |storage| {
         Ok(crate::session::attach_project::resume_after_conversion(
             storage, &resume_id, quiesced,
         ))
     })
     .await
-    .unwrap_or_else(|error| vec![format!("{error:#}")]);
-    let can_respawn = warnings.is_empty();
+    .unwrap_or_else(|error| (Vec::new(), Some(format!("{error:#}"))));
+    let can_respawn = pane_failure.is_none();
+    warnings.extend(pane_failure);
     for warning in &warnings {
         tracing::warn!(target: "session.attach", session = %id,
             "could not restore the session after a failed attach: {warning}");

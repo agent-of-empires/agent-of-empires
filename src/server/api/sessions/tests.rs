@@ -8000,13 +8000,62 @@ async fn attach_receipt_preserves_added_repo_metadata_and_complete_peer_publicat
         Ok(())
     })?;
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    use crate::daemon::ApiErrorCode;
+    use crate::session::projects::{self, Project, ProjectScope};
+    projects::add(
+        "default",
+        ProjectScope::Profile,
+        Project::new(
+            "frontend-alias ",
+            added.to_string_lossy(),
+            ProjectScope::Profile,
+        ),
+        false,
+    )?;
+    projects::add(
+        "default",
+        ProjectScope::Profile,
+        Project::new(
+            "frontend-alias",
+            main.to_string_lossy(),
+            ProjectScope::Profile,
+        ),
+        false,
+    )?;
+    let request = |profile: &str| AttachProjectBody {
+        project: "frontend-alias ".into(),
+        attach_existing_branch: false,
+        expected_profile: Some(profile.into()),
+    };
+    for (profile, status, code) in [
+        (
+            "other-profile",
+            Status::Stopped,
+            ApiErrorCode::ProfileMismatch,
+        ),
+        ("default", Status::Starting, ApiErrorCode::SessionRunning),
+    ] {
+        state.instances.write().await[0].status = status;
+        let refusal = attach_session_project(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(request(profile))),
+        )
+        .await
+        .into_response();
+        assert_eq!(
+            refusal.headers()[crate::daemon::ERROR_CODE_HEADER],
+            code.as_str()
+        );
+        assert!(old.exists());
+        assert!(storage.load()?[0].workspace_info.is_none());
+        assert!(!crate::git::GitWorktree::new(added.clone())?.branch_exists("attach-branch")?);
+    }
+    state.instances.write().await[0].status = Status::Stopped;
     let response = attach_session_project(
         State(state.clone()),
         Path(id.clone()),
-        Ok(Json(AttachProjectBody {
-            project: added.to_string_lossy().into_owned(),
-            attach_existing_branch: false,
-        })),
+        Ok(Json(request("default"))),
     )
     .await
     .into_response();

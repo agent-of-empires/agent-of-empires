@@ -196,6 +196,26 @@ struct BranchPlan {
     base: Option<String>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "branch '{0}' already exists in the repo being attached and may hold unrelated commits. \
+     Re-run with --attach-existing-branch to check it out as-is, and note that aoe will then \
+     leave it alone when the session is deleted."
+)]
+pub(crate) struct AttachBranchExists(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "'{title}' carries a conversation bound to its current working directory; \
+     moving the session into '{workspace}' would leave that conversation unresumable. \
+     Keep its current directory, or explicitly clear the resume target before attaching \
+     to start a new conversation."
+)]
+pub(crate) struct AttachResumeBound {
+    title: String,
+    workspace: PathBuf,
+}
+
 /// Decide the branch for the attached repo.
 ///
 /// The session branch is only a suggestion: branch names are repo-local, so a
@@ -216,11 +236,7 @@ fn plan_branch(
         .with_context(|| format!("could not check whether branch '{branch}' exists"))?
     {
         if on_existing == ExistingBranch::Refuse {
-            bail!(
-                "branch '{branch}' already exists in the repo being attached and may hold \
-                 unrelated commits. Re-run with --attach-existing-branch to check it out as-is, \
-                 and note that aoe will then leave it alone when the session is deleted."
-            );
+            return Err(AttachBranchExists(branch).into());
         }
         return Ok(BranchPlan {
             branch,
@@ -494,14 +510,11 @@ pub fn plan(
     // taken, branch already checked out) happens with nothing created.
     let conversion = plan_conversion(instance, profile, on_existing)?;
     if !matches!(conversion, Conversion::Append { .. }) && conversation_cannot_follow(instance) {
-        bail!(
-            "'{}' carries a conversation bound to its current working directory; \
-             moving the session into '{}' would leave that conversation \
-             unresumable. Keep its current directory, or explicitly clear the \
-             resume target before attaching to start a new conversation.",
-            instance.title,
-            conversion.workspace_dir().display()
-        );
+        return Err(AttachResumeBound {
+            title: instance.title.clone(),
+            workspace: conversion.workspace_dir().to_path_buf(),
+        }
+        .into());
     }
 
     let workspace_dir = conversion.workspace_dir().to_path_buf();
@@ -1078,15 +1091,14 @@ pub(crate) fn quiesce_for_conversion(
 ///
 /// Reads the instance back from disk rather than taking one from the caller: by
 /// this point the persist has moved `project_path`, and the start cascade has to
-/// use the new one. Returns warnings rather than failing, because the repo is
-/// already attached and durable; a session that did not come back up is
-/// restartable from the session list.
+/// use the new one. Report restart failures separately from non-fatal warnings.
 pub(crate) fn resume_after_conversion(
     storage: &dyn super::SessionStore,
     session_id: &str,
     quiesced: Quiesced,
-) -> Vec<String> {
+) -> (Vec<String>, Option<String>) {
     let mut warnings = Vec::new();
+    let mut failure = None;
 
     if quiesced.pane_was_live {
         match storage
@@ -1115,12 +1127,17 @@ pub(crate) fn resume_after_conversion(
                 };
                 match outcome {
                     Ok(outcome) => {
-                        if let super::StartOutcome::Indeterminate { cause } = outcome {
-                            warnings.push(format!(
+                        failure = match outcome {
+                            super::StartOutcome::Indeterminate { cause } => Some(format!(
                                 "the session's restart in its new directory is unconfirmed: {}",
                                 cause.message()
-                            ));
-                        }
+                            )),
+                            super::StartOutcome::ResumeFailed { .. } => Some(
+                                "the pane stopped during resume; the conversation was preserved"
+                                    .into(),
+                            ),
+                            _ => None,
+                        };
                         let id = session_id.to_string();
                         // Preserve a concurrent peer edit while merging the restart result.
                         if let Err(e) = storage.update(|instances, _groups| {
@@ -1134,14 +1151,17 @@ pub(crate) fn resume_after_conversion(
                             ));
                         }
                     }
-                    Err(e) => warnings.push(format!(
-                        "the session could not be started again in its new directory ({e}); \
-                         start it from the session list"
-                    )),
+                    Err(e) => {
+                        failure = Some(format!(
+                            "the session could not be started again in its new directory ({e}); \
+                             start it from the session list"
+                        ));
+                    }
                 }
             }
-            None => warnings
-                .push("the session disappeared before it could be started again".to_string()),
+            None => {
+                failure = Some("the session disappeared before it could be started again".into())
+            }
         }
     }
 
@@ -1152,7 +1172,7 @@ pub(crate) fn resume_after_conversion(
         );
     }
 
-    warnings
+    (warnings, failure)
 }
 
 /// Drop a sandbox session's container so its next start mounts the new repo.
