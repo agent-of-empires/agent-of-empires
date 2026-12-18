@@ -894,19 +894,31 @@ describe("SessionWizard served-profile authority", () => {
     ["drops a default Agent Beta's list does not offer", { default_tool: "opencode" }, { tool: "claude" }, ""],
     ["clears Alpha's project override when Beta has none", {}, { worktree_enabled: true }, ""],
     ["clears it when Beta comes before Alpha's defaults", {}, { worktree_enabled: true }, "alphaPending"],
+    ["clears an auto-selected project's override the same way", {}, { worktree_enabled: true }, "autoProject"],
     ["seeds Beta's Yolo after an edit to Worktree alone", {}, { yolo_mode: true, worktree_enabled: true }, "edit"],
+    ["drops Alpha's sandbox image when Beta names none", {}, null, "image"],
     ["holds Launch when Beta's defaults fail to load, also on retry", null, null, ""],
+    ["holds Launch with a Profile row to retry when one Profile is listed", null, null, "single"],
   ])("after the served Profile changes from Alpha to Beta, %s", async (_, beta, sent, step) => {
-    const alphaPending = step === "alphaPending";
+    const alphaPending = step === "alphaPending" || step === "autoProject";
     let served = "Alpha";
-    vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
+    vi.mocked(fetchProfiles).mockResolvedValueOnce((step === "single" ? profiles.slice(0, 1) : profiles) as never);
+    // Alpha names an image; Beta sandboxes by default and leaves the image automatic.
+    const sandbox = (p: string) => (p === "Alpha" ? { default_image: "custom:1" } : { enabled_by_default: true });
+    if (step === "image") {
+      vi.mocked(fetchDockerStatus).mockResolvedValue({ available: true, runtime: "docker", runtime_name: "Docker" });
+      onTestFinished(() => {
+        vi.mocked(fetchDockerStatus).mockResolvedValue({ available: false, runtime: "docker", runtime_name: "Docker" });
+      });
+    }
     // An implicit form asks for the served Profile's agents without naming it.
     vi.mocked(fetchProfileAgents).mockImplementation(async () =>
       served === "Alpha" ? [agent("claude"), agent("opencode")] : [agent("claude")],
     );
     vi.mocked(fetchSettings).mockImplementation(async (p) => {
-      if (p === "Alpha") return alphaPending ? new Promise<never>(() => {}) : (settings(p) as never);
-      return beta && ({ ...settings(p!), session: { ...settings(p!).session, ...beta } } as never);
+      const own = { ...settings(p!), ...(step === "image" && { sandbox: sandbox(p!) }) };
+      if (p === "Alpha") return alphaPending ? new Promise<never>(() => {}) : (own as never);
+      return beta && ({ ...own, session: { ...own.session, ...beta } } as never);
     });
     vi.mocked(fetchProjects).mockImplementation(async ({ profile }) =>
       profile === "Alpha"
@@ -920,8 +932,8 @@ describe("SessionWizard served-profile authority", () => {
         onClose={vi.fn()}
         onCreated={vi.fn()}
         onOpenCreating={onOpenCreating}
-        // No Agent: a prefilled one would outrank the Profile default.
-        prefill={{ path: "/tmp/proj" }}
+        // No Agent: a prefilled one would outrank the Profile default. No path: the only Project is picked.
+        prefill={step === "autoProject" ? {} : { path: "/tmp/proj" }}
       />
     );
     const { rerender } = render(view());
@@ -935,6 +947,13 @@ describe("SessionWizard served-profile authority", () => {
     if (step === "edit") fireEvent.click(screen.getByRole("switch", { name: "Create a worktree" }));
     served = "Beta";
     rerender(view());
+    if (step === "image") {
+      // The Sandbox row shows the image the create sends.
+      const row = screen.getByTestId("wizard-sandbox-row");
+      await waitFor(() => expect(row.textContent).toContain("default image"));
+      expect(row.textContent).not.toContain("custom:1");
+      return;
+    }
     if (!sent) {
       const failure = "Could not load the defaults for profile Beta. Choose a Profile to retry.";
       await screen.findByText(failure);
@@ -947,6 +966,64 @@ describe("SessionWizard served-profile authority", () => {
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject(sent);
+  });
+
+  it("holds a pick whose defaults fail when Alpha's first load lands during it", async () => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
+    const alpha = Promise.withResolvers<Awaited<ReturnType<typeof fetchSettings>>>();
+    const beta = Promise.withResolvers<Awaited<ReturnType<typeof fetchSettings>>>();
+    vi.mocked(fetchSettings).mockImplementation((p) => (p === "Alpha" ? alpha.promise : beta.promise));
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, "Alpha");
+    await screen.findByText("Profile");
+    open("Profile");
+    fireEvent.click(screen.getByRole("radio", { name: /Beta/ }));
+    await act(async () => alpha.resolve(settings("Alpha") as never));
+    await act(async () => beta.resolve(null));
+    await screen.findByText("Could not load the defaults for profile Beta. Choose a Profile to retry.");
+    expect(screen.getByText(/Launch session/).closest("button")!.disabled).toBe(true);
+  });
+
+  it("loads the Profile served when a Server default pick lands after a Daemon change", async () => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
+    const late = Promise.withResolvers<Awaited<ReturnType<typeof fetchSettings>>>();
+    let hold = false;
+    vi.mocked(fetchSettings).mockImplementation(async (p) =>
+      p === "Alpha" && hold ? late.promise : (settings(p!) as never),
+    );
+    const view = (served: string) => (
+      <SessionWizard
+        onOpenSettingsTab={onOpenSettingsTab}
+        servedProfile={served}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onOpenCreating={onOpenCreating}
+        prefill={{ path: "/tmp/proj", tool: "claude" }}
+      />
+    );
+    const { rerender } = render(view("Alpha"));
+    await chooseProfile("Main");
+    hold = true;
+    open("Profile");
+    fireEvent.click(screen.getByRole("radio", { name: /Server default/ }));
+    rerender(view("Beta"));
+    await act(async () => late.resolve(settings("Alpha") as never));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload()).toMatchObject({ profile: undefined, yolo_mode: true });
+  });
+
+  it("offers Retry in the title-only form when the served Profile could not be confirmed", async () => {
+    render(
+      <SessionWizard
+        servedProfile="Alpha"
+        servedProfileCheck="failed"
+        onRetryServedProfile={async () => {}}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        nameOnly
+      />,
+    );
+    expect((await screen.findByRole("button", { name: "Retry server profile" })).hasAttribute("disabled")).toBe(false);
   });
 });
 // #4517: only a sandboxed launch has to wait on the Docker probe.

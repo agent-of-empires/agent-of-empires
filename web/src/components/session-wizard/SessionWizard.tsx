@@ -583,12 +583,29 @@ export function SessionWizard({
     sent?: WizardData;
   } | null>(null);
   const [defaultsProfile, setDefaultsProfile] = useState<string | null>(null);
+  // Each value the form holds is keyed by the Profile it was loaded for; handlers read these, not a render's state.
+  const defaultsFor = useRef<string | null>(null);
+  const markDefaults = (profile: string | null) => {
+    defaultsFor.current = profile;
+    setDefaultsProfile(profile);
+  };
   // A served Profile whose defaults failed to load over another's: Launch would send the other's.
   const [defaultsFailed, setDefaultsFailed] = useState<string | null>(null);
   const defaultsReady = defaultsProfile !== null && defaultsProfile === (state.data.profile || servedProfile);
   const defaultsGeneration = useRef(0);
-  // The served Profile whose project overrides the load seeded, which can change before its defaults arrive.
-  const seededFor = useRef<string | null>(null);
+  const overridesFor = useRef<string | null>(null);
+  const seedOverrides = (profile: string, overrides: ProjectOverrides | undefined, path?: string) => {
+    overridesFor.current = overrides ? profile : null;
+    dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides, path });
+  };
+  // An unedited image is the Profile's, so another Profile's gives way even to none.
+  const seedImage = (image: unknown, replacing: boolean) => {
+    if (editedRef.current.has("sandboxImage")) return;
+    if (typeof image === "string" && image) dispatch({ type: "SET_FIELD", field: "sandboxImage", value: image });
+    else if (replacing) dispatch({ type: "SET_FIELD", field: "sandboxImage", value: "" });
+  };
+  // A Server default pick hands its load to the loader, which reads the Profile served by then.
+  const [defaultsReload, setDefaultsReload] = useState(0);
   const selectedProfile = useRef<string | null>(null);
   const resetImplicitDefaults = useRef(false);
   const profileSwitchRef = useRef(0);
@@ -735,8 +752,8 @@ export function SessionWizard({
     const initialPath = state.data.path;
     const initialResolution = resolutionRef.current;
     const resetDefaults = resetImplicitDefaults.current;
-    const replacing = defaultsProfile !== null;
-    const reseeding = replacing || (seededFor.current !== null && seededFor.current !== effectiveProfile);
+    const replacing = defaultsFor.current !== null;
+    const reseeding = replacing || (overridesFor.current !== null && overridesFor.current !== effectiveProfile);
     let loaded = false;
     const projectSeed =
       initialPath && !restore && !state.data.scratch && !state.data.importAcpSessionId
@@ -764,8 +781,7 @@ export function SessionWizard({
                   current.projectSandboxOverride !== undefined ||
                   current.projectToolOverride !== undefined))
             ) {
-              dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides, path: initialPath });
-              seededFor.current = effectiveProfile;
+              seedOverrides(effectiveProfile, overrides, initialPath);
             }
             knownResolutionRef.current = normalizeProjectPathKey(initialPath);
             setRegistryUnresolved(false);
@@ -778,10 +794,8 @@ export function SessionWizard({
         setCommandMaps(commandMapsFromSettings(settings));
         // A restored form already holds what was sent.
         if (restore) return;
-        const image = settings.sandbox?.default_image;
         // A chosen image, typed or from the draft, outranks the profile's.
-        if (typeof image === "string" && image && !editedRef.current.has("sandboxImage"))
-          dispatch({ type: "SET_FIELD", field: "sandboxImage", value: image });
+        seedImage(settings.sandbox?.default_image, reseeding);
         const defaults = profileDefaults(settings, prefill?.tool ?? "", dataRef.current.tool);
         dispatch({
           type: "APPLY_PROFILE_DEFAULTS",
@@ -800,14 +814,14 @@ export function SessionWizard({
       .finally(() => {
         if (generation !== generations.current) return;
         // A first load without settings keeps the form's own defaults; a later one would keep the last Profile's.
-        if (loaded || !replacing) setDefaultsProfile(effectiveProfile);
+        if (loaded || !replacing) markDefaults(effectiveProfile);
         setDefaultsFailed(loaded || !replacing ? null : effectiveProfile);
       });
     return () => {
       if (generation === generations.current) generations.current++;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [servedProfile]);
+  }, [servedProfile, defaultsReload]);
 
   // Only a definitive probe answer applies; a failed probe (null) keeps the optimistic default.
   const probePath = state.data.scratch ? "" : state.data.path;
@@ -832,14 +846,14 @@ export function SessionWizard({
     dispatch({ type: "SET_FIELD", field, value });
   }, []);
 
-  const adoptSavedProject = (overrides: ProjectOverrides | null | undefined, path: string) => {
+  const adoptSavedProject = (profile: string, overrides: ProjectOverrides | null | undefined, path: string) => {
     const key = normalizeProjectPathKey(path);
     if (overrides === null) {
       // Unknown, not "none": a resolution that exists for this very project stays. Otherwise
       // another project's overrides are dropped and Launch waits for this one to load.
       if (key === normalizeProjectPathKey(dataRef.current.path) && knownResolutionRef.current === key) return;
       knownResolutionRef.current = null;
-      dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides: undefined });
+      seedOverrides(profile, undefined);
       setRegistryUnresolved(true);
       return;
     }
@@ -847,7 +861,7 @@ export function SessionWizard({
     resolutionRef.current += 1;
     knownResolutionRef.current = key;
     setRegistryUnresolved(false);
-    dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides });
+    seedOverrides(profile, overrides ?? undefined);
   };
 
   // With nothing remembered and a single registered Project, that Project is the obvious choice.
@@ -866,7 +880,7 @@ export function SessionWizard({
       if (cancelled || switched || !only || others.length > 0 || now.path || now.scratch) return;
       // Not an edit, so it stays out of the draft.
       dispatch({ type: "SET_FIELD", field: "path", value: only.path });
-      adoptSavedProject(only.overrides, only.path);
+      adoptSavedProject(profile, only.overrides, only.path);
     });
     return () => {
       cancelled = true;
@@ -949,11 +963,15 @@ export function SessionWizard({
     const switchId = ++profileSwitchRef.current;
     const isCurrent = () => profileSwitchRef.current === switchId;
     const effectiveProfile = profileName || servedProfile;
-    if (!effectiveProfile) {
+    if (!profileName) {
       selectedProfile.current = null;
       resetImplicitDefaults.current = true;
       handleChange("profile", "");
-      setDefaultsProfile(null);
+      if (servedProfile) {
+        setDefaultsReload((n) => n + 1);
+        return;
+      }
+      markDefaults(null);
       await retryServedProfile();
       return;
     }
@@ -979,14 +997,10 @@ export function SessionWizard({
       handleChange("profile", profileName);
       knownResolutionRef.current = needsProject ? normalizeProjectPathKey(latest.path) : null;
       resolutionRef.current++;
-      if (needsProject && projects)
-        dispatch({
-          type: "SEED_PROJECT_OVERRIDES",
-          overrides: overridesForPath(projects, latest.path),
-          path: latest.path,
-        });
+      if (needsProject && projects) seedOverrides(profileName, overridesForPath(projects, latest.path), latest.path);
       setRegistryUnresolved(false);
       if (settings) {
+        seedImage(settings.sandbox?.default_image, true);
         handleApplyProfileDefaults({
           ...profileDefaults(settings, "", latest.tool),
           commandMaps: commandMapsFromSettings(settings),
@@ -999,9 +1013,9 @@ export function SessionWizard({
         }
       }
       // As on load: a failed read must not leave another Profile's defaults ready to send.
-      const kept = settings || defaultsProfile === null || defaultsProfile === effectiveProfile;
-      if (kept) setDefaultsProfile(effectiveProfile);
-      setDefaultsFailed(kept ? null : effectiveProfile);
+      const kept = settings || defaultsFor.current === null || defaultsFor.current === profileName;
+      if (kept) markDefaults(profileName);
+      setDefaultsFailed(kept ? null : profileName);
     } finally {
       if (isCurrent()) setProfileSwitching(false);
     }
@@ -1602,8 +1616,11 @@ export function SessionWizard({
     if (document.activeElement === document.body) agentRowRef.current?.focus();
   }, [messageShown]);
   const openPanel = (next: Panel) => () => setPanel(next);
-  // A deleted Profile needs a way out even when only one other is left.
-  const profileRowShown = state.profiles.length > 1 || agentsStatus === "missing";
+  // A deleted Profile needs a way out even when only one other is left, and a failed defaults read a pick to retry.
+  const profileRowShown =
+    state.profiles.length > 1 ||
+    agentsStatus === "missing" ||
+    (!!defaultsFailed && defaultsFailed === (d.profile || servedProfile));
   const serverDefault = servedProfile ? `Server default (${servedProfile})` : "Server default";
   const foldedSummary = [
     d.extraRepoPaths.length > 0 && "extra repos",
@@ -1631,7 +1648,7 @@ export function SessionWizard({
             onChange={handleChange}
             initialTab={prefill?.initialTab}
             agents={agents}
-            onSelectSavedProject={adoptSavedProject}
+            onSelectSavedProject={(overrides, path) => adoptSavedProject(effectiveProfile ?? "", overrides, path)}
             onPicked={() => setPanel(null)}
           />
         );
@@ -2007,7 +2024,7 @@ export function SessionWizard({
         end={<CloseButton buttonRef={closeRef} onClick={onClose} />}
       />
       <div data-wizard-scroll className={DIALOG_BODY}>
-        {!nameOnly && !state.data.profile && (!servedProfile || servedProfileCheck === "failed") && (
+        {!state.data.profile && ((!nameOnly && !servedProfile) || servedProfileCheck === "failed") && (
           <div
             role="alert"
             className="mb-4 rounded-lg border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-[15px] md:text-sm text-text-secondary"
