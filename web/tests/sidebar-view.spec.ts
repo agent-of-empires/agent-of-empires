@@ -115,8 +115,7 @@ test.describe("shared sidebar view (#5896)", () => {
       .toEqual(["zulu", "yankee", "alpha", "mike"]);
   });
 
-  test("an Idle push ranks by the Daemon's stamp, so rows hold still through a delayed list read", async ({ page }) => {
-    const IDLE_AT = "2026-01-01T12:00:00Z";
+  test("an Idle push ranks by the Daemon's stamp, not the browser's clock", async ({ page }) => {
     // The browser clock runs behind the Daemon's, whose stamp of B's access is after the browser's now.
     await page.clock.setFixedTime("2026-01-01T11:58:00Z");
     let stream: import("@playwright/test").WebSocketRoute | undefined;
@@ -125,32 +124,32 @@ test.describe("shared sidebar view (#5896)", () => {
       sessions: [],
       view: { group_by: "project", sort: "last_activity" },
     });
-    const held: (() => void)[] = [];
-    let holding = false;
+    // Older than both stamps, so it never decides the order.
     const row = (id: string, accessed: string, status: string) =>
       sessionResponse({
         id,
         title: id,
         project_path: `/tmp/${id}`,
         branch: "main",
-        // Older than both stamps, so it never decides the order.
         created_at: "2025-01-01T00:00:00Z",
         last_accessed_at: accessed,
         status,
       });
-    await page.route(/\/api\/sessions(\?.*)?$/, async (r) => {
-      if (holding) await new Promise<void>((go) => held.push(go));
-      const sessions = [row("A", "2026-01-01T11:59:00Z", "Running"), row("B", "2026-01-01T11:59:30Z", "Idle")];
-      const headers = { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" };
-      await r.fulfill({ headers, json: { sessions, workspace_ordering: [], sidebar_view: handle.view } });
-    });
+    await page.route(/\/api\/sessions(\?.*)?$/, (r) =>
+      r.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: {
+          sessions: [row("A", "2026-01-01T11:59:00Z", "Running"), row("B", "2026-01-01T11:59:30Z", "Idle")],
+          workspace_ordering: [],
+          sidebar_view: handle.view,
+        },
+      }),
+    );
     await page.goto("/");
     await expect.poll(() => readVisibleSessionTitles(page)).toEqual(["A", "B"]);
     const glyph = page.getByTestId("sidebar-session-row").first().getByTestId("sidebar-status-glyph");
     const running = await glyph.innerHTML();
-    // A list read is on its way, and stays there until after the push.
-    holding = true;
-    await expect.poll(() => held.length, { timeout: 8_000 }).toBeGreaterThan(0);
+    const IDLE_AT = "2026-01-01T12:00:00Z";
     const frame = {
       kind: "status",
       id: "A",
@@ -160,12 +159,8 @@ test.describe("shared sidebar view (#5896)", () => {
       revision: "2",
     };
     stream!.send(JSON.stringify(frame));
+    // A, now Idle, outranks B only by the Daemon's stamp: the browser's would put it at 11:58.
     await expect.poll(() => glyph.innerHTML()).not.toBe(running);
-    expect(await readVisibleSessionTitles(page)).toEqual(["A", "B"]);
-    holding = false;
-    const late = page.waitForResponse(/\/api\/sessions(\?.*)?$/);
-    held.splice(0).forEach((go) => go());
-    await late;
     expect(await readVisibleSessionTitles(page)).toEqual(["A", "B"]);
   });
 

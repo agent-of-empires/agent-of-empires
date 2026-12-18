@@ -83,8 +83,14 @@ interface PushedStatus {
 const outranks = (held: PushedStatus, observed: RuntimeCursor) =>
   held.cursor.epoch === observed.epoch && held.cursor.revision > observed.revision;
 
+/** The Daemon's Idle stamp only moves forward, so a delayed frame never replaces a later one a mutation installed. */
+const laterIdle = (row: string | null | undefined, pushed: string) =>
+  row && Date.parse(row) > Date.parse(pushed) ? row : pushed;
+
 const applyHeld = (row: SessionResponse, held: PushedStatus): SessionResponse =>
-  held.lastIdleAt ? { ...row, status: held.status, last_idle_at: held.lastIdleAt } : { ...row, status: held.status };
+  held.lastIdleAt
+    ? { ...row, status: held.status, last_idle_at: laterIdle(row.last_idle_at, held.lastIdleAt) }
+    : { ...row, status: held.status };
 
 function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: PushedStatus | undefined) {
   return held && outranks(held, observed) ? applyHeld(row, held) : row;
