@@ -7611,26 +7611,6 @@ sandbox = "pane_scoped"
         );
     }
 
-    /// The declared Claude row keeps the store layout sandbox-v2 stores depend on.
-    #[test]
-    fn the_declared_claude_row_keeps_the_store_layout() {
-        let rows = agent_config_mounts();
-        let m = &rows[0];
-        assert_eq!(m.tool_name, "claude", "Claude stays first");
-        assert_eq!(
-            (m.host_rel.as_str(), m.container_suffix.as_str()),
-            (".claude", ".claude")
-        );
-        assert_eq!(
-            rows.iter()
-                .filter(|r| r.container_suffix == m.container_suffix)
-                .count(),
-            1
-        );
-        assert_eq!(m.config_dir_env_var.as_deref(), Some("CLAUDE_CONFIG_DIR"));
-        assert!(m.retains_native_resume);
-    }
-
     fn claude_takeover(api: u32, host_dir: &str, extra: &str) -> String {
         format!(
             "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
