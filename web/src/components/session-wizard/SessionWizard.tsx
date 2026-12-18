@@ -243,6 +243,9 @@ const AGENTS_UNAVAILABLE_ERROR = "Couldn't load the agent list, so Yolo mode can
 const profileMissingError = (profile: string) =>
   `The profile "${profile}" no longer exists. Choose another profile to launch.`;
 
+const STALE_REQUEST_ERROR =
+  "The server's Profile changed or is being checked, so nothing was sent. Check the form, then launch again.";
+
 const REGISTRY_UNRESOLVED_ERROR =
   "Could not load this project's settings, so its sandbox and worktree defaults are unknown. Select the project again to retry.";
 
@@ -603,6 +606,11 @@ export function SessionWizard({
     else if (replacing) dispatch({ type: "SET_FIELD", field: "sandboxImage", value: "" });
   };
   const servedRef = useLatestRef(servedProfile);
+  const servedCheckRef = useLatestRef(servedProfileCheck);
+  // The served Profile the request being launched was built for, which only an implicit one depends on.
+  const builtForRef = useRef<string | undefined>(undefined);
+  // Shown until the next Launch; the new Profile's values would clear a form error as they load.
+  const [launchDropped, setLaunchDropped] = useState(false);
   // What the form opened with outranks the defaults until a Profile pick resets it.
   const openedRef = useRef<Pick<Props, "prefill" | "restore">>({ prefill, restore });
   const editsSincePick = useRef(new Set<string>());
@@ -1022,6 +1030,35 @@ export function SessionWizard({
     }
   };
 
+  const cancelPending = () => {
+    setGlobConfirm(null);
+    setExtensionOffer(null);
+    setExtensionOfferNotice(null);
+    setHooksTrust(null);
+    dispatch({ type: "SUBMIT_CANCEL" });
+  };
+
+  // A confirmation open for a Profile the Daemon no longer serves goes with it.
+  const [confirmingFor, setConfirmingFor] = useState(servedProfile);
+  if (servedProfile && confirmingFor !== servedProfile) {
+    setConfirmingFor(servedProfile);
+    const confirming = globConfirm ?? extensionOffer ?? hooksTrust;
+    if (confirming && !confirming.body.profile) {
+      cancelPending();
+      setLaunchDropped(true);
+    }
+  }
+
+  /** Drops a request that names no Profile once the Daemon may serve another than it was built for. Checked before each
+   *  confirmation opens and before the first send; a retry of a sent request keeps going. */
+  const dropStaleRequest = (body: CreateSessionRequest): boolean => {
+    if (body.profile || (!servedCheckRef.current && servedRef.current === builtForRef.current)) return false;
+    if (backgroundRef.current) toastBus.handler?.error(STALE_REQUEST_ERROR);
+    cancelPending();
+    setLaunchDropped(true);
+    return true;
+  };
+
   /** Reviews the repository's hooks for a create, showing the trust dialog when it asks
    *  for one, and returns the body to send when the review asks for no trust at all. */
   const openHooksTrust = async (
@@ -1041,6 +1078,7 @@ export function SessionWizard({
     if (!review.review.hooks_need_trust && !review.review.mcp_need_trust) {
       return { ...body, trust_hooks: undefined, trust_review: undefined };
     }
+    if (dropStaleRequest(body)) return null;
     setHooksTrust({
       info: {
         onCreate: review.review.merged_hooks.on_create ?? [],
@@ -1065,6 +1103,8 @@ export function SessionWizard({
     setProgress(null);
     lastProgressRef.current = null;
     resumedRef.current = sent ? null : { body, tool };
+    // The Daemon refuses a resumed create from another run, so its answer is about the Profile served now.
+    if (resume) builtForRef.current = servedRef.current;
     try {
       await sendCreate(body, tool, resume, sent);
     } finally {
@@ -1099,6 +1139,7 @@ export function SessionWizard({
       };
       if (expired()) return giveUp();
       const origin = resume ? resume.origin : key ? await fetchCreateBootId() : null;
+      if (!resume && dropStaleRequest(body)) return settle();
       const pending: PendingCreate | null = key
         ? { body: { ...body, idempotency_key: key }, tool, since, origin }
         : null;
@@ -1209,12 +1250,14 @@ export function SessionWizard({
     { skipOnCreate = false }: { skipOnCreate?: boolean } = {},
   ) => {
     dispatch({ type: "SUBMIT_START" });
+    setLaunchDropped(false);
     setRuntimeDown(false);
     if (unknownOutcome) {
       await runCreate(unknownOutcome.body, unknownOutcome.tool, unknownOutcome);
       return;
     }
     sentSkipOnCreateRef.current = skipOnCreate;
+    builtForRef.current = servedProfile;
     const chosen = { ...state.data, ...overrides };
     const agent = agents.find((a) => a.name === chosen.tool);
     // The bundled agent has no terminal UI, so it launches Structured whatever the stored choice.
@@ -1255,6 +1298,7 @@ export function SessionWizard({
     if (d.sandboxEnabled && !d.scratch && d.path) {
       const preview = await fetchVolumeIgnoresPreview(d.path, d.profile || undefined);
       if (preview && !preview.acknowledged && preview.globs.length > 0) {
+        if (dropStaleRequest(body)) return;
         setGlobConfirm({ globs: preview.globs, body, sent: d });
         return;
       }
@@ -1274,6 +1318,7 @@ export function SessionWizard({
       sandbox: !!body.sandbox,
     });
     if (answer.ok && answer.offer) {
+      if (dropStaleRequest(body)) return false;
       setExtensionOfferNotice(null);
       setExtensionOffer({ offer: answer.offer, body, sent });
       return false;
@@ -1345,14 +1390,6 @@ export function SessionWizard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [unknownOutcome, state.isSubmitting]);
 
-  const cancelPending = () => {
-    setGlobConfirm(null);
-    setExtensionOffer(null);
-    setExtensionOfferNotice(null);
-    setHooksTrust(null);
-    dispatch({ type: "SUBMIT_CANCEL" });
-  };
-
   const handleGlobConfirm = async (dontShowAgain: boolean) => {
     const pending = globConfirm;
     if (!pending) return;
@@ -1366,7 +1403,7 @@ export function SessionWizard({
   /** Sends the offer answer to the Daemon, then creates the session whatever the answer. */
   const handleExtensionOfferDecision = async (install: boolean): Promise<boolean | void> => {
     const pending = extensionOffer;
-    if (!pending || extensionDecisionPendingRef.current) return false;
+    if (!pending || extensionDecisionPendingRef.current || dropStaleRequest(pending.body)) return false;
     extensionDecisionPendingRef.current = true;
     try {
       setExtensionOfferNotice(null);
@@ -2089,7 +2126,8 @@ export function SessionWizard({
                 ? `Could not load the defaults for profile ${defaultsFailed}. Choose a Profile to retry.`
                 : null) ??
               (!nameOnly && agentsStatus === "failed" ? AGENTS_UNAVAILABLE_ERROR : null) ??
-              (unknownOutcome ? UNKNOWN_OUTCOME_ERROR : null)
+              (unknownOutcome ? UNKNOWN_OUTCOME_ERROR : null) ??
+              (launchDropped ? STALE_REQUEST_ERROR : null)
             }
             onSubmit={() => void handleSubmit()}
             onChooseProject={!nameOnly && !d.scratch && !d.path && !unknownOutcome ? openPanel("project") : undefined}

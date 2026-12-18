@@ -9,6 +9,7 @@ import { keepFolded, renderUnfolded as render, unfoldOnRender } from "./renderUn
 import { initialData } from "../wizardReducer";
 import {
   fetchProfileAgents,
+  fetchCreateBootId,
   fetchCreateProgress,
   fetchDockerStatus,
   fetchIsGitRepo,
@@ -1495,6 +1496,103 @@ describe("SessionWizard served-profile authority", () => {
         await steps(f);
         expect.soft(await f.sent(), beta).toEqual(fresh);
       }
+    });
+  });
+
+  describe("a launch paused before its first send", () => {
+    const stale = /The server's Profile changed or is being checked/;
+    const flush = () => act(async () => {});
+    const offer = { plugin_id: "p", plugin_version: "1", tool: "claude", targets: [], is_update: false };
+    /** Launches a sandboxed form on Beta, which alone turns Yolo on, with `pause` holding it. */
+    const launched = async (pause: () => void, profile?: string) => {
+      vi.mocked(fetchDockerStatus).mockResolvedValue({ available: true, runtime: "docker", runtime_name: "Docker" });
+      vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
+      onTestFinished(() => {
+        vi.mocked(fetchDockerStatus).mockResolvedValue({ available: false, runtime: "docker", runtime_name: "Docker" });
+        vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
+      });
+      vi.mocked(fetchSettings).mockImplementation(async (p) => settings(p!) as never);
+      pause();
+      const view = (served: string, check?: "checking") => (
+        <SessionWizard
+          onOpenSettingsTab={onOpenSettingsTab}
+          servedProfile={served}
+          servedProfileCheck={check}
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+          onOpenCreating={onOpenCreating}
+          prefill={{ path: "/tmp/proj", useSandbox: true, profile }}
+        />
+      );
+      const { rerender } = render(view("Beta"));
+      await launch();
+      await flush();
+      return async (served: string, check?: "checking") => (rerender(view(served, check)), flush());
+    };
+    const globs = () =>
+      vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue({
+        acknowledged: false,
+        globs: [{ pattern: "x/*", matched_paths: ["x/a"] }],
+      } as never);
+
+    it.each<[string, () => void, string, number]>([
+      ["volume", globs, "Proceed", 0],
+      [
+        "extension",
+        () => void vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer } as never),
+        "Install",
+        0,
+      ],
+      [
+        "hook trust",
+        () => void createSession.mockResolvedValueOnce({ ok: false, hooksNeedTrust: {} }),
+        "Trust and create",
+        1,
+      ],
+    ])("drops its %s confirmation when another Profile is served", async (_, pause, button, refused) => {
+      const serve = await launched(pause);
+      await screen.findByRole("button", { name: button });
+      await serve("Alpha");
+      expect(screen.queryByRole("button", { name: button })).toBeNull();
+      await screen.findByText(stale);
+      expect(createSession).toHaveBeenCalledTimes(refused);
+      expect(decideAgentExtension).not.toHaveBeenCalled();
+      vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(refused + 1));
+      expect(payload(refused)).toMatchObject({ yolo_mode: false });
+    });
+
+    it("isn't sent while the served Profile is being checked", async () => {
+      const serve = await launched(globs);
+      await serve("Beta", "checking");
+      fireEvent.click(screen.getByRole("button", { name: "Proceed" }));
+      await screen.findByText(stale);
+      expect(createSession).not.toHaveBeenCalled();
+    });
+
+    it("isn't sent when another Profile is served after the last confirmation", async () => {
+      const boot = Promise.withResolvers<string>();
+      const serve = await launched(() => void vi.mocked(fetchCreateBootId).mockReturnValueOnce(boot.promise));
+      await serve("Alpha");
+      await act(async () => boot.resolve("boot-1"));
+      await screen.findByText(stale);
+      expect(createSession).not.toHaveBeenCalled();
+    });
+
+    it("goes on when it names its Profile", async () => {
+      const serve = await launched(globs, "Beta");
+      await serve("Alpha");
+      fireEvent.click(screen.getByRole("button", { name: "Proceed" }));
+      await waitFor(() => expect(createSession).toHaveBeenCalled());
+      expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: true });
+    });
+
+    it("is still retried once sent", async () => {
+      const serve = await launched(() => void createSession.mockResolvedValueOnce({ ok: false, network: true }));
+      await serve("Alpha");
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(2), { timeout: 3000 });
+      expect(payload(1).idempotency_key).toBe(payload(0).idempotency_key);
     });
   });
 
