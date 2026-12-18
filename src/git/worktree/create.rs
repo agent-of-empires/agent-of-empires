@@ -708,12 +708,33 @@ pub(super) mod tests {
             FetchOutcome::TimedOut,
             "requested after: runs its own"
         );
-        assert_eq!(
-            call(later),
-            FetchOutcome::TimedOut,
-            "a failure is not reused"
-        );
-        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        // A create that arrives while an older fetch runs must not join it.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let older = Instant::now()
+                .checked_add(Duration::from_millis(1))
+                .unwrap();
+            let leader = scope.spawn(move || {
+                single_flight_fetch(slots, key(), older, || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    fetch(FetchOutcome::Ok)
+                })
+            });
+            started_rx.recv().unwrap();
+            let arrived = Instant::now()
+                .checked_add(Duration::from_millis(1))
+                .unwrap();
+            assert_eq!(
+                call(arrived),
+                FetchOutcome::TimedOut,
+                "arrived while an older fetch ran: runs its own"
+            );
+            release_tx.send(()).unwrap();
+            assert_eq!(leader.join().unwrap(), FetchOutcome::Ok);
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
     }
 
     fn branch_tip(repo: &Repository, name: &str) -> Oid {
