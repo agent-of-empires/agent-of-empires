@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn y_key_reports_clipboard_admission_failure_without_claiming_copy() {
-        if !crate::tui::isolated_test_process(
+        if !crate::process::test_support::isolated_test_process(
             "tui::diff::input::tests::y_key_reports_clipboard_admission_failure_without_claiming_copy",
             std::time::Duration::from_secs(5),
         ) {

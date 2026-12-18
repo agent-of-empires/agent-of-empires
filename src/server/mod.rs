@@ -2,6 +2,8 @@
 
 pub(crate) mod access;
 pub(crate) mod access_requests;
+#[cfg(test)]
+mod acp_client_tests;
 pub(crate) mod acp_events;
 pub mod acp_reconciler;
 pub(crate) mod acp_sandbox;
@@ -37,6 +39,8 @@ pub(crate) mod plugin_push;
 pub mod plugin_session_api;
 pub mod plugin_status;
 pub mod principal;
+#[cfg(test)]
+mod publication_recovery_tests;
 pub mod push;
 pub mod push_send;
 pub mod rate_limit;

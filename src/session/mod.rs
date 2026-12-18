@@ -32,6 +32,7 @@ pub(crate) struct UnreceiptedTerminalPane;
 pub mod lifecycle;
 pub mod mcp;
 mod move_journal;
+pub(crate) mod orphans;
 pub(crate) mod path_identity;
 pub mod poller;
 pub(crate) mod projection;

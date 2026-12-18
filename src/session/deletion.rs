@@ -4188,8 +4188,8 @@ mod tests {
                     let rows = Storage::open_unwatched(profile).unwrap().load().unwrap();
                     let git = GitWorktree::new(repo_probe.clone()).unwrap();
                     let (orphans, _) =
-                        crate::cli::worktree::find_orphaned_worktrees(&rows, &git).unwrap();
-                    let cleanup_sees = !crate::cli::worktree::find_orphaned_sessions(&rows)
+                        crate::session::orphans::find_orphaned_worktrees(&rows, &git).unwrap();
+                    let cleanup_sees = !crate::session::orphans::find_orphaned_sessions(&rows)
                         .is_empty()
                         || orphans
                             .iter()
