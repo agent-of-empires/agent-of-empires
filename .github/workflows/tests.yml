@@ -552,10 +552,18 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22'
-      # Two steps so the two crate compiles (lib, then lib tests) never run at
-      # once: together they overflow the hosted runner's 7 GB and swap.
+      - name: Machine (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        run: sysctl machdep.cpu.brand_string hw.ncpu hw.memsize
       - name: Build lib and bins (macOS)
         run: cargo nextest run --features e2e-tests --bins --no-run
+      # On the hosted 3-core, 7 GB Mac the one rustc building the lib tests
+      # swaps with parallel codegen; alone with one job it takes half as long.
+      - name: Build lib tests alone (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        env:
+          CARGO_BUILD_JOBS: '1'
+        run: cargo nextest run --features e2e-tests --lib --no-run
       - name: Build tests (macOS)
         run: |
           cargo nextest run --features e2e-tests --lib --bins --test integration --no-run
