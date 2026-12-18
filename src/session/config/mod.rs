@@ -4602,31 +4602,11 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        use self::stamp::{settled, stamp, ConfigStamp};
-        type Entry = ([ConfigStamp; 2], std::sync::Arc<Config>);
-        static MEMO: std::sync::LazyLock<Mutex<HashMap<PathBuf, Entry>>> =
-            std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-
-        let started = std::time::SystemTime::now();
+        static MEMO: stamp::StampMemo<PathBuf, Config, 2> = stamp::StampMemo::new();
         let path = config_path()?;
         let state = state_path()?;
-        let stamps = [stamp(&path), stamp(&state)];
-        if let Some((cached, config)) = MEMO
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&path)
-        {
-            if *cached == stamps {
-                return Ok(Config::clone(config));
-            }
-        }
-
-        let config = std::sync::Arc::new(Self::load_via(&read_file)?);
-        if [stamp(&path), stamp(&state)] == stamps && settled(&stamps, started) {
-            MEMO.lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(path, (stamps, config.clone()));
-        }
+        let config =
+            MEMO.get_or_load(path.clone(), [&path, &state], || Self::load_via(&read_file))?;
         Ok(Config::clone(&config))
     }
 
@@ -6055,7 +6035,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn config_load_memoizes_each_file_and_never_caches_errors() {
-        use crate::session::test_support::{backdate_mtime, isolate_app_dir};
+        use crate::session::test_support::{isolate_app_dir, write_aged};
         type Read = fn(&Config) -> String;
         let files: [(fn() -> Result<PathBuf>, &str, Read); 2] = [
             (config_path, "default_profile", |c| {
@@ -6068,50 +6048,32 @@ mod tests {
         let parses = || LOAD_PARSES.with(|n| n.get());
         for (path, key, read) in files {
             let _home = isolate_app_dir();
-            let put = |path: &Path, text: &str, age: u64| {
-                super::super::atomic_write(path, text.as_bytes()).unwrap();
-                if age > 0 {
-                    backdate_mtime(path, age);
-                }
-            };
-            put(&config_path().unwrap(), "default_profile = \"base\"\n", 60);
-            put(&state_path().unwrap(), "last_seen_version = \"base\"\n", 60);
+            write_aged(&config_path().unwrap(), "default_profile = \"base\"\n", 60);
+            write_aged(&state_path().unwrap(), "last_seen_version = \"base\"\n", 60);
             let target = path().unwrap();
-            let put_value =
-                |value: &str, age: u64| put(&target, &format!("{key} = \"{value}\"\n"), age);
+            let value = |value: &str| format!("{key} = \"{value}\"\n");
+            let loaded = || read(&Config::load().unwrap());
 
-            put_value("one", 61);
+            write_aged(&target, &value("one"), 61);
             let before = parses();
-            for _ in 0..2 {
-                assert_eq!(read(&Config::load().unwrap()), "one", "{key}");
-            }
+            assert_eq!([loaded(), loaded()], ["one", "one"], "{key}");
             assert_eq!(parses() - before, 1, "{key}: unchanged files parse once");
 
-            put_value("two", 62);
-            assert_eq!(read(&Config::load().unwrap()), "two", "{key}: edit seen");
+            std::fs::write(&target, value("two")).unwrap();
+            assert_eq!(loaded(), "two", "{key}: in-place edit right after a read");
 
-            put(&target, &format!("{key} = [broken\n"), 63);
-            for _ in 0..2 {
-                assert!(Config::load().is_err(), "{key}: error is not cached");
-            }
-            put_value("one", 64);
-            assert_eq!(read(&Config::load().unwrap()), "one", "{key}: fix seen");
+            write_aged(&target, &format!("{key} = [broken\n"), 62);
+            assert!(Config::load().is_err() && Config::load().is_err(), "{key}");
+            write_aged(&target, &value("one"), 63);
+            assert_eq!(loaded(), "one", "{key}: fix seen");
 
+            write_aged(&target, &value("two"), -60);
             let before = parses();
-            put_value("two", 0);
-            for _ in 0..2 {
-                assert_eq!(read(&Config::load().unwrap()), "two", "{key}");
-            }
+            assert_eq!([loaded(), loaded()], ["two", "two"], "{key}");
             assert_eq!(
                 parses() - before,
                 2,
-                "{key}: a fresh file parses every call"
-            );
-            std::fs::write(&target, format!("{key} = \"one\"\n")).unwrap();
-            assert_eq!(
-                read(&Config::load().unwrap()),
-                "one",
-                "{key}: in-place edit"
+                "{key}: an unsettled file parses every call"
             );
         }
     }

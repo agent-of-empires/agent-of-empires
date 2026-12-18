@@ -4,13 +4,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tempfile::TempDir;
 
-pub(crate) fn backdate_mtime(path: &Path, age_secs: u64) {
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+/// Writes `text` to `path` with its mtime `age_secs` in the past, or in the future when negative.
+pub(crate) fn write_aged(path: &Path, text: &str, age_secs: i64) {
+    crate::session::atomic_write(path, text.as_bytes()).unwrap();
+    let offset = std::time::Duration::from_secs(age_secs.unsigned_abs());
+    let now = std::time::SystemTime::now();
+    let mtime = if age_secs >= 0 {
+        now - offset
+    } else {
+        now + offset
+    };
     std::fs::File::options()
         .write(true)
         .open(path)
-        .and_then(|file| file.set_modified(old))
-        .expect("backdate mtime");
+        .and_then(|file| file.set_modified(mtime))
+        .expect("set mtime");
 }
 
 pub(crate) fn lock_reporting_contention<'a, T>(
