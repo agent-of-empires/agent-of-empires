@@ -37,6 +37,7 @@ fn live_env_with_cursor(cursor: crate::tmux::PaneCursor) -> PreviewFixture {
         None,
         crate::tui::session_feed::NativeLease::valid_for_test(),
         None,
+        false,
     ));
     env.view
         .sync_preview_capture_worker(Some("fake".to_string()));

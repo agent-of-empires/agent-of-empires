@@ -972,6 +972,7 @@ impl<S: BroadcastSink> Drain<S> {
             &*self.sink,
             &self.next_seqs,
             session_id,
+            client.supports_subagents(),
         );
         let open_tasks = self.sink.unresolved_background_task_launches(session_id);
         if !resumable.is_empty() {
@@ -1219,6 +1220,7 @@ impl<S: BroadcastSink> Drain<S> {
         if let Some((wrapper, base)) = &config.wrapper_substitution {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
+        config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         // Like spawn_inner, keep the cooperative handshake result so a
         // concurrent permanent stop can retire its adapter-side session.
         let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
@@ -2091,7 +2093,7 @@ mod tests {
         let mut record = worker_record(id, 4242, socket.clone());
         record.agent_key = "prime-agent".into();
         worker_registry::save(&record).unwrap();
-        let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+        let (launcher, _launches) = counting_failing_launcher();
         let sup = Supervisor::new(VecSink::new())
             .with_process_control(Arc::new(
                 crate::acp::runner_lifecycle::test_support::FakeProcessControl::default(),
@@ -2486,7 +2488,7 @@ mod tests {
             let control =
                 Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
             control.alive(4343);
-            let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+            let (launcher, launches) = counting_failing_launcher();
             let sup = Arc::new(
                 Supervisor::new(sink)
                     .with_process_control(control)
@@ -2553,7 +2555,7 @@ mod tests {
             let control =
                 Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
             control.alive(4343);
-            let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+            let (launcher, _launches) = counting_failing_launcher();
             let sup = Arc::new(
                 Supervisor::new(sink)
                     .with_process_control(control)

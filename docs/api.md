@@ -59,7 +59,7 @@ without a token. To connect an agent, see
 | `list_sessions` | `state` (`live`, default, or `all`), `group` (exact path and descendants), `children_of` (direct parent id) | The `{sessions, workspace_ordering}` envelope from the published canonical snapshot. A scoped session credential sees `access_request` and `mcp_links` only on its own row. |
 | `whoami` | none | `{session, mcp_access}`: the calling session (same row shape as `GET /api/sessions`) and the `mcp.access` level its tools reach (`full` for a plain session credential), when the request carries its own session credential; both `null` otherwise. |
 | `create_session` | `path`, `tool`, and optionally `title`, `view` (`terminal` or `structured`; omitted opens the Agent's configured default view, terminal for an Agent that cannot run structured view), `agent_name`, `agent_model`, `agent_effort`, `group`, `worktree_enabled`, `worktree_branch`, `create_new_branch`, `base_branch`, `sandbox`, `sandbox_image`, `yolo_mode`, `profile`, `prompt`, `parent_session_id`, `mcp_access`, `idempotency_key` | `{session, fresh, prompt_sent, prompt_delivery, prompt_error?, prompt_error_code?}`. `fresh` is false when `idempotency_key` matched an earlier create, whose session it returns. `prompt_delivery` is one of: `none` (no `prompt`); `pending_initial_turn` (a structured session kept it for delivery, stored as the create's first turn or queued for its worker); `sent` (submitted to a structured session, or typed into a terminal session once its agent's status rules show an empty or live input box); `blocked_waiting` (the terminal agent is waiting on a dialog, such as Claude's folder-trust question, so nothing was typed: a person answers it in the terminal, then `send` the prompt); `not_ready` (the terminal agent did not reach its input prompt within 30 s, or its input box held a person's unsent text, so nothing was typed; an agent without a status manifest has no input-prompt rule to read, so it gets `not_ready` at once. `send` can deliver the prompt, but it has no dialog check for such an agent either, so check the pane first (`read_output`)); `ignored` (the session was ignored, because another session manages it, before the prompt could be typed, so nothing was typed: take ownership back, then `send` the prompt); `not_running` (the terminal session did not start); `replayed` (a retry of an earlier create with the same key; the prompt is not delivered again, and the first create's outcome is not reported, so read it with `read_output`); `failed` (submitting or typing it failed). `prompt_error` explains `failed`, `blocked_waiting`, `not_ready` and `ignored`. `prompt_error_code` is `input_line_busy` when the input box held a person's draft, the code `send` returns for one, or `agent_blocked` when a plugin agent integration's declared blocked marker matched the screen; it is absent otherwise. With `input_line_busy`, nothing was typed, whether `prompt_delivery` is `not_ready` or `failed`: once the draft clears, `send` the prompt to the returned session, since a retried create with the same key is `replayed` and doesn't deliver it. A `prompt` that strips to nothing is refused with `invalid_request`. An omitted `parent_session_id` defaults to the calling session when it is in the profile being created in, otherwise the new session is top-level; `group` defaults to the parent's group. `mcp_access` (`tree`, `profile` or `full`) sets the new session's own level; a session credential cannot exceed its own, and a login session needs a recent passphrase to set one (`elevation_required`). |
-| `send` | `session_id`, `message` | Reaches the Sessions the caller's `mcp.access` level names (see the session credential below); any caller without a session credential reaches any Session. Returns `{disposition, reason?, queued_id?, seq?}`. A structured session reports `sent`, `steered` or `queued` and the prompt's event `seq`; a terminal session reports `sent` with no seq. A message that strips to nothing is refused with `invalid_request` in either view. A terminal session is refused with `waiting`, and nothing is typed, when its agent's status rules detect a dialog or question waiting on a person (such as Claude's folder-trust question), or, for an agent with a status manifest, when its pane can't be captured. It is refused with `input_line_busy`, without waiting, when Claude Code's input box holds text a person typed and has not sent. A plugin agent integration can also declare blocked markers, plain captions of the dialogs it draws: a match refuses the message with `agent_blocked` and nothing is typed, whether or not the agent has a status manifest. Beyond those declarations, this check is only as good as the rules: a dialog they don't recognise, or any pane of an agent without a status manifest, is typed into, so `send` is not a way to keep an agent's questions or approvals for a person. HTTP `POST /send` still types into such a pane. A stopped terminal session is refused with `not_running`; `send` doesn't start it. A structured prompt that was recorded before its agent stopped is refused with `send_failed`; `read_output` shows it, so don't resend it. A structured prompt held for the sandbox login, or because the session's `before_start` hook failed, stays in the queue and is refused with `send_failed` naming its `queued_id`; it goes out after the login, so don't resend it. |
+| `send` | `session_id`, `message` | Reaches the Sessions the caller's `mcp.access` level names (see the session credential below); any caller without a session credential reaches any Session. Returns `{disposition, reason?, queued_id?, seq?}`. A structured session reports `sent`, `steered` or `queued` and the prompt's event `seq`; a terminal session reports `sent` with no seq. A message that strips to nothing is refused with `invalid_request` in either view. A terminal session is refused with `waiting`, and nothing is typed, when its agent's status rules detect a dialog or question waiting on a person (such as Claude's folder-trust question), or, for an agent with a status manifest, when its pane can't be captured. It is refused with `input_line_busy`, without waiting, when Claude Code's or Antigravity CLI's input box holds text a person typed and has not sent. A plugin agent integration can also declare blocked markers, plain captions of the dialogs it draws: a match refuses the message with `agent_blocked` and nothing is typed, whether or not the agent has a status manifest. Beyond those declarations, this check is only as good as the rules: a dialog they don't recognise, or any pane of an agent without a status manifest, is typed into, so `send` is not a way to keep an agent's questions or approvals for a person. HTTP `POST /send` still types into such a pane. A stopped terminal session is refused with `not_running`; `send` doesn't start it. A structured prompt that was recorded before its agent stopped is refused with `send_failed`; `read_output` shows it, so don't resend it. A structured prompt held for the sandbox login, or because the session's `before_start` hook failed, stays in the queue and is refused with `send_failed` naming its `queued_id`; it goes out after the login, so don't resend it. |
 | `set_mcp_access` | `session_id`, `mcp_access` (`tree`, `profile`, `full` or `inherit`) | `{session_id, mcp_access}`. Sets the session's own `mcp.access` level. Any caller without a scoped session credential may set any value, but a login session on a login-gated server needs a recent passphrase first (`elevation_required`); a scoped session credential may set only a session its own level reaches without counting links, and only to a level its own covers (`inherit` is refused for it, since it could resolve to a wider one). |
 | `request_access` | `mcp_access` (`tree`, `profile` or `full`), `reason` | `{status, mcp_access?}`. Asks the user to widen the calling session's own `mcp.access` level and waits for the answer, which the user gives in the session's transcript, where the call shows as a permission prompt (in the dashboard's structured view; a terminal-view session has no answer control yet, see #6770). `status` is `accepted` (with the granted `mcp_access`, which may be below the one asked), `denied`, `cancelled` (a newer request replaced it) or `timed_out` (no answer in 10 minutes; the request is withdrawn). Nothing changes until the user accepts. One request is pending per session and a new one replaces it. `already_covered` when the level already reaches that far, `out_of_scope` for a sandboxed caller. In memory only: a Daemon restart drops it. |
 | `request_link` | `session_id`, `reason` | `{status}`. Asks the user to link the calling session to another session of its profile, so each reaches the other at `tree` without a shared parent, and waits for the answer (`accepted`, `denied`, `unavailable`, `cancelled` or `timed_out`, as for `request_access`). `not_found` for a session that is missing, trashed, archived or in another profile; `out_of_scope` when the caller is sandboxed, and `not_found` for a sandboxed peer. The link is stored on both sessions (`mcp_links`), does not give approval authority, the right to parent or to set the other's `mcp.access`, and the user can remove it from the reach dialog. |
@@ -431,6 +431,8 @@ rejects symlinks, special files, packages over 64 MiB, individual files over
 
 Native clients classify errors from the status and one `AoE-Error-Code` response header, never from the body. A missing, repeated, unknown or status-inconsistent value means "generic status". Plain HTTP from a non-loopback peer gets `426 tls_required` before authentication unless the bind sets `--dangerously-allow-plaintext-remote`.
 
+`GET /api/sessions/status/ws` sends `{"kind":"ready"}`, then a `{"kind":"status", id, status, last_idle_at, epoch, revision}` frame after a status move. The frame carries the row as published in the snapshot its cursor names, `last_idle_at` null when never Idle, so a `GET /api/sessions` after it is never older; moves that land before one publication show only the latest status, and a removed row sends none. It also sends `{"kind":"sound_due", id, event}` once a Waiting, Idle or Error status has held for its dwell, and `{"kind":"resync"}` when moves were dropped. Nothing from before `ready` is replayed: read the list after `ready` and after `resync`.
+
 Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
 
 ## Plugin lifecycle
@@ -776,7 +778,9 @@ removed in the next minor release.
 
 Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
 when unset). A client that reads the session's prompt footer resolves the tool's
-detection manifest from `tool`, then from `detect_as`. Rows may also carry `agent_mode`, the
+detection manifest from `tool`, then from `detect_as`. Rows may carry `agent_name`, the agent the
+session was launched as when it names one other than `tool` (an account of the same agent picked
+with `--agent`). Rows may also carry `agent_mode`, the
 agent's mode as its detection manifest reads it from the mode line under the input box (for
 example `"auto mode on"`); it is omitted when the agent has no mode line, none is on screen, or the
 screen is not read for the session: a plugin reports its status, it is stopped, archived or
@@ -1063,7 +1067,7 @@ then also carries `initial_prompt_error_code`: `agent_folder_not_trusted`
 `agent_bypass_not_accepted` (open the session once and accept it), or
 `agent_waiting` (a markerless agent is waiting on a dialog: answer it in the
 session). Text a
-person typed into Claude Code's input box and has not sent keeps the wait
+person typed into Claude Code's or Antigravity CLI's input box and has not sent keeps the wait
 going; if it is still there at the end, nothing is typed and the code is
 `input_line_busy`. A plugin agent integration that declares
 `launch.blocked_markers` can report `agent_blocked` instead, when one of those
@@ -1350,7 +1354,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | `409` | `{"error": "session_not_running"}` | Session exists but the tmux pane is gone |
 | `409` | `{"error": "resume_failed", "message": "...", "resume_session_id": "..."}` | Auto-revive tried to resume a stored conversation, but the pane exited during the probe. The ID and failure marker are preserved in this call; the next default revival can start fresh. |
 | `409` | `{"error": "session_transient", "status": "..."}` | Session is mid-lifecycle and cannot accept input yet |
-| `409` | `{"error": "input_line_busy", "message": "..."}` | Claude Code's input box held text a person typed and had not sent for the whole 3 s wait, so nothing was typed. See below. |
+| `409` | `{"error": "input_line_busy", "message": "..."}` | Claude Code's or Antigravity CLI's input box held text a person typed and had not sent for the whole 3 s wait, so nothing was typed. See below. |
 | `409` | `{"error": "agent_blocked", "message": "..."}` | The agent's plugin integration declares a blocked marker and its screen matched one, so nothing was typed. Answer the dialog in the terminal, then send the prompt. |
 | `409` | `{"error": "session_archived" \| "session_trashed", "message": "..."}` | Session is archived or trashed, even with a live pane or `revive: false`; unarchive or restore it first. `/start`, `/ensure`, `/container-terminal` and structured-view prompts refuse the same way. |
 | `409` | `{"error": "sandbox_login_required", "message", "tool", "profile"?, "command"?}` | Reviving a sandbox needs the sandbox login of its agent (`sandbox.shared_credential = "separate_login"`); `tool` is the one to log in. `profile` is the profile the session runs under (pass it as `-p <profile>`, or in the login request's `profile`); `command` only when the session runs its own command for the tool and `aoe sandbox login --tool <tool>` alone would log in another file than the launch waits for (pass it as `--command <command>`). Terminal sessions have no queue, so the message is not kept; send it again after `aoe sandbox login --tool <tool>` |
@@ -1366,11 +1370,11 @@ If the session's `host_hooks.before_start` hook fails while that launch is admit
 
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
-input box to clear, then refuses with `input_line_busy`. A box showing only
+or Antigravity CLI's input box to clear, then refuses with `input_line_busy`. A box showing only
 Claude Code's dimmed suggestion counts as empty, including when the cursor
 highlights its first letter. Typing replaces the suggestion,
 so even one typed character is a draft. Other agents, text in a
-colour the check cannot place, and a box not drawn in Claude Code's usual
+colour the check cannot place, and a box not drawn in the agent's usual
 layout are typed into as before. The light theme's
 suggestion styling has not been measured, so there it can only fail open.
 MCP `send` refuses a draft at once with the same code, and the TUI's send
@@ -1429,8 +1433,8 @@ curl -sS \
 
 What this Session's runtime can serve each Client, so a Client attaches to a
 surface that exists instead of inferring one from the view. Every value comes
-from the runtime alone: no `[[agent_integrations]]` declaration changes the
-document, and the read touches no instance directory.
+from the runtime and the agent's `[[agent_integrations]]` declaration, and the
+read touches no instance directory.
 
 **Response fields**
 
@@ -1444,12 +1448,10 @@ document, and the read touches no instance directory.
 `live_send` and `attachment` are `single` and `many` today: they are constants
 until the attachment record exists, which is a later change.
 
-On a `worker` runtime, `structured.transcript`, `prompt` and `plan` name
-`worker`, because that runtime's event log and ACP dispatch carry them. On a
-`pane` runtime all three are `none` today: core parses no provider transcript
-into its event log, and this surface has no way to deliver a composer prompt
-into a pane. A terminal prompt still reaches the pane by other paths, such as a
-keystroke or `create_session`'s initial prompt.
+`structured.transcript` is `worker` on a `worker` runtime, `plugin` on a `pane`
+runtime whose agent integration declares `session.transcript.provide`, and
+`none` where nothing feeds one. `prompt` and `plan` name `worker` where the
+Daemon's event log and ACP dispatch carry them, and `none` where nothing does.
 `approvals` is `control` on a `worker` runtime and `none` on a `pane` runtime: a
 pane integration's prompt is read and answered by the TUI in process, so the
 Daemon serves no approval path a Client could reach. `keys` is false, because a
@@ -1663,6 +1665,10 @@ Answer what the session asked for through `request_access`, `request_link`, `req
 
 Accepting an escalation stores the level as the session's own `mcp.access`; accepting a link stores it on both sessions (`mcp_links`), and refuses with `409 link_unavailable` when either is trashed, archived, sandboxed or in another profile. Accepting needs a recent passphrase on a login-gated server (`403 elevation_required`); denying does not. `404` when nothing is pending or the session is trashed or archived. Writing the session's `mcp.access` by any route settles a pending escalation that level covers as accepted; a link, adoption, search or wider escalation stays pending.
 
+## POST /api/sessions/{id}/plugin-prompts/{prompt_id}
+
+Answer a plugin prompt: what a plugin's MCP tool asked the session's user from inside a tool call ([plugin API](plugin-api.md#asking-the-user-from-a-tool-call-api_version--53)). The session response lists open ones as `plugin_prompts`, oldest first, each `{id, plugin_id, plugin_name, tool, title, summary?, details?, verbatim?, sessions?, created_at, expires_at}`; every text field is plugin text, so render it as plain text. The JSON body is `{ "accept": bool }`. The Daemon only passes the answer to the plugin, which applies an allowed request itself. Allowing needs a recent passphrase on a login-gated server (`403 elevation_required`); denying does not. `404` when the prompt has already ended (answered, timed out or withdrawn) or the session is trashed or archived.
+
 ## DELETE /api/sessions/{id}/mcp-links/{peer}
 
 End the link between two sessions, from either side. It only narrows reach, so it needs no passphrase.
@@ -1718,6 +1724,8 @@ Admitted stop work survives HTTP cancellation; its committed native fence surviv
 A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /api/sessions/{id}/acp/prompt` without `no_revive` or a queued prompt id) starts it. If a newer stop wins that start, the answer is `409` with header `aoe-error-code: resume_failed` and a `stop_fenced: ...` body. The prompt is not queued, so do not retry it automatically. Prompts from other origins stay queued behind the stop until an explicit start.
 
 A prompt whose worker does not come up, or is lost, answers `503` with header `aoe-error-code: worker_not_ready` and a body that starts with `worker_not_ready`. The prompt may already be recorded. A transcript row proves only that, not that the agent received it. A resend counts as a new prompt and can be recorded twice; keep the same `prompt_id` so the transcript shows one row. If the worker limit prevents the start, the body starts with `worker_capacity_full` and the header is missing.
+
+A prompt that needed no start, because the worker was running when the Daemon checked, but finds no worker when it is forwarded answers `404` with the body `session has no running structured view` and no `aoe-error-code` header. As with `worker_not_ready`, the prompt may already be recorded; resend it with the same `prompt_id`. A session that does not exist answers `404` with the body `session not found`.
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
 
@@ -1789,9 +1797,11 @@ Only IDs explicitly reported in `deleted` authorize removing local drafts, cache
 Give each new submission a fresh `prompt_id` in `POST /api/sessions/{id}/acp/prompt`.
 Keep that ID when retrying a lost reply, including when falling back to
 `POST /api/sessions/{id}/queue`, whose field is named `id`. New IDs must be
-1 to 256 bytes. The Daemon remembers
-accepted IDs for the life of their Session, including after restart or transcript
-pruning. A request refused before admission can retry with the same ID.
+1 to 256 bytes. The Daemon remembers accepted IDs across restart and transcript
+pruning. Per Session it keeps the newest 1,000 IDs whose outcome is `delivered`
+or `cleared`. A retry with an older ID is admitted as a new prompt. IDs still
+`delivery_unknown` are always kept. A request refused before admission can retry
+with the same ID.
 Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
 the upgrade onward.
 

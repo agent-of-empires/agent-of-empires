@@ -23,6 +23,7 @@ use crate::plugin::launch::{resolve_launch, OsLaunchResolver};
 use crate::plugin::protocol::{self, codes, RpcResponse};
 use crate::plugin::registry::PluginRegistry;
 use crate::plugin::sandbox::{NoSandbox, SandboxBackend};
+use crate::plugin::session_rpc::{self, SessionRpc};
 use crate::plugin::worker_logs;
 use crate::plugin::worker_requests::{
     CallTicket, PendingRequests, WorkerInput, WorkerRef, WorkerRequestError,
@@ -180,7 +181,7 @@ pub struct PluginHost {
     /// Worker concurrency cap: [`MAX_WORKERS`] outside tests.
     max_workers: usize,
     /// Missing when the automation ledger could not open or in reduced tests.
-    session_rpc: Option<Arc<crate::plugin::session_api::SessionRpcDeps>>,
+    session_rpc: Option<Arc<dyn SessionRpc>>,
     work: Arc<crate::runtime_work::RuntimeWork>,
     pending: Arc<PendingRequests>,
 }
@@ -192,7 +193,7 @@ impl PluginHost {
     pub(crate) fn new(
         app_dir: &std::path::Path,
         profile: &str,
-        session_rpc: Option<Arc<crate::plugin::session_api::SessionRpcDeps>>,
+        session_rpc: Option<Arc<dyn SessionRpc>>,
         work: Arc<crate::runtime_work::RuntimeWork>,
     ) -> Result<Arc<Self>> {
         let workers_dir = app_dir.join("plugin-workers");
@@ -204,9 +205,7 @@ impl PluginHost {
             profile,
             EVENT_RETENTION_PER_TOPIC,
         )?;
-        api.start_errors = session_rpc
-            .as_ref()
-            .map(|deps| Arc::clone(&deps.session_service.acp_control_cache));
+        api.start_errors = session_rpc.as_ref().map(|rpc| rpc.start_errors());
         Ok(Arc::new(Self {
             api: Arc::new(api),
             sandbox: Arc::new(NoSandbox),
@@ -924,34 +923,20 @@ impl PluginHost {
     /// one grace period. Aborting the task, and waiting for it to stop, keeps it
     /// from respawning or signalling the worker we are about to reap.
     async fn teardown_workers(&self, workers: Vec<(String, RunningWorker)>) {
-        let session_service = self
-            .session_rpc
-            .as_ref()
-            .map(|deps| deps.session_service.clone());
-        futures_util::future::join_all(workers.into_iter().map(|(plugin_id, w)| {
-            let session_service = session_service.clone();
-            async move {
-                w.task.abort();
-                let _ = w.task.await;
-                self.pending.fail_worker(&plugin_id, w.supervisor_id);
-                if let Some(generation) = w.ui_generation {
-                    self.api.clear_ui(&plugin_id, generation);
-                }
-                if w.pid != 0 {
-                    worker::reap_group_escalating(w.pid, REAP_GRACE).await;
-                }
-                // The worker is gone, so no session it was reviving will ever report a real
-                // status again; apply_status_intent has nothing left to clear this on.
-                if let Some(session_service) = session_service {
-                    let mut instances = session_service.instances.write().await;
-                    for inst in instances.iter_mut() {
-                        if inst.created_by_plugin.as_deref() == Some(plugin_id.as_str()) {
-                            inst.plugin_revival_pending = false;
-                        }
-                    }
-                }
-                tracing::debug!(target: "plugin.host", plugin = %plugin_id, "stopped plugin worker");
+        futures_util::future::join_all(workers.into_iter().map(|(plugin_id, w)| async move {
+            w.task.abort();
+            let _ = w.task.await;
+            self.pending.fail_worker(&plugin_id, w.supervisor_id);
+            if let Some(generation) = w.ui_generation {
+                self.api.clear_ui(&plugin_id, generation);
             }
+            if w.pid != 0 {
+                worker::reap_group_escalating(w.pid, REAP_GRACE).await;
+            }
+            if let Some(rpc) = &self.session_rpc {
+                rpc.worker_stopped(&plugin_id).await;
+            }
+            tracing::debug!(target: "plugin.host", plugin = %plugin_id, "stopped plugin worker");
         }))
         .await;
     }
@@ -1370,7 +1355,7 @@ async fn serve_connection(
     ctx: &Arc<PluginRpcContext>,
     stdout: tokio::process::ChildStdout,
     stdin: mpsc::UnboundedSender<WorkerInput>,
-    session_rpc: Option<&Arc<crate::plugin::session_api::SessionRpcDeps>>,
+    session_rpc: Option<&Arc<dyn SessionRpc>>,
     work: &crate::runtime_work::RuntimeWork,
     requests: HostRequests<'_>,
 ) {
@@ -1485,11 +1470,13 @@ async fn serve_connection(
 
         let invocation_api = api.clone();
         let invocation_ctx = ctx.clone();
-        let invocation_deps = session_rpc.cloned();
+        let invocation_rpc = session_rpc.cloned();
         let params = request.params;
         let method_log = method.clone();
         let request_id = request.id;
-        let concurrent = crate::plugin::session_api::handles(&method) || {
+        let confirm = method == aoe_plugin_api::MCP_CONFIRM_METHOD;
+        let held = (requests.pending.clone(), requests.generation);
+        let concurrent = confirm || session_rpc::handles(&method) || {
             #[cfg(test)]
             {
                 method == TEST_HOLD_METHOD
@@ -1512,24 +1499,30 @@ async fn serve_connection(
                         TEST_HOLD.acquire().await.unwrap().forget();
                         return Ok(serde_json::json!({ "held": true }));
                     }
-                    if crate::plugin::session_api::handles(&method) {
-                        match invocation_deps {
-                            Some(deps) => {
-                                crate::plugin::session_api::dispatch(
-                                    &deps,
-                                    &invocation_ctx,
-                                    &method,
-                                    &params,
-                                )
-                                .await
-                            }
+                    if confirm {
+                        invocation_ctx.require(aoe_plugin_api::MCP_CONFIRM_CAPABILITY)?;
+                        let rpc = invocation_rpc.as_ref().ok_or_else(|| {
+                            crate::plugin::host_api::DispatchError::with_kind(
+                                codes::SERVICE_UNAVAILABLE,
+                                "service_unavailable",
+                                "the daemon has no user to ask",
+                            )
+                        })?;
+                        let (pending, generation) = held;
+                        let plugin = invocation_ctx.plugin_id.clone();
+                        let held = |id: &str| pending.held_by(id, &plugin, generation);
+                        return rpc.ask_user().confirm(&plugin, &held, &params).await;
+                    }
+                    if session_rpc::handles(&method) {
+                        match invocation_rpc {
+                            Some(rpc) => rpc.call(&invocation_ctx, &method, &params).await,
                             None => {
                                 let unavailable = crate::plugin::host_api::DispatchError::with_kind(
                                     codes::SERVICE_UNAVAILABLE,
                                     "service_unavailable",
                                     "session service is not available in this host",
                                 );
-                                match crate::plugin::session_api::required_capability(&method) {
+                                match session_rpc::required_capability(&method) {
                                     Some(cap) => invocation_ctx.require(cap).and(Err(unavailable)),
                                     None => Err(unavailable),
                                 }

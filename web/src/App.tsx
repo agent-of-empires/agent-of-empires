@@ -683,9 +683,9 @@ function AppContent({
   const needsYouCount = useNeedsYouCount(windowSessions);
   const { onSoundDue, cancelCue } = useStatusSounds(windowSessions, activeSessionId);
   const onPushedStatus = useCallback(
-    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => {
+    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
       cancelCue(id);
-      applyPushedStatus(id, status, cursor);
+      applyPushedStatus(id, status, cursor, lastIdleAt);
     },
     [cancelCue, applyPushedStatus],
   );
@@ -2603,6 +2603,8 @@ function AppContent({
                           accessRequest={session.access_request}
                           accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
                           accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
+                          pluginPrompts={session.plugin_prompts}
+                          sessionTitle={(id) => sessions.find((s) => s.id === id)?.title}
                           onSessionMutation={applySessionMutation}
                           settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                           agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}

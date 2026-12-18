@@ -65,8 +65,7 @@ function speakParts(parts: Array<{ text: string; final: boolean }>) {
 const AUTO_SEND_KEY = "aoe:voice-auto-send:v1";
 
 /** A stand-in send path reporting the id the command's row will land under. */
-const acceptsAs = (promptId: string, queued = false) =>
-  vi.fn(() => ({ status: "accepted" as const, promptId, queued }));
+const acceptsAs = (promptId: string, queued = false) => vi.fn(() => ({ kind: "accepted" as const, promptId, queued }));
 
 function props(overrides: Partial<Parameters<typeof VoiceMode>[0]> = {}) {
   return { sessionId: "s1", activity: [] as ActivityRow[], turnActive: false, onClose: () => {}, ...overrides };
@@ -318,7 +317,7 @@ describe("VoiceMode", () => {
 
   it("reports a refused send instead of waiting forever", async () => {
     // A refusal submits nothing, so the outcome carries the sender's reason.
-    const onSend = vi.fn(() => ({ status: "refused" as const, message: "Could not send prompt (500)." }));
+    const onSend = vi.fn(() => ({ kind: "refused" as const, message: "Could not send prompt (500)." }));
     render(<VoiceMode {...props({ onSend })} />);
     speakResult("run the tests", true);
 
@@ -330,8 +329,26 @@ describe("VoiceMode", () => {
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
   });
 
+  it("reports a send that may still run as a failure and does not follow its turn", async () => {
+    const message = "Could not send prompt (500). boom";
+    const onSend = vi.fn(() => ({ kind: "uncertain" as const, rowId: "u1", message }));
+    const { rerender } = render(<VoiceMode {...props({ onSend })} />);
+    speakResult("run the tests", true);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+    expect(screen.getByText(message)).toBeTruthy();
+
+    rerender(
+      <VoiceMode {...props({ activity: [row("u1", "user_prompt", "run the tests")], turnActive: true, onSend })} />,
+    );
+    expect(screen.queryByText("Waiting for the agent to finish the turn.")).toBeNull();
+    expect(screen.getByText(message)).toBeTruthy();
+  });
+
   it("reports a send that resolves with no reason", async () => {
-    render(<VoiceMode {...props({ onSend: () => ({ status: "refused" as const, message: null }) })} />);
+    render(<VoiceMode {...props({ onSend: () => ({ kind: "refused" as const, message: null }) })} />);
     speakResult("run the tests", true);
 
     await act(async () => {
@@ -423,7 +440,7 @@ describe("VoiceMode", () => {
     rerender(<VoiceMode {...props({ activity: landing, onSend })} />);
 
     await act(async () => {
-      answer({ status: "accepted", promptId: "u1", queued: false });
+      answer({ kind: "accepted", promptId: "u1", queued: false });
     });
 
     // There is no reply to read, but the loop must not wait for a turn that already ran.

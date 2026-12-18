@@ -1827,3 +1827,45 @@ fn session_transcript_provide_is_gated_on_v47() {
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
     parse(47, body);
 }
+
+#[test]
+fn session_name_flag_and_cheap_model_require_api_52() {
+    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                       [agent_integrations.launch]\noneshot_flag = \"-p\"\nmodel_flag = \"--model\"\n\
+                       session_name_flag = \"--name\"\noneshot_cheap_model = \"haiku\"\n";
+    let launch = parse(52, declaration).agent_integrations[0]
+        .launch
+        .clone()
+        .unwrap();
+    assert_eq!(launch.session_name_flag.as_deref(), Some("--name"));
+    assert_eq!(launch.oneshot_cheap_model.as_deref(), Some("haiku"));
+
+    for (version, declaration, want) in [
+        (
+            51,
+            declaration.to_owned(),
+            "session_name_flag requires api_version >= 52",
+        ),
+        (
+            51,
+            declaration.to_owned(),
+            "oneshot_cheap_model requires api_version >= 52",
+        ),
+        (
+            52,
+            declaration.replace("model_flag = \"--model\"\n", ""),
+            "oneshot_cheap_model requires model_flag and oneshot_flag",
+        ),
+        (
+            52,
+            declaration.replace("\"haiku\"", "\"-x\""),
+            "oneshot_cheap_model must be one shell-safe token",
+        ),
+    ] {
+        let errors = invalid(version, &declaration);
+        assert!(
+            errors.iter().any(|error| error.contains(want)),
+            "{errors:?}"
+        );
+    }
+}

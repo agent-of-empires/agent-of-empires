@@ -975,8 +975,9 @@ async fn restart(session: &str) -> Result<()> {
     Ok(())
 }
 
-use crate::acp::client::{require_daemon, HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
+use crate::acp::client::{HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
 use crate::acp::protocol::ApprovalDecisionWire;
+use crate::cli::daemon_start::require_daemon;
 
 async fn history(
     session: &str,
@@ -1178,7 +1179,19 @@ async fn switch_account(session: &str, tool: &str) -> Result<()> {
         Ok(())
     })
     .await?;
-    println!("switched account for {} -> {tool}", row.title);
+    let (_, _, now) = super::session::daemon_row(None, |rows| {
+        rows.iter()
+            .find(|candidate| candidate.id == row.id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("session '{}' is gone", row.title))
+    })
+    .await?;
+    let account = now.agent_name.as_deref().unwrap_or(&now.tool);
+    if (&now.tool, &now.agent_name) == (&row.tool, &row.agent_name) {
+        println!("account for {} stays {account}", row.title);
+    } else {
+        println!("switched account for {} -> {account}", row.title);
+    }
     Ok(())
 }
 

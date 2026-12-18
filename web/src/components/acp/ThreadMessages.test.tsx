@@ -18,7 +18,8 @@ import { writeClipboard } from "../../lib/clipboard";
 import * as openInNewTabModule from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { activityToThreadMessages, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
-import { AssistantMessage, UserMessage } from "./ThreadMessages";
+import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 
 vi.mock("../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
 
@@ -75,6 +76,84 @@ describe("UserMessage attachment bubble", () => {
     const img = bubbles[0]!.querySelector("img.acp-artifact-image")!;
     const text = Array.from(bubbles[0]!.querySelectorAll("p")).find((p) => p.textContent === "look at this")!;
     expect(img.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+});
+
+describe("UserMessage send labels", () => {
+  it.each([
+    ["notSent", "Dismiss this unsent message"],
+    ["unconfirmed", "Dismiss this unconfirmed message"],
+  ] as const)("offers Dismiss on a %s message, for that message", (label, name) => {
+    const dismiss = vi.fn();
+    const rows: ActivityRow[] = [
+      { id: "p0", kind: "user_prompt", text: "Sent fine", at: "2026-10-06T00:00:00Z" },
+      { id: "p1", kind: "user_prompt", text: "Bump the changelog", at: "2026-10-06T00:00:01Z", [label]: true },
+    ];
+    render(
+      <DismissLabelledPromptContext.Provider value={dismiss}>
+        <Harness messages={activityToThreadMessages(rows, false)} />
+      </DismissLabelledPromptContext.Provider>,
+    );
+    expect(screen.getAllByRole("button", { name: /^Dismiss this/ })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect(dismiss).toHaveBeenCalledWith("p1");
+  });
+
+  it.each([
+    ["notSent", "Refused (400): <b>prompt too long</b>"],
+    ["unconfirmed", "Error 500: boom"],
+  ] as const)("says why under a %s label, as plain text", (label, why) => {
+    const rows: ActivityRow[] = [
+      { id: "p1", kind: "user_prompt", text: "Bump", at: "2026-10-06T00:00:00Z", [label]: true, sendFailure: why },
+    ];
+    render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    const reason = screen.getByTestId("user-message-send-failure");
+    expect([reason.textContent, reason.children.length, reason.title]).toEqual([why, 0, why]);
+    const labelLine = screen.getByTestId(label === "notSent" ? "user-message-not-sent" : "user-message-unconfirmed");
+    expect(labelLine.compareDocumentPosition(reason) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+});
+
+describe("SendResultStatus", () => {
+  const sent = (id: string, label?: "notSent" | "unconfirmed"): ActivityRow => ({
+    id,
+    kind: "user_prompt",
+    text: id,
+    at: "2026-10-06T00:00:00Z",
+    ...(label && { [label]: true }),
+  });
+
+  it("says nothing about rows marked before it mounted, then says when a message is marked", () => {
+    const view = render(<SendResultStatus rows={[sent("old", "notSent")]} />);
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[sent("old", "notSent"), sent("new")]} />);
+    expect(status.textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[sent("old", "notSent"), sent("new", "unconfirmed")]} />);
+    expect(status.textContent).toBe("Your message may not have been sent.");
+    view.rerender(
+      <SendResultStatus rows={[sent("old", "notSent"), sent("new", "unconfirmed"), sent("x", "notSent")]} />,
+    );
+    expect(status.textContent).toBe("Your message was not sent.");
+    expect(status.getAttribute("aria-live")).toBe("polite");
+  });
+
+  it("says why when the marked row carries a reason", () => {
+    const view = render(<SendResultStatus rows={[sent("a")]} />);
+    view.rerender(<SendResultStatus rows={[{ ...sent("a", "notSent"), sendFailure: "Refused (400): too long" }]} />);
+    expect(screen.getByRole("status").textContent).toBe("Your message was not sent. Refused (400): too long");
+  });
+
+  it("announces a second failure with the same label as a new message", () => {
+    const view = render(<SendResultStatus rows={[sent("a"), sent("b")]} />);
+    const status = screen.getByRole("status");
+    view.rerender(<SendResultStatus rows={[sent("a", "unconfirmed"), sent("b")]} />);
+    const first = status.firstChild;
+    expect(status.textContent).toBe("Your message may not have been sent.");
+    view.rerender(<SendResultStatus rows={[sent("a", "unconfirmed"), sent("b", "unconfirmed")]} />);
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status.textContent).toBe("Your message may not have been sent.");
+    expect(status.firstChild).not.toBe(first);
   });
 });
 

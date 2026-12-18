@@ -84,6 +84,7 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
         None,
         crate::tui::session_feed::NativeLease::valid_for_test(),
         None,
+        false,
     ));
 
     // Flag not set: the poll is a no-op and live mode stays.
@@ -143,6 +144,54 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
         "{action:?}"
     );
     assert_eq!(env.view.live_takeover, taken(LiveTakeover::Web));
+}
+
+/// The worker is not pinned here, as for every Session whose status is not Error.
+#[test]
+#[serial]
+fn live_mode_ends_once_a_shell_replaced_the_agent() {
+    use crate::tmux::test_helpers::{
+        only_pane_id, require_tmux, settle_server, wait_for_pane_command, TmuxTestSession,
+    };
+    use crate::tui::home::live_send::LiveSendWorker;
+    require_tmux!();
+    settle_server();
+    let mut env = create_test_env_with_sessions(1);
+    let _native_driver = env.view.session_feed.terminal_driver_for_test();
+    install_live_for_first_session(&mut env);
+    let fixture = TmuxTestSession::new("aoe_test_live_replaced");
+    let tmux = |args: &[&str]| {
+        let status = crate::tmux::tmux_command().args(args).status().unwrap();
+        assert!(status.success(), "{args:?}");
+    };
+    tmux(&["new-session", "-d", "-s", fixture.name(), "exec cat"]);
+    let pane = only_pane_id(fixture.name());
+    wait_for_pane_command(&pane, "cat");
+    env.view.live_send_worker = Some(LiveSendWorker::spawn(
+        fixture.name().to_string(),
+        None,
+        crate::tui::session_feed::NativeLease::valid_for_test(),
+        None,
+        true,
+    ));
+    // The worker looks at the pane before it takes the size lock, and frees it as it stops.
+    let session = crate::tmux::Session::from_name(fixture.name());
+    let wait_for_lock = |held: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while session.size_owner().is_some() != held {
+            assert!(std::time::Instant::now() < deadline, "never held={held}");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    };
+    wait_for_lock(true);
+    assert!(!env.view.poll_live_send_takeover());
+
+    tmux(&["respawn-pane", "-k", "-t", &pane, "sh"]);
+    wait_for_lock(false);
+    assert!(env.view.poll_live_send_takeover());
+    assert!(env.view.live_send.is_none() && env.view.live_send_worker.is_none());
+    let screen = render_home_to_string(&mut env.view, 28, 24);
+    assert!(screen.contains("pane now runs a shell."), "{screen}");
 }
 
 /// Ctrl+q is the safety chord: it exits cleanly even when the session vanished, so a stuck

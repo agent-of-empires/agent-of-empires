@@ -426,12 +426,13 @@ pub struct AgentDef<'a> {
     /// A plugin's declaration that `oneshot_flag` takes the prompt as its value.
     pub oneshot_flag_takes_prompt: bool,
     pub model_flag: Option<&'a str>,
+    pub session_name_flag: Option<&'a str>,
+    pub oneshot_cheap_model: Option<&'a str>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
     pub hook_config: Option<AgentHookConfig<'a>>,
-    /// Declared folder trust, written for plugin declarations only; native agents, the
-    /// bundled Claude fallback included, write theirs through `trust_host_project`.
+    /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
@@ -624,6 +625,8 @@ const fn agent(
         oneshot_flag: None,
         oneshot_flag_takes_prompt: false,
         model_flag: None,
+        session_name_flag: None,
+        oneshot_cheap_model: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
@@ -1027,18 +1030,15 @@ impl AgentDef<'_> {
 
     pub fn oneshot_model_flag(&self) -> Option<&str> {
         self.model_flag.or(match self.name {
-            "claude" | "copilot" | "prime-agent" | "vibe" => Some("--model"),
+            "copilot" | "prime-agent" | "vibe" => Some("--model"),
             "codex" | "gemini" | "opencode" | "kimi" => Some("-m"),
             _ => None,
         })
     }
 
     /// Stable, non-dated aliases only: AoE pins no CLI version.
-    pub fn oneshot_cheap_model(&self) -> Option<&'static str> {
-        match self.name {
-            "claude" => Some("haiku"),
-            _ => None,
-        }
+    pub fn oneshot_cheap_model(&self) -> Option<&str> {
+        self.oneshot_cheap_model
     }
 
     /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
@@ -1048,21 +1048,13 @@ impl AgentDef<'_> {
             || matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
     }
 
-    /// Documented flag naming the agent's own session at launch. Gated by
-    /// [`Self::supported_session_name_flag`], since an older install rejects it and exits.
-    fn session_name_flag(&self) -> Option<&'static str> {
-        match self.name {
-            "claude" => Some("--name"),
-            _ => None,
-        }
-    }
-
-    /// The launch's help must advertise a session-name flag before injection.
+    /// The declared flag naming the agent's own session, injected only when the launch's help
+    /// advertises it: an older install rejects it and exits.
     pub(crate) fn supported_session_name_flag(
         &self,
         command: &std::process::Command,
-    ) -> Option<&'static str> {
-        let flag = self.session_name_flag()?;
+    ) -> Option<&str> {
+        let flag = self.session_name_flag?;
         with_agent_help(command, false, |help| help_advertises_flag(help, flag)).then_some(flag)
     }
 
@@ -1267,10 +1259,15 @@ impl AgentDef<'_> {
 
 fn help_advertises_flag(help: &str, flag: &str) -> bool {
     help.match_indices(flag).any(|(index, _)| {
-        help[index + flag.len()..]
+        let before_ok = help[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !prev.is_alphanumeric() && prev != '-');
+        let after_ok = help[index + flag.len()..]
             .chars()
             .next()
-            .is_none_or(|next| next.is_whitespace() || next == '=' || next == ',')
+            .is_none_or(|next| next.is_whitespace() || next == '=' || next == ',');
+        before_ok && after_ok
     })
 }
 
@@ -1505,14 +1502,6 @@ pub(crate) fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>
 /// Whether `agent` is a native definition, not one built from a plugin declaration.
 pub(crate) fn is_native(agent: &AgentDef<'_>) -> bool {
     native_agents().any(|native| std::ptr::eq(native, agent))
-}
-
-/// The trust table a plugin declaration writes. Native agents, the bundled Claude
-/// fallback included, write theirs by name through `trust_host_project`.
-pub(crate) fn declared_trust<'a>(
-    agent: &AgentDef<'a>,
-) -> Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration> {
-    agent.trust.filter(|_| !is_native(agent))
 }
 
 /// Names of the built-in tools. Bundled fallbacks are deliberately excluded: a
@@ -1835,7 +1824,27 @@ pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
         .map(|agent| agent.name)
 }
 
+/// The native agent whose name or alias is the file name of `cmd`'s first word after any
+/// variable assignments.
+fn launched_agent(cmd: &str) -> Option<&'static str> {
+    let is_assignment = |word: &str| {
+        word.split_once('=')
+            .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
+    };
+    let words = shell_words::split(cmd).ok()?;
+    let program = words.iter().find(|word| !is_assignment(word))?;
+    canonical_agent_name(std::path::Path::new(program).file_name()?.to_str()?)
+}
+
+/// A program named like an agent decides, as an argument may name another (a model, a path).
+/// With any other program, such as `env` or `npx`, the longest agent name in `cmd` wins.
+/// `None` for an agent a plugin has taken over.
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
+    if let Some(launched) = launched_agent(cmd) {
+        return listed_agents()
+            .map(|agent| agent.name)
+            .find(|name| *name == launched);
+    }
     let lower = cmd.to_lowercase();
     if lower.is_empty() {
         return Some("claude");
@@ -1996,7 +2005,10 @@ mod tests {
             if agent.oneshot_flag == Some("-p") && !matches!(name, "claude" | "prime-agent") {
                 assert!(agent.oneshot_flag_binds_prompt(), "{name}");
             }
-            assert_eq!(agent.oneshot_cheap_model().is_some(), name == "claude");
+            assert_eq!(
+                agent.oneshot_cheap_model(),
+                (name == "claude").then_some("haiku")
+            );
 
             let expected = match agent.name {
                 "claude" | "codex" => Some(HookIdentityField::SessionId),
@@ -2318,6 +2330,9 @@ mod tests {
                 "--extension",
                 true,
             ),
+            ("  --name <title>\n", "--name", true),
+            ("  --top-n <N>\n", "-n", false),
+            ("  -n, --name <title>\n", "-n", true),
         ];
         for (help, flag, expected) in cases {
             assert_eq!(help_advertises_flag(help, flag), expected, "{help:?}");
@@ -2406,6 +2421,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_resolve_tool_name() {
         let cases = [
             ("claude", Some("claude")),
@@ -2421,10 +2437,36 @@ mod tests {
             // Longest token wins: prime-agent contains cursor's "agent" alias.
             ("prime-agent --mode acp", Some("prime-agent")),
             ("unknown-tool", None),
+            // The program wins over an agent named in its path or arguments.
+            ("omp --model anthropic/claude-sonnet-4-6", Some("omp")),
+            ("/opt/claude/bin/omp", Some("omp")),
+            ("HOME='/srv/my claude' omp", Some("omp")),
+            ("PROJECT_ROOT=/tmp/.. omp --model claude", Some("omp")),
+            ("/opt/a=b/omp --model claude", Some("omp")),
+            (
+                "claude --append-system-prompt 'use opencode'",
+                Some("claude"),
+            ),
+            // Any other program falls back to the whole command.
+            ("claude-wrapper --mode agent", Some("claude")),
+            ("env -u claude opencode", Some("opencode")),
+            ("npx -y @openai/codex", Some("codex")),
+            ("cd /tmp && claude", Some("claude")),
         ];
         for (cmd, expected) in cases {
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_agent_a_plugin_took_over_is_not_replaced_by_one_in_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_omp_takeover("omp-next");
+        assert_eq!(resolve_tool_name("omp --model claude"), None);
     }
 
     #[test]

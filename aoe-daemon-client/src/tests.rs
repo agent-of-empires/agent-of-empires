@@ -602,6 +602,7 @@ fn purge_waits_past_the_default_timeout_for_hooks() {
 
 #[tokio::test]
 async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
+    let client = DaemonClient::new("http://localhost", Some("secret-token")).unwrap();
     for (status, code, epoch, revision, committed, invalid) in [
         (500, "start_failed", "epoch-1", "3", true, false),
         (409, "resume_failed", "epoch-1", "3", true, false),
@@ -705,8 +706,7 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
         (409, "unknown", "epoch-1", "3", false, false),
         (403, "resume_failed", "epoch-1", "3", false, false),
     ] {
-        let purge = code == "purge_failed";
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let case = format!("{status} {code} {epoch} {revision}");
         let mut headers = vec![(ERROR_CODE_HEADER, code)];
         if epoch != "absent" {
             headers.push((RUNTIME_EPOCH_HEADER, epoch));
@@ -714,72 +714,105 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
         if revision != "absent" {
             headers.push((RUNTIME_REVISION_HEADER, revision));
         }
-        let base = serve_mutation_once(
-            if purge {
-                "/api/sessions/{id}"
-            } else {
-                "/api/sessions/{id}/start"
-            },
-            status,
-            headers,
-            "secret-body",
-            tx,
-        )
-        .await;
-        let client = DaemonClient::new(&base, Some("secret-token")).unwrap();
-        let error = if purge {
-            client
-                .purge_session("sess-1", &DeleteSessionBody::default(), "epoch-1")
-                .await
-                .unwrap_err()
+        let mut response = Response::builder().status(status);
+        for (name, value) in headers {
+            response = response.header(name, value);
+        }
+        let response = reqwest::Response::from(response.body("secret-body").unwrap());
+        let error = client
+            .check_response(
+                response,
+                false,
+                Some(&HeaderValue::from_static("epoch-1")),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("secret"), "{case}: {error}");
+        let expected = if committed {
+            matches!(&error, DaemonClientError::Committed { cursor, .. } if cursor.epoch == "epoch-1" && cursor.revision == 3)
+        } else if invalid {
+            matches!(error, DaemonClientError::InvalidMutationReceipt)
         } else {
-            client
+            matches!(error, DaemonClientError::Status { .. })
+        };
+        assert!(expected, "{case}: {error:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_requests_that_carry_an_epoch_adopt_a_committed_error() {
+    for (action, method, path, status, code) in [
+        (
+            "start",
+            "POST",
+            "/api/sessions/sess-1/start",
+            500,
+            "start_failed",
+        ),
+        (
+            "purge",
+            "DELETE",
+            "/api/sessions/sess-1",
+            409,
+            "purge_failed",
+        ),
+        (
+            "plain",
+            "POST",
+            "/api/sessions/sess-1/start",
+            409,
+            "resume_failed",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("api.sock");
+        let server = serve_unix(&socket, move |request| async move {
+            assert_eq!(request.method(), method);
+            assert_eq!(request.uri().path(), path);
+            let sent = request.headers().get(RUNTIME_EPOCH_HEADER);
+            let expected = (action != "plain").then(|| HeaderValue::from_static("epoch-1"));
+            assert_eq!(sent, expected.as_ref());
+            request.into_body().collect().await.unwrap();
+            reply(
+                status,
+                [
+                    (ERROR_CODE_HEADER, code),
+                    (RUNTIME_EPOCH_HEADER, "epoch-1"),
+                    (RUNTIME_REVISION_HEADER, "3"),
+                ],
+                "",
+            )
+        })
+        .await;
+        let client = unix_client(&socket).unwrap();
+        let error = match action {
+            "start" => client
                 .mutate_session(
                     "sess-1",
                     &SessionMutation::Start(StartSessionBody::default()),
                     "epoch-1",
                 )
                 .await
-                .unwrap_err()
+                .unwrap_err(),
+            "purge" => client
+                .purge_session("sess-1", &DeleteSessionBody::default(), "epoch-1")
+                .await
+                .unwrap_err(),
+            _ => client
+                .request_response(client.http.post(format!("http://localhost{path}")))
+                .await
+                .unwrap_err(),
         };
-        assert!(!error.to_string().contains("secret"));
-        if committed {
-            assert!(
-                matches!(error, DaemonClientError::Committed { cursor, .. } if cursor.epoch == "epoch-1" && cursor.revision == 3)
-            );
-        } else if invalid {
-            assert!(matches!(error, DaemonClientError::InvalidMutationReceipt));
+        let expected = if action == "plain" {
+            matches!(error, DaemonClientError::Status { .. })
         } else {
-            assert!(matches!(error, DaemonClientError::Status { .. }));
-        }
-        assert_eq!(next_request(rx).await.epoch.as_deref(), Some("epoch-1"));
+            matches!(&error, DaemonClientError::Committed { cursor, .. } if cursor.epoch == "epoch-1" && cursor.revision == 3)
+        };
+        assert!(expected, "{action}: {error:?}");
+        server.await.unwrap();
     }
-    let (tx, _rx) = tokio::sync::oneshot::channel();
-    let base = serve_mutation_once(
-        "/api/sessions/{id}/start",
-        409,
-        vec![
-            (ERROR_CODE_HEADER, "resume_failed"),
-            (RUNTIME_EPOCH_HEADER, "epoch-1"),
-            (RUNTIME_REVISION_HEADER, "3"),
-        ],
-        "secret-body",
-        tx,
-    )
-    .await;
-    let client = DaemonClient::new(&base, Some("secret-token")).unwrap();
-    let error = client
-        .request_response(
-            client
-                .http
-                .post(format!("{base}/api/sessions/sess-1/start")),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, DaemonClientError::Status { .. }),
-        "a non-mutation request cannot adopt an error ACK"
-    );
 }
 
 #[test]

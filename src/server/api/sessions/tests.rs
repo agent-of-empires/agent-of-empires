@@ -8277,6 +8277,93 @@ async fn purges_finish_when_request_is_cancelled() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn a_create_on_the_failover_pool_starts_on_its_first_free_account() {
+    let _app = crate::session::test_support::isolate_app_dir();
+    let _adapters = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::create_profile("default").unwrap();
+    crate::session::create_profile("test").unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .unwrap();
+    crate::session::update_config(|config| {
+        for name in ["a", "b"] {
+            config
+                .session
+                .custom_agents
+                .insert(name.into(), "claude".into());
+            config
+                .session
+                .agent_detect_as
+                .insert(name.into(), "claude".into());
+            config
+                .session
+                .agent_config_dir
+                .insert(name.into(), format!("~/{name}"));
+        }
+        config.acp.rate_limit_failover = true;
+        config.acp.rate_limit_prefer_first_account = true;
+        config.acp.rate_limit_failover_accounts = vec!["claude".into(), "a".into(), "b".into()];
+        config
+            .session
+            .agent_config_dir
+            .insert("claude".into(), "~/.claude".into());
+    })
+    .unwrap();
+    let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, _id| {
+        Box::pin(async {
+            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
+                "test launcher".into(),
+            ))
+        })
+    });
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let (project, _repo) = crate::git::test_support::init_repo();
+    for dir in [".claude", "a", "b"] {
+        std::fs::create_dir_all(dirs::home_dir().unwrap().join(dir)).unwrap();
+    }
+
+    let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+    let now = crate::time::Timestamp::now().as_millis();
+    state.acp_event_store.record_account_limit(
+        &home.join(".claude").to_string_lossy(),
+        now + 3_600_000,
+        "five_hour",
+        now,
+        false,
+    );
+    // (requested tool, account it starts on, pinned)
+    let mut panes = Vec::new();
+    for (requested, tool, pinned) in [("claude", "a", false), ("b", "b", true)] {
+        let (status, json) = post_create(
+            &state,
+            serde_json::json!({ "title": requested, "path": project.path(), "tool": requested, "view": "structured" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{json}");
+        let created = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.title == requested)
+            .cloned()
+            .expect("created row");
+        panes.push(crate::tmux::test_helpers::TmuxTestSession::from_name(
+            crate::tmux::Session::generate_name(&created.id, &created.title),
+        ));
+        assert_eq!(
+            (created.tool.as_str(), created.account_pinned),
+            (tool, pinned),
+            "{requested}"
+        );
+    }
+}
+
 async fn post_create(
     state: &std::sync::Arc<AppState>,
     body: serde_json::Value,
@@ -12796,6 +12883,267 @@ async fn a_failover_with_no_stop_in_between_launches() {
         .unwrap()
         .remove(0);
     assert_eq!(on_disk.agent_name, None);
+}
+
+/// The pool fixture with `acp.rate_limit_prefer_first_account` on and `limited` accounts
+/// limited for a day.
+async fn preferring_pool_fixture(
+    limited: &[&str],
+) -> (Arc<AppState>, Instance, impl Sized, impl Sized, impl Sized) {
+    let (launcher, _launches) = rate_limited_then_working_launcher(0);
+    preferring_pool_fixture_with(launcher, limited).await
+}
+
+async fn preferring_pool_fixture_with(
+    launcher: crate::acp::supervisor::Launcher,
+    limited: &[&str],
+) -> (Arc<AppState>, Instance, impl Sized, impl Sized, impl Sized) {
+    let (state, row, home, guard_a, guard_b, guard_c) = failover_pool_fixture(launcher).await;
+    crate::session::config::update_config(|c| c.acp.rate_limit_prefer_first_account = true)
+        .unwrap();
+    let now = crate::time::Timestamp::now().as_millis();
+    for account in limited {
+        state.acp_event_store.record_account_limit(
+            &home.join(account).to_string_lossy(),
+            now + 24 * 3_600_000,
+            "weekly",
+            now,
+            false,
+        );
+    }
+    (state, row, guard_a, guard_b, guard_c)
+}
+
+async fn restart_with(
+    state: &Arc<AppState>,
+    id: &str,
+    body: crate::daemon::RestartSessionBody,
+) -> (StatusCode, serde_json::Value) {
+    let response = restart_session(
+        State(state.clone()),
+        Path(id.to_owned()),
+        Ok(Some(Json(body))),
+    )
+    .await;
+    let status = response.status();
+    let body = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap_or_default();
+    (status, body)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_moves_a_pooled_session_to_the_first_free_account_if_any() {
+    for (limited, requested, expected) in [
+        (&["a"][..], None, "b"),
+        (&["a"][..], Some("a"), "b"),
+        (&["a", "b", "c"][..], None, "a"),
+    ] {
+        let (state, row, _a, _b, _c) = preferring_pool_fixture(limited).await;
+        let body = crate::daemon::RestartSessionBody {
+            tool: requested.map(str::to_owned),
+            ..Default::default()
+        };
+
+        let (status, response) = restart_with(&state, &row.id, body).await;
+
+        let case = format!("{limited:?}, {requested:?}");
+        assert!(status.is_success(), "{case}: {status}: {response}");
+        assert_eq!(state.instances.read().await[0].tool, expected, "{case}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_start_or_prompt_wake_of_a_sleeping_pooled_session_moves_it() {
+    // (user stop rather than the idle stop, start rather than a prompt wake)
+    for (stopped, start) in [(true, true), (false, false), (true, false)] {
+        let (state, row, _a, _b, _c) = preferring_pool_fixture(&["a"]).await;
+        if stopped {
+            let response = stop_session(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::new(),
+            )
+            .await
+            .into_response();
+            assert!(response.status().is_success(), "{}", response.status());
+            assert_eq!(state.instances.read().await[0].status, Status::Stopped);
+        } else {
+            crate::session::Storage::new_unwatched(&row.source_profile)
+                .unwrap()
+                .update(|rows, _| {
+                    rows.iter_mut().for_each(Instance::mark_idle_dormant);
+                    Ok(())
+                })
+                .unwrap();
+            state.instances.write().await[0].mark_idle_dormant();
+        }
+
+        if start {
+            let response = start_session(State(state.clone()), Path(row.id.clone()), Ok(None))
+                .await
+                .into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            assert!(status.is_success(), "{status}: {body:?}");
+        } else {
+            let touch = state
+                .session_service
+                .touch_and_wake_on_prompt(&row.id, false)
+                .await;
+            assert!(
+                matches!(
+                    touch,
+                    crate::server::session_service::PromptTouch::Touched { .. }
+                ),
+                "stopped: {stopped}: the prompt did not wake the session"
+            );
+        }
+
+        let case = format!("stopped: {stopped}, start: {start}");
+        assert_eq!(state.instances.read().await[0].tool, "b", "{case}");
+    }
+}
+
+/// A plain restart's move to the first free account, refused by that account for a rate limit,
+/// restarts the session on its own account instead, and the limit is recorded against the
+/// account that refused, never the one the session went back to.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_whose_preferred_account_is_limited_stays_on_its_account() {
+    let (launcher, launches) = rate_limited_then_working_launcher(1);
+    let (state, row, _a, _b, _c) = preferring_pool_fixture_with(launcher, &["a"]).await;
+    let key = |account: &str| {
+        std::fs::canonicalize(dirs::home_dir().unwrap())
+            .unwrap()
+            .join(account)
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let (status, response) = restart_with(&state, &row.id, Default::default()).await;
+
+    assert!(status.is_success(), "{status}: {response}");
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(state.instances.read().await[0].tool, "a");
+    let on_b = state.acp_event_store.account_state(&key("b")).unwrap();
+    assert!(
+        on_b.window("usage")
+            .is_some_and(|w| w.until_ms > crate::time::Timestamp::now().as_millis()),
+        "the account that refused keeps its limit"
+    );
+    let on_a = state.acp_event_store.account_state(&key("a")).unwrap();
+    assert!(on_a.window("usage").is_none(), "a never saw b's window");
+}
+
+/// Naming one pool account pins the session there; naming the pool's agent frees it again.
+#[tokio::test]
+#[serial_test::serial]
+async fn naming_a_pool_account_pins_the_session_and_naming_its_agent_frees_it() {
+    let (state, row, _a, _b, _c) = preferring_pool_fixture(&[]).await;
+    let row_now = || async { state.instances.read().await[0].clone() };
+
+    for (body, tool, pinned) in [
+        (
+            crate::daemon::RestartSessionBody {
+                tool: Some("c".into()),
+                ..Default::default()
+            },
+            "c",
+            true,
+        ),
+        (Default::default(), "c", true),
+        (account_swap_body(Some("b")), "b", true),
+        (
+            crate::daemon::RestartSessionBody {
+                tool: Some("a".into()),
+                ..Default::default()
+            },
+            "a",
+            false,
+        ),
+    ] {
+        let (status, response) = restart_with(&state, &row.id, body).await;
+        assert!(status.is_success(), "{status}: {response}");
+        let now = row_now().await;
+        assert_eq!((now.tool.as_str(), now.account_pinned), (tool, pinned));
+    }
+    assert!(!lifecycle::account_targets(&row_now().await).is_empty());
+}
+
+/// Freeing a pinned session onto a free account whose conversation copy fails refuses the
+/// restart and leaves the session on its account, still pinned.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_pool_move_that_cannot_carry_the_conversation_leaves_the_session_where_it_was() {
+    let (state, row, _a, _b, _c) = preferring_pool_fixture(&[]).await;
+    let restart_on = |tool: &str| crate::daemon::RestartSessionBody {
+        tool: Some(tool.into()),
+        ..Default::default()
+    };
+    let (status, response) = restart_with(&state, &row.id, restart_on("c")).await;
+    assert!(status.is_success(), "{status}: {response}");
+    let home = dirs::home_dir().unwrap();
+    for account in ["a", "c"] {
+        let _ = std::fs::remove_dir_all(home.join(account).join("projects"));
+    }
+
+    let (status, response) = restart_with(&state, &row.id, restart_on("a")).await;
+
+    assert!(!status.is_success(), "the transcript is gone: {response}");
+    let now = state.instances.read().await[0].clone();
+    assert_eq!((now.tool.as_str(), now.account_pinned), ("c", true));
+}
+
+/// Freeing a pinned session while every account is limited unpins it where it is.
+#[tokio::test]
+#[serial_test::serial]
+async fn freeing_a_pinned_session_with_no_free_account_keeps_its_account() {
+    let (state, row, _a, _b, _c) = preferring_pool_fixture(&["a", "b", "c"]).await;
+    for (tool, pinned) in [("c", true), ("a", false)] {
+        let (status, response) = restart_with(
+            &state,
+            &row.id,
+            crate::daemon::RestartSessionBody {
+                tool: Some(tool.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(status.is_success(), "{status}: {response}");
+        let now = state.instances.read().await[0].clone();
+        assert_eq!((now.tool.as_str(), now.account_pinned), ("c", pinned));
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_onto_the_pool_from_another_account_starts_on_its_first_free_account() {
+    let (state, row, _a, _b, _c) = preferring_pool_fixture(&["b"]).await;
+    crate::session::config::update_config(|c| {
+        c.acp.rate_limit_failover_accounts = vec!["b".into(), "c".into()];
+    })
+    .unwrap();
+
+    let (status, body) = restart_with(
+        &state,
+        &row.id,
+        crate::daemon::RestartSessionBody {
+            tool: Some("b".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(state.instances.read().await[0].tool, "c");
 }
 
 /// A rate-limit park drops its worker handle but leaves the runner alive. Retiring that runner

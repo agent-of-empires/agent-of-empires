@@ -1198,10 +1198,13 @@ pub async fn switch_acp_agent(
         };
 
     let model = req.model.clone();
+    let mut switched = instance.clone();
+    switched.agent_name = Some(target.clone());
 
     // A new backend starts a fresh session. Effort vocabularies are
     // adapter-specific, so the old pick is dropped too.
     let request = SpawnRequest {
+        account: crate::server::acp_reconciler::launch_account(&switched),
         launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
             store: native.clone(),
             generation: instance.lifecycle_generation,

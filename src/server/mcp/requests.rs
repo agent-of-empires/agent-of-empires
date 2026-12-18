@@ -210,28 +210,39 @@ async fn mark_waiting(state: &AppState, session: &str, id: u64) {
     {
         return;
     }
+    hold_waiting(state, &mut instances, session);
+}
+
+/// Holds a running or already waiting `session` in waiting, so neither ACP activity nor the end
+/// of a native approval shows it running while a question to its user is open.
+pub(crate) fn hold_waiting(state: &AppState, instances: &mut [Instance], session: &str) {
     let Some(inst) = instances
         .iter_mut()
-        .find(|i| i.id == session && i.status == Status::Running)
+        .find(|i| i.id == session && matches!(i.status, Status::Running | Status::Waiting))
     else {
         return;
     };
-    apply_status_intent(
-        inst,
-        StatusPolicy::Authoritative,
-        Status::Waiting,
-        &state.status_tx,
-    );
-    state.access_requests.own_waiting(session);
+    let running = inst.status == Status::Running;
+    if running {
+        apply_status_intent(
+            inst,
+            StatusPolicy::Authoritative,
+            Status::Waiting,
+            &state.status_tx,
+        );
+    }
+    state.access_requests.own_waiting(session, running);
 }
 
-/// Moves the session back once its last request has ended, if a request had put it into
-/// waiting. The check and the release happen under the lock a new request's `mark_waiting` needs.
-async fn restore_running(state: &AppState, session: &str) {
+/// Moves the session back once its last access request and plugin prompt have ended, if one had
+/// put it into waiting. The check and the release happen under the lock a new request's
+/// `mark_waiting` needs.
+pub(crate) async fn restore_running(state: &AppState, session: &str) {
     let folded =
         crate::server::acp_events::folded_sidebar_status(&state.session_service, session).await;
     let mut instances = state.instances.write().await;
     if state.access_requests.get(session).is_some()
+        || state.plugin_prompts.has_open(session)
         || !state.access_requests.release_waiting(session)
         || folded == Some(Status::Waiting)
     {

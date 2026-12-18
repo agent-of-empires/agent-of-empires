@@ -175,6 +175,14 @@ impl PendingRequests {
         self.state().entries.contains_key(id)
     }
 
+    /// Whether `id` waits on a reply from this worker instance.
+    pub fn held_by(&self, id: &str, plugin_id: &str, generation: u64) -> bool {
+        self.state()
+            .entries
+            .get(id)
+            .is_some_and(|e| e.plugin_id == plugin_id && e.generation == generation)
+    }
+
     /// Runs `send` only while `id` is still registered. Retirement takes the same lock, so a
     /// frame is either queued before the worker is retired or not at all.
     pub fn send_while_registered(&self, id: &str, send: impl FnOnce() -> bool) -> bool {

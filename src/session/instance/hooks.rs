@@ -251,7 +251,7 @@ pub(crate) fn host_hook_disclosure(
     let home = host_home(host_env).unwrap_or_else(|| std::path::PathBuf::from("~"));
     let session_config = &config.session;
 
-    if let Some(trust) = crate::agents::declared_trust(agent) {
+    if let Some(trust) = agent.trust {
         disclosure.trust_paths.push(
             crate::hooks::declared_trust_path(
                 trust,
@@ -884,22 +884,9 @@ impl Instance {
             .unwrap_or_else(|_| self.project_path.clone());
         let environment = self.resolved_host_environment();
         let config_dir = config.session.agent_config_dir_for(&self.tool, &home);
-        // One writer per origin: native agents write by name, a declaration through
-        // its own trust table. The bundled Claude fallback carries a table too, but
-        // is native, and a declaration reusing its tool name must not inherit the
-        // name-based write.
-        if crate::agents::is_native(agent) {
-            if let Err(e) = crate::hooks::trust_host_project(
-                agent.name,
-                &home,
-                &environment,
-                config_dir.as_deref(),
-                &project_path,
-            ) {
-                tracing::warn!(target: "session.store",
-                    "Failed to pre-trust {} in the host {} config: {}", project_path, agent.name, e);
-            }
-        } else if let Some(trust) = agent.trust {
+        // One writer per origin: an agent with a trust table (a declaration or the
+        // bundled Claude fallback) writes through it; other native agents by name.
+        if let Some(trust) = agent.trust {
             let path = crate::hooks::declared_trust_path(
                 trust,
                 &home,
@@ -949,6 +936,17 @@ impl Instance {
             ) {
                 tracing::warn!(target: "session.store",
                     "Failed to pre-trust {} in {}: {}", project_path, path.display(), e);
+            }
+        } else if crate::agents::is_native(agent) {
+            if let Err(e) = crate::hooks::trust_host_project(
+                agent.name,
+                &home,
+                &environment,
+                config_dir.as_deref(),
+                &project_path,
+            ) {
+                tracing::warn!(target: "session.store",
+                    "Failed to pre-trust {} in the host {} config: {}", project_path, agent.name, e);
             }
         }
     }

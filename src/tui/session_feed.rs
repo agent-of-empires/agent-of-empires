@@ -1106,8 +1106,7 @@ impl SessionFeed {
                     Some(prepared) => prepared,
                     None => {
                         let endpoint =
-                            crate::acp::client::daemon_manager::ensure_native_daemon(&profile)
-                                .await?;
+                            crate::cli::daemon_start::ensure_native_daemon(&profile).await?;
                         prepare(endpoint, &profile).await?
                     }
                 };

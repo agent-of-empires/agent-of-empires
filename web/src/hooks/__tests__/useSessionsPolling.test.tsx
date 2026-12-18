@@ -242,6 +242,19 @@ describe("canonical session receipts", () => {
     expect(result.current.observedById.A).toEqual(cursor(13n));
   });
 
+  it("keeps the polled subagent rows when a mutation response omits them", async () => {
+    const polled = envelope(["A"]);
+    polled.sessions[0]!.subagents = [{ id: "c1", title: "Child", state: "running" }];
+    polled.sessions[0]!.subagents_total = 3;
+    vi.mocked(fetchSessions).mockResolvedValueOnce(polled);
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    const { subagents: _s, subagents_total: _t, ...bare } = result.current.sessions[0]!;
+    act(() => result.current.applySessionMutation({ session: { ...bare, branch: "red" }, cursor: cursor(11n) }));
+    expect(result.current.sessions[0]).toMatchObject({ branch: "red", subagents_total: 3 });
+    expect(result.current.sessions[0]!.subagents).toHaveLength(1);
+  });
+
   it("restarts epochs explicitly, drops abandoned responses, and removes observations for deleted ids", async () => {
     vi.mocked(fetchSessions).mockResolvedValueOnce(envelope(["A", "B"], 100n, "old"));
     const { result } = renderHook(() => useSessions());

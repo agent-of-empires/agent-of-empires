@@ -271,7 +271,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         {
             return Err(SupervisorError::NativeStoreUnavailable);
         }
-        self.sink.launch_started(&req.session_id);
+        self.sink
+            .launch_started(&req.session_id, req.account.as_deref());
         let lease = reservation.lease().clone();
         if req.launch_admission.is_none() {
             match await_resume_to_completion(
@@ -397,6 +398,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.publish_next(session_id, notice);
         }
 
+        config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         // The client observes the Lease cancellation during its handshake.
         // Retain its result so retirement can still delete adapter-side state.
         let mut launched =
@@ -758,6 +760,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 mcp_credentials,
                 seed_history_replay,
                 prior_conversation: req.prior_conversation,
+                logged_subagents: Default::default(),
                 artifact_dir: crate::session::artifacts::session_artifact_dir(&req.session_id).ok(),
                 adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
                 proxy,
@@ -833,6 +836,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     &*self.sink,
                     &self.next_seqs,
                     session_id,
+                    client.supports_subagents(),
                 ),
                 self.sink.unresolved_background_task_launches(session_id),
             )

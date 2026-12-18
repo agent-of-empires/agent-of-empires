@@ -5,11 +5,12 @@ import { sweepOrphanComments } from "../components/diff/comments/storage";
 import { sweepOrphanPaneLayouts } from "../lib/paneLayout";
 import { sweepOrphanDiffScopes } from "../lib/diffScope";
 import { sweepOrphanComposeDrafts } from "../lib/terminalComposeDrafts";
+import { sweepOrphanLabelledRows } from "./acpSession/stateCache";
 import type { SessionResponse } from "../lib/types";
 
 /**
- * Once the first list settles, drops Structured view and Compose drafts, diff comments (#1358, #1842) and pane layouts
- * of sessions deleted elsewhere, and empty keys written before the empty-removal fix.
+ * Once the first list settles, drops Structured view and Compose drafts, Not sent and Not confirmed rows, diff comments
+ * (#1358, #1842) and pane layouts of sessions deleted elsewhere, and empty keys written before the empty-removal fix.
  *
  * The list omits the trash, but a trashed session still owns its drafts, comments and layout. When the trash is not
  * empty the ids therefore come from one complete `state=all` snapshot: two scoped reads could straddle a
@@ -46,6 +47,7 @@ export function useOrphanSweep(
       sweepOrphanPaneLayouts(ids);
       sweepOrphanDiffScopes(ids);
       sweepOrphanComposeDrafts(ids);
+      sweepOrphanLabelledRows(ids);
     })();
     /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
   }, [sessionsLoaded, error, sessions, trashedCount]);

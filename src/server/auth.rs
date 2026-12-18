@@ -324,6 +324,21 @@ fn strip_ws_prefix<'a>(proto: &'a str, prefix: &str) -> Option<&'a str> {
     with_dot.strip_prefix('.')
 }
 
+/// The device-binding secret string as the client sent it, from the header or WS subprotocol.
+fn extract_device_binding_secret(request: &Request) -> Option<String> {
+    if let Some(value) = request.headers().get("x-aoe-device-binding") {
+        if let Ok(s) = value.to_str() {
+            if super::login::decode_binding_secret(s).is_some() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    extract_ws_protocols(request).into_iter().find_map(|proto| {
+        let secret = strip_ws_prefix(&proto, "aoe-device")?;
+        super::login::decode_binding_secret(secret).map(|_| secret.to_string())
+    })
+}
+
 /// Extract the device binding secret presented by the client.
 pub(crate) fn extract_device_binding(request: &Request) -> Option<Vec<u8>> {
     if let Some(value) = request.headers().get("x-aoe-device-binding") {
@@ -358,6 +373,11 @@ enum TokenSource {
 /// request.
 #[derive(Clone, Copy, Debug)]
 pub struct AuthenticatedTokenHash(pub [u8; 32]);
+
+/// Request extension carrying the hashed device-binding secret of the browser that made
+/// the request, when it presented one. Matches the client hash push subscriptions store.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthenticatedDeviceClient(pub [u8; 32]);
 
 /// Request extension carrying the login session id used to authenticate the current
 /// request.
@@ -850,6 +870,13 @@ pub async fn auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
+    if let Some(secret) = extract_device_binding_secret(&request) {
+        request
+            .extensions_mut()
+            .insert(AuthenticatedDeviceClient(super::push::sha256_token(
+                &secret,
+            )));
+    }
     // The listeners stamp the connection's identity as a `ConnectInfo`: the
     // Unix one from SO_PEERCRED, the TCP one from the accepted address. It is
     // read off the request rather than taken as an extractor, because the two

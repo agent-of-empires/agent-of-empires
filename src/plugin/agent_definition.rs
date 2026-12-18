@@ -161,6 +161,8 @@ impl<'a> DefinitionData<'a> {
             oneshot_flag: launch.oneshot_flag.as_deref(),
             oneshot_flag_takes_prompt: launch.oneshot_flag_takes_prompt,
             model_flag: launch.model_flag.as_deref(),
+            session_name_flag: launch.session_name_flag.as_deref(),
+            oneshot_cheap_model: launch.oneshot_cheap_model.as_deref(),
             set_default_command: false,
             detect_status: if status || entry.detection.is_some() {
                 crate::tmux::status_detection::detect_native_only_status

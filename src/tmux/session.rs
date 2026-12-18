@@ -12,12 +12,12 @@ use super::{
     utils::{append_session_setup_args, is_pane_dead, is_pane_running_shell, PANE_ENV_FILE_PREFIX},
     SessionExistence, SESSION_PREFIX,
 };
-use crate::cli::truncate_id;
 use crate::daemon::AgentPaneIdentity;
 use crate::process;
 use crate::session::environment::shell_escape_script_word;
 use crate::session::Status;
 use crate::util::now_ms;
+use crate::util::truncate_id;
 
 pub struct Session {
     name: String,
@@ -1678,6 +1678,33 @@ impl Session {
             .agent_pane_identity(&expected.pane_id, deadline)?
             .as_ref()
             == Some(expected))
+    }
+
+    /// Whether the pane's own process is a shell. `None` while another process has the
+    /// foreground: a shell its agent opened, or a command run from its shell.
+    pub(crate) fn pane_process_is_shell(
+        &self,
+        pane: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<Option<bool>> {
+        let mut command = crate::tmux::tmux_query_command();
+        command.args([
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{pane_start_command}",
+        ]);
+        let output = deadline.run(&mut command)?;
+        let text = String::from_utf8(output.stdout)?;
+        let fields: Vec<&str> = text.splitn(4, '\t').collect();
+        let ["0", pid, current, start] = fields[..] else {
+            return Ok(None);
+        };
+        let pid = pid.parse()?;
+        let in_front = process::foreground_group_leader(pid)? == Some(pid);
+        let protected = start.contains(PANE_ENV_FILE_PREFIX);
+        Ok(in_front.then(|| super::utils::is_pane_running_shell_command(current, protected)))
     }
 
     fn observe_agent_pane(

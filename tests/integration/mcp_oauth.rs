@@ -404,6 +404,7 @@ async fn concurrent_fresh_token_refreshes_once_and_never_reuses_the_old_refresh_
     let fake = FakeOAuth::start(FakeOAuthOptions {
         rotate_refresh_tokens: true,
         refresh_delay: std::time::Duration::from_millis(200),
+        refreshed_expires_in: 7200,
         ..Default::default()
     })
     .await;
@@ -432,6 +433,9 @@ async fn concurrent_fresh_token_refreshes_once_and_never_reuses_the_old_refresh_
     assert_eq!(fake.refresh_calls(), 1);
     assert!(tokens.iter().all(|token| token == &tokens[0]), "{tokens:?}");
     assert_ne!(tokens[0], before.access_token);
+    // A caller arriving after the flight ended takes the stored token.
+    assert_eq!(m.manager.fresh_token(&id).await.unwrap(), tokens[0]);
+    assert_eq!(fake.refresh_calls(), 1);
 
     let after = m.stored(&id).token.unwrap();
     assert_eq!(after.access_token, tokens[0]);

@@ -15,7 +15,7 @@ use std::time::Duration;
 use super::home::update_bar::{DrawnBar, UpdateBar};
 use super::home::{bindings, HomeView, TerminalMode};
 use super::image_pull::{
-    self, Applied, ImageOffer, PullAnswer, PullReport, PullRequest, PullSource, PullWatch,
+    self, Applied, ImageOffer, PullAnswer, PullReport, PullRequest, PullWatch, SharedSource,
     CANCEL_NO_ID,
 };
 use super::styles::Theme;
@@ -88,25 +88,28 @@ const DISMISS_UNSAVED: &str = "Hidden for this session: the Daemon couldn't save
 
 use super::home::bindings::CONFIRM_CANCEL_PULL;
 
-fn run_dismiss_request(digest: String) -> tokio::sync::oneshot::Receiver<bool> {
+fn run_dismiss_request(
+    source: &SharedSource,
+    digest: String,
+) -> tokio::sync::oneshot::Receiver<bool> {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let source = source.clone();
     tokio::spawn(async move {
-        let _ = tx.send(PullSource::locate().await.dismiss(&digest).await);
+        let _ = tx.send(source.dismiss(&digest).await);
     });
     rx
 }
 
 fn run_pull_request(
+    source: &SharedSource,
     request: PullRequest,
     image: String,
     flight: Option<u64>,
 ) -> tokio::sync::oneshot::Receiver<PullAnswer> {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let source = source.clone();
     tokio::spawn(async move {
-        let answer = PullSource::locate()
-            .await
-            .run(&image, request, flight)
-            .await;
+        let answer = source.run(&image, request, flight).await;
         let _ = tx.send(answer);
     });
     rx
@@ -406,6 +409,8 @@ impl App {
 
         let dismissed_update_version = config.app_state.dismissed_update_version.clone();
 
+        let pull_source = SharedSource::default();
+        let dismiss_source = pull_source.clone();
         let mut app = Self {
             home,
             tool_detection: None,
@@ -431,10 +436,12 @@ impl App {
             pull_rx: None,
             pulled_image: None,
             pull_command: None,
-            pull_runner: Box::new(run_pull_request),
+            pull_runner: Box::new(move |request, image, flight| {
+                run_pull_request(&pull_source, request, image, flight)
+            }),
             next_pull_poll: std::time::Instant::now(),
             dismissed_image_digest: None,
-            dismiss_runner: Box::new(run_dismiss_request),
+            dismiss_runner: Box::new(move |digest| run_dismiss_request(&dismiss_source, digest)),
             dismiss_rx: None,
             drawn_bar: None,
             // Crossterm's stream needs a live event reader, which tests lack.

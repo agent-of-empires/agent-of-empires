@@ -122,7 +122,7 @@ describe("Settings Funnel port", () => {
     const { container } = renderView("updates");
     await screen.findByText("Funnel port");
     const label = Array.from(container.querySelectorAll("label")).find((l) => l.textContent === "Funnel port");
-    const select = label?.parentElement?.querySelector("select") as HTMLSelectElement;
+    const select = label?.closest("[data-settings-field]")?.querySelector("select") as HTMLSelectElement;
     expect(select).toBeTruthy();
 
     fireEvent.change(select, { target: { value: "8443" } });
