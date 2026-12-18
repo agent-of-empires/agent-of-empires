@@ -962,8 +962,8 @@ async fn deleting_subgroups_moves_members_to_the_selected_destination() {
     }
 }
 
-/// A group archive is admitted as one selection; only daemon receipts may
-/// change its members, and unrelated sessions are not submitted.
+/// A group archive is admitted as one selection; only daemon receipts may change its members.
+/// Sessions its header does not list, those under Hidden included, are not submitted.
 #[test]
 #[serial]
 fn group_archive_submits_its_members_without_local_mutation() {
@@ -976,12 +976,20 @@ fn group_archive_submits_its_members_without_local_mutation() {
             break;
         }
     }
+    let hidden = env.view.active_sessions_in_selected_group()[0].clone();
+    env.view.mutate_instance(&hidden, |inst| inst.hide());
+    for (group_hidden, listed) in [(true, 3), (false, 2)] {
+        let tree = env.view.group_trees.get_mut("test").unwrap();
+        tree.set_hidden("work", group_hidden);
+        let members = env.view.active_sessions_in_selected_group();
+        assert_eq!(members.len(), listed, "group hidden: {group_hidden}");
+    }
     let members: std::collections::HashSet<_> = env
         .view
         .active_sessions_in_selected_group()
         .into_iter()
         .collect();
-    assert_eq!(members.len(), 3);
+    assert!(!members.contains(&hidden));
     let mut respond = env.view.session_feed.command_driver_for_test();
     env.view.archive_selected_group().unwrap();
     assert!(env.view.instances().all(|row| !row.is_archived()));

@@ -1055,11 +1055,8 @@ impl HomeView {
         }
     }
 
-    /// Collect the active (non-archived) session ids under the currently
-    /// selected group header, honoring the active group-by mode. Archived
-    /// sessions are excluded: they already live under the synthetic Archived
-    /// section, and re-archiving them is a no-op. Returns empty when no group
-    /// is selected.
+    /// The sessions the selected group header lists: live ones, without those the Hidden
+    /// section lists unless the header is in it. Empty when no group is selected.
     pub(super) fn active_sessions_in_selected_group(&self) -> Vec<String> {
         let Some(group_path) = self.selected_group.as_deref() else {
             return Vec::new();
@@ -1083,6 +1080,7 @@ impl HomeView {
                         let path = super::rows::project_view_path(i);
                         path == group_path || path.starts_with(&prefix)
                     })
+                    .filter(|i| !self.in_hidden_section(i))
                     .map(|i| i.id.clone())
                     .collect()
             }
@@ -1097,6 +1095,13 @@ impl HomeView {
                     .values()
                     .filter(|i| !i.is_archived() && !i.is_trashed())
                     .filter(|i| is_member(i))
+                    .filter(|i| {
+                        !self.in_hidden_section(i)
+                            || self
+                                .group_trees
+                                .get(&i.source_profile)
+                                .is_some_and(|tree| tree.hides_group(group_path))
+                    })
                     .map(|i| i.id.clone())
                     .collect()
             }

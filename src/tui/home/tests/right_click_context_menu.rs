@@ -429,6 +429,53 @@ fn send_key(env: &mut crate::tui::home::tests::TestEnv, code: crossterm::event::
     );
 }
 
+/// An open Hidden section shows its sessions' subagents, and each line resolves to its session.
+#[test]
+#[serial]
+fn hidden_rows_list_their_subagents() {
+    let mut rows = [
+        instance_in("one", "/tmp/one", ""),
+        instance_in("two", "/tmp/two", ""),
+    ];
+    rows.iter_mut().for_each(Instance::hide);
+    let mut env = seeded_env(test_home(), &rows, true);
+    let view = &mut env.view;
+    view.hidden_section_collapsed = false;
+    for row in &rows {
+        let child = crate::daemon::SubagentSummary {
+            id: "child".into(),
+            title: "child task".into(),
+            state: "running".into(),
+        };
+        view.structured_subagents
+            .insert(row.id.clone(), (vec![child], 1));
+    }
+    view.rebuild_flat_items();
+    let screen = render_home_to_string(view, 120, 40);
+
+    let shelf = view.shelf_inner_area;
+    let lines: Vec<_> = screen
+        .lines()
+        .enumerate()
+        .skip(shelf.y as usize)
+        .take(shelf.height as usize)
+        .map(|(y, text)| {
+            let idx = view.resolve_row_to_index(shelf.x, y as u16);
+            (idx, text.contains("child task"))
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (Some(0), false),
+            (Some(1), false),
+            (Some(1), true),
+            (Some(2), false),
+            (Some(2), true),
+        ]
+    );
+}
+
 /// Picking the hide row sends what it named, even when another Client has since changed the
 /// mark or moved the session to a different hidden group.
 #[test]

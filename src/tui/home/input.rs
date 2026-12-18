@@ -5858,73 +5858,37 @@ impl HomeView {
             return None;
         }
         // The list and the pinned shelf render in two rects with their own scroll
-        // windows, so hit-testing mirrors the render split: the shelf holds the
-        // `flat_items` suffix `[list_len..]`, the list `[..list_len]`. Both recompute the
-        // renderer's scroll math, so a click resolves to the row under the pointer.
+        // windows, so a click resolves within the region it lands in.
         let list_len = self.shelf_start().unwrap_or(self.flat_items.len());
+        let at = Position::from((col, row));
+        let (region, rows, height) =
+            if self.shelf_inner_area.height > 0 && self.shelf_inner_area.contains(at) {
+                let shelf = self.shelf_inner_area;
+                (
+                    shelf,
+                    list_len..self.flat_items.len(),
+                    shelf.height as usize,
+                )
+            } else {
+                let inner = self.list_inner_area;
+                let search_rows = u16::from(self.search_bar_visible());
+                if !inner.contains(at) || row + search_rows >= inner.bottom() {
+                    return None;
+                }
+                (inner, 0..list_len, (inner.height - search_rows) as usize)
+            };
 
-        let shelf = self.shelf_inner_area;
-        if shelf.height > 0 && shelf.contains(Position::from((col, row))) {
-            let shelf_len = self.flat_items.len() - list_len;
-            let shelf_visible = shelf.height as usize;
-            let shelf_cursor = self
-                .cursor
-                .saturating_sub(list_len)
-                .min(shelf_len.saturating_sub(1));
-            let scroll = crate::tui::components::scroll::calculate_scroll(
-                shelf_len,
-                shelf_cursor,
-                shelf_visible,
-            );
-            let row_in = row.saturating_sub(shelf.y) as usize;
-            let row_offset = if scroll.has_more_above { 1 } else { 0 };
-            if row_in < row_offset {
-                return None;
-            }
-            let item_row = row_in - row_offset;
-            if item_row >= scroll.list_visible {
-                return None;
-            }
-            let idx = list_len + scroll.scroll_offset + item_row;
-            return (idx < self.flat_items.len()).then_some(idx);
-        }
-
-        let inner = self.list_inner_area;
-        if !inner.contains(Position::from((col, row))) {
-            return None;
-        }
-        let visible_height = if self.search_bar_visible() {
-            (inner.height as usize).saturating_sub(1)
-        } else {
-            inner.height as usize
-        };
-        if visible_height == 0 {
-            return None;
-        }
-        let row_in_inner = row.saturating_sub(inner.y) as usize;
-        if self.search_bar_visible() && row_in_inner + 1 == inner.height as usize {
-            return None;
-        }
-
-        // Cursor may sit in the shelf; clamp it into the list range so the
-        // list's scroll offset matches what the renderer computed.
-        let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let heights = self.list_row_heights(list_len);
-        let scroll = crate::tui::components::scroll::calculate_weighted_scroll(
-            &heights,
-            list_cursor,
-            visible_height,
-        );
-        let row_offset = if scroll.has_more_above { 1 } else { 0 };
-        if row_in_inner < row_offset {
-            return None;
-        }
+        let (scroll, heights) = self.region_scroll(rows.clone(), height);
+        let mut line =
+            ((row - region.y) as usize).checked_sub(usize::from(scroll.has_more_above))?;
         // A click on a subagent line resolves to its session row.
-        let mut line = row_in_inner - row_offset;
-        let window = scroll.scroll_offset..scroll.scroll_offset + scroll.list_visible;
-        for (abs_idx, height) in window.zip(&heights[scroll.scroll_offset..]) {
-            if line < *height {
-                return Some(abs_idx);
+        for (idx, height) in rows
+            .zip(heights)
+            .skip(scroll.scroll_offset)
+            .take(scroll.list_visible)
+        {
+            if line < height {
+                return Some(idx);
             }
             line -= height;
         }

@@ -14960,8 +14960,9 @@ async fn stop_session_if_highest_seq_and_initiator() {
     );
 }
 
-/// Hiding a session or its group is stored and published, and a missing target is refused. The
-/// group here exists only as a parent, under a name that looks like one of AoE's own.
+/// Hiding a session or its group is stored and published, and a missing target is refused. A
+/// group's hide needs no sessions write. The group here exists only as a parent, under a name
+/// that looks like one of AoE's own.
 #[tokio::test]
 #[serial_test::serial]
 async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result<()> {
@@ -14997,6 +14998,7 @@ async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result
                 path: if found { parent } else { "missing" }.into(),
             };
             let body = Ok(Json(HideGroupBody { group, hidden }));
+            let _fail = crate::server::test_support::fail_session_writes_for_test("receipt");
             crate::server::api::hide_group(State(state.clone()), body).await
         } else {
             let id = if found { id.as_str() } else { "missing" };

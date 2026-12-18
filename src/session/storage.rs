@@ -1963,6 +1963,10 @@ fn apply_group_move(
             group.name = path.rsplit('/').next().unwrap_or(&path).to_string();
             group.path = path;
             group.children.clear();
+            if !plan.move_subtree {
+                // One session's move must not hide others already at the target path.
+                group.hidden_at = None;
+            }
             target_groups.push(group);
         }
     }
@@ -2786,8 +2790,9 @@ impl Storage {
         Ok((instances, groups))
     }
 
-    /// Serialize both files before writing groups, then sessions, under the storage locks.
-    /// A second-file failure can leave a partial commit; notifications follow each write.
+    /// Serialize both files before writing groups, then sessions, under the storage locks. A
+    /// change to the groups alone leaves the sessions file alone, and a failed sessions write
+    /// restores the groups; notifications follow each write.
     pub fn update<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
@@ -2905,6 +2910,7 @@ impl Storage {
     {
         let (mut instances, mut groups) = self.load_bundle(policy)?;
         let groups_before = groups.clone();
+        let instances_before = serde_json::to_vec_pretty(&instances)?;
         let observed = super::lifecycle::observing().then(|| {
             let profile = super::config::effective_profile(&self.profile);
             let before = super::lifecycle::rows_of(&instances, &profile);
@@ -2915,43 +2921,57 @@ impl Storage {
         // Serialization failure must leave both files untouched.
         let instances_buf = serde_json::to_vec_pretty(&instances)?;
         let groups_changed = groups != groups_before;
-        let groups_buf = if groups_changed {
-            Some(serde_json::to_vec_pretty(&groups)?)
-        } else {
-            None
-        };
-
-        // Groups first: partial commits leave orphan groups, not missing targets.
-        if let Some(buf) = groups_buf {
-            let groups_path = self.sessions_path.with_file_name("groups.json");
+        let instances_changed = instances_buf != instances_before;
+        let write_groups = |groups: &[Group]| -> Result<()> {
+            let buf = serde_json::to_vec_pretty(groups)?;
+            let path = self.sessions_path.with_file_name("groups.json");
             match self.profile_files(policy) {
                 Some(files) => {
                     files.groups.replace_preserving_permissions(&buf)?;
                     files.groups.sync_parent()?;
                 }
-                None => atomic_write(&groups_path, &buf)?,
+                None => atomic_write(&path, &buf)?,
             }
-            self.file_watch.notify_local_change(&groups_path);
-        }
-        #[cfg(test)]
-        if WRITE_FAILURES_FOR_TEST
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(&self.sessions_path)
-        {
-            anyhow::bail!("injected sessions write failure");
-        }
+            self.file_watch.notify_local_change(&path);
+            Ok(())
+        };
 
-        match self.profile_files(policy) {
-            Some(files) => {
-                files
-                    .sessions
-                    .replace_preserving_permissions(&instances_buf)?;
+        // Groups first: partial commits leave orphan groups, not missing targets. A group the
+        // rows are leaving stays until they are written, so it still hides them until then.
+        let mut staged = groups.clone();
+        if instances_changed {
+            staged.extend(
+                groups_before
+                    .iter()
+                    .filter(|old| groups.iter().all(|group| group.path != old.path))
+                    .cloned(),
+            );
+        }
+        if groups_changed {
+            write_groups(&staged)?;
+            #[cfg(test)]
+            test_crash_point("update-groups");
+        }
+        if instances_changed || !groups_changed {
+            if let Err(error) = self.replace_sessions(policy, &instances_buf) {
+                if groups_changed {
+                    write_groups(&groups_before).with_context(|| {
+                        format!("sessions write failed ({error:#}); group rollback failed")
+                    })?;
+                }
+                return Err(error);
+            }
+            if let Some(files) = self.profile_files(policy) {
                 files.sessions.sync_parent()?;
             }
-            None => atomic_write(&self.sessions_path, &instances_buf)?,
+            self.file_watch.notify_local_change(&self.sessions_path);
         }
-        self.file_watch.notify_local_change(&self.sessions_path);
+        if staged.len() > groups.len() {
+            if let Err(error) = write_groups(&groups) {
+                tracing::warn!(target: "session.store", %error, "emptied groups could not be removed");
+                groups = staged;
+            }
+        }
         if let ReadPolicy::Complete(files) = policy {
             files.verify_current(&self.sessions_path)?;
         }
@@ -2960,6 +2980,21 @@ impl Storage {
             super::lifecycle::notify_commit(&profile, &before, &after);
         }
         Ok((result, instances, groups))
+    }
+
+    fn replace_sessions(&self, policy: ReadPolicy<'_>, content: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        if WRITE_FAILURES_FOR_TEST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&self.sessions_path)
+        {
+            anyhow::bail!("injected sessions write failure");
+        }
+        match self.profile_files(policy) {
+            Some(files) => files.sessions.replace_preserving_permissions(content),
+            None => atomic_write(&self.sessions_path, content),
+        }
     }
 
     /// Move one session after validating its final identity under both store locks.
@@ -3200,6 +3235,10 @@ impl Storage {
 
         let source_instances_before = serde_json::to_vec_pretty(&source_instances)?;
         source_instances.retain(|instance| !ids.contains(instance.id.as_str()));
+        let target_paths_before: std::collections::HashSet<String> = target_groups
+            .iter()
+            .map(|group| group.path.clone())
+            .collect();
         apply_group_move(
             plan.profile.group_move,
             &source_instances,
@@ -3229,6 +3268,13 @@ impl Storage {
             group_move_source_path: plan.profile.group_move.source_path.clone(),
             group_move_target_path: plan.profile.group_move.target_path.clone(),
             group_move_subtree: plan.profile.group_move.move_subtree,
+            target_hidden_groups: target_groups
+                .iter()
+                .filter(|group| {
+                    group.hidden_at.is_some() && !target_paths_before.contains(&group.path)
+                })
+                .map(|group| group.path.clone())
+                .collect(),
             created_at_epoch_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -3250,6 +3296,8 @@ impl Storage {
         } else {
             None
         };
+        #[cfg(test)]
+        test_crash_point("profile-move-target-groups");
         let resolved_target_sessions_path = match target_sessions_file
             .write(&target_instances_after)
         {
@@ -4181,7 +4229,7 @@ where
     }
 
     with_two_storage_locks(source_storage, target_storage, || {
-        let (source_instances, _source_groups) = source_storage.load_with_groups()?;
+        let (source_instances, source_groups) = source_storage.load_with_groups()?;
         let (target_instances, _) = target_storage.load_with_groups()?;
         let plan = crate::session::GroupMovePlan {
             source_path: entry.group_move_source_path.clone(),
@@ -4205,6 +4253,26 @@ where
             .cloned()
             .collect();
         if source_losers.is_empty() {
+            // The move stopped before its rows landed: its hidden groups at the target would
+            // hide sessions added there later.
+            let landed = target_instances
+                .iter()
+                .any(|row| entry.ids.contains(&row.id))
+                || source_groups
+                    .iter()
+                    .all(|group| group.path != plan.source_path);
+            if !landed && !entry.target_hidden_groups.is_empty() {
+                target_storage.update_under_lock(ReadPolicy::Recover, |_, groups| {
+                    for group in groups
+                        .iter_mut()
+                        .filter(|group| entry.target_hidden_groups.contains(&group.path))
+                    {
+                        group.hidden_at = None;
+                    }
+                    Ok(())
+                })?;
+                sync_repaired_profile_durably(target_storage, &mut sync)?;
+            }
             sync_repaired_profile_durably(source_storage, &mut sync)?;
             super::move_journal::consume(journal_path)?;
             return Ok(true);
@@ -6208,7 +6276,12 @@ mod tests {
         Ok((temp, guard, source, target, before, after))
     }
 
-    fn run_crashing_move(source: &Storage, target: &Storage, point: &'static str) {
+    fn run_crashing_move(
+        source: &Storage,
+        target: &Storage,
+        group_move: &GroupMovePlan,
+        point: &'static str,
+    ) {
         let _crash = ArmedCrashPoint::arm(point);
         // Panic output for the simulated crash is expected noise.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6220,7 +6293,7 @@ mod tests {
                 &[(before, after)],
                 MoveTransactionPlan {
                     profile: ProfileMovePlan {
-                        group_move: &GroupMovePlan::single("work", "moved"),
+                        group_move,
                         merge_complete_post: true,
                         account_swap: false,
                     },
@@ -6248,7 +6321,8 @@ mod tests {
         ] {
             let (_temp, _guard, source, target, _before, _after) =
                 setup_recovery_env(point.replace('-', "_").as_str())?;
-            run_crashing_move(&source, &target, point);
+            let plan = GroupMovePlan::single("work", "moved");
+            run_crashing_move(&source, &target, &plan, point);
 
             let (source_rows, target_rows) = (source.load()?, target.load()?);
             assert_eq!(source_rows.len(), 1, "{point}: source row remains");
@@ -6331,7 +6405,8 @@ mod tests {
         })?;
         let source_groups_before = source.load_with_groups()?.1;
         let target_groups_before = target.load_with_groups()?.1;
-        run_crashing_move(&source, &target, "profile-move-journal");
+        let plan = GroupMovePlan::single("work", "moved");
+        run_crashing_move(&source, &target, &plan, "profile-move-journal");
 
         assert_eq!(source.load()?.len(), 1, "source row untouched");
         assert!(target.load()?.is_empty(), "target never published");
@@ -6348,6 +6423,106 @@ mod tests {
         assert_eq!(source.load_with_groups()?.1, source_groups_before);
         assert_eq!(target.load_with_groups()?.1, target_groups_before);
         assert_eq!(journal_entry_count(&source), 0);
+        Ok(())
+    }
+
+    /// A group move cut short before its rows landed leaves no hidden group at the target.
+    #[test]
+    #[serial]
+    fn profile_move_recovery_unhides_the_group_it_left_at_the_target() -> Result<()> {
+        let (_temp, _guard, source, target, _before, _after) = setup_recovery_env("hidden")?;
+        source.update(|_, groups| {
+            groups[0].hidden_at = Some(crate::time::Timestamp::now());
+            Ok(())
+        })?;
+        let hidden = |storage: &Storage, path: &str| -> Result<bool> {
+            let (rows, groups) = storage.load_with_groups()?;
+            Ok(GroupTree::new_with_groups(&rows, &groups).hides_group(path))
+        };
+        let plan = GroupMovePlan::subtree("work", "moved");
+        run_crashing_move(&source, &target, &plan, "profile-move-target-groups");
+        assert!(target.load()?.is_empty());
+        assert!(
+            hidden(&target, "moved")?,
+            "the crash leaves the copied mark"
+        );
+
+        let view = [(source.profile(), &source), (target.profile(), &target)];
+        assert!(reconcile_loaded(&[&source, &target], &view).repaired);
+
+        assert!(!hidden(&target, "moved")?);
+        assert!(hidden(&source, "work")?);
+        assert_eq!(source.load()?[0].group_path, "work");
+        assert_eq!(journal_entry_count(&source), 0);
+        Ok(())
+    }
+
+    /// Moving one session must not hide those already at the same path in the target profile.
+    #[test]
+    fn only_a_whole_group_move_carries_its_hide() {
+        for (plan, carried) in [
+            (GroupMovePlan::single("work", "work"), false),
+            (GroupMovePlan::subtree("work", "work"), true),
+        ] {
+            let mut group = Group::new("work", "work");
+            group.hidden_at = Some(crate::time::Timestamp::now());
+            let mut row = Instance::new("already there", "/tmp/there");
+            row.group_path = "work".into();
+            let (rows, mut target) = ([row], Vec::new());
+            apply_group_move(&plan, &[], &mut vec![group], &rows, &mut target);
+            let tree = GroupTree::new_with_groups(&rows, &target);
+            assert_eq!(tree.hides_group("work"), carried, "{plan:?}");
+        }
+    }
+
+    /// A hidden group's rows stay hidden when its rename fails or stops between the two files.
+    #[test]
+    #[serial]
+    fn an_interrupted_group_rename_keeps_its_rows_hidden() -> Result<()> {
+        let temp = tempdir()?;
+        let storage = Storage::new_for_test_path("rename", temp.path().join("sessions.json"));
+        storage.update(|rows, groups| {
+            let mut row = Instance::new("session", "/tmp/session");
+            row.group_path = "old".into();
+            rows.push(row);
+            let mut tree = GroupTree::new_with_groups(rows, groups);
+            tree.set_hidden("old", true);
+            *groups = tree.get_all_groups();
+            Ok(())
+        })?;
+        let rename = || {
+            storage.update(|rows, groups| {
+                let mut tree = GroupTree::new_with_groups(rows, groups);
+                tree.rename_group("old", "new");
+                rows[0].group_path = "new".into();
+                *groups = tree.get_all_groups();
+                Ok(())
+            })
+        };
+        let stored = || -> Result<(String, bool, Vec<Group>)> {
+            let (rows, groups) = storage.load_with_groups()?;
+            let path = rows[0].group_path.clone();
+            let hidden = groups
+                .iter()
+                .any(|group| group.path == path && group.hidden_at.is_some());
+            Ok((path, hidden, groups))
+        };
+        let before = stored()?;
+
+        let failure = storage.fail_writes_for_test();
+        assert!(rename().is_err());
+        drop(failure);
+        assert_eq!(stored()?, before, "a failed rename changes nothing");
+
+        let crash = ArmedCrashPoint::arm("update-groups");
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(rename)).is_err());
+        drop(crash);
+        let (path, hidden, _) = stored()?;
+        assert_eq!((path.as_str(), hidden), ("old", true));
+
+        rename()?;
+        let (path, hidden, groups) = stored()?;
+        assert_eq!((path.as_str(), hidden, groups.len()), ("new", true, 1));
         Ok(())
     }
 
@@ -6881,6 +7056,7 @@ mod tests {
             group_move_source_path: "work".to_string(),
             group_move_target_path: "moved".to_string(),
             group_move_subtree: false,
+            target_hidden_groups: Vec::new(),
             created_at_epoch_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
