@@ -342,8 +342,14 @@ impl ServeArgs {
         };
         self.core_only = matches!(mode, LaunchMode::CoreOnly);
         if !self.core_only {
+            // A daemon child gets its passphrase from `take_daemon_child_passphrase`.
+            let daemon_child = self.daemon_child;
             self.passphrase = resolve_launch_passphrase(self.passphrase.take(), None, || {
-                std::env::var("AOE_SERVE_PASSPHRASE").ok()
+                if daemon_child {
+                    None
+                } else {
+                    std::env::var("AOE_SERVE_PASSPHRASE").ok()
+                }
             });
             if requested.is_none() {
                 self.fill_tunnel(crate::session::config::ServeConfig::load()?);
