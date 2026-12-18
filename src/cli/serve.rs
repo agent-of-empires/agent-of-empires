@@ -821,6 +821,13 @@ struct RollbackPassphrase<S> {
     passphrase: Option<S>,
 }
 
+fn check_serve_lock(pid: u32) -> Result<()> {
+    try_lock_serve().with_context(|| {
+        format!("Cannot use serve.lock; the Daemon (PID {pid}) was left running")
+    })?;
+    Ok(())
+}
+
 fn retain_rollback_launch(
     transaction: &crate::daemon::lifecycle::Transaction,
     launch: &ServeLaunch,
@@ -832,12 +839,7 @@ fn retain_rollback_launch(
     );
     // An invalid lock refuses the replacement, so the pair retained before it must survive.
     check_lifetime_lock(transaction, launch.pid)?;
-    try_lock_serve().with_context(|| {
-        format!(
-            "Cannot use serve.lock; the Daemon (PID {}) was left running",
-            launch.pid
-        )
-    })?;
+    check_serve_lock(launch.pid)?;
     let record = launch_file("serve.rollback.launch")?;
     let secret = launch_file("serve.rollback.passphrase")?;
     let credential = RollbackPassphrase {
@@ -909,6 +911,7 @@ async fn rollback_daemon() -> Result<()> {
     match daemon_status() {
         DaemonStatus::Verified(pid) => {
             managed_launch(pid)?;
+            check_serve_lock(pid)?;
             stop_daemon_locked(&transaction, AfterStop::Replacement, true).await?;
         }
         DaemonStatus::Unverified => bail!("Cannot verify the existing daemon; refusing rollback"),
