@@ -428,3 +428,83 @@ fn send_key(env: &mut crate::tui::home::tests::TestEnv, code: crossterm::event::
         None,
     );
 }
+
+/// Picking the hide row sends what it named, even when another Client has since changed the
+/// mark or moved the session to a different hidden group.
+#[test]
+#[serial]
+fn the_hide_row_sends_what_it_named() {
+    use crate::daemon::{NamespaceMutation, SessionMutation};
+    let mut own = instance_in("own", "/tmp/own", "work");
+    own.hide();
+    let rows = [
+        instance_in("plain", "/tmp/plain", "work"),
+        own,
+        instance_in("member", "/tmp/member", "old"),
+        instance_in("peer", "/tmp/peer", "other"),
+    ];
+    for (row, label, group) in [
+        ("plain", "Hide", None),
+        ("own", "Unhide", None),
+        ("member", "Unhide group", Some("old")),
+        ("work", "Hide Group", Some("work")),
+        ("old", "Unhide Group", Some("old")),
+    ] {
+        let mut env = seeded_env(test_home(), &rows, true);
+        let view = &mut env.view;
+        view.hidden_section_collapsed = false;
+        let tree = view.group_trees.get_mut("test").unwrap();
+        tree.set_hidden("old", true);
+        tree.set_hidden("other", true);
+        view.rebuild_flat_items();
+        render_geometry(view);
+        let is_row = |item: &Item| match item {
+            Item::Session { id, .. } => view.get_instance(id).unwrap().title == row,
+            Item::Group { path, .. } => path == row,
+            _ => false,
+        };
+        let idx = view.flat_items.iter().position(is_row).unwrap();
+        let y = match view.shelf_start() {
+            Some(start) if idx >= start => shelf_row_for_idx(view, idx),
+            _ => view.list_inner_area.y + idx as u16,
+        };
+        assert!(view.handle_right_click(5, y), "{row}");
+        let items = view.context_menu.as_ref().unwrap().items_for_test();
+        let at = items.iter().position(|(_, shown)| *shown == label);
+        for _ in 0..at.unwrap_or_else(|| panic!("{row}: no {label} in {items:?}")) {
+            view.handle_key(key(KeyCode::Down), None);
+        }
+
+        for inst in view.cloned_instances() {
+            view.mutate_instance(&inst.id, |inst| match inst.title.as_str() {
+                "plain" => inst.hide(),
+                "own" => inst.unhide(),
+                "member" => inst.group_path = "other".into(),
+                _ => {}
+            });
+        }
+        let tree = view.group_trees.get_mut("test").unwrap();
+        tree.set_hidden("work", true);
+        tree.set_hidden("old", false);
+        view.rebuild_flat_items();
+
+        let hidden = !label.starts_with("Unhide");
+        if let Some(group) = group {
+            let mut respond = view.session_feed.namespace_driver_for_test();
+            view.handle_key(key(KeyCode::Enter), None);
+            let sent = respond(Err("refused".into()));
+            assert!(
+                matches!(&sent, Some(NamespaceMutation::HideGroup(body)) if body.group.profile == "test" && body.group.path == group && body.hidden == hidden),
+                "{row}"
+            );
+        } else {
+            let mut respond = view.session_feed.command_driver_for_test();
+            view.handle_key(key(KeyCode::Enter), None);
+            let sent = respond(Err("refused".into()));
+            assert!(
+                matches!(&sent, Some((id, SessionMutation::Hidden(body))) if view.get_instance(id).unwrap().title == row && body.hidden == hidden),
+                "{row}"
+            );
+        }
+    }
+}

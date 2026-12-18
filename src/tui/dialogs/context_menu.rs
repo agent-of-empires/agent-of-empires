@@ -85,6 +85,13 @@ pub struct SessionMenuTarget {
     pub epoch: Option<String>,
 }
 
+/// The change the hide row names, kept from when the menu opened: another Client can move
+/// the session to a different group before the row is picked.
+pub enum HideTarget {
+    Session { id: String, hidden: bool },
+    Group(crate::daemon::HideGroupBody),
+}
+
 pub struct ContextMenuDialog {
     items: Vec<(ContextMenuAction, String)>,
     /// The highlighted item. Opens at `Some(0)` so Enter submits the first
@@ -102,6 +109,7 @@ pub struct ContextMenuDialog {
     source_links: Vec<ContextSourceLink>,
     /// First visible item, adjusted on render to keep the highlight visible.
     scroll: usize,
+    hide_target: Option<HideTarget>,
 }
 
 /// The menu item at `(col, row)`, or `None` on any border, past the visible
@@ -180,29 +188,24 @@ impl ContextMenuDialog {
         Self::new(anchor, items)
     }
 
-    /// Adds the hide row before Add project: `Unhide` for a session hidden on its own,
-    /// `Unhide group` for one its group hides, else `Hide`.
-    pub fn with_hide(mut self, hidden: bool, by_group: bool) -> Self {
-        let label = match (hidden, by_group) {
-            (true, _) => "Unhide",
-            (false, true) => "Unhide group",
-            (false, false) => "Hide",
-        };
+    /// Adds the hide row: before Add project on a session's menu, last on a group's.
+    pub fn with_hide(mut self, target: HideTarget) -> Self {
         let at = self
             .items
             .iter()
-            .position(|(action, _)| *action == ContextMenuAction::AddProject)
-            .unwrap_or(self.items.len());
-        self.items
-            .insert(at, (ContextMenuAction::ToggleHidden, label.into()));
-        self
-    }
-
-    /// Adds the group hide row.
-    pub fn with_group_hide(mut self, hidden: bool) -> Self {
-        let label = if hidden { "Unhide Group" } else { "Hide Group" };
-        self.items
-            .push((ContextMenuAction::ToggleHidden, label.into()));
+            .position(|(action, _)| *action == ContextMenuAction::AddProject);
+        let label = match (&target, at) {
+            (HideTarget::Session { hidden: true, .. }, _) => "Hide",
+            (HideTarget::Session { hidden: false, .. }, _) => "Unhide",
+            (HideTarget::Group(body), _) if body.hidden => "Hide Group",
+            (HideTarget::Group(_), Some(_)) => "Unhide group",
+            (HideTarget::Group(_), None) => "Unhide Group",
+        };
+        self.items.insert(
+            at.unwrap_or(self.items.len()),
+            (ContextMenuAction::ToggleHidden, label.to_string()),
+        );
+        self.hide_target = Some(target);
         self
     }
 
@@ -320,6 +323,10 @@ impl ContextMenuDialog {
             .map(|link| (link.url.as_str(), link.plugin_id.as_deref()))
     }
 
+    pub fn into_hide_target(self) -> Option<HideTarget> {
+        self.hide_target
+    }
+
     pub fn is_read_only_session_menu(&self) -> bool {
         self.items.iter().all(|(action, _)| {
             matches!(
@@ -425,6 +432,7 @@ impl ContextMenuDialog {
             reach_target: None,
             source_links: Vec::new(),
             scroll: 0,
+            hide_target: None,
         }
     }
 

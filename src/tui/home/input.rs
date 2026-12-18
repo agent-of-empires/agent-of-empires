@@ -6020,27 +6020,10 @@ impl HomeView {
             // just moved onto this row, so `project_group_at_cursor` reflects it.
             // Manual and synthetic group rows keep Rename/Delete.
             let project_label = self.project_group_at_cursor();
-            self.context_menu = Some(if let Some(label) = project_label {
+            let menu = if let Some(label) = project_label {
                 ContextMenuDialog::for_project_group(anchor, self.is_project_label_pinned(&label))
             } else if is_group {
-                let menu = ContextMenuDialog::for_group(anchor);
-                match &self.selected_group {
-                    Some(path) if self.group_by == GroupByMode::Group => {
-                        let hidden = self
-                            .selected_group_profile
-                            .as_ref()
-                            .or(self.active_profile.as_ref())
-                            .and_then(|profile| self.group_trees.get(profile))
-                            .or_else(|| {
-                                (self.group_trees.len() == 1)
-                                    .then(|| self.group_trees.values().next())
-                                    .flatten()
-                            })
-                            .is_some_and(|tree| tree.group_hidden_at(path).is_some());
-                        menu.with_group_hide(hidden)
-                    }
-                    _ => menu,
-                }
+                ContextMenuDialog::for_group(anchor)
             } else {
                 let (is_archived, is_snoozed, is_unread) = match &self.flat_items[idx] {
                     super::Item::Session { id, .. } => self
@@ -6087,18 +6070,17 @@ impl HomeView {
                                 .into_iter()
                                 .map(|link| (link.menu_label(), link.url, link.plugin_id))
                                 .collect::<Vec<_>>();
-                            let by_group = self
-                                .group_trees
-                                .get(&inst.source_profile)
-                                .is_some_and(|tree| tree.hides_group(&inst.group_path));
-                            menu.with_hide(inst.is_hidden(), by_group)
-                                .with_mcp_access(id, inst.mcp_access)
+                            menu.with_mcp_access(id, inst.mcp_access)
                                 .with_source_links(links)
                         }
                         None => menu,
                     },
                     _ => menu,
                 }
+            };
+            self.context_menu = Some(match self.hide_target_at_cursor() {
+                Some(target) => menu.with_hide(target),
+                None => menu,
             });
             return true;
         }
@@ -6284,7 +6266,10 @@ impl HomeView {
                 Some(SidebarSection::Hidden) | None => {}
             },
             ContextMenuAction::ToggleHidden => {
-                if let Err(e) = self.toggle_hidden_at_cursor() {
+                let Some(target) = menu.and_then(ContextMenuDialog::into_hide_target) else {
+                    return;
+                };
+                if let Err(e) = self.submit_hide(target) {
                     self.info_dialog = Some(InfoDialog::new("Hide not changed", &e.to_string()));
                 }
             }

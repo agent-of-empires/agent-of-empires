@@ -1,7 +1,9 @@
 //! Session operations for HomeView (create, delete, rename)
 
 use crate::session::{Instance, Item, LifecycleOperation, StartBlocked, Status};
-use crate::tui::dialogs::{DeleteOptions, GroupDeleteAction, GroupDeleteOptions, InfoDialog};
+use crate::tui::dialogs::{
+    DeleteOptions, GroupDeleteAction, GroupDeleteOptions, HideTarget, InfoDialog,
+};
 
 use super::{HomeView, PendingArchiveCursor};
 
@@ -668,53 +670,52 @@ impl HomeView {
         Ok(())
     }
 
-    /// Queue a hide change for the cursor's row: a session's own mark, else the group that
-    /// hides it; or the cursor's group. Only canonical snapshots update the rows.
-    pub(super) fn toggle_hidden_at_cursor(&mut self) -> anyhow::Result<()> {
-        if let Some(id) = self.selected_session.clone() {
-            let Some(inst) = self.instances.get(&id) else {
-                return Ok(());
-            };
+    /// The hide change the cursor's row offers: a session's own mark, else the group that
+    /// hides it; or the cursor's group.
+    pub(super) fn hide_target_at_cursor(&self) -> Option<HideTarget> {
+        let (group, hidden) = if let Some(id) = &self.selected_session {
+            let inst = self.instances.get(id)?;
             let hiding_group = self
                 .group_trees
                 .get(&inst.source_profile)
                 .and_then(|tree| tree.hiding_group(&inst.group_path));
-            if let (false, Some(path)) = (inst.is_hidden(), hiding_group) {
-                let group = crate::daemon::GroupLocation {
-                    profile: inst.source_profile.clone(),
-                    path: path.to_owned(),
-                };
-                return self.set_group_hidden(group, false);
-            }
-            let hidden = !inst.is_hidden();
-            return self.session_feed.submit(
-                id,
-                crate::daemon::SessionMutation::Hidden(crate::daemon::UpdateHiddenBody { hidden }),
-            );
-        }
-        let Some(path) = self.selected_group.clone() else {
-            return Ok(());
+            let (false, Some(path)) = (inst.is_hidden(), hiding_group) else {
+                return Some(HideTarget::Session {
+                    id: id.clone(),
+                    hidden: !inst.is_hidden(),
+                });
+            };
+            let group = crate::daemon::GroupLocation {
+                profile: inst.source_profile.clone(),
+                path: path.to_owned(),
+            };
+            (group, false)
+        } else {
+            let group = self
+                .canonical_group_location(self.selected_group.as_ref()?)
+                .ok()?;
+            let tree = self.group_trees.get(&group.profile)?;
+            let hidden = tree.group_hidden_at(&group.path).is_none();
+            (group, hidden)
         };
-        let group = self.canonical_group_location(&path)?;
-        let hidden = self
-            .group_trees
-            .get(&group.profile)
-            .is_none_or(|tree| tree.group_hidden_at(&path).is_none());
-        self.set_group_hidden(group, hidden)
+        Some(HideTarget::Group(crate::daemon::HideGroupBody {
+            group,
+            hidden,
+        }))
     }
 
-    fn set_group_hidden(
-        &mut self,
-        group: crate::daemon::GroupLocation,
-        hidden: bool,
-    ) -> anyhow::Result<()> {
-        self.submit_namespace_intent(
-            crate::daemon::NamespaceMutation::HideGroup(crate::daemon::HideGroupBody {
-                group,
-                hidden,
-            }),
-            super::NamespaceIntent::Plain,
-        )
+    /// Queue the change the menu row named; only canonical snapshots update the rows.
+    pub(super) fn submit_hide(&mut self, target: HideTarget) -> anyhow::Result<()> {
+        match target {
+            HideTarget::Session { id, hidden } => self.session_feed.submit(
+                id,
+                crate::daemon::SessionMutation::Hidden(crate::daemon::UpdateHiddenBody { hidden }),
+            ),
+            HideTarget::Group(body) => self.submit_namespace_intent(
+                crate::daemon::NamespaceMutation::HideGroup(body),
+                super::NamespaceIntent::Plain,
+            ),
+        }
     }
 
     /// Queue the level the menu row named for the session the menu was opened on; only
