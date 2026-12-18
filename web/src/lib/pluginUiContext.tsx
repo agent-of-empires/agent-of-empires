@@ -16,7 +16,7 @@ const PluginUiRegistryRevisionContext = createContext(0);
 const PluginUiPokeContext = createContext<() => void>(() => {});
 const PluginUiPagesContext = createContext<PluginPage[] | null>(null);
 
-/** Every poll delivers fresh entries, so keep the previous set while its members are unchanged to spare dependents the recompute. */
+/** A change to any entry delivers fresh entries, so keep the previous set while its members are unchanged to spare dependents the recompute. */
 function useStableAttention(entries: PluginUiEntry[]): ReadonlySet<string> {
   const next = useMemo(() => pluginAttentionSessionIds(entries), [entries]);
   const [stable, setStable] = useState(next);

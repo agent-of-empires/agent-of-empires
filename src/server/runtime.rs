@@ -498,6 +498,7 @@ impl NativeRuntime {
             cli_set_worktree_name: true,
             cli_no_sandbox: true,
             cli_terminal_stop: true,
+            cli_terminal_start: true,
             epoch: self.epoch.clone(),
             namespace: self.namespace.clone(),
             tmux_socket: self.tmux_socket.clone(),
