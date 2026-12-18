@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ pub(crate) trait RestartPrompt {
     fn managed(&self) -> bool;
     fn confirm(&self) -> Result<bool>;
     async fn restart(&self) -> Result<()>;
+    async fn report_refusal(&self);
 }
 
 pub(crate) struct LocalDaemon;
@@ -48,7 +50,17 @@ impl RestartPrompt for LocalDaemon {
             .await
             .map(|_| ())
     }
+
+    async fn report_refusal(&self) {
+        if let Ok(socket) = crate::daemon::host_transport::local_socket_path() {
+            send_replaced_binary_report(&socket, REPORT_TIMEOUT).await;
+        }
+    }
 }
+
+const REPORT_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) async fn send_replaced_binary_report(_socket: &Path, _timeout: Duration) {}
 
 /// Settle a startup migration `outcome`. A blocking daemon is restarted when
 /// the user agrees, then `retry` runs; any other outcome, or a declined offer,
@@ -69,6 +81,7 @@ pub(crate) async fn resolve_blocked_migration(
         return Err(error);
     }
     daemon.restart().await?;
+    daemon.report_refusal().await;
     retry()
 }
 
@@ -289,6 +302,7 @@ mod tests {
     struct FakeDaemon {
         confirmed: bool,
         restarts: Cell<u32>,
+        reports: Cell<u32>,
     }
 
     impl FakeDaemon {
@@ -296,6 +310,7 @@ mod tests {
             Self {
                 confirmed,
                 restarts: Cell::new(0),
+                reports: Cell::new(0),
             }
         }
     }
@@ -311,6 +326,9 @@ mod tests {
             self.restarts.set(self.restarts.get() + 1);
             Ok(())
         }
+        async fn report_refusal(&self) {
+            self.reports.set(self.reports.get() + 1);
+        }
     }
 
     fn blocked() -> anyhow::Result<()> {
@@ -322,15 +340,18 @@ mod tests {
     async fn blocked_migration_restarts_then_retries_only_when_offered_and_confirmed() {
         // SAFETY: serialized; no other thread reads this variable meanwhile.
         unsafe { std::env::remove_var("AOE_DAEMON_URL") };
-        // (outcome, interactive, confirmed, restarts, retries, succeeds)
-        let cases: [(anyhow::Result<()>, bool, bool, u32, u32, bool); 5] = [
-            (blocked(), true, true, 1, 1, true),
-            (blocked(), true, false, 0, 0, false),
-            (blocked(), false, true, 0, 0, false),
-            (Err(anyhow::anyhow!("boom")), true, true, 0, 0, false),
-            (Ok(()), true, true, 0, 0, true),
+        // (outcome, interactive, confirmed, restarts, retries, reports, succeeds)
+        let cases: [(anyhow::Result<()>, bool, bool, u32, u32, u32, bool); 5] = [
+            (blocked(), true, true, 1, 1, 0, true),
+            (blocked(), true, false, 0, 0, 1, false),
+            (blocked(), false, true, 0, 0, 1, false),
+            (Err(anyhow::anyhow!("boom")), true, true, 0, 0, 0, false),
+            (Ok(()), true, true, 0, 0, 0, true),
         ];
-        for (outcome, interactive, confirmed, restarts, retries, succeeds) in cases {
+        for (outcome, interactive, confirmed, restarts, retries, reports, succeeds) in cases {
+            let refused = outcome
+                .as_ref()
+                .is_err_and(|e| e.is::<DaemonBlocksMigration>());
             let daemon = FakeDaemon::new(confirmed);
             let retried = Cell::new(0);
             let result = super::resolve_blocked_migration(outcome, interactive, &daemon, || {
@@ -339,7 +360,68 @@ mod tests {
             })
             .await;
             assert_eq!(result.is_ok(), succeeds);
-            assert_eq!((daemon.restarts.get(), retried.get()), (restarts, retries));
+            assert_eq!(
+                (daemon.restarts.get(), retried.get(), daemon.reports.get()),
+                (restarts, retries, reports)
+            );
+            if reports == 1 {
+                assert!(refused && result.unwrap_err().is::<DaemonBlocksMigration>());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_report_reaches_a_local_daemon_and_never_outlasts_its_bound() {
+        use axum::http::StatusCode;
+        use std::time::Duration;
+        const BOUND: Duration = Duration::from_millis(200);
+        // (a listener is bound, its status; None never answers)
+        let cases = [
+            (false, None),
+            (true, Some(StatusCode::NOT_FOUND)),
+            (true, None),
+        ];
+        for (listening, status) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let socket = root.path().join("api.sock");
+            let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let server = listening.then(|| {
+                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let router = axum::Router::new().route(
+                    "/api/daemon/replaced-binary",
+                    axum::routing::post(
+                        move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                            sent.send(body).unwrap();
+                            match status {
+                                Some(status) => status,
+                                None => std::future::pending().await,
+                            }
+                        },
+                    ),
+                );
+                tokio::spawn(async move { axum::serve(listener, router).await })
+            });
+            let started = std::time::Instant::now();
+            super::send_replaced_binary_report(&socket, BOUND).await;
+            assert!(
+                started.elapsed() < BOUND + Duration::from_secs(1),
+                "listening={listening} status={status:?}"
+            );
+            let Some(server) = server else { continue };
+            let body = tokio::time::timeout(Duration::from_secs(5), received.recv()).await;
+            server.abort();
+            let body = body
+                .unwrap_or_else(|_| panic!("no report reached the listener, status={status:?}"))
+                .unwrap();
+            let report: crate::server::api::replaced_binary::ReplacedBinaryReport =
+                serde_json::from_value(body).unwrap();
+            assert_eq!(
+                report.schema_version,
+                crate::migrations::current_schema_version()
+            );
+            assert_eq!(report.app_version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(report.build_version, crate::build_info::build_version());
+            assert_eq!(report.exe, std::env::current_exe().unwrap());
         }
     }
 
