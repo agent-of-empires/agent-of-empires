@@ -142,6 +142,10 @@ struct Entry {
 impl Entry {
     fn open(roots: &[PathBuf], path: &str) -> Result<Self, TreeError> {
         let path = relative(path)?;
+        // Deleting a main checkout's `.git` would take every linked worktree with it.
+        if path.components().any(|c| c.as_os_str() == ".git") {
+            return Err((StatusCode::FORBIDDEN, "Cannot change a .git folder"));
+        }
         let leaf = path
             .file_name()
             .ok_or((StatusCode::BAD_REQUEST, "Choose a file or folder name"))?
@@ -197,24 +201,31 @@ fn canonical_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 
 fn list(roots: &[PathBuf], path: &str) -> Result<TreeListing, TreeError> {
     let folder = open_folder(roots, relative(path)?)?;
-    let mut entries: Vec<TreeEntry> = folder
-        .dir
-        .entries()
-        .map_err(io_error)?
-        .flatten()
-        .filter_map(|entry| {
-            let kind = entry.file_type().ok()?;
-            let kind = if kind.is_dir() {
-                EntryKind::Dir
-            } else if kind.is_symlink() {
-                EntryKind::Symlink
-            } else {
-                EntryKind::File
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            Some(TreeEntry { name, kind })
-        })
-        .collect();
+    let mut entries = Vec::new();
+    for entry in folder.dir.entries().map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        // A lossy name could address a different entry, so leave it out.
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let mut kind = entry.file_type();
+        // Some filesystems report no type in the listing.
+        if kind
+            .as_ref()
+            .is_ok_and(|k| !k.is_dir() && !k.is_file() && !k.is_symlink())
+        {
+            kind = folder.dir.symlink_metadata(&name).map(|m| m.file_type());
+        }
+        let kind = match kind {
+            Ok(kind) if kind.is_dir() => EntryKind::Dir,
+            Ok(kind) if kind.is_symlink() => EntryKind::Symlink,
+            Ok(_) => EntryKind::File,
+            // Removed since the folder was read.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(error)),
+        };
+        entries.push(TreeEntry { name, kind });
+    }
     entries.sort_by(|a, b| {
         (a.kind != EntryKind::Dir)
             .cmp(&(b.kind != EntryKind::Dir))
@@ -307,11 +318,12 @@ async fn write(
     if let Some(response) = read_only_block(&state).or_else(|| cityhall_block(&state)) {
         return response;
     }
+    let guard = state.instance_lock(&id).await.lock_owned().await;
+    // Read under the lock, so a repo attached meanwhile is protected too.
     let scope = match SessionFileScope::of(&state, &id).await {
         Ok(scope) => scope,
         Err(response) => return response,
     };
-    let guard = state.instance_lock(&id).await.lock_owned().await;
     let Some(instance) = find_instance(&state, &id).await else {
         return session_not_found();
     };
@@ -445,7 +457,9 @@ mod tests {
             to: to.into(),
         };
 
-        let cases: [(&str, Result<(), TreeError>, StatusCode); 6] = [
+        fs::create_dir(roots[0].join(".git")).unwrap();
+
+        let cases: [(&str, Result<(), TreeError>, StatusCode); 8] = [
             (
                 "parent dir",
                 create(&roots, &inst, &new("../x")),
@@ -470,6 +484,16 @@ mod tests {
                 "existing target",
                 move_entry(&roots, &inst, &mv("a", "b")),
                 StatusCode::CONFLICT,
+            ),
+            (
+                "delete .git",
+                delete(&roots, &inst, ".git"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "move into .git",
+                move_entry(&roots, &inst, &mv("a", ".git/a")),
+                StatusCode::FORBIDDEN,
             ),
             (
                 "into itself",

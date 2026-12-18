@@ -121,7 +121,8 @@ fn inspect_container(id: &str, cached: bool) -> Option<InspectedContainer> {
 }
 
 /// `entries_inside` checks a folder as the parent of new or moved entries, which
-/// may be a bind mount's own root.
+/// may be a bind mount's own root. Otherwise a folder is changed as a whole, so
+/// no other mount may sit inside it.
 pub(super) fn sandbox_reason(
     instance: &Instance,
     canonical: &FsPath,
@@ -179,10 +180,26 @@ fn sandbox_mount_reason(
     let shared = mapped
         .and_then(|path| path.canonicalize().ok())
         .is_some_and(|path| path == canonical);
+    let nested = || {
+        container.bind_mounts.iter().any(|bind| {
+            FsPath::new(&bind.host_path)
+                .canonicalize()
+                .is_ok_and(|host| host != canonical && host.starts_with(canonical))
+        }) || container
+            .ordinary_mounts
+            .iter()
+            .chain(&container.opaque_mounts)
+            .any(|mount| {
+                mount.container_path != container_path
+                    && mount.container_path.starts_with(&container_path)
+            })
+    };
     if bind.read_only {
         Some("The Sandbox mounts this folder read-only")
     } else if !shared {
         Some("The Sandbox uses a separate volume for this folder")
+    } else if !entries_inside && nested() {
+        Some("The Sandbox mounts something separately inside this folder")
     } else {
         None
     }
@@ -1258,6 +1275,29 @@ mod tests {
             sandbox_mount_reason(&container, &path, false),
             Some("This file is mounted separately in the Sandbox")
         );
+
+        // Deleting or moving a folder must not reach a mount inside it.
+        const NESTED: Option<&str> =
+            Some("The Sandbox mounts something separately inside this folder");
+        let src = roots[0].join("src");
+        fs::create_dir_all(src.join("private")).unwrap();
+        assert_eq!(sandbox_mount_reason(&container, &src, false), None);
+        container.opaque_mounts.push(InspectedMount {
+            kind: "volume".into(),
+            name: None,
+            source: None,
+            container_path: "/workspace/src/private".into(),
+            read_only: false,
+        });
+        assert_eq!(sandbox_mount_reason(&container, &src, false), NESTED);
+        assert_eq!(sandbox_mount_reason(&container, &src, true), None);
+        container.opaque_mounts.clear();
+        container.bind_mounts.push(VolumeMount {
+            host_path: src.join("private").to_string_lossy().into_owned(),
+            container_path: "/workspace/src/private".into(),
+            read_only: true,
+        });
+        assert_eq!(sandbox_mount_reason(&container, &src, false), NESTED);
     }
 
     #[test]

@@ -1325,12 +1325,12 @@ Read-only and CityHall modes return 403. Escaping paths, binary files, and unver
 
 The dashboard's Files tree. Every path is relative to the session's project directory, and none may be absolute or contain `..`. Unlike `/file`, the transcript never widens what these routes reach.
 
-- `GET ?path=<folder>` lists one folder (`""` for the root) as `{ "entries": [{ "name", "kind": "dir" | "file" | "symlink" }], "truncated" }`, folders first and capped at 5,000 entries. Hidden and ignored entries are included.
+- `GET ?path=<folder>` lists one folder (`""` for the root) as `{ "entries": [{ "name", "kind": "dir" | "file" | "symlink" }], "truncated" }`, folders first and capped at 5,000 entries. Hidden and ignored entries are included; names that are not valid UTF-8 are left out.
 - `POST { "path", "kind": "file" | "dir" }` creates an empty file or folder and returns 201. An existing entry returns 409.
 - `POST /files/move { "from", "to" }` renames or moves an entry without replacing an existing target (409) and returns 204. Moving a folder into itself returns 400.
 - `DELETE ?path=<entry>` deletes a file, a symlink (not its target) or a folder with its contents, and returns 204.
 
-Writes refuse the session's root folders, a workspace's repo folders, and Sandbox folders the container does not share (403). Read-only and CityHall modes return 403; CityHall also refuses the listing.
+An empty write path, which names the session root, returns 400. Writes return 403 for a workspace's repo folders, any path inside `.git`, Sandbox folders the container does not share, and folders holding a separate Sandbox mount. Read-only and CityHall modes return 403; CityHall also refuses the listing.
 
 ## GET /api/sessions/{id}/diff/files and /diff/file
 
