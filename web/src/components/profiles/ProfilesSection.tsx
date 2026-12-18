@@ -28,7 +28,7 @@ import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
 import { ProfileDescriptionField, type DraftState } from "./ProfileDescriptionField";
 import { forgetDeletedProfile, profileNamed, useRefusedDrafts } from "./refusedDrafts";
 import { McpToggles } from "../McpToggles";
-import { validateProfileName } from "./profileName";
+import { takenBy, validateProfileName } from "./profileName";
 import { isImeComposing } from "../../lib/ime";
 import { settingsPage, type TabId } from "../settings/settingsRoutes";
 
@@ -209,7 +209,25 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     });
   };
 
-  const reload = async () => setProfiles(await fetchProfiles());
+  // An action's list read answered after a newer read was asked for is dropped: it would bring back what the newer
+  // action removed. Its caller gets the list that applies instead, so a selection made from it names a Profile shown.
+  // The first load and its Try again come before any action, so they aren't counted.
+  const newestRead = useRef<Promise<ProfileInfo[]> | null>(null);
+  const readProfiles = async () => {
+    const read: Promise<ProfileInfo[]> = fetchProfiles().then((list) => {
+      if (newestRead.current === read) setProfiles(list);
+      return list;
+    });
+    newestRead.current = read;
+    let applied = read;
+    let list = await applied;
+    while (newestRead.current !== null && newestRead.current !== applied) {
+      applied = newestRead.current;
+      list = await applied;
+    }
+    return list;
+  };
+  const reload = async () => void (await readProfiles());
 
   // Try again after a failed first load selects as the first load does: the Profile a reload reopens, else the default.
   const showLoaded = (list: ProfileInfo[]) => {
@@ -271,6 +289,8 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     setError(null);
   };
 
+  // One Create or rename at a time: while one is out, its submit, New Profile and Rename wait, so no second form opens.
+  const [naming, setNaming] = useState<NameInput["mode"] | null>(null);
   const closeInput = () => {
     setNameInput(null);
     setError(null);
@@ -283,21 +303,39 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     if (trimmed === from) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
-    await once(from !== null ? `rename:${from}` : `create:${trimmed}`, () =>
-      leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
-        if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
-          return setError(from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`);
-        }
-        profileNamed(trimmed);
-        if (from !== null) await onRenamed();
-        closeInput();
-        await reload();
-        selectAfter(here, from, trimmed);
-        if (!here()) return;
-        if (from === null) openDetail(trimmed);
-        else if (named) openDetail(trimmed, true);
-      }),
+    const taken = takenBy(
+      trimmed,
+      (profiles ?? []).map((p) => p.name),
+      from,
     );
+    if (taken) return setError(`A Profile named ${taken} already exists`);
+    await once("name", async () => {
+      setNaming(nameInput.mode);
+      setError(null);
+      try {
+        await leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
+          const write = await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed));
+          if (!write.ok) {
+            const why = write.message
+              ? `: ${write.message}`
+              : write.status
+                ? ` (${write.status})`
+                : ": the Daemon didn't answer";
+            return setError(`${from !== null ? `Couldn't rename ${from}` : `Couldn't create ${trimmed}`}${why}.`);
+          }
+          profileNamed(trimmed);
+          if (from !== null) await onRenamed();
+          closeInput();
+          await reload();
+          selectAfter(here, from, trimmed);
+          if (!here()) return;
+          if (from === null) openDetail(trimmed);
+          else if (named) openDetail(trimmed, true);
+        });
+      } finally {
+        setNaming(null);
+      }
+    });
   };
 
   // The description belongs to the Profile going away, so its outcome doesn't stop the delete.
@@ -311,8 +349,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
         }
         setError(null);
         forgetDeletedProfile(name);
-        const list = await fetchProfiles();
-        setProfiles(list);
+        const list = await readProfiles();
         selectAfter(here, name, list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
         // The history entry names the deleted Profile at any width, so step back to the list as a phone's Back would.
         if (named && here()) navigate(-1);
@@ -355,8 +392,22 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
           }}
           className={`${INPUT} flex-1 min-w-40 !w-auto`}
         />
-        <button type="button" onClick={() => void submitName()} className={BUTTON_PRIMARY}>
-          {submitLabel}
+        <button
+          type="button"
+          onClick={() => void submitName()}
+          disabled={naming !== null}
+          aria-busy={naming !== null}
+          className={BUTTON_PRIMARY}
+        >
+          {/* Both labels share one grid cell, so the button keeps the width of the longer. */}
+          <span className="grid">
+            <span className="invisible col-start-1 row-start-1" aria-hidden="true">
+              {naming === "rename" ? "Renaming…" : "Creating…"}
+            </span>
+            <span className="col-start-1 row-start-1">
+              {naming === "create" ? "Creating…" : naming === "rename" ? "Renaming…" : submitLabel}
+            </span>
+          </span>
         </button>
         <button type="button" onClick={closeInput} className={BUTTON_GHOST}>
           Cancel
@@ -372,6 +423,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
       <button
         type="button"
         onClick={() => openInput({ mode: "create", value: "" })}
+        disabled={naming !== null}
         className={`${BUTTON_SECONDARY} self-start`}
       >
         {PLUS_ICON}
@@ -416,6 +468,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
       type="button"
       aria-label={`Rename ${selectedInfo.name}`}
       onClick={() => openInput({ mode: "rename", value: selectedInfo.name, profile: selectedInfo.name })}
+      disabled={naming !== null}
       className={BUTTON_GHOST_SM}
     >
       <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" aria-hidden="true">

@@ -211,7 +211,7 @@ pub struct PluginConfig {
     pub dismissed_update: Option<String>,
 
     /// Installed with `--dev` from a local directory: may claim a reserved
-    /// namespace, is never featured, and is refused under remote exposure.
+    /// namespace, is never featured, and stays inactive under remote exposure.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dev: bool,
 }
@@ -713,6 +713,19 @@ pub struct AcpConfig {
         web = "local_only:names accounts whose config directories hold credentials"
     )]
     pub rate_limit_failover_accounts: Vec<String>,
+    /// With failover on, treat `rate_limit_failover_accounts` as a preference order: a session
+    /// on one of them is created, started, restarted and woken by a prompt on the first account
+    /// that is not limited, unless the user pinned it by naming one account. Choosing the plain
+    /// agent frees it again. Order the pool from the smallest plan to the largest so the largest
+    /// stays the fallback.
+    #[serde(default)]
+    #[setting(
+        label = "Prefer the first free failover account",
+        widget = "toggle",
+        summary = "Start, restart and wake Sessions on the first failover account that is not limited, unless you named one account for them.",
+        web = "local_only:moves sessions between configured accounts"
+    )]
+    pub rate_limit_prefer_first_account: bool,
     /// Allow the web dashboard's "Update & restart" control to run the
     /// agent's `npm install -g <pkg>` on the host and respawn the worker.
     /// Off by default: the daemon executing a global package install is a
@@ -731,6 +744,20 @@ pub struct AcpConfig {
         summary = "Install or update an Agent with npm on this computer, as the Daemon's user."
     )]
     pub allow_agent_install: bool,
+
+    /// Install or refresh aoe's pinned copy of an ACP adapter (with Node, when
+    /// none fits) the first time a Session needs it. Off for an offline or
+    /// air-gapped host, where `aoe acp doctor --fix` installs it instead.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Install Agent adapters automatically",
+        widget = "toggle",
+        web = "local_only:downloads and runs npm on the host as the daemon user",
+        global_only,
+        advanced,
+        summary = "Set up the adapter an Agent needs the first time a Session starts it."
+    )]
+    pub auto_install_adapters: bool,
 
     /// Per-agent structured-view startup defaults, keyed by agent name
     /// (`{"<agent>": {"model": "...", "effort": "...", "mode": "...",
@@ -795,7 +822,9 @@ impl Default for AcpConfig {
             rate_limit_auto_resume: false,
             rate_limit_failover: false,
             rate_limit_failover_accounts: Vec::new(),
+            rate_limit_prefer_first_account: false,
             allow_agent_install: false,
+            auto_install_adapters: true,
             acp_defaults: HashMap::new(),
         }
     }
@@ -2471,7 +2500,7 @@ impl SessionConfig {
             return resolved;
         }
         crate::agents::get_agent(tool)
-            .map(|agent| agent.resolved_binary().to_string())
+            .map(|agent| agent.binary.to_string())
             .unwrap_or_default()
     }
 
@@ -2743,6 +2772,41 @@ pub struct WebConfig {
     )]
     pub notify_wait_for_response_secs: u64,
 
+    /// Show the command or path being approved, and the question and answer text, with an
+    /// approval or question notification.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Show request details in notifications",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Show the command or path and the question text on the lock screen. Off leaves only the tool or session name."
+    )]
+    pub notify_show_request_details: bool,
+
+    /// Offer Allow once, Deny and answer buttons on approval and question notifications.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Answer from the notification",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Show Allow once, Deny and answer buttons on the notification. Off means tapping it opens the session."
+    )]
+    pub notify_inline_actions: bool,
+
+    /// Ids of plugins that may not send push notifications to the user's devices. Their messages
+    /// in AoE itself still show.
+    #[serde(default)]
+    #[setting(
+        label = "Notifications from plugins",
+        widget = "custom:plugin-notifications",
+        validate = "string_set",
+        global_only,
+        summary = "Turn a plugin off to silence it on your devices. Its messages in the dashboard still show."
+    )]
+    pub notify_muted_plugins: Vec<String>,
+
     /// Show the diff pane when a Session opens whose pane layout the user has
     /// not changed in this browser.
     #[serde(default)]
@@ -2813,6 +2877,9 @@ impl Default for WebConfig {
             notify_on_error: true,
             notify_on_wake_fire: true,
             notify_wait_for_response_secs: default_attention_wait_secs(),
+            notify_show_request_details: true,
+            notify_inline_actions: true,
+            notify_muted_plugins: Vec::new(),
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
@@ -3120,7 +3187,7 @@ pub struct ThemeConfig {
         label = "Theme",
         widget = "custom:theme-name",
         global_only,
-        summary = "Used by the Web dashboard and the terminal app. Applies to every Profile."
+        summary = "Used by the Web dashboard and the terminal app."
     )]
     pub name: String,
     /// Truecolor (24-bit RGB) or palette (xterm-256). Use palette if your
@@ -3129,22 +3196,24 @@ pub struct ThemeConfig {
     #[setting(
         label = "Terminal colors",
         widget = "select",
-        options = "truecolor:truecolor,palette:palette",
+        options = "truecolor:Full color,palette:256 colors",
+        tui_only,
         global_only,
         summary = "Full color works in most terminals. Use 256 colors if yours can't show full color, which can happen in older terminals or over some remote connections."
     )]
     pub color_mode: ColorMode,
     /// Off by default (0). Set a positive value to opt in: a freshly-stopped
     /// Idle session keeps a fresh-idle tint and an animated breathe icon for
-    /// this many minutes before snapping back to the static look, and is
-    /// treated as actionable by the `w` keybind. The time-since-stop column
-    /// is the separate "Show Session age" setting.
+    /// this many minutes before snapping back to the static look. The
+    /// time-since-stop column is the separate "Show Session age" setting.
     #[serde(default = "default_idle_decay_minutes")]
     #[setting(
         label = "Highlight Sessions that just finished",
         widget = "number",
         min = 0,
-        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time, and w jumps to them."
+        tui_only,
+        web_tab = "layout",
+        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time."
     )]
     pub idle_decay_minutes: u64,
 }

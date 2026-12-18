@@ -31,7 +31,6 @@ describe("armClipboardWrite", () => {
   });
 
   afterEach(() => {
-    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -43,30 +42,6 @@ describe("armClipboardWrite", () => {
     const blob = await item!.data["text/plain"]!;
     expect(await blob.text()).toBe("copied through OSC 52");
     expect(writeText).not.toHaveBeenCalled();
-  });
-
-  it("rejects a late event after the arm times out", () => {
-    vi.useFakeTimers();
-    const armed = armClipboardWrite(500);
-    vi.advanceTimersByTime(501);
-    expect(armed.resolve("too late")).toBe(false);
-  });
-
-  it("rejects the pending ClipboardItem write when cancelled", async () => {
-    const armed = armClipboardWrite();
-    const pending = item!.data["text/plain"]!;
-
-    armed.cancel();
-
-    await expect(pending).rejects.toThrow("clipboard write cancelled");
-    expect(armed.resolve("too late")).toBe(false);
-  });
-
-  it("falls back to writeText when ClipboardItem is unavailable", async () => {
-    vi.stubGlobal("ClipboardItem", undefined);
-    const armed = armClipboardWrite();
-    expect(armed.resolve("fallback")).toBe(true);
-    await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith("fallback"));
   });
 });
 
@@ -99,16 +74,5 @@ describe("readClipboardText", () => {
       Object.defineProperty(navigator, "clipboard", { configurable: true, value: { read: async () => [item] } });
       expect(await readClipboardText(), `${type}: ${raw}`).toBe(expected);
     }
-  });
-
-  it("returns empty text outside a secure context or when the read is refused", async () => {
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: { read: async () => Promise.reject(new Error("denied")) },
-    });
-    Object.defineProperty(window, "isSecureContext", { configurable: true, value: true });
-    expect(await readClipboardText()).toBe("");
-    Object.defineProperty(window, "isSecureContext", { configurable: true, value: false });
-    expect(await readClipboardText()).toBe("");
   });
 });

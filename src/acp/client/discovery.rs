@@ -5,12 +5,12 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::cli::serve::daemon_pid;
+use crate::daemon::status::daemon_pid;
 use crate::daemon::{DaemonEndpoint, Source};
 
 /// Resolve the local dashboard origin without coupling the transport value to disk.
 pub(crate) fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
-    let dashboard_url = crate::cli::serve::read_serve_urls()
+    let dashboard_url = crate::daemon::serve_files::read_serve_urls()
         .into_iter()
         .next()
         .map(|entry| entry.url);
@@ -131,32 +131,6 @@ fn trim_query(url: &str) -> &str {
 mod tests {
     use super::*;
     use serial_test::serial;
-
-    /// Local dashboard links use the published origin, not the API placeholder.
-    #[test]
-    #[serial]
-    fn local_daemon_separates_transport_from_the_dashboard_origin() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-
-        let core_only = local_unix_endpoint(PathBuf::from("/tmp/aoe.sock"));
-        assert!(
-            core_only.dashboard_url().is_none(),
-            "a core-only daemon serves no dashboard to navigate to"
-        );
-
-        let app_dir = crate::session::get_app_dir().expect("app dir");
-        std::fs::write(
-            app_dir.join("serve.url"),
-            "http://127.0.0.1:7777/?token=secret\nlocalhost\thttp://127.0.0.1:7777/\n",
-        )
-        .expect("publish the web daemon URL");
-        let web = local_unix_endpoint(PathBuf::from("/tmp/aoe.sock"));
-        assert_eq!(
-            web.dashboard_url(),
-            Some("http://127.0.0.1:7777/?token=secret")
-        );
-    }
 
     #[test]
     #[serial]

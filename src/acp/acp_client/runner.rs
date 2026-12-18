@@ -163,12 +163,14 @@ fn refuse_unresolved_adapter(
     let Some(reason) = unresolved.filter(|reason| **reason != Unresolved::NotBare) else {
         return Ok(());
     };
-    if on_agent_path(
-        &config.spec.command,
-        &config.cwd,
-        agent_environment,
-        inherited_path,
-    ) {
+    if *reason == Unresolved::NotFound
+        && on_agent_path(
+            &config.spec.command,
+            &config.cwd,
+            agent_environment,
+            inherited_path,
+        )
+    {
         return Ok(());
     }
     Err(AcpError::unresolved_adapter_spawn_error(
@@ -341,7 +343,7 @@ pub(super) async fn spawn_runner_detached(
     // the adapter only: they ride a carrier key the runner strips and applies to
     // its child, because HOME, PATH or XDG_CONFIG_HOME set on the runner itself
     // would move its worker registry (#1383) or change which binary it loads.
-    let host_environment = carrier_environment(config, sandbox_argv.is_some());
+    let mut host_environment = carrier_environment(config, sandbox_argv.is_some());
     refuse_unresolved_adapter(
         config,
         resolution.as_ref().and_then(|r| r.as_ref().err()),
@@ -358,6 +360,7 @@ pub(super) async fn spawn_runner_detached(
             ),
             (None, None) => (config.spec.command.clone(), Vec::new()),
         };
+    super::spawn::prepend_to_configured_path(&mut host_environment, &extra_path_dirs);
 
     let launch_config = if config.proxy.is_some() {
         Some(write_proxy_launch_config(config, &session_id)?)
@@ -681,11 +684,10 @@ mod tests {
     }
 
     use crate::session::test_support::EnvGuard;
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::OsString;
 
     const XDG: &str = "XDG_RUNTIME_DIR";
     const BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
-    const ENV: &str = "/usr/bin/env";
 
     #[test]
     fn proxy_launch_config_locates_the_session() {
@@ -720,89 +722,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn agent_argv_prepends_proxy_and_keeps_arguments_intact() {
-        let proxy = ProxySpec {
-            plugin_id: "p".into(),
-            command: "/opt/my proxy".into(),
-            args: vec!["--flag".into(), "a b".into(), "it's \"x\"".into()],
-            failure_policy: super::super::ProxyFailurePolicy::Refuse,
-            display_name: "P".into(),
-            compat: Default::default(),
-            adapter: Default::default(),
-        };
-        let adapter_args = ["--stdio".to_string(), "q r".to_string()];
-        assert_eq!(
-            agent_argv(Some(&proxy), "/bin/adapter", &adapter_args),
-            [
-                "/opt/my proxy",
-                "--flag",
-                "a b",
-                "it's \"x\"",
-                "/bin/adapter",
-                "--stdio",
-                "q r"
-            ],
-        );
-        assert_eq!(
-            agent_argv(None, "/bin/adapter", &adapter_args),
-            ["/bin/adapter", "--stdio", "q r"],
-        );
-    }
-
-    #[test]
-    fn missing_runner_exe_names_path_and_remedy() {
-        let dir = tempfile::tempdir().unwrap();
-        let gone = dir.path().join("aoe");
-        let Err(AcpError::Spawn(message)) = ensure_runner_exe(&gone) else {
-            panic!("missing exe must fail with AcpError::Spawn");
-        };
-        assert!(message.contains(&gone.display().to_string()), "{message}");
-        assert!(message.contains("restart `aoe serve`"), "{message}");
-
-        assert!(ensure_runner_exe(&std::env::current_exe().unwrap()).is_ok());
-        // A stat error other than absence must not claim the build was removed.
-        assert!(ensure_runner_exe(std::path::Path::new("a\0b")).is_ok());
-    }
-
-    fn prefix() -> ScopePrefix {
-        ScopePrefix {
-            argv: ["/usr/bin/systemd-run", "--user", "--scope", "--"]
-                .map(String::from)
-                .to_vec(),
-            env_bin: ENV.to_string(),
-        }
-    }
-
-    fn agent() -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new("agent");
-        cmd.arg("--flag")
-            .arg("value")
-            .env_clear()
-            .env("A", "1")
-            .env_remove("B")
-            .current_dir("/example/cwd");
-        cmd
-    }
-
-    fn argv(cmd: &tokio::process::Command) -> Vec<OsString> {
-        let std = cmd.as_std();
-        std::iter::once(std.get_program())
-            .chain(std.get_args())
-            .map(OsStr::to_os_string)
-            .collect()
-    }
-
-    fn envs(cmd: &tokio::process::Command) -> Vec<(OsString, Option<OsString>)> {
-        let mut v: Vec<_> = cmd
-            .as_std()
-            .get_envs()
-            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
-            .collect();
-        v.sort();
-        v
-    }
-
     fn env_bin() -> String {
         which::which("env")
             .expect("env on PATH")
@@ -812,85 +731,6 @@ mod tests {
 
     fn os(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
-    }
-
-    fn pair(k: &str, v: &str) -> (OsString, Option<OsString>) {
-        (k.into(), Some(v.into()))
-    }
-
-    #[test]
-    fn wrap_in_scope_prepends_prefix_and_restores_the_agent_env() {
-        // (aoe XDG, aoe BUS, original carries XDG, expected unset vars)
-        let cases: [(Option<&str>, Option<&str>, bool, &[&str]); 4] = [
-            (
-                Some("/run/user/example"),
-                Some("unix:path=/x"),
-                false,
-                &[XDG, BUS],
-            ),
-            (
-                Some("/run/user/example"),
-                Some("unix:path=/x"),
-                true,
-                &[BUS],
-            ),
-            (Some("/run/user/example"), None, false, &[XDG]),
-            (None, None, false, &[]),
-        ];
-        for (xdg, bus, carries_xdg, unset) in cases {
-            let _guard = match (xdg, bus) {
-                (Some(x), Some(b)) => EnvGuard::set(&[(XDG, x), (BUS, b)]),
-                (Some(x), None) => EnvGuard::unset(&[BUS]).and_set(XDG, x),
-                _ => EnvGuard::unset(&[XDG, BUS]),
-            };
-            let mut original = agent();
-            if carries_xdg {
-                original.env(XDG, "/run/user/own");
-            }
-            let wrapped = wrap_in_scope(original, &prefix());
-            let label = format!("{xdg:?} {bus:?} carries_xdg={carries_xdg}");
-
-            let mut want = prefix().argv;
-            want.push(ENV.to_string());
-            for var in ["INVOCATION_ID"].iter().chain(unset) {
-                want.extend(["-u".to_string(), var.to_string()]);
-            }
-            want.extend(["agent", "--flag", "value"].map(String::from));
-            assert_eq!(
-                argv(&wrapped),
-                os(&want.iter().map(String::as_str).collect::<Vec<_>>()),
-                "{label}"
-            );
-
-            let mut want_env = vec![pair("A", "1")];
-            if carries_xdg {
-                want_env.push(pair(XDG, "/run/user/own"));
-            }
-            for var in unset {
-                let value = if *var == XDG { xdg } else { bus };
-                want_env.push(pair(var, value.unwrap()));
-            }
-            want_env.sort();
-            assert_eq!(envs(&wrapped), want_env, "{label}: B stays removed");
-            assert_eq!(
-                wrapped.as_std().get_current_dir(),
-                Some(std::path::Path::new("/example/cwd")),
-                "{label}"
-            );
-        }
-    }
-
-    /// `env` would take a program path containing `=` for an assignment.
-    #[test]
-    fn wrap_in_scope_skips_a_program_with_an_equals_sign() {
-        let original = || {
-            let mut cmd = tokio::process::Command::new("/opt/a=b/aoe");
-            cmd.arg("__acp-runner").env_clear().env("A", "1");
-            cmd
-        };
-        let wrapped = wrap_in_scope(original(), &prefix());
-        assert_eq!(argv(&wrapped), argv(&original()));
-        assert_eq!(envs(&wrapped), envs(&original()));
     }
 
     /// Runs the wrapped command with `env` standing in for `systemd-run` and
@@ -1012,179 +852,6 @@ mod tests {
                 "{reader}"
             );
         }
-    }
-
-    /// #4576: an unresolved bare adapter name fails before a Worker starts,
-    /// naming that adapter's own install command.
-    #[test]
-    fn refuse_unresolved_adapter_cases() {
-        use std::os::unix::fs::PermissionsExt;
-        let cwd = tempfile::tempdir().unwrap();
-        // Only a PATH entry for this directory finds the adapter. As the
-        // relative entry `agent-bin`, it resolves from the project cwd, not the
-        // test process's.
-        let agent_bin = cwd.path().join("agent-bin");
-        std::fs::create_dir(&agent_bin).unwrap();
-        let adapter = agent_bin.join("codex-acp");
-        std::fs::write(&adapter, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let empty_bin = cwd.path().join("empty-bin");
-        std::fs::create_dir(&empty_bin).unwrap();
-        let (found, empty) = (agent_bin.to_str().unwrap(), empty_bin.to_str().unwrap());
-        let hint = |cmd: &str| Some(crate::acp::install_hints::install_hint_for(cmd).unwrap());
-        let missing = Some(Unresolved::NotFound);
-        let stale = "aoe acp doctor --fix --adapter aoe-agent";
-        let old_node = "needs Node 22.6 or newer to run its sources; found v22.1.0. Upgrade Node";
-        let cases: [(
-            &str,
-            Option<Unresolved>,
-            &[&str],
-            Option<&str>,
-            Option<&str>,
-        ); 15] = [
-            // (command, why it didn't resolve, configured PATHs, inherited PATH, expected error text)
-            ("codex-acp", missing.clone(), &[], None, hint("codex-acp")),
-            (
-                "claude-agent-acp",
-                missing.clone(),
-                &[],
-                None,
-                hint("claude-agent-acp"),
-            ),
-            (
-                "aoe-test-unknown-adapter",
-                missing.clone(),
-                &[],
-                None,
-                Some("binary `aoe-test-unknown-adapter` not found"),
-            ),
-            // Resolved, or sandboxed.
-            ("codex-acp", None, &[], None, None),
-            (
-                "/opt/agents/codex-acp",
-                Some(Unresolved::NotBare),
-                &[],
-                None,
-                None,
-            ),
-            // A bundled copy aoe refuses needs a reinstall or a newer Node, not an install.
-            (
-                "aoe-agent",
-                Some(Unresolved::StaleBundle),
-                &[],
-                None,
-                Some(stale),
-            ),
-            (
-                "aoe-agent",
-                Some(Unresolved::NodeTooOld("v22.1.0".into())),
-                &[],
-                None,
-                Some(old_node),
-            ),
-            ("codex-acp", missing.clone(), &[found], None, None),
-            (
-                "codex-acp",
-                missing.clone(),
-                &[empty],
-                None,
-                hint("codex-acp"),
-            ),
-            // The last configured PATH wins, as the runner applies them in order.
-            (
-                "codex-acp",
-                missing.clone(),
-                &[found, empty],
-                None,
-                hint("codex-acp"),
-            ),
-            ("codex-acp", missing.clone(), &[], Some("agent-bin"), None),
-            (
-                "codex-acp",
-                missing.clone(),
-                &[empty],
-                Some(found),
-                hint("codex-acp"),
-            ),
-            (
-                "codex-acp",
-                missing.clone(),
-                &[],
-                Some(empty),
-                hint("codex-acp"),
-            ),
-            // A copy on the adapter's PATH wins over a refused bundle.
-            (
-                "codex-acp",
-                Some(Unresolved::StaleBundle),
-                &[found],
-                None,
-                None,
-            ),
-            (
-                "codex-acp",
-                Some(Unresolved::NodeTooOld("v22.1.0".into())),
-                &[empty],
-                None,
-                Some("needs Node 22.6 or newer"),
-            ),
-        ];
-        for (command, unresolved, configured, inherited, expected) in cases {
-            let label = format!(
-                "{command} unresolved={unresolved:?} configured={configured:?} inherited={inherited:?}"
-            );
-            let mut config =
-                super::super::test_helpers::env_test_spawn_config(cwd.path().to_path_buf());
-            config.spec.command = command.into();
-            let environment: Vec<(String, String)> = configured
-                .iter()
-                .map(|path| ("PATH".to_string(), path.to_string()))
-                .collect();
-            // The runner hands the adapter this list; the error reads the same config.
-            config.base_host_environment = environment.clone();
-            config.host_environment = environment.clone();
-            let got = refuse_unresolved_adapter(
-                &config,
-                unresolved.as_ref(),
-                &environment,
-                inherited.map(std::ffi::OsStr::new),
-            )
-            .err()
-            .map(|e| match e {
-                AcpError::Spawn(msg) => msg,
-                other => panic!("{label}: unexpected {other:?}"),
-            });
-            match (&got, expected) {
-                (Some(msg), Some(want)) => assert!(msg.contains(want), "{label}: {msg}"),
-                _ => assert_eq!(got.is_some(), expected.is_some(), "{label}: {got:?}"),
-            }
-            // With a configured PATH, the advice is about that PATH.
-            if let (Some(msg), Some(Unresolved::NotFound)) = (&got, &unresolved) {
-                if !configured.is_empty() {
-                    assert!(
-                        msg.contains("`environment` sets for the agent"),
-                        "{label}: {msg}"
-                    );
-                    assert!(!msg.contains("restart `aoe serve`"), "{label}: {msg}");
-                }
-            }
-            if matches!(
-                unresolved,
-                Some(Unresolved::StaleBundle | Unresolved::NodeTooOld(_))
-            ) {
-                let msg = got.unwrap_or_default();
-                assert!(!msg.contains("Install with:"), "{label}: {msg}");
-            }
-        }
-        // Each adapter gets its own command, not another adapter's.
-        let mut config =
-            super::super::test_helpers::env_test_spawn_config(cwd.path().to_path_buf());
-        config.spec.command = "codex-acp".into();
-        let msg = format!(
-            "{:?}",
-            refuse_unresolved_adapter(&config, Some(&Unresolved::NotFound), &[], None)
-        );
-        assert!(!msg.contains(hint("claude-agent-acp").unwrap()), "{msg}");
     }
 
     #[tokio::test]

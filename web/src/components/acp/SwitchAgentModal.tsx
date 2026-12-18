@@ -176,8 +176,7 @@ export function SwitchAgentModal({
         <div className="mt-4 text-xs md:text-meta text-text-muted">Loading agents...</div>
       ) : agents.length === 0 ? (
         <div className="mt-4 text-xs md:text-meta text-status-error">
-          No structured view agents are registered. Install one (e.g. `npm i -g @agentclientprotocol/codex-acp@latest`)
-          and try again.
+          No structured view agents are registered. Install an agent CLI such as Codex, then try again.
         </div>
       ) : (
         <>
@@ -230,8 +229,7 @@ export function SwitchAgentModal({
           </ul>
           {!hasAlternatives && (
             <div className="mt-3 text-xs md:text-meta text-status-error">
-              No other structured view agents are registered. Install one (e.g. `npm i -g
-              @agentclientprotocol/codex-acp@latest`) and try again.
+              No other structured view agents are registered. Install an agent CLI such as Codex, then try again.
             </div>
           )}
         </>

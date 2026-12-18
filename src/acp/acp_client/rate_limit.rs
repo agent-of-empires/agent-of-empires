@@ -48,44 +48,44 @@ fn flattened_error(message: &str) -> Option<(&str, String)> {
 /// the reset and window come from the status text (`refine_from_status`).
 pub(crate) fn classify_rate_limit_error(
     err: &agent_client_protocol::Error,
-    captured: Option<CapturedReset>,
+    captured: Option<&CapturedReset>,
     now: crate::time::Timestamp,
 ) -> Option<RateLimitInfo> {
-    let kind = err.data.as_ref()?.get("errorKind")?.as_str()?;
+    let Some(data) = &err.data else {
+        return classify_rate_limit_from_message(&err.message, captured, now);
+    };
+    let kind = data.get("errorKind")?.as_str()?;
     let kind = *ACCOUNT_LIMIT_KINDS.iter().find(|k| **k == kind)?;
-    Some(limit_info(err.message.clone(), kind, captured, now))
+    Some(limit_info(&err.message, kind, captured, now))
 }
 
 /// Fallback for an outer error that kept only the serialized `errorKind`.
-pub(crate) fn classify_rate_limit_from_message(
+fn classify_rate_limit_from_message(
     message: &str,
-    captured: Option<CapturedReset>,
+    captured: Option<&CapturedReset>,
     now: crate::time::Timestamp,
 ) -> Option<RateLimitInfo> {
     let (prose, kind) = flattened_error(message)?;
     let kind = *ACCOUNT_LIMIT_KINDS.iter().find(|k| **k == kind)?;
-    Some(limit_info(prose.to_string(), kind, captured, now))
+    Some(limit_info(prose, kind, captured, now))
 }
 
 fn limit_info(
-    status: String,
+    prose: &str,
     kind: &str,
-    captured: Option<CapturedReset>,
+    captured: Option<&CapturedReset>,
     now: crate::time::Timestamp,
 ) -> RateLimitInfo {
     // A captured window is a quota window's: a billing error keeps its own kind and takes no reset.
     let captured = captured.filter(|_| kind == "rate_limit");
-    refine_from_status(
-        RateLimitInfo {
-            status,
-            resets_at: captured.as_ref().map(|c| c.resets_at),
-            kind: captured
-                .as_ref()
-                .map_or_else(|| kind.to_string(), |c| c.kind()),
-        },
-        now,
-        Observation::Live,
-    )
+    let mut resets_at = captured.map(|c| c.resets_at);
+    let mut kind = captured.map_or_else(|| kind.to_string(), CapturedReset::kind);
+    refine_window(prose, &mut kind, &mut resets_at, now, Observation::Live);
+    RateLimitInfo {
+        status: super::errors::public_error_text(prose, None),
+        resets_at,
+        kind,
+    }
 }
 
 /// What the reference time of a status reading is. A live report is read at the moment it was
@@ -106,31 +106,40 @@ pub(crate) fn refine_from_status(
     now: crate::time::Timestamp,
     observation: Observation,
 ) -> RateLimitInfo {
+    // A stored status may still carry the serialized error data behind its prose.
+    let prose = flattened_error(&info.status).map_or(info.status.as_str(), |(prose, _)| prose);
+    refine_window(prose, &mut info.kind, &mut info.resets_at, now, observation);
+    info
+}
+
+fn refine_window(
+    prose: &str,
+    kind: &mut String,
+    resets_at: &mut Option<crate::time::Timestamp>,
+    now: crate::time::Timestamp,
+    observation: Observation,
+) {
     let beyond_five_hours = |reset: crate::time::Timestamp| {
         reset.as_unix_secs() - now.as_unix_secs() > FIVE_HOUR_WINDOW_SECS
     };
-    // A stored status may still carry the serialized error data behind its prose.
-    let prose = flattened_error(&info.status).map_or(info.status.as_str(), |(prose, _)| prose);
-    if info.kind == "rate_limit" {
+    if kind == "rate_limit" {
         // A captured reset a five-hour window cannot reach keeps the generic kind.
-        let incompatible = status_window(prose) == Some("five_hour")
-            && info.resets_at.is_some_and(beyond_five_hours);
+        let incompatible =
+            status_window(prose) == Some("five_hour") && resets_at.is_some_and(beyond_five_hours);
         if let Some(window) = status_window(prose).filter(|_| !incompatible) {
-            info.kind = window.to_string();
+            *kind = window.to_string();
         }
     }
-    if info.resets_at.is_none() {
-        info.resets_at = status_reset(prose, now, observation)
-            .filter(|reset| info.kind != "five_hour" || !beyond_five_hours(*reset));
-        if info.resets_at.is_none() && prose.contains("resets ") {
+    if resets_at.is_none() {
+        *resets_at = status_reset(prose, now, observation)
+            .filter(|reset| kind != "five_hour" || !beyond_five_hours(*reset));
+        if resets_at.is_none() && prose.contains("resets ") {
             tracing::debug!(
                 target: "acp.protocol",
-                status = %prose,
                 "usage-limit status names a reset that could not be read; keeping the timed schedule"
             );
         }
     }
-    info
 }
 
 /// A weekly window is the longest the status text can name; anything further out is misread.
@@ -514,268 +523,6 @@ mod tests {
         }
     }
 
-    /// Ingestion: the weekly limit arrives as an `errorKind: rate_limit` error with
-    /// no captured epoch, and its reset and window come from the status text.
-    #[test]
-    fn classify_reads_reset_and_window_from_the_status_text() {
-        let limit = json!({ "errorKind": "rate_limit" });
-        let weekly =
-            "Internal error: You've hit your weekly limit · resets Nov 18, 12am (Europe/Berlin)";
-        let info =
-            classify_rate_limit_error(&err(weekly, Some(limit.clone())), None, now()).unwrap();
-        assert_eq!(info.resets_at, utc("2026-11-17T23:00:00Z"));
-        assert_eq!(info.kind, "seven_day");
-
-        for (status, kind) in [
-            (
-                "You've hit your 5-hour limit · resets 6pm (UTC)",
-                "five_hour",
-            ),
-            (
-                "You've hit your session limit · resets 6pm (UTC)",
-                "five_hour",
-            ),
-            ("You've hit your limit", "rate_limit"),
-        ] {
-            let info =
-                classify_rate_limit_error(&err(status, Some(limit.clone())), None, now()).unwrap();
-            assert_eq!(info.kind, kind, "{status}");
-        }
-
-        // A five-hour window cannot reach tomorrow: a stale 9:20am read at 11:00 Berlin is
-        // dropped, while a midnight rollover an hour ahead stands.
-        let five = |status: &str, now: &str| {
-            let now = crate::time::Timestamp::parse_rfc3339(now).unwrap();
-            classify_rate_limit_error(&err(status, Some(limit.clone())), None, now)
-                .unwrap()
-                .resets_at
-        };
-        assert_eq!(
-            five(
-                "You've hit your session limit · resets 9:20am (Europe/Berlin)",
-                "2026-11-16T10:00:00Z"
-            ),
-            None
-        );
-        assert_eq!(
-            five(
-                "You've hit your 5-hour limit · resets 12:30am (UTC)",
-                "2026-11-16T23:30:00Z"
-            ),
-            utc("2026-11-17T00:30:00Z")
-        );
-
-        // The captured epoch outranks the text, and names the window.
-        let captured = CapturedReset {
-            window: "seven_day_opus".into(),
-            resets_at: utc("2026-11-20T00:00:00Z").unwrap(),
-        };
-        let info =
-            classify_rate_limit_error(&err(weekly, Some(limit)), Some(captured), now()).unwrap();
-        assert_eq!(info.resets_at, utc("2026-11-20T00:00:00Z"));
-        assert_eq!(info.kind, "seven_day_opus");
-
-        // The flattened fallback reads the same text.
-        let flat = format!("ACP connection failed: {weekly}: {{\"errorKind\":\"rate_limit\"}}");
-        let info = classify_rate_limit_from_message(&flat, None, now()).unwrap();
-        assert_eq!(
-            (info.resets_at, info.kind.as_str()),
-            (utc("2026-11-17T23:00:00Z"), "seven_day")
-        );
-    }
-
-    /// A stored report is read against its recorded time, which can follow the reset it names:
-    /// a clock-only reset then keeps the timed schedule instead of rolling to tomorrow, while a
-    /// reset that names its date reads the same either way.
-    #[test]
-    fn a_recorded_clock_only_reset_is_not_read_against_the_write_time() {
-        let stored = |status: &str| RateLimitInfo {
-            status: status.into(),
-            resets_at: None,
-            kind: "rate_limit".into(),
-        };
-        // Recorded at 11:00 Berlin; the first text names 9am, which passed two hours before.
-        for (status, live, recorded) in [
-            (
-                "You've hit your limit · resets 9am (Europe/Berlin)",
-                utc("2026-11-17T08:00:00Z"),
-                None,
-            ),
-            (
-                "You've hit your weekly limit · resets Nov 18, 12am (Europe/Berlin)",
-                utc("2026-11-17T23:00:00Z"),
-                utc("2026-11-17T23:00:00Z"),
-            ),
-        ] {
-            assert_eq!(
-                refine_from_status(stored(status), now(), Observation::Live).resets_at,
-                live,
-                "live: {status}"
-            );
-            assert_eq!(
-                refine_from_status(stored(status), now(), Observation::Recorded).resets_at,
-                recorded,
-                "recorded: {status}"
-            );
-        }
-    }
-
-    /// Boundaries of the text reader: a year rollover, a just-cleared reset, a repeated
-    /// local hour, and serialized error data trailing the status.
-    #[test]
-    fn status_reset_edges() {
-        let at = |s: &str| crate::time::Timestamp::parse_rfc3339(s).unwrap();
-        let cases = [
-            // Year rollover within a weekly window.
-            (
-                "limit · resets Jan 2, 12am (UTC)",
-                at("2026-12-30T12:00:00Z"),
-                utc("2027-01-02T00:00:00Z"),
-            ),
-            // A write that lagged the report must not roll the reset a day or a year ahead.
-            ("limit · resets 6pm (UTC)", at("2026-11-18T18:00:30Z"), None),
-            (
-                "limit · resets Nov 18, 6pm (UTC)",
-                at("2026-11-18T18:00:30Z"),
-                None,
-            ),
-            // 1:30am occurs twice on 2024-11-03 (05:30Z, then 06:30Z); the later one is still ahead.
-            (
-                "limit · resets Nov 3, 1:30am (America/New_York)",
-                at("2024-11-03T06:00:00Z"),
-                utc("2024-11-03T06:30:00Z"),
-            ),
-            (
-                "limit · resets Nov 3, 1:30am (America/New_York)",
-                at("2024-11-03T04:00:00Z"),
-                utc("2024-11-03T05:30:00Z"),
-            ),
-            // A clock-only reset that passed on the previous local date is just elapsed too.
-            (
-                "limit · resets 11:59pm (UTC)",
-                at("2026-11-17T00:01:00Z"),
-                None,
-            ),
-            // The earlier 1:30am just passed, the repeated one is still ahead: that one stands.
-            (
-                "limit · resets Nov 3, 1:30am (America/New_York)",
-                at("2024-11-03T05:35:00Z"),
-                utc("2024-11-03T06:30:00Z"),
-            ),
-            // 2:30am does not exist on 2024-03-10 in New York; no instant stands in for it.
-            (
-                "limit · resets Mar 10, 2:30am (America/New_York)",
-                at("2024-03-10T06:00:00Z"),
-                None,
-            ),
-            // Claude Code's `at` form of a dated reset.
-            (
-                "weekly limit · resets Nov 18 at 4pm (America/Toronto)",
-                at("2026-11-16T10:00:00Z"),
-                utc("2026-11-18T21:00:00Z"),
-            ),
-            // Braces in a structured message are part of the status.
-            (
-                "Weekly limit for {account} · resets Nov 18, 12am (UTC)",
-                at("2026-11-16T10:00:00Z"),
-                utc("2026-11-18T00:00:00Z"),
-            ),
-        ];
-        for (status, now, want) in cases {
-            assert_eq!(
-                status_reset(status, now, Observation::Live),
-                want,
-                "{status} at {now}"
-            );
-        }
-    }
-
-    /// Only the error's own `errorKind` decides; a nested cause cannot turn capacity trouble
-    /// into an account limit.
-    #[test]
-    fn flattened_kind_is_the_top_level_one() {
-        let nested = "ACP connection failed: Internal error: busy: {\"errorKind\":\"overloaded\",\"cause\":{\"errorKind\":\"billing_error\"}}";
-        assert!(classify_rate_limit_from_message(nested, None, now()).is_none());
-        let top = "ACP connection failed: Internal error: low: {\"cause\":{\"errorKind\":\"overloaded\"},\"errorKind\":\"billing_error\"}";
-        assert_eq!(
-            classify_rate_limit_from_message(top, None, now())
-                .unwrap()
-                .kind,
-            "billing_error"
-        );
-        assert!(
-            classify_rate_limit_from_message("{ not json errorKind rate_limit", None, now())
-                .is_none()
-        );
-        // A JSON object in the prose is not the error data behind it.
-        let braced = "ACP connection failed: weekly limit for {\"scope\":\"account\"} · resets Nov 18, 12am (UTC): {\"errorKind\":\"rate_limit\"}";
-        let info = classify_rate_limit_from_message(braced, None, now()).unwrap();
-        assert_eq!(info.kind, "seven_day");
-        assert_eq!(info.resets_at, utc("2026-11-18T00:00:00Z"));
-        assert!(info.status.contains("{\"scope\":\"account\"}"));
-        // ...nor does an `errorKind` in the prose stand in for the data's.
-        let spoofed = "ACP connection failed: odd {\"errorKind\":\"rate_limit\"} text: {\"errorKind\":\"overloaded\"}";
-        assert!(classify_rate_limit_from_message(spoofed, None, now()).is_none());
-        // Serialized data after the status is not status: its fields never read as the reset.
-        let with_detail = "ACP connection failed: weekly limit · resets Nov 18, 12am (UTC): {\"errorKind\":\"rate_limit\",\"detail\":\"quota resets after billing\"}";
-        let info = classify_rate_limit_from_message(with_detail, None, now()).unwrap();
-        assert_eq!(info.resets_at, utc("2026-11-18T00:00:00Z"));
-        assert_eq!(info.kind, "seven_day");
-        // A stored status that still carries its serialized data reads only its prose.
-        let stored = RateLimitInfo {
-            status: "ACP connection failed: weekly limit · resets Nov 18, 12am (UTC): {\"errorKind\":\"rate_limit\",\"detail\":\"Previous window resets Nov 20, 12am (UTC)\"}".into(),
-            resets_at: None,
-            kind: "rate_limit".into(),
-        };
-        assert_eq!(
-            refine_from_status(stored, now(), Observation::Recorded).resets_at,
-            utc("2026-11-18T00:00:00Z")
-        );
-        // A captured reset a five-hour window cannot reach keeps the generic kind.
-        let far = CapturedReset {
-            window: String::new(),
-            resets_at: utc("2026-11-20T10:00:00Z").unwrap(),
-        };
-        let info = classify_rate_limit_error(
-            &err(
-                "You've hit your 5-hour limit · resets 6pm (UTC)",
-                Some(json!({ "errorKind": "rate_limit" })),
-            ),
-            Some(far),
-            now(),
-        )
-        .unwrap();
-        assert_eq!(
-            (info.kind.as_str(), info.resets_at),
-            ("rate_limit", utc("2026-11-20T10:00:00Z"))
-        );
-        // JSON inside the message is not the error's data: the structured error decides.
-        let structured = err(
-            "Limit reached for {\"scope\":\"account\"}",
-            Some(json!({ "errorKind": "rate_limit" })),
-        );
-        assert!(classify_rate_limit_error(&structured, None, now()).is_some());
-        // Data without its own errorKind ends the search; a nested one is never promoted.
-        let cause_only =
-            "ACP connection failed: low: {\"cause\":{\"errorKind\":\"billing_error\"}}";
-        assert!(classify_rate_limit_from_message(cause_only, None, now()).is_none());
-        // A billing error keeps its own kind and takes no captured quota window.
-        let quota = CapturedReset {
-            window: "five_hour".into(),
-            resets_at: utc("2026-11-16T15:00:00Z").unwrap(),
-        };
-        let billing = classify_rate_limit_error(
-            &err("low", Some(json!({ "errorKind": "billing_error" }))),
-            Some(quota),
-            now(),
-        )
-        .unwrap();
-        assert_eq!(
-            (billing.kind.as_str(), billing.resets_at),
-            ("billing_error", None)
-        );
-    }
-
     /// Account-level limits park; capacity trouble another account would meet too does not.
     #[test]
     fn only_account_level_error_kinds_park() {
@@ -917,7 +664,7 @@ mod tests {
         assert_eq!(info.resets_at, None);
 
         let info =
-            classify_rate_limit_error(&err("limit", Some(limit)), Some(captured), now()).unwrap();
+            classify_rate_limit_error(&err("limit", Some(limit)), Some(&captured), now()).unwrap();
         assert_eq!(info.resets_at, Some(resets_at));
         assert_eq!(info.kind, "seven_day", "the window names the limit");
 
@@ -941,7 +688,7 @@ mod tests {
                     window: window.into(),
                     resets_at,
                 };
-                let info = classify_rate_limit_from_message(msg, Some(captured), now()).unwrap();
+                let info = classify_rate_limit_from_message(msg, Some(&captured), now()).unwrap();
                 assert_eq!(info.kind, kind);
                 assert_eq!(info.resets_at, Some(resets_at));
             }

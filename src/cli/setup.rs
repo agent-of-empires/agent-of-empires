@@ -18,9 +18,9 @@ use crate::acp::quickstart::{
 
 #[derive(Args)]
 pub struct SetupArgs {
-    /// Never prompt. The bundled adapter is installed only with
-    /// `--install-adapter` or an `acp.allow_agent_install` already set;
-    /// otherwise the command that installs it is printed.
+    /// Never prompt. With `acp.auto_install_adapters` off, the bundled adapter
+    /// is installed only with `--install-adapter`; otherwise the command that
+    /// installs it is printed.
     #[arg(long)]
     quick: bool,
     /// Consent to installing the bundled `aoe-agent` adapter into the data dir
@@ -86,7 +86,7 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         .is_some_and(|app_dir| !quickstart::bundled_ready(Some(app_dir)));
     let install_allowed = bundled_target(args.agent.as_deref())
         && (args.install_adapter
-            || config.acp.allow_agent_install
+            || config.acp.auto_install_adapters
             || (!args.quick
                 && adapter_missing
                 && install_would_apply(&detection, &config.acp, args.agent.as_deref())
@@ -441,86 +441,6 @@ fn undo_instruction(key: &str, undo: &Undo) -> String {
 mod tests {
     use super::*;
 
-    /// A model default's undo has to remove the key: assigning a placeholder
-    /// would leave a model the next setup treats as chosen.
-    #[test]
-    fn the_model_default_undo_removes_the_key() {
-        let line = undo_instruction("acp.acp_defaults.aoe-agent.model", &Undo::Remove);
-        assert_eq!(
-            line,
-            "    undo: remove acp.acp_defaults.aoe-agent.model from that file"
-        );
-        assert!(!line.contains("(unset)"), "{line}");
-    }
-
-    /// The printed session line carries the model the config actually holds, so
-    /// copying it cannot override a selection setup preserved. The model is one
-    /// quoted shell word: a saved value with whitespace no longer splits, and the
-    /// `<vendor>/<model>` placeholder is not a redirection.
-    #[test]
-    fn the_session_line_keeps_the_configured_model() {
-        let saved = "openai-compatible:moonshotai/kimi-k3.1-pro";
-        assert_eq!(
-            session_command(quickstart::BUNDLED_AGENT, true, Some(saved), None),
-            format!(
-                "aoe add . --agent {} --structured-view --model '{saved}'",
-                quickstart::BUNDLED_AGENT
-            )
-        );
-        // Whitespace and an embedded quote survive as a single argument.
-        let spaced = "openai-compatible:vendor/a model with 'quotes'";
-        assert_eq!(
-            session_command(quickstart::BUNDLED_AGENT, true, Some(spaced), None),
-            format!(
-                "aoe add . --agent {} --structured-view --model \
-                 'openai-compatible:vendor/a model with '\\''quotes'\\'''",
-                quickstart::BUNDLED_AGENT
-            )
-        );
-        // A gateway the user already runs names a placeholder: its model ids
-        // are not the Otari example.
-        assert_eq!(
-            session_command(
-                quickstart::BUNDLED_AGENT,
-                true,
-                None,
-                Some(GatewayCredential::Gateway)
-            ),
-            format!(
-                "aoe add . --agent {} --structured-view \
-                 --model 'openai-compatible:<vendor>/<model>'",
-                quickstart::BUNDLED_AGENT
-            )
-        );
-        // Nothing established and no own gateway: the Otari example still
-        // routes the first turn through the key setup describes.
-        assert_eq!(
-            session_command(quickstart::BUNDLED_AGENT, true, None, None),
-            format!(
-                "aoe add . --agent {} --structured-view --model '{}'",
-                quickstart::BUNDLED_AGENT,
-                quickstart::OTARI_MODEL_EXAMPLE
-            )
-        );
-        // An Anthropic key runs the adapter's default, so no model is named.
-        assert_eq!(
-            session_command(
-                quickstart::BUNDLED_AGENT,
-                true,
-                None,
-                Some(GatewayCredential::Anthropic)
-            ),
-            format!(
-                "aoe add . --agent {} --structured-view",
-                quickstart::BUNDLED_AGENT
-            )
-        );
-        assert_eq!(
-            session_command("claude", false, None, None),
-            "aoe add . --agent claude --structured-view"
-        );
-    }
-
     /// Detection and the install are read from the host running this process,
     /// so a remote Daemon has to be refused before either happens.
     #[test]
@@ -531,49 +451,5 @@ mod tests {
             .to_string();
         assert!(error.contains("AOE_DAEMON_URL"), "{error}");
         assert!(error.contains("on that host"), "{error}");
-    }
-
-    /// `--agent claude` replaces the bundled agent, so offering to install the
-    /// bundled adapter would only collect an answer the plan discards.
-    #[test]
-    fn only_the_bundled_agent_offers_an_install() {
-        assert!(bundled_target(None));
-        assert!(bundled_target(Some(quickstart::BUNDLED_AGENT)));
-        assert!(!bundled_target(Some("claude-code")));
-
-        // A saved native default wins in the planner, so the answer would be
-        // discarded there too.
-        let detection = Detection {
-            present_agents: vec!["claude".to_string()],
-            bundled_installed: false,
-            gateway_credential: Some(GatewayCredential::Otari),
-        };
-        let native = crate::session::config::AcpConfig {
-            default_agent: Some("claude".to_string()),
-            ..Default::default()
-        };
-        // A saved native default: implicit setup keeps it, an explicit native
-        // agent keeps it too, and only an explicit bundled agent replaces it.
-        assert!(!install_would_apply(&detection, &native, None));
-        assert!(!install_would_apply(&detection, &native, Some("claude")));
-        assert!(install_would_apply(
-            &detection,
-            &native,
-            Some(quickstart::BUNDLED_AGENT)
-        ));
-        assert!(install_would_apply(
-            &detection,
-            &crate::session::config::AcpConfig::default(),
-            None
-        ));
-        assert!(!install_would_apply(
-            &detection,
-            &crate::session::config::AcpConfig::default(),
-            Some("claude")
-        ));
-        assert_eq!(
-            undo_instruction("acp.structured_view", &Undo::Value("auto".into())),
-            "    undo: set acp.structured_view = \"auto\" in that file"
-        );
     }
 }

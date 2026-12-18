@@ -206,13 +206,27 @@ fn names_one_target(args: &serde_json::Map<String, serde_json::Value>, keys: &[&
         named += 1;
         let names_it = keys.contains(&key.as_str())
             && value.as_str().is_some_and(|target| {
-                !target.trim().is_empty() && !target.chars().any(char::is_control)
+                !target.trim().is_empty() && !target.chars().any(hides_display)
             });
         if !names_it {
             return false;
         }
     }
     named == 1
+}
+
+/// Characters a lock screen can draw differently from the text that runs: control
+/// characters, bidi controls and zero-width marks.
+pub fn hides_display(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 /// Raw path or first command line for the home approval projection.
@@ -238,6 +252,10 @@ mod tests {
             ("read", r#"{"path":"/safe","file_path":"/secret"}"#, false),
             ("read", r#"{"path":"  "}"#, false),
             ("read", r#"{"path":"/tmp/a\u007fb"}"#, false),
+            // Bidi and zero-width characters can display differently from what runs.
+            ("read", r#"{"path":"/tmp/a\u202eb"}"#, false),
+            ("read", r#"{"path":"/tmp/a\u2066b"}"#, false),
+            ("read", r#"{"path":"/tmp/a\u200bb"}"#, false),
             ("execute", r#"{"command":"ls"}"#, true),
             // Claude's Bash calls carry a description for the reader; it runs nothing.
             (

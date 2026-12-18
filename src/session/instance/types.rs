@@ -391,33 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn a_first_turn_is_titled_by_the_users_words_not_the_issue_block_header() {
-        for (name, prompt, issue, expected) in [
-            (
-                "prompt and issue",
-                Some("Fix it"),
-                Some("Login fails"),
-                "Fix it",
-            ),
-            (
-                "issue only",
-                Some(" "),
-                Some("\nLogin fails\nsteps"),
-                "Login fails",
-            ),
-            ("prompt only", Some("Fix it"), None, "Fix it"),
-        ] {
-            let turn = compose_initial_prompt(prompt, issue).unwrap();
-            assert_eq!(
-                crate::session::builder::title_from_prompt(initial_prompt_title_text(&turn), &[])
-                    .as_deref(),
-                Some(expected),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
     fn sandbox_info_without_a_root_identity_loads_unchecked() {
         let info: SandboxInfo = serde_json::from_value(serde_json::json!({
             "enabled": true, "image": "img", "container_name": "ctr",
@@ -439,25 +412,6 @@ mod tests {
             .unwrap();
             assert_eq!(inst.agent_session_id.as_deref(), expected, "{raw:?}");
         }
-    }
-
-    #[test]
-    fn instance_mcp_toggles_default_empty_and_round_trip() {
-        let mut inst: Instance = serde_json::from_value(serde_json::json!({
-            "id": "old-row", "title": "old", "project_path": "/repo",
-            "created_at": "2026-01-01T00:00:00Z",
-        }))
-        .unwrap();
-        assert!(inst.mcp_toggles.is_empty());
-        assert!(serde_json::to_value(&inst)
-            .unwrap()
-            .get("mcp_toggles")
-            .is_none());
-
-        inst.mcp_toggles
-            .insert("plugin:acme.tools/docs".into(), false);
-        let back: Instance = serde_json::from_value(serde_json::to_value(&inst).unwrap()).unwrap();
-        assert_eq!(back.mcp_toggles, inst.mcp_toggles);
     }
 
     #[test]

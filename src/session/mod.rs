@@ -1,5 +1,6 @@
 //! Session management module
 
+pub(crate) mod account_pool;
 pub(crate) mod anchored_fs;
 pub mod artifacts;
 pub mod attach_project;
@@ -31,6 +32,7 @@ pub(crate) struct UnreceiptedTerminalPane;
 pub mod lifecycle;
 pub mod mcp;
 mod move_journal;
+pub(crate) mod orphans;
 pub(crate) mod path_identity;
 pub mod poller;
 pub(crate) mod projection;
@@ -45,6 +47,7 @@ pub mod scratch;
 pub(crate) mod serde_helpers;
 pub mod skills_model;
 pub mod smart_rename;
+pub mod status_change;
 pub mod stop;
 mod storage;
 pub(crate) mod sync;
@@ -87,22 +90,18 @@ pub(crate) use instance::generate_id;
 #[cfg(test)]
 pub(crate) use instance::install_aliases;
 pub(crate) use instance::resume_profile_config;
-#[cfg(all(test, unix))]
-pub(crate) use instance::test_helpers::frozen_test_helper;
 #[cfg(test)]
-pub(crate) use instance::test_helpers::{
-    install_running_codex_sandbox, publish_host_pi_transcript, seed_claude_transcript,
-};
+pub(crate) use instance::test_helpers::publish_host_pi_transcript;
 #[cfg(test)]
 pub(crate) use instance::ActiveExecution;
 pub(crate) use instance::DestinationContainerDeferred;
 pub(crate) use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::{
-    compose_initial_prompt, initial_prompt_title_text, AuxiliaryObservation, AuxiliaryTarget,
-    ConversationBinding, ConversationProvenance, DetectionState, DirectoryIdentity,
-    EnsureReadyError, EnsureReadyOutcome, ExecutionBinding, ExecutionLocation, Instance,
-    LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity,
+    compose_initial_prompt, initial_prompt_title_text, sandbox_login_command, AuxiliaryObservation,
+    AuxiliaryTarget, ConversationBinding, ConversationProvenance, DetectionState,
+    DirectoryIdentity, EnsureReadyError, EnsureReadyOutcome, ExecutionBinding, ExecutionLocation,
+    Instance, LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity,
     LegacyToolObservation, LifecycleOperation, LifecycleReservation, LifecycleReservationError,
     ManagedResumeCause, PaneObservation, PanePresence, PendingInitialTurn, PluginCreateIdempotency,
     PollerStart, SandboxInfo, SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket,
@@ -121,11 +120,15 @@ pub(crate) use instance::{
     host_hook_agent, host_hook_declared_agent, host_hook_disclosure,
     host_hook_disclosure_config_with_repo, host_hook_post_install_notes, HostHookDisclosure,
 };
-pub(crate) use instance::{reports_tmux_session_gone, resolved_agent_for, UNBOUND_STORE_HINT};
+pub(crate) use instance::{is_terminated, resolved_agent_for, UNBOUND_STORE_HINT};
 pub(crate) use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
     ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
     RevivalStateChangedBeforeRemoval, TerminalContextResume,
+};
+pub use instance::{
+    ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
+    OperationErrorEvidence, RuntimeEvidence,
 };
 pub(crate) use instance::{Held, SandboxPin, Unserved};
 pub(crate) use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
@@ -211,10 +214,11 @@ pub(crate) use storage::{
     acquire_migration_lifecycle_lock, acquire_open_storage_flock, acquire_recovery_identity_lock,
     acquire_recovery_storage_flock, acquire_session_title_lock, acquire_storage_flock,
     acquire_storage_shared_flock, atomic_write, backup_before_migration, read_file_no_follow,
-    replace_file_no_follow, resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage,
-    GroupMovePlan, LaunchConfig, LifecycleRelease, LockedDataFile, NativeStoreUnavailable,
-    ProfileMoveRejected, SessionCommitApplied, SessionMutation, SessionStore, StorageFlock,
-    StorageTransition, MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
+    read_file_no_follow_bytes, remove_file_no_follow_if, replace_file_no_follow,
+    resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage, GroupMovePlan, LaunchConfig,
+    LifecycleRelease, LockedDataFile, NativeStoreUnavailable, ProfileMoveRejected,
+    SessionCommitApplied, SessionMutation, SessionStore, StorageFlock, StorageTransition,
+    MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
 };
 pub use storage::{
     load_recent_projects, load_workspace_ordering, recent_project_entry_for, record_recent_project,
@@ -913,9 +917,13 @@ impl ProfileCatalogueTransaction {
         };
         self.ensure_no_terminal_handoff(name)?;
         purge_owners::ensure_profile_has_no_pending_purges(&self.root, name)?;
-        let launches =
-            crate::cli::serve::LaunchProfileUpdates::prepare(&self.lifecycle, name, &replacement)?;
+        let launches = crate::daemon::serve_launch::LaunchProfileUpdates::prepare(
+            &self.lifecycle,
+            name,
+            &replacement,
+        )?;
         fs::remove_dir_all(&profile_dir)?;
+        crate::migrations::profile_gone(&self.root, name);
         update_config(|config| replacement.clone_into(&mut config.default_profile))?;
         launches.commit()?;
         Ok(replacement)
@@ -937,13 +945,15 @@ impl ProfileCatalogueTransaction {
             self.ensure_no_terminal_handoff(old_name)?;
             purge_owners::ensure_profile_has_no_pending_purges(&self.root, old_name)?;
             Config::load()?;
-            let launches = crate::cli::serve::LaunchProfileUpdates::prepare(
+            let launches = crate::daemon::serve_launch::LaunchProfileUpdates::prepare(
                 &self.lifecycle,
                 old_name,
                 new_name,
             )?;
+            crate::migrations::profile_renaming(&self.root, old_name, new_name)?;
             fs::rename(&old_dir, &new_dir)?;
             directory_moved = true;
+            crate::migrations::profile_gone(&self.root, old_name);
             update_config(|config| {
                 if config.default_profile == old_name {
                     new_name.clone_into(&mut config.default_profile);

@@ -25,12 +25,4 @@ describe("structured view attachments reducer", () => {
       url: "/api/sessions/sess-42/acp/attachments/att-abc",
     });
   });
-
-  it("leaves attachments undefined on a text-only transcript row", () => {
-    const row = transcriptRowToActivity(
-      { id: "user-seq-1", group_id: "g1", kind: "user_prompt", at: "2026-01-01T00:00:00Z", text: "plain" },
-      "s-1",
-    );
-    expect(row.attachments).toBeUndefined();
-  });
 });

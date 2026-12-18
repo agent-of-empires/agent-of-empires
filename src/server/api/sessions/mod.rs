@@ -17,9 +17,9 @@ use crate::daemon::{
     CleanupDefaults, ContextResumeAvailability, ContextResumeIndeterminateReason,
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
-    TrashSessionBody, Tristate, UpdateArchiveBody, UpdateDiffBaseBody, UpdateGroupBody,
-    UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody, UpdatePinBody,
-    UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
+    SubagentSummary, TrashSessionBody, Tristate, UpdateArchiveBody, UpdateDiffBaseBody,
+    UpdateGroupBody, UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody,
+    UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
 };
 use aoe_daemon_client::ResolveAccessRequestBody;
 
@@ -51,7 +51,9 @@ mod surfaces;
 mod update;
 
 pub use artifacts::*;
-pub(crate) use cli_create::{resolve_cli_parent, unknown_agent_message};
+pub(crate) use cli_create::{
+    default_sandbox, resolve_cli_parent, resolve_offer_tool, unknown_agent_message,
+};
 pub use create::*;
 pub use delete::*;
 pub use diff::*;

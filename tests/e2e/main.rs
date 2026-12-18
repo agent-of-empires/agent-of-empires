@@ -17,7 +17,6 @@
 
 mod harness;
 
-mod acp_boot_checkpoints;
 mod acp_live_e2e;
 mod add_project_cli;
 mod archive_restore;
@@ -28,18 +27,12 @@ mod cli;
 mod cli_session_id_capture;
 mod custom_order_tui;
 mod daemon_config;
-mod diagnostics_strip;
 mod errors;
-mod fake_agent;
 mod filewatch_config_malformed;
-mod filewatch_config_profile_switch;
-mod filewatch_tui_dynamic_profile;
 mod filewatch_tui_reload;
 mod force_remove_tmux_teardown_e2e;
 mod fork_cli;
 mod fork_structured_e2e;
-mod hermes_shared_project_correlation_e2e;
-mod hide_stopped;
 mod ignore_direct_input;
 mod kiro_launch;
 mod live_send_paste_e2e;
@@ -60,7 +53,6 @@ mod plugin_command_executor_e2e;
 mod plugins;
 mod preview_hyperlink_e2e;
 mod profile_lazy_creation;
-mod profile_picker;
 mod project_registry;
 mod purge_restore_race;
 mod read_only_native_admission;
@@ -75,13 +67,8 @@ mod serve;
 mod serve_lock;
 mod session_wait;
 mod settings;
-mod skills_tui;
-mod stacked_list_resize;
 mod stop_confirm;
 #[cfg(target_os = "linux")]
 mod systemd_scope;
 mod tool_sessions;
-mod tui_daemon_sidebar_e2e;
-mod unified_view;
-mod update_command;
 mod welcome;

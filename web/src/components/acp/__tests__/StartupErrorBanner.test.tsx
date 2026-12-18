@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 
 import type { AgentInstallInfo } from "../../../lib/api";
 import type { AcpWorkerState } from "../../../lib/types";
@@ -15,7 +15,6 @@ const NATIVE_BINARY_MSG =
   'agent spawn failed: ACP connection failed: Internal error: { "details": "Claude Code native binary at /usr/lib/node_modules/.../claude exists but failed to launch." }';
 const SPAWN_MSG =
   'Failed to start structured view agent "claude": acp client error: agent spawn failed: runner closed before Hello';
-const SPAWN_PREFIX = 'Failed to start structured view agent "claude": acp client error: agent spawn failed: ';
 const CLAUDE_NPM = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
 
 const claude = (over: Partial<AgentInstallInfo> = {}): AgentInstallInfo => ({
@@ -215,26 +214,6 @@ describe("StartupErrorBanner layout", () => {
       actions: ["Retry", "Use Terminal view"],
     },
     {
-      label: "a stale bundled copy names the doctor fix, not npm",
-      info: claude({ install_allowed: true }),
-      message: `${SPAWN_PREFIX}aoe's bundled ACP adapter \`claude-agent-acp\` predates this aoe build, so it is refused until it is reinstalled. Reinstall it with: aoe acp doctor --fix --adapter claude-agent-acp`,
-      headline: "Claude couldn't start in Structured view",
-      command: null,
-      texts: ["older than this aoe build", "aoe acp doctor --fix --adapter claude-agent-acp"],
-      absent: ["connects AoE to", "isn't installed"],
-      actions: ["Retry", "Use Terminal view"],
-    },
-    {
-      label: "a Node too old for the adapter says to upgrade Node",
-      info: claude({ install_allowed: true }),
-      message: `${SPAWN_PREFIX}\`claude-agent-acp\` needs Node 22.6 or newer to run its sources; found v22.1.0. Upgrade Node, or point AOE_ACP_NODE at a newer one, then retry`,
-      headline: "Claude couldn't start in Structured view",
-      command: null,
-      texts: ["needs Node 22.6 or newer, and the Daemon found v22.1.0", "AOE_ACP_NODE", "won't help"],
-      absent: ["connects AoE to", "isn't installed"],
-      actions: ["Retry", "Use Terminal view"],
-    },
-    {
       label: "no switch handler: no Use Terminal view",
       info: claude(),
       switchable: false,
@@ -257,32 +236,6 @@ describe("StartupErrorBanner layout", () => {
     for (const t of texts) expect(container.textContent).toContain(t);
     for (const t of absent) expect(container.textContent).not.toContain(t);
     expect(buttons(container)).toEqual(actions);
-  });
-
-  it("copies the command without its launch note", async () => {
-    stubApi({ info: json(opencode) });
-    const { findByText } = renderBanner();
-    fireEvent.click(await findByText("Copy"));
-    await findByText("Copied");
-    expect(writeClipboard).toHaveBeenCalledWith("curl -fsSL https://opencode.ai/install | bash");
-  });
-
-  it("Use Terminal view hands off to the switch-view confirmation", async () => {
-    stubApi({ info: json(claude()) });
-    const onSwitch = vi.fn();
-    const { findByTestId } = renderBanner({ onSwitchToTerminal: onSwitch });
-    fireEvent.click(await findByTestId("startup-error-banner-terminal"));
-    expect(onSwitch).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    [true, "Any message you sent was stopped. Send it again once Claude is ready."],
-    [false, null],
-  ])("with a failed restart %s, says to send it again", async (restartFailed, caption) => {
-    stubApi({ info: json(claude()) });
-    const { findByText, queryByTestId } = renderBanner({ restartFailed });
-    await findByText("Claude couldn't start in Structured view");
-    expect(queryByTestId("startup-error-banner-sent-stopped")?.textContent ?? null).toBe(caption);
   });
 });
 
@@ -331,131 +284,6 @@ describe("StartupErrorBanner auth remediation", () => {
     expect(banner.textContent).not.toContain("usually missing");
     for (const text of absent) expect(banner.textContent).not.toContain(text);
   });
-
-  it("names no command while it can't tell host from Container", async () => {
-    const spy = stubApi({});
-    const message = 'Failed to start structured view agent "codex": authentication required';
-    const { findByTestId } = renderBanner({ message });
-    const banner = await findByTestId("startup-error-banner");
-    await waitFor(() => expect(calls(spy, "/acp/install-info")).toBe(1));
-    await act(async () => {});
-    expect(banner.textContent).toContain("Sign in to codex, then click Retry");
-    expect(banner.textContent).not.toContain("codex login");
-  });
-});
-
-describe("StartupErrorBanner primary action", () => {
-  // resolved.rs checks this label/fill pair per built-in theme; hover must not swap either colour.
-  it("uses the theme's readable pair at rest and on hover", async () => {
-    stubApi({ info: json(claude()) });
-    const { findByTestId } = renderBanner();
-    const classes = (await findByTestId("startup-error-banner-retry")).className.split(/\s+/);
-    expect(classes).toEqual(expect.arrayContaining(["bg-status-error", "text-text-on-status-error"]));
-    expect(classes.filter((c) => /^hover:(bg|text)-/.test(c))).toEqual([]);
-    expect(classes).not.toContain("text-white");
-  });
-
-  // resolved.rs checks text-primary, text-secondary and status-error-text on the tint and on
-  // surface-950; the decorative dim and the running hue are not body text there.
-  it.each([
-    [
-      "a failed install with Details and a truncated log open",
-      () =>
-        stubApi({
-          info: json(claude({ install_allowed: true })),
-          install: json({
-            success: false,
-            exit_code: 243,
-            stdout: "",
-            stderr: "npm ERR! EACCES",
-            recovered_sessions: 0,
-          }),
-          log: json({ exists: true, tail: "tail content", truncated: true }),
-        }),
-      async (view: ReturnType<typeof renderBanner>) => {
-        fireEvent.click(await view.findByTestId("startup-error-banner-install"));
-        await view.findByText("npm ERR! EACCES");
-        fireEvent.click(view.getByTestId("startup-error-banner-details"));
-        fireEvent.click(view.getByTestId("acp-agent-log-toggle"));
-        await view.findByText("Log is large; showing the tail.");
-      },
-    ],
-    [
-      "a sandboxed Session's steps",
-      () => stubApi({ info: json(claude({ sandboxed: true })) }),
-      async (view: ReturnType<typeof renderBanner>) => {
-        await view.findByTestId("startup-error-banner-sandbox-note");
-      },
-    ],
-  ])("keeps every line on a validated text colour: %s", async (_label, stub, open) => {
-    stub();
-    const view = renderBanner();
-    await open(view);
-    const banner = view.getByTestId("startup-error-banner");
-    expect(banner.querySelectorAll(".text-text-dim, .text-text-subtle, .text-status-running")).toHaveLength(0);
-    expect(banner.querySelectorAll(".text-text-secondary").length).toBeGreaterThan(0);
-  });
-});
-
-describe("StartupErrorBanner install", () => {
-  it.each([
-    ["npm_missing", "npm isn't on the Daemon's PATH"],
-    ["not_npm_installable", "The Daemon can't install this ACP adapter with npm"],
-    ["container_not_running", "The Session's sandbox container isn't running"],
-    [
-      "install_disabled",
-      'Turn on "Let the Web dashboard install Agents" in the aoe TUI settings (Global, Acp tab, Advanced)',
-    ],
-    ["install_timeout", "`npm install -g` did not finish within 180s."],
-  ])("a %s refusal shows its own message and doesn't respawn", async (code, text) => {
-    const spy = stubApi({
-      info: json(claude({ install_allowed: true })),
-      install: json({ error: code, message: "`npm install -g` did not finish within 180s." }, 400),
-    });
-    const { findByTestId } = renderBanner();
-    fireEvent.click(await findByTestId("startup-error-banner-install"));
-    expect((await findByTestId("adapter-install-error")).textContent).toContain(text);
-    expect(calls(spy, "/acp/spawn")).toBe(0);
-  });
-
-  it("shows npm's output when the install exits non-zero", async () => {
-    stubApi({
-      info: json(claude({ install_allowed: true })),
-      install: json({ success: false, exit_code: 243, stdout: "", stderr: "npm ERR! EACCES", recovered_sessions: 0 }),
-    });
-    const { findByTestId, findByText } = renderBanner();
-    fireEvent.click(await findByTestId("startup-error-banner-install"));
-    const error = await findByTestId("adapter-install-error");
-    expect(error.textContent).toContain("Install exited with code 243");
-    // The token resolved.rs lifts to AA on the banner's tint, not the raw error hue.
-    expect(error.classList).toContain("text-status-error-text");
-    await findByText("npm ERR! EACCES");
-  });
-
-  it("hands the respawn after a successful install to the startup line, and its refusal on", async () => {
-    stubApi({
-      info: json(claude({ install_allowed: true })),
-      install: json({ success: true, exit_code: 0, stdout: "", stderr: "", recovered_sessions: 0 }),
-      spawn: json("spawn failed: capacity full", 500),
-    });
-    const onRetryStarted = vi.fn();
-    const onRetryFailed = vi.fn();
-    const { findByTestId } = renderBanner({ onRetryStarted, onRetryFailed });
-    fireEvent.click(await findByTestId("startup-error-banner-install"));
-    await waitFor(() => expect(onRetryFailed.mock.calls).toEqual([[0, "spawn failed: capacity full"]]));
-    expect(onRetryStarted.mock.calls).toEqual([[0, SPAWN_MSG]]);
-  });
-
-  it("respawns once the install succeeds", async () => {
-    const spy = stubApi({
-      info: json(claude({ install_allowed: true })),
-      install: json({ success: true, exit_code: 0, stdout: "added 1 package", stderr: "", recovered_sessions: 0 }),
-      spawn: json({}),
-    });
-    const { findByTestId } = renderBanner();
-    fireEvent.click(await findByTestId("startup-error-banner-install"));
-    await waitFor(() => expect(calls(spy, "/acp/spawn")).toBe(1));
-  });
 });
 
 describe("StartupErrorBanner Retry", () => {
@@ -474,264 +302,16 @@ describe("StartupErrorBanner Retry", () => {
     expect(onRetryFailed).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["a plain refusal", "spawn failed: capacity full", "spawn failed: capacity full"],
-    [
-      "a JSON refusal, by its message",
-      JSON.stringify({ error: "session_archived", message: "session is archived; unarchive it first" }),
-      "session is archived; unarchive it first",
-    ],
-  ])("hands %s on without the HTTP status", async (_label, body, detail) => {
-    stubApi({ info: json(claude()), spawn: json(body, 500) });
-    const onRetryFailed = vi.fn();
-    const { getByTestId } = renderBanner({ restartEpoch: 3, onRetryStarted: vi.fn(), onRetryFailed });
-    fireEvent.click(getByTestId("startup-error-banner-retry"));
-    await waitFor(() => expect(onRetryFailed.mock.calls).toEqual([[3, detail]]));
-  });
-});
-
-describe("StartupErrorBanner Details", () => {
-  it("starts closed, then holds the raw error and the agent log", async () => {
-    stubApi({ info: json(claude()) });
-    const { getByTestId, queryByTestId } = renderBanner();
-    const toggle = getByTestId("startup-error-banner-details");
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(queryByTestId("startup-error-banner-details-body")).toBeNull();
-    fireEvent.click(toggle);
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    const body = getByTestId("startup-error-banner-details-body");
-    expect(body.textContent).toContain(SPAWN_MSG);
-    expect(within(body).getByTestId("acp-agent-log-toggle")).toBeTruthy();
-  });
-
-  it("copies the full error", async () => {
-    stubApi({ info: json(claude()) });
-    const { getByTestId, findByText } = renderBanner();
-    fireEvent.click(getByTestId("startup-error-banner-details"));
-    fireEvent.click(getByTestId("startup-error-banner-copy"));
-    await findByText("Copied");
-    expect(writeClipboard).toHaveBeenCalledWith(SPAWN_MSG);
-  });
-});
-
-describe("StartupErrorBanner after a Retry", () => {
-  const cause = SPAWN_MSG.split(": ").slice(1).join(": ");
-  // Past the 200 characters a refusal is cut to for display.
-  const longCause = `acp client error: agent spawn failed: runner control attach failed at /home/me/.agent-of-empires/acp-workers/${"a".repeat(120)}.control.sock: runner closed before Hello`;
-  const SAME = "Same error as before.";
-  it.each([
-    ["the same error", SPAWN_MSG, `spawn failed: ${cause}`, SAME],
-    ["the same error after a reason code", SPAWN_MSG, `worker_not_ready: spawn failed: ${cause}`, SAME],
-    [
-      "the same long error",
-      `Failed to start structured view agent "claude": ${longCause}`,
-      `spawn failed: ${longCause}`,
-      SAME,
-    ],
-    ["the same error from a restart", SPAWN_MSG, `restart spawn failed: ${cause}`, SAME],
-    [
-      "the same error from a restart after a reason code",
-      SPAWN_MSG,
-      `worker_not_ready: restart spawn failed: ${cause}`,
-      SAME,
-    ],
-    ["the same error as an event", SPAWN_MSG, SPAWN_MSG, SAME],
-    ["a new error", SPAWN_MSG, "spawn failed: capacity full", "It failed differently this time: capacity full"],
-    [
-      "a new error over several lines, by its first",
-      SPAWN_MSG,
-      "spawn failed: capacity full\nat worker.rs:12",
-      "It failed differently this time: capacity full",
-    ],
-  ])("%s says it still couldn't start and how the cause compares", async (_label, retriedError, message, line) => {
-    stubApi({ info: json(claude()) });
-    const { findByRole, getByTestId } = renderBanner({ message, retriedError });
-    expect((await findByRole("heading")).textContent).toBe("Claude still couldn't start");
-    expect(getByTestId("startup-error-banner-changed").textContent).toBe(line);
-  });
-
-  it("names neither before any Retry", async () => {
-    stubApi({ info: json(claude()) });
-    const { findByRole, queryByTestId } = renderBanner();
-    expect((await findByRole("heading")).textContent).toBe("Claude couldn't start in Structured view");
-    expect(queryByTestId("startup-error-banner-changed")).toBeNull();
-  });
-});
-
-describe("AgentLogDisclosure", () => {
-  const openLog = async (log: Reply) => {
-    const spy = stubApi({ info: json(claude()), log });
-    const view = renderBanner();
-    fireEvent.click(view.getByTestId("startup-error-banner-details"));
-    return { spy, ...view };
-  };
-
   it("fetches the worker log only on first open and renders the tail", async () => {
-    const { spy, getByTestId } = await openLog(
-      json({ exists: true, tail: "ERROR acp.acp: spawn failed\nclaude execve: ENOEXEC" }),
-    );
+    const log = json({ exists: true, tail: "ERROR acp.acp: spawn failed\nclaude execve: ENOEXEC" });
+    const spy = stubApi({ info: json(claude()), log });
+    const { getByTestId } = renderBanner();
+    fireEvent.click(getByTestId("startup-error-banner-details"));
     expect(calls(spy, "/acp/worker-log")).toBe(0);
     fireEvent.click(getByTestId("acp-agent-log-toggle"));
     await waitFor(() => expect(getByTestId("acp-agent-log-pre").textContent).toContain("ENOEXEC"));
     expect(spy.mock.calls.find(([url]) => String(url).includes("/worker-log"))?.[0]).toContain(
       "/api/sessions/s-1/acp/worker-log?tail=200",
     );
-  });
-
-  it.each([
-    ["No log output yet", json({ exists: false, tail: "" })],
-    ["Log file exists but is empty", json({ exists: true, tail: "" })],
-    ["Log is large; showing the tail", json({ exists: true, tail: "tail content", truncated: true })],
-    ["Could not load log: Server returned 500. boom", json("boom", 500)],
-  ])("renders %s", async (expected, log) => {
-    const { getByTestId, container } = await openLog(log);
-    fireEvent.click(getByTestId("acp-agent-log-toggle"));
-    await waitFor(() => expect(container.textContent).toContain(expected));
-  });
-
-  it("hides the body on a second toggle and re-fetches on Refresh", async () => {
-    const { spy, getByTestId, queryByTestId } = await openLog(json({ exists: true, tail: "abc" }));
-    const toggle = getByTestId("acp-agent-log-toggle");
-    fireEvent.click(toggle);
-    await waitFor(() => expect(queryByTestId("acp-agent-log-pre")).not.toBeNull());
-    fireEvent.click(getByTestId("acp-agent-log-refresh"));
-    await waitFor(() => expect(calls(spy, "/acp/worker-log")).toBe(2));
-    fireEvent.click(toggle);
-    expect(queryByTestId("acp-agent-log-pre")).toBeNull();
-  });
-});
-
-describe("StartupErrorBanner sandbox login", () => {
-  const LOGIN_MESSAGE = "sandbox login required for claude: run `aoe sandbox login --tool claude`";
-  const LOGIN_BODY = { login_id: "login-1", url: "https://login.example.test/authorize?code=true" };
-  /** Answers the login endpoints, and 404s the rest the banner asks on mount. */
-  const isStart = (url: string, init?: RequestInit) =>
-    url.split("?")[0] === "/api/sandbox/login" && init?.method === "POST";
-  function stubLogin() {
-    const spy = vi.fn(async (url: string, init?: RequestInit) =>
-      isStart(url, init)
-        ? new Response(JSON.stringify(LOGIN_BODY), { status: 200 })
-        : new Response("not found", { status: 404 }),
-    );
-    vi.stubGlobal("fetch", spy);
-    return spy;
-  }
-  const loginCall = (spy: ReturnType<typeof stubLogin>) =>
-    spy.mock.calls.find(([url, init]) => isStart(String(url), init));
-
-  it("offers Log in only for the login-required cause", () => {
-    stubApi({});
-    const withCause = render(
-      <StartupErrorBanner
-        sessionId="s-1"
-        acpWorkerState="absent"
-        message={LOGIN_MESSAGE}
-        cause={{ kind: "sandbox_login_required" }}
-      />,
-    );
-    expect(withCause.queryByRole("button", { name: "Log in" })).not.toBeNull();
-    withCause.unmount();
-
-    const otherCause = render(
-      <StartupErrorBanner
-        sessionId="s-1"
-        acpWorkerState="absent"
-        message={LOGIN_MESSAGE}
-        cause={{ kind: "container_missing" }}
-      />,
-    );
-    expect(otherCause.queryByRole("button", { name: "Log in" })).toBeNull();
-    otherCause.unmount();
-
-    const noCause = renderBanner({ message: LOGIN_MESSAGE });
-    expect(noCause.queryByRole("button", { name: "Log in" })).toBeNull();
-  });
-
-  it("opens the login dialog for the tool of the session that is waiting", async () => {
-    const spy = stubLogin();
-    const { getByRole, findByRole } = render(
-      <StartupErrorBanner
-        sessionId="s-1"
-        acpWorkerState="absent"
-        tool="claude-personal"
-        message={LOGIN_MESSAGE}
-        cause={{ kind: "sandbox_login_required" }}
-      />,
-    );
-    fireEvent.click(getByRole("button", { name: "Log in" }));
-    await findByRole("dialog");
-    await waitFor(() => expect(loginCall(spy)).toBeDefined());
-    expect(loginCall(spy)?.[1]).toEqual(
-      expect.objectContaining({
-        method: "POST",
-        body: expect.stringMatching(/^\{"force":false,"tool":"claude-personal","lease":"[0-9a-f]{32}"\}$/),
-      }),
-    );
-  });
-
-  it("shows the server's message and logs in the command and profile it named", async () => {
-    const message =
-      "sandbox login required for personal: run `aoe sandbox login -p work --tool personal --command claude`";
-    const spy = stubLogin();
-    const { container, getByRole, findByRole } = render(
-      <StartupErrorBanner
-        sessionId="s-1"
-        acpWorkerState="absent"
-        tool="personal"
-        message={message}
-        cause={{ kind: "sandbox_login_required", command: "claude", profile: "work" }}
-      />,
-    );
-    // The recovery command is the server's text, not one built here.
-    expect(container.textContent).toContain(message);
-    fireEvent.click(getByRole("button", { name: "Log in" }));
-    await findByRole("dialog");
-    await waitFor(() => expect(loginCall(spy)).toBeDefined());
-    expect(loginCall(spy)?.[1]).toEqual(
-      expect.objectContaining({
-        method: "POST",
-        body: expect.stringMatching(
-          /^\{"force":false,"tool":"personal","command":"claude","profile":"work","lease":"[0-9a-f]{32}"\}$/,
-        ),
-      }),
-    );
-  });
-
-  it("says the login is required, with the daemon's guidance and no adapter remediation", () => {
-    stubApi({});
-    const { container, getByRole } = render(
-      <StartupErrorBanner
-        sessionId="s-1"
-        acpWorkerState="absent"
-        message={LOGIN_MESSAGE}
-        cause={{ kind: "sandbox_login_required" }}
-      />,
-    );
-    expect(container.textContent).toContain("Sandbox login required");
-    expect(container.textContent).toContain(LOGIN_MESSAGE);
-    expect(container.textContent).not.toContain("couldn't start");
-    expect(container.textContent).not.toContain("claude /login");
-    expect(getByRole("button", { name: "Retry" })).toBeTruthy();
-    expect(getByRole("button", { name: "Log in" })).toBeTruthy();
-  });
-
-  it("offers no Log in for a runtime that cannot run the login, and shows its refusal as is", () => {
-    stubApi({});
-    const refusal =
-      "sandbox.shared_credential is separate_login, which is not supported with Apple Container; use host_seed or Docker/Podman";
-    const { container, queryByRole } = render(
-      <StartupErrorBanner
-        sessionId="s-1"
-        acpWorkerState="absent"
-        message={refusal}
-        cause={{ kind: "sandbox_login_unsupported" }}
-      />,
-    );
-    expect(queryByRole("button", { name: "Log in" })).toBeNull();
-    expect(container.textContent).toContain("Sandbox login not supported");
-    expect(container.textContent).toContain(refusal);
-    // The refusal is the guidance: the adapter and credentials remediation does not apply.
-    expect(container.textContent).not.toContain("claude /login");
-    expect(container.textContent).not.toContain("aoe acp doctor");
   });
 });

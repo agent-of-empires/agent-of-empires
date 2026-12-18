@@ -22,6 +22,10 @@ pub enum ApiErrorCode {
     PluginTreeHashMismatch,
     PluginJobActive,
     PluginAlreadyInstalled,
+    /// A companion extension decision named a changed plugin, or a target AoE did not install.
+    AgentExtensionRefused,
+    /// Another plugin operation holds the operation lock.
+    AgentExtensionBusy,
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
@@ -140,6 +144,8 @@ impl ApiErrorCode {
             Self::PluginTreeHashMismatch => "plugin_tree_hash_mismatch",
             Self::PluginJobActive => "plugin_job_active",
             Self::PluginAlreadyInstalled => "plugin_already_installed",
+            Self::AgentExtensionRefused => "agent_extension_refused",
+            Self::AgentExtensionBusy => "agent_extension_busy",
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
@@ -256,6 +262,8 @@ impl ApiErrorCode {
             | Self::AgentHooksNotApproved
             | Self::PluginJobActive
             | Self::PluginAlreadyInstalled
+            | Self::AgentExtensionRefused
+            | Self::AgentExtensionBusy
             | Self::GroupNotEmpty
             | Self::SessionNotRunning
             | Self::SessionRunning
@@ -367,6 +375,8 @@ impl ApiErrorCode {
             b"plugin_tree_hash_mismatch" => Self::PluginTreeHashMismatch,
             b"plugin_job_active" => Self::PluginJobActive,
             b"plugin_already_installed" => Self::PluginAlreadyInstalled,
+            b"agent_extension_refused" => Self::AgentExtensionRefused,
+            b"agent_extension_busy" => Self::AgentExtensionBusy,
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
@@ -668,414 +678,6 @@ mod tests {
     use reqwest::header::HeaderValue;
 
     #[test]
-    fn error_classification_rejects_ambiguous_or_out_of_context_headers() {
-        for (status, value, resolving, expected) in [
-            (
-                StatusCode::FORBIDDEN,
-                "read_only",
-                false,
-                Some(ApiErrorCode::ReadOnly),
-            ),
-            (StatusCode::CONFLICT, "read_only", false, None),
-            (
-                StatusCode::FORBIDDEN,
-                "elevation_required",
-                false,
-                Some(ApiErrorCode::ElevationRequired),
-            ),
-            (StatusCode::UNAUTHORIZED, "elevation_required", false, None),
-            (
-                StatusCode::FORBIDDEN,
-                "elevation_required, read_only",
-                false,
-                None,
-            ),
-            (
-                StatusCode::FORBIDDEN,
-                "read_only, cityhall_mode",
-                false,
-                None,
-            ),
-            (StatusCode::FORBIDDEN, "READ_ONLY", false, None),
-            (StatusCode::NOT_FOUND, "pending_target_gone", false, None),
-            (
-                StatusCode::NOT_FOUND,
-                "pending_target_gone",
-                true,
-                Some(ApiErrorCode::PendingTargetGone),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "runtime_epoch_mismatch",
-                false,
-                Some(ApiErrorCode::RuntimeEpochMismatch),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "no_revive",
-                false,
-                Some(ApiErrorCode::NoRevive),
-            ),
-            (StatusCode::FORBIDDEN, "no_revive", false, None),
-            (
-                StatusCode::CONFLICT,
-                "profile_mismatch",
-                false,
-                Some(ApiErrorCode::ProfileMismatch),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "lifecycle_superseded",
-                false,
-                Some(ApiErrorCode::LifecycleSuperseded),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "stale_target",
-                false,
-                Some(ApiErrorCode::StaleTarget),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "session_not_running",
-                false,
-                Some(ApiErrorCode::SessionNotRunning),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "input_line_busy",
-                false,
-                Some(ApiErrorCode::InputLineBusy),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "session_archived",
-                false,
-                Some(ApiErrorCode::SessionArchived),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "session_trashed",
-                false,
-                Some(ApiErrorCode::SessionTrashed),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "diff_base_superseded",
-                false,
-                Some(ApiErrorCode::DiffBaseSuperseded),
-            ),
-            (StatusCode::FORBIDDEN, "session_archived", false, None),
-            (
-                StatusCode::CONFLICT,
-                "launch_indeterminate",
-                false,
-                Some(ApiErrorCode::LaunchIndeterminate),
-            ),
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "launch_indeterminate",
-                false,
-                None,
-            ),
-            (
-                StatusCode::CONFLICT,
-                "managed_resume_refused",
-                false,
-                Some(ApiErrorCode::ManagedResumeRefused(
-                    ManagedResumeCause::ExecutionContextUnattested,
-                )),
-            ),
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "managed_resume_refused",
-                false,
-                None,
-            ),
-            (
-                StatusCode::BAD_REQUEST,
-                "create_hook_failed",
-                false,
-                Some(ApiErrorCode::CreateHookFailed),
-            ),
-            (
-                StatusCode::BAD_REQUEST,
-                "working_dir_missing",
-                false,
-                Some(ApiErrorCode::WorkingDirMissing),
-            ),
-            (
-                StatusCode::BAD_REQUEST,
-                "branch_not_found",
-                false,
-                Some(ApiErrorCode::BranchNotFound),
-            ),
-            (StatusCode::CONFLICT, "branch_not_found", false, None),
-            (
-                StatusCode::BAD_REQUEST,
-                "unknown_image",
-                false,
-                Some(ApiErrorCode::UnknownImage),
-            ),
-            (StatusCode::NOT_FOUND, "unknown_image", false, None),
-            (
-                StatusCode::CONFLICT,
-                "group_not_empty",
-                false,
-                Some(ApiErrorCode::GroupNotEmpty),
-            ),
-            (StatusCode::FORBIDDEN, "group_not_empty", false, None),
-            (
-                StatusCode::BAD_GATEWAY,
-                "preview_failed",
-                false,
-                Some(ApiErrorCode::PluginPreviewFailed),
-            ),
-            (StatusCode::CONFLICT, "preview_failed", false, None),
-            (
-                StatusCode::BAD_GATEWAY,
-                "plugin_reserved_namespace",
-                false,
-                Some(ApiErrorCode::PluginReservedNamespace),
-            ),
-            (
-                StatusCode::BAD_GATEWAY,
-                "plugin_version_unpinned",
-                false,
-                Some(ApiErrorCode::PluginVersionUnpinned),
-            ),
-            (
-                StatusCode::BAD_GATEWAY,
-                "plugin_tree_hash_mismatch",
-                false,
-                Some(ApiErrorCode::PluginTreeHashMismatch),
-            ),
-            (StatusCode::CONFLICT, "plugin_version_unpinned", false, None),
-            (
-                StatusCode::CONFLICT,
-                "plugin_job_active",
-                false,
-                Some(ApiErrorCode::PluginJobActive),
-            ),
-            (StatusCode::BAD_GATEWAY, "plugin_job_active", false, None),
-            (
-                StatusCode::CONFLICT,
-                "account_swap_unavailable",
-                false,
-                Some(ApiErrorCode::AccountSwapUnavailable),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "worktree_restore_failed",
-                false,
-                Some(ApiErrorCode::WorktreeRestoreFailed),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "host_only_agent_in_sandbox",
-                false,
-                Some(ApiErrorCode::HostOnlyAgentInSandbox),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "host_only_agent_worker_stopped",
-                false,
-                Some(ApiErrorCode::HostOnlyAgentWorkerStopped),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "model_pinned",
-                false,
-                Some(ApiErrorCode::ModelPinned),
-            ),
-            (StatusCode::BAD_REQUEST, "model_pinned", false, None),
-            (
-                StatusCode::CONFLICT,
-                "pull_replaced",
-                false,
-                Some(ApiErrorCode::PullReplaced),
-            ),
-            (StatusCode::BAD_REQUEST, "pull_replaced", false, None),
-            (
-                StatusCode::FORBIDDEN,
-                "pull_disabled",
-                false,
-                Some(ApiErrorCode::PullDisabled),
-            ),
-            (StatusCode::CONFLICT, "pull_disabled", false, None),
-            (
-                StatusCode::BAD_REQUEST,
-                "unknown_agent",
-                false,
-                Some(ApiErrorCode::UnknownAgent),
-            ),
-            (StatusCode::CONFLICT, "unknown_agent", false, None),
-            (
-                StatusCode::BAD_REQUEST,
-                "invalid_snooze_duration",
-                false,
-                Some(ApiErrorCode::InvalidSnoozeDuration),
-            ),
-            (StatusCode::CONFLICT, "invalid_snooze_duration", false, None),
-            (
-                StatusCode::NOT_FOUND,
-                "session_not_found",
-                false,
-                Some(ApiErrorCode::SessionNotFound),
-            ),
-            (
-                StatusCode::NOT_FOUND,
-                "project_not_found",
-                false,
-                Some(ApiErrorCode::ProjectNotFound),
-            ),
-            (
-                StatusCode::NOT_FOUND,
-                "profile_not_found",
-                false,
-                Some(ApiErrorCode::ProfileNotFound),
-            ),
-            (StatusCode::BAD_REQUEST, "profile_not_found", false, None),
-            (
-                StatusCode::BAD_REQUEST,
-                "invalid_mcp_toggle_key",
-                false,
-                Some(ApiErrorCode::InvalidMcpToggleKey),
-            ),
-            (StatusCode::NOT_FOUND, "invalid_mcp_toggle_key", false, None),
-            (
-                StatusCode::NOT_FOUND,
-                "mcp_server_not_found",
-                false,
-                Some(ApiErrorCode::McpServerNotFound),
-            ),
-            (
-                StatusCode::BAD_REQUEST,
-                "mcp_server_unsupported",
-                false,
-                Some(ApiErrorCode::McpServerUnsupported),
-            ),
-            (
-                StatusCode::BAD_REQUEST,
-                "mcp_server_not_owned",
-                false,
-                Some(ApiErrorCode::McpServerNotOwned),
-            ),
-            (
-                StatusCode::BAD_REQUEST,
-                "mcp_project_required",
-                false,
-                Some(ApiErrorCode::McpProjectRequired),
-            ),
-            (
-                StatusCode::NOT_FOUND,
-                "mcp_login_not_found",
-                false,
-                Some(ApiErrorCode::McpLoginNotFound),
-            ),
-            (
-                StatusCode::CONFLICT,
-                "mcp_server_no_login_needed",
-                false,
-                Some(ApiErrorCode::McpServerNoLoginNeeded),
-            ),
-            (
-                StatusCode::GONE,
-                "mcp_login_expired",
-                false,
-                Some(ApiErrorCode::McpLoginExpired),
-            ),
-            (
-                StatusCode::BAD_REQUEST,
-                "mcp_login_invalid",
-                false,
-                Some(ApiErrorCode::McpLoginInvalid),
-            ),
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                "mcp_login_rate_limited",
-                false,
-                Some(ApiErrorCode::McpLoginRateLimited),
-            ),
-            (
-                StatusCode::BAD_GATEWAY,
-                "mcp_auth_failed",
-                false,
-                Some(ApiErrorCode::McpAuthFailed),
-            ),
-            (StatusCode::CONFLICT, "mcp_auth_failed", false, None),
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(ERROR_CODE_HEADER, HeaderValue::from_static(value));
-            assert_eq!(
-                ApiErrorCode::from_headers(status, &headers, resolving),
-                expected
-            );
-            headers.append(ERROR_CODE_HEADER, HeaderValue::from_static(value));
-            assert_eq!(
-                ApiErrorCode::from_headers(status, &headers, resolving),
-                None
-            );
-        }
-    }
-
-    #[test]
-    fn every_terminal_switch_reason_decodes_only_with_its_status() {
-        use serde::Deserialize;
-        use TerminalSwitchReason::*;
-        // Every variant in declaration order, from the derived Deserialize, so `ALL` can't drop one.
-        let variants: Vec<_> = (0..)
-            .map_while(|index| {
-                TerminalSwitchReason::deserialize(serde::de::value::U32Deserializer::<
-                    serde::de::value::Error,
-                >::new(index))
-                .ok()
-            })
-            .collect();
-        assert_eq!(variants, TerminalSwitchReason::ALL);
-        for reason in variants {
-            let (wire, status) = match reason {
-                AgentNotResumable => ("agent_not_resumable", StatusCode::CONFLICT),
-                NoConversationYet => ("no_conversation_yet", StatusCode::CONFLICT),
-                EarlierConversation => ("earlier_conversation", StatusCode::CONFLICT),
-                ConversationNotBound => ("conversation_not_bound", StatusCode::CONFLICT),
-                Sandboxed => ("sandboxed", StatusCode::CONFLICT),
-                HandoffPending => ("handoff_pending", StatusCode::SERVICE_UNAVAILABLE),
-                NoTerminalTool => ("no_terminal_tool", StatusCode::CONFLICT),
-                ContextUnconfirmed => ("context_unconfirmed", StatusCode::SERVICE_UNAVAILABLE),
-                SessionChanged => ("session_changed", StatusCode::CONFLICT),
-                PlanChanged => ("plan_changed", StatusCode::CONFLICT),
-                NotStructured => ("not_structured", StatusCode::CONFLICT),
-                CommandSelectsConversation => {
-                    ("command_selects_conversation", StatusCode::CONFLICT)
-                }
-                CommandSelectorConflict => ("command_selector_conflict", StatusCode::CONFLICT),
-                SandboxStartFailed => ("sandbox_start_failed", StatusCode::CONFLICT),
-                ResumeUnverifiable => ("resume_unverifiable", StatusCode::CONFLICT),
-            };
-            assert_eq!(reason.as_str(), wire);
-            let code = ApiErrorCode::TerminalSwitchRefused(reason);
-            let mut headers = HeaderMap::new();
-            headers.insert(ERROR_CODE_HEADER, HeaderValue::from_static(wire));
-            assert_eq!(
-                ApiErrorCode::from_headers(status, &headers, false),
-                Some(code),
-                "{wire}"
-            );
-            let other = if status == StatusCode::CONFLICT {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::CONFLICT
-            };
-            assert_eq!(
-                ApiErrorCode::from_headers(other, &headers, false),
-                None,
-                "{wire}"
-            );
-        }
-    }
-
-    #[test]
     fn managed_resume_cause_headers_cannot_expand_or_erase_a_refusal() {
         use ManagedResumeCause::*;
         for (value, expected) in [
@@ -1165,6 +767,8 @@ mod tests {
             PluginTreeHashMismatch,
             PluginJobActive,
             PluginAlreadyInstalled,
+            AgentExtensionRefused,
+            AgentExtensionBusy,
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,

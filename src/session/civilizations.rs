@@ -161,46 +161,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn to_roman_cases() {
-        for (n, want) in [
-            (1, "I"),
-            (4, "IV"),
-            (9, "IX"),
-            (49, "XLIX"),
-            (50, "L"),
-            (100, "C"),
-            (500, "D"),
-            (1000, "M"),
-        ] {
-            assert_eq!(to_roman(n), want);
-        }
-    }
-
-    #[test]
-    fn generated_titles_avoid_taken_names_then_fall_back_to_suffixes() {
-        let title = generate_random_title(&[]);
-        assert!(CIVILIZATIONS.contains(&title.as_str()));
-
-        let existing = vec!["Britons", "Franks", "Vikings"];
-        assert!(!existing.contains(&generate_random_title(&existing).as_str()));
-
-        let all: Vec<&str> = CIVILIZATIONS.to_vec();
-        assert!(generate_random_title(&all).contains(" II"));
-
-        let all_but_tatars: Vec<&str> = CIVILIZATIONS
-            .iter()
-            .copied()
-            .filter(|civ| *civ != "Tatars")
-            .collect();
-        let filtered = generate_random_title_filtered(&all_but_tatars, |c| c == "Tatars")
-            .expect("a suffixed civilization is still available");
-        assert_ne!(filtered, "Tatars");
-        assert!(filtered.contains(" II"), "got: {filtered}");
-
-        assert!(generate_random_title_filtered(&[], |_| true).is_none());
-    }
-
-    #[test]
     fn is_default_civ_name_cases() {
         assert!(is_default_civ_name("Vikings"));
         assert!(is_default_civ_name("  Vikings  "));

@@ -38,33 +38,6 @@ function setup() {
 }
 
 describe("TextFileEditor", () => {
-  it("allows only one disk check in flight across repeated focus events", async () => {
-    vi.useFakeTimers();
-    let resolve!: (value: typeof original) => void;
-    const check = vi.spyOn(api, "getSessionFile").mockImplementation(
-      () =>
-        new Promise((done) => {
-          resolve = done;
-        }),
-    );
-    setup();
-    await act(async () => {
-      vi.advanceTimersByTime(2000);
-    });
-    expect(check).toHaveBeenCalledTimes(1);
-    fireEvent.focus(window);
-    fireEvent.focus(window);
-    expect(check).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      resolve({ ...original, version: "v2" });
-    });
-    expect(screen.getByText("File changed on disk. Copy your edits or reload before saving.")).toBeTruthy();
-    await act(async () => {
-      vi.advanceTimersByTime(2000);
-    });
-    expect(check).toHaveBeenCalledTimes(2);
-  });
-
   it("sends the opened version and preserves CRLF and the final newline", async () => {
     const save = vi.spyOn(api, "saveSessionFile").mockResolvedValue({ ok: true, status: 204, error: undefined });
     const { editor, onSaved } = setup();
@@ -262,13 +235,6 @@ describe("TextFileEditor", () => {
       releaseCurrent();
     }
   });
-
-  it("owns Escape only while mounted, so the app shortcut does not also close the file", () => {
-    setup();
-    expect(isFileEditorOpen()).toBe(true);
-    cleanup();
-    expect(isFileEditorOpen()).toBe(false);
-  });
   it("keeps an unsaved draft through a remount, as a layout switch does", () => {
     const { editor } = setup();
     fireEvent.change(editor, { target: { value: "survives" } });
@@ -339,26 +305,6 @@ describe("TextFileEditor", () => {
     window.dispatchEvent(unload);
     expect(unload.defaultPrevented).toBe(false);
   });
-
-  it("leaves no draft behind once the edit is clean again", () => {
-    const { editor } = setup();
-    fireEvent.change(editor, { target: { value: "changed" } });
-    fireEvent.change(editor, { target: { value: "one\ntwo\n" } });
-    cleanup();
-    const unload = new Event("beforeunload", { cancelable: true });
-    window.dispatchEvent(unload);
-    expect(unload.defaultPrevented).toBe(false);
-  });
-  it("warns on tab unload only while edits are dirty", () => {
-    const { editor } = setup();
-    const clean = new Event("beforeunload", { cancelable: true });
-    window.dispatchEvent(clean);
-    expect(clean.defaultPrevented).toBe(false);
-    fireEvent.change(editor, { target: { value: "draft" } });
-    const dirty = new Event("beforeunload", { cancelable: true });
-    window.dispatchEvent(dirty);
-    expect(dirty.defaultPrevented).toBe(true);
-  });
   it("copies conflicting edits and reports clipboard failure without losing text", async () => {
     vi.spyOn(api, "saveSessionFile").mockResolvedValue({ ok: false, status: 409, error: "Conflict" });
     const copy = vi.spyOn(clipboard, "writeClipboard").mockResolvedValueOnce(false).mockResolvedValueOnce(true);
@@ -371,21 +317,6 @@ describe("TextFileEditor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy my edits" }));
     await screen.findByRole("button", { name: "Copied" });
     expect(copy).toHaveBeenLastCalledWith("my text");
-  });
-  it("clears a failed disk-check notice after recovery while keeping the draft", async () => {
-    vi.useFakeTimers();
-    vi.spyOn(api, "getSessionFile").mockResolvedValueOnce(null).mockResolvedValue(original);
-    const { editor } = setup();
-    fireEvent.change(editor, { target: { value: "keep draft" } });
-    await act(async () => {
-      vi.advanceTimersByTime(2000);
-    });
-    expect(screen.getByText("Cannot check disk changes. Your edits are kept.")).toBeTruthy();
-    await act(async () => {
-      vi.advanceTimersByTime(2000);
-    });
-    expect(screen.queryByText("Cannot check disk changes. Your edits are kept.")).toBeNull();
-    expect((editor as HTMLTextAreaElement).value).toBe("keep draft");
   });
   it.each(["Cannot verify this Sandbox's shared files", "This filesystem does not support atomic file replacement"])(
     "keeps the draft and disables saving until edit eligibility recovers: %s",

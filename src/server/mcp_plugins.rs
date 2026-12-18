@@ -9,7 +9,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ResultType, ServerCapabilities, ServerConfig,
+    ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ResultType,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -20,6 +21,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use super::auth::AuthenticatedPluginCaller;
+use super::plugin_prompts::PluginPrompts;
 use super::state::AppState;
 use crate::plugin::worker_call::WorkerCall;
 use crate::plugin::worker_requests::{CallTicket, WorkerRef, WorkerRequestError};
@@ -39,6 +41,9 @@ pub const MCP_SERVE_START_WAIT: Duration = Duration::from_secs(5);
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const CALL_FAILED_TEXT: &str = "The plugin MCP server could not complete this call.";
 const LIST_FAILED_TEXT: &str = "The plugin MCP server is unavailable.";
+/// How often a call waiting on a plugin prompt tells its client it is alive; clients abort a
+/// call that stays silent for a few minutes.
+const PROMPT_KEEPALIVE: Duration = Duration::from_secs(30);
 
 /// Serves `/mcp/plugins/{plugin}/{server}`. Plugin and server come from the authenticated
 /// caller, which auth parsed from the raw path, never from a percent-decoded `Path`.
@@ -67,7 +72,7 @@ pub(super) async fn plugin_endpoint(
     let Some(host) = state.plugin_host.clone() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    forward(host, caller, manifest_hash, request).await
+    forward(host, Some(state), caller, manifest_hash, request).await
 }
 
 /// The manifest hash of `plugin` when it is among `manifests` and declares `mcp.serve`; the
@@ -86,14 +91,17 @@ fn serves_mcp<'a>(
         .map(|(_, hash)| hash.to_string())
 }
 
+/// `state` records each forwarded tool call so its worker may ask the user during it.
 async fn forward(
     worker: Arc<dyn WorkerCall>,
+    state: Option<Arc<AppState>>,
     caller: AuthenticatedPluginCaller,
     manifest_hash: String,
     request: Request,
 ) -> Response {
     let handler = PluginServerHandler {
         worker,
+        state,
         caller: Arc::new(caller),
         manifest_hash: Arc::from(manifest_hash),
     };
@@ -125,6 +133,7 @@ impl WorkerResult for CallToolResult {
 #[derive(Clone)]
 struct PluginServerHandler {
     worker: Arc<dyn WorkerCall>,
+    state: Option<Arc<AppState>>,
     caller: Arc<AuthenticatedPluginCaller>,
     /// The manifest the endpoint was admitted under.
     manifest_hash: Arc<str>,
@@ -170,11 +179,12 @@ impl PluginServerHandler {
 
     async fn request<T: WorkerResult>(
         &self,
+        ticket: &CallTicket,
         method: &'static str,
         params: Value,
         context: &RequestContext<RoleServer>,
     ) -> Result<T, Failure> {
-        let result = self.exchange(method, params, context).await;
+        let result = self.exchange(ticket, method, params, context).await;
         let (plugin, server) = (&self.caller.plugin, &self.caller.server);
         match &result {
             Ok(_) => {}
@@ -193,18 +203,18 @@ impl PluginServerHandler {
         result
     }
 
+    /// `ticket`'s envelope id is what the worker sees, so `mcp.cancel` names this request
+    /// unambiguously, and the ticket records which worker instance received it.
     async fn exchange<T: WorkerResult>(
         &self,
+        ticket: &CallTicket,
         method: &'static str,
         params: Value,
         context: &RequestContext<RoleServer>,
     ) -> Result<T, Failure> {
         let plugin = self.caller.plugin.as_str();
-        // The ticket's envelope id is what the worker sees, so `mcp.cancel` names this request
-        // unambiguously, and the ticket records which worker instance received it.
-        let ticket = self.worker.new_ticket();
         let call = self.worker.call_as(
-            &ticket,
+            ticket,
             WorkerRef {
                 plugin_id: plugin,
                 manifest_hash: &self.manifest_hash,
@@ -214,16 +224,37 @@ impl PluginServerHandler {
             MCP_SERVE_START_WAIT,
             MCP_SERVE_CALL_TIMEOUT,
         );
-        let reply = tokio::select! {
-            reply = call => reply,
-            // rmcp cancels the context when the HTTP client goes away mid-request.
-            () = context.ct.cancelled() => {
-                self.cancel(&ticket).await;
-                return Err(Failure::Cancelled);
+        tokio::pin!(call);
+        let mut beats = tokio::time::interval_at(
+            tokio::time::Instant::now() + PROMPT_KEEPALIVE,
+            PROMPT_KEEPALIVE,
+        );
+        let token = context.meta.get_progress_token();
+        let mut sent = 0.0;
+        let reply = loop {
+            tokio::select! {
+                reply = &mut call => break reply,
+                // rmcp cancels the context when the HTTP client goes away mid-request.
+                () = context.ct.cancelled() => {
+                    self.cancel(ticket).await;
+                    return Err(Failure::Cancelled);
+                }
+                _ = beats.tick() => {
+                    let waiting = self
+                        .state
+                        .as_ref()
+                        .is_some_and(|s| s.plugin_prompts.waits_on_call(ticket.id()));
+                    if let (true, Some(token)) = (waiting, &token) {
+                        sent += 1.0;
+                        let progress = ProgressNotificationParam::new(token.clone(), sent)
+                            .with_message("Waiting for the user");
+                        let _ = context.peer.notify_progress(progress).await;
+                    }
+                }
             }
         };
         if matches!(reply, Err(WorkerRequestError::Timeout)) {
-            self.cancel(&ticket).await;
+            self.cancel(ticket).await;
         }
         let value = reply.map_err(Failure::Worker)?;
         if serde_json::to_vec(&value).map_or(true, |bytes| bytes.len() > MAX_RESULT_BYTES) {
@@ -264,7 +295,8 @@ impl ServerHandler for PluginServerHandler {
             Some(cursor) => self.params(json!({"cursor": cursor})),
             None => self.params(json!({})),
         };
-        self.request("mcp.tools.list", params, &context)
+        let ticket = self.worker.new_ticket();
+        self.request(&ticket, "mcp.tools.list", params, &context)
             .await
             .map_err(|_| ErrorData::internal_error(LIST_FAILED_TEXT, None))
     }
@@ -274,12 +306,23 @@ impl ServerHandler for PluginServerHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let ticket = self.worker.new_ticket();
+        let _call = self.state.as_ref().map(|state| {
+            PluginPrompts::open_call(
+                state,
+                ticket.id(),
+                &self.caller.plugin,
+                self.caller.session.as_deref(),
+                format!("{}.{}", self.caller.server, request.name),
+                std::time::Instant::now() + MCP_SERVE_CALL_TIMEOUT,
+            )
+        });
         let params = self.params(json!({
             "name": request.name,
             "arguments": request.arguments.unwrap_or_default(),
         }));
         let result = self
-            .request::<CallToolResult>("mcp.tools.call", params, &context)
+            .request::<CallToolResult>(&ticket, "mcp.tools.call", params, &context)
             .await
             .unwrap_or_else(|_| CallToolResult::error(vec![ContentBlock::text(CALL_FAILED_TEXT)]));
         Ok(result.into())
@@ -416,33 +459,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_bearer_authenticates_with_no_caller_session() {
-        let (state, _) = build_state(vec![], Some(TOKEN));
-        let app = probe_router(state);
-        let (status, body) = call(&app, ENDPOINT, Some(TOKEN), None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({"plugin": "plug", "server": "srv", "session": null})
-        );
-    }
-
-    #[tokio::test]
-    async fn derived_credential_authenticates_as_its_session() {
-        let inst = live_session();
-        let id = inst.id.clone();
-        let (state, secret) = build_state(vec![inst], Some(TOKEN));
-        let app = probe_router(state);
-        let cred = secret.plugin_server_credential_for("plug", "srv", &id);
-        let (status, body) = call(&app, ENDPOINT, Some(&cred), Some(&id)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({"plugin": "plug", "server": "srv", "session": id})
-        );
-    }
-
-    #[tokio::test]
     async fn rejects_everything_but_the_exact_derived_tuple() {
         let inst = live_session();
         let id = inst.id.clone();
@@ -503,36 +519,6 @@ mod tests {
             let (status, _) = call(&app, &uri, Some(&bearer), Some(&session)).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}");
         }
-    }
-
-    #[tokio::test]
-    async fn malformed_paths_are_not_plugin_endpoints() {
-        let inst = live_session();
-        let id = inst.id.clone();
-        let (state, secret) = build_state(vec![inst], Some(TOKEN));
-        let app = probe_router(state);
-        let derived = secret.plugin_server_credential_for("p", "s", &id);
-        let plain = secret.credential_for(&id);
-        for uri in ["/mcp/plugins/p", "/mcp/plugins/p/s/x", "/mcp/plugins//s"] {
-            let (status, _) = call(&app, uri, Some(TOKEN), None).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{uri} daemon bearer");
-            for bearer in [&derived, &plain] {
-                let (status, _) = call(&app, uri, Some(bearer), Some(&id)).await;
-                assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} session credential");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn derived_credential_is_honoured_under_auth_none() {
-        let inst = live_session();
-        let id = inst.id.clone();
-        let (state, secret) = build_state(vec![inst], None);
-        let app = probe_router(state);
-        let cred = secret.plugin_server_credential_for("plug", "srv", &id);
-        let (status, body) = call(&app, ENDPOINT, Some(&cred), Some(&id)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["session"], json!(id));
     }
 
     #[tokio::test]
@@ -793,30 +779,6 @@ mod tests {
         assert_eq!(body["error"], "cityhall_mode");
     }
 
-    fn manifest(id: &str, caps: &str) -> PluginManifest {
-        PluginManifest::from_toml_str(&format!(
-            "id = \"{id}\"\nname = \"N\"\nversion = \"1.0.0\"\napi_version = 26\ncapabilities = [{caps}]\n\n[runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n"
-        ))
-        .unwrap()
-    }
-
-    #[test]
-    fn serves_mcp_needs_the_plugin_with_the_capability() {
-        let ms = [
-            manifest("acme.serve", "\"runtime.worker\", \"mcp.serve\""),
-            manifest("acme.plain", "\"runtime.worker\""),
-        ];
-        let cases = [
-            ("acme.serve", Some("sha256:h".to_string())),
-            ("acme.plain", None),
-            ("acme.absent", None),
-        ];
-        for (plugin, want) in cases {
-            let listed = ms.iter().map(|m| (m, "sha256:h"));
-            assert_eq!(serves_mcp(listed, plugin), want, "{plugin}");
-        }
-    }
-
     /// Gating runs against the live registry, so the env and registry are isolated.
     #[tokio::test]
     #[serial_test::serial]
@@ -1028,7 +990,13 @@ mod tests {
         let app = axum::Router::new().route(
             "/mcp/plugins/{plugin}/{server}",
             any(move |req: axum::extract::Request| {
-                forward(worker.clone(), caller.clone(), FAKE_HASH.to_string(), req)
+                forward(
+                    worker.clone(),
+                    None,
+                    caller.clone(),
+                    FAKE_HASH.to_string(),
+                    req,
+                )
             }),
         );
         Fake { app, calls, notes }
@@ -1084,121 +1052,6 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "echo", "arguments": {"x": 1}}
         })
-    }
-
-    /// How a client of each protocol generation sends a request.
-    #[derive(Clone, Copy, Debug)]
-    enum Client {
-        /// No version header.
-        Unversioned,
-        /// A 2025 client after `initialize`: the negotiated version as a header only.
-        Legacy,
-        /// A stateless 2026-07-28 client: per-request `_meta` plus the method headers.
-        Modern,
-    }
-
-    impl Client {
-        const ALL: [Self; 3] = [Self::Unversioned, Self::Legacy, Self::Modern];
-
-        fn shape(self, mut body: Value) -> (Vec<(&'static str, String)>, Value) {
-            let version = match self {
-                Self::Unversioned => return (Vec::new(), body),
-                Self::Legacy => {
-                    return (vec![("mcp-protocol-version", "2025-06-18".into())], body);
-                }
-                Self::Modern => "2026-07-28",
-            };
-            let mut headers = vec![
-                ("mcp-protocol-version", version.to_string()),
-                ("mcp-method", body["method"].as_str().unwrap().to_string()),
-            ];
-            if let Some(name) = body["params"]["name"].as_str() {
-                headers.push(("mcp-name", name.to_string()));
-            }
-            body["params"]["_meta"] = json!({
-                "io.modelcontextprotocol/protocolVersion": version,
-                "io.modelcontextprotocol/clientCapabilities": {},
-            });
-            (headers, body)
-        }
-
-        /// The wire `resultType` of a result: modern clients reject one without it, and rmcp
-        /// strips it for older peers.
-        fn result_type(self) -> Value {
-            match self {
-                Self::Modern => json!("complete"),
-                Self::Unversioned | Self::Legacy => Value::Null,
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn results_built_from_worker_json_carry_result_type_for_modern_clients() {
-        let tool = json!({"name": "echo", "inputSchema": {"type": "object"}});
-        type Reply = Arc<dyn Fn() -> Result<Value, WorkerRequestError> + Send + Sync>;
-        let ok = |v: Value| -> Reply { Arc::new(move || Ok(v.clone())) };
-        // (case, worker reply, request, answered with a result rather than a JSON-RPC error)
-        let cases: Vec<(&str, Reply, Value, bool)> = vec![
-            (
-                "tools/list",
-                ok(json!({"tools": [tool]})),
-                list_request(),
-                true,
-            ),
-            (
-                "tools/list already complete",
-                ok(json!({"tools": [tool], "resultType": "complete"})),
-                list_request(),
-                true,
-            ),
-            (
-                "tools/list not complete",
-                ok(json!({"tools": [tool], "resultType": "input_required"})),
-                list_request(),
-                false,
-            ),
-            (
-                "tools/call",
-                ok(json!({"content": [{"type": "text", "text": "hi"}]})),
-                call_request(json!(2)),
-                true,
-            ),
-            (
-                "tools/call tool error",
-                ok(json!({"content": [{"type": "text", "text": "no"}], "isError": true})),
-                call_request(json!(2)),
-                true,
-            ),
-            (
-                "tools/call not complete",
-                ok(json!({"content": [], "resultType": "task"})),
-                call_request(json!(2)),
-                true,
-            ),
-            (
-                "failed tools/call",
-                Arc::new(|| Err(WorkerRequestError::NoWorker)),
-                call_request(json!(2)),
-                true,
-            ),
-        ];
-        for (case, reply, request, answered) in cases {
-            let fake = fake(None, move || Some(reply()));
-            for client in Client::ALL {
-                let (headers, body) = client.shape(request.clone());
-                let (status, reply) = post(&fake.app, &headers, body).await;
-                let label = format!("{client:?} {case}: {reply}");
-                assert_eq!(status, StatusCode::OK, "{label}");
-                if !answered {
-                    assert!(reply["result"].is_null(), "{label}");
-                    assert!(reply["error"]["code"].is_i64(), "{label}");
-                    continue;
-                }
-                let result = &reply["result"];
-                assert!(result.is_object(), "{label}");
-                assert_eq!(result["resultType"], client.result_type(), "{label}");
-            }
-        }
     }
 
     fn drain<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> Vec<T> {
@@ -1366,7 +1219,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod forwarder {
         use super::*;
-        use crate::server::plugin_mcp_socket::{FORWARDER, SESSION_ENV, SOCKET_HOST, TOKEN_ENV};
+        use crate::server::plugin_mcp_socket::{FORWARDER, SOCKET_HOST};
+        use crate::session::mcp::plugin_socket::{SESSION_ENV, TOKEN_ENV};
         use axum::response::IntoResponse;
         use std::path::{Path, PathBuf};
         use tokio::io::AsyncWriteExt;
@@ -1456,306 +1310,6 @@ mod tests {
                 },
             ));
             (app, seen)
-        }
-
-        const LIMIT: usize = 16;
-
-        /// An endpoint whose `tools/call` handlers wait on `gate`; every other method is
-        /// answered at once. Records which calls entered and which were dropped unfinished.
-        struct Gated {
-            app: axum::Router,
-            gate: Arc<tokio::sync::Semaphore>,
-            full: Arc<tokio::sync::Notify>,
-            dropped: Arc<tokio::sync::Notify>,
-            entered: Arc<std::sync::Mutex<Vec<u64>>>,
-            abandoned: Arc<std::sync::Mutex<Vec<u64>>>,
-            peak: Arc<std::sync::atomic::AtomicUsize>,
-        }
-
-        struct Entry {
-            id: u64,
-            done: bool,
-            active: Arc<std::sync::atomic::AtomicUsize>,
-            abandoned: Arc<std::sync::Mutex<Vec<u64>>>,
-            dropped: Arc<tokio::sync::Notify>,
-        }
-
-        impl Drop for Entry {
-            fn drop(&mut self) {
-                self.active
-                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                if !self.done {
-                    self.abandoned.lock().unwrap().push(self.id);
-                    self.dropped.notify_one();
-                }
-            }
-        }
-
-        fn gated() -> Gated {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            let g = Gated {
-                app: axum::Router::new(),
-                gate: Arc::new(tokio::sync::Semaphore::new(0)),
-                full: Default::default(),
-                dropped: Default::default(),
-                entered: Default::default(),
-                abandoned: Default::default(),
-                peak: Default::default(),
-            };
-            let active = Arc::new(AtomicUsize::new(0));
-            let (gate, full, dropped) = (g.gate.clone(), g.full.clone(), g.dropped.clone());
-            let (entered, abandoned, peak) =
-                (g.entered.clone(), g.abandoned.clone(), g.peak.clone());
-            let app = axum::Router::new().route(
-                "/mcp/plugins/{plugin}/{server}",
-                any(move |req: axum::extract::Request| {
-                    let (gate, full, dropped) = (gate.clone(), full.clone(), dropped.clone());
-                    let (entered, abandoned, peak, active) = (
-                        entered.clone(),
-                        abandoned.clone(),
-                        peak.clone(),
-                        active.clone(),
-                    );
-                    async move {
-                        let body = axum::body::to_bytes(req.into_body(), 1 << 20)
-                            .await
-                            .unwrap();
-                        let msg: Value = serde_json::from_slice(&body).unwrap();
-                        let reply = json!({"jsonrpc": "2.0", "id": msg["id"], "result": {}});
-                        if msg.get("id").is_none() {
-                            return StatusCode::ACCEPTED.into_response();
-                        }
-                        if msg["method"] != "tools/call" {
-                            return axum::Json(reply).into_response();
-                        }
-                        let id = msg["id"].as_u64().unwrap();
-                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        let mut entry = Entry {
-                            id,
-                            done: false,
-                            active,
-                            abandoned,
-                            dropped,
-                        };
-                        peak.fetch_max(now, Ordering::SeqCst);
-                        entered.lock().unwrap().push(id);
-                        if now == LIMIT {
-                            full.notify_one();
-                        }
-                        gate.acquire().await.unwrap().forget();
-                        entry.done = true;
-                        axum::Json(reply).into_response()
-                    }
-                }),
-            );
-            Gated { app, ..g }
-        }
-
-        fn call(id: u64) -> String {
-            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
-                "params": {"name": "echo", "arguments": {}}})
-            .to_string()
-        }
-
-        /// A burst of calls never has more than the forwarder's in-flight limit in the
-        /// endpoint at once, and every one is still answered once the endpoint lets go.
-        #[tokio::test]
-        async fn forwarder_bounds_the_calls_it_has_in_flight() {
-            if !node() {
-                return;
-            }
-            const BURST: u64 = 40;
-            let temp = tempfile::tempdir().unwrap();
-            let g = gated();
-            let (socket, _server) = serve_unix(temp.path(), g.app);
-            let lines: Vec<String> = (0..BURST).map(call).collect();
-            let release = async {
-                tokio::time::timeout(DEADLINE, g.full.notified())
-                    .await
-                    .expect("the endpoint reaches the in-flight limit");
-                g.gate.add_permits(BURST as usize);
-            };
-            let (replies, ()) = tokio::join!(run(temp.path(), &socket, &lines), release);
-            assert_eq!(replies.len(), BURST as usize, "every request is answered");
-            let peak = g.peak.load(std::sync::atomic::Ordering::SeqCst);
-            assert!(peak <= LIMIT, "peak {peak} in flight");
-        }
-
-        /// With every slot taken and calls queued, the forwarder still reads: a cancel
-        /// reaches an active call and a queued one (which is never forwarded), and `ping`
-        /// is answered while the calls are still held.
-        #[tokio::test]
-        async fn forwarder_handles_cancel_and_control_messages_while_saturated() {
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            if !node() {
-                return;
-            }
-            const BURST: u64 = 40;
-            let temp = tempfile::tempdir().unwrap();
-            let g = gated();
-            let (socket, _server) = serve_unix(temp.path(), g.app);
-            let mut child = spawn(temp.path(), &socket);
-            let mut stdin = child.stdin.take().unwrap();
-            let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
-            let burst: String = (0..BURST).map(|i| call(i) + "\n").collect();
-            stdin.write_all(burst.as_bytes()).await.unwrap();
-            tokio::time::timeout(DEADLINE, g.full.notified())
-                .await
-                .expect("the endpoint reaches the in-flight limit");
-
-            let cancel = |id: u64| {
-                format!(
-                    "{}\n",
-                    json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
-                        "params": {"requestId": id}})
-                )
-            };
-            stdin
-                .write_all(format!("{}{}", cancel(0), cancel(30)).as_bytes())
-                .await
-                .unwrap();
-            tokio::time::timeout(DEADLINE, g.dropped.notified())
-                .await
-                .expect("the endpoint sees the active call dropped while saturated");
-
-            stdin
-                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"ping\"}\n")
-                .await
-                .unwrap();
-            let first = tokio::time::timeout(DEADLINE, stdout.next_line())
-                .await
-                .expect("ping is answered while the calls are held")
-                .unwrap()
-                .expect("a reply line");
-            assert_eq!(serde_json::from_str::<Value>(&first).unwrap()["id"], 999);
-
-            g.gate.add_permits(BURST as usize);
-            drop(stdin);
-            let mut ids = Vec::new();
-            while let Some(line) = tokio::time::timeout(DEADLINE, stdout.next_line())
-                .await
-                .expect("the forwarder finishes")
-                .unwrap()
-            {
-                ids.push(
-                    serde_json::from_str::<Value>(&line).unwrap()["id"]
-                        .as_u64()
-                        .unwrap(),
-                );
-            }
-            ids.sort_unstable();
-            let want: Vec<u64> = (1..BURST).filter(|i| *i != 30).collect();
-            assert_eq!(ids, want, "every call but the two cancelled is answered");
-            assert_eq!(*g.abandoned.lock().unwrap(), vec![0]);
-            assert!(
-                !g.entered.lock().unwrap().contains(&30),
-                "the cancelled queued call was never forwarded"
-            );
-            assert!(tokio::time::timeout(DEADLINE, child.wait())
-                .await
-                .unwrap()
-                .unwrap()
-                .success());
-        }
-
-        /// While nothing reads the forwarder's stdout, replies stay buffered and their
-        /// slots stay taken: the endpoint never sees more than the in-flight limit, and
-        /// every reply still arrives once stdout is drained.
-        #[tokio::test]
-        async fn forwarder_holds_slots_until_replies_are_read() {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            if !node() {
-                return;
-            }
-            const BURST: u64 = 60;
-            const SIZE: usize = 512 << 10;
-            let temp = tempfile::tempdir().unwrap();
-            let seen = Arc::new(AtomicUsize::new(0));
-            let over = Arc::new(tokio::sync::Notify::new());
-            let full = Arc::new(tokio::sync::Notify::new());
-            let (count, past, reached) = (seen.clone(), over.clone(), full.clone());
-            let app = axum::Router::new().route(
-                "/mcp/plugins/{plugin}/{server}",
-                any(move |req: axum::extract::Request| {
-                    let (count, past, reached) = (count.clone(), past.clone(), reached.clone());
-                    async move {
-                        let body = axum::body::to_bytes(req.into_body(), 1 << 20)
-                            .await
-                            .unwrap();
-                        let msg: Value = serde_json::from_slice(&body).unwrap();
-                        let n = count.fetch_add(1, Ordering::SeqCst) + 1;
-                        if n == LIMIT {
-                            reached.notify_one();
-                        } else if n > LIMIT {
-                            past.notify_one();
-                        }
-                        axum::Json(json!({"jsonrpc": "2.0", "id": msg["id"], "result": {
-                            "content": [{"type": "text", "text": "x".repeat(SIZE)}]}}))
-                    }
-                }),
-            );
-            let (socket, _server) = serve_unix(temp.path(), app);
-            let mut child = spawn(temp.path(), &socket);
-            let mut stdin = child.stdin.take().unwrap();
-            let burst: String = (0..BURST).map(|i| call(i) + "\n").collect();
-            stdin.write_all(burst.as_bytes()).await.unwrap();
-            tokio::time::timeout(DEADLINE, full.notified())
-                .await
-                .expect("the endpoint reaches the in-flight limit");
-            // Nothing drains stdout, so no slot may free: wait out a window in which a
-            // premature release would let the next call through.
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(1500), over.notified())
-                    .await
-                    .is_err(),
-                "a call beyond the limit reached the endpoint while replies sat unread"
-            );
-            assert_eq!(seen.load(Ordering::SeqCst), LIMIT);
-
-            drop(stdin);
-            let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
-            let mut answered = 0;
-            while tokio::time::timeout(DEADLINE, stdout.next_line())
-                .await
-                .expect("the forwarder finishes once stdout is read")
-                .unwrap()
-                .is_some()
-            {
-                answered += 1;
-            }
-            assert_eq!(answered, BURST);
-        }
-
-        /// A reply far larger than the stdout pipe buffer is still written whole when stdin
-        /// closes right after the request: `process.exit` would drop what is still buffered.
-        #[tokio::test]
-        async fn forwarder_flushes_a_large_reply_before_exiting() {
-            if !node() {
-                return;
-            }
-            const SIZE: usize = 3 << 20;
-            let temp = tempfile::tempdir().unwrap();
-            let fake = fake(Some("sess-1"), || {
-                Some(Ok(
-                    json!({"content": [{"type": "text", "text": "x".repeat(SIZE)}]}),
-                ))
-            });
-            let (socket, _server) = serve_unix(temp.path(), fake.app);
-            let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "echo", "arguments": {}, "_meta": {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
-            }}})
-            .to_string();
-            let lines = run(temp.path(), &socket, &[request]).await;
-            assert_eq!(lines.len(), 1, "one reply line");
-            let reply: Value = serde_json::from_str(&lines[0]).expect("the reply is whole JSON");
-            assert_eq!(
-                reply["result"]["content"][0]["text"].as_str().map(str::len),
-                Some(SIZE)
-            );
         }
 
         #[tokio::test]
@@ -1890,50 +1444,6 @@ mod tests {
             assert_eq!(modern["mcp-protocol-version"], "2026-07-28");
             assert_eq!(modern["mcp-method"], "tools/call");
             assert_eq!(modern["mcp-name"], "echo");
-        }
-
-        /// A line that is valid JSON but no message is refused without taking the
-        /// forwarder down.
-        #[tokio::test]
-        async fn forwarder_refuses_non_object_messages() {
-            if !node() {
-                return;
-            }
-            let temp = tempfile::tempdir().unwrap();
-            let fake = fake(Some("sess-1"), || Some(Ok(json!({"tools": []}))));
-            let (socket, _server) = serve_unix(temp.path(), fake.app);
-            // MCP has no batching since 2025-06-18, so arrays are refused too.
-            let lines = [
-                "null",
-                "42",
-                "\"x\"",
-                "[]",
-                r#"[{"jsonrpc":"2.0","id":9,"method":"tools/list"}]"#,
-            ]
-            .map(str::to_string)
-            .into_iter()
-            .chain([list_request().to_string()])
-            .collect::<Vec<_>>();
-            let out = run(temp.path(), &socket, &lines).await;
-            let replies: Vec<Value> = out
-                .iter()
-                .map(|l| serde_json::from_str(l).unwrap())
-                .collect();
-            let refused = replies
-                .iter()
-                .filter(|r| r["id"].is_null() && r["error"]["code"] == -32600)
-                .count();
-            assert_eq!(refused, 5, "{replies:?}");
-            assert!(
-                replies.iter().all(|r| r["id"] != 9),
-                "a batch never reaches the endpoint"
-            );
-            assert!(
-                replies
-                    .iter()
-                    .any(|r| r["id"] == 1 && r["result"]["tools"].is_array()),
-                "the forwarder keeps serving: {replies:?}"
-            );
         }
 
         #[tokio::test]

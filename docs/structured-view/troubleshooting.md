@@ -10,13 +10,9 @@ Install Node.js 22 or newer (`brew install node`, `apt install nodejs`, `nvm ins
 
 ### An adapter is missing or too old
 
-aoe refuses to start a session whose adapter is below the version floor and reports the exact requirement. Install the official adapter (`npm install -g @agentclientprotocol/claude-agent-acp@latest`), then `claude auth login` if you have not.
+For the adapters aoe pins (Claude, Codex, Pi and `aoe-agent`), a Session start installs aoe's own copy when it is missing or predates this `aoe` build. If that fails, the session stops with "Couldn't set up `<adapter>`" and the reason: no network, a proxy npm can't reach, or the `claude` or `codex` CLI missing from `PATH`. Fix the cause and **Retry**, or run `aoe acp doctor --fix --adapter <adapter>`. With `acp.auto_install_adapters` off, the session asks for that command instead. The start banner names the fix for each case: that command, a missing entry in `AOE_ACP_ADAPTERS_DIR`, or an `AOE_ACP_NODE` too old to run the adapter. With `AOE_ACP_ADAPTERS_DIR` set, neither a start nor `doctor --fix` installs anything: put the adapter back in that directory, or unset the variable. A version or protocol card saved before this build offers only **Check again**, which installs aoe's copy; it first names `aoe acp doctor --fix --adapter <adapter>` when automatic installs are off, or the prebuilt copy to replace when `AOE_ACP_ADAPTERS_DIR` is set.
 
-`aoe-agent` ships inside the `aoe` binary and installs into the data dir on demand: `aoe acp doctor --fix --adapter aoe-agent`. It needs Node 22.6+. An `aoe` upgrade that changes its bundled sources makes an installed copy stale, and sessions refuse it until `doctor --fix` reinstalls it.
-
-When you pick an Agent whose adapter aoe pins (Claude, Codex or Pi) and it isn't installed, the New Session form offers **Install it**. Like `aoe acp doctor --fix --adapter`, it installs the pinned version into aoe's data directory, downloading Node first if needed, and changes nothing global, so it doesn't need `acp.allow_agent_install`. A successful install queues every session blocked on that adapter for a respawn. A dashboard with a passphrase asks for it first. If the profile's `agent_acp_cmd` points the Agent at another command, the form offers it only when that command is the adapter's bare name or the path Install writes, `${aoe_data_dir}/acp-worker/adapters/<adapter>/node_modules/.bin/<adapter>` (with a `.cmd` extension on Windows).
-
-For a session that already exists, the dashboard shows the same thing as a compact card at the end of the transcript. It names the Agent and the installed and required versions, and shows two actions: the fix this dashboard can make, or **Use Terminal view** where the fix happens elsewhere, then **Copy update command** when there is a command to run by hand. **Details** holds the other actions and numbered steps that follow what this dashboard can do:
+aoe refuses to start a session whose adapter is below the version floor: one in a sandbox image, or one `session.agent_acp_cmd` points at. The dashboard shows this as a compact card at the end of the transcript. It names the Agent and the installed and required versions, and shows two actions: the fix this dashboard can make, or **Use Terminal view** where the fix happens elsewhere, then **Copy update command** when there is a command to run by hand. **Details** holds the other actions and numbered steps that follow what this dashboard can do:
 
 - **An npm adapter, with installs allowed:** **Update & restart** runs the agent's `npm install -g` on the host as the daemon user and respawns, queueing every other session blocked on that adapter for a respawn too. In a sandboxed session the same button installs inside the session's container instead. That fixes this session only; refresh the sandbox image so new sessions don't hit it. If the install fails, the card shows npm's exit code, or why there is none, with **Try again**, the command to run by hand, and npm's output under **Details**.
 - **Installs not allowed yet:** step 1 is to turn on `acp.allow_agent_install`, and the button stays disabled until it's on. The setting is **off by default**, because a global install runs the package's lifecycle scripts as the daemon user. It is `local_only`, so the dashboard can't turn it on: enable it from the TUI settings (Advanced) or the config file. The card notices the change when you come back to the tab.
@@ -31,7 +27,7 @@ When a sandboxed session's container is removed while its agent runs, the agent 
 
 ### "Failed to start structured view agent" while the adapter is installed
 
-`aoe serve` captures the launching shell's `PATH` at startup. If the adapter lives under a node-version-manager directory (nvm, fnm, mise, asdf) and the node version on the daemon's `PATH` does not match, the spawn fails with `No such file or directory`. Restart `aoe serve` from a shell where `which claude-agent-acp` resolves, or symlink the binary into `/usr/local/bin` or `~/.local/bin`.
+aoe runs Claude, Codex, Pi and `aoe-agent` only from its own copy, so for those run `aoe acp doctor`, which names what is missing: the agent CLI, Node, or the copy itself. The start banner names the same cause and offers Retry, never a global npm install. For any other adapter, `aoe serve` captures the launching shell's `PATH` at startup. If the adapter lives under a node-version-manager directory (nvm, fnm, mise, asdf) and the node version on the daemon's `PATH` does not match, the spawn fails with `No such file or directory`. Restart `aoe serve` from a shell where `which <adapter>` resolves, or symlink the binary into `/usr/local/bin` or `~/.local/bin`.
 
 ### Native binary launch failure
 
@@ -80,7 +76,7 @@ Some adapters finish a turn, stream the final message and end-of-turn usage, but
 - A new session whose agent hasn't started after 30 seconds offers **Restart** on its startup line, which replaces the start in progress. A message you sent while it was starting is delivered once after Restart. If the replacement fails to start, that message is stopped; send it again once the agent is ready.
 - A repeatedly-failing worker is parked with a red "session parked" banner: retry from the dashboard or run `aoe acp restart <session>`.
 
-The view auto-reconnects with exponential backoff if the WebSocket drops and resumes the transcript where it left off. A **Reconnecting…** line shows only once a drop outlasts two seconds, and not while the dashboard's Daemon unreachable banner already says so; once the attempts are exhausted it offers **Reconnect**, and returning the tab to the foreground reconnects immediately.
+The view auto-reconnects with exponential backoff if the WebSocket drops and resumes the transcript where it left off. A **Reconnecting…** line shows only once a drop outlasts two seconds, and not while the dashboard's Daemon unreachable banner already says so; once the attempts are exhausted, a **Connection lost** card at the end of the transcript offers **Reconnect**, and returning the tab to the foreground reconnects immediately. The card doesn't show while the Daemon itself is unreachable, since its banner says so; while an out-of-date adapter or a gone container has its card, **Reconnect** shows in the line above the transcript instead.
 
 ### Approval card vanished without resolving
 
@@ -135,14 +131,38 @@ rate_limit_failover_accounts = ["claude-a", "claude-b"]
 When a host session parks on a rate limit, the first listed account other than its own that is not known to be limited takes over. The session swaps exactly as in [Switching accounts manually](#switching-accounts-manually): the conversation is carried over, and the interrupted prompt is re-sent once as the next turn. The timed auto-resume does not also fire for that park.
 
 - The swap starts within a couple of seconds of the park. Until it lands, the session list carries `rate_limit_failover_to` with the account it is moving to, so a client can show the switch instead of the choice. The field is absent when failover is off, already tried, or no account has headroom. A session parked while the whole pool was limited fails over on a later pass once an account frees up, as long as its timed resume has not fired.
-- Limits are remembered per account, by its config directory, and shared by every session. A limit on one session's account keeps the other sessions from failing over into it, and an entry lapses at the reported reset. Each quota window the agent names (five-hour, seven-day) keeps its own deadline, and an account has headroom again only once every window has reset. An account that turns out to be rate limited when the session moves to it gets that limit recorded against itself, and the session stays on its own park and tries the next account. With the failover on, a park with no reset from the agent or its message follows the one-hour, doubling schedule of auto-resume, unless its account already has a reported deadline in force for the same window, which then applies instead; an estimate never shortens a reported deadline.
+- Limits are remembered per account, by its config directory, and shared by every session. A limit on one session's account keeps the other sessions from failing over into it, and an entry lapses at the reported reset, or earlier once any session finishes a turn that reached the model on that account (except a window of one model, such as a weekly Opus limit). Each quota window the agent names (five-hour, seven-day) keeps its own deadline, and an account has headroom again only once every window has reset. An account that turns out to be rate limited when the session moves to it gets that limit recorded against itself, and the session stays on its own park and tries the next account. With the failover on, a park with no reset from the agent or its message follows the one-hour, doubling schedule of auto-resume, unless its account already has a reported deadline in force for the same window, which then applies instead; an estimate never shortens a reported deadline.
 - An account that fails to log in (a worker failing with `Authentication required`) is skipped for an hour.
 - Names that run another agent than the session, or have no `[session.agent_config_dir]` entry that resolves, are ignored with a warning: a pool account never falls back to the environment or the default directory.
 - The normal banner stays, and nothing changes, for sandboxed sessions, agents without a transcript layout (only Claude has one), a session with no recorded conversation, and when no listed account has headroom. A pool that is entirely limited leaves the session parked with the banner; with `rate_limit_auto_resume` on (default off) it waits for the reset under the usual auto-resume budget and ends in "Auto-resume stopped".
 - At most two failover restarts run at once; others retry on the next pass.
 - A swap that fails for a reason that may pass (a worker still stopping, a failed start) is attempted up to three times in all, with a growing delay between attempts, and the account change is undone so the session stays on its own account. After that, or after a refusal by design, the session stays parked, and the usual auto-resume schedule applies if `rate_limit_auto_resume` is on.
-- The session stays on the new account; there is no automatic switch back.
+- The session stays on the new account until it is started or restarted; see the preference order below for moving back.
 - The setting is local-only: the web dashboard does not show or write it.
+
+#### Using the pool as a preference order
+
+With `rate_limit_prefer_first_account = true` next to `rate_limit_failover = true`, the list order decides where sessions run. Put the smallest plan first and the largest last, so the largest stays the fallback. Every account needs its own `[session.agent_config_dir]` entry, the built-in `claude` too, or the pool ignores it:
+
+```toml
+[acp]
+rate_limit_failover = true
+rate_limit_prefer_first_account = true
+rate_limit_failover_accounts = ["claude", "claude-small", "claude-large"]
+
+[session.agent_detect_as]
+claude-small = "claude"
+claude-large = "claude"
+
+[session.agent_config_dir]
+claude = "~/.claude"
+claude-small = "~/.claude-small"
+claude-large = "~/.claude-large"
+```
+
+- A new structured host session, a start or restart of one on a pool account, and a prompt that wakes one, runs on the first listed account that is not known to be limited or logged out. A session that failed over to a later account moves back up on its next start, restart or wake once an earlier account has reset. Sessions a plugin creates start and stay on the agent it names, and so do sessions created with their own launch command while both settings are on. When every account is limited, or the move cannot carry the conversation, the session stays where it is.
+- Naming one account of the pool when you create, restart or switch the account of a session pins the session to it: the order no longer moves it. Choosing the agent the pool stands for, its first built-in agent such as `claude` or its first account when it lists no built-in one, frees the session again and lets the order pick.
+- Forks and imports created while both settings are on are pinned to the account their conversation was recorded on. Older ones are not pinned: one that never started stays put until its first start has seeded its conversation, and from then on it moves on its next start, restart or wake like any other session.
 
 You are responsible for complying with the agent provider's terms for the accounts you configure.
 

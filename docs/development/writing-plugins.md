@@ -20,7 +20,7 @@ Every plugin declares identity, what it contributes, and, with a worker, how to 
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 44
+api_version = 53
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 
@@ -41,6 +41,8 @@ slot = "pane"
 id = "my_plugin_pane"
 ```
 
+A dashboard page can follow a setting like `enabled`: set `visible_when` on its `[[ui]]` entry. See [Pages](../plugin-api.md#pages).
+
 Pick an `id` outside the reserved `aoe.*` and `agent-of-empires.*` namespaces, set `api_version` to the schema version you target, and set `aoe_version` to the host range you have tested.
 
 A command is a flat top-level `aoe` verb unless it names a `group`. Declare a `[[command_groups]]` verb, set `group` on the commands it carries, and the CLI nests them as `aoe <group> <command>`; core and earlier plugins keep their claim on a name. See [Command groups](../plugin-api.md#command-groups-api_version--27).
@@ -50,6 +52,8 @@ A worker requests only the grants it uses. `runtime.worker` is required to run a
 Agent integrations are optional contributions, not worker RPCs. They require `api_version >= 19`; launch, detection, and reply-fallback extensions require API 21 and a host that implements them. Provider-native status and replies also require `session.integration`. When declared, `session.integration` requires valid, nonempty `provider_versions` on every integration entry. See [Agent integrations](../plugin-api.md#agent-integrations) for the launch grammar, supported capture declarations, and communication contract. An agent whose ACP server is a subcommand of its own binary, such as `grok agent stdio`, declares the arguments in `acp.adapter_args` (API 42); see [ACP agent contribution](../plugin-api.md#acp-agent-contribution-api-37).
 
 An active provider owns terminal status: with `detection.mode = "native_only"`, an unavailable or invalid report produces Unknown, except for a sandboxed session with no usable report, which keeps pane detection because its reports arrive through a bind-mounted hook directory a pre-existing container may lack. A pane that has ended is the other exception, and it applies inside a sandbox too: the session reads Error rather than an owned Unknown or a declared rule's verdict. A `native_or_pane` declaration instead steps aside for those reports, so its `detection.pane` rules decide until a report describes the session, or until the plugin writes a hook status for it, which decides ahead of the rules. A `running` hook that has gone 900 seconds without another write stops deciding, and the rules read the pane again. A provider that keeps reporting while its `provider_version` is outside, or unparseable against, the declaration's `provider_versions` always steps aside: its report is not consumed, the session keeps its pane rules, and the host logs the reported version and the declared ranges. Declared pane rules exist only while the plugin is active, so disabling or removing it withdraws them and normal pane detection applies. Two active plugins claiming one command-bearing tool make the name ambiguous, and then neither one's rules are installed.
+
+A plugin that ships an agent-side extension declares its files under `[agent_integrations.extension]` (`api_version >= 46`). The Daemon offers to install them when a Client first creates a Session for that agent, records the answer for each resolved config directory, and offers an update when a newer version changes its files or config directory (a version bump with the same files in the same directory needs no new answer). The TUI, the web dashboard and `aoe add --interactive` each ask the Daemon for the offer and send the answer back. It replaces or removes only the files it wrote and still owns, and it refuses a target another tool wrote or one it cannot verify.
 
 The install approval lists each declared tool, launch command, and agent declaration. Updates that add or change an integration require approval again; removals alone do not. The command runs as the host user only when a user launches that agent.
 

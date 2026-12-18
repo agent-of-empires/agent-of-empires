@@ -12,7 +12,10 @@ pub async fn list_agent_sessions(
     owned: &Owned,
 ) -> Result<ImportableList, ListSessionsError> {
     let mut spec = in_proc_spec(&AgentRegistry::with_defaults(), agent)?;
-    if !crate::cli::acp::command_present(&spec.command) {
+    // A pinned adapter is checked at spawn, against the profile's launch environment.
+    if !crate::acp::adapters::is_bundled(&spec.command)
+        && !crate::acp::command_lookup::command_present(&spec.command)
+    {
         return Err(ListSessionsError::NotInstalled);
     }
     if spec.command.contains("${aoe_data_dir}") {
@@ -88,6 +91,7 @@ async fn list_with_spec(
         mcp_servers: Vec::new(),
         seed_history_replay: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,

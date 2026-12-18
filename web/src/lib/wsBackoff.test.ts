@@ -4,11 +4,7 @@
 // backoff schedule. A regression here would either hammer a dead server
 // or stretch the first retry past the user-perceptible threshold.
 //
-// Schedule was tightened from the old exponential curve (1s, 2s, 4s, 8s,
-// 16s, 30s, 30s; worst case ~91s) to a fast-start array (200ms, 400ms,
-// 800ms, 1.5s, 3s, 6s, 10s; worst case ~22s) to absorb tmux warm-up
-// during first-session-open without keeping the client asleep on a 30s
-// timer once the server is finally ready. See #1455.
+// The fast start absorbs tmux warm-up when a Session first opens (#1455).
 
 import { expect, it } from "vitest";
 import { retryDelayMs } from "./wsBackoff";

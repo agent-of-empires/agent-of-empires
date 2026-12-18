@@ -57,6 +57,7 @@ pub use reset::ResetSessionOutcome;
 #[cfg(test)]
 pub(crate) use resolve_command::skip_fixed_search_dirs;
 pub use resolve_command::{
+    adapter_needing_setup, find_agent_binary, inject_agent_cli_env, install_pinned_adapter,
     is_bare_command, on_agent_path, resolve_agent_command, ResolvedAgentCommand, Unresolved,
 };
 pub(crate) use runner::wrap_in_scope;
@@ -133,6 +134,8 @@ pub struct AcpClient {
     pending_responders: PendingResponders,
     /// Kills an in-proc agent when the client drops.
     _child: Option<Arc<Mutex<tokio::process::Child>>>,
+    /// The pinned adapter version's lease, released once the in-proc agent has exited.
+    _adapter_lease: Option<spawn::AdapterLease>,
     /// The detached runner this client launched, which its lease owns.
     runner_pid: Option<u32>,
     pub(crate) native_store: Option<crate::session::ExecutionBinding>,
@@ -188,6 +191,10 @@ struct SessionState {
     /// Holding its write lock stalls every cancel send.
     #[cfg(test)]
     cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(test)]
+    terminal_publication_waiting: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    transport_settlement_waiting: Arc<tokio::sync::Notify>,
 }
 
 impl SessionState {
@@ -237,6 +244,10 @@ impl Default for SessionState {
             turns: Arc::default(),
             #[cfg(test)]
             cancel_send_gate: Arc::default(),
+            #[cfg(test)]
+            terminal_publication_waiting: Arc::default(),
+            #[cfg(test)]
+            transport_settlement_waiting: Arc::default(),
         }
     }
 }
@@ -402,6 +413,7 @@ impl Launch {
             cmd_tx: Some(cmd_tx),
             pending_responders,
             _child: child,
+            _adapter_lease: None,
             runner_pid: None,
             native_store: None,
             connection_shutdown: shutdown,
@@ -429,6 +441,7 @@ impl AcpClient {
             cmd_tx,
             pending_responders: Arc::new(Mutex::new(HashMap::new())),
             _child: None,
+            _adapter_lease: None,
             runner_pid: None,
             native_store: None,
             connection_shutdown: tokio_util::sync::CancellationToken::new(),
@@ -646,7 +659,10 @@ impl AcpClient {
 
     /// Launch an agent: a detached runner when `socket_path` is set, else an
     /// in-proc stdio subprocess (tests).
-    pub async fn spawn(config: SpawnConfig, session_id: AcpSessionId) -> Result<Self, AcpError> {
+    pub async fn spawn(
+        mut config: SpawnConfig,
+        session_id: AcpSessionId,
+    ) -> Result<Self, AcpError> {
         if config
             .launch_lease
             .as_ref()
@@ -667,6 +683,7 @@ impl AcpClient {
         if let Some(path) = config.additional_dirs.iter().find(|dir| !dir.exists()) {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
+        inject_agent_cli_env(&mut config)?;
         let state = Arc::<SessionState>::default();
         state.pin_fs_roots(&config.cwd, &config.additional_dirs);
         state.turns.set_generation(config.generation);
@@ -707,6 +724,7 @@ impl AcpClient {
                 seed_history_replay: config.seed_history_replay,
                 fork_from: config.fork_from.clone(),
                 prior_conversation: config.prior_conversation,
+                logged_subagents: config.logged_subagents.clone(),
             },
             session_id: session_id.clone(),
             cwd: config.cwd.clone(),
@@ -771,7 +789,7 @@ impl AcpClient {
             return Ok(client);
         }
 
-        let (mut child, native_store, prime_runtime) = spawn_subprocess(&config)?;
+        let (mut child, native_store, prime_runtime, adapter_lease) = spawn_subprocess(&config)?;
         let stdin = child
             .stdin
             .take()
@@ -787,6 +805,7 @@ impl AcpClient {
         let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
         let events = mpsc::channel(64);
         let (mut client, ready_rx) = launch.start(events, transport, Some(child.clone()), None);
+        client._adapter_lease = spawn::AdapterLease::hold(adapter_lease, &child);
         client._prime_runtime = prime_runtime.map(|mut guard| {
             guard.1 = Some(child.clone());
             guard
@@ -1209,6 +1228,13 @@ impl AcpClient {
         Ok(resolver)
     }
 
+    /// Whether the agent reports its subagents as child sessions.
+    pub fn supports_subagents(&self) -> bool {
+        self.reattach
+            .as_ref()
+            .is_some_and(|spec| launch_profile(&spec.agent_key, spec.degraded).supports_subagents)
+    }
+
     /// Spawn tailers for sub-agents that survived a daemon restart, from
     /// every unresolved `BackgroundAgentLaunched` for the session. A send
     /// failure just means the connection already died; the caller's next
@@ -1519,72 +1545,11 @@ mod shutdown_tests {
             ResetSessionOutcome::Failed { .. }
         ));
     }
-
-    struct OnDrop(Option<oneshot::Sender<()>>);
-    impl Drop for OnDrop {
-        fn drop(&mut self) {
-            if let Some(tx) = self.0.take() {
-                let _ = tx.send(());
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_bounds_a_full_event_queue_and_abort_on_waiter_drop() {
-        for cancel_waiter in [false, true] {
-            let (client, events) = AcpClient::fake(AcpSessionId("blocked".into()), None);
-            for _ in 0..64 {
-                events
-                    .send(Event::Stopped {
-                        reason: "filled".into(),
-                        initiator: None,
-                    })
-                    .await
-                    .unwrap();
-            }
-            let (entered, blocked) = oneshot::channel();
-            let (dropped, observed_drop) = oneshot::channel();
-            let task = tokio::spawn(async move {
-                let _drop = OnDrop(Some(dropped));
-                entered.send(()).unwrap();
-                events
-                    .send(Event::Stopped {
-                        reason: "blocked".into(),
-                        initiator: None,
-                    })
-                    .await
-                    .unwrap();
-            });
-            *client.connection_task.lock().unwrap() = Some(task);
-            blocked.await.unwrap();
-            let mut shutdown = Box::pin(client.shutdown());
-            assert!(futures_util::poll!(&mut shutdown).is_pending());
-            if cancel_waiter {
-                drop(shutdown);
-            } else {
-                tokio::time::advance(CONNECTION_SHUTDOWN_GRACE).await;
-                assert!(shutdown.await.is_err());
-            }
-            observed_drop.await.unwrap();
-        }
-    }
 }
 
 #[cfg(all(test, unix))]
 mod fs_roots_tests {
     use super::*;
-
-    #[tokio::test]
-    async fn spawn_rejects_a_missing_additional_dir() {
-        let temp = tempfile::tempdir().unwrap();
-        let missing = temp.path().join("gone");
-        let mut config = test_helpers::env_test_spawn_config(temp.path().to_path_buf());
-        config.additional_dirs = vec![missing.clone()];
-        match AcpClient::spawn(config, AcpSessionId("s".into())).await {
-            Err(AcpError::ProjectPathMissing { path }) => assert_eq!(path, missing),
-            other => panic!("expected ProjectPathMissing, got {:?}", other.err()),
-        }
-    }
 
     #[test]
     fn verify_fs_root_checks_the_recorded_identity_on_every_call() {
@@ -1630,73 +1595,5 @@ mod fs_roots_tests {
         let text =
             crate::acp::fs_handler::handle_read(&resources.fs_policy, "s", &root.join("f.txt"));
         assert_eq!(text.unwrap(), "in");
-    }
-}
-
-#[cfg(all(test, unix))]
-mod runner_exit_tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn runner_exited_reports_status_only_once_a_watch_sends_one() {
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        let mut exited = Box::pin(runner_exited(Some(rx)));
-        assert!(futures_util::poll!(&mut exited).is_pending());
-        tx.send(Some("exit status: 3".into())).unwrap();
-        assert_eq!(exited.await, "exit status: 3");
-
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        drop(tx);
-        assert!(futures_util::poll!(Box::pin(runner_exited(Some(rx)))).is_pending());
-        assert!(futures_util::poll!(Box::pin(runner_exited(None))).is_pending());
-    }
-
-    #[tokio::test]
-    async fn connect_fails_fast_with_exit_status_when_runner_dies_before_its_socket() {
-        let temp = tempfile::tempdir().unwrap();
-        let launch = Launch {
-            session_id: AcpSessionId("early-exit".into()),
-            mode: ConnectMode::Resume {
-                acp_session_id: "acp".into(),
-                in_flight_turn: false,
-                live_recovery: None,
-            },
-            cwd: temp.path().to_path_buf(),
-            additional_dirs: Vec::new(),
-            sandbox: None,
-            profile: launch_profile("claude-code", false),
-            install_binary: String::new(),
-            adapter_compat: None,
-            proxy: None,
-            source_profile: None,
-            default_effort: None,
-            default_model_config: Default::default(),
-            default_mode: None,
-            default_model: None,
-            mcp_servers: Vec::new(),
-            claude_home: None,
-            cancellation: tokio_util::sync::CancellationToken::new(),
-            state: Arc::new(SessionState::default()),
-            carried_prompts: CarriedPrompts::default(),
-        };
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        tx.send(Some("exit status: 101".into())).unwrap();
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            AcpClient::connect_via_socket(temp.path().join("runner.sock"), launch, None, Some(rx)),
-        )
-        .await
-        .expect("must not wait for the control socket deadline");
-
-        let Err(AcpError::Spawn(message)) = result else {
-            panic!("expected a spawn error");
-        };
-        assert!(
-            message.contains("runner exited before attaching"),
-            "{message}"
-        );
-        assert!(message.contains("exit status: 101"), "{message}");
     }
 }

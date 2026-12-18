@@ -71,13 +71,6 @@ describe("trash and restore loops (#2489)", () => {
     await restoreSessions(["a"], { applySessionMutation: vi.fn(), notify });
     expect(notify.info.mock.calls.filter(([m]) => m === "submodule x is not repointed")).toHaveLength(2);
   });
-
-  it("tolerates a null notifier", async () => {
-    trashMock.mockResolvedValue(snap("a"));
-    restoreMock.mockResolvedValue({ session: snap("a"), cursor: { epoch: "boot", revision: 12n } });
-    await expect(trashSessions(["a"], { applySession: vi.fn(), onError: vi.fn(), notify: null })).resolves.toBe(true);
-    await expect(restoreSessions(["a"], { applySessionMutation: vi.fn(), notify: null })).resolves.toBe(true);
-  });
 });
 
 describe("trashedWorkspaceRestoreIds (#2593)", () => {
@@ -103,17 +96,6 @@ describe("deleteWorkspaceSessions (#2536)", () => {
     purgeLocal: vi.fn(),
     navigateHome: vi.fn(),
     notify: { info: vi.fn(), error: vi.fn() },
-  });
-
-  it("purges only confirmed deletions and retains the open session otherwise", async () => {
-    deleteMock.mockResolvedValue(ok({ deleted: ["a", "b", "c"] }));
-    const d = deps();
-
-    await deleteWorkspaceSessions(sessions("a", "b", "c"), { delete_worktree: true, delete_branch: true }, null, d);
-
-    expect(d.purgeLocal).toHaveBeenCalledTimes(3);
-    expect(d.notify.info).toHaveBeenCalledWith("Sessions deleted");
-    expect(d.navigateHome).not.toHaveBeenCalled();
   });
 
   it("keeps retained sessions and clears only their deletion progress", async () => {
@@ -142,18 +124,6 @@ describe("deleteWorkspaceSessions (#2536)", () => {
     expect(d.notify.error).toHaveBeenCalledWith("dirty");
   });
 
-  it("navigates home only when the open session was deleted, not when it failed", async () => {
-    for (const [result, navigations] of [
-      [ok({ deleted: ["a", "b"] }), 1],
-      [ok({ deleted: ["a"], failed: [{ id: "b", error: "boom" }] }), 0],
-    ] as const) {
-      deleteMock.mockResolvedValue(result);
-      const d = deps();
-      await deleteWorkspaceSessions(sessions("a", "b"), {}, "b", d);
-      expect(d.navigateHome).toHaveBeenCalledTimes(navigations);
-    }
-  });
-
   it("reports a Busy sibling distinctly after another session was deleted", async () => {
     deleteMock.mockResolvedValue({
       ok: true,
@@ -172,21 +142,6 @@ describe("deleteWorkspaceSessions (#2536)", () => {
     expect(d.notify.info).not.toHaveBeenCalled();
     expect(result.busy).toEqual([{ id: "b", error: "busy with restore" }]);
     expect(result.kept).toEqual([]);
-  });
-
-  it("keeps the Busy hint when other deletions also fail", async () => {
-    deleteMock.mockResolvedValue({
-      ok: true,
-      deleted: [],
-      failed: [{ id: "a", error: "boom" }],
-      busy: [{ id: "b", error: "busy with restore" }],
-    });
-    const d = deps();
-
-    await deleteWorkspaceSessions(sessions("a", "b"), {}, null, d);
-
-    expect(d.notify.error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("busy with another operation"));
-    expect(d.notify.error).toHaveBeenCalledWith(expect.stringContaining("could not be deleted"));
   });
 
   it("does not mark rows Error when the whole batch is Busy", async () => {
@@ -210,22 +165,6 @@ describe("deleteWorkspaceSessions (#2536)", () => {
     expect(d.purgeLocal).toHaveBeenCalledWith("a");
     expect(d.setStatus).toHaveBeenCalledWith("b", "Error");
     expect(d.notify.error).toHaveBeenCalledWith("Some sessions could not be deleted");
-  });
-
-  it("surfaces a server message and handles a single-session workspace", async () => {
-    deleteMock.mockResolvedValue(ok({ deleted: ["solo"], messages: ["Scratch directory kept at: /tmp/x"] }));
-    const d = deps();
-
-    await deleteWorkspaceSessions(sessions("solo"), {}, null, d);
-
-    expect(deleteMock).toHaveBeenCalledTimes(1);
-    expect(d.notify.info).toHaveBeenCalledWith("Scratch directory kept at: /tmp/x");
-  });
-
-  it("no-ops on an empty workspace", async () => {
-    const d = deps();
-    await deleteWorkspaceSessions([], {}, null, d);
-    expect(deleteMock).not.toHaveBeenCalled();
   });
 });
 

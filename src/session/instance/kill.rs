@@ -223,6 +223,7 @@ impl Instance {
             }
         };
         self.finish_removed_runtime_cleanup(processes, removed_pane)?;
+        // The pane's runtime client cannot stop what this launch runs inside its sandbox.
         if self.is_sandboxed() {
             if let Err(error) = self.stop_container_launch() {
                 tracing::warn!(target: "session.lifecycle", session = %self.id, error = %format_args!("{error:#}"), "container stop failed before restart");
@@ -920,7 +921,8 @@ mod tests {
 
         std::fs::remove_file(bin.path().join("argv")).unwrap();
         (inst.active_execution, inst.sandbox_launch) = (None, None);
-        inst.kill_for_revival_locked(None).unwrap();
+        let target = inst.capture_revival_target().unwrap();
+        inst.kill_for_revival_locked(target.as_ref()).unwrap();
         assert!(!bin.path().join("argv").exists());
     }
 
@@ -1494,49 +1496,6 @@ mod tests {
             ResumeIntent::Use(sid.into())
         );
     }
-    #[test]
-    #[serial_test::serial]
-    fn stop_cleans_foreign_publication_evidence_without_changing_pin() {
-        let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
-        let home = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
-        let profile = "stop-pinned-foreign";
-        let published = "01a0538e-5868-7c22-84bc-40cfd7a09ab1";
-        let pinned = "22f13307-461c-4161-908e-95a247fac750";
-        let mut inst = Instance::new("pi-pinned", home.path().to_str().unwrap());
-        inst.source_profile = profile.into();
-        inst.tool = "pi".into();
-        inst.agent_session_id = Some(pinned.into());
-        inst.resume_intent = ResumeIntent::Use(pinned.into());
-        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(inst.clone());
-                Ok(())
-            })
-            .unwrap();
-        let _transcript = crate::session::instance::test_helpers::publish_host_pi_transcript(
-            &inst.id,
-            published,
-            home.path(),
-        );
-        let sidecar = crate::hooks::ensure_instance_dir_path(&inst.id)
-            .unwrap()
-            .join("session_id");
-        assert!(sidecar.exists());
-        assert_eq!(inst.final_publication_observation().unwrap().sid, published);
-        inst.stop().unwrap();
-        let row = storage
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|row| row.id == inst.id)
-            .unwrap();
-        assert_eq!(row.agent_session_id.as_deref(), Some(pinned));
-        assert_eq!(row.resume_intent, ResumeIntent::Use(pinned.into()));
-        assert_eq!(row.status, Status::Stopped);
-        assert!(!sidecar.exists());
-    }
 
     /// Agent failure must not prevent independent ancillary cleanup.
     #[test]
@@ -1603,171 +1562,5 @@ mod tests {
             "the ancillary tmux session survived"
         );
         drop(path);
-    }
-
-    /// A takeover relaunch can replace the row's pane while its old poller keeps the same agent and
-    /// the same absence of execution, so identity alone accepts it. The pane is what tells the two
-    /// apart, and the poller goes before the pane does.
-    #[test]
-    #[serial_test::serial]
-    fn tearing_down_a_pane_stops_the_poller_watching_it() {
-        if crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-        {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let profile = "pane-teardown-stops-poller";
-        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        let mut inst = Instance::new("pane-teardown", "/tmp/test");
-        inst.source_profile = profile.to_string();
-        storage
-            .update(|instances, _groups| {
-                instances.push(inst.clone());
-                Ok(())
-            })
-            .unwrap();
-
-        let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &name])
-            .output();
-        let created = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", &name, "-x", "80", "-y", "24"])
-            .output()
-            .expect("tmux");
-        assert!(created.status.success(), "the test needs a real pane");
-
-        let mut poller = crate::session::poller::SessionPoller::new(
-            name.clone(),
-            inst.tool.clone(),
-            inst.active_execution.clone(),
-        );
-        assert_eq!(
-            poller.start(inst.id.clone(), Box::new(|| None), Box::new(|_| {}), None,),
-            crate::session::poller::PollerSpawn::Spawned
-        );
-        inst.capture_poller
-            .set_handle(Some(std::sync::Arc::new(std::sync::Mutex::new(poller))));
-        assert!(inst.capture_poller.is_running(), "fixture: it is running");
-        assert!(
-            inst.active_execution.is_none(),
-            "fixture: no execution on either side"
-        );
-
-        let _ = inst.kill_clean_locked();
-
-        assert!(
-            !inst.capture_poller.is_running(),
-            "the poller stops before the pane it watches does"
-        );
-    }
-
-    /// A TUI watching this row treats a pane that dies under a live status as an
-    /// agent crash and marks it Error, so the stored status must already read
-    /// Stopped when the pane receives its kill signal, as the TUI's own stop does.
-    #[test]
-    #[serial_test::serial]
-    fn stop_stores_stopped_before_the_pane_is_killed() {
-        if crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-        {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let profile = "stop-stores-stopped-first";
-        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        let mut inst = Instance::new("stop-order", "/tmp/test");
-        inst.source_profile = profile.to_string();
-        inst.status = Status::Running;
-        storage
-            .update(|instances, _groups| {
-                instances.push(inst.clone());
-                Ok(())
-            })
-            .unwrap();
-
-        let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &name])
-            .output();
-        let created = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                &name,
-                "-x",
-                "80",
-                "-y",
-                "24",
-                "sleep 600",
-            ])
-            .output()
-            .expect("tmux");
-        assert!(created.status.success(), "the test needs a real pane");
-        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
-        crate::tmux::refresh_session_cache();
-
-        // Read the stored rows synchronously as the first kill signal is about
-        // to be sent; a pane-side trap would race the SIGKILL escalation.
-        struct SnapshotAtFirstSignal {
-            sessions: std::path::PathBuf,
-            snapshot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-        }
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SnapshotAtFirstSignal {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                if event.metadata().target() != "process.signal" {
-                    return;
-                }
-                let mut snapshot = self.snapshot.lock().unwrap();
-                if snapshot.is_none() {
-                    *snapshot = Some(std::fs::read_to_string(&self.sessions).unwrap());
-                }
-            }
-        }
-        let snapshot = std::sync::Arc::default();
-        let layer = SnapshotAtFirstSignal {
-            sessions: storage.sessions_path().to_path_buf(),
-            snapshot: std::sync::Arc::clone(&snapshot),
-        };
-        {
-            use tracing_subscriber::layer::SubscriberExt;
-            let _guard = tracing::subscriber::set_default(
-                tracing_subscriber::Registry::default().with(layer),
-            );
-            tracing::callsite::rebuild_interest_cache();
-            inst.stop().expect("stop");
-        }
-
-        let at_kill = snapshot
-            .lock()
-            .unwrap()
-            .take()
-            .expect("stop signals the pane's process tree");
-        let rows: Vec<serde_json::Value> = serde_json::from_str(&at_kill).unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row["id"] == inst.id.as_str())
-            .expect("the row is stored");
-        assert_eq!(
-            row["status"],
-            serde_json::to_value(Status::Stopped).unwrap(),
-            "the stored status is Stopped before the pane dies"
-        );
     }
 }

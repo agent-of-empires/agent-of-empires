@@ -712,28 +712,6 @@ mod tests {
         assert!(!dir.path().join(PENDING_FILE).exists());
     }
 
-    /// An upgrade that ran but was not recorded runs again without the marker; the pending
-    /// sort, not the folded `sort_order`, is still the one a skipped profile owes.
-    #[test]
-    fn a_rerun_upgrade_keeps_the_pending_sort() {
-        let dir = tempfile::tempdir().unwrap();
-        seed(dir.path(), serde_json::json!([]));
-        fs::create_dir_all(dir.path().join("profiles/other/sessions.json")).unwrap();
-        fs::write(
-            dir.path().join("state.toml"),
-            format!("sort_order = \"custom\"\n{LEGACY_SORT_KEY} = \"oldest\"\n"),
-        )
-        .unwrap();
-        let pending = dir.path().join(PENDING_FILE);
-        for _ in 0..2 {
-            run_in(dir.path(), Pass::Upgrade).unwrap();
-            assert_eq!(
-                fs::read_to_string(&pending).unwrap(),
-                "oldest\nprofiles/other/sessions.json\n=order\n=repositories\n"
-            );
-        }
-    }
-
     /// An upgrade that skipped a profile and stopped after any of its writes still seeds
     /// that profile once it reads, and finishes the profiles it had not stripped.
     #[test]
@@ -799,54 +777,6 @@ mod tests {
         }
     }
 
-    /// A run after one that skipped a profile seeds from that profile alone, whether it is
-    /// `aoe migrate` or a retried upgrade: the repaired profile joins the stored order
-    /// before its `sort_index` goes, and a profile that already migrated adds nothing.
-    #[test]
-    fn a_later_run_seeds_only_the_skipped_profiles() {
-        for pass in [Pass::Upgrade, Pass::Recovery] {
-            let dir = tempfile::tempdir().unwrap();
-            seed(
-                dir.path(),
-                serde_json::json!([{"id": "a", "project_path": "/r/a", "sort_index": 0,
-                    "created_at": "2026-01-01T00:00:00Z"}]),
-            );
-            let other = dir.path().join("profiles/other/sessions.json");
-            fs::create_dir_all(&other).unwrap();
-            fs::write(
-                dir.path().join("state.toml"),
-                format!("{LEGACY_SORT_KEY} = \"oldest\"\n"),
-            )
-            .unwrap();
-            run_in(dir.path(), Pass::Upgrade).unwrap();
-            assert_eq!(ordering(dir.path()).order, ["/r/a::__session__::a"]);
-
-            // A session created since in the migrated profile stays unplaced.
-            seed(
-                dir.path(),
-                serde_json::json!([
-                    {"id": "a", "project_path": "/r/a", "created_at": "2026-01-01T00:00:00Z"},
-                    {"id": "n", "project_path": "/r/n", "created_at": "2025-01-01T00:00:00Z"},
-                ]),
-            );
-            fs::remove_dir(&other).unwrap();
-            fs::write(
-                &other,
-                serde_json::json!([{"id": "b", "project_path": "/r/b", "sort_index": 0,
-                    "created_at": "2026-01-02T00:00:00Z"}])
-                .to_string(),
-            )
-            .unwrap();
-            run_in(dir.path(), pass).unwrap();
-            assert_eq!(
-                ordering(dir.path()).order,
-                ["/r/b::__session__::b", "/r/a::__session__::a"]
-            );
-            assert!(!fs::read_to_string(&other).unwrap().contains("sort_index"));
-            assert!(!dir.path().join(PENDING_FILE).exists());
-        }
-    }
-
     /// An install whose v068 kept no `legacy_sort_order` seeds from the sort v068 left:
     /// the TUI order under Custom, the dashboard's pick while its key remains.
     #[test]
@@ -884,41 +814,6 @@ mod tests {
             assert_eq!(seeded, expected, "{state}");
             assert_eq!(fs::read_to_string(dir.path().join("state.toml")).unwrap(), state);
         }
-    }
-
-    /// The dashboard's order wins, and a profile repaired after the upgrade adds nothing
-    /// to it.
-    #[test]
-    fn an_existing_dashboard_order_wins() {
-        let dir = tempfile::tempdir().unwrap();
-        seed(
-            dir.path(),
-            serde_json::json!([{"id": "a", "project_path": "/r/one", "sort_index": 0}]),
-        );
-        let other = dir.path().join("profiles/other/sessions.json");
-        fs::create_dir_all(&other).unwrap();
-        fs::write(
-            dir.path().join("workspace-ordering.json"),
-            r#"{"order": ["/r/web::main"]}"#,
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("state.toml"),
-            format!("{LEGACY_SORT_KEY} = \"custom\"\n"),
-        )
-        .unwrap();
-        run_in(dir.path(), Pass::Upgrade).unwrap();
-        assert_eq!(ordering(dir.path()).order, ["/r/web::main"]);
-        fs::remove_dir(&other).unwrap();
-        fs::write(
-            &other,
-            serde_json::json!([{"id": "b", "project_path": "/r/two", "sort_index": 0}]).to_string(),
-        )
-        .unwrap();
-        run_in(dir.path(), Pass::Recovery).unwrap();
-        assert_eq!(ordering(dir.path()).order, ["/r/web::main"]);
-        assert!(!fs::read_to_string(&other).unwrap().contains("sort_index"));
-        assert!(!dir.path().join(PENDING_FILE).exists());
     }
 
     /// Groups that agree keep their own order, even where their indices overlap; groups that

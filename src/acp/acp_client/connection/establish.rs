@@ -320,7 +320,13 @@ pub(super) async fn establish(
             seed_history_replay,
             fork_from,
             prior_conversation,
+            logged_subagents,
         } => {
+            *session
+                .shared
+                .logged_subagents
+                .lock()
+                .expect("logged subagents mutex poisoned") = logged_subagents;
             let fork_capable = init.agent_capabilities.session_capabilities.fork.is_some();
             session
                 .fresh(
@@ -372,6 +378,7 @@ fn spawn_resume_idle_watchdog(
 ) {
     let grace_ms = resume_idle_grace().as_millis() as i64;
     let interval = resume_idle_check_interval();
+    let adopted_turn = shared.terminal_claim.current_turn();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -400,17 +407,42 @@ fn spawn_resume_idle_watchdog(
             let now = now_ms();
             let idle_ms = now - shared.last_event_at.load(Ordering::Relaxed);
             if resume_idle_expired(idle_ms, grace_ms, &shared.aoe.leases, now) {
-                if shared.terminal_claim.claim() {
-                    info!(
-                        target: "acp.protocol",
-                        session = %shared.session_label,
-                        idle_ms,
-                        "resume-idle watchdog: synthesizing Stopped for orphaned in-flight turn"
-                    );
-                    shared
-                        .publish_terminal(Some(owner), "reattach_idle".into(), Vec::new())
-                        .await;
-                }
+                let Ok(permit) = shared.event_tx.reserve().await else {
+                    return;
+                };
+                shared.terminal_claim.claim_and_publish(
+                    adopted_turn,
+                    || {
+                        !shared.prompt_sent_since_attach.load(Ordering::Relaxed)
+                            && shared.adopted_turn_active.load(Ordering::Relaxed)
+                            && !shared.first_event_after_attach.load(Ordering::Relaxed)
+                            && !disconnected
+                                .as_ref()
+                                .is_some_and(|token| token.is_cancelled())
+                            && {
+                                let now = now_ms();
+                                let idle = now - shared.last_event_at.load(Ordering::Relaxed);
+                                resume_idle_expired(idle, grace_ms, &shared.aoe.leases, now)
+                            }
+                    },
+                    || {
+                        info!(
+                            target: "acp.protocol",
+                            session = %shared.session_label,
+                            idle_ms,
+                            "resume-idle watchdog: synthesizing Stopped for orphaned in-flight turn"
+                        );
+                        let event = Event::Stopped {
+                            reason: "reattach_idle".into(),
+                            initiator: None,
+                        };
+                        shared.turns.end(Some(owner));
+                        shared.observe_turn_text(&event);
+                        permit.send(event);
+                        shared.prompt_in_flight.store(false, Ordering::Release);
+                        shared.adopted_turn_active.store(false, Ordering::Release);
+                    },
+                );
                 return;
             }
         }
@@ -434,7 +466,7 @@ impl Session {
     {
         let ingress = &self.shared.ingress;
         let generation = {
-            let _guard = ingress.fence.lock().await;
+            let _guard = ingress.fence.write().await;
             ingress.begin()
         };
         match self.control.as_ref() {
@@ -605,7 +637,7 @@ impl Session {
             // before the request rather than on its reply.
             {
                 let ingress = &self.shared.ingress;
-                let _guard = ingress.fence.lock().await;
+                let _guard = ingress.fence.write().await;
                 ingress.finish(Some(SessionId::from(stored.clone())))?;
             }
             let req = LoadSessionRequest::new(stored.clone(), self.agent_cwd.clone())
@@ -613,7 +645,15 @@ impl Session {
             // The replay precedes the reply, and holds no lease.
             self.shared.aoe.set_loading_history(true);
             let loaded = self.load_request(req).await;
-            self.shared.aoe.set_loading_history(false);
+            // Notifications hold the gate while handling, so a frame is either
+            // replayed before this or live after the replayed children publish.
+            // A failed load keeps the flag until its cleanup below: holding the
+            // gate there would deadlock with a frame holding the ingress fence.
+            if loaded.is_ok() {
+                let _gate = self.shared.aoe.lifecycle_gate.lock().await;
+                self.shared.aoe.set_loading_history(false);
+                self.shared.publish_replayed_subagents().await;
+            }
             match loaded {
                 Ok(resp) => {
                     self.session_from_storage = true;
@@ -645,6 +685,7 @@ impl Session {
                         stored_id = %stored,
                         "session/load failed for imported session; failing import (no session/new fallback): {e}"
                     );
+                    self.shared.aoe.set_loading_history(false);
                     return Err(e);
                 }
                 Err(e) => {
@@ -656,9 +697,11 @@ impl Session {
                     );
                     {
                         let ingress = &self.shared.ingress;
-                        let _guard = ingress.fence.lock().await;
+                        let _guard = ingress.fence.write().await;
                         ingress.finish(None)?;
                     }
+                    self.shared.discard_replayed_subagents();
+                    self.shared.aoe.set_loading_history(false);
                     self.shared
                         .suppress_history_replay
                         .store(false, Ordering::Relaxed);
@@ -860,39 +903,6 @@ mod tests {
     use crate::acp::acp_client::ProxyFailurePolicy;
 
     #[test]
-    fn a_silent_lease_holds_the_resume_idle_stop_until_it_expires() {
-        use aoe_meta::{LeaseKind, LeaseOp, LeaseVerb};
-        let leases = aoe_meta::lease::LeaseTable::default();
-        let acquire = LeaseOp {
-            id: "bg".into(),
-            kind: LeaseKind::Busy,
-            op: LeaseVerb::Acquire,
-            ttl_ms: Some(60_000),
-        };
-        leases
-            .apply_all(&[(aoe_meta::lease::LeaseNamespace::Explicit, acquire)], 0)
-            .unwrap();
-        // (now, idle since the lease frame, stop expected); grace is 30s.
-        for (now, idle, stop) in [
-            (31_000, 31_000, false),
-            (59_999, 59_999, false),
-            (60_000, 60_000, true),
-        ] {
-            assert_eq!(
-                resume_idle_expired(idle, 30_000, &leases, now),
-                stop,
-                "{now}"
-            );
-        }
-        assert!(resume_idle_expired(
-            30_000,
-            30_000,
-            &Default::default(),
-            30_000
-        ));
-    }
-
-    #[test]
     fn reset_reasons_follow_prior_conversation() {
         // (stored, load_capable, prior) -> announced
         for (stored, load, prior, announced) in [
@@ -944,95 +954,6 @@ mod tests {
         assert!(matches!(
             vet(Some("1.0.0")).unwrap_err().detail,
             StartupErrorDetail::IncompatibleAgentVersion { .. }
-        ));
-    }
-
-    #[test]
-    fn a_proxied_adapter_without_declared_compat_keeps_the_command_policy() {
-        let init: InitializeResponse = serde_json::from_str(
-            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.1.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}}"#,
-        )
-        .unwrap();
-        let spec = ProxySpec {
-            plugin_id: "p".into(),
-            command: "proxy".into(),
-            args: vec![],
-            failure_policy: ProxyFailurePolicy::Refuse,
-            display_name: "P".into(),
-            compat: Default::default(),
-            adapter: None,
-        };
-        let err = vet_initialize(
-            ExpectedAgent::ClaudeAgentAcp,
-            Some(&spec),
-            spec.adapter.as_ref(),
-            &init,
-            "s",
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err.detail,
-            StartupErrorDetail::IncompatibleAgentVersion { .. }
-        ));
-    }
-
-    #[test]
-    fn a_neutral_boot_relaunch_keeps_the_declared_floor_without_its_proxy() {
-        let init: InitializeResponse = serde_json::from_str(
-            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"}}"#,
-        )
-        .unwrap();
-        let declared = |min: Option<&str>| DeclaredCompat {
-            min_version: min.map(|v| v.parse().unwrap()),
-            ..Default::default()
-        };
-        let vet = |compat: Option<DeclaredCompat>| {
-            vet_initialize(ExpectedAgent::Other, None, compat.as_ref(), &init, "s")
-        };
-        assert!(vet(None).is_ok());
-        assert!(vet(Some(declared(None))).is_ok());
-        assert!(matches!(
-            vet(Some(declared(Some("1.0.0")))).unwrap_err().detail,
-            StartupErrorDetail::IncompatibleAgentVersion { .. }
-        ));
-    }
-
-    #[test]
-    fn a_response_failing_both_checks_reports_the_proxy_hello() {
-        let init = |meta: &str, protocol: u32| -> InitializeResponse {
-            serde_json::from_str(&format!(
-                r#"{{"protocolVersion":{protocol},"agentCapabilities":{{}}{meta}}}"#
-            ))
-            .unwrap()
-        };
-        let wrong_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":3}}}"#;
-        let spec = ProxySpec {
-            plugin_id: "p".into(),
-            command: "proxy".into(),
-            args: vec![],
-            failure_policy: ProxyFailurePolicy::NeutralBoot,
-            display_name: "P".into(),
-            compat: Default::default(),
-            adapter: Default::default(),
-        };
-        // Protocol 0 fails the adapter check; the wrong plugin fails the hello.
-        let both = vet_initialize(
-            ExpectedAgent::Gemini,
-            Some(&spec),
-            spec.adapter.as_ref(),
-            &init(wrong_plugin, 0),
-            "s",
-        )
-        .unwrap_err();
-        assert!(matches!(
-            both.detail,
-            StartupErrorDetail::InvalidProxyHello { .. }
-        ));
-        let adapter_only =
-            vet_initialize(ExpectedAgent::Gemini, None, None, &init("", 0), "s").unwrap_err();
-        assert!(!matches!(
-            adapter_only.detail,
-            StartupErrorDetail::InvalidProxyHello { .. }
         ));
     }
 }

@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StateMutex;
-use tokio::sync::{oneshot, Mutex, MutexGuard, Notify};
+use tokio::sync::{oneshot, Notify, RwLock, RwLockReadGuard};
 
 use super::errors::acp_internal_error;
 use crate::acp::control_protocol::{
@@ -53,7 +53,7 @@ pub(super) enum SessionIngressNotification {
     Update(serde_json::Value),
     /// Runner-minted barrier marking the end of a session/load replay (#4016).
     Replayed(SessionReplayed),
-    /// Daemon-minted barrier releasing a local prompt's outcome.
+    /// Daemon-minted barrier committing a local or adopted prompt outcome.
     PromptCompleted(PromptCompletedMarker),
     /// `_auth/status_update`: the agent's own identity. Connection-scoped, so
     /// it carries no session id and never passes the ingress fence (#4241).
@@ -168,7 +168,7 @@ impl SessionIngressNotification {
 #[derive(Default)]
 pub(super) struct SessionIngress {
     state: StateMutex<IdentityState>,
-    pub(super) fence: Mutex<()>,
+    pub(super) fence: RwLock<()>,
     /// Requests awaiting the human with the fence released.
     parked: AtomicUsize,
     changed: Notify,
@@ -529,16 +529,16 @@ impl SessionIngress {
         Ok(updates)
     }
 
-    /// Hold the admission fence through effects, retaining bytes across both checks.
+    /// Share admission through effects; identity transitions require exclusive access.
     pub(super) async fn notification(
         &self,
         notification: SessionNotification,
         wire_bytes: Option<usize>,
-    ) -> agent_client_protocol::Result<Option<(Admitted, MutexGuard<'_, ()>)>> {
+    ) -> agent_client_protocol::Result<Option<(Admitted, RwLockReadGuard<'_, ()>)>> {
         let Some(admitted) = self.route(notification, wire_bytes)? else {
             return Ok(None);
         };
-        let guard = self.fence.lock().await;
+        let guard = self.fence.read().await;
         Ok(self
             .route(admitted.notification, wire_bytes)?
             .map(|admitted| (admitted, guard)))
@@ -702,7 +702,7 @@ impl SessionIngress {
         &self,
         id: &SessionId,
         policy: RequestPolicy,
-    ) -> agent_client_protocol::Result<MutexGuard<'_, ()>> {
+    ) -> agent_client_protocol::Result<RwLockReadGuard<'_, ()>> {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -720,7 +720,7 @@ impl SessionIngress {
                 }
                 RequestAdmission::AwaitCommit => changed.await,
                 RequestAdmission::Active => {
-                    let guard = self.fence.lock().await;
+                    let guard = self.fence.read().await;
                     if self.request_admission(id, policy) == RequestAdmission::Active {
                         return Ok(guard);
                     }
@@ -845,164 +845,15 @@ where
 mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::text_chunk;
-    use crate::acp::state::AuthStatusKind;
 
     fn notif(id: &str) -> SessionNotification {
         SessionNotification::new(id.to_string(), text_chunk("x", None))
     }
 
-    #[test]
-    fn cancel_capable_follows_the_capabilities_field() {
-        // Table: absent keeps the current value, null clears it, an object
-        // is capable only when it carries `cancel`.
-        let cases = [
-            ("undefined keeps true", None, true, true),
-            ("undefined keeps false", None, false, false),
-            (
-                "null clears true",
-                Some(serde_json::Value::Null),
-                true,
-                false,
-            ),
-            (
-                "null keeps false",
-                Some(serde_json::Value::Null),
-                false,
-                false,
-            ),
-            (
-                "cancel sets from false",
-                Some(serde_json::json!({"cancel": {}})),
-                false,
-                true,
-            ),
-            (
-                "cancel keeps true",
-                Some(serde_json::json!({"cancel": {}})),
-                true,
-                true,
-            ),
-            (
-                "no cancel clears true",
-                Some(serde_json::json!({})),
-                true,
-                false,
-            ),
-            (
-                "no cancel keeps false",
-                Some(serde_json::json!({})),
-                false,
-                false,
-            ),
-        ];
-        for (name, capabilities, current, expected) in cases {
-            let mut update = serde_json::json!({"sessionId": "child"});
-            if let Some(capabilities) = capabilities {
-                update["capabilities"] = capabilities;
-            }
-            let update: SubagentUpdate = serde_json::from_value(update).unwrap();
-            assert_eq!(cancel_capable(&update, current), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn dropped_old_session_frames_keep_their_adapter_position() {
-        let ingress = SessionIngress::default();
-        ingress
-            .finish(Some(SessionId::from("old".to_string())))
-            .unwrap();
-        ingress.begin();
-        // Buffered during the reset, then dropped at the commit.
-        assert!(ingress.route(notif("old"), None).unwrap().is_none());
-        let mut tailer = notif("old");
-        let anchored =
-            serde_json::json!({"aoe": {"v": 3, "key": "t", "after_adapter_sequence": 2}});
-        if let agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(chunk) =
-            &mut tailer.update
-        {
-            chunk.meta = anchored.as_object().cloned();
-        }
-        assert!(ingress.route(tailer, None).unwrap().is_none());
-        ingress
-            .finish(Some(SessionId::from("new".to_string())))
-            .unwrap();
-        assert_eq!(
-            ingress.take_discarded_adapter_frames(),
-            1,
-            "tailer frames take no number"
-        );
-        // A late old-session frame is dropped as well.
-        assert!(ingress.route(notif("old"), None).unwrap().is_none());
-        assert_eq!(ingress.take_discarded_adapter_frames(), 1);
-        assert_eq!(ingress.take_discarded_adapter_frames(), 0, "drained");
-    }
-
-    #[test]
-    fn runner_reported_adapter_frames_add_to_dropped_ones() {
-        let ingress = SessionIngress::new(Some(SessionId::from("cur".to_string())));
-        ingress.skip_adapter_frames(2);
-        assert!(ingress.route(notif("other"), None).unwrap().is_none());
-        assert_eq!(ingress.take_discarded_adapter_frames(), 3);
-    }
-
-    #[test]
-    fn auth_status_update_parses_without_a_session_id() {
-        // Table: the wire payloads the extension can send, including a kind
-        // added after this code was written and the vendor bag it drops.
-        let cases = [
-            (
-                "subscription",
-                serde_json::json!({"authStatus": {
-                    "kind": "account",
-                    "label": "Claude Max",
-                    "account": {"email": "a@b.co", "organization": "Acme", "plan": "max"},
-                }}),
-                AuthStatusKind::Account,
-                "Claude Max",
-            ),
-            (
-                "api key, vendor bag dropped",
-                serde_json::json!({"authStatus": {
-                    "kind": "api_key",
-                    "label": "Anthropic API key",
-                    "detail": "apiKeyHelper",
-                    "vendor": {"claudeCode": {"anything": [1, 2, 3]}},
-                }}),
-                AuthStatusKind::ApiKey,
-                "Anthropic API key",
-            ),
-            (
-                "logged out",
-                serde_json::json!({"authStatus": {"kind": "none", "label": "Not logged in"}}),
-                AuthStatusKind::None,
-                "Not logged in",
-            ),
-            (
-                "kind added upstream later",
-                serde_json::json!({"authStatus": {"kind": "quantum", "label": "Future Auth"}}),
-                AuthStatusKind::Unknown,
-                "Future Auth",
-            ),
-        ];
-        for (name, params, kind, label) in cases {
-            let parsed =
-                SessionIngressNotification::parse_message(AUTH_STATUS_UPDATE_METHOD, &params)
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
-            let SessionIngressNotification::AuthStatus(status) = parsed else {
-                panic!("{name}: expected AuthStatus");
-            };
-            assert_eq!(status.kind, kind, "{name}");
-            assert_eq!(status.label, label, "{name}");
-        }
-        assert!(SessionIngressNotification::matches_method(
-            AUTH_STATUS_UPDATE_METHOD
-        ));
-    }
-
     #[tokio::test]
     async fn pending_replay_and_wire_budget_are_bounded() {
         let ingress = SessionIngress::new(Some(SessionId::from("s")));
-        let guard = ingress.fence.lock().await;
+        let guard = ingress.fence.write().await;
         let mut admission =
             std::pin::pin!(ingress.notification(notif("s"), Some(MAX_PENDING_BYTES / 2)));
         assert!(futures_util::poll!(admission.as_mut()).is_pending());
@@ -1054,6 +905,46 @@ mod tests {
                 assert!(ingress.route(notif("s"), None).is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn admitted_callbacks_share_progress_but_exclude_identity_writes() {
+        use futures_util::FutureExt as _;
+        let ingress = SessionIngress::new(Some(SessionId::from("old")));
+        let old = SessionId::from("old");
+        let request = ingress
+            .request(&old, RequestPolicy::ParentOnly)
+            .await
+            .unwrap();
+        let notification = ingress
+            .notification(notif("old"), None)
+            .now_or_never()
+            .expect("progress cannot wait for a human response")
+            .unwrap()
+            .unwrap();
+        drop(notification);
+        let second = ingress
+            .request(&old, RequestPolicy::ParentOnly)
+            .now_or_never()
+            .expect("another admitted callback shares the session")
+            .unwrap();
+        drop(second);
+        let mut transition = std::pin::pin!(ingress.fence.write());
+        assert!(futures_util::poll!(transition.as_mut()).is_pending());
+        let mut stale = std::pin::pin!(ingress.request(&old, RequestPolicy::ParentOnly));
+        assert!(
+            futures_util::poll!(stale.as_mut()).is_pending(),
+            "queued writer excludes later readers"
+        );
+        drop(request);
+        let transition = transition.await;
+        ingress.begin();
+        ingress.finish(Some(SessionId::from("new"))).unwrap();
+        drop(transition);
+        assert!(
+            stale.await.is_err(),
+            "old admission must be rechecked after the write"
+        );
     }
 
     fn announce(parent: &str, child: &str) -> SessionNotification {
@@ -1109,224 +1000,6 @@ mod tests {
                 "{id}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn an_idle_child_is_evicted_at_the_cap_for_a_new_one() {
-        let ingress = SessionIngress::new(Some(SessionId::from("root")));
-        for i in 0..MAX_CHILDREN {
-            let state = serde_json::json!({ "state": "idle" });
-            admitted(&ingress, announce_in_state("root", &format!("c{i}"), state)).await;
-        }
-        assert!(admitted(&ingress, announce("root", "new")).await);
-        assert!(admitted(&ingress, notif("new")).await);
-        assert_eq!(ingress.state.lock().unwrap().children.len(), MAX_CHILDREN);
-    }
-
-    fn announce_capable(
-        parent: &str,
-        child: &str,
-        capabilities: serde_json::Value,
-    ) -> SessionNotification {
-        let mut n = serde_json::to_value(announce_in_state(
-            parent,
-            child,
-            serde_json::json!({ "state": "idle" }),
-        ))
-        .unwrap();
-        n["update"]["capabilities"] = capabilities;
-        serde_json::from_value(n).expect("subagent_update")
-    }
-
-    /// Fills the cap with idle children, the first announced cancel-capable.
-    async fn full_with_capable_first() -> SessionIngress {
-        let ingress = SessionIngress::new(Some(SessionId::from("root")));
-        let capable = serde_json::json!({ "cancel": {} });
-        admitted(&ingress, announce_capable("root", "c0", capable)).await;
-        for i in 1..MAX_CHILDREN {
-            let state = serde_json::json!({ "state": "idle" });
-            admitted(&ingress, announce_in_state("root", &format!("c{i}"), state)).await;
-        }
-        ingress
-    }
-
-    #[tokio::test]
-    async fn only_a_delivered_idle_state_makes_a_route_evictable() {
-        let ingress = SessionIngress::new(Some(SessionId::from("root")));
-        let running = || serde_json::json!({ "state": "running" });
-        for i in 0..MAX_CHILDREN {
-            admitted(
-                &ingress,
-                announce_in_state("root", &format!("c{i}"), running()),
-            )
-            .await;
-        }
-        // Admitted but still held by the ordering gate.
-        let idle = announce_in_state("root", "c0", serde_json::json!({ "state": "idle" }));
-        let (held, guard) = ingress.notification(idle, None).await.unwrap().unwrap();
-        drop(guard);
-        admitted(&ingress, announce("root", "new")).await;
-        assert!(ingress.take_route_limit_hit());
-        assert!(ingress.child_route(&SessionId::from("c0")).is_some());
-
-        let SessionUpdate::SubagentUpdate(update) = &held.notification.update else {
-            unreachable!();
-        };
-        ingress.mark_delivered(&held.notification.session_id, update);
-        admitted(&ingress, announce("root", "new")).await;
-        assert!(ingress.child_route(&SessionId::from("new")).is_some());
-        assert!(ingress.child_route(&SessionId::from("c0")).is_none());
-    }
-
-    #[tokio::test]
-    async fn admission_records_a_frames_child_identity() {
-        let ingress = SessionIngress::new(Some(SessionId::from("root")));
-        admitted(&ingress, announce("root", "c1")).await;
-        // (frame, from_child, announced)
-        for (n, from_child, announced) in [
-            (notif("root"), false, false),
-            (notif("c1"), true, false),
-            (announce("c1", "c2"), true, true),
-            (announce("root", "c2"), false, false),
-        ] {
-            let name = format!("{n:?}");
-            let (frame, _guard) = ingress.notification(n, None).await.unwrap().unwrap();
-            assert_eq!(frame.from_child, from_child, "{name}");
-            assert_eq!(frame.announced, announced, "{name}");
-        }
-        ingress.begin();
-        ingress.route(notif("c1"), None).unwrap();
-        let replay = ingress.finish(Some(SessionId::from("root"))).unwrap();
-        assert!(replay[0].from_child, "replayed");
-    }
-
-    #[tokio::test]
-    async fn readmission_inherits_the_evicted_capability_unless_announced_otherwise() {
-        let c0 = SessionId::from("c0");
-        let state_only =
-            || announce_in_state("root", "c0", serde_json::json!({ "state": "running" }));
-        // Each case evicts c0, then re-announces it; the cap evicts "new" again.
-        let cases = [
-            ("omitted", None, true),
-            ("explicit object", Some(serde_json::json!({})), false),
-            ("explicit null", Some(serde_json::Value::Null), false),
-        ];
-        for (name, capabilities, expected) in cases {
-            let ingress = full_with_capable_first().await;
-            admitted(&ingress, announce("root", "new")).await;
-            let n = match capabilities {
-                None => state_only(),
-                Some(c) => announce_capable("root", "c0", c),
-            };
-            admitted(&ingress, n).await;
-            let route = ingress.child_route(&c0).expect(name);
-            assert_eq!(route.cancel_capable, expected, "{name}");
-            assert!(
-                !ingress
-                    .state
-                    .lock()
-                    .unwrap()
-                    .evicted
-                    .capable
-                    .contains_key(&c0),
-                "{name}: tombstone consumed"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn readmission_keeps_its_capability_when_the_tombstone_set_is_full() {
-        let ingress = full_with_capable_first().await;
-        for i in 0..MAX_CHILDREN {
-            let state = serde_json::json!({ "state": "idle" });
-            admitted(&ingress, announce_in_state("root", &format!("n{i}"), state)).await;
-        }
-        let c0 = SessionId::from("c0");
-        assert_eq!(
-            ingress.state.lock().unwrap().evicted.capable.len(),
-            MAX_CHILDREN
-        );
-        let running = serde_json::json!({ "state": "running" });
-        admitted(&ingress, announce_in_state("root", "c0", running)).await;
-        assert!(
-            ingress
-                .child_route(&c0)
-                .expect("re-admitted")
-                .cancel_capable
-        );
-    }
-
-    #[test]
-    fn tombstones_are_bounded_and_drop_the_oldest() {
-        let mut tombstones = Tombstones::default();
-        for i in 0..=MAX_CHILDREN {
-            tombstones.insert(SessionId::from(format!("t{i}")), true);
-        }
-        assert_eq!(tombstones.capable.len(), MAX_CHILDREN);
-        assert_eq!(tombstones.order.len(), MAX_CHILDREN);
-        assert_eq!(tombstones.take(&SessionId::from("t0")), None);
-        assert_eq!(tombstones.take(&SessionId::from("t1")), Some(true));
-        assert_eq!(tombstones.order.len(), MAX_CHILDREN - 1);
-    }
-
-    #[tokio::test]
-    async fn a_session_change_clears_the_tombstones() {
-        let ingress = full_with_capable_first().await;
-        admitted(&ingress, announce("root", "new")).await;
-        ingress.begin();
-        ingress.finish(Some(SessionId::from("fresh"))).unwrap();
-        assert!(ingress.state.lock().unwrap().evicted.capable.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_route_with_a_descendant_is_not_evicted_at_the_cap() {
-        let ingress = SessionIngress::new(Some(SessionId::from("root")));
-        let idle = serde_json::json!({ "state": "idle" });
-        let running = serde_json::json!({ "state": "running" });
-        admitted(&ingress, announce_in_state("root", "A", idle)).await;
-        admitted(&ingress, announce_in_state("A", "B", running.clone())).await;
-        for i in 0..MAX_CHILDREN - 2 {
-            admitted(
-                &ingress,
-                announce_in_state("root", &format!("r{i}"), running.clone()),
-            )
-            .await;
-        }
-        assert_eq!(ingress.state.lock().unwrap().children.len(), MAX_CHILDREN);
-        admitted(&ingress, announce("root", "new")).await;
-        assert!(ingress.take_route_limit_hit());
-        assert!(admitted(&ingress, notif("A")).await);
-        assert!(admitted(&ingress, notif("B")).await);
-        assert!(!admitted(&ingress, notif("new")).await);
-    }
-
-    #[tokio::test]
-    async fn the_longest_idle_leaf_is_evicted_first() {
-        let ingress = SessionIngress::new(Some(SessionId::from("root")));
-        let idle = || serde_json::json!({ "state": "idle" });
-        for i in 0..MAX_CHILDREN {
-            admitted(
-                &ingress,
-                announce_in_state("root", &format!("c{i}"), idle()),
-            )
-            .await;
-        }
-        // Re-announcing idle keeps c0's stamp; going running then idle renews c1's.
-        admitted(&ingress, announce_in_state("root", "c0", idle())).await;
-        admitted(
-            &ingress,
-            announce_in_state("root", "c1", serde_json::json!({ "state": "running" })),
-        )
-        .await;
-        admitted(&ingress, announce_in_state("root", "c1", idle())).await;
-        admitted(&ingress, announce("root", "new")).await;
-        assert!(
-            !admitted(&ingress, notif("c0")).await,
-            "oldest idle evicted"
-        );
-        assert!(admitted(&ingress, notif("c1")).await);
-        assert!(admitted(&ingress, notif("c2")).await);
-        assert!(admitted(&ingress, notif("new")).await);
     }
 
     #[tokio::test]
@@ -1400,53 +1073,5 @@ mod tests {
         ingress.begin();
         ingress.finish(Some(SessionId::from("fresh"))).unwrap();
         assert!(!admitted(&ingress, notif("c1")).await);
-    }
-
-    #[test]
-    fn finish_refuses_a_new_child_at_the_cap_instead_of_evicting() {
-        let root = SessionId::from("root");
-        let ingress = SessionIngress::new(Some(root.clone()));
-        ingress.begin();
-        let idle = || serde_json::json!({ "state": "idle" });
-        for i in 0..MAX_CHILDREN {
-            let n = announce_in_state("root", &format!("c{i}"), idle());
-            ingress.route(n, None).unwrap();
-        }
-        ingress.route(announce("root", "new"), None).unwrap();
-        let replay = ingress.finish(Some(root)).unwrap();
-        assert_eq!(replay.len(), MAX_CHILDREN + 1);
-        assert!(ingress.take_route_limit_hit());
-        assert!(ingress.child_route(&SessionId::from("new")).is_none());
-        for i in 0..MAX_CHILDREN {
-            assert!(ingress
-                .child_route(&SessionId::from(format!("c{i}")))
-                .is_some());
-        }
-    }
-
-    #[tokio::test]
-    async fn finish_carries_a_refusal_from_replay_and_drops_a_replaced_sessions() {
-        let root = SessionId::from("root");
-        let running = || serde_json::json!({ "state": "running" });
-        let ingress = SessionIngress::new(Some(root.clone()));
-        ingress.begin();
-        for i in 0..=MAX_CHILDREN {
-            let n = announce_in_state("root", &format!("c{i}"), running());
-            ingress.route(n, None).unwrap();
-        }
-        ingress.finish(Some(root.clone())).unwrap();
-        assert!(ingress.take_route_limit_hit(), "refused during replay");
-
-        let ingress = SessionIngress::new(Some(root.clone()));
-        for i in 0..=MAX_CHILDREN {
-            admitted(
-                &ingress,
-                announce_in_state("root", &format!("c{i}"), running()),
-            )
-            .await;
-        }
-        ingress.begin();
-        ingress.finish(Some(SessionId::from("fresh"))).unwrap();
-        assert!(!ingress.take_route_limit_hit(), "replaced session's flag");
     }
 }

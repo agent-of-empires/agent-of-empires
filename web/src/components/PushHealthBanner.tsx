@@ -19,7 +19,11 @@ function useFocusHandOff(shown: boolean) {
     return () => {
       const controlsWithin = (scope: ParentNode) =>
         [...scope.querySelectorAll<HTMLElement>("button:not([disabled]), a[href]")].filter(
-          (candidate) => !el.contains(candidate) && candidate.getClientRects().length > 0,
+          (candidate) =>
+            !el.contains(candidate) &&
+            candidate.getClientRects().length > 0 &&
+            getComputedStyle(candidate).visibility !== "hidden" &&
+            !candidate.closest("[inert]"),
         );
       const nearby = el.parentElement ? controlsWithin(el.parentElement) : [];
       const controls = nearby.length > 0 ? nearby : controlsWithin(el.ownerDocument);

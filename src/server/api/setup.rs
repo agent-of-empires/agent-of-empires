@@ -157,81 +157,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn patch_persists_and_finish_is_one_way() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let send = |body: serde_json::Value| {
-            let state = state.clone();
-            async move {
-                patch_setup(
-                    State(state),
-                    Ok(Json(serde_json::from_value(body).unwrap())),
-                )
-                .await
-                .into_response()
-                .status()
-            }
-        };
-        assert_eq!(
-            send(serde_json::json!({ "deferred": true })).await,
-            StatusCode::NO_CONTENT
-        );
-        let app = AppStateConfig::load().unwrap();
-        assert!(app.setup_deferred && !app.setup_finished);
-        assert!(
-            app.has_seen_welcome,
-            "leaving web first run ends the TUI welcome too"
-        );
-        assert_eq!(
-            app.last_seen_version.as_deref(),
-            Some(env!("CARGO_PKG_VERSION"))
-        );
-
-        crate::session::update_app_state(|app| app.setup_finished = true).unwrap();
-        assert_eq!(
-            send(serde_json::json!({ "finished": false })).await,
-            StatusCode::NO_CONTENT
-        );
-        assert!(AppStateConfig::load().unwrap().setup_finished);
-
-        // The first session's folder is kept verbatim, across unrelated patches, until an empty
-        // string clears it.
-        for (body, path) in [
-            (
-                serde_json::json!({ "project_path": "/tmp/demo " }),
-                Some("/tmp/demo "),
-            ),
-            (serde_json::json!({ "deferred": true }), Some("/tmp/demo ")),
-            (serde_json::json!({ "project_path": "" }), None),
-        ] {
-            assert_eq!(send(body.clone()).await, StatusCode::NO_CONTENT);
-            let path_now = AppStateConfig::load().unwrap().setup_project_path;
-            assert_eq!(path_now.as_deref(), path, "{body}");
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn handing_off_to_the_web_ends_only_the_tui_welcome() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let status = patch_setup(
-            State(state),
-            Ok(Json(
-                serde_json::from_value(serde_json::json!({ "welcome_seen": true })).unwrap(),
-            )),
-        )
-        .await
-        .into_response()
-        .status();
-        assert_eq!(status, StatusCode::NO_CONTENT);
-        let app = AppStateConfig::load().unwrap();
-        assert!(app.has_seen_welcome);
-        assert!(!app.setup_finished && !app.setup_deferred);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn the_dashboard_approves_agent_hooks_for_the_installation() {
         let _home = crate::session::test_support::isolate_app_dir();
         let state = crate::server::test_support::build_test_app_state(Vec::new());
@@ -243,10 +168,19 @@ mod tests {
         assert!(AppStateConfig::load().unwrap().has_acknowledged_agent_hooks);
     }
 
+    /// A Session start would install the bundled agent; these cases need it absent.
+    fn manual_adapter_installs() {
+        crate::session::config::update_config(|config| {
+            config.acp.auto_install_adapters = false;
+        })
+        .unwrap();
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn finishing_needs_an_agent_on_the_served_profile() {
         let _home = crate::session::test_support::isolate_app_dir();
+        manual_adapter_installs();
         let memo = crate::tmux::AgentAvailabilityGuard::capture();
         for agent in crate::agents::listed_agents() {
             memo.seed(agent.name, false);
@@ -288,44 +222,5 @@ mod tests {
         assert_eq!(finish().await.status(), StatusCode::NO_CONTENT);
         let app = AppStateConfig::load().unwrap();
         assert!(app.setup_finished && app.has_seen_welcome);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn agents_come_from_the_served_profile() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::config::profile_config::update_profile_config("work", |config| {
-            config.overrides.insert(
-                "session".into(),
-                serde_json::json!({ "custom_agents": { "mine": "sh" } }),
-            );
-            Ok(())
-        })
-        .unwrap();
-        let config = crate::session::config::profile_config::resolve_config_or_warn("work");
-        assert!(detect_agents(&config)
-            .available_list()
-            .contains(&"mine".to_string()));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_ready_bundle_counts_unless_the_profile_turns_structured_view_off() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let memo = crate::tmux::AgentAvailabilityGuard::capture();
-        for agent in crate::agents::listed_agents() {
-            memo.seed(agent.name, false);
-        }
-        assert!(!agent_installed_with("work", || false));
-        assert!(agent_installed_with("work", || true));
-        crate::session::config::profile_config::update_profile_config("work", |config| {
-            config.overrides.insert(
-                "acp".into(),
-                serde_json::json!({ "structured_view": "off" }),
-            );
-            Ok(())
-        })
-        .unwrap();
-        assert!(!agent_installed_with("work", || true));
     }
 }

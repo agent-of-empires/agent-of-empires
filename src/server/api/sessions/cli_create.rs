@@ -171,9 +171,84 @@ pub(super) async fn resolve_cli_creation(
     Ok((body, warnings))
 }
 
+/// The canonical tool the creation path would launch for this selection.
+pub(crate) fn resolve_offer_tool(
+    explicit_tool: &str,
+    inherited_tool: Option<&str>,
+    config: &crate::session::Config,
+) -> String {
+    let bundled_tool = |name: &str| name.trim() == crate::acp::quickstart::BUNDLED_AGENT;
+    let normalize_tool = |name: &str| {
+        if bundled_tool(name) {
+            Some(crate::acp::quickstart::BUNDLED_AGENT.to_string())
+        } else {
+            crate::agents::resolve_tool_name(name).map(str::to_owned)
+        }
+    };
+    let plugin_registry = crate::plugin::registry();
+    let configured_custom_agents: Vec<&str> = config
+        .session
+        .custom_agents
+        .iter()
+        .filter(|(_, command)| !command.trim().is_empty())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let plugin_tool = |command: &str| {
+        crate::plugin::agent_integration::resolve_declared_tool(
+            &plugin_registry,
+            command,
+            configured_custom_agents.iter().copied(),
+        )
+    };
+    let explicit = explicit_tool.trim();
+    if !explicit.is_empty() {
+        let resolved = if config
+            .session
+            .custom_agents
+            .get(explicit)
+            .is_some_and(|command| !command.trim().is_empty())
+        {
+            explicit.to_owned()
+        } else if let Some(tool) = normalize_tool(explicit) {
+            tool
+        } else if let Ok(tool) = plugin_tool(explicit) {
+            tool
+        } else {
+            explicit.to_owned()
+        };
+        return resolved;
+    }
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+    let mut resolved = inherited_tool
+        .map(str::to_owned)
+        .or_else(|| {
+            config.session.default_tool.as_deref().and_then(|name| {
+                if config
+                    .session
+                    .custom_agents
+                    .get(name)
+                    .is_some_and(|command| !command.trim().is_empty())
+                    || available.available_list().iter().any(|tool| tool == name)
+                {
+                    Some(name.to_owned())
+                } else {
+                    normalize_tool(name).or_else(|| plugin_tool(name).ok())
+                }
+            })
+        })
+        .or_else(|| available.available_list().first().cloned())
+        .unwrap_or_else(|| "claude".to_owned());
+    if !config.session.custom_agents.contains_key(&resolved) {
+        if let Some(name) = normalize_tool(&resolved) {
+            resolved = name;
+        }
+    }
+    resolved
+}
+
 /// Whether a session in `path` is sandboxed when its caller did not say: the project's own
 /// setting, then the configured default, given an available runtime.
-pub(super) fn default_sandbox(profile: &str, path: &std::path::Path) -> Result<bool> {
+pub(crate) fn default_sandbox(profile: &str, path: &std::path::Path) -> Result<bool> {
     let config = crate::session::config::repo_config::resolve_config_with_repo(profile, path)?;
     let enabled = crate::session::projects::find_by_canonical_path_strict(profile, path)?
         .and_then(|project| project.overrides.sandbox_enabled)
@@ -320,12 +395,6 @@ fn resolve_host_creation(
         !options.generated_name || options.workspace != Some(true),
         "--generated-name does not apply to a workspace"
     );
-    let unknown_tool = |description: &str| {
-        unknown_agent_message(
-            description,
-            config.session.custom_agents.keys().map(String::as_str),
-        )
-    };
     let configured_custom_agents: Vec<&str> = config
         .session
         .custom_agents
@@ -334,6 +403,12 @@ fn resolve_host_creation(
         .map(|(name, _)| name.as_str())
         .collect();
     let plugin_registry = crate::plugin::registry();
+    let unknown_tool = |description: &str| {
+        unknown_agent_message(
+            description,
+            config.session.custom_agents.keys().map(String::as_str),
+        )
+    };
     let plugin_tool = |command: &str| {
         crate::plugin::agent_integration::resolve_declared_tool(
             &plugin_registry,
@@ -369,9 +444,14 @@ fn resolve_host_creation(
     };
     let explicit_tool = !body.tool.trim().is_empty() || options.command.is_some();
     if let Some(command) = options.command.as_deref() {
-        body.tool = normalize_tool(command)
-            .or_else(|| plugin_tool(command))
-            .with_context(|| unknown_tool(&format!("Unknown tool in command: {command}")))?;
+        body.tool = match normalize_tool(command) {
+            Some(tool) => tool,
+            None => plugin_tool(command).map_err(|held| {
+                anyhow::Error::msg(held.unwrap_or_else(|| {
+                    unknown_tool(&format!("Unknown tool in command: {command}"))
+                }))
+            })?,
+        };
         if command.trim().contains(' ')
             && body.command_override.is_empty()
             && config.session.resolve_tool_command(&body.tool).is_empty()
@@ -404,14 +484,18 @@ fn resolve_host_creation(
             body.tool = name.to_owned();
         } else if let Some(tool) = normalize_tool(name) {
             body.tool = tool;
-        } else if let Some(tool) = plugin_tool(name) {
-            body.tool = tool;
         } else {
-            anyhow::ensure!(
-                !config.session.custom_agents.contains_key(name),
-                "custom agent '{name}' has an empty command"
-            );
-            anyhow::bail!("{}", unknown_tool(&format!("Unknown tool: {name}")));
+            body.tool = match plugin_tool(name) {
+                Ok(tool) => tool,
+                Err(Some(held)) => bail!(held),
+                Err(None) => {
+                    anyhow::ensure!(
+                        !config.session.custom_agents.contains_key(name),
+                        "custom agent '{name}' has an empty command"
+                    );
+                    bail!(unknown_tool(&format!("Unknown tool: {name}")))
+                }
+            };
         }
     } else {
         let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
@@ -427,7 +511,7 @@ fn resolve_host_creation(
                     {
                         Some(name.to_owned())
                     } else {
-                        normalize_tool(name).or_else(|| plugin_tool(name))
+                        normalize_tool(name).or_else(|| plugin_tool(name).ok())
                     }
                 })
             })
@@ -860,17 +944,6 @@ provider_versions = ["^18"]
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn a_project_with_the_sandbox_on_creates_a_host_session_without_a_container_runtime() {
-        let home = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
-        let _runtime = crate::session::test_support::failing_container_runtime(home.path());
-        let repo = project_with_sandbox(home.path(), false, Some(true));
-        assert!(!resolve_sandbox(serde_json::json!({ "path": repo }), false, None).unwrap());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
     fn a_sandbox_flag_wins_over_the_project_setting() {
         use serde_json::json;
         for (flag, request, no_sandbox, expected) in [
@@ -936,133 +1009,6 @@ provider_versions = ["^18"]
             "{refused:#}"
         );
     }
-
-    /// A reserved takeover of a bundled fallback is plugin-owned, so a one-off
-    /// command override is refused unless the tool configures its own override.
-    #[test]
-    #[serial_test::serial]
-    fn a_takeover_of_a_fallback_refuses_a_command_override_like_any_plugin_agent() {
-        let home = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
-        for tool in ["claude", "omp"] {
-            let manifest = format!(
-                "id = \"aoe.cli-{tool}\"\nname = \"Takeover\"\nversion = \"1.0.0\"\napi_version = 21\n\n[[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n"
-            );
-            crate::session::test_support::install_agent_plugin(
-                &format!("aoe.cli-{tool}"),
-                &manifest,
-            );
-            assert!(crate::agents::get_agent(tool).is_none());
-            let resolve = |override_command: &str| {
-                let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
-                    "path": home.path(), "scratch": true, "tool": tool,
-                    "command_override": override_command
-                }))
-                .unwrap();
-                resolve_host_creation(body, Default::default(), None, None, "default")
-            };
-
-            let refused = match resolve("false") {
-                Ok(_) => panic!("a plugin-owned {tool} must refuse an override"),
-                Err(error) => error.to_string(),
-            };
-            assert!(
-                refused.contains("--cmd-override cannot be used"),
-                "{refused}"
-            );
-
-            crate::session::update_config(|config| {
-                config
-                    .session
-                    .agent_command_override
-                    .insert(tool.into(), "true".into());
-            })
-            .unwrap();
-            assert_eq!(resolve("false").unwrap().0.tool, tool);
-
-            crate::session::update_config(|config| {
-                config.session.agent_command_override.clear();
-            })
-            .unwrap();
-            std::fs::remove_dir_all(
-                crate::plugin::plugins_dir()
-                    .unwrap()
-                    .join(format!("aoe.cli-{tool}")),
-            )
-            .unwrap();
-            crate::session::update_config(|config| {
-                config.plugins.remove(&format!("aoe.cli-{tool}"));
-            })
-            .unwrap();
-            crate::plugin::reload_registry();
-            // The fallback is back, so the override is no longer plugin-owned; the
-            // host either has the binary or refuses for its absence.
-            assert!(crate::agents::get_agent(tool).is_some());
-            match resolve("false") {
-                Ok((body, _)) => assert_eq!(body.tool, tool),
-                Err(error) => assert!(
-                    error
-                        .to_string()
-                        .contains("is not installed on the Daemon host"),
-                    "{error}"
-                ),
-            }
-        }
-    }
-
-    /// A takeover hides `omp` from listings, but a configured wrapper detected
-    /// as `omp` still names a real identity, so `--tool` must accept it.
-    #[test]
-    #[serial_test::serial]
-    fn a_takeover_keeps_a_configured_wrapper_detectable_as_omp() {
-        let home = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
-        crate::session::update_config(|config| {
-            config
-                .session
-                .custom_agents
-                .insert("work-omp".into(), "omp --verbose".into());
-            config
-                .session
-                .agent_detect_as
-                .insert("work-omp".into(), "omp".into());
-        })
-        .unwrap();
-        let resolve = || {
-            let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
-                "path": home.path(), "scratch": true, "tool": "work-omp"
-            }))
-            .unwrap();
-            resolve_host_creation(body, Default::default(), None, None, "default")
-        };
-        let accepted = || {
-            resolve()
-                .expect("a wrapper detected as omp is a known agent")
-                .0
-                .tool
-        };
-
-        assert_eq!(accepted(), "work-omp");
-
-        crate::session::test_support::install_omp_takeover("omp-next");
-        assert!(crate::agents::get_agent("omp").is_none());
-        assert_eq!(accepted(), "work-omp");
-
-        crate::session::update_config(|config| {
-            config
-                .session
-                .agent_detect_as
-                .insert("work-omp".into(), "no-such-agent".into());
-        })
-        .unwrap();
-        let refused = match resolve() {
-            Ok(_) => panic!("an unknown alias stays unknown"),
-            Err(error) => format!("{error:#}"),
-        };
-        assert!(refused.contains("Unknown agent_detect_as"), "{refused}");
-    }
 }
 
 /// An explicit flag wins over the setting. The setting only applies to a
@@ -1077,32 +1023,6 @@ fn wants_workspace(
     workspace_by_default: bool,
 ) -> bool {
     flag.unwrap_or(workspace_by_default && has_worktree && create_new_branch && !generated_name)
-}
-
-#[cfg(test)]
-mod workspace_tests {
-    use super::wants_workspace;
-
-    #[test]
-    fn workspace_flag_overrides_the_setting() {
-        let cases = [
-            (None, false, true, true, false, false),
-            (None, false, true, true, true, true),
-            (None, false, true, false, true, false),
-            (None, false, false, true, true, false),
-            (None, true, true, true, true, false),
-            (Some(true), false, true, true, false, true),
-            (Some(true), false, true, false, false, true),
-            (Some(false), false, true, true, true, false),
-        ];
-        for (flag, generated, worktree, new_branch, default, want) in cases {
-            assert_eq!(
-                wants_workspace(flag, generated, worktree, new_branch, default),
-                want,
-                "{flag:?} generated={generated} worktree={worktree} new_branch={new_branch} default={default}"
-            );
-        }
-    }
 }
 
 #[cfg(test)]

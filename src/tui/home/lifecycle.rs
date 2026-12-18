@@ -169,6 +169,10 @@ impl HomeView {
             pending_repo_trust_recovery: None,
             hooks_install_dialog: None,
             pending_hooks_install_data: None,
+            extension_install_dialog: None,
+            pending_extension_install_data: None,
+            pending_extension_offer: None,
+            pending_extension_decision: None,
             volume_ignores_glob_dialog: None,
             pending_volume_ignores_glob_data: None,
             welcome_dialog: None,
@@ -295,6 +299,7 @@ impl HomeView {
                 .as_ref()
                 .is_some_and(|config| config.app_state.used_system_health),
             structured_pending_approvals: HashMap::new(),
+            structured_subagents: HashMap::new(),
             structured_approval_poller: crate::tui::approval_poller::StructuredApprovalPoller::new(
             ),
             session_feed: crate::tui::session_feed::SessionFeed::new(),

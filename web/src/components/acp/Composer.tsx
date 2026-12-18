@@ -5,18 +5,20 @@ import { ComposerPrimitive } from "@assistant-ui/react";
 import { BUTTON_INLINE, MENU } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useSyncExternalStore } from "react";
-import { AtSign, Paperclip, Pencil, Slash } from "lucide-react";
+import { AtSign, Mic, Paperclip, Pencil, Slash } from "lucide-react";
 
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
 import { clearDraft } from "../../lib/acpDrafts";
+import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
 import { sessionEntries } from "../../lib/pluginUi";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
+import { speechRecognitionSupported } from "../../lib/voiceSupport";
 import {
   clearPendingSwitchAgent,
   getPendingSwitchAgent,
@@ -96,25 +98,30 @@ interface Props {
   blockedReason?: string | null;
   /** What Send does instead of sending now, shown under the composer. */
   sendReason?: string | null;
-  /** The Daemon is unreachable. A send that fails then isn't kept, so Send promises no later delivery. */
+  /** The Daemon is unreachable: a send that fails then is marked in the transcript, so Send promises no later
+   *  delivery. */
   serverDown?: boolean;
   /** The Worker is running; only the connection is down. */
   connecting?: boolean;
   /** Mid-turn the textarea stays editable and sends go through the queue. */
   turnActive: boolean;
   /** Queue path used by the custom send buttons and mid-turn Enter, which the primitive blocks. */
-  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<void>;
+  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<unknown>;
   queueClearState: AcpContext["queueClearState"];
   resumeAfterClear: () => void;
   promptCapabilities: PromptCapabilities | null;
   /** Owned by AcpRuntime so the idle Enter path can read them on submit. */
   pendingAttachments: PromptAttachmentInput[];
+  /** Set while mounted, so an unsent send can refill this field (AcpRuntime). */
+  composerFieldRef?: React.RefObject<ComposerField | null>;
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
   /** Replaces the text and focuses; a fresh `id` re-applies the same text. */
   primerPrefill?: { id: string; text: string } | null;
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
   queuedPrompts: QueuedPrompt[];
   editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
+  /** Opens the hands-free voice loop over this session. */
+  onOpenVoice?: () => void;
 }
 
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
@@ -218,6 +225,18 @@ export function Composer(props: Props) {
   }, [props.active, props.blockedReason, props.queueClearState]);
 
   usePluginDraftOperations(sessionId, client, taRef);
+  const { composerFieldRef } = props;
+  useEffect(() => {
+    if (!composerFieldRef) return;
+    const field = {
+      occupied: () => client.getState().text.trim() !== "" || recallRef.current !== null,
+      load: (text: string) => loadText(text, false),
+    };
+    composerFieldRef.current = field;
+    return () => {
+      if (composerFieldRef.current === field) composerFieldRef.current = null;
+    };
+  }, [composerFieldRef, client, loadText, recallRef]);
   usePrimerPrefill(props.primerPrefill, loadText);
   const readDraftText = useCallback(
     () => recallRef.current?.stashedDraft ?? draftTextRef.current,
@@ -264,6 +283,12 @@ export function Composer(props: Props) {
       altKey: e.altKey,
       isComposing: isImeComposing(e),
     };
+    // A held Enter sends once, here or through the primitive's own submit; its repeats may come
+    // from a key pressed on a prompt card that handed focus here.
+    if (e.repeat && decideEnterAction(keys, { isMobile, intercept: true }) === "send") {
+      e.preventDefault();
+      return;
+    }
     const browsing = recall.recallRef.current != null;
     const recallAction = decideArrowRecall(keys, {
       caretAtStart: !!el && el.selectionStart === 0 && el.selectionEnd === 0,
@@ -472,6 +497,13 @@ export function Composer(props: Props) {
                     e.target.value = "";
                   }}
                 />
+                {props.onOpenVoice && speechRecognitionSupported() && (
+                  <ToolbarButton
+                    icon={<Mic className="h-3.5 w-3.5" />}
+                    label="Voice mode"
+                    onClick={props.onOpenVoice}
+                  />
+                )}
                 <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />
                 <ModePicker
                   sessionId={sessionId}

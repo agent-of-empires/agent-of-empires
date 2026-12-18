@@ -20,7 +20,8 @@ import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
 // Unmocked /api requests per context; installDefaultMocks drops those recorded while it runs.
 const unmockedByContext = new WeakMap<BrowserContext, string[]>();
 
-/** Default answers for the shell's boot calls. Call again after `page.unrouteAll()` or on an extra page. */
+/** Default answers for the shell's boot calls. Call again on an extra page. Re-route over these rather than calling
+ *  `page.unrouteAll()` on a live page: polls in the gap reach the catch-all and fail the test. */
 export async function installDefaultMocks(page: Page) {
   const reset = unmockedByContext.get(page.context())?.length ?? 0;
   // Inert, real-shaped answers for the endpoints the shell polls on every boot. A spec that wants another
@@ -33,6 +34,7 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/plugins/ui-state", { entries: [], notifications: [] });
   await inert("/api/plugins/commands", { commands: [] });
   await inert("/api/plugins", { plugins: [], load_errors: [] });
+  await inert("/api/plugins/agent-extensions/offer", { offer: null });
   await inert("/api/push/status", { enabled: false });
   // The Daemon answers 404 for a create it has not registered; specs that show progress route it themselves.
   await page.route(

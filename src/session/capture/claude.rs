@@ -23,7 +23,7 @@ pub(crate) fn encode_claude_project_path(project_path: &str) -> String {
 /// The Claude config root the launched pane will read and write.
 ///
 /// A declared `session.agent_config_dir` wins outright, matching
-/// [`crate::hooks::trust_host_project`]: the wrappers that setting exists for
+/// [`crate::hooks::declared_trust_path`]: the wrappers that setting exists for
 /// export the variable themselves, after AoE has handed the launch its
 /// environment, so it is absent from `host_env` in exactly that case. Without
 /// one, precedence follows [`crate::hooks::agent_settings_path_in`]: the

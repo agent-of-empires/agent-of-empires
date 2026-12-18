@@ -629,6 +629,43 @@ pub(crate) fn session_tool_identity(
     }
 }
 
+/// The first free pool account for a structured host session on `tool`, `tool` itself
+/// included. `None` when `tool` is not in the pool or no account is free.
+pub(crate) async fn first_free_pool_account(
+    state: &Arc<AppState>,
+    tool: &str,
+    profile: &str,
+    project_path: &str,
+) -> Option<String> {
+    let mut probe = crate::session::Instance::new("", project_path);
+    probe.tool = tool.to_owned();
+    probe.source_profile = profile.to_owned();
+    probe.view = crate::session::View::Structured;
+    let store = Arc::clone(&state.acp_event_store);
+    tokio::task::spawn_blocking(move || {
+        crate::server::acp_reconciler::first_free_account_blocking(&store, &probe)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Whether a create naming `tool` pins the session to that failover account. A fork or import,
+/// or a session with its own launch command (`keeps`), stays on whichever pool account it names.
+async fn pins_account(tool: &str, profile: &str, keeps: bool) -> bool {
+    let (tool, profile) = (tool.to_owned(), profile.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
+        if keeps {
+            crate::session::account_pool::is_pooled(&config, &tool)
+        } else {
+            crate::session::account_pool::pins(&config, &tool)
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 pub(crate) fn validate_session_tool_identity(
     tool: &str,
     profile: &str,
@@ -1948,16 +1985,33 @@ pub(crate) async fn create_session_with(
     }
 
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
+    // A fork or import keeps the account its conversation was recorded on.
+    let derived = body.fork_from.is_some()
+        || body.import_acp_session_id.is_some()
+        || body
+            .fork_session_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
     let Some(identity) = session_tool_identity(
         &body.tool,
         validation_profile,
         std::path::Path::new(&body.path),
     ) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "validation_failed",
-            format!("Unknown agent '{}'", body.tool),
+        // A configured custom agent of that name would have resolved above.
+        let registry = crate::plugin::registry();
+        // Create takes only a tool name, so match a held agent by tool alone.
+        let message = crate::plugin::agent_integration::remote_held_catalog(
+            &registry,
+            crate::agents::builtin_tool_names(),
+            std::iter::empty(),
+        )
+        .into_iter()
+        .find(|agent| agent.tool == body.tool)
+        .map_or_else(
+            || format!("Unknown agent '{}'", body.tool),
+            |agent| crate::plugin::agent_integration::remote_held_reason(&agent),
         );
+        return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     };
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
@@ -1982,6 +2036,27 @@ pub(crate) async fn create_session_with(
             "validation_failed",
             format!("{} runs only in Structured view", body.tool),
         );
+    }
+    let account_pinned = body.view == Some(crate::session::View::Structured)
+        && pins_account(
+            acp_agent_key(&body.tool, body.agent_name.as_deref()),
+            validation_profile,
+            derived || !body.command_override.trim().is_empty(),
+        )
+        .await;
+    let requested_tool = body.tool.clone();
+    if !derived
+        && !account_pinned
+        && body.view == Some(crate::session::View::Structured)
+        && !body.sandbox
+        && body.command_override.trim().is_empty()
+        && body.agent_name.as_deref().is_none_or(str::is_empty)
+    {
+        if let Some(tool) =
+            first_free_pool_account(&state, &body.tool, validation_profile, &body.path).await
+        {
+            body.tool = tool;
+        }
     }
 
     // A structured fork runs the agent that recorded the conversation, so the
@@ -2021,6 +2096,8 @@ pub(crate) async fn create_session_with(
         if let Some(msg) = missing_structured_adapter(&body, validation_profile).await {
             resolution_warnings.push(format!("{msg}; using terminal view"));
             body.view = Some(crate::session::View::Terminal);
+            // The pool order places structured sessions only.
+            body.tool = requested_tool;
             // An effort is an ACP setting, and a terminal Session would keep it without
             // ever applying it.
             if body.agent_effort.take().is_some() {
@@ -2344,6 +2421,7 @@ pub(crate) async fn create_session_with(
         agent_name: body.agent_name,
         agent_model: body.agent_model,
         agent_effort: body.agent_effort,
+        account_pinned,
         import_acp_session_id: body.import_acp_session_id,
         import_binding,
         fork_seed,

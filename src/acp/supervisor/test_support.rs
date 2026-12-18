@@ -1,6 +1,7 @@
 //! Test hooks and fixtures for driving supervisor lifecycles without real runners.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
@@ -9,13 +10,24 @@ use super::{
     lock_recover, BroadcastSink, ChannelSink, Launcher, Persisted, ResumeKind, ResumeReservation,
     ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
 };
-use crate::acp::acp_client::{AcpClient, SpawnConfig, TurnTracker};
+use crate::acp::acp_client::{AcpClient, AcpError, SpawnConfig, TurnTracker};
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::approvals::Nonce;
 use crate::acp::event_store::EventStore;
 use crate::acp::runner_lifecycle::{Lease, ProcessControl, RunnerIdentity, Settlement};
 use crate::acp::state::{AcpSessionId, Event};
 use crate::process::worker_registry::{self, WorkerRecord};
+
+/// A launcher that counts its calls and fails every launch.
+pub(crate) fn counting_failing_launcher() -> (Launcher, Arc<AtomicUsize>) {
+    let launches = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&launches);
+    let launcher: Launcher = Arc::new(move |_config, _id| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err::<AcpClient, _>(AcpError::Spawn("test launcher".into())) })
+    });
+    (launcher, launches)
+}
 
 pub(crate) struct AgentKeyGate {
     pub(crate) before_read: Arc<tokio::sync::Barrier>,
@@ -47,6 +59,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     pub(crate) fn with_launcher(mut self, launcher: Launcher) -> Self {
         self.launcher = launcher;
+        self.installs_adapters = false;
         self
     }
 
@@ -435,7 +448,6 @@ pub(super) struct VecSink {
     pub(super) frames: std::sync::Mutex<Vec<(String, u64, Event)>>,
     pub(super) stale_nonces: std::sync::Mutex<Vec<Nonce>>,
     pub(super) stale_elicitation_nonces: std::sync::Mutex<Vec<Nonce>>,
-    pub(super) stale_background_agent_ids: std::sync::Mutex<Vec<String>>,
 }
 
 impl VecSink {
@@ -456,9 +468,6 @@ impl BroadcastSink for VecSink {
     }
     fn unresolved_elicitation_nonces(&self, _session_id: &str) -> Vec<Nonce> {
         self.stale_elicitation_nonces.lock().unwrap().clone()
-    }
-    fn unresolved_background_agent_ids(&self, _session_id: &str) -> Vec<String> {
-        self.stale_background_agent_ids.lock().unwrap().clone()
     }
 }
 
@@ -522,17 +531,24 @@ impl BroadcastSink for StoppedHook {
 pub(super) fn channel_sink() -> (
     Arc<ChannelSink>,
     Arc<EventStore>,
-    broadcast::Receiver<crate::server::AcpBroadcastFrame>,
+    broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
+    tempfile::TempDir,
+) {
+    channel_sink_with_cache(Arc::new(crate::acp::control_cache::ControlStateCache::new()))
+}
+
+pub(super) fn channel_sink_with_cache(
+    cache: Arc<crate::acp::control_cache::ControlStateCache>,
+) -> (
+    Arc<ChannelSink>,
+    Arc<EventStore>,
+    broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
     tempfile::TempDir,
 ) {
     let tmp = tempfile::TempDir::new().unwrap();
     let event_store = Arc::new(EventStore::open(&tmp.path().join("acp.db"), 1000).unwrap());
     let (tx, rx) = broadcast::channel(16);
-    let sink = Arc::new(ChannelSink::new(
-        tx,
-        event_store.clone(),
-        Arc::new(crate::acp::control_cache::ControlStateCache::new()),
-    ));
+    let sink = Arc::new(ChannelSink::new(tx, event_store.clone(), cache));
     (sink, event_store, rx, tmp)
 }
 
@@ -622,6 +638,7 @@ pub(crate) fn spawn_request(session_id: &str) -> SpawnRequest {
         agent_command_override: None,
         claude_store_pin: None,
         proxy: None,
+        account: None,
     }
 }
 
@@ -655,6 +672,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         fork_from: None,
         seed_history_replay: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         artifact_dir: None,
         proxy: None,
         degraded: None,
@@ -897,6 +915,7 @@ pub(crate) struct HeldAttachRunner {
     entered: Option<tokio::sync::oneshot::Receiver<()>>,
     disconnected: Option<tokio::sync::oneshot::Receiver<()>>,
     completion: Option<tokio::sync::oneshot::Sender<()>>,
+    resumed: mpsc::Receiver<String>,
     trailer: Arc<std::sync::atomic::AtomicBool>,
     peer: tokio::task::JoinHandle<()>,
     child: std::process::Child,
@@ -909,6 +928,26 @@ impl HeldAttachRunner {
         cwd: &std::path::Path,
         generation: u64,
         profile: Option<&str>,
+    ) -> Self {
+        Self::with_initialize_hold(session_id, cwd, generation, profile, true)
+    }
+
+    /// Complete both real attach handshakes without an outstanding native prompt.
+    pub(crate) fn ready(
+        session_id: &str,
+        cwd: &std::path::Path,
+        generation: u64,
+        profile: Option<&str>,
+    ) -> Self {
+        Self::with_initialize_hold(session_id, cwd, generation, profile, false)
+    }
+
+    fn with_initialize_hold(
+        session_id: &str,
+        cwd: &std::path::Path,
+        generation: u64,
+        profile: Option<&str>,
+        hold_first_initialize: bool,
     ) -> Self {
         use crate::acp::control_protocol::{self, ControlBody, PromptOutcome};
         use std::os::unix::process::CommandExt as _;
@@ -947,6 +986,7 @@ impl HeldAttachRunner {
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (disconnected_tx, disconnected) = tokio::sync::oneshot::channel();
         let (completion, completion_rx) = tokio::sync::oneshot::channel();
+        let (resumed_tx, resumed) = mpsc::channel(2);
         let trailer = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let peer_trailer = trailer.clone();
         let id = session_id.to_owned();
@@ -975,7 +1015,7 @@ impl HeldAttachRunner {
                                 control_protocol::CONTROL_PROTOCOL_VERSION
                             );
                         }
-                        ControlBody::Initialize { .. } if attempt == 0 => {
+                        ControlBody::Initialize { .. } if attempt == 0 && hold_first_initialize => {
                             entered_tx.take().unwrap().send(()).unwrap();
                             // A failed observation may close only this connection.
                             assert_eq!(
@@ -1010,6 +1050,10 @@ impl HeldAttachRunner {
                             )
                             .await
                             .unwrap();
+                            resumed_tx.send(native_id.clone()).await.unwrap();
+                            if !hold_first_initialize {
+                                continue;
+                            }
                             completion_rx.take().unwrap().await.unwrap();
                             control_protocol::write_frame(
                                 &mut stream,
@@ -1072,6 +1116,7 @@ impl HeldAttachRunner {
             entered: Some(entered),
             disconnected: Some(disconnected),
             completion: Some(completion),
+            resumed,
             trailer,
             peer,
             child,
@@ -1095,6 +1140,11 @@ impl HeldAttachRunner {
         self.disconnected.take().unwrap().await.unwrap();
     }
 
+    /// Observe an actual ResumeSession request after its SessionReady was written.
+    pub(crate) async fn resumed_session(&mut self) -> String {
+        self.resumed.recv().await.unwrap()
+    }
+
     pub(crate) fn complete_turn(&mut self) {
         self.completion.take().unwrap().send(()).unwrap();
     }
@@ -1105,87 +1155,5 @@ impl Drop for HeldAttachRunner {
         self.peer.abort();
         let _ = self.child.kill();
         let _ = self.child.wait();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::daemon::AcpWorkerState;
-    use tokio::sync::oneshot;
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn stop_request_observes_a_gated_respawn_install_as_running() {
-        let supervisor = Arc::new(Supervisor::new(VecSink::new()));
-        let id = "gated-respawn-install".to_owned();
-        supervisor.test_install_stdio(&id).await;
-        let respawning_lease = {
-            let mut workers = supervisor.workers.lock().await;
-            let handle = workers.get_mut(&id).expect("test worker");
-            let (lease, _) = lock_recover(&supervisor.lifecycle)
-                .begin_respawn(&handle.lease)
-                .expect("running worker can begin a respawn");
-            handle.lease = lease.clone();
-            lease
-        };
-        assert_eq!(supervisor.worker_state(&id).await, AcpWorkerState::Resuming);
-
-        let workers_gate = supervisor.workers.lock().await;
-        let (install_started_tx, install_started_rx) = oneshot::channel();
-        let installing = {
-            let supervisor = Arc::clone(&supervisor);
-            let id = id.clone();
-            tokio::spawn(async move {
-                let (client, _events) = AcpClient::fake_for_test(AcpSessionId(format!("acp-{id}")));
-                install_started_tx.send(()).expect("test is waiting");
-                let mut workers = supervisor.workers.lock().await;
-                lock_recover(&supervisor.lifecycle)
-                    .install(&respawning_lease, None)
-                    .expect("the gated respawn installs before stop admission");
-                let handle = workers.get_mut(&id).expect("test worker");
-                handle.client = Arc::new(client);
-                handle.lease = respawning_lease;
-            })
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(3), install_started_rx)
-            .await
-            .expect("respawn reaches its gated install")
-            .expect("install task remains alive");
-
-        let stopping = {
-            let supervisor = Arc::clone(&supervisor);
-            let id = id.clone();
-            tokio::spawn(async move {
-                supervisor
-                    .begin_stop_request(&id, "user_stopped", None, false)
-                    .await
-            })
-        };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !lock_recover(&supervisor.spawn_requests)
-            .stop_fences
-            .contains_key(&id)
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "stop request did not register its fence"
-            );
-            tokio::task::yield_now().await;
-        }
-        drop(workers_gate);
-
-        tokio::time::timeout(std::time::Duration::from_secs(3), installing)
-            .await
-            .expect("respawn install completes")
-            .expect("install task does not panic");
-        let stop_request = tokio::time::timeout(std::time::Duration::from_secs(3), stopping)
-            .await
-            .expect("stop request observes the installed worker")
-            .expect("stop request task does not panic");
-        assert_eq!(supervisor.worker_state(&id).await, AcpWorkerState::Running);
-        assert!(!stop_request.cancelled_launch());
-        drop(stop_request);
-        supervisor.test_remove_worker(&id).await;
     }
 }

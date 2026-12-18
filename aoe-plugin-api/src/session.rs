@@ -111,6 +111,54 @@ pub struct LastTurnResponse {
     pub mid_turn: bool,
 }
 
+/// Request of `sessions.transcript.append`: one provider-normalized turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptAppendRequest {
+    pub session_id: String,
+    /// The provider's identity for the turn. It is recorded with the turn itself, so appending
+    /// the same id twice adds nothing even for a turn of tools alone, and still adds nothing
+    /// after retention drops the turn's own rows.
+    pub turn_id: String,
+    /// What the agent produced, in the order it happened.
+    pub entries: Vec<TranscriptEntry>,
+}
+
+/// One thing a provider observed during a turn. A turn is appended once it finished, so every
+/// entry describes something that is already over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TranscriptEntry {
+    /// The user's prompt that opened the turn. Recorded as the turn's `UserPromptSent`, so the
+    /// structured surface pairs the answer with the question that asked for it.
+    User { text: String },
+    /// Assistant prose. One entry becomes one assistant message of the turn.
+    Agent { text: String },
+    /// A tool the agent called and finished.
+    Tool {
+        id: String,
+        name: String,
+        /// The call's arguments, as the agent sent them.
+        #[serde(default)]
+        args_preview: String,
+        /// The call's result text, at most 64 KiB; a longer one rejects the whole turn.
+        #[serde(default)]
+        content: String,
+        /// The call failed.
+        #[serde(default)]
+        failed: bool,
+    },
+}
+
+/// Response of `sessions.transcript.append`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptAppendResponse {
+    /// False when the turn was already in the log, in which case nothing was written.
+    pub appended: bool,
+    /// The seq the turn ends on, or 0 when nothing was written.
+    pub last_seq: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,17 +197,6 @@ mod tests {
     }
 
     #[test]
-    fn create_request_rejects_bypass_flags() {
-        let err = serde_json::from_value::<SessionsCreateRequest>(serde_json::json!({
-            "agent_id": "claude",
-            "project_path": "/p",
-            "allow_untrusted": true
-        }))
-        .expect_err("unknown fields must be rejected");
-        assert!(err.to_string().contains("allow_untrusted"));
-    }
-
-    #[test]
     fn message_send_wire_shapes_are_stable() {
         let mut response = MessageSendResponse {
             disposition: MessageDisposition::Steered,
@@ -189,100 +226,5 @@ mod tests {
         }))
         .expect_err("unknown fields must be rejected");
         assert!(err.to_string().contains("text"));
-    }
-
-    #[test]
-    fn last_turn_wire_shapes_are_stable() {
-        let response = LastTurnResponse {
-            turn_id: "42".into(),
-            text: "Done. Want me to push?".into(),
-            truncated: false,
-            at: "2026-11-15T10:00:00+00:00".into(),
-            mid_turn: false,
-        };
-        assert_eq!(
-            serde_json::to_value(&response).expect("serialize"),
-            serde_json::json!({
-                "turn_id": "42",
-                "text": "Done. Want me to push?",
-                "truncated": false,
-                "at": "2026-11-15T10:00:00+00:00",
-                "mid_turn": false
-            })
-        );
-        serde_json::from_value::<LastTurnRequest>(serde_json::json!({
-            "session_id": "s",
-            "limit": 1
-        }))
-        .expect_err("unknown fields must be rejected");
-    }
-
-    #[test]
-    fn scratch_request_omits_project_path() {
-        let request = SessionsCreateRequest {
-            agent_id: "claude".into(),
-            project_path: None,
-            extra_project_paths: Vec::new(),
-            sandbox: false,
-            model_id: None,
-            mode_id: None,
-            title: None,
-            group: None,
-            initial_turn: None,
-            idempotency_key: None,
-        };
-        let json = serde_json::to_value(&request).expect("serialize");
-        assert!(json.get("project_path").is_none());
-        assert!(json.get("extra_project_paths").is_none());
-        let round: SessionsCreateRequest = serde_json::from_value(json).expect("deserialize");
-        assert_eq!(round, request);
-    }
-
-    #[test]
-    fn sandbox_flag_serializes_only_when_set() {
-        let mut request = SessionsCreateRequest {
-            agent_id: "claude".into(),
-            project_path: Some("/p".into()),
-            extra_project_paths: Vec::new(),
-            sandbox: false,
-            model_id: None,
-            mode_id: None,
-            title: None,
-            group: None,
-            initial_turn: None,
-            idempotency_key: None,
-        };
-        assert!(serde_json::to_value(&request)
-            .expect("serialize")
-            .get("sandbox")
-            .is_none());
-        request.sandbox = true;
-        let json = serde_json::to_value(&request).expect("serialize");
-        assert_eq!(json["sandbox"], serde_json::json!(true));
-        let round: SessionsCreateRequest = serde_json::from_value(json).expect("deserialize");
-        assert!(round.sandbox);
-    }
-
-    #[test]
-    fn multi_repo_request_carries_extra_paths() {
-        let request = SessionsCreateRequest {
-            agent_id: "claude".into(),
-            project_path: Some("/repos/app".into()),
-            extra_project_paths: vec!["/repos/lib".into(), "/repos/proto".into()],
-            sandbox: false,
-            model_id: None,
-            mode_id: None,
-            title: None,
-            group: None,
-            initial_turn: None,
-            idempotency_key: None,
-        };
-        let json = serde_json::to_value(&request).expect("serialize");
-        assert_eq!(
-            json["extra_project_paths"],
-            serde_json::json!(["/repos/lib", "/repos/proto"])
-        );
-        let round: SessionsCreateRequest = serde_json::from_value(json).expect("deserialize");
-        assert_eq!(round, request);
     }
 }

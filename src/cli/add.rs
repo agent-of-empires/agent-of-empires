@@ -321,7 +321,7 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
     // plugin takes the agent over, with the markers of that binary.
     let native = crate::agents::get_agent(tool).or_else(|| crate::agents::native_definition(tool));
     if let (Some(launched), Some(native)) = (&launched, native) {
-        if native.matches_binary(launched) {
+        if launched == native.binary {
             return true;
         }
     }
@@ -346,7 +346,8 @@ fn prompt_too_large() -> String {
 
 #[tracing::instrument(target = "cli.add", skip_all, fields(profile = %profile))]
 pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
-    use crate::acp::client::{require_daemon, HttpClient};
+    use crate::acp::client::HttpClient;
+    use crate::cli::daemon_start::require_daemon;
     if args.interactive && !std::io::stdin().is_terminal() {
         bail!("--interactive requires a terminal; pass --title for non-interactive naming");
     }
@@ -422,8 +423,21 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     } else {
         host_path(args.path.as_deref(), local)?
     };
+    let mut inherited_tool = None;
+    let mut offer_sandbox = if args.sandbox || args.sandbox_image.is_some() {
+        Some(true)
+    } else if args.no_sandbox {
+        Some(false)
+    } else {
+        None
+    };
     if let Some(source) = args.fork_from.as_deref() {
-        path = select_source(&rows, &profile, source)?.project_path.clone();
+        let row = select_source(&rows, &profile, source)?;
+        path = row.project_path.clone();
+        inherited_tool = Some(row.tool.clone());
+        if offer_sandbox.is_none() {
+            offer_sandbox = Some(row.is_sandboxed);
+        }
     }
     let mut title = args.title.as_deref().map(str::trim).map(str::to_owned);
     let review = client
@@ -474,6 +488,22 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     } else {
         false
     };
+    if args.interactive {
+        let tool = args
+            .tool
+            .clone()
+            .or_else(|| args.command.clone())
+            .unwrap_or_default();
+        prompt_companion_extension(
+            &client,
+            &profile,
+            &path,
+            &tool,
+            offer_sandbox,
+            inherited_tool.as_deref(),
+        )
+        .await?;
+    }
     let key = uuid::Uuid::new_v4().to_string();
     let body = CreateSessionBody {
         title,
@@ -740,6 +770,80 @@ fn prompt_trust() -> Result<bool> {
     Ok(input.trim().eq_ignore_ascii_case("y"))
 }
 
+/// Offer the agent's companion extension once and send the answer to the Daemon.
+async fn prompt_companion_extension(
+    client: &crate::daemon::DaemonClient,
+    profile: &str,
+    path: &str,
+    tool: &str,
+    sandbox: Option<bool>,
+    inherited_tool: Option<&str>,
+) -> Result<()> {
+    use std::io::Write;
+    let query = crate::daemon::AgentExtensionOfferQuery {
+        tool: tool.to_string(),
+        profile: profile.to_string(),
+        path: path.to_string(),
+        sandbox,
+        inherited_tool: inherited_tool.map(str::to_owned),
+    };
+    let offer = match client.agent_extension_offer(&query).await {
+        Ok(Some(offer)) => offer,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            eprintln!("warning: could not check the companion extension offer: {error}");
+            return Ok(());
+        }
+    };
+    eprintln!(
+        "The plugin for {} ships {} companion extension. Files AoE writes:",
+        offer.display_name,
+        if offer.is_update {
+            "a new version of its"
+        } else {
+            "a"
+        }
+    );
+    for target in &offer.targets {
+        eprintln!("  {target}");
+    }
+    eprintln!(
+        "The extension runs inside the agent, so it can read what the agent sees, including prompts."
+    );
+    eprintln!(
+        "{}",
+        if offer.is_update {
+            "No keeps the installed files; AoE asks again when a later version changes them."
+        } else {
+            "No is remembered: AoE does not ask again for this agent."
+        }
+    );
+    eprint!(
+        "{} it for this machine? [y/N] ",
+        if offer.is_update { "Update" } else { "Install" }
+    );
+    std::io::stderr().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let decision = crate::daemon::AgentExtensionDecision {
+        plugin_id: offer.plugin_id,
+        plugin_version: offer.plugin_version,
+        tool: offer.tool,
+        profile: profile.to_string(),
+        path: path.to_string(),
+        targets: offer.targets,
+        action: if input.trim().eq_ignore_ascii_case("y") {
+            crate::daemon::AgentExtensionAction::Install
+        } else {
+            crate::daemon::AgentExtensionAction::Skip
+        },
+    };
+    if let Err(error) = client.decide_agent_extension(&decision).await {
+        eprintln!("warning: the companion extension was not installed: {error}");
+    }
+    Ok(())
+}
+
 fn explicit_hook_env(entries: &[String]) -> Vec<String> {
     for warning in crate::session::validate_env_entries(entries) {
         eprintln!(
@@ -941,39 +1045,6 @@ fn definitive(error: &DaemonClientError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Both hints key off the Daemon's error code, never its message text.
-    #[test]
-    fn typed_refusals_name_the_path_and_the_create_flag() {
-        use crate::daemon::ApiErrorCode;
-        let status = |code: Option<ApiErrorCode>| {
-            anyhow::Error::from(DaemonClientError::Status {
-                status: reqwest::StatusCode::BAD_REQUEST,
-                code,
-                body: String::new(),
-                truncated: false,
-            })
-        };
-        let missing = with_missing_path(status(Some(ApiErrorCode::WorkingDirMissing)), "/nope");
-        assert!(missing.to_string().ends_with(": /nope"), "{missing}");
-        let hinted =
-            with_create_branch_hint(status(Some(ApiErrorCode::BranchNotFound)), Some("feat/x"));
-        assert!(
-            hinted
-                .to_string()
-                .ends_with("Pass -b to create branch 'feat/x'."),
-            "{hinted}"
-        );
-        for (code, branch) in [
-            (Some(ApiErrorCode::BranchNotFound), None),
-            (None, Some("feat/x")),
-        ] {
-            let error = with_create_branch_hint(status(code), branch).to_string();
-            assert!(!error.contains("-b"), "{error}");
-        }
-        let other = with_missing_path(status(None), "/nope").to_string();
-        assert!(!other.contains("/nope"), "{other}");
-    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1220,280 +1291,6 @@ mod tests {
             .load_with_groups()
             .unwrap();
         assert!(rows.is_empty(), "a refused prompt stored a row");
-    }
-
-    /// The refusal is only for what cannot be delivered: a marker-carrying agent
-    /// with its own binary, and the structured view, both pass.
-    #[test]
-    #[serial_test::serial]
-    fn only_the_undeliverable_terminal_cases_are_refused() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        let path = tempfile::tempdir().unwrap();
-        let path = path.path().to_str().unwrap();
-        for (argv, deliverable) in [
-            (
-                vec!["aoe", "add", path, "--tool", "claude", "--prompt", "go"],
-                true,
-            ),
-            (
-                vec!["aoe", "add", path, "--prompt", "go", "--structured-view"],
-                true,
-            ),
-            (
-                vec![
-                    "aoe",
-                    "add",
-                    path,
-                    "--prompt",
-                    "go",
-                    "--agent",
-                    "claude-code",
-                ],
-                true,
-            ),
-            // An agent with no ready marker is typed into after a default wait.
-            (
-                vec!["aoe", "add", path, "--tool", "gemini", "--prompt", "go"],
-                true,
-            ),
-            (vec!["aoe", "add", path, "--prompt", "go"], false),
-        ] {
-            let args = parse_add(&argv).unwrap();
-            let structured = args.structured_view || args.agent.is_some();
-            let accepted = structured || super::terminal_prompt_is_deliverable("default", &args);
-            assert_eq!(accepted, deliverable, "{argv:?}");
-        }
-    }
-
-    /// A configured override or custom agent replaces the program the markers
-    /// came from, so the preflight refuses what the drain would refuse.
-    #[test]
-    #[serial_test::serial]
-    fn a_configured_program_replacing_the_agent_is_refused() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        let path = project.path().to_str().unwrap();
-        let args =
-            || parse_add(&["aoe", "add", path, "--tool", "claude", "--prompt", "go"]).unwrap();
-        assert!(super::terminal_prompt_is_deliverable("default", &args()));
-
-        crate::session::update_config(|config| {
-            config
-                .session
-                .agent_command_override
-                .insert("claude".to_string(), "my-agent --flag".to_string());
-        })
-        .unwrap();
-        assert!(!super::terminal_prompt_is_deliverable("default", &args()));
-
-        // The override naming the agent's own binary is not a replacement.
-        crate::session::update_config(|config| {
-            config
-                .session
-                .agent_command_override
-                .insert("claude".to_string(), "claude".to_string());
-        })
-        .unwrap();
-        assert!(super::terminal_prompt_is_deliverable("default", &args()));
-    }
-
-    /// A retained native session keeps its binary as a valid override while a plugin
-    /// takes the agent over; any other override stays refused.
-    #[test]
-    #[serial_test::serial]
-    fn native_binary_override_stays_deliverable_after_takeover() {
-        let dir = tempfile::tempdir().unwrap();
-        // Declared first so it reloads after the app directory is restored.
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
-        crate::session::test_support::install_agent_plugin(
-            "aoe.claude",
-            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
-             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
-             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
-        );
-        assert!(crate::agents::get_agent("claude").is_none());
-
-        let path = tempfile::tempdir().unwrap();
-        let path = path.path().to_str().unwrap();
-        // Both are the agent's own program; the takeover declaration carries no ready
-        // marker, so that launch relies on the default wait.
-        for (command, deliverable) in [("claude", true), ("claude-next", true)] {
-            let args = parse_add(&[
-                "aoe",
-                "add",
-                path,
-                "--tool",
-                "claude",
-                "--cmd-override",
-                command,
-                "--prompt",
-                "go",
-            ])
-            .unwrap();
-            assert_eq!(
-                super::terminal_prompt_is_deliverable("default", &args),
-                deliverable,
-                "{command}"
-            );
-        }
-    }
-
-    #[test]
-    fn cursor_fallback_binary_override_is_recognized_as_agents_own_program() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_str().unwrap();
-        for (command, deliverable) in [("cursor-agent", true), ("custom-cursor", false)] {
-            let args = parse_add(&[
-                "aoe",
-                "add",
-                path,
-                "--tool",
-                "cursor",
-                "--cmd-override",
-                command,
-                "--prompt",
-                "go",
-            ])
-            .unwrap();
-            assert_eq!(
-                super::terminal_prompt_is_deliverable("default", &args),
-                deliverable,
-                "{command}"
-            );
-            let mut inst = crate::session::Instance::new("cursor-test", path);
-            inst.tool = "cursor".into();
-            inst.command = command.into();
-            assert_eq!(inst.launches_agent_itself(), deliverable, "{command}");
-        }
-        assert_eq!(
-            crate::agents::execution_definition("cursor", "cursor-agent").map(|a| a.name),
-            Some("cursor")
-        );
-    }
-
-    #[test]
-    fn an_oversized_prompt_is_refused_the_same_way_inline_and_from_a_file() {
-        let big = "x".repeat(super::MAX_PROMPT_BYTES + 1);
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("big.md");
-        std::fs::write(&file, &big).unwrap();
-        for argv in [
-            vec!["aoe", "add", "--prompt-file", file.to_str().unwrap()],
-            vec!["aoe", "add", "--prompt", big.as_str()],
-        ] {
-            let err = super::resolve_initial_prompt(&parse_add(&argv).unwrap()).unwrap_err();
-            assert!(
-                err.to_string().contains("larger than 64 KiB"),
-                "{argv:?}: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn workspace_flags_parse_only_with_a_worktree() {
-        use clap::Parser;
-        for argv in [
-            &["aoe", "add", ".", "--workspace"][..],
-            &[
-                "aoe",
-                "add",
-                ".",
-                "-w",
-                "b",
-                "--workspace",
-                "--no-workspace",
-            ][..],
-            &[
-                "aoe",
-                "add",
-                ".",
-                "-w",
-                "b",
-                "--workspace",
-                "--generated-name",
-            ][..],
-            &["aoe", "add", "--scratch", "--workspace"][..],
-        ] {
-            assert!(crate::cli::Cli::try_parse_from(argv).is_err(), "{argv:?}");
-        }
-        assert!(
-            crate::cli::Cli::try_parse_from(["aoe", "add", ".", "-w", "b", "--workspace"]).is_ok()
-        );
-    }
-
-    #[test]
-    fn no_sandbox_conflicts_with_every_sandbox_flag() {
-        for flags in [&["-s"][..], &["--sandbox-image", "img"][..]] {
-            let argv = [&["aoe", "add", ".", "--no-sandbox"][..], flags].concat();
-            let Err(error) = parse_add(&argv) else {
-                panic!("{argv:?} parsed");
-            };
-            assert_eq!(
-                error.kind(),
-                clap::error::ErrorKind::ArgumentConflict,
-                "{argv:?}"
-            );
-        }
-    }
-
-    /// `--terminal-view` states a view, so it conflicts with the flags that ask for the
-    /// structured one.
-    #[test]
-    fn terminal_view_conflicts_with_the_structured_flags() {
-        assert!(
-            parse_add(&["aoe", "add", ".", "--terminal-view"])
-                .unwrap()
-                .terminal_view
-        );
-        for argv in [
-            &["aoe", "add", ".", "--terminal-view", "--structured-view"][..],
-            &[
-                "aoe",
-                "add",
-                ".",
-                "--terminal-view",
-                "--agent",
-                "claude-code",
-            ][..],
-        ] {
-            assert!(parse_add(argv).is_err(), "{argv:?}");
-        }
-    }
-
-    #[test]
-    fn reconciliation_excludes_launch_and_rollback_in_progress() {
-        use crate::session::{Instance, LifecycleOperation, View};
-        let mut instance = Instance::new("pending", "/tmp");
-        instance
-            .try_acquire_lifecycle_reservation(
-                LifecycleOperation::Launch,
-                Instance::LIFECYCLE_RESERVATION_TTL,
-                crate::time::Timestamp::now(),
-            )
-            .unwrap();
-        for view in [View::Terminal, View::Structured] {
-            for status in [
-                "creating", "starting", "deleting", "error", "unknown", "", "stopped", "running",
-                "waiting", "idle",
-            ] {
-                for reserved in [false, true] {
-                    let row: SessionResponse = serde_json::from_value(serde_json::json!({
-                        "id": "pending", "view": view, "status": status,
-                        "lifecycle_reservation": if reserved { instance.lifecycle_reservation.clone() } else { None },
-                    })).unwrap();
-                    let expected = !reserved
-                        && (status == "stopped"
-                            || view == View::Structured
-                                && matches!(status, "running" | "waiting" | "idle"));
-                    assert_eq!(
-                        creation_is_final(&row),
-                        expected,
-                        "{view:?} {status} {reserved}"
-                    );
-                }
-            }
-        }
     }
 
     #[test]

@@ -3,28 +3,7 @@
 use anyhow::{bail, Result};
 
 use super::login::{short_passphrase_length, MIN_PASSPHRASE_LENGTH};
-
-/// The gates requested for dashboard HTTP and WebSocket traffic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AuthMode {
-    /// A URL token, with an optional passphrase wall.
-    Token,
-    /// The passphrase wall alone.
-    Passphrase,
-    /// Neither gate.
-    None,
-}
-
-impl AuthMode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Token => "token",
-            Self::Passphrase => "passphrase",
-            Self::None => "none",
-        }
-    }
-}
+pub use crate::daemon::serve_launch::AuthMode;
 
 pub(crate) fn host_is_localhost(host: &str) -> bool {
     host == "localhost"

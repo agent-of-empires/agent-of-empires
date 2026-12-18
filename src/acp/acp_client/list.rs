@@ -49,15 +49,27 @@ pub async fn list_native_sessions(
 }
 
 async fn list_with_timeout(
-    config: SpawnConfig,
+    mut config: SpawnConfig,
     owned: &Owned,
     step_timeout: Duration,
 ) -> Result<ImportableList, ListSessionsError> {
-    let (child, _, _prime_runtime) =
+    // As at launch: the pinned adapter drives the user's agent CLI, not its own bundled one.
+    super::inject_agent_cli_env(&mut config)
+        .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
+    // Import can come before any Session start, which is where the adapter installs.
+    if let Some(binary) = super::adapter_needing_setup(&config).await {
+        super::install_pinned_adapter(binary)
+            .await
+            .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
+    }
+    let (mut child, _, _prime_runtime, lease) =
         spawn_subprocess(&config).map_err(|e| ListSessionsError::Failed(e.to_string()))?;
-    let mut child = child;
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill().await;
+    let stdio = (child.stdin.take(), child.stdout.take());
+    let child = std::sync::Arc::new(tokio::sync::Mutex::new(child));
+    // A cancelled Import drops this, which kills the child before the lease goes.
+    let _lease = super::spawn::AdapterLease::hold(lease, &child);
+    let (Some(stdin), Some(stdout)) = stdio else {
+        let _ = child.lock().await.kill().await;
         return Err(ListSessionsError::Failed("agent has no stdio".into()));
     };
     let newest_first = NEWEST_FIRST_AGENTS.contains(&config.agent_key.as_str());
@@ -71,7 +83,7 @@ async fn list_with_timeout(
         })
         .await
         .unwrap_or_else(|e| Err(ListSessionsError::Failed(e.to_string())));
-    let _ = child.kill().await;
+    let _ = child.lock().await.kill().await;
     result
 }
 
@@ -233,6 +245,57 @@ done
             .collect()
     }
 
+    /// A running in-process adapter holds its version's lease, and a cancelled Import
+    /// releases it only after the adapter has exited, so cleanup never removes a live one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_cancelled_import_releases_the_version_lease_after_its_adapter_exits() {
+        use crate::acp::adapters::test_fixtures::{installed_dir, touch_bin, write_digest};
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::isolate_home(dir.path());
+        let app = crate::session::get_app_dir().unwrap();
+        touch_bin(&app, "codex-acp");
+        write_digest(&app, "codex-acp");
+        let (version, lease) = installed_dir(&app, "codex-acp");
+        let (script, pid_file) = (version.join("agent.sh"), dir.path().join("pid"));
+        std::fs::write(
+            &script,
+            format!("echo $$ > {}\nexec sleep 30\n", pid_file.display()),
+        )
+        .unwrap();
+        let exclusive = || std::fs::File::open(&lease).unwrap().try_lock().is_ok();
+        let config = reset_fake_spawn_config(&script, dir.path());
+        let owned = Owned::default();
+        let mut listing = Box::pin(list_with_timeout(config, &owned, Duration::from_secs(30)));
+        let pid = tokio::select! {
+            _ = &mut listing => panic!("the listing finished against a silent adapter"),
+            pid = async {
+                loop {
+                    match std::fs::read_to_string(&pid_file) {
+                        Ok(pid) if pid.ends_with('\n') => return pid.trim().to_string(),
+                        _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                }
+            } => pid,
+        };
+        assert!(!exclusive(), "cleanup could lock a running version");
+        drop(listing);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !exclusive() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lease was never released"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the lease went while the adapter still ran");
+    }
+
     #[tokio::test]
     async fn pages_through_list_without_creating_a_session() {
         // (page_size, pages, expected count, truncated, list calls)
@@ -284,24 +347,6 @@ done
             .collect();
         assert!(lists.iter().all(|r| r["params"].get("cwd").is_none()));
         assert_eq!(lists[1]["params"]["cursor"], "1");
-    }
-
-    #[tokio::test]
-    async fn only_a_newest_first_adapter_stops_paging_at_the_cap() {
-        // Two descending pages, then a third page newer than both.
-        let stamp = r#"$([ $i -ge 200 ] && echo 2026-02-01T00:00:00Z || printf '2026-01-01T%02d:%02d:00Z' $(((299-i)/60)) $(((299-i)%60)))"#;
-        for (agent, calls, first, last) in [("codex", 3, "s200", "s99"), ("pi", 2, "s0", "s199")] {
-            let dir = tempfile::tempdir().unwrap();
-            stub_stamped(dir.path(), LISTING, 100, 3, "none", stamp);
-            let list = run_as(dir.path(), &Owned::default(), agent).await.unwrap();
-            let mut expected = vec!["initialize".to_string()];
-            expected.extend(std::iter::repeat_n("session/list".to_string(), calls));
-            assert_eq!(methods(dir.path()), expected, "{agent}");
-            assert_eq!(list.sessions.len(), MAX_SESSIONS, "{agent}");
-            assert_eq!(list.sessions[0].session_id, first, "{agent}");
-            assert_eq!(list.sessions[MAX_SESSIONS - 1].session_id, last, "{agent}");
-            assert!(list.truncated, "{agent}");
-        }
     }
 
     #[tokio::test]

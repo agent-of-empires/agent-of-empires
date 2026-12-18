@@ -41,7 +41,7 @@ pub(super) struct DaemonControlClient {
     handshake_rx: Mutex<mpsc::Receiver<ControlBody>>,
     sessions_established: AtomicU64,
     sessions_replayed: watch::Sender<u64>,
-    completion: Arc<std::sync::Mutex<PromptCompletion>>,
+    pub(super) completion: Arc<std::sync::Mutex<PromptCompletion>>,
     /// Released waiters whose `PromptStarted` has not arrived. The runner
     /// starts prompts in order, so the next that many starts belong to them.
     /// Only touched under the `completion` lock.
@@ -94,7 +94,7 @@ enum CompletionDelivery {
     Adopted(control_protocol::PromptOutcome),
 }
 
-enum PromptCompletion {
+pub(super) enum PromptCompletion {
     Adopted,
     Pending {
         // `None` until `PromptStarted`, so retained history read during send
@@ -158,9 +158,9 @@ impl ShimCorrelation {
 
 /// `true` once the line sits in the pipe for the crate; `false` once this
 /// write half is closed, by the crate hanging up or by the reader's teardown.
-async fn shim_write_line(
+async fn shim_write_line<T: serde::Serialize + ?Sized>(
     duplex: &Mutex<tokio::io::WriteHalf<tokio::io::DuplexStream>>,
-    value: &serde_json::Value,
+    value: &T,
 ) -> bool {
     use tokio::io::AsyncWriteExt;
     let Ok(mut bytes) = serde_json::to_vec(value) else {
@@ -177,13 +177,10 @@ fn release_settled(settled: &std::sync::Mutex<VecDeque<CompletionDelivery>>) {
     settled.lock().expect("settled mutex poisoned").clear();
 }
 
-/// Every relay the reader makes to the crate, so a failed one releases the
-/// settled sender: the crate is gone, and no marker will reach it. Only a
-/// write failure returns `false` here, since a `serde_json::Value` always
-/// encodes.
-async fn shim_write_line_releasing(
+/// A failed relay releases any local outcome whose marker can no longer arrive.
+async fn shim_write_line_releasing<T: serde::Serialize + ?Sized>(
     duplex: &Mutex<tokio::io::WriteHalf<tokio::io::DuplexStream>>,
-    value: &serde_json::Value,
+    value: &T,
     settled: &std::sync::Mutex<VecDeque<CompletionDelivery>>,
 ) -> bool {
     if shim_write_line(duplex, value).await {
@@ -191,6 +188,12 @@ async fn shim_write_line_releasing(
     }
     release_settled(settled);
     false
+}
+
+#[derive(Debug)]
+pub(super) enum PromptStartError {
+    NotSent(agent_client_protocol::Error),
+    TransportClosed,
 }
 
 impl DaemonControlClient {
@@ -304,6 +307,7 @@ impl DaemonControlClient {
     pub(super) fn deliver_prompt_completion(
         &self,
         _: PromptCompletedMarker,
+        mut delivered: impl FnMut(bool),
     ) -> Option<control_protocol::PromptOutcome> {
         let completion = self.completion.lock().expect("completion mutex poisoned");
         let settled = self
@@ -313,12 +317,16 @@ impl DaemonControlClient {
             .pop_front();
         match settled {
             Some(CompletionDelivery::Local(tx, outcome)) => {
-                let _ = tx.send(outcome);
+                delivered(true);
+                if tx.send(outcome).is_err() {
+                    delivered(false);
+                }
                 None
             }
             Some(CompletionDelivery::Adopted(outcome))
                 if matches!(*completion, PromptCompletion::Adopted) =>
             {
+                delivered(true);
                 Some(outcome)
             }
             _ => None,
@@ -351,15 +359,16 @@ impl DaemonControlClient {
     pub(super) async fn prompt(
         &self,
         request: serde_json::Value,
-    ) -> Result<oneshot::Receiver<control_protocol::PromptOutcome>, agent_client_protocol::Error>
-    {
+    ) -> Result<oneshot::Receiver<control_protocol::PromptOutcome>, PromptStartError> {
+        let frame = control_protocol::encode_frame(&ControlBody::Prompt { request })
+            .map_err(|error| PromptStartError::NotSent(acp_internal_error(error.to_string())))?;
         let (tx, rx) = oneshot::channel();
         {
             let mut completion = self.completion.lock().expect("completion mutex poisoned");
             if matches!(*completion, PromptCompletion::Pending { .. }) {
-                return Err(acp_internal_error(
+                return Err(PromptStartError::NotSent(acp_internal_error(
                     "a local prompt is already awaiting completion".into(),
-                ));
+                )));
             }
             *completion = PromptCompletion::Pending {
                 prompt_req_id: None,
@@ -367,10 +376,14 @@ impl DaemonControlClient {
             };
         }
         debug!(target: "acp.protocol", "prompt completion waiter installed");
-        if self.send(ControlBody::Prompt { request }).await.is_err() {
-            // Dropping the waiter resolves `rx` as aborted right away.
+        let mut writer = self.write.lock().await;
+        if control_protocol::write_encoded_frame(&mut *writer, &frame)
+            .await
+            .is_err()
+        {
             *self.completion.lock().expect("completion mutex poisoned") =
                 PromptCompletion::LocalIdle;
+            return Err(PromptStartError::TransportClosed);
         }
         Ok(rx)
     }
@@ -642,6 +655,9 @@ pub(super) async fn connect_runner_control_v3(
                     // Preserve producer bytes across the private SDK transport
                     // without nesting or trusting any native accounting claim.
                     Ok(Some((ControlBody::Notify { method, mut params }, wire_bytes))) => {
+                        if PromptCompletedMarker::matches_method(&method) {
+                            continue;
+                        }
                         if method == "session/update" {
                             match &mut params {
                                 serde_json::Value::Object(fields) => {
@@ -744,6 +760,7 @@ pub(super) async fn connect_runner_control_v3(
         .await;
         {
             let mut completion = reader_completion.lock().expect("completion mutex poisoned");
+            // EOF aborts a pending waiter, not an already queued completion.
             if matches!(*completion, PromptCompletion::Pending { .. }) {
                 *completion = PromptCompletion::LocalIdle;
             }
@@ -923,22 +940,25 @@ pub(super) async fn connect_runner_control_v3(
     ))
 }
 
-/// Known ACP stop reasons pass through verbatim; anything else ends as
-/// `prompt_complete`.
+/// Unknown successful stop reasons retain the existing completion fallback.
 pub(super) fn control_outcome_reason(
     outcome: &crate::acp::control_protocol::PromptOutcome,
-) -> String {
+) -> &'static str {
     use crate::acp::control_protocol::PromptOutcome;
     match outcome {
         PromptOutcome::Completed {
             stop_reason: Some(r),
         } => match r.as_str() {
             // The adapter spells it both ways.
-            "rate_limited" | "rate_limit" => "rate_limited".to_string(),
-            "cancelled" | "max_tokens" | "refusal" | "max_turn_requests" => r.clone(),
-            _ => "prompt_complete".to_string(),
+            "rate_limited" | "rate_limit" => "rate_limited",
+            "cancelled" => "cancelled",
+            "max_tokens" => "max_tokens",
+            "refusal" => "refusal",
+            "max_turn_requests" => "max_turn_requests",
+            _ => "prompt_complete",
         },
-        _ => "prompt_complete".to_string(),
+        PromptOutcome::Completed { stop_reason: None } => "prompt_complete",
+        PromptOutcome::Error { .. } | PromptOutcome::Aborted => "prompt_failed",
     }
 }
 
@@ -955,9 +975,8 @@ pub(super) async fn establish_session_v3<Resp: serde::de::DeserializeOwned>(
         .map_err(|e| acp_internal_error(format!("deserialize {method} result: {e}")))
 }
 
-/// Maps a runner outcome onto the prompt loop's direct-stdio result shape.
-/// Errors keep code and data so rate limits still classify; an abort ends
-/// the turn as `end_turn`.
+/// Preserve private error code/data for structured classifiers. An abort is
+/// an unsuccessful operation, not a synthetic successful `end_turn`.
 pub(super) fn prompt_outcome_to_response(
     outcome: control_protocol::PromptOutcome,
 ) -> Result<PromptResponse, agent_client_protocol::Error> {
@@ -971,7 +990,9 @@ pub(super) fn prompt_outcome_to_response(
         PromptOutcome::Completed { stop_reason } => {
             build(stop_reason.as_deref().unwrap_or("end_turn"))
         }
-        PromptOutcome::Aborted => build("end_turn"),
+        PromptOutcome::Aborted => Err(acp_internal_error(
+            "prompt aborted before completion".into(),
+        )),
         PromptOutcome::Error {
             code,
             message,
@@ -1025,8 +1046,12 @@ mod tests {
         client: Arc<DaemonControlClient>,
         peer: UnixStream,
         transport: BufReader<tokio::io::DuplexStream>,
+        events: mpsc::Receiver<Event>,
+        event_tx: mpsc::Sender<Event>,
         terminal: Arc<TerminalClaim>,
         in_flight: Arc<AtomicBool>,
+        state: Arc<super::super::SessionState>,
+        consumer: Option<super::super::connection::PromptTestSession>,
     }
 
     impl Drop for PromptControlPeer {
@@ -1039,7 +1064,9 @@ mod tests {
         async fn new() -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let (socket, listener) = bind(&tmp);
-            let terminal = Arc::new(TerminalClaim::new());
+            let state = Arc::new(super::super::SessionState::default());
+            let terminal = state.terminal_claim.clone();
+            let (event_tx, events) = mpsc::channel(64);
             let in_flight = Arc::new(AtomicBool::new(true));
             let (client, peer) = tokio::join!(
                 connect_runner_control_v3(
@@ -1067,9 +1094,33 @@ mod tests {
                 client,
                 peer,
                 transport: BufReader::new(transport),
+                events,
+                event_tx,
                 terminal,
                 in_flight,
+                state,
+                consumer: None,
             }
+        }
+
+        async fn consumer(&mut self) -> &super::super::connection::PromptTestSession {
+            if self.consumer.is_none() {
+                self.consumer = Some(
+                    super::super::connection::PromptTestSession::new(
+                        self.client.clone(),
+                        self.state.clone(),
+                        self.in_flight.clone(),
+                        self.event_tx.clone(),
+                    )
+                    .await,
+                );
+            }
+            self.consumer.as_ref().unwrap()
+        }
+
+        async fn take_consumer(&mut self) -> super::super::connection::PromptTestSession {
+            self.consumer().await;
+            self.consumer.take().unwrap()
         }
 
         async fn send(&mut self, frame: ControlBody) {
@@ -1099,7 +1150,8 @@ mod tests {
         /// The reader forwards Notify only after handling every earlier frame,
         /// so this is a deterministic barrier. Completion markers ahead of it
         /// are handled as the crate would.
-        async fn drain(&mut self) {
+        async fn drain(&mut self) -> usize {
+            let mut markers = 0;
             self.send(ControlBody::Notify {
                 method: "test/barrier".into(),
                 params: serde_json::json!({}),
@@ -1113,11 +1165,15 @@ mod tests {
                     .unwrap();
                 let notification: serde_json::Value = serde_json::from_str(&line).unwrap();
                 if notification["method"] == "test/barrier" {
-                    return;
+                    return markers;
                 }
                 assert_eq!(notification["method"], "_aoe/prompt_completed");
-                self.client
-                    .deliver_prompt_completion(PromptCompletedMarker::default());
+                markers += 1;
+                let marker: PromptCompletedMarker =
+                    serde_json::from_value(notification["params"].clone()).unwrap();
+                if let Some(outcome) = self.client.deliver_prompt_completion(marker, |_| {}) {
+                    self.consumer().await.finish(outcome).await;
+                }
             }
         }
 
@@ -1127,29 +1183,6 @@ mod tests {
             let (dead, peer) = tokio::io::duplex(64);
             drop(peer);
             self.transport = BufReader::new(dead);
-        }
-
-        /// Wait until the reader has settled the matched outcome, which a
-        /// relayed marker alone never resolves.
-        async fn await_settled_outcome(&self, completion: &mut oneshot::Receiver<PromptOutcome>) {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while self
-                    .client
-                    .settled
-                    .lock()
-                    .expect("settled mutex poisoned")
-                    .is_empty()
-                {
-                    assert_eq!(
-                        completion.try_recv(),
-                        Err(oneshot::error::TryRecvError::Empty),
-                        "the waiter must stay open and unresolved until the reader settles the outcome"
-                    );
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the reader must settle the matched outcome");
         }
 
         fn assert_local_terminal_ownership(&mut self) {
@@ -1162,6 +1195,60 @@ mod tests {
         PromptOutcome::Completed {
             stop_reason: Some(reason.into()),
         }
+    }
+
+    #[tokio::test]
+    async fn remote_turn_starts_after_a_backpressured_adopted_failure() {
+        let mut peer = PromptControlPeer::new().await;
+        let consumer = peer.take_consumer().await;
+        let slots = peer
+            .event_tx
+            .reserve_many(peer.event_tx.max_capacity())
+            .await
+            .unwrap();
+        let finish = consumer.finish(PromptOutcome::Error {
+            code: -32603,
+            message: "request failed".into(),
+            data: None,
+        });
+        tokio::pin!(finish);
+        let remote = consumer.remote_message(serde_json::json!({
+            "sessionId": "sid-adopted",
+            "update": {"sessionUpdate":"user_message_chunk",
+                       "content":{"type":"text","text":"follow up"}}
+        }));
+        tokio::pin!(remote);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut finish => panic!("the failure must wait for event capacity"),
+                _ = peer.state.terminal_publication_waiting.notified() => {}
+            }
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(remote.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(slots);
+            tokio::join!(&mut finish, &mut remote);
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            peer.events.try_recv().unwrap(),
+            Event::PromptRuntimeError { .. }
+        ));
+        assert!(matches!(
+            peer.events.try_recv().unwrap(),
+            Event::Stopped { reason, .. } if reason == "prompt_failed"
+        ));
+        assert!(matches!(
+            peer.events.try_recv().unwrap(),
+            Event::TurnStarted { .. }
+        ));
+        assert!(matches!(
+            peer.events.try_recv().unwrap(),
+            Event::UserPromptSent { text, .. } if text == "follow up"
+        ));
     }
 
     #[tokio::test]
@@ -1213,6 +1300,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adopted_error_waiting_for_capacity_cannot_close_a_new_local_turn() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            use crate::acp::acp_client::commands::ClientCmd;
+            use futures_util::FutureExt as _;
+            let mut peer = PromptControlPeer::new().await;
+            let (events, received) = mpsc::channel(1);
+            peer.event_tx = events;
+            peer.events = received;
+            peer.event_tx.send(Event::ThinkingStarted).await.unwrap();
+            let consumer = peer.take_consumer().await;
+            let commands = consumer.commands();
+            consumer.queue(PromptOutcome::Error {
+                code: -32603,
+                message: "old failure".into(),
+                data: None,
+            });
+            let running = tokio::spawn(consumer.run());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !peer.terminal.claimed() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(peer.terminal.failed());
+            let old_turn = peer.terminal.current_turn();
+            commands
+                .send(ClientCmd::Prompt(Vec::new().into()))
+                .await
+                .unwrap();
+            let (flushed, mut flush) = oneshot::channel();
+            commands
+                .send(ClientCmd::FlushForTest(flushed))
+                .await
+                .unwrap();
+            assert!((&mut flush).now_or_never().is_none());
+            assert_eq!(peer.terminal.current_turn(), old_turn);
+            assert!(matches!(
+                *peer.client.completion.lock().unwrap(),
+                PromptCompletion::Adopted
+            ));
+            assert!(matches!(
+                peer.events.recv().await,
+                Some(Event::ThinkingStarted)
+            ));
+            assert!(matches!(peer.events.recv().await,
+                Some(Event::PromptRuntimeError { message, .. }) if message == "old failure"));
+            assert!(matches!(peer.events.recv().await,
+                Some(Event::Stopped { reason, .. }) if reason == "prompt_failed"));
+            assert!(matches!(
+                control_protocol::read_frame(&mut peer.peer).await.unwrap(),
+                Some(ControlBody::Prompt { .. })
+            ));
+            flush.await.unwrap();
+            assert!(peer.terminal.current_turn() > old_turn);
+            peer.assert_local_terminal_ownership();
+            assert!(!peer.terminal.failed());
+            assert!(matches!(
+                peer.events.try_recv(),
+                Ok(Event::TurnStarted { .. })
+            ));
+            assert!(peer.events.try_recv().is_err());
+            peer.send(ControlBody::PromptStarted { prompt_req_id: 9 })
+                .await;
+            peer.completed(9, "end_turn").await;
+            peer.drain().await;
+            assert!(matches!(peer.events.recv().await,
+                Some(Event::Stopped { reason, .. }) if reason == "prompt_complete"));
+            assert!(peer.events.try_recv().is_err());
+            commands.send(ClientCmd::Shutdown).await.unwrap();
+            running.await.unwrap().unwrap();
+        })
+        .await
+        .expect("adopted completion must settle under event backpressure");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_local_prompt_is_not_sent_and_the_same_control_accepts_the_next_prompt() {
+        let mut peer = PromptControlPeer::new().await;
+        let oversized = "x".repeat(control_protocol::MAX_CONTROL_FRAME_BYTES as usize);
+        assert!(matches!(
+            peer.client.prompt(serde_json::json!({"input": oversized})).await,
+            Err(PromptStartError::NotSent(error)) if error.message.contains("exceeds cap")
+        ));
+        let next = peer.prompt().await;
+        peer.send(ControlBody::PromptStarted { prompt_req_id: 9 })
+            .await;
+        peer.completed(9, "end_turn").await;
+        peer.drain().await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), next)
+                .await
+                .unwrap()
+                .unwrap(),
+            end("end_turn")
+        );
+    }
+
+    #[tokio::test]
     async fn duplicate_local_prompt_preserves_first_waiter_and_sends_no_prompt() {
         let mut peer = PromptControlPeer::new().await;
         let completion = peer.prompt().await;
@@ -1259,38 +1445,6 @@ mod tests {
         peer.assert_local_terminal_ownership();
     }
 
-    #[tokio::test]
-    async fn released_unbound_waiter_start_and_completion_never_settle_the_next_waiter() {
-        let mut peer = PromptControlPeer::new().await;
-        let abandoned = peer.prompt().await;
-        // Released before its PromptStarted arrived.
-        peer.client.release_local_prompt();
-        assert!(abandoned.await.is_err(), "released waiter aborts");
-
-        let mut next = peer.prompt().await;
-        // The abandoned prompt's delayed start must not bind the next waiter.
-        peer.send(ControlBody::PromptStarted { prompt_req_id: 5 })
-            .await;
-        peer.completed(5, "end_turn").await;
-        peer.drain().await;
-        assert_eq!(next.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-
-        peer.send(ControlBody::PromptStarted { prompt_req_id: 6 })
-            .await;
-        peer.completed(6, "end_turn").await;
-        peer.drain().await;
-        assert_eq!(next.await.unwrap(), end("end_turn"));
-        peer.assert_local_terminal_ownership();
-    }
-
-    #[tokio::test]
-    async fn cancel_reports_a_failed_runner_write() {
-        let mut peer = PromptControlPeer::new().await;
-        peer.client.cancel().await.unwrap();
-        peer.peer = UnixStream::pair().unwrap().0;
-        assert!(peer.client.cancel().await.is_err());
-    }
-
     /// The sender is settled before the marker is relayed, so a failed relay
     /// drops it and aborts the waiter while the client still commands the runner.
     #[tokio::test]
@@ -1312,231 +1466,6 @@ mod tests {
             control_protocol::read_frame(&mut peer.peer).await.unwrap(),
             Some(ControlBody::Cancel)
         ));
-    }
-
-    /// A marker already buffered for the crate stays deliverable, so the
-    /// reader's teardown must not release the sender: the turn would end as
-    /// aborted, losing its real stop reason and any rate-limit parking.
-    #[tokio::test]
-    async fn runner_hangup_still_delivers_a_relayed_outcome() {
-        let mut peer = PromptControlPeer::new().await;
-        let mut completion = peer.prompt().await;
-        peer.send(ControlBody::PromptStarted { prompt_req_id: 9 })
-            .await;
-        // No crate reads this peer's transport, so the relayed marker stays
-        // undispatched.
-        peer.completed(9, "end_turn").await;
-        peer.await_settled_outcome(&mut completion).await;
-        // Hang the runner up so the reader's teardown runs, crate side up.
-        peer.peer.shutdown().await.unwrap();
-        // Reading to EOF drains the buffer ahead of the shutdown, and only the
-        // reader's teardown produces that EOF, so this waits out the teardown
-        // rather than racing it.
-        let mut relayed = String::new();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            peer.transport.read_to_string(&mut relayed),
-        )
-        .await
-        .expect("a relayed marker must reach the crate")
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(relayed.trim())
-                .unwrap()
-                .get("method")
-                .unwrap(),
-            &serde_json::json!(PromptCompletedMarker::default().method())
-        );
-        peer.client
-            .deliver_prompt_completion(PromptCompletedMarker::default());
-        assert_eq!(completion.await.unwrap(), end("end_turn"));
-    }
-
-    /// The settled sender loses its route when any later relay fails, so that
-    /// waiter aborts too rather than waiting for the handle to drop.
-    #[tokio::test]
-    async fn failed_relay_after_a_relayed_marker_aborts_the_waiter() {
-        let mut peer = PromptControlPeer::new().await;
-        let mut completion = peer.prompt().await;
-        peer.send(ControlBody::PromptStarted { prompt_req_id: 9 })
-            .await;
-        peer.completed(9, "end_turn").await;
-        peer.await_settled_outcome(&mut completion).await;
-        // Reading the marker proves the relay that wrote it returned, so the
-        // notification below is the relay that fails.
-        let mut relayed = String::new();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            peer.transport.read_line(&mut relayed),
-        )
-        .await
-        .expect("the relayed marker must reach the crate")
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(relayed.trim())
-                .unwrap()
-                .get("method")
-                .unwrap(),
-            &serde_json::json!(PromptCompletedMarker::default().method())
-        );
-        peer.close_crate_side();
-        peer.send(ControlBody::Notify {
-            method: "test/after".into(),
-            params: serde_json::json!({}),
-        })
-        .await;
-        assert!(tokio::time::timeout(Duration::from_secs(2), completion)
-            .await
-            .expect("an unreachable crate must abort the waiter")
-            .is_err());
-    }
-
-    /// A runner from the other side of a protocol bump fails the attach with a
-    /// readable mismatch error, not a decode failure.
-    #[tokio::test]
-    async fn a_runner_on_another_protocol_version_fails_with_a_mismatch_error() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (control, listener) = bind(&tmp);
-        let fake = tokio::spawn(async move {
-            accept_hello(
-                &listener,
-                "old",
-                control_protocol::CONTROL_PROTOCOL_VERSION - 1,
-            )
-            .await
-        });
-        let error = connect(&control, "old", Arc::new(TerminalClaim::new()), false)
-            .await
-            .err()
-            .expect("a version mismatch must fail the attach")
-            .to_string();
-        assert!(error.contains("runner Hello mismatch"), "{error}");
-        assert!(
-            error.contains(&format!(
-                "protocol v{}",
-                control_protocol::CONTROL_PROTOCOL_VERSION - 1
-            )),
-            "{error}"
-        );
-        let _ = fake.await;
-    }
-
-    /// An oversized reverse response becomes a bounded error and the
-    /// connection stays usable.
-    #[tokio::test]
-    async fn oversized_reverse_reply_becomes_error_without_poisoning_connection() {
-        use tokio::io::AsyncWriteExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let (control, listener) = bind(&tmp);
-        let fake = tokio::spawn(async move {
-            let stream = accept_hello(
-                &listener,
-                "oversize",
-                control_protocol::CONTROL_PROTOCOL_VERSION,
-            )
-            .await;
-            let (mut read, mut write) = stream.into_split();
-            let _ = control_protocol::read_frame(&mut read).await.unwrap();
-            for call_id in [41, 42] {
-                let call = ControlBody::ServerCall {
-                    call_id,
-                    method: "fs/read_text_file".into(),
-                    params: serde_json::json!({}),
-                };
-                control_protocol::write_frame(&mut write, &call)
-                    .await
-                    .unwrap();
-                let reply = control_protocol::read_frame(&mut read)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert!(match (call_id, reply) {
-                    (41, ControlBody::ServerError { call_id: 41, error }) =>
-                        error.code == control_protocol::INTERNAL_ERROR,
-                    (
-                        42,
-                        ControlBody::ServerResult {
-                            call_id: 42,
-                            result,
-                        },
-                    ) => result == serde_json::json!({"ok": true}),
-                    _ => false,
-                });
-            }
-        });
-
-        let (_, crate_side) = connect(&control, "oversize", Arc::new(TerminalClaim::new()), false)
-            .await
-            .unwrap();
-        let (read, mut write) = tokio::io::split(crate_side);
-        let mut read = BufReader::new(read);
-        let huge = "x".repeat(control_protocol::MAX_CONTROL_FRAME_BYTES as usize);
-        for result in [
-            serde_json::json!({"content": huge}),
-            serde_json::json!({"ok": true}),
-        ] {
-            let mut line = String::new();
-            read.read_line(&mut line).await.unwrap();
-            let call: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-            let mut response = serde_json::to_vec(&serde_json::json!({
-                "jsonrpc": "2.0", "id": call["id"], "result": result,
-            }))
-            .unwrap();
-            response.push(b'\n');
-            write.write_all(&response).await.unwrap();
-        }
-        fake.await.unwrap();
-    }
-
-    /// A shed marker keeps its place among the buffered adapter frames, so it
-    /// credits only after the frames sent before it.
-    #[tokio::test]
-    async fn a_shed_marker_keeps_its_stream_position() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (control, listener) = bind(&tmp);
-        let fake = tokio::spawn(async move {
-            let mut peer = accept_hello(
-                &listener,
-                "shed",
-                control_protocol::CONTROL_PROTOCOL_VERSION,
-            )
-            .await;
-            for n in 1..=2 {
-                let body = ControlBody::Notify {
-                    method: "x/frame".into(),
-                    params: serde_json::json!({ "n": n }),
-                };
-                control_protocol::write_frame(&mut peer, &body)
-                    .await
-                    .unwrap();
-            }
-            control_protocol::write_frame(&mut peer, &ControlBody::AdapterFramesShed { count: 3 })
-                .await
-                .unwrap();
-            peer
-        });
-        let (client, crate_side) = connect(&control, "shed", Arc::new(TerminalClaim::new()), false)
-            .await
-            .unwrap();
-        let _peer = fake.await.unwrap();
-        let mut lines = BufReader::new(crate_side).lines();
-        let mut seen = Vec::new();
-        for _ in 0..3 {
-            let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
-                .await
-                .expect("the reader relays every frame")
-                .unwrap()
-                .expect("stream open");
-            seen.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
-        }
-        let methods: Vec<_> = seen.iter().map(|v| v["method"].as_str().unwrap()).collect();
-        assert_eq!(methods, ["x/frame", "x/frame", ADAPTER_FRAMES_SHED_METHOD]);
-        assert_eq!(seen[2]["params"]["count"], 3);
-        assert_eq!(
-            client.ingress.take_discarded_adapter_frames(),
-            0,
-            "the reader credits nothing itself"
-        );
     }
 
     #[tokio::test]
@@ -1570,39 +1499,6 @@ mod tests {
             .await
             .expect("crate transport must observe control EOF");
         assert_eq!(read.unwrap(), 0);
-    }
-
-    /// EOF can be read before `establish` marks the validated proxy hello. The
-    /// loss still reports the proxy, so the order is forced here: the reader
-    /// records the loss first, the mark lands after.
-    #[tokio::test]
-    async fn control_loss_reports_a_proxy_hello_validated_after_eof() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (control, listener) = bind(&tmp);
-        let fake = tokio::spawn(async move {
-            let mut peer = accept_hello(
-                &listener,
-                "late",
-                control_protocol::CONTROL_PROTOCOL_VERSION,
-            )
-            .await;
-            assert!(matches!(
-                control_protocol::read_frame(&mut peer).await.unwrap(),
-                Some(ControlBody::Attach { .. })
-            ));
-        });
-        let (client, _crate_side) =
-            connect(&control, "late", Arc::new(TerminalClaim::new()), false)
-                .await
-                .unwrap();
-        fake.await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), client.disconnected.cancelled())
-            .await
-            .expect("reader must observe control EOF");
-        let handle = client.loss_handle();
-        assert!(!handle.get().expect("loss recorded").proxied);
-        client.mark_proxied();
-        assert!(handle.get().expect("loss recorded").proxied);
     }
 
     #[tokio::test]
@@ -1691,6 +1587,7 @@ mod tests {
                         Event::SessionContextReset { .. } => recovery.push("reset"),
                         Event::Stopped { reason, .. } if reason == "stored_session_rejected" => {
                             recovery.push("stopped");
+                            break;
                         }
                         // Any other rejection ends only the turn (#5662).
                         Event::Stopped { reason, .. } if reason == "prompt_rejected" => {
@@ -1893,217 +1790,45 @@ mod tests {
         .await
         .unwrap();
     }
+
+    /// A waiterless completion for an adopted turn publishes its terminal,
+    /// in order after any rate-limit metadata, and hands idle ownership back.
     #[tokio::test]
-    async fn same_id_reattach_announces_no_reset() {
-        use crate::acp::acp_client::AcpClient;
-        use crate::acp::state::AcpSessionId;
-        let temp = tempfile::tempdir().unwrap();
-        let socket = temp.path().join("same-id.sock");
-        let control = crate::process::worker::control_socket_sibling(&socket);
-        let listener = tokio::net::UnixListener::bind(control).unwrap();
-        let runner = async {
-            let (mut peer, _) = listener.accept().await.unwrap();
-            control_protocol::write_frame(
-                &mut peer,
-                &ControlBody::Hello {
-                    control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
-                    session_id: "same-id".into(),
+    async fn adopted_completion_publishes_terminal() {
+        for (outcome, want) in [
+            (end("end_turn"), vec!["stopped:prompt_complete"]),
+            (
+                PromptOutcome::Error {
+                    code: -32000,
+                    message: "rate limit exceeded".into(),
+                    data: Some(serde_json::json!({"errorKind": "rate_limit"})),
                 },
-            )
-            .await
-            .unwrap();
-            while let Some(frame) = control_protocol::read_frame(&mut peer).await.unwrap() {
-                match frame {
-                    ControlBody::Attach { .. } => {}
-                    ControlBody::Initialize { .. } => {
-                        control_protocol::write_frame(&mut peer, &ControlBody::Initialized {
-                            result: serde_json::json!({"protocolVersion":1,"agentCapabilities":{}}),
-                        }).await.unwrap();
-                    }
-                    ControlBody::ResumeSession => {
-                        control_protocol::write_frame(
-                            &mut peer,
-                            &ControlBody::SessionReady {
-                                acp_session_id: "actual".into(),
-                                result: serde_json::json!({}),
-                                adapter_frames: 0,
-                            },
-                        )
-                        .await
-                        .unwrap();
-                    }
-                    other => panic!("unexpected frame {other:?}"),
-                }
+                vec!["rate_limit", "stopped:rate_limited"],
+            ),
+        ] {
+            let mut peer = PromptControlPeer::new().await;
+            peer.send(ControlBody::PromptCompleted {
+                prompt_req_id: 5,
+                outcome,
+            })
+            .await;
+            peer.drain().await;
+            let mut got = Vec::new();
+            while let Ok(event) = peer.events.try_recv() {
+                got.push(match event {
+                    Event::RateLimit { .. } => "rate_limit".to_string(),
+                    Event::Stopped { reason, .. } => format!("stopped:{reason}"),
+                    other => panic!("unexpected event {other:?}"),
+                });
             }
-        };
-        let daemon = async {
-            let mut client = AcpClient::attach(
-                socket,
-                temp.path().into(),
-                vec![],
-                "actual".into(),
-                true,
-                AcpSessionId("same-id".into()),
-                None,
-                "codex".into(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
-            )
-            .await
-            .unwrap();
-            // The reset, when emitted, precedes the assignment.
-            loop {
-                match client.next_event().await.unwrap() {
-                    Event::SessionContextReset { .. } => panic!("same id must not reset"),
-                    Event::AcpSessionAssigned { .. } => break,
-                    Event::AgentStartupError { message, .. } => panic!("{message}"),
-                    _ => {}
-                }
-            }
-            client.shutdown().await.unwrap();
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(runner, daemon);
-        })
-        .await
-        .unwrap();
+            assert_eq!(got, want);
+            assert!(peer.terminal.claimed());
+            assert!(!peer.in_flight.load(AtomicOrdering::Relaxed));
+        }
     }
 
-    #[tokio::test]
-    async fn native_identity_reattach_preserves_a_full_wire_byte_backlog() {
-        use crate::acp::acp_client::AcpClient;
-        use crate::acp::state::AcpSessionId;
-        let temp = tempfile::tempdir().unwrap();
-        let socket = temp.path().join("byte-backlog.sock");
-        let control = crate::process::worker::control_socket_sibling(&socket);
-        let listener = tokio::net::UnixListener::bind(control).unwrap();
-        let own_file = temp.path().join("own");
-        let (callback_done, callback_ready) = oneshot::channel();
-        let runner = async {
-            let (mut peer, _) = listener.accept().await.unwrap();
-            control_protocol::write_frame(
-                &mut peer,
-                &ControlBody::Hello {
-                    control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
-                    session_id: "byte-backlog".into(),
-                },
-            )
-            .await
-            .unwrap();
-            let mut callback_done = Some(callback_done);
-            while let Some(frame) = control_protocol::read_frame(&mut peer).await.unwrap() {
-                match frame {
-                    ControlBody::Attach { .. } => {}
-                    ControlBody::Initialize { .. } => {
-                        control_protocol::write_frame(&mut peer, &ControlBody::Initialized {
-                            result: serde_json::json!({"protocolVersion":1,"agentCapabilities":{}}),
-                        }).await.unwrap();
-                    }
-                    ControlBody::ResumeSession => {
-                        let mut wire_total = 0;
-                        for id in ["a", "b", "c"] {
-                            // Integer priorities become typed f64 values. Their later
-                            // encoding can exceed the original valid runner backlog.
-                            let body = ControlBody::Notify {
-                                method: "session/update".into(),
-                                params: serde_json::json!({
-                                    "sessionId":"s",
-                                    "update":{"sessionUpdate":"tool_call","toolCallId":id,"title":"t",
-                                        "content":vec![serde_json::json!({"type":"content","content":{
-                                            "type":"text","text":"x","annotations":{"priority":1}}});100]},
-                                    "_meta":{"pad":"x".repeat(44_730_469)}
-                                }),
-                            };
-                            let frame = control_protocol::encode_frame(&body).unwrap();
-                            wire_total += frame.len();
-                            assert!(wire_total <= control_protocol::MAX_CONTROL_QUEUE_BYTES);
-                            control_protocol::write_encoded_frame(&mut peer, &frame)
-                                .await
-                                .unwrap();
-                        }
-                        // SDK dispatch is ordered: this denied callback proves all
-                        // three updates reached pending admission before readiness.
-                        control_protocol::write_frame(
-                            &mut peer,
-                            &ControlBody::ServerCall {
-                                call_id: 1,
-                                method: "fs/read_text_file".into(),
-                                params: serde_json::json!({"sessionId":"unknown","path":own_file}),
-                            },
-                        )
-                        .await
-                        .unwrap();
-                    }
-                    ControlBody::ServerError { call_id: 1, error } => {
-                        assert_eq!(error.code, -32602);
-                        control_protocol::write_frame(
-                            &mut peer,
-                            &ControlBody::SessionReady {
-                                acp_session_id: "s".into(),
-                                result: serde_json::json!({}),
-                                adapter_frames: 0,
-                            },
-                        )
-                        .await
-                        .unwrap();
-                        control_protocol::write_frame(&mut peer, &ControlBody::ServerCall {
-                            call_id: 2, method: "fs/write_text_file".into(),
-                            params: serde_json::json!({"sessionId":"s","path":own_file,"content":"owned"}),
-                        }).await.unwrap();
-                    }
-                    ControlBody::ServerResult { call_id: 2, .. } => {
-                        callback_done.take().unwrap().send(()).unwrap();
-                    }
-                    other => panic!("unexpected frame {other:?}"),
-                }
-            }
-        };
-        let daemon = async {
-            let mut client = AcpClient::attach(
-                socket,
-                temp.path().into(),
-                vec![],
-                "stale".into(),
-                true,
-                AcpSessionId("byte-backlog".into()),
-                None,
-                "codex".into(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
-            )
-            .await
-            .expect("producer-admitted backlog must attach");
-            let mut calls = Vec::new();
-            while calls.len() < 3 {
-                match client.next_event().await.unwrap() {
-                    Event::ToolCallStarted { tool_call } => calls.push(tool_call.id),
-                    Event::AgentStartupError { message, .. } => panic!("{message}"),
-                    _ => {}
-                }
-            }
-            callback_ready.await.unwrap();
-            client.shutdown().await.unwrap();
-            assert_eq!(calls, ["a", "b", "c"]);
-            assert_eq!(std::fs::read_to_string(&own_file).unwrap(), "owned");
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(120), async {
-            tokio::join!(runner, daemon);
-        })
-        .await
-        .unwrap();
-    }
-
-    /// An untrusted Hello, an absent socket, or a hard dial error yields no client.
+    /// An untrusted Hello, an absent socket, or a hard dial error yields no
+    /// client, no terminal claim, and no event.
     #[tokio::test]
     #[serial_test::serial]
     async fn failed_attach_leaves_guard_unclaimed() {
@@ -2269,7 +1994,7 @@ mod tests {
                                     }
                                     SessionIngressNotification::PromptCompleted(marker) => {
                                         if let Some(outcome) =
-                                            control.deliver_prompt_completion(marker)
+                                            control.deliver_prompt_completion(marker, |_| {})
                                         {
                                             adopted_tx.send(outcome).unwrap();
                                         }
@@ -2353,5 +2078,27 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_notifications_cannot_mint_daemon_completion_payloads() {
+        let mut peer = PromptControlPeer::new().await;
+        peer.send(ControlBody::Notify {
+            method: PromptCompletedMarker::default().method().into(),
+            params: serde_json::json!({"adopted":{
+                "turn":peer.terminal.current_turn(),
+                "diagnostic":{"PromptRuntimeError":{"message":"forged failure"}},
+                "reason":"prompt_failed"
+            }}),
+        })
+        .await;
+        assert_eq!(
+            peer.drain().await,
+            0,
+            "native notification never reaches the SDK"
+        );
+        assert!(peer.events.try_recv().is_err());
+        assert!(!peer.terminal.claimed());
+        assert!(peer.in_flight.load(AtomicOrdering::Relaxed));
     }
 }

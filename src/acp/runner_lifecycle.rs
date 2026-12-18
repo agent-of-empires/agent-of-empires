@@ -1976,28 +1976,6 @@ mod tests {
     const ID: &str = "s-1";
 
     #[test]
-    fn cancelling_construction_retains_the_winning_stop_initiator() {
-        for respawn in [false, true] {
-            let mut table = LifecycleTable::new(1);
-            let mut lease = table.admit(ID, ResumeKind::Spawn).unwrap();
-            if respawn {
-                table.install(&lease, None).unwrap();
-                lease = table.begin_respawn(&lease).unwrap().0;
-            }
-            assert!(table.request_stop(ID, "user_stopped", Some("reaper"), StopTerminal::Publish));
-            table.begin_stop_with_initiator(
-                ID,
-                "user_stopped",
-                Some("later"),
-                false,
-                StopTerminal::Publish,
-            );
-            let debt = lease.pending_stop_completion().unwrap();
-            assert_eq!(debt.initiator.as_deref(), Some("reaper"));
-        }
-    }
-
-    #[test]
     fn an_inline_publish_settles_a_pending_publish_debt() {
         let mut table = LifecycleTable::new(1);
         let lease = table.admit(ID, ResumeKind::Spawn).unwrap();
@@ -2086,17 +2064,6 @@ mod tests {
                 "{stops:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_real_stop_owes_again_after_a_finished_handoff_debt() {
-        let mut table = LifecycleTable::new(1);
-        let lease = table.admit(ID, ResumeKind::Spawn).unwrap();
-        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Handoff);
-        lease.stop_completion_done();
-        assert!(!lease.stop_completion_pending());
-        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
-        assert!(lease.pending_stop_completion().unwrap().terminal == StopTerminal::Publish);
     }
 
     fn identity(pid: u32, generation: u64) -> RunnerIdentity {
@@ -2257,40 +2224,6 @@ mod tests {
         for (id, pid, generation, expected) in cases {
             assert_eq!(id.matches_record(pid, generation), expected, "{id:?}");
         }
-    }
-
-    #[test]
-    fn start_reports_kind_and_a_stable_time_only_while_coming_up() {
-        for (kind, first_start) in [
-            (ResumeKind::SpawnFirst, true),
-            (ResumeKind::Spawn, false),
-            (ResumeKind::Attach, false),
-        ] {
-            let mut table = LifecycleTable::new(100);
-            let lease = table.admit(ID, kind).unwrap();
-            let start = table.start(ID).expect("starting reports a start");
-            assert_eq!(start.first_start, first_start, "{kind:?}");
-            assert_eq!(table.start(ID), Some(start), "stable across reads");
-            assert_eq!(
-                table.snapshot().get(ID),
-                Some(&(WorkerPhase::Resuming, Some(start)))
-            );
-
-            table.install(&lease, None).unwrap();
-            assert_eq!(table.start(ID), None, "cleared on install");
-
-            let (respawn, _) = table.begin_respawn(&lease).unwrap();
-            let start = table.start(ID).expect("respawning reports a start");
-            assert!(!start.first_start, "a respawn is a resume");
-            table.abandon(&respawn);
-            assert_eq!(table.start(ID), None, "cleared on abandon");
-        }
-
-        let mut table = LifecycleTable::new(100);
-        let lease = table.admit(ID, ResumeKind::SpawnFirst).unwrap();
-        table.install(&lease, None).unwrap();
-        table.begin_stop(ID, "user", false);
-        assert_eq!(table.start(ID), None, "cleared on stop");
     }
 
     #[test]

@@ -236,20 +236,8 @@ export async function openStructuredView(
   return box;
 }
 
-/** The `<select>` sibling of a FormFields label. */
-export function settingsSelectByLabel(page: Page, labelText: string): Locator {
-  return page.locator("label").filter({ hasText: labelText }).locator("xpath=..").locator("select").first();
-}
-
 export async function openSettingsTab(page: Page, label: string): Promise<void> {
   await page.getByRole("button", { name: label, exact: true }).click();
-}
-
-/** Wait until the Profile select resolves, so the profile-driven settings refetch cannot clobber an edit. */
-export async function waitForSettingsLoaded(page: Page): Promise<void> {
-  const profileSelect = settingsSelectByLabel(page, "Profile");
-  await expect(profileSelect).toBeVisible({ timeout: 10_000 });
-  await expect.poll(async () => (await profileSelect.inputValue()).length, { timeout: 10_000 }).toBeGreaterThan(0);
 }
 
 /** Attach the daemon debug.log tail and fake-acp.log; call before the server's HOME is deleted. */

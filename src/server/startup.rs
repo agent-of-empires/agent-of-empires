@@ -832,7 +832,7 @@ pub(crate) async fn start_server(
                 // store; if either cannot open, workers still run but session RPCs
                 // answer service_unavailable (fail closed on limits, not open).
                 let plugin_db = app_dir.join("plugin_events.db");
-                let session_rpc =
+                let session_rpc: Option<Arc<dyn crate::plugin::session_rpc::SessionRpc>> =
                     match crate::plugin::automation_policy::AutomationPolicy::open(&plugin_db)
                         .context("automation policy store")
                         .and_then(|policy| {
@@ -842,15 +842,16 @@ pub(crate) async fn start_server(
                                     .context("message key store")?,
                             ))
                         }) {
-                        Ok((policy, message_keys)) => {
-                            Some(Arc::new(crate::plugin::session_api::SessionRpcDeps {
+                        Ok((policy, message_keys)) => Some(Arc::new(
+                            crate::server::plugin_session_api::SessionRpcDeps {
                                 session_service: Arc::clone(&session_service),
                                 policy: Arc::new(policy),
                                 message_keys,
                                 profile: profile.to_string(),
                                 cityhall_mode,
-                            }))
-                        }
+                                acp_events_tx: acp_events_tx.clone(),
+                            },
+                        )),
                         Err(e) => {
                             tracing::warn!(
                                 target: "plugin.host",
@@ -900,11 +901,6 @@ pub(crate) async fn start_server(
         .unwrap_or(0);
     let socket_path = crate::daemon::host_transport::local_socket_path()?;
     let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
-
-    {
-        let instances = instances.read().await;
-        crate::acp::version_probe::warn_for_structured_sessions(&instances, !is_daemon).await;
-    }
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
     let tunnel_handle = if remote || tailnet {
@@ -1223,6 +1219,7 @@ pub(crate) async fn start_server(
         instance_locks,
         idempotency_locks,
         access_requests: Default::default(),
+        plugin_prompts: Default::default(),
         create_progress: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
@@ -1516,6 +1513,7 @@ pub(crate) async fn start_server(
 
     push::spawn_consumer(state.clone()).await;
     push::spawn_login_required_consumer(state.clone(), login_notices).await;
+    super::plugin_push::spawn_consumer(state.clone());
     {
         let profile = state.served_profile().clone();
         let scopes = login_helper_scopes(&state).await;
@@ -2749,6 +2747,8 @@ mod tests {
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
                 login_session: None,
+                registration: String::new(),
+                client: None,
             })
             .await
             .unwrap();

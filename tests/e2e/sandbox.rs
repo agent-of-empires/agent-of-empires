@@ -105,89 +105,96 @@ fn test_cli_add_sandbox_on_create_hooks_run_in_container() {
     );
 }
 
-/// `aoe sandbox reclaim` reports the stores whose session resolves in no
-/// profile, and removes them only when asked. The stub `docker` on PATH
-/// answers "not running" for every container, which is the quiescent arm; the
-/// unstubbed runtime fails closed to "live" and would preserve everything.
+#[cfg(unix)]
 #[test]
 #[parallel]
-fn sandbox_reclaim_reports_before_it_removes() {
-    let mut h = TuiTestHarness::new("sandbox_reclaim");
-    // A runtime that lists nothing and reports every container absent. The
-    // reclaim keeps any store a container still exists for, so a stub that
-    // merely exits 0 would report every store as attached.
-    let bin = h.install_path_command("docker");
-    std::fs::write(
-        bin.join("docker"),
-        "#!/bin/sh\ncase \"$1\" in\n  ps) exit 0 ;;\nesac\n\
-         echo \"Error: No such container: $3\" >&2\nexit 1\n",
-    )
-    .expect("write docker stub");
-    let project = h.project_path();
-
-    let add = h.run_cli(&["add", project.to_str().unwrap(), "-t", "Reclaim Owner"]);
-    assert!(
-        add.status.success(),
-        "aoe add failed: {}",
-        String::from_utf8_lossy(&add.stderr)
-    );
-
-    let registry = crate::harness::app_dir_in(h.home_path()).join("profiles/default/sessions.json");
-    let rows: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&registry).expect("read registry"))
-            .expect("parse registry");
-    let owned_id = rows[0]["id"].as_str().expect("session id").to_string();
-
-    let root = h.home_path().join(".claude").join("sandbox-v2");
-    let owned = root.join(&owned_id);
-    let orphan = root.join("2222222222222222");
-    for store in [&owned, &orphan] {
-        std::fs::create_dir_all(store).expect("create store");
-        std::fs::write(store.join(".credentials.json"), vec![b'x'; 4096]).expect("write store");
-        // Past the creation grace period, which exists to protect a store
-        // being seeded for a session whose row is not inserted yet.
-        let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60);
-        std::fs::File::open(store)
-            .expect("open store")
-            .set_times(std::fs::FileTimes::new().set_modified(aged))
-            .expect("age store");
+fn migrate_reports_a_running_sandbox_until_it_stops() {
+    let current = agent_of_empires::migrations::current_schema_version();
+    for schema in [current - 1, current, 32] {
+        migrate_running_sandbox_from_schema(schema);
     }
+}
 
-    let report = h.run_cli(&["sandbox", "reclaim"]);
-    assert!(
-        report.status.success(),
-        "aoe sandbox reclaim failed: {}",
-        String::from_utf8_lossy(&report.stderr)
-    );
-    let reported = String::from_utf8_lossy(&report.stdout);
-    assert!(
-        reported.contains("2222222222222222") && !reported.contains(&owned_id),
-        "report should name only the orphan.\nOutput:\n{reported}"
-    );
-    assert!(orphan.exists(), "a bare report must delete nothing");
+#[cfg(unix)]
+fn migrate_running_sandbox_from_schema(schema: u32) {
+    use agent_of_empires::{containers::DockerContainer, session::Instance};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
-    // A store written to just now is held back, so a session being created
-    // concurrently cannot have its seeded credentials swept.
-    let fresh = root.join("3333333333333333");
-    std::fs::create_dir_all(&fresh).expect("create fresh store");
-    std::fs::write(fresh.join(".credentials.json"), b"seeding").expect("write fresh store");
+    let mut h = TuiTestHarness::new_in_tmp("migrate_running_sandbox");
+    fs::set_permissions(h.home_path(), fs::Permissions::from_mode(0o700)).unwrap();
+    h.append_config("[sandbox]\ncontainer_runtime = \"docker\"");
+    h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
+    let running = h.home_path().join("running-container");
+    h.set_env("AOE_TEST_RUNNING_CONTAINER", running.as_os_str());
+    let bin = h.install_path_command("docker");
+    fs::write(
+        bin.join("docker"),
+        r#"#!/bin/sh
+case "$1" in
+  --version|info) exit 0 ;;
+  volume)
+    [ "$2" = inspect ] || exit 1
+    printf 'Error: No such volume: %s\n' "$3" >&2
+    exit 1 ;;
+  ps)
+    if [ -f "$AOE_TEST_RUNNING_CONTAINER" ]; then
+      printf '%s\trunning\n' "$(cat "$AOE_TEST_RUNNING_CONTAINER")"
+    fi
+    exit 0 ;;
+  inspect|"container")
+    echo 'Error: No such container: fixture' >&2
+    exit 1 ;;
+esac
+exit 1
+"#,
+    )
+    .unwrap();
+    h.run_cli_ok(&["migrate"]);
+    fs::write(
+        crate::harness::app_dir_in(h.home_path()).join(".schema_version"),
+        schema.to_string(),
+    )
+    .unwrap();
 
-    let deleted = h.run_cli(&["sandbox", "reclaim", "--delete"]);
-    assert!(
-        deleted.status.success(),
-        "aoe sandbox reclaim --delete failed: {}",
-        String::from_utf8_lossy(&deleted.stderr)
+    let mut instance = Instance::new("Legacy sandbox", h.project_path().to_str().unwrap());
+    instance.tool = "codex".into();
+    let name = DockerContainer::generate_name(&instance.id);
+    let mut row = serde_json::to_value(&instance).unwrap();
+    row["sandbox_store_generation"] = serde_json::json!(2);
+    row["sandbox_info"] = serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": name
+    });
+    fs::write(h.sessions_path(), serde_json::to_vec(&[row]).unwrap()).unwrap();
+    let original = h
+        .home_path()
+        .join(".codex/sandbox-v2")
+        .join(&instance.id)
+        .join("sessions/original.jsonl");
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    fs::write(&original, b"original").unwrap();
+    fs::write(&running, name).unwrap();
+
+    let output = h.run_cli(&["migrate"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.matches("stop its container").count(),
+        1,
+        "schema {schema}: {stderr}"
     );
-    // An orphan is reclaimed only when AoE can prove it wrote the store. This
-    // one has no content certificate, so the pass reports it and retains it.
-    let deleted_output = String::from_utf8_lossy(&deleted.stdout);
-    assert!(
-        deleted_output.contains("2222222222222222"),
-        "an unproven store must be reported.\nOutput:\n{deleted_output}"
-    );
-    assert!(orphan.exists(), "an unproven store must survive `--delete`");
-    assert!(owned.exists(), "a claimed store must survive the pass");
-    assert!(fresh.exists(), "a store being seeded right now was swept");
+    assert!(!output.status.success(), "schema {schema}: {stderr}");
+    assert!(stderr.contains(&instance.id), "{stderr}");
+    assert!(stderr.contains("isolation remains pending"), "{stderr}");
+    assert!(!stderr.contains("migrations complete"), "{stderr}");
+    assert!(h.read_sessions()[0].get("sandbox_content_policy").is_none());
+    assert_eq!(fs::read(&original).unwrap(), b"original");
+
+    fs::remove_file(running).unwrap();
+    let output = h.run_cli(&["migrate"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("migrations complete"), "{stderr}");
+    assert_eq!(h.read_sessions()[0]["sandbox_content_policy"], 1);
 }
 
 const CAPTURE_DEADLINE: Duration = Duration::from_secs(60);

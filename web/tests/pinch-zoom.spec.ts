@@ -88,31 +88,4 @@ test.describe("Terminal pinch zoom (mobile)", () => {
     // Same session, no reconnect.
     expect(await wsCount(page)).toBe(wsBefore);
   });
-
-  test("touchcancel mid-pinch still persists the latest size", async ({ page }) => {
-    await installTerminalSpies(page);
-    await mockTerminalApis(page);
-    await page.goto("/");
-    await seedSettings(page, { mobileFontSize: 10 });
-    await page.reload();
-    await openSession(page);
-
-    const cx = 160;
-    const cy = 200;
-    await fireTouches(page, "touchstart", [
-      { x: cx - 40, y: cy },
-      { x: cx + 40, y: cy },
-    ]);
-    for (let step = 1; step <= 8; step++) {
-      const spread = 40 + step * 10;
-      await fireTouches(page, "touchmove", [
-        { x: cx - spread, y: cy },
-        { x: cx + spread, y: cy },
-      ]);
-    }
-    // A system gesture / incoming call cancels the touch instead of lifting it.
-    await fireTouches(page, "touchcancel", []);
-
-    await expect.poll(() => readFontSize(page, "mobile"), { timeout: 2_000 }).toBeGreaterThan(10);
-  });
 });

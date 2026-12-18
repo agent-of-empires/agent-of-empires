@@ -18,6 +18,9 @@ export interface AcpSessionMockOptions {
   initialEvents?: unknown[];
   /** Events replayed after a prompt POST, standing in for the agent's turn. */
   onPrompt?: (body: AcpPromptBody) => unknown[];
+  /** Refuse every prompt POST with this status, before admission; a list is used in order and
+   *  its last entry repeats, so each refusal can say something different. */
+  refusePrompt?: { status: number; body?: string } | Array<{ status: number; body?: string }>;
   onConfigOption?: (body: { config_id: string; value: string }) => unknown[];
   about?: Record<string, unknown>;
   /** Report the session trashed with a stopped worker (#2529). */
@@ -26,16 +29,12 @@ export interface AcpSessionMockOptions {
   archivedAt?: string;
   /** Report the worker as still starting. */
   workerStarting?: boolean;
-  /** The starting Session's `acp_agent`; defaults to claude. */
-  startingAgent?: string;
   /** Overrides the reported `acp_worker_state`. */
   workerState?: "absent" | "resuming" | "running" | "stopping";
   /** The Session's `acp_session_id`, set once its Agent session exists. Defaults to one, so the Session is ready. */
   acpSessionId?: string;
   /** No Agent session yet, as a new or `/new`-cleared Session: the client reads a running Worker as starting. */
   unassigned?: boolean;
-  /** An import whose history hasn't loaded yet; its `acp_session_id` is set from creation. */
-  importPending?: boolean;
   /** The profile's rate-limit auto-resume setting; omitted means unknown. */
   rateLimitAutoResume?: boolean;
   /** Daemon control state sent on connect, over idle defaults; the only way a rate limit reaches the client. */
@@ -54,6 +53,12 @@ export interface AcpSessionMock {
   pushEvents: (events: unknown[]) => void;
   /** Send a fresh folded snapshot over the open WS, `reducedState` with `patch` over it. */
   sendReducedState: (patch: Record<string, unknown>) => void;
+  /** Close the open ACP socket and, while `refuse` holds, close every redial at once. */
+  dropSocket: (refuse: boolean) => void;
+  /** Redials connect again; counts the connections made since. */
+  acceptSockets: () => void;
+  /** ACP socket connections made, redials included. */
+  socketConnections: () => number;
 }
 
 /**
@@ -143,6 +148,8 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
 
   let seq = 0;
   let ws: WebSocketRoute | null = null;
+  let refuseSockets = false;
+  let connections = 0;
   const frameLog: string[] = [];
   // Rows keep their seq so replay pages rows over the same window as frames.
   const rowLog: Array<{ seq: number; row: Record<string, unknown> }> = [];
@@ -171,6 +178,15 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     telemetryPings: [],
     pushEvents,
     sendReducedState: (patch) => ws?.send(JSON.stringify({ kind: "reduced_state", state: snapshot(patch) })),
+    dropSocket: (refuse) => {
+      refuseSockets = refuse;
+      void ws?.close();
+      ws = null;
+    },
+    acceptSockets: () => {
+      refuseSockets = false;
+    },
+    socketConnections: () => connections,
   };
 
   await page.route("**/api/login/status*", (r) => r.fulfill({ json: { required: false, authenticated: true } }));
@@ -250,11 +266,10 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
             acp_worker_state:
               opts.workerState ??
               (opts.trashedAt || opts.archivedAt ? "stopped" : opts.workerStarting ? "resuming" : "running"),
-            ...(opts.workerStarting ? { acp_agent: opts.startingAgent ?? "claude" } : {}),
+            ...(opts.workerStarting ? { acp_agent: "claude" } : {}),
             ...(opts.acpSessionId || !(opts.unassigned || opts.workerStarting)
               ? { acp_session_id: opts.acpSessionId ?? "acp-mock" }
               : {}),
-            ...(opts.importPending ? { import_pending: true } : {}),
             ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
             agent_profile: CLAUDE_PROFILE,
             ...opts.sessionFields,
@@ -328,6 +343,12 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   await page.route("**/api/sessions/*/acp/prompt", async (r) => {
     const body = JSON.parse(r.request().postData() ?? "{}") as AcpPromptBody;
     handle.promptBodies.push(body);
+    if (opts.refusePrompt) {
+      // Refused before admission, so nothing is published and the client reads the failure from HTTP alone.
+      const refusals = Array.isArray(opts.refusePrompt) ? opts.refusePrompt : [opts.refusePrompt];
+      const refusal = refusals[Math.min(handle.promptBodies.length - 1, refusals.length - 1)]!;
+      return r.fulfill({ status: refusal.status, body: refusal.body ?? "refused" });
+    }
     await r.fulfill({ json: {} });
     // The daemon echoes `UserPromptSent` before the agent replies; without it the composer stays working (#3417).
     pushEvents([{ UserPromptSent: { text: body.text, prompt_id: body.prompt_id ?? null } }]);
@@ -347,6 +368,11 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     // no-op
   });
   await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (route) => {
+    connections++;
+    if (refuseSockets) {
+      void route.close();
+      return;
+    }
     ws = route;
     route.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
     const since = Number(new URL(route.url()).searchParams.get("since") ?? "0");

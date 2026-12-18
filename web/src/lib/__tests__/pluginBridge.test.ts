@@ -3,7 +3,8 @@ import { parseRequest, resolveRequest, type BridgeGrants } from "../pluginBridge
 
 const RW = ["session.read", "session.write"];
 const MENU = { id: "s", x: 10, y: 20 };
-const open: BridgeGrants = { capabilities: ["session.read"], readOnly: false, cityhall: false };
+const DASHBOARD = "https://aoe.example";
+const open: BridgeGrants = { capabilities: ["session.read"], readOnly: false, cityhall: false, origin: DASHBOARD };
 
 describe("parseRequest", () => {
   it.each([
@@ -39,7 +40,7 @@ describe("parseRequest", () => {
 });
 
 describe("openSession newTab", () => {
-  const grants: BridgeGrants = { capabilities: [], readOnly: false, cityhall: false };
+  const grants: BridgeGrants = { capabilities: [], readOnly: false, cityhall: false, origin: DASHBOARD };
   const call = (params: Record<string, unknown>) => resolveRequest({ id: 1, method: "openSession", params }, grants);
 
   it("carries newTab through, false when absent", () => {
@@ -47,6 +48,54 @@ describe("openSession newTab", () => {
     expect(call({ id: "s", newTab: true })).toEqual({ call: { method: "openSession", sessionId: "s", newTab: true } });
     expect(call({ id: "s", newTab: false })).toEqual({
       call: { method: "openSession", sessionId: "s", newTab: false },
+    });
+  });
+});
+
+describe("openUrl", () => {
+  const grants: BridgeGrants = { capabilities: ["browser_open"], readOnly: false, cityhall: false, origin: DASHBOARD };
+  const call = (params: Record<string, unknown>, g: Partial<BridgeGrants> = {}) =>
+    resolveRequest({ id: 1, method: "openUrl", params }, { ...grants, ...g });
+
+  it.each([
+    ["https://example.org/a?b=c#d", "https://example.org/a?b=c#d"],
+    ["http://example.org", "http://example.org/"],
+    // Without the canonical form window.open would resolve these two against the dashboard.
+    ["https:example.org", "https://example.org/"],
+    ["https:/session/x", "https://session/x"],
+    ["  https://example.org/a", "https://example.org/a"],
+    ["HTTPS://Example.ORG", "https://example.org/"],
+    // Another scheme on the dashboard's host is another origin, so it opens in a new tab like any other site.
+    ["http://aoe.example/x", "http://aoe.example/x"],
+  ])("accepts %s as its parsed href", (url, href) => {
+    expect(call({ url })).toEqual({ call: { method: "openUrl", url: href } });
+  });
+
+  it.each([
+    ["a javascript: url", "javascript:alert(1)"],
+    ["a data: url", "data:text/html,x"],
+    ["a relative path", "/session/s"],
+    ["a scheme-relative url", "//example.org"],
+    ["a dashboard-origin url", `${DASHBOARD}/session/s`],
+    ["a dashboard-origin url without its slashes", "https:aoe.example/session/s"],
+    ["a dashboard-origin url with its default port", "https://AOE.example:443/"],
+    ["a dashboard-origin url with userinfo", "https://u:p@aoe.example/"],
+    ["a dashboard-origin url with backslashes", "https:\\\\aoe.example\\x"],
+    ["a non-string", 42],
+    ["a missing url", undefined],
+  ])("refuses %s", (_name, url) => {
+    expect(call({ url })).toEqual(expect.objectContaining({ error: "invalid_params" }));
+  });
+
+  it("requires browser_open", () => {
+    expect(call({ url: "https://example.org" }, { capabilities: ["session.read"] })).toEqual(
+      expect.objectContaining({ error: "capability_denied" }),
+    );
+  });
+
+  it("is allowed read-only and in CityHall mode", () => {
+    expect(call({ url: "https://example.org" }, { readOnly: true, cityhall: true })).toEqual({
+      call: { method: "openUrl", url: "https://example.org/" },
     });
   });
 });
@@ -68,6 +117,16 @@ describe("resolveRequest", () => {
     { method: "action", params: {}, grants: {}, error: "invalid_params" },
     { method: "action", params: { method: "move", params: "x" }, grants: {}, error: "invalid_params" },
     { method: "action", params: { method: "move", sessionId: 3 }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "picture.get_1-a" }, grants: { capabilities: [] }, error: null },
+    { method: "request", params: { name: "picture" }, grants: { readOnly: true }, error: "read_only" },
+    { method: "request", params: { name: "picture" }, grants: { cityhall: true }, error: "cityhall_mode" },
+    { method: "request", params: {}, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "" }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "." }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: ".." }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "../action" }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "Picture" }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "picture", params: [1] }, grants: {}, error: "invalid_params" },
     { method: "openSession", params: { id: "s" }, grants: { readOnly: true, cityhall: true }, error: null },
     { method: "openSession", params: {}, grants: {}, error: "invalid_params" },
     {
@@ -194,9 +253,61 @@ describe("resolveRequest", () => {
     });
   });
 
+  it("maps a worker request to the call, dropping any other field and defaulting params", () => {
+    expect(resolve("request", { name: "picture", params: { id: 7 }, pluginId: "other.kit" })).toEqual({
+      call: { method: "request", name: "picture", params: { id: 7 } },
+    });
+    expect(resolve("request", { name: "picture" })).toEqual({
+      call: { method: "request", name: "picture", params: {} },
+    });
+  });
+
   it("maps action params to the call", () => {
     expect(resolve("action", { method: "move", params: { to: "done" }, sessionId: "s" })).toEqual({
       call: { method: "action", action: "move", params: { to: "done" }, sessionId: "s" },
     });
+  });
+});
+
+describe("header.tabs", () => {
+  const tabs = (params: Record<string, unknown>, grants: Partial<BridgeGrants> = {}) =>
+    resolveRequest({ id: 1, method: "header.tabs", params }, { ...open, capabilities: [], ...grants });
+  const one = { id: "a", title: "A" };
+
+  it("needs no capability and is allowed on a read-only or CityHall dashboard", () => {
+    const full = {
+      id: "b",
+      title: "B",
+      icon: "hammer",
+      count: 0,
+      mark: { icon: "pause", tone: "muted" },
+      label: "B, paused",
+      iconOnly: true,
+    };
+    for (const grants of [{}, { readOnly: true }, { cityhall: true }]) {
+      expect(tabs({ tabs: [one, full], selected: "a" }, grants)).toEqual({
+        call: { method: "header.tabs", tabs: [one, full], selected: "a" },
+      });
+    }
+    expect(tabs({ tabs: [], selected: null })).toHaveProperty("call");
+    expect(tabs({ tabs: [one], selected: "gone" })).toHaveProperty("call");
+  });
+
+  it.each([
+    ["no list", { selected: null }],
+    ["no selected", { tabs: [one] }],
+    ["51 tabs", { tabs: Array.from({ length: 51 }, (_, i) => ({ id: `${i}`, title: "T" })), selected: null }],
+    ["a repeated id", { tabs: [one, one], selected: null }],
+    ["an empty title", { tabs: [{ ...one, title: "" }], selected: null }],
+    ["a title over 80 characters", { tabs: [{ ...one, title: "x".repeat(81) }], selected: null }],
+    ["a fractional count", { tabs: [{ ...one, count: 1.5 }], selected: null }],
+    ["a negative count", { tabs: [{ ...one, count: -1 }], selected: null }],
+    ["an unknown mark tone", { tabs: [{ ...one, mark: { icon: "x", tone: "danger" } }], selected: null }],
+    ["a label over 200 characters", { tabs: [{ ...one, label: "x".repeat(201) }], selected: null }],
+    ["a non-boolean iconOnly", { tabs: [{ ...one, iconOnly: 1 }], selected: null }],
+    ["one bad tab among good ones", { tabs: [one, null], selected: null }],
+    ["a list with a hole", { tabs: Object.assign(Array(2), { 0: one }), selected: null }],
+  ])("refuses %s", (_name, params) => {
+    expect(tabs(params)).toMatchObject({ error: "invalid_params" });
   });
 });

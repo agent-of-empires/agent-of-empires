@@ -306,6 +306,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         instance_locks,
         idempotency_locks,
         access_requests: Default::default(),
+        plugin_prompts: Default::default(),
         create_progress: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
@@ -633,24 +634,8 @@ pub(crate) fn install_blocking_before_session_hook(
     (ready, release)
 }
 
-/// A launcher that counts its calls and fails every launch.
 #[cfg(test)]
-pub(crate) fn counting_failing_launcher() -> (
-    crate::acp::supervisor::Launcher,
-    Arc<std::sync::atomic::AtomicUsize>,
-) {
-    let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = Arc::clone(&launches);
-    let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, _id| {
-        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async {
-            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
-                "test launcher".into(),
-            ))
-        })
-    });
-    (launcher, launches)
-}
+pub(crate) use crate::acp::supervisor::test_support::counting_failing_launcher;
 
 /// A launcher that hands back a fake worker that accepts commands, keeping the
 /// event senders alive so the drains never see a close.

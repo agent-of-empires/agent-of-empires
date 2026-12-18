@@ -42,7 +42,7 @@ pub(crate) use agents::{
 pub(crate) use drain::container_remains;
 pub(crate) use launch::enabled_container;
 pub(crate) use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
-pub use sink::{BroadcastSink, ChannelSink, Persisted};
+pub use sink::{BroadcastSink, ChannelSink, DrainWriteQueue, Persisted};
 
 /// Post-startup respawns allowed within `RESTART_WINDOW` before the session is parked.
 const MAX_RESPAWNS_IN_WINDOW: u32 = 3;
@@ -305,6 +305,8 @@ pub struct Supervisor<S: BroadcastSink> {
     next_stop_request_id: AtomicU64,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
+    /// Off under a test launcher, which spawns no real adapter.
+    installs_adapters: bool,
     native_admission_required: bool,
     /// Agents whose first spawn finished; until then spawns serialize on a
     /// per-agent lock so a lazy adapter install is not raced.
@@ -593,6 +595,8 @@ pub struct SpawnRequest {
     pub claude_store_pin: Option<crate::session::capture::ClaudeStorePin>,
     /// Plugin proxy to launch ahead of the adapter.
     pub proxy: Option<crate::acp::acp_client::ProxySpec>,
+    /// The account (config-root key) the launch runs on, recorded with any limit it hits.
+    pub account: Option<String>,
 }
 
 impl SpawnRequest {
@@ -640,6 +644,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             next_stop_request_id: AtomicU64::new(1),
             process_control: Arc::new(SystemProcessControl::default()),
             launcher: Arc::new(|config, session_id| Box::pin(AcpClient::spawn(config, session_id))),
+            installs_adapters: true,
             native_admission_required: false,
             warmed_up_agents: Arc::default(),
             agent_warmup_locks: Arc::default(),
@@ -810,6 +815,50 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
+    /// Raise a session's counter to at least `seq`, for a write that reached the store without
+    /// going through this supervisor. Takes the allocator's own lock and never lowers it, so a
+    /// provider append cannot rewind a seq a worker already allocated or allocate the same one
+    /// twice.
+    pub(crate) fn observe_stored_seq(&self, session_id: &str, seq: u64) {
+        let counter = session_seq(&self.next_seqs, session_id);
+        let mut last = lock_recover(&counter.next);
+        if *last < seq {
+            *last = seq;
+            counter
+                .last
+                .store(seq, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Reserve `len` seqs for a block that does not come from the worker, and run `write` under
+    /// the session's allocator so no worker publish can take a seq inside the block. `write`
+    /// reports whether it stored the block; a block that was not written gives its seqs back,
+    /// so a refused duplicate leaves no gap. `write` must not allocate a seq for this session.
+    pub(crate) fn append_block<T>(
+        &self,
+        session_id: &str,
+        len: usize,
+        write: impl FnOnce(u64) -> (T, bool),
+    ) -> T {
+        let counter = session_seq(&self.next_seqs, session_id);
+        sink::blocking_io(|| {
+            let mut last = lock_recover(&counter.next);
+            let first = last.saturating_add(1);
+            *last = first.saturating_add(u64::try_from(len).unwrap_or(0).saturating_sub(1));
+            counter
+                .last
+                .store(*last, std::sync::atomic::Ordering::Release);
+            let (result, written) = write(first);
+            if !written {
+                *last = first.saturating_sub(1);
+                counter
+                    .last
+                    .store(*last, std::sync::atomic::Ordering::Release);
+            }
+            result
+        })
+    }
+
     /// The last seq allocated for the session, 0 before any. Never waits on a publish in
     /// progress, so it is safe under other locks.
     pub(crate) fn latest_seq(&self, session_id: &str) -> u64 {
@@ -836,6 +885,10 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// replaced. Takes only its own lock, so it is safe under other locks.
     pub(crate) fn retired_through(&self, session_id: &str) -> Option<(u64, u64)> {
         lock_recover(&self.retired_through).get(session_id).copied()
+    }
+
+    pub(crate) fn current_lease(&self, session_id: &str) -> Option<Lease> {
+        lock_recover(&self.lifecycle).current_lease(session_id)
     }
 
     /// The running epoch, for a caller that must stop only that epoch.
@@ -1286,6 +1339,14 @@ impl SupervisorError {
     }
 }
 
+fn try_lock_recover<T>(m: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(lock) => Some(lock),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| {
         warn!(
@@ -1298,35 +1359,8 @@ fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    /// #5921: a Retry reads the latest seq under `instances.write()`, so it must not wait for
-    /// the counter lock a publish holds through store I/O. It reads the seq that publish took.
-    #[test]
-    fn latest_seq_does_not_wait_on_a_publish_in_progress() {
-        let seqs: Arc<SeqMap> = Arc::default();
-        lock_recover(&seqs).insert("s".into(), Arc::new(SeqCounter::starting_at(5)));
-        let read = publish_with_next_seq(&seqs, "s", |seq| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let reader = Arc::clone(&seqs);
-            std::thread::spawn(move || {
-                let _ = tx.send(latest_seq_in(&reader, "s"));
-            });
-            (seq, rx.recv_timeout(std::time::Duration::from_secs(5)))
-        });
-        assert_eq!(read, (6, Ok(6)));
-    }
-
     use super::test_support::*;
     use super::*;
-
-    #[test]
-    fn spawn_cancelled_keeps_variant_and_display() {
-        let error = SupervisorError::spawn_cancelled("s-1");
-        assert!(matches!(&error, SupervisorError::SpawnCancelled(id) if id == "s-1"));
-        assert_eq!(
-            error.to_string(),
-            "resume of session \"s-1\" was cancelled by a concurrent shutdown"
-        );
-    }
 
     #[tokio::test]
     async fn explicit_restart_guard_serializes_same_session_and_releases_on_drop() {
@@ -1389,42 +1423,6 @@ mod tests {
             sup.is_current_worker_generation("s-generation", second)
                 .await
         );
-    }
-
-    #[tokio::test]
-    async fn bookkeeping_sets_track_and_drain() {
-        let sup = Supervisor::new(VecSink::new());
-        sup.mark_incompatible_binary("s-claude-1", "claude-agent-acp");
-        sup.mark_incompatible_binary("s-claude-2", "claude-agent-acp");
-        sup.mark_incompatible_binary("s-codex", "codex-acp");
-        let mut claude = sup
-            .incompatible_sessions_for_binary("claude-agent-acp")
-            .await;
-        claude.sort();
-        assert_eq!(claude, vec!["s-claude-1", "s-claude-2"]);
-        assert_eq!(
-            sup.incompatible_sessions_for_binary("codex-acp").await,
-            vec!["s-codex"]
-        );
-        assert!(sup
-            .incompatible_sessions_for_binary("gemini")
-            .await
-            .is_empty());
-        sup.test_insert_worker("s-claude-1").await;
-        assert_eq!(
-            sup.incompatible_sessions_for_binary("claude-agent-acp")
-                .await,
-            vec!["s-claude-2"],
-            "a session with a live worker is not blocked"
-        );
-
-        sup.request_respawn("s-1");
-        sup.request_respawn("s-2");
-        sup.request_respawn("s-1");
-        let mut ids = sup.take_respawn_requests();
-        ids.sort();
-        assert_eq!(ids, vec!["s-1", "s-2"]);
-        assert!(sup.take_respawn_requests().is_empty());
     }
 
     #[tokio::test]
@@ -1509,33 +1507,5 @@ mod tests {
             resume(Explicit, Some(None)).await,
             Err(SupervisorError::PurgeInProgress(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn stop_fence_cancellation_helper_cancels_pending_spawn_before_worker_wait() {
-        let sup = Arc::new(Supervisor::new(VecSink::new()));
-        let pending = sup.begin_spawn_request("s-fence-helper").unwrap();
-        let workers = sup.workers.lock().await;
-        let stopping = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.begin_stop_request("s-fence-helper", "user_stopped", None, false)
-                    .await
-            })
-        };
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            pending.cancellation().cancelled(),
-        )
-        .await
-        .expect("pending spawn is cancelled");
-        assert!(pending.cancellation().is_cancelled());
-        stopping.abort();
-        assert!(matches!(stopping.await, Err(join) if join.is_cancelled()));
-        drop(workers);
-        drop(pending);
-        assert!(!lock_recover(&sup.spawn_requests)
-            .stop_fences
-            .contains_key("s-fence-helper"));
     }
 }

@@ -1,4 +1,4 @@
-import type { RateLimitInfo } from "./acpTypes";
+import type { OperationErrorEvidence, RateLimitInfo } from "./acpTypes";
 import type { AgentProfile } from "./agentProfile";
 import type { SchemaSettings } from "./generated/settingsKeys";
 
@@ -48,6 +48,7 @@ export interface SessionResponse {
   /** Latest transition into Idle, kept after leaving Idle; only moves forward. */
   last_idle_at?: string | null;
   last_error: string | null;
+  last_error_evidence?: OperationErrorEvidence | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
   /** `agent_folder_not_trusted`, `agent_bypass_not_accepted`, or absent for other causes. */
@@ -67,6 +68,8 @@ export interface SessionResponse {
   mcp_links?: string[];
   /** What this Session asked its user for and still waits on. */
   access_request?: AccessRequest;
+  /** What plugin tools asked this Session's user to allow, oldest first. */
+  plugin_prompts?: PluginPrompt[];
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
   /** Created with its `on_create` hooks skipped, so their setup never ran. */
@@ -155,11 +158,21 @@ export interface SessionResponse {
   next_wakeup_reason?: string;
   monitor_active?: boolean;
   monitor_description?: string;
+  /** The structured Session's newest five working subagents, oldest first; absent when none. */
+  subagents?: SubagentSummary[];
+  /** How many subagents are working; `subagents` lists the newest. */
+  subagents_total?: number;
   /** One-line explanation when a lifecycle action took a non-default path,
    *  e.g. a start that fell back to a fresh conversation because the stored
    *  one could not be resumed. Present only on the start/ensure responses
    *  that carry it; absent on regular session fetches. */
   message?: string;
+}
+
+export interface SubagentSummary {
+  id: string;
+  title: string;
+  state: "running" | "requires_action";
 }
 
 export interface PlanSummary {
@@ -355,6 +368,8 @@ export interface AgentInfo {
   acp_always_yolo?: boolean;
   installed: boolean;
   install_hint: string;
+  /** A dev plugin's agent the remote Daemon keeps inactive; `install_hint` says why. Never selectable. */
+  held_by_remote?: boolean;
   /** Has a one-shot mode for smart rename. Always false for custom agents. */
   oneshot_capable?: boolean;
   acp_capable: boolean;
@@ -374,8 +389,6 @@ export interface AgentInfo {
   acp_install_command?: string;
   /** No terminal UI: runs only in Structured view (the bundled `aoe-agent`). */
   structured_only?: boolean;
-  /** The missing adapter is one aoe pins and can install from the dashboard. */
-  acp_installable?: boolean;
 }
 
 export interface ProfileInfo {
@@ -427,6 +440,22 @@ export type AccessRequest = { id: number; reason: string; created_at: string } &
   | { kind: "find"; keywords: string[] }
 );
 
+/** A plugin tool's ask from inside one tool call. Every text field is plugin text the Daemon
+ *  sanitized; render it as plain text only. */
+export interface PluginPrompt {
+  id: number;
+  plugin_id: string;
+  plugin_name: string;
+  tool: string;
+  title: string;
+  summary?: string;
+  details?: { label: string; value: string }[];
+  verbatim?: { label: string; text: string };
+  sessions?: { label: string; session_id: string }[];
+  created_at: string;
+  expires_at: string;
+}
+
 export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
@@ -463,6 +492,32 @@ export interface CreationTrustFingerprint {
   base_hooks_hash: string;
   hooks_hash: string | null;
   mcp_hash: string | null;
+}
+
+/** A companion extension one active plugin offers for the agent it claims. */
+export interface AgentExtensionOffer {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  display_name: string;
+  /** Absolute paths AoE writes on the Daemon host, in declaration order. */
+  targets: string[];
+  /** AoE installed an earlier version and offers to replace it. */
+  is_update: boolean;
+}
+
+export type AgentExtensionAction = "install" | "skip";
+
+/** The user's answer for one offered companion extension. */
+export interface AgentExtensionDecision {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  profile: string;
+  path: string;
+  /** The targets the user saw; a mismatch is refused. */
+  targets: string[];
+  action: AgentExtensionAction;
 }
 
 export interface CreateSessionRequest {
@@ -620,6 +675,7 @@ export type SettingsValidation =
   | { rule: "bool" }
   | { rule: "str" }
   | { rule: "str_list" }
+  | { rule: "string_set" }
   | { rule: "range_u64"; min: number; max?: number }
   | { rule: "range_i64"; min?: number; max?: number }
   | { rule: "one_of"; options: string[] }

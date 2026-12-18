@@ -651,6 +651,7 @@ impl HomeView {
                 Some(error) => instance.last_error.set(error),
                 None => instance.last_error.clear(),
             }
+            instance.last_error_evidence = row.last_error_evidence;
             instance.pane_dead_observed = row.pane_dead_observed;
             if let Some(status) = Status::from_api_str(&row.status) {
                 instance.status = status;
@@ -909,6 +910,8 @@ impl HomeView {
                                     self.instances.keys().map(String::as_str).collect();
                                 self.structured_pending_approvals
                                     .retain(|id, _| ids.contains(id.as_str()));
+                                self.structured_subagents
+                                    .retain(|id, _| ids.contains(id.as_str()));
                                 // Every profile's rows, not just the shown ones: a draft
                                 // goes only with its row.
                                 let live: std::collections::HashSet<_> = snapshot
@@ -1027,12 +1030,14 @@ impl HomeView {
         };
         let mut changed = instance.status != status
             || instance.last_error.as_deref() != row.last_error.as_deref()
+            || instance.last_error_evidence != row.last_error_evidence
             || instance.pane_dead_observed != row.pane_dead_observed;
         instance.status = status;
         match row.last_error.as_deref() {
             Some(error) => instance.last_error.set(error),
             None => instance.last_error.clear(),
         }
+        instance.last_error_evidence = row.last_error_evidence;
         instance.pane_dead_observed = row.pane_dead_observed;
         if row.view != crate::session::View::Structured
             || row.archived_at.is_some()
@@ -1044,6 +1049,19 @@ impl HomeView {
             self.structured_pending_approvals
                 .insert(row.id.clone(), row.pending_approvals.clone());
             changed = true;
+        }
+        if row.view != crate::session::View::Structured
+            || row.archived_at.is_some()
+            || row.trashed_at.is_some()
+            || row.subagents.is_empty()
+        {
+            changed |= self.structured_subagents.remove(&row.id).is_some();
+        } else {
+            let entry = (row.subagents.clone(), row.subagents_total);
+            if self.structured_subagents.get(&row.id) != Some(&entry) {
+                self.structured_subagents.insert(row.id.clone(), entry);
+                changed = true;
+            }
         }
         changed
     }

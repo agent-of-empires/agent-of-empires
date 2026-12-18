@@ -114,20 +114,38 @@ export function getDraft(sessionId: string): string {
   return safeGetItem(draftKey(sessionId)) ?? "";
 }
 
-export function setDraft(sessionId: string, text: string): void {
-  let ok = true;
-  if (text.length === 0) {
-    safeRemoveItem(draftKey(sessionId));
-  } else {
-    ok = safeSetItem(draftKey(sessionId), text);
-  }
+// The text this tab last loaded or stored for each Session. Storage is shared by every tab, so `saveOwnDraft` uses it
+// to tell another tab's newer draft from one this tab wrote.
+const synced = new Map<string, string>();
+
+/** Whether storage took the write. */
+export function setDraft(sessionId: string, text: string): boolean {
+  // A refused removal isn't "storage full", so only a refused write toasts.
+  const ok = text.length === 0 || safeSetItem(draftKey(sessionId), text);
+  const stored = text.length === 0 ? safeRemoveItem(draftKey(sessionId)) : ok;
   if (!ok) {
     // Surface one toast per session so the user knows unsent text is at risk.
     notifyDraftPersistFailure(sessionId);
   } else {
     clearDraftPersistFailure(sessionId);
   }
+  if (stored) synced.set(sessionId, text);
   notify(sessionId);
+  return stored;
+}
+
+/** The stored draft, as this tab's starting point for `saveOwnDraft`. */
+export function loadDraft(sessionId: string): string {
+  const text = getDraft(sessionId);
+  synced.set(sessionId, text);
+  return text;
+}
+
+/** Saves this tab's text, unless it is what this tab last loaded or stored and storage now holds another tab's
+ *  draft. An edit here, emptying included, still saves. */
+export function saveOwnDraft(sessionId: string, text: string): void {
+  if (synced.get(sessionId) === text && getDraft(sessionId) !== text) return;
+  setDraft(sessionId, text);
 }
 
 export function clearDraft(sessionId: string): void {

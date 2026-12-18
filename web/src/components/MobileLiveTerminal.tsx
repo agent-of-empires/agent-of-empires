@@ -33,6 +33,7 @@ import { LIVE_WINDOW_SCREENS, useLiveEdgeScroll } from "./live-terminal/useLiveE
 import { useTerminalInput } from "./live-terminal/useTerminalInput";
 import { selectedTerminalText, useShiftSelection } from "./live-terminal/useShiftSelection";
 import { InputTraceOverlay } from "./live-terminal/InputTraceOverlay";
+import { useLiveDebug } from "../lib/liveDebug";
 import { StrokeIcon } from "./icons";
 
 // Renders a tmux pane from streamed `capture-pane` frames (src/server/live_ws.rs) as DOM text in a natively
@@ -53,13 +54,12 @@ const FLICK_VELOCITY_WINDOW_MS = 100;
 const TAP_SLOP_PX = 8;
 const TAP_MAX_MS = 350;
 
-// `?livedebug=1` shows the geometry and wire stats the view is working from.
-const LIVE_DEBUG = typeof location !== "undefined" && new URLSearchParams(location.search).has("livedebug");
+const isLink = (target: EventTarget) => !!(target as Element).closest?.("a[href]");
 
 export interface MobileLiveTerminalProps {
   readOnly: boolean;
   frame: LiveFrame | null;
-  /** Wire counters for the `?livedebug=1` overlay. */
+  /** Wire counters for the debug overlay. */
   liveStats?: LiveStats;
   transport?: "grid" | "snapshot" | null;
   /** Arms the parent's gesture-bound clipboard write before an agent selection release crosses the socket. */
@@ -400,17 +400,21 @@ export function MobileLiveTerminal({
   });
 
   // A tap raises the keyboard; focus() must stay synchronous for iOS. A click ending a selection is left alone.
-  const focusInputOnTap = useCallback(() => {
-    if (readOnly) return;
-    if (suppressTouchClickRef.current) {
-      suppressTouchClickRef.current = false;
-      return;
-    }
-    if (document.activeElement === inputRef.current) return;
-    const sel = window.getSelection();
-    if (sel && !sel.isCollapsed) return;
-    inputRef.current?.focus();
-  }, [inputRef, readOnly]);
+  const focusInputOnTap = useCallback(
+    (e: React.MouseEvent) => {
+      if (readOnly) return;
+      if (suppressTouchClickRef.current) {
+        suppressTouchClickRef.current = false;
+        return;
+      }
+      if (coarse && isLink(e.target)) return;
+      if (document.activeElement === inputRef.current) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed) return;
+      inputRef.current?.focus();
+    },
+    [inputRef, readOnly, coarse],
+  );
 
   // A viewport point as a 1-based pane-0 cell, measured from the (possibly bottom-aligned) rendered content.
   const pointerCell = useCallback(
@@ -575,7 +579,7 @@ export function MobileLiveTerminal({
         !suppressTouchClickRef.current &&
         Math.hypot(finalTouch.clientX - start.x, finalTouch.clientY - start.y) <= TAP_SLOP_PX &&
         performance.now() - start.t < TAP_MAX_MS &&
-        !(e.target as Element | null)?.closest?.("a[href]")
+        !isLink(e.target)
           ? finalTouch
           : null;
       if (tap) {
@@ -697,10 +701,12 @@ export function MobileLiveTerminal({
     return () => document.removeEventListener("visibilitychange", sync);
   }, [active, reading, setCadence]);
 
+  // The geometry and wire stats the view is working from; see lib/liveDebug.ts.
+  const liveDebug = useLiveDebug();
   const [frameTiming] = useState(() => new FrameTimingProbe());
   useLayoutEffect(() => {
-    if (LIVE_DEBUG && streamFrame) frameTiming.record(performance.now(), streamFrame.receivedAt);
-  }, [streamFrame, frameTiming]);
+    if (liveDebug && streamFrame) frameTiming.record(performance.now(), streamFrame.receivedAt);
+  }, [liveDebug, streamFrame, frameTiming]);
 
   // Loaded lines wrap to more rows than the spacer rows they replace, and trimming the oldest scrollback removes
   // rows, so either would move a detached reader's text; restore the line they were reading.
@@ -786,6 +792,10 @@ export function MobileLiveTerminal({
         onScroll={onScrollerScroll}
         onWheel={forward.onWheel}
         onClick={focusInputOnTap}
+        // A tap on a link moves no focus, so the keyboard stays open or closed as it was.
+        onMouseDown={(e) => {
+          if (coarse && isLink(e.target)) e.preventDefault();
+        }}
         onPointerDown={(e) => shiftSelect.onPointerDown(e) || forward.onPointerDown(e)}
         onPointerMove={(e) => shiftSelect.onPointerMove(e) || forward.onPointerMove(e)}
         onPointerUp={(e) => shiftSelect.onPointerUp(e) || forward.endPointerForward(e)}
@@ -867,7 +877,7 @@ export function MobileLiveTerminal({
         />
       )}
 
-      {LIVE_DEBUG && (
+      {liveDebug && (
         <div
           aria-hidden="true"
           className="absolute top-1 left-1 z-20 font-mono text-[10px] md:text-meta leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
@@ -890,7 +900,7 @@ export function MobileLiveTerminal({
           ].join("\n")}
         </div>
       )}
-      {LIVE_DEBUG && <InputTraceOverlay inputRef={inputRef} active={active} />}
+      {liveDebug && <InputTraceOverlay inputRef={inputRef} active={active} />}
 
       {(reading || selectionHeld) && (
         <button

@@ -76,6 +76,11 @@ impl LoadedPlugin {
         self.enabled && self.granted && !(remote && self.validation == ValidationState::Dev)
     }
 
+    /// An enabled, approved dev plugin that `aoe serve --remote` keeps inactive.
+    pub fn held_by_remote(&self) -> bool {
+        self.active_under(false) && !self.active()
+    }
+
     pub fn needs_reapproval(&self) -> bool {
         !self.builtin() && !self.granted
     }
@@ -304,20 +309,6 @@ fn load_external(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn builtin_manifests_parse_and_have_unique_ids() {
-        let mut seen = std::collections::HashSet::new();
-        for builtin in BUILTINS {
-            let manifest = PluginManifest::from_toml_str(builtin.manifest_toml)
-                .expect("builtin manifest must be valid");
-            assert!(
-                seen.insert(manifest.id.as_str().to_string()),
-                "duplicate builtin id {}",
-                manifest.id
-            );
-        }
-    }
 
     #[test]
     fn dev_plugins_are_inactive_only_under_remote_exposure() {

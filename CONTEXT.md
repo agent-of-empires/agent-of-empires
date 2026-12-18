@@ -121,6 +121,10 @@ _Avoid_: permission level, scope (for the setting), role
 What a Session asks its user for with `request_access` (a wider MCP access level) `request_link` (a link to another Session of its Profile) `request_adopt` (to take a Session of its Profile as a child) or `find_session` (to learn the id and title of Sessions by title). The asking tool call waits for the answer. It waits in memory, one per Session, until the user grants or denies it in the Session's transcript. A **link** the user grants is stored on both Sessions and lets each reach the other at `tree`, without making either the other's parent and without approval authority.
 _Avoid_: permission prompt, escalation (for a link)
 
+**Plugin prompt**:
+What a plugin's MCP tool asks the user of the calling Session to allow, from inside one tool call (`mcp.call.confirm`). It shows in that Session's transcript, separate from an Access request, and the tool call waits for the answer; the plugin applies an allowed one, the Daemon applies nothing.
+_Avoid_: approval (that names an agent's tool approval), access request
+
 **Substrate**:
 The kind of place a Session runs: local, worktree, workspace, sandbox or scratch.
 _Avoid_: substrate for tmux vs acp (that axis is Terminal view vs Structured view)
@@ -297,7 +301,7 @@ Target (#4394): who a request to the Daemon acts as: the local owner over the Un
 _Avoid_: user, owner, account
 
 **Push subscription**:
-A browser's Web Push registration, bound to the current access token and dropped when it rotates.
+A browser's Web Push registration, bound to the current access token and the browser's login session, and dropped when either is revoked or rotates. Each registration also carries a random id so a notification button from before an unsubscribe or re-register stops resolving.
 _Avoid_: device
 
 ### Plugins and events

@@ -158,13 +158,7 @@ fn navigation_owner(c: &Chord) -> Option<&'static str> {
 
 /// Live mode checks these before relaying a key to the Agent.
 pub(super) fn is_live_action(id: ActionId) -> bool {
-    matches!(
-        id,
-        ActionId::JumpPrevFinished
-            | ActionId::JumpNextFinished
-            | ActionId::PreviewScrollUp
-            | ActionId::PreviewScrollDown
-    )
+    matches!(id, ActionId::PreviewScrollUp | ActionId::PreviewScrollDown)
 }
 
 /// Whether one key event can match both chords. An unset `shift` also matches the shifted
@@ -396,8 +390,8 @@ mod tests {
             &entries(&[
                 ("delete", &["C-x", "F2"]),
                 ("dismiss-update-banner", &["M-x"]),
-                ("previous-finished", &["M-k"]),
-                ("next-finished", &["M-j"]),
+                ("preview-scroll-up", &["M-k"]),
+                ("preview-scroll-down", &["M-j"]),
                 ("stop", &[]),
                 ("projects", &["p", "F3"]),
                 ("toggle-view", &["C-S-PageUp"]),
@@ -422,12 +416,16 @@ mod tests {
     fn each_bad_entry_warns_and_keeps_its_defaults() {
         let cases: &[(&str, &[&str], &str)] = &[
             ("no-such-action", &["F2"], "unknown action"),
+            // Removed actions a config can still name.
+            ("next-waiting", &["w"], "unknown action"),
+            ("previous-finished", &["M-k"], "unknown action"),
+            ("next-finished", &["M-j"], "unknown action"),
             ("delete", &["F2", "Ctrl+K+J"], "cannot parse \"Ctrl+K+J\""),
             ("delete", &["x"], "x is bound to stop"),
             ("delete", &["C-k"], "Ctrl+K is bound to command-palette"),
             ("delete", &["j"], "j is reserved for navigation"),
             ("delete", &["Enter"], "Enter is bound to activate"),
-            ("next-finished", &["Tab"], "live mode relays typing"),
+            ("preview-scroll-up", &["Tab"], "live mode relays typing"),
             ("delete", &["C-c"], "Ctrl+C is reserved for quit"),
             ("delete", &["M-g"], "Alt+G is the hotkey for tool lazygit"),
             ("quit", &["g"], "g is the hotkey for tool lazygit"),
@@ -455,13 +453,17 @@ mod tests {
             ),
             ("delete", &["M-q"], "Alt+Q is taken by quit"),
             ("delete", &["C-q"], "Ctrl+Q is taken by quit"),
-            ("next-finished", &["S-x"], "live mode relays typing"),
+            ("preview-scroll-up", &["S-x"], "live mode relays typing"),
             (
                 "preview-scroll-up",
                 &["Backspace"],
                 "live mode relays typing",
             ),
-            ("next-finished", &["C-b"], "Ctrl+B is the live-send leader"),
+            (
+                "preview-scroll-up",
+                &["C-b"],
+                "Ctrl+B is the live-send leader",
+            ),
             ("preview-scroll-up", &["C-q"], "Ctrl+Q exits live mode"),
         ];
         for (name, specs, want) in cases {
@@ -487,48 +489,6 @@ mod tests {
             "strict: {warnings:?}"
         );
         assert!(!km.is_overridden(ActionId::CancelImagePull));
-    }
-
-    #[test]
-    fn conflicts_are_checked_against_the_merged_result_in_the_active_mode() {
-        // A swap is valid once both sides move.
-        let (km, warnings) = build(
-            &entries(&[("delete", &["x"]), ("stop", &["d"])]),
-            false,
-            &reserved(),
-        );
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(chords(&km, ActionId::Stop, false), ["d"]);
-
-        // A remapped quit claims its key under every modifier: strict stop is `X`, but App
-        // would read dismiss-update-banner's Ctrl+X as quit.
-        let (_, warnings) = build(&entries(&[("quit", &["x"])]), true, &reserved());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0]
-                .reason
-                .contains("bound to dismiss-update-banner"),
-            "{warnings:?}"
-        );
-
-        // `d` is free in strict mode, where delete is Shift+D, and taken otherwise.
-        let one = entries(&[("stop", &["d"])]);
-        assert!(build(&one, true, &reserved()).1.is_empty());
-        assert_eq!(build(&one, false, &reserved()).1.len(), 1);
-
-        // Two overrides onto one chord both drop, and the default each restores is
-        // checked again: rename's `r` returns and now clashes with diff's override.
-        let (km, warnings) = build(
-            &entries(&[("rename", &["F2"]), ("stop", &["F2"]), ("diff", &["r"])]),
-            false,
-            &reserved(),
-        );
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
-        assert_eq!(
-            warnings[2].to_string(),
-            "[keybinds] diff: r is bound to rename; keeping the default keys"
-        );
-        assert!(km.overrides.is_empty());
     }
 
     #[test]

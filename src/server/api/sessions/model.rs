@@ -95,6 +95,7 @@ pub(super) fn session_response_from_instance_with_plan(
         sort_index: inst.sort_index,
         tool: row.tool.to_string(),
         detect_as: inst.detect_as.clone(),
+        agent_name: inst.agent_name.clone().filter(|name| *name != inst.tool),
         agent_mode: inst.agent_mode.clone(),
         command: row.command.to_string(),
         extra_args: inst.extra_args.clone(),
@@ -110,6 +111,7 @@ pub(super) fn session_response_from_instance_with_plan(
         idle_entered_at: timestamp(row.idle_entered_at),
         last_idle_at: timestamp(row.last_idle_at),
         last_error: row.last_error.map(str::to_string),
+        last_error_evidence: row.last_error_evidence,
         initial_prompt_error: inst
             .pending_initial_turn
             .as_ref()
@@ -131,6 +133,7 @@ pub(super) fn session_response_from_instance_with_plan(
         mcp_access: inst.mcp_access,
         mcp_links: inst.mcp_links.clone(),
         access_request: None,
+        plugin_prompts: Vec::new(),
         sandbox_container_name: inst.sandbox_info.as_ref().map(|s| s.container_name.clone()),
         // Worktree and workspace creation refuse a path that is not a Repository.
         outside_repository: inst.worktree_info.is_none()
@@ -259,6 +262,9 @@ pub(super) fn session_response_from_instance_with_plan(
         next_wakeup_reason,
         monitor_active,
         monitor_description,
+        // Overlaid in list_sessions; single-session responses omit it.
+        subagents: Vec::new(),
+        subagents_total: 0,
     }
 }
 

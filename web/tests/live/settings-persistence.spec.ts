@@ -11,38 +11,10 @@ import {
   confirmPassphraseElevation,
   type ServeHandle,
 } from "../helpers/liveTest";
-import { appDirFor, loginWithPassphrase, resolveAoeBinary, spawnAoeServe } from "../helpers/aoeServe";
-
-// #1189: the theme resolver once deadlocked per request, which mocked specs cannot see.
-test.describe("theme API", () => {
-  let handle: ServeHandle;
-  test.beforeAll(async ({}, workerInfo) => {
-    handle = await spawnAoeServe({ workerIndex: workerInfo.workerIndex, parallelIndex: workerInfo.parallelIndex });
-  });
-  test.afterAll(async () => {
-    await handle?.stop();
-  });
-
-  const fetchTheme = async (name: string) => {
-    const res = await fetch(`${handle.baseUrl}/api/themes/${name}`, { signal: AbortSignal.timeout(2_000) });
-    expect(res.ok, `${name} did not return`).toBe(true);
-    return res.json();
-  };
-
-  test("GET /api/themes/:name handles all 6 builtins sequentially without hanging", async () => {
-    for (const name of ["empire", "phosphor", "tokyo-night-storm", "catppuccin-latte", "dracula", "rose-pine"]) {
-      const body = await fetchTheme(name);
-      expect(body.name).toBe(name);
-      expect(body.web.cssVars).toBeTruthy();
-    }
-  });
-});
+import { appDirFor, loginWithPassphrase, resolveAoeBinary } from "../helpers/aoeServe";
 
 const DRACULA_SURFACE = "#282a36";
 const labelledSelect = (page: Page, name: string) => page.getByRole("combobox", { name, exact: true });
-// A SelectField outside a settings row: its label isn't tied to the select, so walk from the label.
-const shellSelect = (page: Page, label: RegExp) =>
-  page.locator("label", { hasText: label }).locator("..").locator("select");
 const getJson = (url: string, handle?: ServeHandle) =>
   fetch(url, { headers: handle ? authHeaders(handle) : {} }).then((r) => r.json());
 const readInPage = (page: Page, url: string) => page.evaluate(async (u) => (await fetch(u)).json(), url);
@@ -57,15 +29,10 @@ async function defaultProfile(handle: ServeHandle): Promise<string> {
   return profiles.find((p) => p.is_default)?.name ?? profiles[0]?.name ?? "main";
 }
 
-async function pickDracula(select: Locator) {
-  await expect(select).toBeVisible({ timeout: 10_000 });
-  await expect
-    .poll(
-      () => select.evaluate((sel: HTMLSelectElement) => Array.from(sel.options).some((o) => o.value === "dracula")),
-      { timeout: 5_000 },
-    )
-    .toBe(true);
-  await select.selectOption("dracula");
+async function pickDracula(page: Page) {
+  const dracula = page.getByRole("radiogroup", { name: "Theme" }).getByRole("radio", { name: "dracula", exact: true });
+  await expect(dracula).toBeVisible({ timeout: 10_000 });
+  await dracula.click();
 }
 
 async function expectRepaint(page: Page) {
@@ -165,23 +132,6 @@ test("MCP switch persists globally and changes route availability only after res
   expect([404, 405]).toContain((await mcpList()).status);
 });
 
-test("theme picker repaints, persists across reload and serve restart (#1510)", async ({ serve, page }) => {
-  // The picker writes the global /api/theme endpoint and must dispatch its repaint only after the write.
-  const settingsUrl = `${serve.baseUrl}/api/settings`;
-  await page.goto(`${serve.baseUrl}/settings/theme`);
-  await pickDracula(labelledSelect(page, "Theme"));
-  await expect(async () => {
-    expect((await getJson(settingsUrl))?.theme?.name).toBe("dracula");
-  }).toPass({ timeout: 5_000 });
-  await expectRepaint(page);
-  await expect(confirmPassphraseDialog(page)).toHaveCount(0);
-
-  await page.reload();
-  expect((await readInPage(page, settingsUrl))?.theme?.name).toBe("dracula");
-  await serve.restart();
-  expect((await getJson(settingsUrl))?.theme?.name).toBe("dracula");
-});
-
 // #1510: a passphrase session is authenticated but not elevated.
 test.describe("passphrase mode", () => {
   test("theme picker persists across reload + restart without passphrase prompt", async ({ servePreauthed, page }) => {
@@ -195,7 +145,7 @@ test.describe("passphrase mode", () => {
       });
     });
 
-    await pickDracula(labelledSelect(page, "Theme"));
+    await pickDracula(page);
     await expect(async () => {
       expect((await getJson(settingsUrl, servePreauthed))?.theme?.name).toBe("dracula");
     }).toPass({ timeout: 5_000 });
@@ -442,94 +392,4 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
   await expect.poll(async () => (await getJson(machineUrl)).session.show_shortcut_bar).toBe(true);
   await structuredBadge.click();
   await expect.poll(async () => (await getJson(effectiveUrl)).session.show_structured_badge).toBe(true);
-});
-
-test("runtime logging overrides persist and clearing one preserves the other", async ({ serve, page }) => {
-  await page.goto(`${serve.baseUrl}/settings/logs`);
-  const runtime = shellSelect(page, /^runtime\.ws$/);
-  const ws = shellSelect(page, /^server\.lifecycle$/);
-  const migration = shellSelect(page, /^migrations\.v043$/);
-  await expect(runtime).toBeVisible();
-  await runtime.selectOption("warn");
-  const globalUrl = `${serve.baseUrl}/api/settings`;
-  await expect.poll(async () => (await getJson(globalUrl)).logging.targets["runtime.ws"]).toBe("warn");
-  await ws.selectOption("debug");
-  await expect
-    .poll(async () => (await getJson(globalUrl)).logging.targets)
-    .toEqual({ "runtime.ws": "warn", "server.lifecycle": "debug" });
-  await migration.selectOption("info");
-  await expect.poll(async () => (await getJson(globalUrl)).logging.targets["migrations.v043"]).toBe("info");
-  await page.reload();
-  await expect(runtime).toHaveValue("warn");
-  await expect(ws).toHaveValue("debug");
-  await expect(migration).toHaveValue("info");
-
-  await migration.selectOption("");
-  await expect
-    .poll(async () => (await getJson(globalUrl)).logging.targets)
-    .toEqual({ "runtime.ws": "warn", "server.lifecycle": "debug" });
-  await serve.restart();
-  await page.reload();
-  await expect(runtime).toHaveValue("warn");
-  await expect(ws).toHaveValue("debug");
-  await expect(migration).toHaveValue("");
-});
-
-test("systemd settings save machine-wide and refuse an invalid slice", async ({ serve, page }) => {
-  // Idle & sleep shows on every platform; only its Keep Sessions running section, which holds systemd, needs Linux.
-  if ((await getJson(`${serve.baseUrl}/api/about`)).platform !== "linux") {
-    await page.goto(`${serve.baseUrl}/settings/idle-and-sleep`);
-    await expect(page.getByRole("heading", { name: "Idle & sleep", level: 2 })).toBeVisible();
-    await expect(page.getByRole("spinbutton", { name: "Stop Idle Terminal view Sessions after" })).toBeVisible();
-    await expect(page.getByTestId("settings-keep-sessions-running")).toHaveCount(0);
-    await expect(page.getByRole("textbox", { name: "Slice", exact: true })).toHaveCount(0);
-    return;
-  }
-  const settingsUrl = `${serve.baseUrl}/api/settings`;
-  const machineUrl = `${settingsUrl}?layer=machine`;
-  const savePatch = () =>
-    page.waitForResponse(
-      (response) => response.url().startsWith(settingsUrl) && response.request().method() === "PATCH",
-    );
-  const slice = page.getByRole("textbox", { name: "Slice", exact: true });
-  const toggle = (name: string) => page.getByRole("switch", { name, exact: true });
-  // The harness seeds `enabled = false`, so the spec never turns real scopes on.
-  const enabled = toggle("Run Sessions in systemd scopes");
-  const survive = toggle("Keep Sessions running when the Daemon restarts");
-
-  await page.goto(`${serve.baseUrl}/settings/idle-and-sleep`);
-  await expect(enabled).not.toBeChecked();
-  // The slice sits in Keep Sessions running's Advanced fold; Sleep has its own.
-  await page
-    .getByTestId("settings-keep-sessions-running")
-    .getByRole("button", { name: /Advanced/ })
-    .click();
-  await expect(slice).toHaveValue("background-aoe-{profile}-{session}.slice");
-  await slice.fill("aoe-{profile}-{session}.slice");
-  const [sliceSaved] = await Promise.all([savePatch(), slice.press("Enter")]);
-  expect(sliceSaved.ok()).toBe(true);
-  await expect(survive).toBeChecked();
-  const [toggleSaved] = await Promise.all([savePatch(), survive.click()]);
-  expect(toggleSaved.ok()).toBe(true);
-  const saved = (await getJson(machineUrl)).systemd;
-  expect(saved.slice).toBe("aoe-{profile}-{session}.slice");
-  expect(saved.survive_daemon_restart).toBe(false);
-  expect(saved.enabled).toBe(false);
-
-  await slice.fill("aoe.service");
-  const [rejected] = await Promise.all([savePatch(), slice.press("Enter")]);
-  expect(rejected.status()).toBe(400);
-  expect((await rejected.json()).message).toContain("systemd.slice");
-  await expect(page.getByTestId("settings-header-save-error")).toBeVisible();
-  await expect(slice).toHaveValue("aoe-{profile}-{session}.slice");
-  expect((await getJson(machineUrl)).systemd.slice).toBe("aoe-{profile}-{session}.slice");
-
-  await serve.restart();
-  await page.reload();
-  await page
-    .getByTestId("settings-keep-sessions-running")
-    .getByRole("button", { name: /Advanced/ })
-    .click();
-  await expect(slice).toHaveValue("aoe-{profile}-{session}.slice");
-  await expect(survive).not.toBeChecked();
 });

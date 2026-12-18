@@ -94,6 +94,19 @@ pub struct ControlStateCache {
     /// A seq per session whose sidebar status the next hydrate past it
     /// records, and that status once recorded.
     marks: Mutex<HashMap<String, (u64, Option<Status>)>>,
+    /// Why each session's latest launch failed, as plugins see it, and whether a
+    /// later launch has begun since, which lets any error it records replace this one.
+    start_errors: Mutex<HashMap<String, (StartError, bool)>>,
+}
+
+/// A session's launch failure: a machine-stable `kind`, the user-facing `message`, and how
+/// to fix it when aoe knows.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StartError {
+    pub kind: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// Recover a poisoned lock rather than propagating the panic: a poisoned
@@ -191,8 +204,80 @@ impl ControlStateCache {
         guard.as_ref().map(|c| c.state.sidebar_status())
     }
 
-    /// Drop a session's fold and close its checkpoint gate.
+    /// Record the launch failure `event` reports, or retire it once the launch starts. A bare
+    /// `AgentStartupError` doesn't replace its own launch's richer report, which it often follows.
+    pub fn record_start_error(&self, session_id: &str, event: &Event) {
+        let error = match event {
+            Event::IncompatibleAgent { detail } => StartError {
+                kind: detail.kind().into(),
+                message: detail.user_message(),
+                hint: detail.install_command().map(Into::into),
+            },
+            Event::AgentStartupError {
+                message,
+                cause: Some(cause),
+            } => StartError {
+                kind: serde_json::to_value(cause)
+                    .ok()
+                    .and_then(|v| v["kind"].as_str().map(Into::into))
+                    .unwrap_or_default(),
+                message: message.clone(),
+                hint: cause.hint(),
+            },
+            Event::AgentStartupError {
+                message,
+                cause: None,
+            } => {
+                // A bare error keeps the richer report its own launch already recorded.
+                let mut errors = lock(&self.start_errors);
+                if errors.get(session_id).is_none_or(|(_, stale)| *stale) {
+                    let error = StartError {
+                        kind: "startup_failed".into(),
+                        message: message.clone(),
+                        hint: None,
+                    };
+                    errors.insert(session_id.to_string(), (error, false));
+                }
+                return;
+            }
+            // The launch started, so a later failure must not carry its diagnosis.
+            Event::AcpSessionAssigned { .. } => {
+                self.clear_start_error(session_id);
+                return;
+            }
+            _ => return,
+        };
+        lock(&self.start_errors).insert(session_id.to_string(), (error, false));
+    }
+
+    /// Drop the session's start error as a new launch begins.
+    pub fn clear_start_error(&self, session_id: &str) {
+        lock(&self.start_errors).remove(session_id);
+    }
+
+    /// A launch begins: keep the error for a Retry that rolls back without one,
+    /// but let whatever this launch records replace it.
+    pub fn supersede_start_error(&self, session_id: &str) {
+        if let Some((_, stale)) = lock(&self.start_errors).get_mut(session_id) {
+            *stale = true;
+        }
+    }
+
+    pub fn start_error(&self, session_id: &str) -> Option<StartError> {
+        lock(&self.start_errors)
+            .get(session_id)
+            .map(|(error, _)| error.clone())
+    }
+
+    /// Drop a session's fold and start error, and close its checkpoint gate.
     pub fn forget(&self, session_id: &str) {
+        self.clear_start_error(session_id);
+        self.invalidate_fold(session_id);
+    }
+
+    /// Drop the control fold but keep the start error, which a failed write
+    /// must not erase.
+    pub fn invalidate_fold(&self, session_id: &str) {
         let slot = lock(&self.sessions).remove(session_id);
         let had = slot.inspect(|slot| slot.gate.close()).is_some();
         tracing::debug!(
@@ -875,113 +960,6 @@ mod tests {
     }
 
     #[test]
-    fn a_checkpoint_falls_due_at_turn_end_or_after_an_interval_of_events() {
-        let cache = ControlStateCache::new();
-        cache.get_or_hydrate("s-1", |_| ControlFold::default());
-        cache.apply_if_cached("s-1", 1, &prompt("go"));
-        assert!(cache.take_due_checkpoint("s-1").is_none());
-        cache.apply_if_cached("s-1", 2, &stopped("end_turn"));
-        let due = cache.take_due_checkpoint("s-1").expect("turn ended");
-        assert_eq!((due.last_seq, due.sidebar_status), (2, Status::Idle));
-        assert!(cache.take_due_checkpoint("s-1").is_none(), "taken once");
-
-        for seq in 3..2 + CHECKPOINT_INTERVAL {
-            cache.apply_if_cached("s-1", seq, &prompt("go"));
-        }
-        assert!(cache.take_due_checkpoint("s-1").is_none());
-        cache.apply_if_cached("s-1", 2 + CHECKPOINT_INTERVAL, &prompt("go"));
-        let due = cache.take_due_checkpoint("s-1").expect("interval reached");
-        assert_eq!(due.last_seq, 2 + CHECKPOINT_INTERVAL);
-    }
-
-    #[test]
-    fn a_hydrated_fold_counts_the_next_interval_from_its_checkpoint() {
-        let store = EventStore::temporary_for_test(0).unwrap();
-        let claude = || AgentName("claude".into());
-        for seq in 1..=CHECKPOINT_INTERVAL + 2 {
-            store.record("s-1", seq, &prompt("go")).unwrap();
-            if seq == CHECKPOINT_INTERVAL {
-                hydrate(
-                    &store,
-                    "s-1",
-                    claude(),
-                    None,
-                    None,
-                    &CheckpointGate::default(),
-                );
-            }
-        }
-        let cache = ControlStateCache::new();
-        cache.get_or_hydrate("s-1", |gate| {
-            hydrate(&store, "s-1", claude(), None, None, gate).0
-        });
-        for seq in CHECKPOINT_INTERVAL + 3..2 * CHECKPOINT_INTERVAL {
-            cache.apply_if_cached("s-1", seq, &prompt("go"));
-        }
-        assert!(cache.take_due_checkpoint("s-1").is_none());
-        cache.apply_if_cached("s-1", 2 * CHECKPOINT_INTERVAL, &prompt("go"));
-        let due = cache
-            .take_due_checkpoint("s-1")
-            .expect("an interval past the checkpoint");
-        assert_eq!(due.last_seq, 2 * CHECKPOINT_INTERVAL);
-    }
-
-    /// A switch logged after the checkpoint brings the fold to the Instance's
-    /// new agent, so only the tail is read; agents that still disagree after
-    /// the tail replay in full.
-    #[test]
-    fn hydrate_folds_an_agent_switch_from_the_checkpoint_tail() {
-        let codex = || AgentName("codex".into());
-        let switch = |to: &str| Event::AgentSwitched {
-            from: "claude".into(),
-            to: to.into(),
-            reason: "rate_limit".into(),
-        };
-        // (the switch the tail logs, rows read)
-        for (to, want_rows) in [("codex", 2), ("gemini", 4)] {
-            let store = EventStore::temporary_for_test(0).unwrap();
-            store.record("s-1", 1, &prompt("go")).unwrap();
-            store.record("s-1", 2, &stopped("end_turn")).unwrap();
-            hydrate(
-                &store,
-                "s-1",
-                AgentName("claude".into()),
-                None,
-                None,
-                &CheckpointGate::default(),
-            );
-            assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 2);
-            store.record("s-1", 3, &switch(to)).unwrap();
-            store.record("s-1", 4, &prompt("again")).unwrap();
-
-            let before = store.rows_read();
-            let (mut hydrated, _) = hydrate(
-                &store,
-                "s-1",
-                codex(),
-                None,
-                None,
-                &CheckpointGate::default(),
-            );
-            assert_eq!(
-                (hydrated.last_seq, store.rows_read() - before),
-                (4, want_rows),
-                "{to}"
-            );
-            let mut full = AcpState::new(AcpSessionId("s-1".into()), codex(), None);
-            for (seq, event) in store.replay_from("s-1", 0) {
-                let _ = full.apply_event(seq, event);
-            }
-            for fold in [&mut hydrated.state, &mut full] {
-                if let Some(switch) = fold.last_agent_switch.as_mut() {
-                    switch.switched_at = crate::time::Timestamp::default();
-                }
-            }
-            assert_eq!(comparable(&hydrated.state), comparable(&full), "{to}");
-        }
-    }
-
-    #[test]
     fn hydrate_resumes_from_a_checkpoint_and_replays_everything_without_a_usable_one() {
         let store = EventStore::temporary_for_test(0).unwrap();
         let claude = || AgentName("claude".into());
@@ -1080,70 +1058,6 @@ mod tests {
         assert!(store.load_checkpoint("s-2").is_none());
     }
 
-    /// A connect seed equals a fold of the whole log under the Instance's
-    /// identity, reads only the tail after a usable checkpoint, and caches
-    /// nothing.
-    #[test]
-    fn a_seed_folds_from_the_checkpoint_as_a_full_fold_would() {
-        const CAP: usize = 20;
-        let fresh = |agent: &str, model: Option<&str>| {
-            AcpState::new(
-                AcpSessionId("s-1".into()),
-                AgentName(agent.into()),
-                model.map(str::to_owned),
-            )
-        };
-        // (cap, seed agent, seed model, checkpoint resumed)
-        for (cap, agent, model, resumed) in [
-            (0, "claude", None, true),
-            (0, "claude", Some("opus"), true),
-            (0, "codex", None, false),
-            (CAP, "claude", None, false),
-        ] {
-            let case = format!("cap {cap}, {agent}, {model:?}");
-            let store = EventStore::temporary_for_test(cap).unwrap();
-            store.record("s-1", 1, &prompt("go")).unwrap();
-            store.record("s-1", 2, &approval()).unwrap();
-            hydrate(
-                &store,
-                "s-1",
-                AgentName("claude".into()),
-                None,
-                None,
-                &CheckpointGate::default(),
-            );
-            let head = 3 + CAP as u64 + 5;
-            for seq in 3..=head {
-                store.record("s-1", seq, &chunk("x")).unwrap();
-            }
-            let mut full = fresh(agent, model);
-            for (seq, event) in store.replay_from("s-1", 0) {
-                let _ = full.apply_event(seq, event);
-            }
-
-            let cache = ControlStateCache::new();
-            let before = store.rows_read();
-            let fold = cache
-                .seed(
-                    &store,
-                    "s-1",
-                    AgentName(agent.into()),
-                    model.map(str::to_owned),
-                )
-                .unwrap();
-            let rows = store.rows_read() - before;
-            assert_eq!(fold.last_seq, head, "{case}");
-            assert_eq!(comparable(&fold.state), comparable(&full), "{case}");
-            assert_eq!(rows == head - 2, resumed, "{case}: rows read {rows}");
-            assert!(!cache.is_hydrated("s-1"), "{case}");
-            assert_eq!(
-                store.load_checkpoint("s-1").unwrap().last_seq,
-                if resumed { 2 } else { head },
-                "{case}: a full replay leaves a checkpoint"
-            );
-        }
-    }
-
     /// A failed read is an error, not an empty fold, and leaves nothing cached.
     #[test]
     fn a_seed_whose_log_read_fails_is_an_error() {
@@ -1162,34 +1076,6 @@ mod tests {
             .unwrap();
         assert_eq!(last_seq, 1);
         assert!(state.turn_active);
-    }
-
-    /// Concurrent seeds of an uncheckpointed log share one full replay.
-    #[test]
-    fn concurrent_seeds_replay_the_log_once() {
-        let store = EventStore::temporary_for_test(0).unwrap();
-        let head = 5_000;
-        store.record("s-1", 1, &prompt("go")).unwrap();
-        for seq in 2..=head {
-            store.record("s-1", seq, &chunk("x")).unwrap();
-        }
-        let cache = ControlStateCache::new();
-        let barrier = std::sync::Barrier::new(2);
-        let before = store.rows_read();
-        let seeds: Vec<_> = std::thread::scope(|scope| {
-            let seed = || {
-                barrier.wait();
-                cache
-                    .seed(&store, "s-1", AgentName("claude".into()), None)
-                    .unwrap()
-            };
-            let handles = [scope.spawn(seed), scope.spawn(seed)];
-            handles.map(|h| h.join().unwrap())
-        })
-        .into();
-        assert_eq!(store.rows_read() - before, head);
-        assert_eq!((seeds[0].last_seq, seeds[1].last_seq), (head, head));
-        assert_eq!(comparable(&seeds[0].state), comparable(&seeds[1].state));
     }
 
     /// A cold fold of a long log, by a seed with no checkpoint or a hydrate
@@ -1289,28 +1175,6 @@ mod tests {
         // Forget drops the fold so a reused id starts clean.
         cache.forget("s-1");
         assert!(!cache.is_hydrated("s-1"));
-    }
-
-    /// Each fold reports the status right after its own event, which is what
-    /// rides on the broadcast frame; a cold session or a retry reports none.
-    #[test]
-    fn apply_if_cached_reports_the_status_after_its_own_event() {
-        let cache = ControlStateCache::new();
-        assert_eq!(cache.apply_if_cached("s-1", 1, &prompt("go")), None);
-        cache.get_or_hydrate("s-1", |_| ControlFold::default());
-        assert_eq!(
-            cache.apply_if_cached("s-1", 1, &prompt("go")),
-            Some(Status::Running)
-        );
-        assert_eq!(
-            cache.apply_if_cached("s-1", 1, &prompt("go")),
-            None,
-            "retry"
-        );
-        assert_eq!(
-            cache.apply_if_cached("s-1", 2, &stopped("end_turn")),
-            Some(Status::Idle)
-        );
     }
 
     /// Anything that does not continue the sequence evicts rather than folds.

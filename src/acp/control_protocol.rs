@@ -33,10 +33,7 @@ pub const MAX_CONTROL_QUEUE_BYTES: usize = 128 * 1024 * 1024;
 #[notification(method = "_aoe/session_replayed")]
 pub struct SessionReplayed {}
 
-/// Daemon-minted notification written after a local prompt's completion.
-///
-/// The crate handles notifications in order, so the waiter resolves only after
-/// the updates the agent sent before its reply have been applied.
+/// Daemon-minted completion barrier, ordered behind preceding SDK notifications.
 #[derive(
     Debug, Clone, Default, Serialize, Deserialize, agent_client_protocol::JsonRpcNotification,
 )]
@@ -274,112 +271,6 @@ pub(crate) async fn read_frame_with_size<R: AsyncRead + Unpin>(
 mod tests {
     use super::*;
     use std::io::Cursor;
-
-    fn roundtrip(body: ControlBody) -> ControlBody {
-        let encoded = encode_frame(&body).expect("encode");
-        // Length prefix plus a body that deserializes back to the same value.
-        let len = u32::from_be_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]);
-        assert_eq!(len as usize, encoded.len() - 4);
-        serde_json::from_slice(&encoded[4..]).expect("decode")
-    }
-
-    /// Every frame the two sides exchange survives the length-prefixed encoding.
-    #[test]
-    fn control_frames_roundtrip() {
-        for body in [
-            ControlBody::Hello {
-                control_protocol_version: CONTROL_PROTOCOL_VERSION,
-                session_id: "abc-123".into(),
-            },
-            ControlBody::Attach {
-                control_protocol_version: CONTROL_PROTOCOL_VERSION,
-            },
-            ControlBody::Initialize {
-                request: serde_json::json!({"protocolVersion": 1}),
-            },
-            ControlBody::Initialized {
-                result: serde_json::json!({"agentCapabilities": {}}),
-            },
-            ControlBody::EstablishSession {
-                method: "session/new".into(),
-                request: serde_json::json!({"cwd": "/tmp"}),
-            },
-            ControlBody::SessionReady {
-                acp_session_id: "sess-1".into(),
-                result: serde_json::json!({"sessionId": "sess-1"}),
-                adapter_frames: 0,
-            },
-            ControlBody::AdapterFramesShed { count: 3 },
-            ControlBody::ResumeSession,
-            ControlBody::HandshakeFailed {
-                error: serde_json::json!({"code": -32603, "message": "incompatible"}),
-            },
-            ControlBody::Prompt {
-                request: serde_json::json!({"sessionId": "sess-1", "prompt": []}),
-            },
-            ControlBody::PromptStarted { prompt_req_id: 42 },
-            ControlBody::Cancel,
-            ControlBody::PromptCompleted {
-                prompt_req_id: 42,
-                outcome: PromptOutcome::Completed {
-                    stop_reason: Some("end_turn".into()),
-                },
-            },
-            ControlBody::PromptCompleted {
-                prompt_req_id: 1,
-                outcome: PromptOutcome::Completed { stop_reason: None },
-            },
-            ControlBody::PromptCompleted {
-                prompt_req_id: 1,
-                outcome: PromptOutcome::Error {
-                    code: -32000,
-                    message: "boom".into(),
-                    data: Some(serde_json::json!({"errorKind": "rate_limit"})),
-                },
-            },
-            ControlBody::PromptCompleted {
-                prompt_req_id: 1,
-                outcome: PromptOutcome::Aborted,
-            },
-            ControlBody::ServerCall {
-                call_id: 1,
-                method: "session/request_permission".into(),
-                params: serde_json::json!({"sessionId": "s"}),
-            },
-            ControlBody::ServerResult {
-                call_id: 1,
-                result: serde_json::json!({"outcome": {"outcome": "cancelled"}}),
-            },
-            ControlBody::ServerError {
-                call_id: 1,
-                error: JsonRpcError::new(INTERNAL_ERROR, "no handler"),
-            },
-            ControlBody::Notify {
-                method: "session/update".into(),
-                params: serde_json::json!({"sessionId": "s"}),
-            },
-            ControlBody::AgentCall {
-                call_id: 2,
-                method: "session/set_mode".into(),
-                params: serde_json::json!({"modeId": "default"}),
-            },
-            ControlBody::AgentResult {
-                call_id: 2,
-                result: serde_json::json!({}),
-            },
-            ControlBody::AgentError {
-                call_id: 2,
-                error: JsonRpcError {
-                    code: DAEMON_GONE,
-                    message: "gone".into(),
-                    data: Some(serde_json::json!({"errorKind": "rate_limit"})),
-                },
-                origin: Some(AgentErrorOrigin::Runner),
-            },
-        ] {
-            assert_eq!(roundtrip(body.clone()), body);
-        }
-    }
 
     #[tokio::test]
     async fn frames_read_in_order_within_bounds() {

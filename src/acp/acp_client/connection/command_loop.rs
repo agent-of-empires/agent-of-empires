@@ -197,8 +197,11 @@ impl Session {
                     outcome = async {
                         completion.wait_for(Option::is_some).await.expect("shared owns the completion sender").clone().unwrap()
                     } => {
+                        let parked = self.finish_adopted_turn(outcome).await;
                         shared.adopted_completion_tx.send_replace(None);
-                        if self.finish_adopted_turn(outcome).await {
+                        shared.runner_completion_pending.store(false, Ordering::Release);
+                        shared.local_prompt_settled.notify_waiters();
+                        if parked {
                             break;
                         }
                         continue;
@@ -301,18 +304,11 @@ impl Session {
                             "session/cancel (no prompt in flight) notification failed; still emitting Stopped"
                         );
                     }
-                    // The UI thinks a turn is running but none is owned here;
-                    // a spurious Stopped while idle is a reducer no-op (#2237).
-                    // The write above awaited: a turn that began meanwhile is not
-                    // the one this cancel claimed, so leave it and its flags alone.
-                    if self.shared.turns.current() == claimed {
-                        self.stand_down_idle_completion();
+                    if shared.turns.current() == claimed && self.stand_down_idle_completion() {
+                        shared
+                            .publish_terminal(claimed, "cancelled".into(), vec![])
+                            .await;
                     }
-                    // The `Stopped` carries no turn identity, so the fold still goes
-                    // idle if a newer turn began meanwhile (#6226).
-                    self.shared
-                        .publish_terminal(claimed, "cancelled".into(), vec![])
-                        .await;
                     let _ = respond_to.send(Ok(CancelOutcome::CancelledIdle));
                 }
                 Some(ClientCmd::ForceStop) => {
@@ -378,47 +374,63 @@ impl Session {
         }
     }
 
-    /// Ends an adopted turn with the runner's reported outcome. Returns `false`
-    /// when the turn was already superseded, ended or claimed elsewhere.
-    async fn finish_adopted_turn(
+    /// Finish the adopted turn, returning whether it must park for a rate limit.
+    pub(super) async fn finish_adopted_turn(
         &self,
         outcome: crate::acp::control_protocol::PromptOutcome,
     ) -> bool {
         let shared = &self.shared;
+        // A live notification can open the next turn only after this terminal is queued.
+        let _admission = shared.aoe.lifecycle_gate.lock().await;
         let owner = shared.turns.current();
         if !shared.adopted_turn_active.swap(false, Ordering::Relaxed)
-            || !shared.prompt_in_flight.swap(false, Ordering::Relaxed)
-            || !shared.terminal_claim.claim()
+            || !shared.prompt_in_flight.load(Ordering::Relaxed)
         {
+            return false;
+        }
+        let completion_reason = control_outcome_reason(&outcome);
+        let result = prompt_outcome_to_response(outcome);
+        let rate_limit = self.completion_rate_limit(&result);
+        let parked = rate_limit.is_some();
+        let prompt_failed = !parked && result.is_err();
+        let claimed = if prompt_failed {
+            shared.terminal_claim.claim_failed()
+        } else {
+            shared.terminal_claim.claim()
+        };
+        if !claimed {
             return false;
         }
         shared.between_prompt.deactivate();
         *shared.cancel_deadline.lock().unwrap() = None;
-        let result = prompt_outcome_to_response(outcome.clone());
-        let rate_limit = self.completion_rate_limit(&result);
-        let parked = rate_limit.is_some();
-        let reason = if parked {
+        let mut preceding = Vec::new();
+        let reason = if let Some(info) = rate_limit {
+            preceding.push(Event::RateLimit { info });
             "rate_limited".into()
+        } else if let Err(error) = result {
+            warn!(target: "acp.protocol", error = ?error, "adopted prompt failed; preserving runner and conversation");
+            preceding.push(crate::acp::acp_client::errors::prompt_runtime_error(
+                &error,
+                crate::session::ErrorEvidenceSource::RunnerCompletion,
+            ));
+            "prompt_failed".into()
         } else {
-            control_outcome_reason(&outcome)
+            completion_reason.into()
         };
-        let preceding = rate_limit
-            .into_iter()
-            .map(|info| Event::RateLimit { info })
-            .collect();
-        shared.publish_terminal(owner, reason, preceding).await;
+        shared.prompt_in_flight.store(false, Ordering::Release);
         shared.reset_message_dedup();
+        shared.publish_terminal(owner, reason, preceding).await;
         parked
     }
 
-    /// This path owns the turn's terminal, so the other idle-completion
-    /// paths must not add a duplicate (#2899).
-    fn stand_down_idle_completion(&self) {
-        self.shared.terminal_claim.claim();
+    /// Claim an idle terminal without overriding an already-completed turn.
+    fn stand_down_idle_completion(&self) -> bool {
+        let claimed = self.shared.terminal_claim.claim();
         self.shared
             .adopted_turn_active
             .store(false, Ordering::Relaxed);
         self.shared.between_prompt.deactivate();
+        claimed
     }
 
     /// Returns true when the turn ended on a rate limit: the connection must
@@ -498,7 +510,7 @@ impl Session {
         let label = self.shared.session_label.clone();
         let ingress = self.shared.ingress.clone();
         // No identity transition while an agent callback holds the fence.
-        let Ok(transition_guard) = tokio::time::timeout_at(deadline, ingress.fence.lock()).await
+        let Ok(transition_guard) = tokio::time::timeout_at(deadline, ingress.fence.write()).await
         else {
             let _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "reset deadline expired while agent callbacks were in flight".into(),
@@ -573,7 +585,7 @@ impl Session {
         .await;
         // A failed reset keeps the old session, so its buffered updates are
         // replayed onto it rather than dropped.
-        let commit_guard = ingress.fence.lock().await;
+        let commit_guard = ingress.fence.write().await;
         let retained_id = result
             .as_ref()
             .map(|resp| resp.session_id.clone())
@@ -608,6 +620,7 @@ impl Session {
                     new_id = %new_id.0,
                     "conversation reset: session/new succeeded, swapped acp_session_id"
                 );
+                self.shared.terminal_claim.clear_failed_outcome();
                 self.shared.emit(Event::SessionCleared).await;
                 self.shared
                     .emit(Event::SessionContextReset {
@@ -646,7 +659,12 @@ impl Session {
                  structured view worker to clear context"
                 .to_string(),
             Err(ResetRequestError::Request(error)) => {
-                format!("session/new failed: {}", error.into_acp_error())
+                let error = error.into_acp_error();
+                warn!(target: "acp.protocol", ?error, "session/new request failed");
+                format!(
+                    "session/new failed: {}",
+                    super::super::errors::public_error_message(&error)
+                )
             }
             Err(ResetRequestError::ExpiredBeforeRequest) => {
                 "reset deadline expired before sending session/new".to_string()
@@ -667,6 +685,10 @@ impl Session {
                 "session_reset_failed".into(),
                 vec![Event::PromptRuntimeError {
                     message: message.clone(),
+                    evidence: Some(crate::session::OperationErrorEvidence::new(
+                        crate::session::ErrorEvidenceSource::LocalPromptResult,
+                        crate::session::ErrorOperation::ContextReset,
+                    )),
                 }],
             )
             .await;

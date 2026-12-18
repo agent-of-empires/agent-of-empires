@@ -42,7 +42,8 @@ interface Props {
   page?: { title: string; onBack: () => void };
   /** Mount the page slot without Back, so a sidebar plugin page can draw its title there. */
   pageSlot?: boolean;
-  /** A phone's sidebar page: its title, in the center as a heading pill. A Session's own pill takes the spot. */
+  /** A phone's sidebar page: its title, in the center as a heading pill, until the page fills the slot beside it
+   *  with its tabs. A Session's own pill takes the spot. */
   phonePageTitle?: string;
   /** A phone's views of the open Session, chosen from the ⋯; away from the agent, the pill names the view and
    *  back returns to the agent. */
@@ -147,7 +148,7 @@ export function TopBar({
     <header
       // On a phone the bar dissolves: over a Session its controls float on the content scrolling beneath, as in
       // Muse; elsewhere it stays a sticky, solid box so iOS 26 tints the status bar from it rather than blurring.
-      className={`h-12 md:bg-transparent flex items-stretch shrink-0 ${
+      className={`group/header h-12 md:bg-transparent flex items-stretch shrink-0 ${
         // Over a Session it sits lower, clear of the faint band iOS still shades just under the status bar.
         phoneFloat
           ? "max-md:h-[68px] max-md:pt-3 max-md:bg-transparent"
@@ -155,12 +156,8 @@ export function TopBar({
       }`}
     >
       {/* Left zone: widens to the sidebar column when it's visible, so the header lines up with the sidebar on the
-         canvas. */}
-      <div
-        className={`flex items-center gap-2 px-3 ${
-          sidebarColumnVisible ? "min-w-0 shrink-0 md:w-[var(--aoe-sidebar-width)]" : ""
-        }`}
-      >
+         canvas. It narrows below that when the center needs its minimum, but never below its own controls. */}
+      <div className={`flex items-center gap-2 px-3 ${sidebarColumnVisible ? "md:w-[var(--aoe-sidebar-width)]" : ""}`}>
         {phoneFloat && (
           // A phone opens the session list as a drawer from here, as Muse and Claude's app do, carrying its counts.
           <button
@@ -256,7 +253,7 @@ export function TopBar({
           {page && (
             // A plugin names its own page, at any length.
             <span
-              className="max-w-80 text-[13px] md:text-body font-medium text-text-primary truncate"
+              className="max-w-80 text-[13px] md:text-body font-medium text-text-primary truncate group-has-[[data-page-tabs]]/header:hidden"
               title={page.title}
             >
               {page.title}
@@ -274,8 +271,11 @@ export function TopBar({
 
       {/* Center zone: on desktop the open session's `project / title`, as Claude Code desktop heads its pane, with
           search in the sidebar; otherwise the palette trigger. The plugin strip follows, giving way to the title's
-          minimum width. Beside a page's title the zone keeps room for that minimum and the strip's "+N". */}
-      <div className={`flex-1 flex items-center px-3 max-md:px-1 min-w-0 ${page ? "md:min-w-80" : ""}`}>
+          minimum width. Beside a page's title, or with the strip, the zone keeps room for that minimum and "+N", so
+          "+N" never spills onto the controls on its right. */}
+      <div
+        className={`flex-1 flex items-center px-3 max-md:px-1 min-w-0 ${page ? "md:min-w-80" : "md:has-[[data-plugin-strip]]:min-w-80"}`}
+      >
         <div
           className={`group/center flex-1 flex justify-center items-center gap-1 px-2 max-md:px-1 min-w-[min(16rem,100%)] max-md:min-w-[min(8rem,100%)] ${activeSession ? "md:justify-start" : ""}`}
         >
@@ -300,11 +300,14 @@ export function TopBar({
           {phoneFloat && phonePageTitle && !activeSession && (
             // Same pill as a Session, but a heading: a page has no actions menu. Hidden while the slow-updates
             // notice needs the center.
-            <h1 className="md:hidden min-w-0 max-w-full h-10 px-4 flex items-center justify-center rounded-full float-control group-has-[[data-live-slow-notice]]/center:hidden">
-              <span className="max-w-full truncate text-[13px] md:text-body font-semibold text-text-primary">
-                {phonePageTitle}
-              </span>
-            </h1>
+            <>
+              <h1 className="md:hidden min-w-0 max-w-full h-10 px-4 flex items-center justify-center rounded-full float-control group-has-[[data-live-slow-notice]]/center:hidden group-has-[[data-page-tabs]]/header:hidden">
+                <span className="max-w-full truncate text-[13px] md:text-body font-semibold text-text-primary">
+                  {phonePageTitle}
+                </span>
+              </h1>
+              <div ref={setHeaderPageSlot} className="contents" />
+            </>
           )}
           {activeSession && (
             // A phone heads the Session with a floating pill, its title over its project, as Claude's app does;
@@ -360,9 +363,10 @@ export function TopBar({
         <TopBarPluginStrip floating={phoneFloat} sidebarVisible={sidebarColumnVisible} />
       </div>
 
-      {/* Right zone: widens to the right-panel column when it's visible, so its controls sit over the panel. */}
+      {/* Right zone: widens to the right-panel column when it's visible, so its controls sit over the panel. Like
+         the left zone it gives up that width, never its controls, when a wide panel leaves the center short. */}
       <div
-        className={`flex items-center justify-end gap-1.5 px-3 shrink-0 ${
+        className={`flex items-center justify-end gap-1.5 px-3 ${
           rightColumnVisible ? "md:w-[var(--aoe-right-panel-width)]" : ""
         }`}
       >

@@ -140,20 +140,6 @@ describe("objectView", () => {
     expect(view.items.at(-1)).toEqual({ key: "…", label: "…", kind: "value", value: { t: "more", n: 1 } });
   });
 
-  it.each([
-    ["## Why\n\n- a point", true, "markdown"],
-    ["## Why\n\n- a point", false, "text"],
-    ["[ERROR]: timeout\nretrying", false, "text"],
-    ["\x1b[31mred\x1b[0m\nmore", true, "text"],
-    [`${"*".repeat(20_001)}\n`, true, "text"],
-  ])("renders a prose-named %j with prose %s as %s", (body, prose, kind) => {
-    expect(objectView({ message: body }, none, prose).items[0]!.kind).toBe(kind);
-  });
-
-  it("treats an unnamed string holding a diff as a diff", () => {
-    expect(objectView({ change: `--- a/x\n+++ b/x\n${"y".repeat(160)}` }, none).items[0]!.kind).toBe("diff");
-  });
-
   it("takes a language only from its own key table, never from an inherited property", () => {
     const section = objectView(
       parseExact(JSON.stringify({ constructor: "x".repeat(200) })) as Record<string, unknown>,

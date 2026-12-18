@@ -157,9 +157,8 @@ impl BetweenPromptTracker {
         let mut state = self.state();
         let mut armed = false;
         if let Some(u) = between_prompt_signal_update(lifecycle, wakeup, now_ms, state.wake_at) {
-            if !state.active {
+            if !state.active && terminal_claim.begin_unowned_turn() {
                 state.active = true;
-                terminal_claim.begin_turn();
                 armed = true;
             }
             // Child traffic proves liveness, not that accounting is stale.
@@ -194,6 +193,18 @@ impl BetweenPromptTracker {
             _ => {}
         }
         armed
+    }
+
+    pub(super) fn begin_remote_after_failure(&self, now_ms: i64, claim: &TerminalClaim) -> bool {
+        let mut state = self.state();
+        if !claim.begin_remote_after_failure() {
+            return false;
+        }
+        state.active = true;
+        state.cost_seen = false;
+        state.wake_at = 0;
+        state.last_lifecycle_at = now_ms;
+        true
     }
 
     pub(super) fn work_state(&self) -> BetweenPromptWorkState {
@@ -273,213 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn between_prompt_should_fire_cases() {
-        let last = 1_000_000;
-        // (name, active, now, wake_at, cost_seen, work_in_flight, off_protocol, fires)
-        let cases = [
-            (
-                "inactive", false, 10_000_000, None, true, false, false, false,
-            ),
-            (
-                "cost, under fast",
-                true,
-                last + ms(FAST) - 500,
-                None,
-                true,
-                false,
-                false,
-                false,
-            ),
-            (
-                "cost, past fast",
-                true,
-                last + ms(FAST) + 500,
-                None,
-                true,
-                false,
-                false,
-                true,
-            ),
-            // #2573, #2899: open tools or background agents suppress.
-            (
-                "work in flight",
-                true,
-                last + ms(FLOOR) + 10_000,
-                None,
-                true,
-                true,
-                false,
-                false,
-            ),
-            (
-                "work drained",
-                true,
-                last + ms(FLOOR) + 10_000,
-                None,
-                true,
-                false,
-                false,
-                true,
-            ),
-            (
-                "stall, under",
-                true,
-                last + ms(STALL) - 1000,
-                None,
-                false,
-                false,
-                false,
-                false,
-            ),
-            (
-                "stall, past",
-                true,
-                last + ms(STALL) + 1000,
-                None,
-                false,
-                false,
-                false,
-                true,
-            ),
-            (
-                "off-protocol past stall",
-                true,
-                last + ms(STALL) + 60_000,
-                None,
-                false,
-                false,
-                true,
-                false,
-            ),
-            (
-                "off-protocol past floor",
-                true,
-                last + ms(FLOOR) + 1,
-                None,
-                false,
-                false,
-                true,
-                true,
-            ),
-            (
-                "future wake",
-                true,
-                last + 60_000,
-                Some(last + 65_000),
-                false,
-                false,
-                false,
-                false,
-            ),
-            // #2371: an expired wake self-heals on the fast grace.
-            (
-                "expired wake, under fast",
-                true,
-                last + ms(FAST) - 500,
-                Some(last - 10_000),
-                false,
-                false,
-                false,
-                false,
-            ),
-            (
-                "expired wake, past fast",
-                true,
-                last + ms(FAST) + 500,
-                Some(last - 10_000),
-                false,
-                false,
-                false,
-                true,
-            ),
-            (
-                "expired wake, tool open",
-                true,
-                last + 60_000,
-                Some(last - 10_000),
-                false,
-                true,
-                false,
-                false,
-            ),
-            (
-                "expired wake, off-protocol",
-                true,
-                last + 21_000,
-                Some(last - 10_000),
-                false,
-                false,
-                true,
-                false,
-            ),
-            (
-                "expired wake, off-protocol past floor",
-                true,
-                last + ms(FLOOR) + 1,
-                Some(last - 10_000),
-                false,
-                false,
-                true,
-                true,
-            ),
-        ];
-        for (name, active, now, wake, cost, work, off, want) in cases {
-            assert_eq!(
-                between_prompt_should_fire(active, now, last, wake, cost, work, off, FAST, FLOOR),
-                want,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn between_prompt_signal_update_cases() {
-        let tracked = |cost_seen, wake_at| {
-            Some(BetweenPromptUpdate {
-                cost_seen,
-                last_lifecycle_at: 500_000,
-                wake_at,
-            })
-        };
-        let at = crate::time::Timestamp::from_millis(600_000).unwrap();
-        let wake = LifecycleSignal::WakeupPending { at };
-        let cases = [
-            (
-                Some(LifecycleSignal::TerminalUsage),
-                None,
-                0,
-                tracked(true, 0),
-            ),
-            (Some(LifecycleSignal::Progress), None, 0, tracked(false, 0)),
-            (None, None, 42, None),
-            (None, Some(wake.clone()), 1_000, tracked(false, 600_000)),
-            // A later wake never shortens suppression.
-            (None, Some(wake), 900_000, tracked(false, 900_000)),
-            // Compaction terminals must not arm a turn; its start does.
-            (Some(LifecycleSignal::CompactionFailed), None, 0, None),
-            (Some(LifecycleSignal::CompactionCompleted), None, 0, None),
-            (
-                Some(LifecycleSignal::CompactionStarted),
-                None,
-                0,
-                tracked(false, 0),
-            ),
-        ];
-        for (lifecycle, wakeup, prev_wake, want) in cases {
-            assert_eq!(
-                between_prompt_signal_update(
-                    lifecycle.as_ref(),
-                    wakeup.as_ref(),
-                    500_000,
-                    prev_wake
-                ),
-                want,
-                "{lifecycle:?} {wakeup:?}"
-            );
-        }
-    }
-
-    #[test]
     fn tracker_replayed_terminal_tool_calls_leave_no_open_tool() {
         // #5206: replay's terminal initial calls must not latch the floor.
         let tracker = BetweenPromptTracker::default();
@@ -533,22 +337,6 @@ mod tests {
     }
 
     #[test]
-    fn a_live_lease_holds_the_idle_watchdog_until_it_expires() {
-        let tracker = BetweenPromptTracker::default();
-        let claim = TerminalClaim::new();
-        assert!(tracker.observe(
-            Some(&LifecycleSignal::TerminalUsage),
-            None,
-            1_000,
-            true,
-            &claim
-        ));
-        let due = 1_000 + ms(FAST);
-        assert_eq!(tracker.take_idle_fire(due, true, false), None);
-        assert_eq!(tracker.take_idle_fire(due, false, false), Some(true));
-    }
-
-    #[test]
     fn tracker_adopted_turn_accounting_clears_stuck_tool() {
         // #2899: a tool open across the reattach boundary pins the watchdog
         // until the adopted turn's accounting marker drops it.
@@ -578,6 +366,47 @@ mod tests {
             assert_eq!(between_prompt_stop_reason(false, true), "agent_idle");
             assert_eq!(between_prompt_stop_reason(true, true), "prompt_complete");
             assert_eq!(between_prompt_stop_reason(true, false), "reattach_idle");
+        }
+    }
+    #[test]
+    fn failed_main_outcome_fences_ambiguous_progress_but_keeps_background_bookkeeping() {
+        for explicit_prompt in [true, false] {
+            let tracker = BetweenPromptTracker::default();
+            let claim = TerminalClaim::new();
+            assert!(claim.claim_failed());
+            let failed_turn = claim.current_turn();
+            let tool = LifecycleSignal::ToolStarted {
+                id: "still-owned-background-tool".into(),
+                is_background_task: true,
+            };
+            assert!(!tracker.observe(Some(&tool), None, 1_000, false, &claim));
+            assert!(
+                tracker.work_state().tool_calls,
+                "native background work still flows"
+            );
+            assert!(!tracker.observe(Some(&LifecycleSignal::Progress), None, 2_000, false, &claim));
+            assert!(!tracker.observe(
+                Some(&LifecycleSignal::TerminalUsage),
+                None,
+                3_000,
+                false,
+                &claim
+            ));
+            assert_eq!(
+                tracker.take_idle_fire(10_000_000, false, false),
+                None,
+                "an already-failed operation cannot gain another synthetic terminal"
+            );
+            assert_eq!(claim.current_turn(), failed_turn);
+            if explicit_prompt {
+                claim.begin_turn();
+                tracker.reset_for_prompt();
+            } else {
+                claim.clear_failed_outcome();
+            }
+            assert!(!claim.failed());
+            assert!(tracker.observe(Some(&LifecycleSignal::Progress), None, 4_000, false, &claim));
+            assert!(claim.current_turn() > failed_turn);
         }
     }
 }

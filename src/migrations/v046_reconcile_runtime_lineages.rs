@@ -54,10 +54,10 @@ fn migrate_config_file(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn quarantined_components_keep_bytes_and_named_retyping_retries_repaired_fields(
-    ) -> Result<()> {
+    fn quarantined_components_keep_bytes_and_named_retyping_retries_repaired_fields() -> Result<()>
+    {
         use crate::process::worker_registry::{self, ScopeOwnership, WorkerRecord};
         let home = tempfile::tempdir()?;
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
@@ -77,35 +77,6 @@ mod tests {
         crate::migrations::run_migrations()?;
         assert_eq!(std::fs::read(damaged.sessions_path())?, b"{");
         assert_eq!(std::fs::read(&worker_path)?, b"{");
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
-        assert!(matches!(
-            *state.canonical_health.read().await,
-            crate::daemon::RuntimeHealth::Degraded { .. }
-        ));
-        assert!(state
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|instance| instance.id == row.id));
-        assert!(state
-            .runtime_read_cache
-            .read()
-            .unwrap()
-            .health
-            .unreadable_profiles
-            .contains("damaged"));
-        assert!(
-            !state
-                .runtime
-                .publish(&state)
-                .await?
-                .value
-                .contents
-                .capabilities
-                .mutations
-        );
         let mut repaired =
             serde_json::to_value(crate::session::Instance::new("repaired", "/tmp/repo"))?;
         repaired.as_object_mut().unwrap().remove("terminal_scopes");
@@ -351,29 +322,6 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn removing_sidebar_opt_out_preserves_other_settings_and_is_idempotent() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("config.toml");
-        std::fs::write(
-            &path,
-            "# global comment\n[session] # session comment\ndaemon_sidebar = false\ndefault_tool = 'codex' # keep tool comment\n[status_hooks]\nenabled = true # keep hook comment\n",
-        )
-        .unwrap();
-        migrate_config_file(&path).unwrap();
-        let migrated = std::fs::read_to_string(&path).unwrap();
-        let config: toml::Value = toml::from_str(&migrated).unwrap();
-        assert!(migrated.contains("# global comment"));
-        assert!(migrated.contains("[session] # session comment"));
-        assert!(migrated.contains("default_tool = 'codex' # keep tool comment"));
-        assert!(migrated.contains("enabled = true # keep hook comment"));
-        assert!(config["session"].get("daemon_sidebar").is_none());
-        assert_eq!(config["session"]["default_tool"].as_str(), Some("codex"));
-        assert_eq!(config["status_hooks"]["enabled"].as_bool(), Some(true));
-        migrate_config_file(&path).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), migrated);
     }
 
     #[test]

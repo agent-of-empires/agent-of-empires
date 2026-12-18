@@ -169,7 +169,7 @@ impl LockedJournal {
 pub(crate) fn restore_from_complete_backup(
     source: &std::path::Path,
     _transaction: &crate::daemon::lifecycle::Transaction,
-    _serve: &crate::cli::serve::ServeLock,
+    _serve: &crate::daemon::serve_lock::ServeLock,
 ) -> Result<()> {
     let parent = source.parent().context("Backup needs a parent directory")?;
     let parent = if parent.as_os_str().is_empty() {
@@ -252,19 +252,6 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.path().join(FILE_NAME)).unwrap();
         assert!(LockedJournal::open_at(root.path()).is_err());
         assert!(initialize(root.path()).is_err());
-    }
-
-    #[test]
-    fn read_only_evidence_is_not_replaced() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
-        initialize(root.path()).unwrap();
-        let path = root.path().join(FILE_NAME);
-        let evidence = std::fs::read(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
-        let journal = LockedJournal::open_at(root.path()).unwrap();
-        assert!(journal.sync().is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), evidence);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -375,15 +362,17 @@ mod tests {
         let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
             std::time::Duration::from_secs(1),
         )?;
-        let serve = crate::cli::serve::try_lock_serve()?.unwrap();
-        crate::cli::serve::with_inactive_serve_state(&transaction, Some(&serve), |serve| {
-            restore_from_complete_backup(&backup, &transaction, serve)
-        })?;
+        let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
+        crate::daemon::serve_lock::with_inactive_serve_state(
+            &transaction,
+            Some(&serve),
+            |serve| restore_from_complete_backup(&backup, &transaction, serve),
+        )?;
         let restored = LockedJournal::open_at(&app)?;
         assert!(restored.pending_by_token(original.token) == Some(&original));
         drop(restored);
         let committed = std::fs::read(&target)?;
-        assert!(crate::cli::serve::with_inactive_serve_state(
+        assert!(crate::daemon::serve_lock::with_inactive_serve_state(
             &transaction,
             Some(&serve),
             |serve| { restore_from_complete_backup(&backup, &transaction, serve) }

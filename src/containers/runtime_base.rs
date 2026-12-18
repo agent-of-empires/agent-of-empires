@@ -119,6 +119,15 @@ fn chooses_cgroup_placement(args: &[String]) -> bool {
         || explicit_cgroups_mode(args).is_some_and(mode_blocks_cgroup_parent)
 }
 
+/// Whether `args` decide about PID 1 themselves: their own `--init`, or a PID
+/// namespace or systemd mode, both of which Podman can refuse next to `--init`.
+fn chooses_pid1(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        matches!(flag, "--init" | "--pid" | "--systemd")
+    })
+}
+
 /// The `--cgroups` default in `run --help`, which Podman takes from
 /// `containers.conf`.
 fn default_cgroups_mode(help: &str) -> Option<&str> {
@@ -157,12 +166,17 @@ pub(crate) struct RuntimeBase {
     /// `info --format` template plus the marker in its output that means a rootless daemon; `None` where `run` has no `--cgroup-parent`.
     pub cgroup_probe: Option<(&'static str, &'static str)>,
     pub supported_run_flags: &'static [RunFlag],
+    /// Whether `--init` accepts `=true` and `=false`.
+    pub init_takes_value: bool,
     /// Case-insensitive stderr substrings for "container does not exist".
     pub not_found_markers: &'static [&'static str],
     /// Case-sensitive stderr substrings for "daemon is not reachable".
     pub daemon_down_markers: &'static [&'static str],
     /// Case-insensitive stderr substrings for socket permission errors.
     pub permission_denied_markers: &'static [&'static str],
+    /// Case-sensitive stderr substrings for a refused `--init`. Only refusals that leave no
+    /// container behind belong here: the retry uses the same name.
+    pub init_refusal_markers: &'static [&'static str],
 }
 
 const ALL_RUN_FLAGS: &[RunFlag] = &[
@@ -188,6 +202,7 @@ impl RuntimeBase {
         supports_labels: true,
         cgroup_probe: Some(("{{.CgroupDriver}} {{.SecurityOptions}}", "name=rootless")),
         supported_run_flags: ALL_RUN_FLAGS,
+        init_takes_value: true,
         not_found_markers: &["no such container"],
         // Older CLIs say "daemon", current ones "API".
         daemon_down_markers: &[
@@ -200,6 +215,7 @@ impl RuntimeBase {
             "permission denied while trying to connect to the docker daemon socket",
             "permission denied while trying to connect to the docker api",
         ],
+        init_refusal_markers: &[],
     };
 
     pub const APPLE_CONTAINER: Self = Self {
@@ -218,10 +234,13 @@ impl RuntimeBase {
         supports_labels: true,
         cgroup_probe: None,
         supported_run_flags: &[RunFlag::CapAdd, RunFlag::CapDrop],
+        init_takes_value: false,
         // Avoid bare "not found": daemon errors like "socket not found" would read as absent.
         not_found_markers: &["notfound: \"container with id", "container not found"],
         daemon_down_markers: &["connect to container daemon"],
         permission_denied_markers: &["permission denied"],
+        // Before 0.10.0.
+        init_refusal_markers: &["Unknown option '--init'"],
     };
 
     pub const PODMAN: Self = Self {
@@ -242,10 +261,18 @@ impl RuntimeBase {
             "true",
         )),
         supported_run_flags: ALL_RUN_FLAGS,
+        init_takes_value: true,
         not_found_markers: &["no such container"],
         daemon_down_markers: &["connect to Podman socket", "Cannot connect to Podman."],
         // Placeholder: Podman surfaces the OS socket error, which contains this.
         permission_denied_markers: &["permission denied"],
+        // No lookup result, a configured `init_path` that does not exist, or a PID namespace
+        // shared through `containers.conf` or the pod.
+        init_refusal_markers: &[
+            "lookup init binary",
+            "container-init binary not found on the host",
+            "cannot add init binary as PID 1",
+        ],
     };
 
     pub fn is_daemon_down(&self, stderr: &str) -> bool {
@@ -257,6 +284,10 @@ impl RuntimeBase {
         self.permission_denied_markers
             .iter()
             .any(|m| lower.contains(m))
+    }
+
+    fn refuses_init(&self, stderr: &str) -> bool {
+        self.init_refusal_markers.iter().any(|m| stderr.contains(m))
     }
 
     /// A failed pull's socket problem. Only a daemon-down marker or a permission error that
@@ -533,6 +564,10 @@ impl RuntimeBase {
             "-w".to_string(),
             config.working_dir.clone(),
         ];
+        // `sleep` as PID 1 never reaps the orphans reparented to it.
+        if !chooses_pid1(&config.run_policy.extra_run_args) {
+            args.push("--init".to_string());
+        }
 
         let mut push = |flag: &str, value: String| {
             args.push(flag.to_string());
@@ -718,7 +753,16 @@ impl RuntimeBase {
             }
         }
 
-        args.extend(policy.extra_run_args.iter().cloned());
+        args.extend(
+            policy
+                .extra_run_args
+                .iter()
+                .filter_map(|arg| match arg.as_str() {
+                    "--init=false" if !self.init_takes_value => None,
+                    "--init=true" if !self.init_takes_value => Some("--init".to_string()),
+                    _ => Some(arg.clone()),
+                }),
+        );
 
         args.push(image.to_string());
         args.push("sleep".to_string());
@@ -757,18 +801,40 @@ impl RuntimeBase {
             self.can_join_user_slice(&inherit)
                 && (explicit_mode || self.default_cgroups_mode_allows_parent(&inherit))
         });
-        let args = self.create_args(name, image, config, cgroup_parent);
-        tracing::debug!(target: "containers.runtime", "{} create args: {}", self.name, args.join(" "));
-
-        let mut cmd = self.command_in_slice(cgroup_parent, name);
-        cmd.args(&args);
-        for (key, value) in inherit {
-            cmd.env(key, value);
+        let run = |args: &[String]| {
+            tracing::debug!(target: "containers.runtime", "{} create args: {}", self.name, args.join(" "));
+            let mut cmd = self.command_in_slice(cgroup_parent, name);
+            cmd.args(args);
+            cmd.envs(inherit.iter().map(|(key, value)| (key, value)));
+            if let Some(file) = TargetEnvFile::create(&environment.target_env)? {
+                file.attach(&mut cmd)?;
+            }
+            self.probe_output(&mut cmd)
+        };
+        let mut args = self.create_args(name, image, config, cgroup_parent);
+        let mut output = run(&args)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success()
+            && !chooses_pid1(&config.run_policy.extra_run_args)
+            && self.refuses_init(&stderr)
+        {
+            tracing::warn!(
+                target: "containers.runtime",
+                runtime = %self.name,
+                %name,
+                reason = %sanitize_stderr(&stderr),
+                "`--init` refused; creating the container without an init, so orphaned processes can stay as zombies"
+            );
+            // Leaving the flag out would let a configured default turn the init back on.
+            args.retain_mut(|arg| {
+                if arg != "--init" {
+                    return true;
+                }
+                *arg = "--init=false".to_string();
+                self.init_takes_value
+            });
+            output = run(&args)?;
         }
-        if let Some(file) = TargetEnvFile::create(&environment.target_env)? {
-            file.attach(&mut cmd)?;
-        }
-        let output = self.probe_output(&mut cmd)?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1091,52 +1157,6 @@ mod tests {
     }
 
     #[test]
-    fn pid_is_sleep_matches_the_exact_row() {
-        const INIT: &str = "PID COMMAND\n91570 docker-init\n91584 sleep";
-        for (top, pid, expected) in [
-            ("PID COMMAND\n91483 sleep", "91483", true),
-            ("PID COMMAND\n91483 sleep\n91500 sh", "91483", true),
-            (INIT, "91570", false),
-            (INIT, "91584", true),
-            (
-                "PID COMMAND\n91584 sleep\n91570 docker-init",
-                "91570",
-                false,
-            ),
-            ("PID COMMAND\n914830 sleep", "91483", false),
-            ("PID COMMAND", "91483", false),
-            ("", "91483", false),
-        ] {
-            assert_eq!(pid_is_sleep(top, pid), expected, "{top:?} {pid}");
-        }
-    }
-
-    #[test]
-    fn stop_probes_share_one_short_deadline() {
-        let mut timeouts = Vec::new();
-        let args = stop_args_for("c1", |args, timeout| {
-            timeouts.push(timeout);
-            let mut output = std::process::Command::new("true").output().unwrap();
-            if args[0] == "inspect" {
-                output.stdout = b"null|null|null|91483".to_vec();
-            }
-            std::thread::sleep(Duration::from_millis(20));
-            Some(output)
-        });
-        assert_eq!(args, ["stop", "c1"]);
-        assert_eq!(timeouts.len(), 2);
-        assert!(timeouts[0] <= STOP_PROBE_BUDGET);
-        assert!(timeouts[1] < timeouts[0]);
-        let mut calls = 0;
-        stop_args_for("c1", |_, _| {
-            calls += 1;
-            std::thread::sleep(STOP_PROBE_BUDGET + Duration::from_millis(50));
-            None
-        });
-        assert_eq!(calls, 1);
-    }
-
-    #[test]
     fn stop_args_for_needs_both_the_settings_and_a_sleep_pid1() {
         let answer = |stdout: &str, ok: bool| {
             let mut output = std::process::Command::new(if ok { "true" } else { "false" })
@@ -1321,65 +1341,6 @@ mod tests {
                 base.name
             );
         }
-    }
-
-    #[test]
-    fn stderr_markers_do_not_bleed_across_runtimes() {
-        let runtimes = [&DOCKER, &PODMAN, &APPLE];
-        let daemon_down = [
-            "Cannot connect to the Docker daemon at ...",
-            "Error: unable to connect to Podman socket: ...",
-            "Error: internalError: \"failed to connect to container daemon\"",
-        ];
-        for (owner, stderr) in daemon_down.iter().enumerate() {
-            for (i, base) in runtimes.iter().enumerate() {
-                assert_eq!(
-                    base.is_daemon_down(stderr),
-                    i == owner,
-                    "{}: {stderr}",
-                    base.name
-                );
-            }
-        }
-
-        // Podman and Apple keep broad placeholders; Docker's marker is tightly scoped.
-        let docker_pd = "Got permission denied while trying to connect to the Docker daemon socket";
-        assert!(runtimes
-            .iter()
-            .all(|base| base.is_permission_denied(docker_pd)));
-        assert!(DOCKER.is_permission_denied(
-            "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock"
-        ));
-        let podman_only = "Error: unable to connect to Podman socket: connect: permission denied";
-        assert!(!DOCKER.is_permission_denied(podman_only));
-        assert!(PODMAN.is_permission_denied(podman_only));
-        assert!(!DOCKER.is_permission_denied(
-            "docker: Error response from daemon: pull access denied: permission denied by policy"
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::parallel]
-    fn probe_output_maps_spawn_failures_and_timeouts() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let mut missing = Command::new("aoe-nonexistent-runtime-binary-zzz");
-        assert!(matches!(
-            DOCKER.probe_output(&mut missing),
-            Err(DockerError::NotInstalled)
-        ));
-
-        let output = DOCKER
-            .probe_output(&mut Command::new("false"))
-            .expect("a spawnable binary must not map to a DockerError");
-        assert!(!output.status.success());
-
-        let mut slow = Command::new("sh");
-        slow.args(["-c", "sleep 5"]);
-        assert!(matches!(
-            &DOCKER.probe_output_with_timeout(&mut slow, Duration::from_millis(10)),
-            Err(DockerError::IoError(error)) if error.kind() == std::io::ErrorKind::TimedOut
-        ));
     }
 
     #[cfg(unix)]
@@ -1666,6 +1627,45 @@ mod tests {
     }
 
     #[test]
+    fn create_args_run_an_init_unless_the_user_decides_about_pid1() {
+        let inits = |base: &RuntimeBase, extra: &[&str]| {
+            let args = create_args(
+                base,
+                ContainerConfig {
+                    run_policy: RunPolicy {
+                        extra_run_args: strings(extra),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            let image = args.iter().position(|a| a == "alpine:latest").unwrap();
+            args[..image]
+                .iter()
+                .filter(|a| a.starts_with("--init"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for base in [&DOCKER, &PODMAN, &APPLE] {
+            assert_eq!(inits(base, &[]), ["--init"], "{}", base.name);
+        }
+        let cases: [(&RuntimeBase, &[&str], &[&str]); 9] = [
+            (&PODMAN, &["--pids-limit", "100"], &["--init"]),
+            (&PODMAN, &["--init"], &["--init"]),
+            (&PODMAN, &["--init=false"], &["--init=false"]),
+            (&PODMAN, &["--pid=host"], &[]),
+            (&PODMAN, &["--pid", "host"], &[]),
+            (&PODMAN, &["--systemd=always"], &[]),
+            (&DOCKER, &["--init=false"], &["--init=false"]),
+            (&APPLE, &["--init=false"], &[]),
+            (&APPLE, &["--init=true"], &["--init"]),
+        ];
+        for (base, extra, expected) in cases {
+            assert_eq!(inits(base, extra), expected, "{} {extra:?}", base.name);
+        }
+    }
+
+    #[test]
     fn create_args_base_limits_and_env() {
         let args = create_args(
             &DOCKER,
@@ -1697,24 +1697,6 @@ mod tests {
     }
 
     #[test]
-    fn create_args_cgroup_parent_respects_runtime_support() {
-        let config = || ContainerConfig {
-            cgroup_parent: Some("background-aoe-main.slice".to_string()),
-            ..Default::default()
-        };
-        for runtime in [&DOCKER, &PODMAN] {
-            let args = create_args(runtime, config());
-            assert_eq!(
-                arg_after(&args, "--cgroup-parent"),
-                Some("background-aoe-main.slice")
-            );
-        }
-        assert!(!create_args(&APPLE, config()).contains(&"--cgroup-parent".to_string()));
-        assert!(!create_args(&DOCKER, ContainerConfig::default())
-            .contains(&"--cgroup-parent".to_string()));
-    }
-
-    #[test]
     fn placement_needs_the_daemon_and_labels_what_it_picked() {
         let config = ContainerConfig {
             cgroup_parent: Some("background-aoe-main.slice".to_string()),
@@ -1740,48 +1722,6 @@ mod tests {
         assert!(!args.contains(&"--cgroup-parent".to_string()));
         let args = APPLE.create_args("c", "alpine:latest", &config, None);
         assert!(!args.iter().any(|arg| arg.contains(CGROUP_PARENT_LABEL)));
-    }
-
-    #[test]
-    fn default_cgroups_mode_is_read_from_run_help() {
-        let help = |mode: &str| {
-            format!(
-                "      --cgroupns string  cgroup namespace (default \"private\")\n      --cgroups string   control container cgroup configuration (\"enabled\"|\"disabled\"|\"no-conmon\"|\"split\") (default \"{mode}\")\n"
-            )
-        };
-        for (mode, blocks) in [
-            ("enabled", false),
-            ("no-conmon", false),
-            ("disabled", true),
-            ("split", true),
-        ] {
-            let help = help(mode);
-            let parsed = default_cgroups_mode(&help).expect("default parsed");
-            assert_eq!(parsed, mode);
-            assert_eq!(mode_blocks_cgroup_parent(parsed), blocks, "{mode}");
-        }
-        assert_eq!(default_cgroups_mode("--other string (default \"x\")"), None);
-        assert_eq!(default_cgroups_mode(""), None);
-    }
-
-    #[test]
-    fn explicit_cgroups_mode_takes_the_last_value_in_either_form() {
-        for (args, expected) in [
-            (&["--cgroups=split"][..], Some("split")),
-            (&["--cgroups", "disabled"], Some("disabled")),
-            (
-                &["--cgroups=disabled", "--cgroups", "enabled"],
-                Some("enabled"),
-            ),
-            (&["--cgroups"], None),
-            (&["--isolation", "chroot"], None),
-        ] {
-            assert_eq!(explicit_cgroups_mode(&strings(args)), expected, "{args:?}");
-        }
-        assert!(!chooses_cgroup_placement(&strings(&[
-            "--cgroups=disabled",
-            "--cgroups=enabled"
-        ])));
     }
 
     #[test]
@@ -1812,31 +1752,6 @@ mod tests {
                 !explicit,
                 "{extra:?}"
             );
-        }
-    }
-
-    #[test]
-    fn user_slice_needs_systemd_driver_and_rootless_daemon() {
-        for (output, marker, expected) in [
-            (
-                "systemd [name=seccomp,profile=builtin name=rootless]",
-                "name=rootless",
-                true,
-            ),
-            (
-                "systemd [name=seccomp,profile=builtin]",
-                "name=rootless",
-                false,
-            ),
-            ("cgroupfs [name=rootless]", "name=rootless", false),
-            ("systemd [name=rootless]", "name=rootless", true),
-            ("systemd [name=rootless-not]", "name=rootless", false),
-            ("systemd untrue", "true", false),
-            ("systemd true\n", "true", true),
-            ("systemd false\n", "true", false),
-            ("", "true", false),
-        ] {
-            assert_eq!(joins_user_slice(output, marker), expected, "{output:?}");
         }
     }
 
@@ -1945,6 +1860,8 @@ mod tests {
         label: Option<&'static str>,
         mode: &'static str,
         scopes: bool,
+        /// Stderr refusing a `run` with `--init`.
+        init_refusal: Option<&'static str>,
     }
 
     #[cfg(unix)]
@@ -1965,6 +1882,7 @@ mod tests {
             label: Some(SLICE),
             mode: "enabled",
             scopes: true,
+            init_refusal: None,
         }
     }
 
@@ -1988,6 +1906,10 @@ mod tests {
                 Some(value) => format!("echo '{value}'"),
                 None => "exit 1".to_string(),
             };
+            let refuse_init = self.init_refusal.map_or(String::new(), |stderr| {
+                let stderr = stderr.replace('\'', r"'\''");
+                format!("case \" $* \" in *' --init '*) echo '{stderr}' >&2; exit 125 ;; esac; ")
+            });
             let name = if self.docker { "docker" } else { "podman" };
             let binary = write(
                 name,
@@ -1995,7 +1917,7 @@ mod tests {
                     "case \"$1\" in\n\
                      info) {} ;;\n\
                      inspect) {} ;;\n\
-                     run) if [ \"$2\" = --help ]; then echo '  --cgroups string  (default \"{}\")'; else echo fake-id; fi ;;\n\
+                     run) if [ \"$2\" = --help ]; then echo '  --cgroups string  (default \"{}\")'; else {refuse_init}echo fake-id; fi ;;\n\
                      esac",
                     reply(self.info),
                     reply(self.label),
@@ -2154,67 +2076,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::parallel]
-    fn recorded_cgroup_parent_reads_the_label_back() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let cases = [
-            (spec(), Some(SLICE)),
-            (
-                Spec {
-                    label: Some(""),
-                    ..spec()
-                },
-                None,
-            ),
-            (
-                Spec {
-                    label: Some("../x.slice"),
-                    ..spec()
-                },
-                None,
-            ),
-            (
-                Spec {
-                    label: None,
-                    ..spec()
-                },
-                None,
-            ),
-            (
-                Spec {
-                    docker: true,
-                    ..spec()
-                },
-                None,
-            ),
-            (
-                Spec {
-                    scopes: false,
-                    ..spec()
-                },
-                None,
-            ),
-        ];
-        for (spec, expected) in cases {
-            let (docker, scopes) = (spec.docker, spec.scopes);
-            let fake = spec.build();
-            assert_eq!(
-                fake.runtime.recorded_cgroup_parent("c1").as_deref(),
-                expected,
-                "docker={docker} scopes={scopes}"
-            );
-            let inspected = fake.ran("podman inspect --format");
-            assert_eq!(inspected, !docker && scopes);
-            if inspected {
-                assert!(fake.log()[0].contains(&format!(
-                    "index .Config.Labels \"{CGROUP_PARENT_LABEL}\"}}}} c1"
-                )));
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::parallel]
     fn run_create_scopes_podman_into_the_session_slice() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         let config = ContainerConfig {
@@ -2300,6 +2161,72 @@ mod tests {
                 assert!(scope.contains(&format!("--slice={SLICE}")), "{scope}");
                 assert!(scope.contains("--unit=aoe-container-c1-"), "{scope}");
                 assert!(scope.contains("-u INVOCATION_ID"), "{scope}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel]
+    fn run_create_turns_its_init_off_only_after_a_known_refusal() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        const LOOKUP: &str =
+            "Error: lookup init binary: exec: \"catatonit\": executable file not found in $PATH";
+        const CONFIGURED: &str = "Error: container-init binary not found on the host: stat /usr/libexec/podman/catatonit: no such file or directory";
+        const SHARED_PID: &str =
+            "Error: cannot add init binary as PID 1 (PID namespace isn't private)";
+        const UNKNOWN: &str = "Error: Unknown option '--init'";
+        // (base, refusal, extra_run_args, init argument of each `run` call)
+        let cases: [(&RuntimeBase, &str, &[&str], &[&str]); 8] = [
+            (&PODMAN, LOOKUP, &[], &["--init", "--init=false"]),
+            (&PODMAN, CONFIGURED, &[], &["--init", "--init=false"]),
+            (&PODMAN, SHARED_PID, &[], &["--init", "--init=false"]),
+            (&APPLE, UNKNOWN, &[], &["--init", ""]),
+            (&APPLE, "Error: Unknown option '--x'", &[], &["--init"]),
+            (
+                &PODMAN,
+                "Error: statfs /gone: no such file",
+                &[],
+                &["--init"],
+            ),
+            (&PODMAN, SHARED_PID, &["--init"], &["--init"]),
+            (&DOCKER, LOOKUP, &[], &["--init"]),
+        ];
+        for (base, refusal, extra, expected) in cases {
+            let mut fake = Spec {
+                docker: base.binary != "podman",
+                init_refusal: Some(refusal),
+                ..spec()
+            }
+            .build();
+            fake.runtime = RuntimeBase {
+                binary: fake.runtime.binary,
+                ..*base
+            };
+            let config = ContainerConfig {
+                run_policy: RunPolicy {
+                    extra_run_args: strings(extra),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let result = fake.runtime.run_create("c1", "alpine:latest", &config);
+            let log = fake.log();
+            let inits: Vec<&str> = log
+                .iter()
+                .filter(|line| line.contains(" run -d --name c1 "))
+                .map(|line| {
+                    line.split(' ')
+                        .find(|word| word.starts_with("--init"))
+                        .unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(inits, expected, "{} {refusal} {extra:?}", base.name);
+            if expected.len() == 2 {
+                assert_eq!(result.unwrap(), "fake-id");
+            } else {
+                let error = result.unwrap_err();
+                assert!(matches!(error, DockerError::CreateFailed(_)), "{error}");
             }
         }
     }

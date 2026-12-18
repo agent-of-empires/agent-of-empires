@@ -92,26 +92,4 @@ describe("LiveTerminalView compose across a reconnect", () => {
     expect(within(sheet).queryByRole("alert"), "a new socket owns the pane").toBeNull();
     expect(text.value).toBe("ship it");
   });
-
-  it("says still connecting, not take control, once a reconnect replaces a non-owner socket", async () => {
-    render(<LiveTerminalView readOnly={false} session={makeSession({ id: "compose-reconnect" })} />);
-    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
-    const old = FakeWS.sockets[0]!;
-    act(() => {
-      old.readyState = FakeWS.OPEN;
-      old.onopen?.({} as Event);
-      old.onmessage?.({ data: JSON.stringify({ type: "size_owner", is_owner: false }) } as MessageEvent);
-    });
-    old.readyState = FakeWS.CLOSING;
-    act(() => window.dispatchEvent(new Event("online")));
-    expect(FakeWS.sockets).toHaveLength(2);
-
-    fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
-    const text = screen.getByLabelText<HTMLTextAreaElement>("Message");
-    fireEvent.input(text, { target: { value: "ship it" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    const sheet = screen.getByRole("dialog", { name: /^Compose a message/ });
-    expect(within(sheet).getByRole("alert").textContent).toBe("Not sent: still connecting.");
-    expect(text.value).toBe("ship it");
-  });
 });

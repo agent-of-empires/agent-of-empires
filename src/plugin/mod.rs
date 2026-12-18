@@ -2,9 +2,11 @@
 
 mod agent_definition;
 pub mod agent_integration;
+pub(crate) mod ask_user;
 pub mod auto_update;
 pub(crate) mod bundled_agents;
 pub mod changelog;
+pub mod companion_extension;
 pub mod contributions;
 pub mod discover;
 mod execution;
@@ -27,10 +29,11 @@ pub mod host_api;
 pub mod mcp_rewrite;
 pub mod mcp_serve;
 pub(crate) mod message_keys;
+pub(crate) mod phone_push;
 pub mod protocol;
 pub mod provider_call;
 pub mod sandbox;
-pub mod session_api;
+pub(crate) mod session_rpc;
 pub mod suggestions;
 pub mod ui_state;
 pub mod worker_call;
@@ -54,6 +57,25 @@ pub fn set_remote_exposure() {
 
 pub(crate) fn remote_exposure() -> bool {
     REMOTE_EXPOSURE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Remote exposure on until drop; hold it inside a serial test.
+#[cfg(test)]
+pub(crate) struct RemoteExposureGuard;
+
+#[cfg(test)]
+impl RemoteExposureGuard {
+    pub(crate) fn new() -> Self {
+        set_remote_exposure();
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for RemoteExposureGuard {
+    fn drop(&mut self) {
+        REMOTE_EXPOSURE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub(crate) type NodeEnv = Vec<(&'static str, std::ffi::OsString)>;

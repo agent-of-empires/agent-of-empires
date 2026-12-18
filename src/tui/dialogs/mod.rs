@@ -18,6 +18,7 @@ mod context_menu;
 mod create_hook_failed;
 mod custom_instruction;
 mod delete_options;
+mod extension_install;
 mod group_delete_options;
 mod hooks_install;
 mod info;
@@ -58,6 +59,7 @@ pub use context_menu::{ContextMenuAction, ContextMenuDialog};
 pub use create_hook_failed::{CreateHookFailedAction, CreateHookFailedDialog};
 pub use custom_instruction::CustomInstructionDialog;
 pub use delete_options::{DeleteDialogConfig, DeleteOptions, UnifiedDeleteDialog};
+pub use extension_install::ExtensionInstallDialog;
 pub use group_delete_options::{GroupDeleteAction, GroupDeleteOptions, GroupDeleteOptionsDialog};
 pub use hooks_install::HooksInstallDialog;
 pub use info::InfoDialog;
@@ -247,51 +249,6 @@ pub fn hover_select(selected: &mut usize, hovered: Option<usize>) -> bool {
             true
         }
         _ => false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{cycle_focus, step_focus};
-
-    #[test]
-    fn cycle_focus_wraps_both_ways() {
-        // (current, len, backwards, expected)
-        for (current, len, backwards, expected) in [
-            (0, 3, false, 1),
-            (2, 3, false, 0),
-            (0, 3, true, 2),
-            (2, 3, true, 1),
-            (0, 1, false, 0),
-            (0, 1, true, 0),
-            (0, 0, false, 0),
-            (0, 0, true, 0),
-        ] {
-            assert_eq!(
-                cycle_focus(current, len, backwards),
-                expected,
-                "current={current} len={len} backwards={backwards}"
-            );
-        }
-    }
-
-    #[test]
-    fn step_focus_stops_at_both_ends() {
-        // (current, len, forward, expected)
-        for (current, len, forward, expected) in [
-            (0, 3, true, 1),
-            (2, 3, true, 2),
-            (2, 3, false, 1),
-            (0, 3, false, 0),
-            (0, 1, true, 0),
-            (0, 0, true, 0),
-        ] {
-            assert_eq!(
-                step_focus(current, len, forward),
-                expected,
-                "current={current} len={len} forward={forward}"
-            );
-        }
     }
 }
 

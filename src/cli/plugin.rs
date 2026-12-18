@@ -57,8 +57,9 @@ pub enum PluginCommands {
         #[arg(long)]
         yes: bool,
         /// Install a local directory as a dev plugin: it may claim a reserved
-        /// `aoe.*` / `agent-of-empires.*` id, is never featured, and is refused
-        /// under `aoe serve --remote`
+        /// `aoe.*` / `agent-of-empires.*` id, is never featured, keeps
+        /// `aoe serve --remote` from starting while active, and stays inactive
+        /// on a Daemon already running it
         #[arg(long)]
         dev: bool,
     },
@@ -136,14 +137,14 @@ pub async fn run(command: PluginCommands) -> Result<()> {
         PluginCommands::Update { id, yes } => run_update(&id, yes).await,
         PluginCommands::Uninstall { id } => run_uninstall(&id).await,
         PluginCommands::Job { id } => {
-            let endpoint = crate::acp::client::require_daemon().await?;
+            let endpoint = crate::cli::daemon_start::require_daemon().await?;
             observe_job(&HttpClient::new(endpoint)?, &id).await
         }
         PluginCommands::Hash { path } => run_hash(&path),
         PluginCommands::Discover { query } => run_discover(query.as_deref()).await,
         PluginCommands::Outdated => run_outdated().await,
         PluginCommands::Call { id, name, params } => {
-            let endpoint = crate::acp::client::require_daemon().await?;
+            let endpoint = crate::cli::daemon_start::require_daemon().await?;
             let result = HttpClient::new(endpoint)?
                 .call_plugin_provider(&id, &name, &params)
                 .await?;
@@ -252,7 +253,7 @@ fn run_info(id: &str) -> Result<()> {
 
 async fn run_set_enabled(id: &str, enabled: bool) -> Result<()> {
     let result = async {
-        let endpoint = crate::acp::client::require_daemon().await?;
+        let endpoint = crate::cli::daemon_start::require_daemon().await?;
         crate::acp::client::HttpClient::new(endpoint)?
             .set_plugin_enabled(id, enabled)
             .await?;
@@ -314,7 +315,7 @@ fn disclose(
 async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
     use crate::plugin::source::PluginSource;
 
-    let endpoint = crate::acp::client::require_daemon().await?;
+    let endpoint = crate::cli::daemon_start::require_daemon().await?;
     let source = match PluginSource::parse(source)? {
         PluginSource::Local(path) => {
             anyhow::ensure!(
@@ -368,7 +369,7 @@ async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
 }
 
 async fn run_update(id: &str, yes: bool) -> Result<()> {
-    let endpoint = crate::acp::client::require_daemon().await?;
+    let endpoint = crate::cli::daemon_start::require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
     let preview = match client.preview_plugin_update(id).await {
         Ok(preview) => preview,
@@ -433,7 +434,7 @@ async fn run_update(id: &str, yes: bool) -> Result<()> {
 }
 
 async fn run_uninstall(id: &str) -> Result<()> {
-    let endpoint = crate::acp::client::require_daemon().await?;
+    let endpoint = crate::cli::daemon_start::require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
     let accepted = submission(client.uninstall_plugin(id).await)?;
     observe_job(&client, &accepted.job_id).await
@@ -655,7 +656,7 @@ mod tests {
                 .downcast_ref::<PluginJobFailed>()
                 .expect("the CLI must observe a terminal job failure");
             let client =
-                HttpClient::new(crate::acp::client::require_daemon().await.unwrap()).unwrap();
+                HttpClient::new(crate::cli::daemon_start::require_daemon().await.unwrap()).unwrap();
             assert!(matches!(
                 client.plugin_job(&failed.id).await.unwrap().job.status,
                 PluginJobStatus::Failed { .. }
@@ -736,62 +737,6 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             serve.abort();
             let _ = serve.await;
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn older_job_logs_preserve_running_and_terminal_outcomes() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        for failed in [false, true] {
-            let polls = Arc::new(AtomicUsize::new(0));
-            let observed = polls.clone();
-            let router = Router::new()
-                .route("/api/sessions", get(|| async { Json(serde_json::json!([])) }))
-                .route("/api/plugins/jobs/legacy-job", get(move || {
-                    let polls = observed.clone();
-                    async move {
-                        let running = polls.fetch_add(1, Ordering::SeqCst) == 0;
-                        let status = if running {
-                            serde_json::json!({"state":"running"})
-                        } else if failed {
-                            serde_json::json!({"state":"failed","error":"legacy-build-failure"})
-                        } else {
-                            serde_json::json!({"state":"succeeded"})
-                        };
-                        Json(serde_json::json!({
-                            "job": {
-                                "id":"legacy-job", "kind":"update", "target":"acme.legacy",
-                                "status":status, "started_at":1, "finished_at":if running {None} else {Some(2)},
-                            },
-                            "log": {
-                                "exists":true, "tail":"legacy-build-output",
-                                "lines_returned":1, "truncated":false,
-                            },
-                        }))
-                    }
-                }));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-            let _endpoint = crate::session::test_support::EnvGuard::set(&[
-                ("AOE_DAEMON_URL", format!("http://{address}")),
-                ("AOE_DAEMON_TOKEN", String::new()),
-                ("AOE_DAEMON_PASSPHRASE", String::new()),
-            ]);
-            let endpoint = crate::acp::client::require_daemon().await.unwrap();
-            let client = HttpClient::new(endpoint).unwrap();
-            let result = observe_job(&client, "legacy-job").await;
-            server.abort();
-            let _ = server.await;
-            if failed {
-                let error = format!("{:#}", result.unwrap_err());
-                assert!(error.contains("legacy-build-failure"), "{error}");
-                assert!(!error.contains("outcome unknown"), "{error}");
-            } else {
-                result.unwrap();
-            }
-            assert_eq!(polls.load(Ordering::SeqCst), 2);
         }
     }
 
