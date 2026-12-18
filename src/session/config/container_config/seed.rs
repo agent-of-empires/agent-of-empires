@@ -2485,7 +2485,7 @@ mod tests {
             fs::write(&path, content).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(*mode)).unwrap();
         }
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();

@@ -173,7 +173,7 @@ const CREDENTIAL_RESIDUE: &[CredentialResidue] = &[CredentialResidue {
     login: Some(&claude::LOGIN),
 }];
 
-static AGENT_CONFIG_MOUNTS: LazyLock<Vec<AgentConfigMount>> = LazyLock::new(|| {
+static MOUNT_REGISTRY: LazyLock<Vec<AgentConfigMount>> = LazyLock::new(|| {
     let mut rows: Vec<AgentConfigMount> = crate::plugin::bundled_agents::sandbox_mounts()
         .map(|(tool, row)| declared_mount(tool, row))
         .chain(BUILTIN_MOUNTS.iter().map(AgentConfigMount::from))
@@ -195,7 +195,7 @@ static AGENT_CONFIG_MOUNTS: LazyLock<Vec<AgentConfigMount>> = LazyLock::new(|| {
 /// declared rows, then [`BUILTIN_MOUNTS`]. Unknown root files never gain copy
 /// authority. Store roots and content roles resolve here, never from a plugin.
 fn agent_config_mounts() -> &'static [AgentConfigMount] {
-    &AGENT_CONFIG_MOUNTS
+    &MOUNT_REGISTRY
 }
 
 type Declaration = aoe_plugin_api::agent_integration::AgentIntegrationContribution;
