@@ -884,6 +884,8 @@ pub enum StopDecision {
 /// Runtime process-group signalling and exit proof.
 pub trait ProcessControl: Send + Sync + 'static {
     fn is_alive(&self, identity: RunnerIdentity) -> bool;
+    /// Snapshots the runner's descendants before anything can reparent them.
+    fn capture_stop(&self, _identity: RunnerIdentity) {}
     fn terminate_group(&self, identity: RunnerIdentity);
     fn kill_group(&self, identity: RunnerIdentity);
     fn forget(&self, identity: RunnerIdentity);
@@ -935,6 +937,16 @@ impl ProcessControl for SystemProcessControl {
         }
         self.with_guard(identity, |guard| guard.stop_executing())
             .unwrap_or(true)
+    }
+
+    fn capture_stop(&self, identity: RunnerIdentity) {
+        if identity.pid == 0 {
+            return;
+        }
+        let _ = self.with_guard(identity, |guard| {
+            guard.capture_stop();
+            Ok(())
+        });
     }
 
     fn terminate_group(&self, identity: RunnerIdentity) {
@@ -2223,6 +2235,59 @@ mod tests {
         control.kill_group(escapee.id);
         wait_until("the KILL to land", || !control.is_alive(escapee.id));
         assert!(!escapee.child_up());
+    }
+
+    /// A runner whose agent child starts a `setsid` child, then the agent dies as when an
+    /// agent CLI exits on `session/close`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_descendant_captured_before_its_parent_exits_still_dies_with_the_stop() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut runner = Command::new("sh")
+            .arg("-c")
+            .arg(r#"sh -c "$1" sh & echo "agent $!"; wait"#)
+            .arg("sh")
+            .arg(r#"perl -MPOSIX -e 'POSIX::setsid(); sleep 600' & echo "esc $!"; wait"#)
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(runner.stdout.take().unwrap()).lines();
+        let mut pid_of = |name: &str| -> u32 {
+            let line = lines.next().unwrap().unwrap();
+            line.strip_prefix(name).unwrap().trim().parse().unwrap()
+        };
+        let (agent, esc) = (pid_of("agent"), pid_of("esc"));
+        let runner_pid = runner.id();
+        wait_until("the child to leave the runner group", || {
+            (unsafe { libc::getpgid(esc as i32) }) == esc as i32
+        });
+        let birth = crate::process::runner_birth_identity(runner_pid)
+            .unwrap()
+            .unwrap();
+        let id = RunnerIdentity {
+            birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
+            ..identity(runner_pid, 1)
+        };
+        let control = SystemProcessControl::default();
+        control.capture_stop(id);
+        unsafe { libc::kill(agent as i32, libc::SIGKILL) };
+        wait_until("the agent to exit", || {
+            !crate::process::process_executing(agent).unwrap()
+        });
+        control.terminate_group(id);
+        control.kill_group(id);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::process::process_executing(esc).unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let survived = crate::process::process_executing(esc).unwrap();
+        unsafe { libc::kill(esc as i32, libc::SIGKILL) };
+        let _ = runner.kill();
+        let _ = runner.wait();
+        assert!(!survived, "the setsid child survived the stop");
     }
 
     #[cfg(unix)]

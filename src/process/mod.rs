@@ -2000,37 +2000,45 @@ impl RunnerProcessGuard {
         Ok(false)
     }
 
+    /// Snapshots the runner's descendants once; later calls and `signal_stop` reuse it.
+    pub(crate) fn capture_stop(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut stop = self.stop.lock();
+            if stop.is_some() {
+                return;
+            }
+            let mut reservation = HandleReservation::take(
+                &RESERVED_HANDLES,
+                MAX_DESCENDANT_HANDLES,
+                platform::descriptor_budget(),
+            );
+            let (descendants, unproven) =
+                discovery_or_incomplete(self.pid, self.capture_descendants(reservation.granted));
+            if unproven {
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = self.pid,
+                    "some descendants could not be captured; a setsid child may survive"
+                );
+            }
+            reservation.shrink_to(descendants.len());
+            *stop = Some(StopState {
+                reservation: (!descendants.is_empty()).then_some(reservation),
+                descendants,
+                term_sent: false,
+                killed_at: None,
+            });
+        }
+    }
+
     /// Signals the runner group and the descendants captured before the first signal, so a
     /// `setsid` child dies with its runner. The group error is returned after both paths ran.
     pub(crate) fn signal_stop(&self, signal: i32) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            self.capture_stop();
             let mut stop = self.stop.lock();
-            if stop.is_none() {
-                let mut reservation = HandleReservation::take(
-                    &RESERVED_HANDLES,
-                    MAX_DESCENDANT_HANDLES,
-                    platform::descriptor_budget(),
-                );
-                let (descendants, unproven) = discovery_or_incomplete(
-                    self.pid,
-                    self.capture_descendants(reservation.granted),
-                );
-                if unproven {
-                    tracing::warn!(
-                        target: "process.reap",
-                        pid = self.pid,
-                        "some descendants could not be captured; a setsid child may survive"
-                    );
-                }
-                reservation.shrink_to(descendants.len());
-                *stop = Some(StopState {
-                    reservation: (!descendants.is_empty()).then_some(reservation),
-                    descendants,
-                    term_sent: false,
-                    killed_at: None,
-                });
-            }
             let state = stop.as_mut().expect("initialized above");
             let result = self.signal_reporting(signal);
             let delivered = result.as_deref().unwrap_or(&[]);
