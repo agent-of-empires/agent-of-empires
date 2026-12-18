@@ -18,12 +18,12 @@ const CONTROL_CLASS: Record<ControlPlacement, string> = {
 
 // A phone shows the key on its own last line. With a mouse it takes the space left after the label and its tags,
 // laid over that space so it never adds a line, cut to fit, and shows on hover or focus; opacity keeps the copy
-// button reachable by Tab. Where under 30px is left, it reaches back over the line's end to fit the copy button;
-// clicks there still reach the label, except on the button itself.
+// button reachable by Tab. Where less is left than the button and its gap (1.875rem: min-w-6 and gap-1.5), it reaches
+// back over the line's end to fit them; clicks there still reach the label, except on the button itself.
 const KEY_SLOT =
   "order-2 basis-full sm:pointer-fine:order-none sm:pointer-fine:ml-1 sm:pointer-fine:relative sm:pointer-fine:basis-0 sm:pointer-fine:flex-1 sm:pointer-fine:self-stretch sm:pointer-fine:min-w-0";
 const KEY_OVER =
-  "sm:pointer-fine:absolute sm:pointer-fine:inset-y-0 sm:pointer-fine:right-0 sm:pointer-fine:w-full sm:pointer-fine:min-w-[30px] sm:pointer-fine:pointer-events-none sm:pointer-fine:overflow-x-clip sm:pointer-fine:opacity-0 sm:pointer-fine:group-hover:opacity-100 sm:pointer-fine:group-focus-within:opacity-100";
+  "sm:pointer-fine:absolute sm:pointer-fine:inset-y-0 sm:pointer-fine:right-0 sm:pointer-fine:w-full sm:pointer-fine:min-w-[1.875rem] sm:pointer-fine:pointer-events-none sm:pointer-fine:overflow-x-clip sm:pointer-fine:opacity-0 sm:pointer-fine:group-hover:opacity-100 sm:pointer-fine:group-focus-within:opacity-100";
 
 /** A schema setting: label, tags and lock, its plain line, its copyable key, and the control. */
 export function SettingRow({
