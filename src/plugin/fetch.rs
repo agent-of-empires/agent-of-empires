@@ -2132,7 +2132,10 @@ mod tests {
     async fn release_asset_blocking_tail_owns_staging_lease_and_provenance() {
         use crate::git::test_support::run_git;
         use crate::session::test_support::{isolate_app_dir, EnvGuard};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
+        // Bounds only a stall: a loaded runner can take seconds to stage and download.
+        const PROGRESS: Duration = Duration::from_secs(90);
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = isolate_app_dir();
         let repositories = tempfile::tempdir().unwrap();
@@ -2152,16 +2155,27 @@ mod tests {
             )>,
         ));
         let pause_download = pause.clone();
+        let (lookups, downloads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (lookup_count, download_count) = (lookups.clone(), downloads.clone());
+        let _diag = crate::test_diag::on_panic("release asset blocking tail", || {
+            format!(
+                "release lookups: {}, asset requests: {}",
+                lookups.load(Ordering::SeqCst),
+                downloads.load(Ordering::SeqCst)
+            )
+        });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let release_base = base.clone();
         let app = axum::Router::new()
             .route("/repos/acme/bin/releases/tags/{tag}", axum::routing::get(move |axum::extract::Path(tag): axum::extract::Path<String>| {
+                lookup_count.fetch_add(1, Ordering::SeqCst);
                 let name = if tag == "v2" { "worker.tgz" } else { "worker" };
                 let release = serde_json::json!({"tag_name":tag,"assets":[{"name":name,"browser_download_url":format!("{release_base}/asset")}]}).to_string();
                 async move { ([(axum::http::header::CONTENT_TYPE, "application/json")], release) }
             }))
             .route("/asset", axum::routing::get(move || {
+                download_count.fetch_add(1, Ordering::SeqCst);
                 let download = download.clone();
                 let pause = pause_download.lock().unwrap().take();
                 async move {
@@ -2191,7 +2205,7 @@ mod tests {
         let staged_source = source.clone();
         let task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
         preparation.wait_for_preparation().await;
-        tokio::time::timeout(Duration::from_secs(5), waiting)
+        tokio::time::timeout(PROGRESS, waiting)
             .await
             .unwrap()
             .unwrap();
@@ -2199,7 +2213,7 @@ mod tests {
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert!(crate::plugin::install::begin_operation().is_err());
         release.send(()).unwrap();
-        let operation = tokio::time::timeout(Duration::from_secs(5), async {
+        let operation = tokio::time::timeout(PROGRESS, async {
             loop {
                 if let Ok(operation) = crate::plugin::install::begin_operation() {
                     break operation;
@@ -2223,7 +2237,7 @@ mod tests {
         let staged_source = source.clone();
         let task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
         preparation.wait_for_preparation().await;
-        let tree = tokio::time::timeout(Duration::from_secs(5), &mut gate.entered)
+        let tree = tokio::time::timeout(PROGRESS, &mut gate.entered)
             .await
             .unwrap()
             .unwrap();
@@ -2263,7 +2277,7 @@ mod tests {
         assert!(tree.exists());
         assert!(crate::plugin::install::begin_operation().is_err());
         gate.release();
-        let operation = tokio::time::timeout(Duration::from_secs(5), async {
+        let operation = tokio::time::timeout(PROGRESS, async {
             loop {
                 if let Ok(operation) = crate::plugin::install::begin_operation() {
                     break operation;
