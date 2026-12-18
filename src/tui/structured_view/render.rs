@@ -3865,6 +3865,81 @@ mod tests {
         rows
     }
 
+    /// One user prompt then one completed Edit per step. Every `big_every`th
+    /// edit carries 16 KiB per side, the `cap_diff_text` limit; the rest about
+    /// ten lines.
+    fn bench_edit_rows(edits: usize, big_every: usize) -> Vec<TranscriptRow> {
+        let text = |lines: usize, edit: usize, changed: bool| {
+            (0..lines)
+                .map(|i| {
+                    let tag = if changed && i % 4 == 0 { "new" } else { "old" };
+                    format!("    let v{i} = {tag}_{edit}({i});\n")
+                })
+                .collect::<String>()
+        };
+        let mut rows = Vec::with_capacity(edits * 3);
+        for edit in 0..edits {
+            let id = rows.len();
+            rows.push(bench_row(
+                id,
+                id,
+                TranscriptRowKind::UserPrompt,
+                "please continue".into(),
+            ));
+            let lines = if edit % big_every == 0 {
+                16 * 1024 / 30
+            } else {
+                10
+            };
+            let call_id = format!("tc-{edit}");
+            let mut start = bench_row(id + 1, id + 1, TranscriptRowKind::ToolStart, "Edit".into());
+            start.tool_call_id = Some(call_id.clone());
+            start.tool = Some(crate::acp::state::ToolCall {
+                id: call_id.clone(),
+                name: "Edit".into(),
+                kind: "edit".into(),
+                args_preview: String::new(),
+                prompt: None,
+                started_at: crate::time::Timestamp::now(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                diffs: vec![crate::acp::state::DiffPreview {
+                    path: format!("src/file_{edit}.rs"),
+                    old_text: Some(text(lines, edit, false)),
+                    new_text: Some(text(lines, edit, true)),
+                    created_at: crate::time::Timestamp::now(),
+                }],
+            });
+            let mut done = bench_row(id + 2, id + 1, TranscriptRowKind::ToolComplete, "ok".into());
+            done.tool_call_id = Some(call_id);
+            rows.push(start);
+            rows.push(done);
+        }
+        rows
+    }
+
+    fn time_cache_misses(
+        state: &StructuredViewState,
+        theme: &Theme,
+        frames: usize,
+    ) -> (std::time::Duration, std::time::Duration) {
+        let mut terminal = Terminal::new(TestBackend::new(160, 50)).expect("terminal");
+        let mut times: Vec<_> = (0..frames)
+            .map(|_| {
+                *state.transcript_cache.borrow_mut() = None;
+                let start = std::time::Instant::now();
+                terminal
+                    .draw(|f| {
+                        render(f, f.area(), theme, state, true);
+                    })
+                    .expect("draw");
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        (times[frames / 2], times[frames * 99 / 100])
+    }
+
     /// `cargo test --profile dev-release --lib bench_structured_render -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -3897,20 +3972,14 @@ mod tests {
                 times[FRAMES / 2],
                 times[FRAMES * 99 / 100]
             );
-            let mut miss_times: Vec<_> = (0..FRAMES)
-                .map(|_| {
-                    *state.transcript_cache.borrow_mut() = None;
-                    let start = Instant::now();
-                    draw();
-                    start.elapsed()
-                })
-                .collect();
-            miss_times.sort();
-            println!(
-                "render cache-miss rows={n} p50={:?} p99={:?}",
-                miss_times[FRAMES / 2],
-                miss_times[FRAMES * 99 / 100]
-            );
+            let (p50, p99) = time_cache_misses(&state, &theme, FRAMES);
+            println!("render cache-miss rows={n} p50={p50:?} p99={p99:?}");
+        }
+        for (edits, big_every) in [(200, 10), (100, 1)] {
+            let mut state = test_state();
+            state.transcript.set_rows(bench_edit_rows(edits, big_every));
+            let (p50, p99) = time_cache_misses(&state, &theme, 50);
+            println!("render cache-miss edits={edits} p50={p50:?} p99={p99:?}");
         }
 
         let rows = bench_rows(20_000);
