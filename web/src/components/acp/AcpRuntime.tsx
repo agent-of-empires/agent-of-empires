@@ -20,6 +20,7 @@ import {
 
 import { type PromptSendOutcome, useAcpSession } from "../../hooks/useAcpSession";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
+import { useLatestRef } from "../../hooks/useLatestRef";
 import {
   clearDraft,
   exclusiveRestore,
@@ -227,6 +228,7 @@ export function AcpRuntime({
     showSendFailure,
     dismissLabelledPrompt,
   } = acp;
+  const activityRef = useLatestRef(acp.state.activity);
   const composerFieldRef = useRef<ComposerField | null>(null);
   useEffect(
     () =>
@@ -253,8 +255,9 @@ export function AcpRuntime({
         owner.attachments.current.length === 0
       ) {
         if (outcome.rowId) forgetUnsentPrompt(outcome.rowId, outcome.text, outcome.attachments, outcome.reason);
-        // No labelled row says why, so the strip does.
-        if (outcome.message) showSendFailure(outcome.message);
+        // A landed server row is labelled Not sent with the reason; otherwise no label says why, so the strip does.
+        const labelled = !!outcome.rowId && activityRef.current.some((r) => r.id === outcome.rowId);
+        if (outcome.message && !labelled) showSendFailure(outcome.message);
         field.load(outcome.text);
         if (outcome.attachments?.length) owner.setAttachments(outcome.attachments);
         return outcome;
