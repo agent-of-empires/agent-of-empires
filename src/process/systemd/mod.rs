@@ -448,15 +448,19 @@ fn log_probe_failure(limits: &Limits, failure: &ProbeFailure) {
 
 /// `None` outside Linux, under `cfg(test)`, when disabled, or when the probe
 /// fails. Blocks for up to `PROBE_ATTEMPTS` probes of 5 s each.
+/// Checks test mode on every call, since `test_mode::enable()` may follow the cached probe.
 fn capability() -> Option<&'static Capability> {
     static CAP: OnceLock<Option<Capability>> = OnceLock::new();
+    if crate::test_mode::on() {
+        return None;
+    }
     CAP.get_or_init(probe_capability).as_ref()
 }
 
 /// Retries a timed-out probe (a busy user manager) a few times, so one slow
 /// start does not disable scopes for the whole process.
 fn probe_capability() -> Option<Capability> {
-    if crate::test_mode::on() || !cfg!(target_os = "linux") {
+    if !cfg!(target_os = "linux") {
         return None;
     }
     if !settings().enabled {
