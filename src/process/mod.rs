@@ -1699,7 +1699,12 @@ struct StopState {
     descendants: Vec<Descendant>,
     reservation: Option<HandleReservation<'static>>,
     term_sent: bool,
+    killed_at: Option<Instant>,
 }
+
+/// How long a captured descendant may outlive SIGKILL before teardown gives up on it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const DESCENDANT_KILL_GRACE: Duration = Duration::from_secs(5);
 
 /// Upper bound on handles kept for escaped descendants.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1966,7 +1971,19 @@ impl RunnerProcessGuard {
                 .iter()
                 .any(|descendant| !descendant.handle.physically_exited().unwrap_or(false));
             if up {
-                return Ok(true);
+                if state
+                    .killed_at
+                    .is_none_or(|at| at.elapsed() < DESCENDANT_KILL_GRACE)
+                {
+                    return Ok(true);
+                }
+                let pids: Vec<u32> = state.descendants.iter().map(|d| d.pid).collect();
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = self.pid,
+                    descendants = ?pids,
+                    "captured descendant outlived SIGKILL"
+                );
             }
             // Keep the `Some` so a retry does not rescan.
             state.descendants.clear();
@@ -2002,6 +2019,7 @@ impl RunnerProcessGuard {
                     descendants,
                     reservation: Some(reservation),
                     term_sent: false,
+                    killed_at: None,
                 });
             }
             let state = stop.as_mut().expect("initialized above");
@@ -2015,7 +2033,18 @@ impl RunnerProcessGuard {
                 {
                     continue;
                 }
-                let _ = descendant.handle.signal_owned(signal, deadline);
+                if let Err(error) = descendant.handle.signal_owned(signal, deadline) {
+                    tracing::warn!(
+                        target: "process.reap",
+                        pid = descendant.pid,
+                        signal,
+                        %error,
+                        "could not signal captured descendant"
+                    );
+                }
+            }
+            if signal == libc::SIGKILL && state.killed_at.is_none() {
+                state.killed_at = Some(Instant::now());
             }
             if signal == libc::SIGTERM {
                 state.term_sent = true;
