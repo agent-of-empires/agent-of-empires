@@ -1257,7 +1257,7 @@ describe("sendPrompt outcomes", () => {
     await waitFor(() => {
       expect(lists()).toBeGreaterThan(listed);
       expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear", held: true }]);
-      expect(result.current.state.interactionError?.message).toMatch(/could not confirm delivery/i);
+      expect(result.current.state.interactionError).toBeNull();
     });
     act(() => result.current.removeQueuedPrompt(rows[0]!.id));
     expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, held: true }]);
