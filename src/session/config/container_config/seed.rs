@@ -1071,6 +1071,10 @@ fn seed_directory(
     let result = copy
         .entries(&source, Path::new(""), &stage, entries, discovery_links)
         .and_then(|()| stage.sync())
+        // The stage's files and directories were each pushed to the drive as
+        // they were written; one barrier orders them all ahead of the rename
+        // that publishes the tree, instead of a full flush per file (#7327).
+        .and_then(|()| stage.barrier())
         .and_then(|()| copy.guard.validate())
         .and_then(|()| {
             if private.anchor.child(&stage_name)?.identity()? != stage.identity()? {
@@ -1132,13 +1136,7 @@ impl ResourceCopy<'_> {
                 Ok(Some(mut file)) => {
                     if self.guard.record_file(&canonical, &file)? {
                         let permissions = file.metadata()?.permissions();
-                        destination.publish_file(
-                            Path::new(&name),
-                            &mut file,
-                            permissions,
-                            false,
-                            None,
-                        )?;
+                        destination.stage_file(Path::new(&name), &mut file, permissions)?;
                     }
                     continue;
                 }
@@ -1211,7 +1209,7 @@ impl ResourceCopy<'_> {
         if let Some(mut file) = open_canonical_file(canonical, self.guard.access)? {
             if self.guard.record_file(canonical, &file)? {
                 let permissions = file.metadata()?.permissions();
-                destination.publish_file(leaf, &mut file, permissions, false, None)?;
+                destination.stage_file(leaf, &mut file, permissions)?;
             }
         } else if !self
             .guard
@@ -2460,6 +2458,69 @@ mod tests {
         fs::remove_dir(version.join(".in_use")).unwrap();
         fs::write(source.join("plugins/.last_inuse_sweep"), b"swept").unwrap();
         copy.guard.validate().unwrap();
+    }
+
+    /// A resource tree is staged and published as a whole, so its files are
+    /// not each flushed to the media: one barrier covers the tree (#7327).
+    #[test]
+    fn resource_tree_copy_flushes_once_and_keeps_content_and_modes() {
+        use crate::session::anchored_fs::{BARRIERS, FILE_FLUSHES};
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        let active = temporary.path().join("active");
+        let tree = source.join("plugins/marketplaces/official");
+        fs::create_dir_all(tree.join("nested")).unwrap();
+        fs::create_dir_all(&active).unwrap();
+        let files: Vec<(PathBuf, String, u32)> = (0..24)
+            .map(|index| {
+                let relative = if index % 2 == 0 {
+                    PathBuf::from(format!("file-{index}.json"))
+                } else {
+                    PathBuf::from(format!("nested/file-{index}.md"))
+                };
+                let mode = if index % 3 == 0 { 0o755 } else { 0o640 };
+                (relative, format!("content {index}"), mode)
+            })
+            .collect();
+        for (relative, content, mode) in &files {
+            let path = tree.join(relative);
+            fs::write(&path, content).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        let mount = AGENT_CONFIG_MOUNTS
+            .iter()
+            .find(|mount| mount.tool_name == "claude")
+            .unwrap();
+        let boundary = NativeStateBoundary::for_fixture(&source, &active, mount).unwrap();
+        FILE_FLUSHES.set(0);
+        BARRIERS.set(0);
+        seed_directory(
+            &source.join("plugins"),
+            &AnchoredDir::open(&active).unwrap(),
+            Path::new("plugins"),
+            &boundary,
+            true,
+            ReadAccess::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            FILE_FLUSHES.get(),
+            0,
+            "no copied file is flushed on its own"
+        );
+        assert_eq!(BARRIERS.get(), 1, "one barrier covers the copied tree");
+        let copied = active.join("plugins/marketplaces/official");
+        for (relative, content, mode) in &files {
+            let path = copied.join(relative);
+            assert_eq!(fs::read_to_string(&path).unwrap(), *content);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                *mode,
+                "{} keeps its mode",
+                relative.display()
+            );
+        }
     }
 
     #[test]

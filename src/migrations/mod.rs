@@ -9,7 +9,7 @@ pub mod progress;
 pub(crate) mod recovery;
 mod sessions_file;
 pub(crate) mod setting_notices;
-mod store_fs;
+pub(crate) mod store_fs;
 #[cfg(test)]
 mod test_cases;
 mod v001_xdg_linux;
