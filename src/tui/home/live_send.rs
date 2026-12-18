@@ -1908,9 +1908,7 @@ impl LiveCaptureWorker {
                     #[cfg(not(unix))]
                     let from_grid = false;
                     #[cfg(unix)]
-                    let (capture, cursor_now) = if let Some(capture) =
-                        capture_override.or(cached_capture)
-                    {
+                    let (capture, cursor_now) = if let Some(capture) = capture_override {
                         capture
                     } else if vt_enabled {
                         if vt_authorized
@@ -2013,15 +2011,26 @@ impl LiveCaptureWorker {
                                     }
                                 }
                             }
-                            // No grid for pane 0, so every pane comes from the
-                            // fork instead.
-                            None if composite => {
-                                capture_composited(name, lines, forward_empty, &command_deadline)
-                            }
-                            None => {
-                                capture_via_tmux(&target, lines, forward_empty, &command_deadline)
-                            }
+                            None => cached_capture.unwrap_or_else(|| {
+                                if composite {
+                                    capture_composited(
+                                        name,
+                                        lines,
+                                        forward_empty,
+                                        &command_deadline,
+                                    )
+                                } else {
+                                    capture_via_tmux(
+                                        &target,
+                                        lines,
+                                        forward_empty,
+                                        &command_deadline,
+                                    )
+                                }
+                            }),
                         }
+                    } else if let Some(capture) = cached_capture {
+                        capture
                     } else if composite {
                         capture_composited(name, lines, forward_empty, &command_deadline)
                     } else {

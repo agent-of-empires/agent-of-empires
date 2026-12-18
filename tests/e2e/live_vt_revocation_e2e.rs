@@ -37,6 +37,63 @@ fn arm_result(gate: &std::path::Path, attempt: u64) -> Result<String, String> {
 
 #[test]
 #[parallel]
+fn fullscreen_preview_arms_vt_after_publishing_a_cached_capture() {
+    require_tmux!();
+    if !tmux_supports_pipe_output() {
+        eprintln!("Skipping test: tmux 3.4+ required for an output-capable pipe");
+        return;
+    }
+
+    let mut h = TuiTestHarness::new_in_tmp("fullscreen_cached_preview");
+    h.stop_daemon_on_drop();
+    h.append_config("[tmux]\nvt_live = false\nclipboard = \"disabled\"");
+    let bin = h.install_path_command("fake-agent");
+    std::fs::write(
+        bin.join("fake-agent"),
+        "#!/bin/sh\nprintf '\\033[?1049hFULLSCREEN_READY\\n'\nIFS= read -r line\nprintf 'CACHE_READY\\n'\nexec cat\n",
+    )
+    .unwrap();
+    let project = h.project_path();
+    let id = h.add_session(&[project.to_str().unwrap(), "-t", "Fullscreen"]);
+    let session = agent_of_empires::tmux::Session::generate_name(&id, "Fullscreen");
+    let target = format!("={session}:^.0");
+    h.run_cli_ok(&["session", "start", &id]);
+    let pane = wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
+        if tmux_field(&h, &target, "#{alternate_on}")? != "1" {
+            return Err("agent has not entered the alternate screen".into());
+        }
+        tmux_field(&h, &target, "#{pane_id}")
+    });
+
+    h.spawn_tui();
+    h.wait_for_runtime_ready();
+    h.wait_for("FULLSCREEN_READY");
+    let sent = h
+        .tmux()
+        .args(["send-keys", "-t", &pane, "Enter"])
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "{:?}", sent.stderr);
+    h.wait_for("CACHE_READY");
+    assert_eq!(tmux_field(&h, &pane, "#{pane_pipe}").unwrap(), "0");
+
+    h.append_config("[tmux]\nvt_live = true");
+    wait_until(Duration::from_secs(12), Duration::from_millis(25), || {
+        if tmux_field(&h, &pane, "#{pane_pipe}")? != "1" {
+            return Err("VT did not arm on the cached fullscreen pane".into());
+        }
+        let owner = tmux_field(&h, &target, "#{@aoe_vt_owner}")?;
+        if owner.is_empty() {
+            return Err("the fullscreen VT pipe has no recorded owner".into());
+        }
+        Ok(())
+    });
+    assert_eq!(tmux_field(&h, &target, "#{pane_id}").unwrap(), pane);
+    assert_eq!(tmux_field(&h, &pane, "#{alternate_on}").unwrap(), "1");
+}
+
+#[test]
+#[parallel]
 fn stale_pending_vt_arm_is_fenced_after_disconnect() {
     require_tmux!();
     if !tmux_supports_pipe_output() {
