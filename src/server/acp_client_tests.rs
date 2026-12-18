@@ -2,8 +2,6 @@
 
 use std::time::Duration;
 
-use reqwest::StatusCode;
-
 use super::api::acp_replay;
 use super::{test_support, AppState};
 use crate::acp::client::passphrase_session::PassphraseSessionCache;
