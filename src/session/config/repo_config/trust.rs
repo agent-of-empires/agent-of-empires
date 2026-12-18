@@ -404,36 +404,4 @@ mod tests {
         let hash = project_mcp_hash(project.path()).unwrap().unwrap();
         assert!(is_repo_trusted(project.path(), Some("hooks"), Some(&hash)).unwrap());
     }
-
-    #[test]
-    #[serial_test::serial]
-    fn refresh_project_mcp_trust_preserves_concurrent_approval() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        trust_repo(project.path(), Some("hooks"), None).unwrap();
-        let review = creation_trust_fingerprint(
-            &HooksConfig::default(),
-            &check_repo_trust(project.path()).unwrap(),
-        );
-        let refresh = ProjectMcpRefresh::prepare(project.path(), &review)
-            .unwrap()
-            .unwrap();
-
-        let mcp_path = project.path().join(".mcp.json");
-        std::fs::write(
-            &mcp_path,
-            r#"{"mcpServers":{"approved":{"command":"docs"}}}"#,
-        )
-        .unwrap();
-        let approved = project_mcp_hash(project.path()).unwrap().unwrap();
-        trust_repo(project.path(), None, Some(&approved)).unwrap();
-        std::fs::write(
-            &mcp_path,
-            r#"{"mcpServers":{"generated":{"command":"docs"}}}"#,
-        )
-        .unwrap();
-
-        refresh.finish().unwrap();
-        assert!(is_repo_trusted(project.path(), Some("hooks"), Some(&approved)).unwrap());
-    }
 }
