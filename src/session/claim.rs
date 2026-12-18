@@ -172,7 +172,7 @@ pub(crate) fn recover_failed_undo(
         std::path::Path::new(original),
     ) {
         UndoRecovery::Unchanged(
-            "the holding directory exists but is not confirmed as the session's registered worktree",
+            "the holding directory is not confirmed as the session's registered worktree",
         )
     } else {
         let repointed = std::cell::Cell::new(false);
