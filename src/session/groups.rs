@@ -16,8 +16,9 @@ pub const ARCHIVED_SECTION_NAME: &str = "Archived";
 pub const TRASH_SECTION_PATH: &str = "__aoe_trash_section__";
 pub const TRASH_SECTION_NAME: &str = "Trash";
 
-/// Synthetic group path for the Hidden section, above Archived and Trash.
-pub const HIDDEN_SECTION_PATH: &str = "__aoe_hidden_section__";
+/// Synthetic group path for the Hidden section, above Archived and Trash. Group paths refuse
+/// control characters, so no stored group can have it.
+pub const HIDDEN_SECTION_PATH: &str = "\u{1}hidden";
 pub const HIDDEN_SECTION_NAME: &str = "Hidden";
 
 /// Synthetic group identity for the scratch bucket in project mode.
@@ -840,7 +841,7 @@ pub fn append_hidden_section(
     collapsed: bool,
     sort: SortOrder,
 ) {
-    let mut roots: Vec<(Option<&str>, &Group)> = trees
+    let roots: Vec<(Option<&str>, &Group)> = trees
         .iter()
         .flat_map(|(profile, tree)| tree.hidden_roots().into_iter().map(move |g| (*profile, g)))
         .collect();
@@ -872,14 +873,17 @@ pub fn append_hidden_section(
             .cloned()
             .collect()
     };
+    let mut roots: Vec<_> = roots
+        .into_iter()
+        .map(|(profile, group)| (profile, group, of_profile(profile)))
+        .collect();
     sort_groups(
         &mut roots,
         sort,
-        |(_, g)| &g.name,
-        |(_, g)| header_time(&g.path, hidden, sort),
+        |(_, g, _)| &g.name,
+        |(_, g, members)| header_time(&g.path, members, sort),
     );
-    for (profile, root) in roots {
-        let members = of_profile(profile);
+    for (profile, root, members) in roots {
         flatten_group(root, &members, &members, items, 1, order, profile);
     }
     let by_group = |i: &Instance| {
@@ -1244,5 +1248,33 @@ mod tests {
         let groups = tree.get_all_groups();
         assert_eq!(hiding_group("work/old/new", &groups), Some("work/old"));
         assert_eq!(hiding_group("work", &groups), None);
+    }
+
+    /// Two profiles can hide a group of the same path; each ranks by its own sessions.
+    #[test]
+    fn hidden_groups_rank_by_their_own_profile() {
+        let mut rows = [inst("older", "work"), inst("newer", "work")];
+        for (row, profile) in rows.iter_mut().zip(["alpha", "beta"]) {
+            row.source_profile = profile.into();
+        }
+        rows[0].created_at = rows[1].created_at - Duration::hours(1);
+        rows[0].last_accessed_at = Some(rows[0].created_at);
+        rows[1].last_accessed_at = Some(rows[1].created_at);
+        let trees = ["alpha", "beta"].map(|profile| {
+            let own = rows.iter().find(|row| row.source_profile == profile);
+            let mut tree = GroupTree::new_with_groups(std::slice::from_ref(own.unwrap()), &[]);
+            tree.set_hidden("work", true);
+            (Some(profile), tree)
+        });
+        let trees = [(trees[0].0, &trees[0].1), (trees[1].0, &trees[1].1)];
+        for sort in [SortOrder::Newest, SortOrder::LastActivity] {
+            let mut items = Vec::new();
+            append_hidden_section(&mut items, &rows, &trees, false, sort);
+            assert_eq!(
+                session_titles(&items, &rows),
+                ["newer", "older"],
+                "{sort:?}"
+            );
+        }
     }
 }

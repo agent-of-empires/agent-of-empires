@@ -508,3 +508,72 @@ fn the_hide_row_sends_what_it_named() {
         }
     }
 }
+
+/// The Hide key sends what the row's menu offers, in both hotkey modes and in the menu.
+#[test]
+#[serial]
+fn the_hide_key_toggles_sessions_and_groups() {
+    use crate::daemon::{NamespaceMutation, SessionMutation};
+    let mut own = instance_in("own", "/tmp/own", "work");
+    own.hide();
+    let rows = [
+        instance_in("plain", "/tmp/plain", "work"),
+        own,
+        instance_in("member", "/tmp/member", "old"),
+    ];
+    for (strict, in_menu, pressed) in [(false, false, 'w'), (true, false, 'W'), (false, true, 'w')]
+    {
+        for (row, group, hidden) in [
+            ("plain", None, true),
+            ("own", None, false),
+            ("work", Some("work"), true),
+            ("old", Some("old"), false),
+        ] {
+            let case = format!("{row} strict={strict} menu={in_menu}");
+            let mut env = seeded_env(test_home(), &rows, true);
+            let view = &mut env.view;
+            view.strict_hotkeys = strict;
+            view.hidden_section_collapsed = false;
+            view.group_trees
+                .get_mut("test")
+                .unwrap()
+                .set_hidden("old", true);
+            view.rebuild_flat_items();
+            let is_row = |item: &Item| match item {
+                Item::Session { id, .. } => view.get_instance(id).unwrap().title == row,
+                Item::Group { path, .. } => path == row,
+                _ => false,
+            };
+            view.cursor = view.flat_items.iter().position(is_row).unwrap();
+            view.update_selected();
+            if in_menu {
+                let target = view.hide_target_at_cursor().unwrap();
+                view.context_menu = Some(
+                    crate::tui::dialogs::ContextMenuDialog::for_group((0, 0)).with_hide(target),
+                );
+            }
+            if group.is_some() {
+                let mut respond = view.session_feed.namespace_driver_for_test();
+                view.handle_key(key(KeyCode::Char(pressed)), None);
+                let Some(NamespaceMutation::HideGroup(body)) = respond(Err("refused".into()))
+                else {
+                    panic!("{case}: no group change");
+                };
+                assert_eq!(
+                    (Some(body.group.path.as_str()), body.hidden),
+                    (group, hidden),
+                    "{case}"
+                );
+            } else {
+                let mut respond = view.session_feed.command_driver_for_test();
+                view.handle_key(key(KeyCode::Char(pressed)), None);
+                let Some((id, SessionMutation::Hidden(body))) = respond(Err("refused".into()))
+                else {
+                    panic!("{case}: no session change");
+                };
+                let title = view.get_instance(&id).unwrap().title.as_str();
+                assert_eq!((title, body.hidden), (row, hidden), "{case}");
+            }
+        }
+    }
+}

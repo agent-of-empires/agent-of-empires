@@ -46,7 +46,7 @@ pub enum ContextMenuAction {
     RestoreAll,
     /// Collapse or expand the section the menu was opened on.
     ToggleSectionCollapse,
-    /// Hide or unhide the session or group, or unhide the group hiding the session.
+    /// Hide or unhide the session or group, or unhide the group hiding the session (`'w'`).
     ToggleHidden,
     /// Restore a trashed session.
     Restore,
@@ -548,6 +548,7 @@ impl ContextMenuDialog {
                         }
                     }
                     'h' | 'H' => Some(ContextMenuAction::ToggleSnooze),
+                    'w' | 'W' => Some(ContextMenuAction::ToggleHidden),
                     'u' | 'U' => Some(ContextMenuAction::ToggleUnread),
                     // `n` opens a new session from whichever new-session entry
                     // the current menu carries: the session/group/project menu

@@ -704,9 +704,9 @@ impl HomeView {
         }))
     }
 
-    /// Queue the change the menu row named; only canonical snapshots update the rows.
-    pub(super) fn submit_hide(&mut self, target: HideTarget) -> anyhow::Result<()> {
-        match target {
+    /// Queue the change `target` names; only canonical snapshots update the rows.
+    pub(super) fn change_hidden(&mut self, target: HideTarget) {
+        let queued = match target {
             HideTarget::Session { id, hidden } => self.session_feed.submit(
                 id,
                 crate::daemon::SessionMutation::Hidden(crate::daemon::UpdateHiddenBody { hidden }),
@@ -715,6 +715,9 @@ impl HomeView {
                 crate::daemon::NamespaceMutation::HideGroup(body),
                 super::NamespaceIntent::Plain,
             ),
+        };
+        if let Err(e) = queued {
+            self.info_dialog = Some(InfoDialog::new("Hide not changed", &e.to_string()));
         }
     }
 

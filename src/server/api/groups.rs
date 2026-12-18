@@ -1251,8 +1251,13 @@ fn apply_canonical_reorder(
             };
             check_row(&rows[anchor], cityhall)?;
             // In place, the move commits only the header and row orders it carries.
+            // No carry enters or leaves the Hidden section, where rows sit apart from their group.
+            let hidden = |path: &str| crate::session::hiding_group(path, groups).is_some();
             if destination.as_ref().is_some_and(|destination| {
                 destination == source_group
+                    || rows[anchor].is_hidden()
+                    || hidden(source_group)
+                    || hidden(destination)
                     || !(destination.is_empty()
                         || groups.iter().any(|group| &group.path == destination)
                         || rows.iter().any(|row| {

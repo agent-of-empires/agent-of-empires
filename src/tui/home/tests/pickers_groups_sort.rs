@@ -2579,6 +2579,78 @@ fn moves_do_not_reach_into_the_hidden_section() {
     assert_eq!(siblings.unwrap(), ["aaa", "bbb"]);
 }
 
+/// A pin in the Hidden section lifts its worktree's rows there, not their siblings above.
+#[test]
+#[serial]
+fn a_hidden_pin_does_not_hold_its_visible_sibling() {
+    use crate::session::config::SortOrder;
+    let sibling = |title: &str, group: &str| {
+        let mut row = instance_in(title, "/tmp/shared", group);
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "feat".into(),
+            main_repo_path: "/tmp/repo".into(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        row
+    };
+    let visible = sibling("a visible", "work");
+    let mut pinned = sibling("pinned", "old");
+    pinned.pin();
+    let rows = [
+        visible.clone(),
+        instance_in("b plain", "/tmp/plain", "work"),
+        pinned,
+    ];
+    let mut env = seeded_env(test_home(), &rows, true);
+    let view = &mut env.view;
+    view.sort_order = SortOrder::Name;
+    view.group_trees
+        .get_mut("test")
+        .unwrap()
+        .set_hidden("old", true);
+    view.rebuild_flat_items();
+    view.select_session_by_id(&visible.id);
+    let mut respond = view.session_feed.namespace_driver_for_test();
+    view.move_row_at_cursor(1).unwrap();
+    assert!(
+        respond(Err("refused".into())).is_some(),
+        "{:?}",
+        flash_text(view)
+    );
+}
+
+/// Needs you holds the Hidden section open, so folding it there must not save a fold that
+/// shows only later.
+#[test]
+#[serial]
+fn the_hidden_section_does_not_fold_under_needs_you() {
+    let mut row = instance_in("waiting", "/tmp/waiting", "work");
+    row.status = crate::session::Status::Waiting;
+    row.hide();
+    let mut env = seeded_env(test_home(), std::slice::from_ref(&row), true);
+    let view = &mut env.view;
+    let saved = || {
+        let config = crate::session::config::load_config().unwrap();
+        config.and_then(|config| config.app_state.hidden_section_collapsed)
+    };
+    view.hidden_section_collapsed = true;
+    view.toggle_hidden_section();
+    assert_eq!(saved(), Some(false), "it opens without the filter");
+
+    view.toggle_needs_you_only();
+    view.toggle_hidden_section();
+    assert_eq!(
+        (view.hidden_section_collapsed, saved()),
+        (false, Some(false))
+    );
+    assert!(
+        view.session_row(&row.id).is_some(),
+        "the section stays open"
+    );
+}
+
 /// Creating a session in a hidden group reveals it, so the folded section has to open.
 #[test]
 #[serial]

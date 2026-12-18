@@ -86,12 +86,15 @@ impl HomeView {
         ) else {
             return Ok(());
         };
+        let hidden = self
+            .get_instance(&id)
+            .is_some_and(|inst| self.in_hidden_section(inst));
         match self.sibling_session(at, delta, &workspace) {
             (Some(neighbour), _) => {
                 let Some(other) = self.get_instance(&neighbour).map(Instance::workspace_id) else {
                     return self.refresh_after_stale_move();
                 };
-                let pinned = self.listed_pinned_workspaces();
+                let pinned = self.listed_pinned_workspaces(hidden);
                 if pinned.contains(&workspace) != pinned.contains(&other) {
                     self.flash_status("Pinned rows stay at the top of their header");
                     return Ok(());
@@ -103,26 +106,22 @@ impl HomeView {
                 Ok(())
             }
             // A session hidden on its own has no group header beside it to be carried into.
-            (None, false)
-                if self.group_by == GroupByMode::Group
-                    && !self
-                        .get_instance(&id)
-                        .is_some_and(|inst| self.in_hidden_section(inst)) =>
-            {
+            (None, false) if self.group_by == GroupByMode::Group && !hidden => {
                 self.carry_session(&id, delta)
             }
             (None, false) => Ok(()),
         }
     }
 
-    /// The workspaces the list lifts: a pin listed anywhere in the view lifts its workspace
-    /// under every header, as `flatten_tree` sorts them from the rows the filters leave.
-    fn listed_pinned_workspaces(&self) -> std::collections::HashSet<String> {
+    /// The workspaces lifted in the Hidden section, or in the list above it: a pin lifts its
+    /// workspace under every header there, as the rows are sorted from what the filters leave.
+    fn listed_pinned_workspaces(&self, hidden: bool) -> std::collections::HashSet<String> {
         crate::session::pinned_workspaces(self.instances.values().filter(|i| {
             self.active_profile
                 .as_ref()
                 .is_none_or(|profile| &i.source_profile == profile)
                 && !self.hidden_by_filter(i)
+                && self.in_hidden_section(i) == hidden
         }))
     }
 
@@ -1554,6 +1553,53 @@ mod tests {
         let row = stored.iter().find(|row| row.id == id).unwrap();
         assert_eq!(row.group_path, "bbb");
         assert!(ordering.is_dir(), "the stored order is untouched");
+    }
+
+    /// A carry built before another Client hid its row, its group or its destination is stale;
+    /// a move in place still commits.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_carry_into_or_out_of_the_hidden_section_is_stale() {
+        for (own, group, destination, expected) in [
+            (true, None, Some("bbb"), "stale"),
+            (false, Some("aaa"), Some("bbb"), "stale"),
+            (false, Some("bbb"), Some("bbb"), "stale"),
+            (true, Some("aaa"), None, "moved"),
+            (false, None, Some("bbb"), "moved"),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let storage = crate::session::Storage::new_unwatched("reorder").unwrap();
+            let mut row = Instance::new("one", "/tmp/one");
+            row.group_path = "aaa".into();
+            if own {
+                row.hide();
+            }
+            storage
+                .update(|stored, groups| {
+                    *stored = vec![row.clone()];
+                    let paths = ["aaa", "bbb"].map(|path| crate::session::Group::new(path, path));
+                    let mut tree = GroupTree::new_with_groups(stored, &paths);
+                    if let Some(group) = group {
+                        tree.set_hidden(group, true);
+                    }
+                    *groups = tree.get_all_groups();
+                    Ok(())
+                })
+                .unwrap();
+            let state = native_state(&["reorder"]).await;
+            let body = serde_json::json!({"target":"session","id":row.id,"profile":"reorder",
+                "source_group":"aaa","destination":destination,"direction":"down",
+                "headers":["aaa","bbb"]});
+            let (status, _, value) =
+                request_with_headers(&state, "POST", "/api/reorder", body).await;
+            let case = format!("own={own} group={group:?} destination={destination:?}");
+            assert!(status.is_success(), "{case}: {status} {value}");
+            assert_eq!(value["status"], expected, "{case}");
+            let stored = storage.load().unwrap();
+            let moved = expected == "moved" && destination.is_some();
+            let group = if moved { "bbb" } else { "aaa" };
+            assert_eq!(stored[0].group_path, group, "{case}");
+        }
     }
 
     /// A Group move conditioned on the sort is stale once the shared sort is another.

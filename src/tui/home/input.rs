@@ -3948,6 +3948,10 @@ impl HomeView {
                     self.info_dialog = Some(InfoDialog::new("Snooze not changed", &e.to_string()));
                 }
             }
+            ActionId::ToggleHidden => match self.hide_target_at_cursor() {
+                Some(target) => self.change_hidden(target),
+                None => self.flash_status("Only sessions and groups can be hidden"),
+            },
             ActionId::ToggleUnread => {
                 if let Err(e) = self.toggle_unread_at_cursor() {
                     self.info_dialog = Some(InfoDialog::new("Unread not changed", &e.to_string()));
@@ -6266,11 +6270,8 @@ impl HomeView {
                 Some(SidebarSection::Hidden) | None => {}
             },
             ContextMenuAction::ToggleHidden => {
-                let Some(target) = menu.and_then(ContextMenuDialog::into_hide_target) else {
-                    return;
-                };
-                if let Err(e) = self.submit_hide(target) {
-                    self.info_dialog = Some(InfoDialog::new("Hide not changed", &e.to_string()));
+                if let Some(target) = menu.and_then(ContextMenuDialog::into_hide_target) {
+                    self.change_hidden(target);
                 }
             }
             ContextMenuAction::Restore => self.restore_selected_from_trash(),

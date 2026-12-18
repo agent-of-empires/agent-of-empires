@@ -8,7 +8,6 @@ use crate::daemon::{
     ApiErrorCode, CreateGroupBody, DaemonClient, DaemonClientError, DeleteGroupBody,
     DeleteGroupMode, GroupLocation, HideGroupBody, RuntimeHealth, RUNTIME_PROTOCOL_VERSION,
 };
-use crate::session::config::resolve_default_profile;
 
 #[derive(Subcommand)]
 pub enum GroupCommands {
@@ -99,7 +98,7 @@ async fn hide_group(profile: &str, args: GroupHideArgs, hidden: bool) -> Result<
     let name = args.name.trim();
     let (client, epoch) = daemon_client().await?;
     let body = HideGroupBody {
-        group: group_location(profile, name),
+        group: group_location(&client, &epoch, profile, name).await?,
         hidden,
     };
     client.hide_group(&body, &epoch).await?;
@@ -118,16 +117,27 @@ pub(super) async fn daemon_client() -> Result<(DaemonClient, String)> {
     Ok((client, info.epoch))
 }
 
-fn group_location(profile: &str, path: &str) -> GroupLocation {
+/// The group `path` names in `profile`, or in the connected Daemon's default profile when
+/// none is given.
+async fn group_location(
+    client: &DaemonClient,
+    epoch: &str,
+    profile: &str,
+    path: &str,
+) -> Result<GroupLocation> {
     let profile = if profile.is_empty() {
-        resolve_default_profile()
+        client
+            .runtime_snapshot(epoch)
+            .await?
+            .contents
+            .default_profile
     } else {
         profile.to_string()
     };
-    GroupLocation {
+    Ok(GroupLocation {
         profile,
         path: path.to_string(),
-    }
+    })
 }
 
 async fn create_group(profile: &str, args: GroupCreateArgs) -> Result<()> {
@@ -141,7 +151,7 @@ async fn create_group(profile: &str, args: GroupCreateArgs) -> Result<()> {
     client
         .create_group(
             &CreateGroupBody {
-                group: group_location(profile, &group_path),
+                group: group_location(&client, &epoch, profile, &group_path).await?,
                 sessions: None,
             },
             &epoch,
@@ -158,7 +168,7 @@ async fn delete_group(profile: &str, args: GroupDeleteArgs) -> Result<()> {
 
     let (client, epoch) = daemon_client().await?;
     let body = DeleteGroupBody {
-        group: group_location(profile, &name),
+        group: group_location(&client, &epoch, profile, &name).await?,
         mode: if force {
             DeleteGroupMode::KeepSessions
         } else {
@@ -240,15 +250,38 @@ async fn move_session(profile: &str, args: GroupMoveArgs) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    #[serial_test::serial]
-    fn empty_profile_resolves_to_the_configured_default() {
-        let home = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(home.path());
-        crate::session::create_profile("configured").unwrap();
-        crate::session::config::update_config(|c| c.default_profile = "configured".into()).unwrap();
+    /// The local config may name another default than the connected Daemon's.
+    #[tokio::test]
+    async fn an_omitted_profile_is_the_connected_daemons_default() {
+        let app = axum::Router::new().route(
+            "/api/runtime/snapshot",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "cursor": {"epoch": "e", "revision": 1},
+                    "health": {"state": "healthy"},
+                    "capabilities": {"mutations": true, "native_interaction": true},
+                    "default_profile": "remote",
+                    "sessions": [],
+                    "profiles": [],
+                    "workspace_ordering": [],
+                    "global_projects": [],
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = DaemonClient::new(&format!("http://{address}"), None).unwrap();
 
-        assert_eq!(group_location("", "team").profile, "configured");
-        assert_eq!(group_location("work", "team").profile, "work");
+        for (given, expected) in [("", "remote"), ("work", "work")] {
+            let group = group_location(&client, "e", given, "team").await.unwrap();
+            assert_eq!(
+                (group.profile.as_str(), group.path.as_str()),
+                (expected, "team")
+            );
+        }
+        let replaced = group_location(&client, "checked earlier", "", "team").await;
+        assert!(replaced.is_err(), "another Daemon's default is not used");
+        server.abort();
     }
 }

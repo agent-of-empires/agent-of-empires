@@ -14960,7 +14960,8 @@ async fn stop_session_if_highest_seq_and_initiator() {
     );
 }
 
-/// Hiding a session or its group is stored and published, and a missing target is refused.
+/// Hiding a session or its group is stored and published, and a missing target is refused. The
+/// group here exists only as a parent, under a name that looks like one of AoE's own.
 #[tokio::test]
 #[serial_test::serial]
 async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result<()> {
@@ -14968,7 +14969,8 @@ async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result
     let _guard = crate::session::test_support::isolate_app_dir();
     let mut row = Instance::new("hide", "/tmp/hide");
     row.source_profile = "receipt".into();
-    row.group_path = "work".into();
+    let parent = "__aoe_hidden_section__";
+    row.group_path = format!("{parent}/child");
     let id = row.id.clone();
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
     let storage = Storage::new("receipt", state.file_watch.clone())?;
@@ -14992,7 +14994,7 @@ async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result
         let response = if by_group {
             let group = GroupLocation {
                 profile: "receipt".into(),
-                path: if found { "work" } else { "missing" }.into(),
+                path: if found { parent } else { "missing" }.into(),
             };
             let body = Ok(Json(HideGroupBody { group, hidden }));
             crate::server::api::hide_group(State(state.clone()), body).await
@@ -15015,7 +15017,7 @@ async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result
         let snapshot = state.runtime.snapshot(&state).await?;
         let session = &snapshot.value.contents.sessions[0];
         let published = (session.hidden, session.hidden_group.as_deref());
-        let group = (hidden && by_group).then_some("work");
+        let group = (hidden && by_group).then_some(parent);
         assert_eq!(published, (hidden, group), "{case}");
     }
     Ok(())
