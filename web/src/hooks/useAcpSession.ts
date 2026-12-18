@@ -1021,6 +1021,7 @@ export function useAcpSession(
       const outcome = await sendPrompt(prompt.text, attachments.length > 0 ? attachments : undefined);
       // The Rejected entry stays to retry or copy from, so the row stays as a hidden Not sent carrier and the strip says why.
       if (outcome.kind !== "unsent" || !sessionId) return;
+      const message = outcome.message ?? outcome.reason;
       if (outcome.rowId)
         dispatchQueueAction(sessionId, {
           kind: "unsent_prompt_restored",
@@ -1028,8 +1029,9 @@ export function useAcpSession(
           text: outcome.text,
           attachments: attachmentPreviews(outcome.attachments),
           reason: outcome.reason,
+          message,
         });
-      dispatchQueueAction(sessionId, { kind: "error", message: outcome.message ?? outcome.reason });
+      else dispatchQueueAction(sessionId, { kind: "error", message });
     },
     [sendPrompt, sessionId],
   );
