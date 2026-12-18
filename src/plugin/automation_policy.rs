@@ -528,7 +528,14 @@ mod tests {
             (&only("review", Interactive), None, "claude", Interactive),
             // Unreviewed and interactive-only: still fails closed.
             (&only("review", Interactive), None, "acme-agent", Unattended),
-            // An initial mode replaces the riskiest fallback, after the same floors.
+            // An initial mode replaces the riskiest fallback, after the same floors, and lets an
+            // unreviewed agent that declares only interactive modes run interactively.
+            (
+                &only("review", Interactive),
+                Some("review"),
+                "acme-agent",
+                Interactive,
+            ),
             (&two, Some("review"), "claude", Interactive),
             (&two, Some("yolo"), "claude", Unattended),
             (&two, None, "claude", Unattended),
