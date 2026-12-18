@@ -1242,7 +1242,7 @@ export function useAcpSession(
         const result = await dispatchPromptNow(prompt.id, prompt.text, prompt.attachments, prompt.id);
         // The daemon keeps the row until it accepts the send.
         if (result.kind === "unconfirmed") {
-          dispatch({ kind: "rollback_optimistic_prompt", id: prompt.id });
+          dispatchQueueAction(sid, { kind: "rollback_optimistic_prompt", id: prompt.id });
         } else if (result.kind === "queued") {
           showServerQueued(sid, result.queuedId, prompt.text, prompt.attachments, result.submissionId);
         } else if (
