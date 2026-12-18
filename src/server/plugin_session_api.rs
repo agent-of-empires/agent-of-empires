@@ -611,6 +611,7 @@ async fn admit_and_create(
         fork_workspace: None,
         session_id: None,
         progress: None,
+        requested: None,
         cli: None,
     };
 

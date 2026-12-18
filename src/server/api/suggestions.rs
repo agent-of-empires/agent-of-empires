@@ -1009,11 +1009,12 @@ pub async fn start_suggestions(
             format!("items must hold 1 to {MAX_START_BATCH} suggestions"),
         );
     }
+    let requested = std::time::Instant::now();
     let results = start_in_order(body.items, |StartBatchItem { provider_id, id }| {
-        let state = state.clone();
+        let (state, requested) = (state.clone(), requested);
         async move {
-            let response = start_suggestion(
-                State(state),
+            let response = start_suggestion_with(
+                &state,
                 Ok(Json(StartBody {
                     expected_profile: None,
                     provider_id: provider_id.clone(),
@@ -1022,6 +1023,8 @@ pub async fn start_suggestions(
                     approve_hooks: false,
                     review_fingerprint: None,
                 })),
+                None,
+                Some(requested),
             )
             .await;
             let (status, answer) = response_json(response).await;
@@ -1041,16 +1044,18 @@ pub async fn start_suggestion(
     State(state): State<Arc<AppState>>,
     body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
-    start_suggestion_with(&state, body, None).await
+    start_suggestion_with(&state, body, None, None).await
 }
 
 /// `POST /api/suggestions/start`. `auto` is set when auto start asked for the
 /// Session, carrying the kind and the Project path the sweep admitted it under,
 /// which is recorded against the Session so the kind's limit keeps counting it.
+/// `requested` is the batch's request time, so its creates share one base fetch.
 pub(super) async fn start_suggestion_with(
     state: &Arc<AppState>,
     body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
     auto: Option<crate::plugin::suggestions::AutoOrigin>,
+    requested: Option<std::time::Instant>,
 ) -> axum::response::Response {
     if state.read_only {
         return super::read_only_response();
@@ -1201,6 +1206,7 @@ pub(super) async fn start_suggestion_with(
             level_elevated: true,
             level_check: None,
             sandbox_omitted: false,
+            requested,
         },
     )
     .await;

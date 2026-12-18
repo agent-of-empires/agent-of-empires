@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use regex::Regex;
 
@@ -44,14 +44,20 @@ enum FetchOutcome {
     TimedOut,
 }
 
-/// How long a successful fetch is reused by later creates for the same repo and branch.
-const FETCH_REUSE: Duration = Duration::from_secs(15);
-
 type FetchKey = (PathBuf, String, String);
 
+/// One slot per key; each variant carries when its fetch started.
 enum FetchSlot {
-    InFlight(Arc<FetchFlight>),
+    InFlight(Instant, Arc<FetchFlight>),
     Done(Instant, FetchOutcome),
+}
+
+impl FetchSlot {
+    fn started(&self) -> Instant {
+        match self {
+            FetchSlot::InFlight(started, _) | FetchSlot::Done(started, _) => *started,
+        }
+    }
 }
 
 struct FetchFlight {
@@ -69,6 +75,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct FlightLeader<'a> {
     slots: &'a Mutex<HashMap<FetchKey, FetchSlot>>,
     key: FetchKey,
+    started: Instant,
     flight: Arc<FetchFlight>,
     outcome: Option<FetchOutcome>,
 }
@@ -82,17 +89,22 @@ impl Drop for FlightLeader<'_> {
         let mut slots = lock(self.slots);
         match outcome {
             FetchOutcome::Ok => {
-                slots.retain(|_, slot| match slot {
-                    FetchSlot::Done(at, _) => at.elapsed() < FETCH_REUSE,
-                    FetchSlot::InFlight(_) => true,
-                });
-                slots.insert(
-                    self.key.clone(),
-                    FetchSlot::Done(Instant::now(), outcome.clone()),
-                );
+                if slots
+                    .get(&self.key)
+                    .is_none_or(|slot| slot.started() <= self.started)
+                {
+                    slots.insert(
+                        self.key.clone(),
+                        FetchSlot::Done(self.started, outcome.clone()),
+                    );
+                }
             }
             _ => {
-                slots.remove(&self.key);
+                if matches!(slots.get(&self.key),
+                    Some(FetchSlot::InFlight(_, flight)) if Arc::ptr_eq(flight, &self.flight))
+                {
+                    slots.remove(&self.key);
+                }
             }
         }
         drop(slots);
@@ -101,17 +113,19 @@ impl Drop for FlightLeader<'_> {
     }
 }
 
-/// Runs `fetch` once per key across concurrent callers; later callers take its outcome
-/// while it is in flight, and a successful one for [`FETCH_REUSE`] after it finished.
+/// Runs `fetch` once per key across concurrent callers. A caller takes the outcome of
+/// a fetch in flight, or a successful finished one, only if it started at or after
+/// `requested`; otherwise it runs its own.
 fn single_flight_fetch(
     slots: &Mutex<HashMap<FetchKey, FetchSlot>>,
     key: FetchKey,
+    requested: Instant,
     fetch: impl FnOnce() -> FetchOutcome,
 ) -> FetchOutcome {
     let mut guard = lock(slots);
     match guard.get(&key) {
-        Some(FetchSlot::Done(at, outcome)) if at.elapsed() < FETCH_REUSE => return outcome.clone(),
-        Some(FetchSlot::InFlight(flight)) => {
+        Some(FetchSlot::Done(started, outcome)) if *started >= requested => return outcome.clone(),
+        Some(FetchSlot::InFlight(started, flight)) if *started >= requested => {
             let flight = Arc::clone(flight);
             drop(guard);
             let mut outcome = lock(&flight.outcome);
@@ -129,11 +143,16 @@ fn single_flight_fetch(
         outcome: Mutex::new(None),
         ready: Condvar::new(),
     });
-    guard.insert(key.clone(), FetchSlot::InFlight(Arc::clone(&flight)));
+    let started = Instant::now();
+    guard.insert(
+        key.clone(),
+        FetchSlot::InFlight(started, Arc::clone(&flight)),
+    );
     drop(guard);
     let mut leader = FlightLeader {
         slots,
         key,
+        started,
         flight,
         outcome: None,
     };
@@ -195,7 +214,13 @@ impl GitWorktree {
 
     /// Fetches `branch` and records a non-`Ok` outcome as a warning. A repo
     /// without `remote` has nothing to fetch, so that is not a warning.
-    fn fetch_with_warning(&self, warnings: &mut Vec<String>, remote: &str, branch: &str) {
+    fn fetch_with_warning(
+        &self,
+        warnings: &mut Vec<String>,
+        remote: &str,
+        branch: &str,
+        requested: Instant,
+    ) {
         let has_remote = open_repo_at(&self.repo_path).map_or(true, |repo| {
             !matches!(repo.find_remote(remote), Err(e) if e.code() == git2::ErrorCode::NotFound)
         });
@@ -207,9 +232,12 @@ impl GitWorktree {
         let repo =
             std::fs::canonicalize(&self.repo_path).unwrap_or_else(|_| self.repo_path.clone());
         let key = (repo, remote.to_string(), branch.to_string());
-        let outcome = single_flight_fetch(FETCHES.get_or_init(Default::default), key, || {
-            self.fetch_branch(remote, branch)
-        });
+        let outcome = single_flight_fetch(
+            FETCHES.get_or_init(Default::default),
+            key,
+            requested,
+            || self.fetch_branch(remote, branch),
+        );
         let detail = match outcome {
             FetchOutcome::Ok => return,
             FetchOutcome::Failed(msg) | FetchOutcome::Skipped(msg) => msg,
@@ -240,9 +268,12 @@ impl GitWorktree {
             create_branch,
             base_branch,
             &mut super::WorktreeCreation::default(),
+            None,
         )
     }
 
+    /// `requested` is when the caller asked for the create; a fetch that started
+    /// before it is never reused. `None` means when the fetch step starts.
     pub(crate) fn create_worktree_tracked(
         &self,
         branch: &str,
@@ -250,6 +281,7 @@ impl GitWorktree {
         create_branch: bool,
         base_branch: Option<&str>,
         created: &mut super::WorktreeCreation,
+        requested: Option<Instant>,
     ) -> Result<Vec<String>> {
         *created = super::WorktreeCreation::default();
         let total_start = Instant::now();
@@ -269,15 +301,16 @@ impl GitWorktree {
         tracing::info!(target: "git.worktree", "worktree create: prune done in {:?}", t.elapsed());
 
         let t = Instant::now();
+        let requested = requested.unwrap_or(t);
         if create_branch {
-            let base = self.fetch_base(&mut warnings, base_branch);
+            let base = self.fetch_base(&mut warnings, base_branch, requested);
             tracing::info!(target: "git.worktree", "worktree create: fetch step done in {:?}", t.elapsed());
             let t = Instant::now();
             self.create_branch_from_base(branch, base)?;
             created.branch_created = true;
             tracing::info!(target: "git.worktree", "worktree create: branch resolve done in {:?}", t.elapsed());
         } else {
-            self.fetch_with_warning(&mut warnings, FETCH_REMOTE, branch);
+            self.fetch_with_warning(&mut warnings, FETCH_REMOTE, branch, requested);
             tracing::info!(target: "git.worktree", "worktree create: fetch step done in {:?}", t.elapsed());
             let t = Instant::now();
             self.ensure_branch_exists(branch)?;
@@ -329,6 +362,7 @@ impl GitWorktree {
         &self,
         warnings: &mut Vec<String>,
         base_branch: Option<&str>,
+        requested: Instant,
     ) -> (String, Option<String>, bool) {
         let (base, remote, explicit) = match base_branch.map(str::trim) {
             Some(base) if !base.is_empty() => {
@@ -344,7 +378,8 @@ impl GitWorktree {
                 (info.name, info.remote, false)
             }
         };
-        self.fetch_with_warning(warnings, remote.as_deref().unwrap_or(FETCH_REMOTE), &base);
+        let remote_name = remote.as_deref().unwrap_or(FETCH_REMOTE);
+        self.fetch_with_warning(warnings, remote_name, &base, requested);
         (base, remote, explicit)
     }
 
@@ -577,43 +612,45 @@ pub(super) mod tests {
     use crate::git::test_support::{commit, init_repo, run_git};
     use git2::{BranchType, Oid, Repository};
     use std::path::PathBuf;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     #[test]
-    fn concurrent_fetches_share_one_run_and_only_a_success_is_reused() {
+    fn a_fetch_is_shared_only_with_creates_requested_before_it_started() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let slots = Mutex::new(HashMap::new());
         let runs = AtomicUsize::new(0);
-        let key = |branch: &str| {
+        let key = || {
             (
                 PathBuf::from("/repo"),
                 "origin".to_string(),
-                branch.to_string(),
+                "main".to_string(),
             )
         };
+        let fetch = |outcome: FetchOutcome| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            outcome
+        };
+        let requested = Instant::now();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let (slots, runs) = (&slots, &runs);
+        let (slots, fetch) = (&slots, &fetch);
         std::thread::scope(|scope| {
             let leader = scope.spawn(move || {
-                single_flight_fetch(slots, key("main"), || {
-                    runs.fetch_add(1, Ordering::SeqCst);
+                single_flight_fetch(slots, key(), requested, || {
                     started_tx.send(()).unwrap();
                     release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                    FetchOutcome::Ok
+                    fetch(FetchOutcome::Ok)
                 })
             });
             started_rx.recv().unwrap();
             let follower = scope.spawn(|| {
-                single_flight_fetch(slots, key("main"), || {
-                    runs.fetch_add(1, Ordering::SeqCst);
-                    FetchOutcome::TimedOut
-                })
+                single_flight_fetch(slots, key(), requested, || fetch(FetchOutcome::TimedOut))
             });
-            // map + leader + follower: the follower holds the flight before the leader ends.
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !matches!(lock(slots).get(&key("main")),
-                Some(FetchSlot::InFlight(flight)) if Arc::strong_count(flight) >= 3)
+            // map + leader + follower: the follower holds the flight before the leader ends.
+            while !matches!(lock(slots).get(&key()),
+                Some(FetchSlot::InFlight(_, flight)) if Arc::strong_count(flight) >= 3)
             {
                 assert!(
                     Instant::now() < deadline,
@@ -625,21 +662,28 @@ pub(super) mod tests {
             assert_eq!(leader.join().unwrap(), FetchOutcome::Ok);
             assert_eq!(follower.join().unwrap(), FetchOutcome::Ok);
         });
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-        let reused = single_flight_fetch(slots, key("main"), || {
-            runs.fetch_add(1, Ordering::SeqCst);
-            FetchOutcome::TimedOut
-        });
-        assert_eq!(reused, FetchOutcome::Ok);
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-
-        for _ in 0..2 {
-            let failed = single_flight_fetch(slots, key("dev"), || {
-                runs.fetch_add(1, Ordering::SeqCst);
-                FetchOutcome::TimedOut
-            });
-            assert_eq!(failed, FetchOutcome::TimedOut);
-        }
+        assert_eq!(slots.lock().unwrap().len(), 1);
+        let call = |requested| {
+            single_flight_fetch(slots, key(), requested, || fetch(FetchOutcome::TimedOut))
+        };
+        assert_eq!(
+            call(requested),
+            FetchOutcome::Ok,
+            "requested before the fetch started"
+        );
+        let later = Instant::now()
+            .checked_add(Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(
+            call(later),
+            FetchOutcome::TimedOut,
+            "requested after: runs its own"
+        );
+        assert_eq!(
+            call(later),
+            FetchOutcome::TimedOut,
+            "a failure is not reused"
+        );
         assert_eq!(runs.load(Ordering::SeqCst), 3);
     }
 

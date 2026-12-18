@@ -1634,6 +1634,7 @@ async fn an_auto_start_refuses_a_suggestion_whose_project_moved() {
             criterion: "assigned".into(),
             project_path: "/somewhere/else".into(),
         }),
+        None,
     )
     .await;
     let (status, answer) = super::suggestions::response_json(response).await;
@@ -1691,6 +1692,7 @@ async fn an_auto_start_refuses_an_item_that_now_needs_the_user() {
             criterion: "assigned".into(),
             project_path: project,
         }),
+        None,
     )
     .await;
 
