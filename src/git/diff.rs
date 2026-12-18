@@ -364,6 +364,46 @@ pub fn check_merge_base_status(repo_path: &Path, base_branch: &str) -> Option<St
 /// Per-side size above which a file is not diffed.
 const MAX_DIFF_BYTES: usize = 1024 * 1024;
 
+/// Placeholder diff when either side exceeds the cap, decided from sizes alone
+/// so no oversized content is read. Status comes from which sides exist.
+fn oversized_placeholder(
+    repo: &git2::Repository,
+    workdir: &Path,
+    file_path: &Path,
+    base_branch: &str,
+) -> Result<Option<FileDiff>> {
+    let new_size = std::fs::metadata(workdir.join(file_path))
+        .ok()
+        .map(|m| m.len());
+    let old_size = get_merge_base_tree(repo, base_branch)?
+        .get_path(file_path)
+        .ok()
+        .and_then(|e| repo.odb().ok()?.read_header(e.id()).ok())
+        .map(|(size, _)| size as u64);
+
+    let cap = MAX_DIFF_BYTES as u64;
+    if old_size.max(new_size).unwrap_or(0) <= cap {
+        return Ok(None);
+    }
+    let status = match (old_size, new_size) {
+        (None, _) => FileStatus::Added,
+        (_, None) => FileStatus::Deleted,
+        _ => FileStatus::Modified,
+    };
+    Ok(Some(FileDiff {
+        file: DiffFile {
+            path: file_path.to_path_buf(),
+            old_path: None,
+            status,
+            additions: 0,
+            deletions: 0,
+        },
+        hunks: Vec::new(),
+        is_binary: false,
+        placeholder: Some("File too large to diff".to_string()),
+    }))
+}
+
 /// Full diff for one file, against the merge-base of HEAD and the base.
 pub fn compute_file_diff(
     repo_path: &Path,
@@ -373,6 +413,10 @@ pub fn compute_file_diff(
 ) -> Result<FileDiff> {
     let repo = super::open_repo_at(repo_path)?;
     let workdir = repo.workdir().ok_or(GitError::NotAGitRepo)?.to_path_buf();
+
+    if let Some(diff) = oversized_placeholder(&repo, &workdir, file_path, base_branch)? {
+        return Ok(diff);
+    }
 
     let FileState {
         old_content,
@@ -395,15 +439,6 @@ pub fn compute_file_diff(
             hunks: Vec::new(),
             is_binary: true,
             placeholder: None,
-        });
-    }
-
-    if old_content.len() > MAX_DIFF_BYTES || new_content.len() > MAX_DIFF_BYTES {
-        return Ok(FileDiff {
-            file: file(0, 0),
-            hunks: Vec::new(),
-            is_binary: false,
-            placeholder: Some("File too large to diff".to_string()),
         });
     }
 
