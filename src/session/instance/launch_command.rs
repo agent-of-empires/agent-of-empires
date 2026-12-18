@@ -1889,8 +1889,8 @@ impl Instance {
 
     /// The host launch's declared `launch.env` as `KEY='value' ` assignments.
     /// Keys the frozen `routing` exports are dropped: the snapshot is
-    /// authoritative. Without an execution no snapshot sets the session
-    /// source, so a minted launch id is exported as one.
+    /// authoritative. Without an execution the launch id is minted for
+    /// `{launch_id}` only and is not exported as the session source.
     fn host_declared_launch_env_prefix(
         &self,
         agent: Option<&crate::agents::AgentDef>,
@@ -1901,18 +1901,12 @@ impl Instance {
             || uuid::Uuid::new_v4().to_string(),
             |execution| execution.inputs.launch_id.clone(),
         );
-        let cwd = execution.map_or(Path::new(&self.project_path), |execution| {
-            execution.inputs.cwd.as_path()
-        });
-        let declared = self.render_host_launch_env(agent, &launch_id, cwd)?;
+        let cwd = execution.map_or_else(
+            || crate::session::capture::canonicalize_or_raw(&self.project_path),
+            |execution| execution.inputs.cwd.clone(),
+        );
+        let declared = self.render_host_launch_env(agent, &launch_id, &cwd)?;
         let mut prefix = String::new();
-        if execution.is_none() && !declared.is_empty() {
-            prefix.push_str(&format!(
-                "{}={} ",
-                crate::hooks::SESSION_SOURCE_ENV,
-                shell_escape(&launch_id)
-            ));
-        }
         for (key, value) in &declared {
             if !routing.iter().any(|(routed, _)| routed == key) {
                 prefix.push_str(&format!("{key}={} ", shell_escape(value)));
@@ -3511,12 +3505,16 @@ mod tests {
         let prefix = inst
             .host_declared_launch_env_prefix(Some(&agent), None, &routing)
             .unwrap();
-        let note = shell_escape(&format!("it's {} in {}", inst.id, temp.path().display()));
+        let cwd = crate::session::capture::canonicalize_or_raw(temp.path());
+        let note = shell_escape(&format!("it's {} in {}", inst.id, cwd.display()));
         let rest = prefix
-            .strip_prefix(&format!("{}=", crate::hooks::SESSION_SOURCE_ENV))
+            .strip_prefix(&format!("A_NOTE={note} C_ID="))
             .expect(&prefix);
-        let (id, rest) = rest.split_once(' ').expect(&prefix);
-        assert_eq!(rest, format!("A_NOTE={note} C_ID={id} "));
+        assert!(
+            !prefix.contains(crate::hooks::SESSION_SOURCE_ENV),
+            "{prefix}"
+        );
+        assert!(uuid::Uuid::parse_str(rest.trim_end()).is_ok(), "{prefix}");
     }
 
     #[test]
