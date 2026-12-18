@@ -66,6 +66,25 @@ pub fn remove_hidden_env(session_name: &str, key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Remove `keys` from the environment a running server gives to new panes.
+/// Best-effort: failures are logged, never returned.
+pub(crate) fn unset_global_env(keys: &[&str]) {
+    let args = chain_segments(keys, |_, key| strings(["set-environment", "-g", "-u", key]));
+    let output =
+        crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args(args));
+    let failure = match output {
+        Ok(out) if out.status.success() || crate::tmux::tmux_no_server_running(&out.stderr) => {
+            return
+        }
+        Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        Err(e) => e.to_string(),
+    };
+    tracing::warn!(target: "tmux.command",
+        "could not remove {} from the tmux server environment: {failure}",
+        keys.join(", ")
+    );
+}
+
 /// Join per-entry argv segments with `;` into one tmux invocation.
 fn chain_segments<T>(entries: &[T], segment: impl Fn(usize, &T) -> Vec<String>) -> Vec<String> {
     let mut args = Vec::new();
@@ -299,6 +318,32 @@ mod tests {
 
     fn marked(index: usize, body: &str) -> String {
         format!("{BATCH_MARKER}{index}\n{body}")
+    }
+
+    #[test]
+    fn unset_global_env_removes_every_name_from_a_running_server() {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let keys = [
+            "AOE_TEST_GLOBAL_A_7403",
+            "AOE_TEST_GLOBAL_UNSET_7403",
+            "AOE_TEST_GLOBAL_B_7403",
+        ];
+        let server = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_unset_global");
+        let tmux = |args: &[&str]| {
+            let output = crate::tmux::tmux_command().args(args).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        tmux(&["new-session", "-d", "-s", server.name(), "sleep 60"]);
+        for key in [keys[0], keys[2]] {
+            tmux(&["set-environment", "-g", key, "made-up"]);
+        }
+        unset_global_env(&keys);
+        let left = tmux(&["show-environment", "-g"]);
+        assert!(!left.contains("AOE_TEST_GLOBAL_"), "{left}");
     }
 
     #[test]
