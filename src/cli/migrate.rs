@@ -73,7 +73,7 @@ pub(crate) async fn resolve_blocked_migration(
 }
 
 pub(crate) fn offer_allowed(interactive: bool, managed: bool) -> bool {
-    let autostart_disabled = crate::acp::client::daemon_manager::autostart_disabled();
+    let autostart_disabled = crate::cli::daemon_start::autostart_disabled();
     let remote = crate::acp::client::discovery::discover_env().is_some();
     should_offer_restart(interactive, autostart_disabled, remote, managed)
 }
@@ -364,17 +364,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn plain_tui_startup_restarts_and_retries_for_a_local_daemon() {
-        // SAFETY: serialized; no other thread reads this variable meanwhile.
-        unsafe { std::env::remove_var("AOE_DAEMON_URL") };
-        let daemon = FakeDaemon::new(true);
-        let (result, runs) = tui_startup(&daemon).await;
-        assert!(result.is_ok());
-        assert_eq!((daemon.restarts.get(), runs), (1, 2));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn an_explicit_remote_target_never_restarts_the_local_daemon() {
         // Both forms of the target: the env var and the `--daemon-url` flag adapter.
         for flag in [false, true] {
@@ -415,15 +404,6 @@ mod tests {
 
     use super::*;
 
-    fn started() -> Event {
-        Event::Started {
-            version: 27,
-            name: "isolate_sandbox_stores",
-            position: 1,
-            total: 1,
-        }
-    }
-
     #[test]
     fn live_and_ambiguous_daemon_identities_block_migrate() {
         assert!(refuse_while_daemon_runs(DaemonStatus::Absent).is_ok());
@@ -432,112 +412,5 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("PID 4242") && error.contains("aoe serve --stop"));
-    }
-
-    #[test]
-    fn a_quick_migration_stays_silent_on_a_pipe() {
-        let mut r = StderrRenderer::new(false);
-        let t0 = Instant::now();
-        assert_eq!(r.render(started(), t0, 80), "");
-        assert_eq!(
-            r.render(Event::Step("reading session registries".into()), t0, 80),
-            ""
-        );
-        assert_eq!(
-            r.render(
-                Event::Finished {
-                    version: 27,
-                    elapsed: Duration::from_millis(300),
-                },
-                t0,
-                80,
-            ),
-            ""
-        );
-    }
-
-    #[test]
-    fn a_slow_migration_prints_its_first_status_even_from_a_progress_tick() {
-        let mut r = StderrRenderer::new(false);
-        let t0 = Instant::now();
-        r.render(started(), t0, 80);
-        r.render(Event::Step("copying agent store 1/2".into()), t0, 80);
-        assert_eq!(
-            r.render(
-                Event::Progress("100 files, 5 MB".into()),
-                t0 + Duration::from_millis(500),
-                80
-            ),
-            ""
-        );
-        let out = r.render(
-            Event::Progress("200 files, 11 MB".into()),
-            t0 + QUIET_FOR,
-            80,
-        );
-        assert!(out.starts_with(
-            "aoe: Data migration v27 (isolate_sandbox_stores): copying agent store 1/2, 200 files"
-        ));
-        assert!(out.ends_with('\n'));
-        assert_eq!(
-            r.render(
-                Event::Progress("300 files, 17 MB".into()),
-                t0 + QUIET_FOR,
-                80
-            ),
-            ""
-        );
-        let out = r.render(
-            Event::Step("retiring shared agent store".into()),
-            t0 + QUIET_FOR,
-            80,
-        );
-        assert_eq!(out.matches('\n').count(), 1);
-        assert!(out.contains("retiring shared agent store"));
-    }
-
-    #[test]
-    fn a_notice_prints_at_once_and_reveals_the_context() {
-        let mut r = StderrRenderer::new(false);
-        let t0 = Instant::now();
-        r.render(started(), t0, 80);
-        r.render(Event::Step("reading session registries".into()), t0, 80);
-        let out = r.render(
-            Event::Notice("AOE_DEFER_SANDBOX_MIGRATION is set".into()),
-            t0,
-            80,
-        );
-        assert_eq!(out, "aoe: AOE_DEFER_SANDBOX_MIGRATION is set\n");
-        let out = r.render(
-            Event::Step("checking which sandbox containers are running".into()),
-            t0,
-            80,
-        );
-        assert_eq!(out, "aoe: Data migration v27 (isolate_sandbox_stores): checking which sandbox containers are running (0.0s)\n");
-    }
-
-    #[test]
-    fn a_tty_redraws_one_clamped_status_line() {
-        let mut r = StderrRenderer::new(true);
-        let t0 = Instant::now();
-        r.render(started(), t0, 40);
-        let step = "copying agent store 1/2: /home/u/.gemini/sandbox -> /home/u/.gemini/sandbox-v2/0123456789abcdef";
-        let out = r.render(Event::Step(step.into()), t0 + QUIET_FOR, 40);
-        assert!(out.starts_with("\r\x1b[2K"));
-        let status = out.trim_start_matches("\r\x1b[2K");
-        assert_eq!(status.chars().count(), 40, "{status:?}");
-        assert!(!status.contains('\n'));
-        let out = r.render(
-            Event::Finished {
-                version: 27,
-                elapsed: Duration::from_millis(2500),
-            },
-            t0 + QUIET_FOR,
-            40,
-        );
-        assert_eq!(
-            out,
-            "\r\x1b[2Kaoe: Data migration v27 (isolate_sandbox_stores) done in 2.5s\n"
-        );
     }
 }

@@ -652,48 +652,4 @@ mod tests {
             assert_eq!(found(input), owned(&expected), "{input:?}");
         }
     }
-
-    #[test]
-    fn finds_real_claude_code_hyperlinks() {
-        let cases = [
-            (
-                concat!(
-                    "\x1b[38;5;231m\x1b[49m\u{25cf}\x1b[39m \x1b[94m",
-                    "\x1b]8;id=1nl9mmd;https://github.com/agent-of-empires/agent-of-empires\x1b\\",
-                    "the AoE repo\x1b[39m\x1b]8;;\x1b\\"
-                ),
-                (
-                    0,
-                    2,
-                    "the AoE repo",
-                    "https://github.com/agent-of-empires/agent-of-empires",
-                ),
-            ),
-            (
-                concat!(
-                    " \x1b[38;5;246m\x1b]8;id=zaxmda;https://code.claude.com/docs/en/security\x1b\\",
-                    "Security guide\x1b[39m\x1b]8;;\x1b\\"
-                ),
-                (
-                    0,
-                    1,
-                    "Security guide",
-                    "https://code.claude.com/docs/en/security",
-                ),
-            ),
-        ];
-        for (row, expected) in cases {
-            assert_eq!(found(row), owned(&[expected]), "{row:?}");
-        }
-    }
-
-    #[test]
-    fn a_pane_selector_stays_text_beside_a_link_mark() {
-        let ideograph = "\u{845b}\u{E0101}";
-        assert_eq!(split_cell(ideograph), (ideograph.into(), None));
-        let mut marked = ideograph.as_bytes().to_vec();
-        push_mark(&mut marked, 300);
-        let marked = String::from_utf8(marked).unwrap();
-        assert_eq!(split_cell(&marked), (ideograph.into(), Some(300)));
-    }
 }

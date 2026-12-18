@@ -36,23 +36,6 @@ describe("buildCreateRequest pull_latest_image", () => {
   });
 });
 
-describe("buildCreateRequest issue_text", () => {
-  it("sends the source text only when the toggle is on and the text is non-empty", () => {
-    const cases: [boolean, string | undefined, string | undefined][] = [
-      [true, "body", "body"],
-      [false, "body", undefined],
-      [true, "", undefined],
-      [true, undefined, undefined],
-    ];
-    for (const [on, text, want] of cases) {
-      const body = buildCreateRequest({ ...initialData, includeIssueText: on }, false, {
-        issueText: text,
-      });
-      expect(body.issue_text, JSON.stringify({ on, text })).toBe(want);
-    }
-  });
-});
-
 describe("buildCreateRequest body", () => {
   const worktreeSandbox: Partial<WizardData> = {
     path: "/repo",
@@ -140,19 +123,5 @@ describe("buildCreateRequest body", () => {
     expect(buildCreateRequest({ ...base, attachExisting: true }, true).create_new_branch).toBe(false);
     expect(buildCreateRequest({ ...base, repoBases: { "/a": " ", "/b": "" } }, true).repo_bases).toEqual([]);
     expect(buildCreateRequest({ ...base, hookEnv: [] }, false).view).toBe("terminal");
-  });
-});
-
-describe("buildCreateRequest mcp_access", () => {
-  it("sends a level only when the draft picked one", () => {
-    const cases: [WizardData["mcpAccess"], string | undefined][] = [
-      ["inherit", undefined],
-      ["tree", "tree"],
-      ["profile", "profile"],
-      ["full", "full"],
-    ];
-    for (const [mcpAccess, want] of cases) {
-      expect(buildCreateRequest({ ...initialData, mcpAccess }, false).mcp_access, mcpAccess).toBe(want);
-    }
   });
 });

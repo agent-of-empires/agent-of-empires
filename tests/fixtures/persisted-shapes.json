@@ -84,6 +84,7 @@
         "rate_limit_failover_accounts": [
           "string"
         ],
+        "rate_limit_prefer_first_account": "boolean",
         "replay_events": "number",
         "restrict_agents": "boolean",
         "show_tool_durations": "boolean",
@@ -400,6 +401,7 @@
       }
     },
     "Instance": {
+      "account_pinned": "boolean",
       "acp_effort": "string",
       "acp_mode_id": "string",
       "acp_model_config": {

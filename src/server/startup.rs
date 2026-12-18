@@ -1219,6 +1219,7 @@ pub(crate) async fn start_server(
         instance_locks,
         idempotency_locks,
         access_requests: Default::default(),
+        plugin_prompts: Default::default(),
         create_progress: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
@@ -2744,6 +2745,7 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
+                client: None,
             })
             .await
             .unwrap();

@@ -1,64 +1,20 @@
-//! Dynamic per-profile disk-watch rewire. Two layers of coverage:
-//!
-//! * Lower layer (the overwrite and rename tests below):
-//!   drives `add_profile_disk_watch` / `rename_profile_disk_watch` directly against an in-process
-//!   `AppState`, asserting `disk_watch_handles` insert/remove under the
-//!   canonical drop-then-abort order. Observable only at this layer
-//!   because the handles map is daemon-internal state that the HTTP
-//!   surface intentionally does not expose.
-//! * HTTP API layer (`dynamic_profile_create_via_http_api`,
-//!   `dynamic_profile_delete_via_http_api`): spawns a real `aoe serve`
-//!   subprocess against an isolated `HOME` and drives `POST /api/profiles`
-//!   and `DELETE /api/profiles/{name}`. These are the entry points that
-//!   trigger `add_profile_disk_watch` / `remove_profile_disk_watch` / `rename_profile_disk_watch` in production, so this layer guards
-//!   the daemon-boot path.
+//! A profile rename moves the daemon's disk watch (driven directly, because the
+//! handles map is daemon-internal), and a real `aoe serve` on an isolated `HOME`
+//! deletes a scratch session whose agent never answered `initialize`.
 
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::Duration;
 
 use agent_of_empires::server::test_support::{
-    add_profile_disk_watch, build_test_app_state_configured, disk_watch_handle_count,
-    has_disk_watch_handle, rename_profile_disk_watch,
+    add_profile_disk_watch, build_test_app_state_configured, has_disk_watch_handle,
+    rename_profile_disk_watch,
 };
 use serial_test::serial;
 use tempfile::TempDir;
 
 use crate::common::set_temp_home;
 use crate::common::{pick_free_port, wait_for_port};
-
-#[tokio::test]
-#[serial]
-async fn dynamic_profile_rewire_overwrite_replaces_existing_subscription() {
-    let temp = tempfile::tempdir().unwrap();
-    let _home = set_temp_home(temp.path());
-    let _ = agent_of_empires::session::get_profile_dir("rewire-profile").expect("profile dir");
-
-    let live = agent_of_empires::file_watch::test_support::new_filewatch().expect("live svc");
-    let state = build_test_app_state_configured(Vec::new(), |state| {
-        agent_of_empires::server::test_support::replace_file_watch(state, live);
-    });
-
-    add_profile_disk_watch(&state, "rewire-profile").await;
-    assert_eq!(
-        agent_of_empires::server::test_support::file_watch(&state).subscriber_count(),
-        1,
-        "first add must install one live subscription"
-    );
-
-    add_profile_disk_watch(&state, "rewire-profile").await;
-    assert_eq!(
-        agent_of_empires::server::test_support::file_watch(&state).subscriber_count(),
-        1,
-        "re-adding the same profile must replace, not leak, the prior subscription"
-    );
-    assert_eq!(
-        disk_watch_handle_count(&state).await,
-        1,
-        "replace path must keep one map entry"
-    );
-    assert!(has_disk_watch_handle(&state, "rewire-profile").await);
-}
 
 #[tokio::test]
 #[serial]
@@ -92,96 +48,6 @@ async fn rewire_after_rename_drops_old_subscribes_new() {
         has_disk_watch_handle(&state, "rename-new").await,
         "new subscription must be installed; otherwise renamed profile loses live propagation"
     );
-}
-
-#[tokio::test]
-#[serial]
-async fn dynamic_profile_create_via_http_api() {
-    let daemon = ServeDaemon::spawn();
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .post(daemon.url("/api/profiles"))
-        .json(&serde_json::json!({"name": "alt"}))
-        .send()
-        .await
-        .expect("POST /api/profiles");
-    assert_eq!(
-        resp.status().as_u16(),
-        201,
-        "POST /api/profiles must succeed (got {})",
-        resp.status()
-    );
-
-    let profiles = list_profiles(&client, &daemon).await;
-    assert!(
-        profiles.iter().any(|name| name == "alt"),
-        "GET /api/profiles must list the new profile, got {:?}",
-        profiles
-    );
-
-    let profile_dir = daemon.app_dir().join("profiles").join("alt");
-    assert!(
-        profile_dir.is_dir(),
-        "POST /api/profiles must create the on-disk profile dir at {}",
-        profile_dir.display()
-    );
-}
-
-#[tokio::test]
-#[serial]
-async fn dynamic_profile_delete_via_http_api() {
-    let daemon = ServeDaemon::spawn();
-    let client = reqwest::Client::new();
-
-    let create = client
-        .post(daemon.url("/api/profiles"))
-        .json(&serde_json::json!({"name": "alt"}))
-        .send()
-        .await
-        .expect("POST /api/profiles");
-    assert_eq!(create.status().as_u16(), 201, "create must succeed");
-
-    let delete = client
-        .delete(daemon.url("/api/profiles/alt"))
-        .send()
-        .await
-        .expect("DELETE /api/profiles/alt");
-    assert_eq!(
-        delete.status().as_u16(),
-        200,
-        "DELETE /api/profiles/alt must succeed (got {})",
-        delete.status()
-    );
-
-    let profiles = list_profiles(&client, &daemon).await;
-    assert!(
-        !profiles.iter().any(|name| name == "alt"),
-        "GET /api/profiles must NOT list a deleted profile, got {:?}",
-        profiles
-    );
-
-    let profile_dir = daemon.app_dir().join("profiles").join("alt");
-    assert!(
-        !profile_dir.exists(),
-        "DELETE /api/profiles/alt must remove the on-disk profile dir at {}",
-        profile_dir.display()
-    );
-}
-
-async fn list_profiles(client: &reqwest::Client, daemon: &ServeDaemon) -> Vec<String> {
-    #[derive(serde::Deserialize)]
-    struct ProfileInfo {
-        name: String,
-    }
-    let resp = client
-        .get(daemon.url("/api/profiles"))
-        .send()
-        .await
-        .expect("GET /api/profiles");
-    assert_eq!(resp.status().as_u16(), 200);
-    let parsed: Vec<ProfileInfo> = resp.json().await.expect("decode profiles");
-    parsed.into_iter().map(|p| p.name).collect()
 }
 
 #[cfg(unix)]

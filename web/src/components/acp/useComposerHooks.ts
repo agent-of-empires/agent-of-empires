@@ -5,7 +5,7 @@ import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } fro
 import { useAui, useAuiState } from "@assistant-ui/react";
 import type { Unstable_TriggerAdapter, Unstable_TriggerItem } from "@assistant-ui/core";
 
-import { getDraft, setDraft } from "../../lib/acpDrafts";
+import { loadDraft, saveOwnDraft } from "../../lib/acpDrafts";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { fileToBase64, fitTextareaFallback, kindSupported, MAX_ATTACHMENTS, mimeToKind } from "./composerInput";
@@ -77,8 +77,10 @@ export function useDraftPersistence(
   taRef: TextareaRef,
   onLeave: () => void,
 ) {
+  const save = useCallback(() => saveOwnDraft(sessionId, readDraftText()), [sessionId, readDraftText]);
+
   useEffect(() => {
-    const saved = getDraft(sessionId);
+    const saved = loadDraft(sessionId);
     if (saved && client.getState().text === "") {
       client.setText(saved);
       requestAnimationFrame(() => {
@@ -86,7 +88,7 @@ export function useDraftPersistence(
       });
     }
     const flush = () => {
-      setDraft(sessionId, readDraftText());
+      save();
       onLeave();
     };
     // iOS Safari fires pagehide only on real unload, not on app switch.
@@ -102,13 +104,13 @@ export function useDraftPersistence(
       document.removeEventListener("visibilitychange", onHidden);
       flush();
     };
-  }, [client, sessionId, readDraftText, taRef, onLeave]);
+  }, [client, sessionId, taRef, onLeave, save]);
 
   // Read at fire time so a write scheduled before a send persists the cleared text.
   useEffect(() => {
-    const writeTimer = window.setTimeout(() => setDraft(sessionId, readDraftText()), 250);
+    const writeTimer = window.setTimeout(save, 250);
     return () => window.clearTimeout(writeTimer);
-  }, [composerText, sessionId, readDraftText]);
+  }, [composerText, save]);
 }
 
 /** Touch-primary with no precise pointer. An iPad with a trackpad counts as desktop

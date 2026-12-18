@@ -60,6 +60,18 @@ export type Action =
   | { kind: "prompt_send_rejected"; id: string }
   | { kind: "settle_inflight_prompt"; id: string }
   | { kind: "rollback_optimistic_prompt"; id: string }
+  /** Carries the send and why it failed, so a row its view's cache lost meanwhile comes back labelled. */
+  | {
+      kind: "mark_prompt_not_sent" | "mark_prompt_unconfirmed";
+      id: string;
+      text: string;
+      attachments?: AcpAttachment[];
+      reason?: string;
+    }
+  /** A send refused before it had a row (a failed wake, an archived Session): kept as a Not sent row, never sent. */
+  | { kind: "keep_not_sent_prompt"; id: string; text: string; attachments?: AcpAttachment[]; reason?: string }
+  /** Removes a Not sent or Not confirmed row. A Not confirmed prompt's server row still shows if it lands. */
+  | { kind: "dismiss_labelled_prompt"; id: string }
   | { kind: "error"; message: string; target?: NonNullable<AcpState["interactionError"]>["target"] }
   // A launch the daemon refused and kept the prompt for: shown through the startup banner.
   | { kind: "blocked_launch"; message: string; cause: StartupCause | null; promptId: string }
@@ -229,6 +241,29 @@ function hydrateServerQueue(state: AcpState, serverRows: ServerQueuedPrompt[]): 
   return retireQueuedOptimistics({ ...state, queuedPrompts: merged.concat(stillPending) }, serverIds);
 }
 
+/** The row a prompt sent now follows: the transcript's last, null for an empty one, unset before any history loaded. */
+function sentAfter(state: AcpState): string | null | undefined {
+  return state.activity.at(-1)?.id ?? (state.lastSeq > 0 ? null : undefined);
+}
+
+/** A labelled prompt row placed after the transcript's last row. */
+function labelledPrompt(
+  state: AcpState,
+  send: { id: string; text: string; attachments?: AcpAttachment[]; reason?: string },
+  mark: { notSent: true } | { unconfirmed: true },
+): ActivityRow {
+  return {
+    id: send.id,
+    kind: "user_prompt",
+    text: send.text,
+    attachments: send.attachments && send.attachments.length > 0 ? send.attachments : undefined,
+    at: new Date().toISOString(),
+    afterId: sentAfter(state),
+    ...mark,
+    ...(send.reason ? { sendFailure: send.reason } : {}),
+  };
+}
+
 export function reducer(state: AcpState, action: Action): AcpState {
   switch (action.kind) {
     case "frame":
@@ -250,6 +285,9 @@ export function reducer(state: AcpState, action: Action): AcpState {
       next.activity = mergePrependedActivity(action.rows, state.activity);
       return settleServerPrompts(next, action.rows);
     }
+    case "reset":
+      // A new history: a Not sent or Not confirmed row may be the only copy of its prompt, so it stays.
+      return { ...emptyAcpState(), optimisticRows: state.optimisticRows.filter((r) => r.notSent || r.unconfirmed) };
     case "drop_rows":
       return { ...state, activity: [], oldestSeq: 0 };
     case "transcript_snapshot":
@@ -354,6 +392,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         text: action.text,
         attachments: action.attachments && action.attachments.length > 0 ? action.attachments : undefined,
         at: new Date().toISOString(),
+        afterId: sentAfter(state),
       };
       return {
         ...state,
@@ -381,6 +420,33 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return settleInflightPrompt(state, action.id);
     case "rollback_optimistic_prompt":
       return rollbackOptimisticPrompt(state, action.id);
+    case "keep_not_sent_prompt":
+      return {
+        ...state,
+        optimisticRows: state.optimisticRows.concat(labelledPrompt(state, action, { notSent: true })),
+      };
+    case "dismiss_labelled_prompt":
+      return {
+        ...state,
+        optimisticRows: state.optimisticRows.filter((r) => r.id !== action.id || (!r.notSent && !r.unconfirmed)),
+      };
+    case "mark_prompt_not_sent":
+    case "mark_prompt_unconfirmed": {
+      const mark = action.kind === "mark_prompt_not_sent" ? { notSent: true as const } : { unconfirmed: true as const };
+      let optimisticRows = state.optimisticRows;
+      if (optimisticRows.some((r) => r.id === action.id))
+        optimisticRows = optimisticRows.map((r) =>
+          r.id === action.id ? { ...r, ...mark, ...(action.reason ? { sendFailure: action.reason } : {}) } : r,
+        );
+      // Gone from the view's cache meanwhile, unless its server row has landed.
+      else if (
+        !state.activity.some(
+          (r) => r.kind === "user_prompt" && (r.id === action.id || r.mergedPromptIds?.includes(action.id)),
+        )
+      )
+        optimisticRows = optimisticRows.concat(labelledPrompt(state, action, mark));
+      return settleInflightPrompt({ ...state, optimisticRows }, action.id);
+    }
     case "enqueue_prompt": {
       const alreadyQueued = state.queuedPrompts.some((q) => q.id === action.id);
       if (action.submissionId !== undefined) {

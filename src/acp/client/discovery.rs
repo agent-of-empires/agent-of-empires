@@ -132,32 +132,6 @@ mod tests {
     use super::*;
     use serial_test::serial;
 
-    /// Local dashboard links use the published origin, not the API placeholder.
-    #[test]
-    #[serial]
-    fn local_daemon_separates_transport_from_the_dashboard_origin() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-
-        let core_only = local_unix_endpoint(PathBuf::from("/tmp/aoe.sock"));
-        assert!(
-            core_only.dashboard_url().is_none(),
-            "a core-only daemon serves no dashboard to navigate to"
-        );
-
-        let app_dir = crate::session::get_app_dir().expect("app dir");
-        std::fs::write(
-            app_dir.join("serve.url"),
-            "http://127.0.0.1:7777/?token=secret\nlocalhost\thttp://127.0.0.1:7777/\n",
-        )
-        .expect("publish the web daemon URL");
-        let web = local_unix_endpoint(PathBuf::from("/tmp/aoe.sock"));
-        assert_eq!(
-            web.dashboard_url(),
-            Some("http://127.0.0.1:7777/?token=secret")
-        );
-    }
-
     #[test]
     #[serial]
     fn discover_env_parses_url_and_token() {

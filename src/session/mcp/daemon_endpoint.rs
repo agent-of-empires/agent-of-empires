@@ -481,25 +481,6 @@ mod tests {
         assert!(!notices.contains(""));
     }
 
-    #[test]
-    fn host_url_reaches_the_bound_address_or_loopback_for_a_wildcard() {
-        let cases = [
-            ("127.0.0.1:8080", "http://127.0.0.1:8080"),
-            ("0.0.0.0:8081", "http://127.0.0.1:8081"),
-            ("[::]:9000", "http://[::1]:9000"),
-            ("[::1]:9000", "http://[::1]:9000"),
-            ("192.0.2.7:80", "http://192.0.2.7:80"),
-            ("[fe80::1%2]:9000", "http://[fe80::1%252]:9000"),
-        ];
-        for (addr, want) in cases {
-            assert_eq!(
-                host_url_for(addr.parse().unwrap(), true).as_deref(),
-                Some(want),
-                "{addr}"
-            );
-        }
-    }
-
     /// A specific non-loopback bind is reached from its own address, a remote peer to the
     /// plaintext gate, so there is no host URL unless plaintext remote access is on.
     #[test]

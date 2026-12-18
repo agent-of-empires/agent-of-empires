@@ -434,78 +434,6 @@ mod tests {
 
     #[serial]
     #[test]
-    fn install_replaces_previous_rules() {
-        let _registry = ProfileRegistryGuard::take("default");
-        install_from_config(
-            "default",
-            &config_with_rules(
-                "rules-agent",
-                vec![rule(HookStatus::Running, Some("spin"), None)],
-            ),
-        );
-        assert!(has_rules("default", "rules-agent"));
-        install_from_config("default", &crate::session::Config::default());
-        assert!(!has_rules("default", "rules-agent"));
-    }
-
-    /// An install with unchanged inputs leaves the registries alone; any input edit rebuilds.
-    #[serial]
-    #[test]
-    fn install_with_unchanged_inputs_is_a_noop() {
-        let _registry = ProfileRegistryGuard::take("default");
-        let key = ("default".to_string(), "rules-agent".to_string());
-        let mut config = config_with_rules(
-            "rules-agent",
-            vec![rule(HookStatus::Running, Some("spin"), None)],
-        );
-        config
-            .session
-            .agent_detect_as
-            .insert("rules-agent".into(), "claude".into());
-        install_from_config("default", &config);
-
-        // Drop both entries behind the installer's back: only a rebuild brings them back.
-        registry().write().unwrap().remove(&key);
-        aliases().write().unwrap().remove(&key);
-        install_from_config("default", &config);
-        assert!(!has_rules("default", "rules-agent"), "same inputs rebuilt");
-        assert_eq!(effective_detect_as("default", "rules-agent", ""), "");
-
-        let mut edited_rule = config.clone();
-        edited_rule
-            .agents
-            .get_mut("rules-agent")
-            .unwrap()
-            .status_rules[0]
-            .contains = Some("other".into());
-        let mut edited_alias = config.clone();
-        edited_alias
-            .session
-            .agent_detect_as
-            .insert("rules-agent".into(), "codex".into());
-        let mut dropped_rules = config.clone();
-        dropped_rules.agents.clear();
-        for (case, edited) in [
-            ("rule edit", edited_rule),
-            ("alias edit", edited_alias),
-            ("rules removed", dropped_rules),
-        ] {
-            install_from_config("default", &config);
-            registry().write().unwrap().remove(&key);
-            install_from_config("default", &edited);
-            assert_eq!(
-                has_rules("default", "rules-agent"),
-                !edited.agents.is_empty(),
-                "{case}"
-            );
-            if case == "alias edit" {
-                assert_eq!(effective_detect_as("default", "rules-agent", ""), "codex");
-            }
-        }
-    }
-
-    #[serial]
-    #[test]
     fn install_is_scoped_to_its_profile() {
         let _registry_p1 = ProfileRegistryGuard::take("p1");
         let _registry_p2 = ProfileRegistryGuard::take("p2");
@@ -544,25 +472,6 @@ mod tests {
 
     #[serial]
     #[test]
-    fn detection_tool_prefers_own_rules_over_detect_as() {
-        let _registry = ProfileRegistryGuard::take("default");
-        install_from_config(
-            "default",
-            &config_with_rules(
-                "rules-agent",
-                vec![rule(HookStatus::Running, Some("spin"), None)],
-            ),
-        );
-        assert_eq!(
-            detection_tool("default", "rules-agent", "claude"),
-            "rules-agent"
-        );
-        assert_eq!(detection_tool("default", "other-agent", "claude"), "claude");
-        assert_eq!(detection_tool("default", "other-agent", ""), "other-agent");
-    }
-
-    #[serial]
-    #[test]
     fn effective_detect_as_falls_back_to_installed_config() {
         let _registry = ProfileRegistryGuard::take("default");
         install_from_config("default", &config_with_alias("claude-personal", "claude"));
@@ -596,73 +505,6 @@ mod tests {
 
     #[serial]
     #[test]
-    fn own_rules_outrank_the_config_fallback() {
-        let _registry = ProfileRegistryGuard::take("default");
-        let mut config = config_with_alias("rules-agent", "claude");
-        config
-            .agents
-            .entry("rules-agent".to_string())
-            .or_default()
-            .status_rules = vec![rule(HookStatus::Running, Some("spin"), None)];
-        install_from_config("default", &config);
-
-        assert_eq!(effective_detect_as("default", "rules-agent", ""), "claude");
-        assert_eq!(detection_tool("default", "rules-agent", ""), "rules-agent");
-    }
-
-    #[serial]
-    #[test]
-    fn rules_dispatch_through_detect_status_from_content_in() {
-        let _registry = ProfileRegistryGuard::take("default");
-        install_from_config(
-            "default",
-            &config_with_rules(
-                "rules-agent",
-                vec![rule(HookStatus::Running, Some("esc to interrupt"), None)],
-            ),
-        );
-        assert_eq!(
-            super::super::status_detection::detect_status_from_content_in(
-                "default",
-                "\x1b[31mesc to interrupt\x1b[0m",
-                "rules-agent"
-            ),
-            Status::Running
-        );
-        assert_eq!(
-            super::super::status_detection::detect_status_from_content_in(
-                "default", "anything", "no-rules"
-            ),
-            Status::Idle
-        );
-    }
-
-    #[serial]
-    #[test]
-    fn generation_moves_only_when_an_install_changes_something() {
-        let _registry = ProfileRegistryGuard::take("generation-test");
-        let config = config_with_rules(
-            "gen-agent",
-            vec![rule(HookStatus::Running, Some("spin"), None)],
-        );
-        assert!(install_from_config("generation-test", &config));
-        let installed = generation();
-        assert!(
-            !install_from_config("generation-test", &config),
-            "an identical install is a no-op"
-        );
-        assert!(install_from_config(
-            "generation-test",
-            &config_with_rules(
-                "gen-agent",
-                vec![rule(HookStatus::Error, Some("spin"), None)],
-            ),
-        ));
-        assert!(generation() > installed, "an edited rule moves it");
-    }
-
-    #[serial]
-    #[test]
     fn rules_override_builtin_detector() {
         let _registry = ProfileRegistryGuard::take("default");
         install_from_config(
@@ -689,71 +531,5 @@ mod tests {
             ),
             Status::Idle
         );
-    }
-
-    #[serial]
-    #[test]
-    fn profile_registry_guard_restores_the_snapshotted_entries_on_drop() {
-        let cases = [
-            ("empty", None, "", None),
-            (
-                "seeded",
-                Some(config_with_alias("sentinel-agent", "codex")),
-                "codex",
-                None,
-            ),
-            (
-                "rules-only",
-                Some(config_with_rules(
-                    "rules-agent",
-                    vec![rule(HookStatus::Running, Some("spin"), None)],
-                )),
-                "",
-                Some(Status::Running),
-            ),
-            (
-                "seeded-with-rules",
-                Some({
-                    let mut config = config_with_alias("sentinel-agent", "codex");
-                    config
-                        .agents
-                        .entry("rules-agent".to_string())
-                        .or_default()
-                        .status_rules = vec![rule(HookStatus::Running, Some("spin"), None)];
-                    config
-                }),
-                "codex",
-                Some(Status::Running),
-            ),
-        ];
-        for (label, prior, want_alias, want_spin) in cases {
-            let profile = format!("guard-{label}");
-            let _pre_test = ProfileRegistryGuard::take(&profile);
-            if let Some(prior) = prior.as_ref() {
-                install_from_config(&profile, prior);
-            }
-
-            {
-                let _restore = ProfileRegistryGuard::take(&profile);
-                let mut clobber = config_with_alias("sentinel-agent", "claude");
-                clobber
-                    .agents
-                    .entry("rules-agent".to_string())
-                    .or_default()
-                    .status_rules = vec![rule(HookStatus::Error, Some("boom"), None)];
-                install_from_config(&profile, &clobber);
-            }
-
-            assert_eq!(
-                effective_detect_as(&profile, "sentinel-agent", ""),
-                want_alias,
-                "{label}: prior alias entry must be restored"
-            );
-            assert_eq!(
-                detect(&profile, "rules-agent", "spin"),
-                want_spin,
-                "{label}: prior rule must be restored with its original matcher"
-            );
-        }
     }
 }

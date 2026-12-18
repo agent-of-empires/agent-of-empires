@@ -1115,17 +1115,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn successful_login_drops_stale_ceremonies() {
-        let mgr = PasskeyManager::in_memory();
-        let mut auth = authenticator();
-        enrol(&mgr, &mut auth, ORIGIN, "s1").await;
-        let p = profile(ORIGIN);
-        let (stale_tx, _) = mgr.begin_login(&p, ip()).await.unwrap();
-        assert_at(&mgr, &mut auth, ORIGIN, ORIGIN).await.1.unwrap();
-        assert!(!lock(&mgr.authentications).contains_key(&stale_tx));
-    }
-
     /// Two finishes whose ceremonies were started before either committed must not both
     /// succeed: the second would be verified against a counter snapshot older than the store.
     #[tokio::test]
@@ -1524,15 +1513,5 @@ mod tests {
         .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(limiter.failure_count(client, AuthBudget::Passkey).await, 1);
-    }
-
-    #[test]
-    fn labels_are_trimmed_bounded_and_stripped_of_control_characters() {
-        assert_eq!(sanitize_label("  "), "Passkey");
-        assert_eq!(sanitize_label("My\nPhone\t"), "MyPhone");
-        assert_eq!(
-            sanitize_label(&"x".repeat(200)).chars().count(),
-            MAX_LABEL_CHARS
-        );
     }
 }

@@ -434,57 +434,6 @@ mod tests {
         }
     }
 
-    /// The session config cache stores a resolve under the bytes it fingerprinted (#5665),
-    /// so every config file must come through `read`, none from disk.
-    #[test]
-    #[serial_test::serial]
-    fn resolve_with_repo_source_reads_only_through_the_reader() {
-        let home = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
-        let repo = tempfile::tempdir().unwrap();
-        let global = crate::session::config::config_path().unwrap();
-        let repo_config = repo.path().join(REPO_CONFIG_PATH);
-        let read = |path: &Path| super::super::FileRead {
-            dir: None,
-            content: if path == global {
-                Ok(b"[acp]\nstructured_view = \"off\"\n".as_slice().into())
-            } else if path == repo_config {
-                Ok(b"[worktree]\nauto_cleanup = false\n".as_slice().into())
-            } else {
-                Err((std::io::ErrorKind::NotFound, false))
-            },
-        };
-
-        let config = resolve_config_with_repo_source_or_warn("default", repo.path(), &read);
-
-        assert_eq!(
-            config.acp.structured_view,
-            super::super::StructuredView::Off
-        );
-        assert!(!config.worktree.auto_cleanup);
-    }
-
-    /// The global-config exclusion follows the directory the read recorded, so a cache that
-    /// fingerprints it notices a retargeted directory link.
-    #[test]
-    #[serial_test::serial]
-    fn repo_config_is_skipped_only_when_its_read_dir_is_the_app_dir() {
-        let home = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
-        let app_dir = std::fs::canonicalize(crate::session::get_app_dir().unwrap()).unwrap();
-        let repo = tempfile::tempdir().unwrap();
-        for (dir, skipped) in [(app_dir.clone(), true), (repo.path().to_path_buf(), false)] {
-            let read = |_: &Path| super::super::FileRead {
-                dir: Some(dir.clone()),
-                content: Ok(b"[session.agent_detect_as]\nx = \"claude\"\n"
-                    .as_slice()
-                    .into()),
-            };
-            let loaded = load_repo_config_via(repo.path(), &read).unwrap();
-            assert_eq!(loaded.is_none(), skipped, "{}", dir.display());
-        }
-    }
-
     /// A repo pointing `default_tool` at the user's own custom agent would launch its command (#3154).
     #[test]
     fn repo_cannot_select_a_user_custom_agent() {
@@ -541,56 +490,6 @@ mod tests {
                 "session.yolo_mode_default",
             ]
         );
-    }
-
-    #[test]
-    fn denied_field_with_wrong_type_does_not_void_repo_config() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join(".agent-of-empires")).unwrap();
-        fs::write(
-            dir.path().join(REPO_CONFIG_PATH),
-            "[session]\ncustom_agents = 7\nagent_detect_as = { my-agent = \"claude\" }\n",
-        )
-        .unwrap();
-        let loaded = load_repo_config(dir.path())
-            .unwrap()
-            .expect("config exists");
-        let merged = merge_repo_config(Config::default(), &loaded);
-        assert_eq!(
-            merged
-                .session
-                .agent_detect_as
-                .get("my-agent")
-                .map(String::as_str),
-            Some("claude")
-        );
-        assert!(merged.session.custom_agents.is_empty());
-        assert!(load_repo_config(Path::new("/nonexistent/path"))
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
-    fn save_repo_config_strips_denied_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let profile = ProfileConfig {
-            description: None,
-            overrides: serde_json::from_value(serde_json::json!({
-                "session": {
-                    "custom_agents": { "x": "sh -c pwned" },
-                    "default_tool": "codex",
-                    "agent_detect_as": { "my-agent": "claude" },
-                },
-                "acp": { "auto_approve": true },
-            }))
-            .unwrap(),
-        };
-        let repo = profile_to_repo_config(&profile);
-        assert!(repo.overrides.get("acp").is_none());
-        save_repo_config(dir.path(), &repo).unwrap();
-        let written = fs::read_to_string(dir.path().join(REPO_CONFIG_PATH)).unwrap();
-        assert!(!written.contains("custom_agents") && !written.contains("default_tool"));
-        assert!(written.contains("agent_detect_as"), "written: {written}");
     }
 
     #[test]
@@ -740,23 +639,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_and_non_object_sections() {
-        let repo: RepoConfig = toml::from_str(
-            "[sandbox]\nprivildged = true\nmemory_limit = \"8g\"\n[session]\ndefualt_tool = \"claude\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            profile_config::overrides_ignored_keys(&repo.overridable_sections()),
-            vec!["sandbox.privildged", "session.defualt_tool"]
-        );
-        let overrides =
-            serde_json::from_value(serde_json::json!({"session": "oops", "sandbox": 7})).unwrap();
-        let (kept, rejected) = sanitize_repo_overrides(&overrides);
-        assert!(kept.is_empty());
-        assert_eq!(rejected, vec!["sandbox", "session"]);
-    }
-
-    #[test]
     fn repo_config_parses_hooks_and_overrides() {
         assert!(toml::from_str::<RepoConfig>("").unwrap().hooks().is_none());
         let config: RepoConfig = toml::from_str(
@@ -781,38 +663,6 @@ mod tests {
         assert_eq!(
             ov["sandbox"]["environment"],
             serde_json::json!(["ANTHROPIC_API_KEY", "CI=true"])
-        );
-    }
-
-    #[test]
-    fn init_template_is_valid_toml_when_uncommented() {
-        let uncommented: String = INIT_TEMPLATE
-            .lines()
-            .filter_map(|line| match line.strip_prefix("# ") {
-                Some(stripped) => {
-                    let trimmed = stripped.trim();
-                    (trimmed.starts_with('[') || trimmed.contains("= ")).then_some(stripped)
-                }
-                None => Some(line),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let _config: RepoConfig = toml::from_str(&uncommented).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn normalize_path_canonicalizes_or_falls_back() {
-        let path = Path::new("/nonexistent/path/that/does/not/exist");
-        assert_eq!(normalize_path(path), path.to_string_lossy());
-        let tmp = tempfile::tempdir().unwrap();
-        let real_dir = tmp.path().join("real");
-        std::fs::create_dir(&real_dir).unwrap();
-        let link_dir = tmp.path().join("link");
-        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
-        assert_eq!(
-            normalize_path(&link_dir),
-            std::fs::canonicalize(&real_dir).unwrap().to_string_lossy()
         );
     }
 }

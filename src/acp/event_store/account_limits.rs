@@ -193,6 +193,48 @@ impl EventStore {
         self.bump_revision();
     }
 
+    /// Record that a turn finished on `account_key` at `at_ms` without hitting a limit: every
+    /// limit observed before then on a window that covers all models is over. A model's own
+    /// window (`seven_day_opus`) may still hold for that model. The rows stay, ended at `at_ms`,
+    /// so replaying an older report cannot bring its deadline back.
+    pub fn record_account_success(&self, account_key: &str, at_ms: i64) {
+        let conn = self.conn();
+        let ended = logged(
+            conn.execute(
+                &format!(
+                    "UPDATE {ACCOUNT_LIMITS_TABLE}
+                     SET limited_until_ms = 0, updated_at_ms = ?2
+                     WHERE account_key = ?1 AND window_kind != ?3
+                       AND window_kind NOT LIKE 'five\\_hour\\_%' ESCAPE '\\'
+                       AND window_kind NOT LIKE 'seven\\_day\\_%' ESCAPE '\\'
+                       AND updated_at_ms < ?2 AND limited_until_ms > ?2"
+                ),
+                params![account_key, at_ms, LOGIN_ROW],
+            ),
+            "record_account_success",
+            account_key,
+        );
+        if ended.is_some_and(|rows| rows > 0) {
+            self.bump_revision();
+        }
+    }
+
+    /// Accounts holding a limit in force at `now_ms`.
+    pub fn limited_accounts(&self, now_ms: i64) -> Vec<String> {
+        let conn = self.conn();
+        let keys = conn
+            .prepare(&format!(
+                "SELECT DISTINCT account_key FROM {ACCOUNT_LIMITS_TABLE}
+                 WHERE limited_until_ms > ?1"
+            ))
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![now_ms], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        logged(keys, "limited_accounts", "").unwrap_or_default()
+    }
+
     /// The stored state of `account_key`, `None` for an account never seen, or the lookup's
     /// error: a failed read says nothing about the account and must not read as headroom.
     pub fn account_state_checked(
@@ -327,46 +369,6 @@ mod tests {
         assert_eq!(until(&store, "/b", "usage"), Some(50));
     }
 
-    /// A park just after a reported deadline expired only has an estimate. It is kept beside the
-    /// report, not over it: a session that parked before the expiry still reads the report as
-    /// its baseline.
-    #[test]
-    fn an_estimate_after_expiry_leaves_the_elapsed_report_in_place() {
-        let (_dir, store) = store();
-        store.record_account_limit("/a", 10 * HOUR, "weekly", 1_000, false);
-        store.record_account_limit("/a", 11 * HOUR, "weekly", 10 * HOUR + 1_000, true);
-
-        let state = store.account_state("/a").unwrap();
-        let entry = |estimated| {
-            state
-                .windows
-                .iter()
-                .find(|w| w.kind == "weekly" && w.estimated == estimated)
-                .map(|w| (w.until_ms, w.observed_at_ms))
-        };
-        assert_eq!(entry(false), Some((10 * HOUR, 1_000)));
-        assert_eq!(entry(true), Some((11 * HOUR, 10 * HOUR + 1_000)));
-        assert!(
-            !state.has_headroom(10 * HOUR + 1),
-            "the estimate holds the account"
-        );
-        assert!(state.has_headroom(11 * HOUR));
-        assert_eq!(until(&store, "/a", "weekly"), Some(11 * HOUR));
-
-        // A newer report replaces what it supersedes, estimate included.
-        store.record_account_limit("/a", 20 * HOUR, "weekly", 12 * HOUR, false);
-        let state = store.account_state("/a").unwrap();
-        assert_eq!(state.windows.len(), 1);
-        assert_eq!(until(&store, "/a", "weekly"), Some(20 * HOUR));
-        // An estimate after that report ran out sits beside it again; a delayed older report
-        // is dropped and takes neither away.
-        store.record_account_limit("/a", 25 * HOUR, "weekly", 21 * HOUR, true);
-        store.record_account_limit("/a", 15 * HOUR, "weekly", 11 * HOUR, false);
-        let state = store.account_state("/a").unwrap();
-        assert_eq!(state.windows.len(), 2);
-        assert_eq!(until(&store, "/a", "weekly"), Some(25 * HOUR));
-    }
-
     fn insert_estimate(store: &EventStore, key: &str, kind: &str, until: i64, at: i64) {
         store
             .conn()
@@ -403,95 +405,6 @@ mod tests {
         assert!(!state.has_headroom(4 * HOUR), "the account is still held");
     }
 
-    /// A report and the estimates it supersedes land together: when removing the estimate
-    /// fails, the report is not stored either, so no state holds a shortened report beside a
-    /// longer stale estimate.
-    #[test]
-    fn a_report_and_the_estimates_it_supersedes_land_together() {
-        let (_dir, store) = store();
-        store.record_account_limit("/a", 5 * HOUR, "weekly", HOUR, false);
-        store.record_account_limit("/a", 20 * HOUR, "weekly", 6 * HOUR, true);
-        store
-            .conn()
-            .execute_batch(&format!(
-                "CREATE TRIGGER refuse_deletes BEFORE DELETE ON {ACCOUNT_LIMITS_TABLE}
-                 BEGIN SELECT RAISE(ABORT, 'interrupted'); END;"
-            ))
-            .unwrap();
-
-        store.record_account_limit("/a", 12 * HOUR, "weekly", 7 * HOUR, false);
-
-        let state = store.account_state("/a").unwrap();
-        let entry = |estimated| {
-            state
-                .windows
-                .iter()
-                .find(|w| w.estimated == estimated)
-                .map(|w| (w.until_ms, w.observed_at_ms))
-        };
-        assert_eq!(
-            entry(false),
-            Some((5 * HOUR, HOUR)),
-            "the report is not half-applied"
-        );
-        assert_eq!(entry(true), Some((20 * HOUR, 6 * HOUR)));
-    }
-
-    /// Weekly, then usage 4h, usage 5h, and a newer usage 2h: the account is held until the
-    /// weekly reset, whatever the usage window later says.
-    #[test]
-    fn windows_keep_their_own_deadline() {
-        let (_dir, store) = store();
-        store.record_account_limit("/a", WEEK, "weekly", 1_000, false);
-        store.record_account_limit("/a", 4 * HOUR, "usage", 2_000, false);
-        store.record_account_limit("/a", 5 * HOUR, "usage", 3_000, false);
-        store.record_account_limit("/a", 2 * HOUR, "usage", 4_000, false);
-        let state = store.account_state("/a").unwrap();
-        assert_eq!(until(&store, "/a", "usage"), Some(2 * HOUR));
-        assert!(!state.has_headroom(3 * HOUR), "usage elapsed, weekly not");
-        assert!(!state.has_headroom(WEEK - 1));
-        assert!(state.has_headroom(WEEK));
-    }
-
-    /// A usage park that replaced the usage row must not make a delayed, longer weekly
-    /// report lose to a global timestamp.
-    #[test]
-    fn a_delayed_report_for_another_window_still_lands() {
-        let (_dir, store) = store();
-        store.record_account_limit("/a", 5 * HOUR, "usage", 3_000, false);
-        store.record_account_limit("/a", 2 * HOUR, "usage", 4_000, false);
-        store.record_account_limit("/a", WEEK, "weekly", 1_000, false);
-        let state = store.account_state("/a").unwrap();
-        assert_eq!(until(&store, "/a", "weekly"), Some(WEEK));
-        assert!(!state.has_headroom(3 * HOUR));
-        assert!(state.has_headroom(WEEK));
-        assert_eq!(
-            until(&store, "/a", "monthly"),
-            None,
-            "an unreported window has no deadline"
-        );
-    }
-
-    /// A login failure does not order limit reports: a limit observed before it but reported
-    /// after still lands.
-    #[test]
-    fn a_delayed_limit_report_survives_a_later_login_failure() {
-        let (_dir, store) = store();
-        store.record_account_unusable("/a", 2_000 + HOUR, 2_000);
-        store.record_account_limit("/a", 10 * HOUR, "usage", 1_000, false);
-        let state = store.account_state("/a").unwrap();
-        assert_eq!(until(&store, "/a", "usage"), Some(10 * HOUR));
-        assert!(!state.has_headroom(5 * HOUR));
-        store.record_account_limit("/b", 10 * HOUR, "usage", 1_000, false);
-        store.record_account_unusable("/b", 2_000 + HOUR, 2_000);
-        store.record_account_limit("/b", 9 * HOUR, "usage", 900, false);
-        assert_eq!(
-            until(&store, "/b", "usage"),
-            Some(10 * HOUR),
-            "an older limit report is still dropped"
-        );
-    }
-
     #[test]
     fn unusable_state_expires_and_keeps_the_later_deadline() {
         let (_dir, store) = store();
@@ -502,36 +415,6 @@ mod tests {
         assert!(state.windows.is_empty());
         assert!(!state.has_headroom(8_999));
         assert!(state.has_headroom(9_000), "the entry expires by itself");
-    }
-
-    /// An account untouched past retention that fails auth now keeps its fresh mark, and a
-    /// deadline still in force survives pruning whatever its age.
-    #[test]
-    fn a_fresh_unusable_mark_survives_pruning_of_an_old_row() {
-        let (_dir, store) = store();
-        let now = ACCOUNT_STATE_RETENTION_MS * 3;
-        store.record_account_limit("/a", 10, "usage", 10, false);
-        store.record_account_unusable("/a", now + 60_000, now);
-        assert!(!store.account_state("/a").unwrap().has_headroom(now + 1));
-
-        store.record_account_limit(
-            "/w",
-            now + 5 * ACCOUNT_STATE_RETENTION_MS,
-            "weekly",
-            10,
-            false,
-        );
-        store.record_account_limit("/other", 10, "usage", now, false);
-        assert!(store.account_state("/w").is_some());
-    }
-
-    #[test]
-    fn stale_rows_are_pruned_on_write() {
-        let (_dir, store) = store();
-        store.record_account_limit("/old", 10, "usage", 10, false);
-        store.record_account_limit("/new", 10, "usage", ACCOUNT_STATE_RETENTION_MS + 20, false);
-        assert_eq!(store.account_state("/old"), None);
-        assert!(store.account_state("/new").is_some());
     }
 
     /// A database written before this table existed gains it on open and

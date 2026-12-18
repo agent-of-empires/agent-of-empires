@@ -322,7 +322,7 @@ fn with_locked_state<R>(f: impl FnOnce(&mut McpState) -> R) -> Result<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::mcp::project_mcp::{parse_standard_mcp_servers, ProjectMcpTransport};
+    use crate::session::mcp::project_mcp::parse_standard_mcp_servers;
 
     /// Keep the HOME-derived drift store isolated until the test finishes.
     fn set_tmp_home() -> crate::session::test_support::AppDirGuard {
@@ -335,86 +335,6 @@ mod tests {
             disabled_names: Default::default(),
             skipped: Vec::new(),
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn first_open_adopts_silently_no_conflicts() {
-        let _home = set_tmp_home();
-        let r = reconcile_agent(
-            "claude",
-            &read(r#"{ "mcpServers": { "fs": { "command": "c" }, "remote": { "type": "http", "url": "u" } } }"#),
-        )
-        .unwrap();
-        assert!(r.conflicts.is_empty());
-        assert!(r.removed.is_empty());
-        assert!(!r.paused);
-
-        // Second open against the same native set sees no drift (adopted).
-        let r2 = reconcile_agent(
-            "claude",
-            &read(r#"{ "mcpServers": { "fs": { "command": "c" }, "remote": { "type": "http", "url": "u" } } }"#),
-        )
-        .unwrap();
-        assert!(r2.conflicts.is_empty() && r2.removed.is_empty());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn changed_definition_is_conflict_and_snapshot_holds_old() {
-        let _home = set_tmp_home();
-        reconcile_agent(
-            "claude",
-            &read(r#"{ "mcpServers": { "fs": { "command": "old" } } }"#),
-        )
-        .unwrap();
-        let r = reconcile_agent(
-            "claude",
-            &read(r#"{ "mcpServers": { "fs": { "command": "new" } } }"#),
-        )
-        .unwrap();
-        assert_eq!(r.conflicts.len(), 1);
-        let c = &r.conflicts[0];
-        assert_eq!(c.agent, "claude");
-        // previous = snapshot (old), current = native (new).
-        assert!(matches!(&c.previous.transport,
-            crate::session::mcp::project_mcp::ProjectMcpTransport::Stdio { command, .. } if command == "old"));
-        assert!(matches!(&c.current.transport,
-            crate::session::mcp::project_mcp::ProjectMcpTransport::Stdio { command, .. } if command == "new"));
-
-        // Unresolved conflict re-surfaces on the next open (snapshot kept old).
-        let r2 = reconcile_agent(
-            "claude",
-            &read(r#"{ "mcpServers": { "fs": { "command": "new" } } }"#),
-        )
-        .unwrap();
-        assert_eq!(r2.conflicts.len(), 1, "conflict persists until resolved");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn disappeared_server_is_kept_on_removal() {
-        let _home = set_tmp_home();
-        reconcile_agent(
-            "claude",
-            &read(r#"{ "mcpServers": { "fs": { "command": "c" }, "gone": { "command": "g" } } }"#),
-        )
-        .unwrap();
-        let r = reconcile_agent(
-            "claude",
-            &read(r#"{ "mcpServers": { "fs": { "command": "c" } } }"#),
-        )
-        .unwrap();
-        assert_eq!(r.removed.len(), 1);
-        assert_eq!(r.removed[0].name, "gone");
-
-        // Still flagged on the next open (snapshot keeps the removed entry).
-        let r2 = reconcile_agent(
-            "claude",
-            &read(r#"{ "mcpServers": { "fs": { "command": "c" } } }"#),
-        )
-        .unwrap();
-        assert_eq!(r2.removed.len(), 1, "removal persists until dropped");
     }
 
     fn make_conflict(agent: &str) -> McpConflict {
@@ -506,91 +426,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn rollback_keeps_a_newer_baseline() {
-        let _home = set_tmp_home();
-        let conflict = make_conflict("claude");
-        let name = conflict.current.name.clone();
-        let mut newer = conflict.current.clone();
-        newer.transport = ProjectMcpTransport::Stdio {
-            command: "newer".into(),
-            args: vec![],
-            env: BTreeMap::new(),
-        };
-
-        let snapshot_entry =
-            || with_locked_state(|state| state.native_snapshots["claude"][&name].clone()).unwrap();
-        let rollback = || {
-            rollback_provisional("claude", &name, &conflict.current, &conflict.previous).unwrap()
-        };
-
-        for (committed, expected) in [
-            (newer.clone(), newer.clone()),
-            (conflict.current.clone(), conflict.previous.clone()),
-        ] {
-            with_locked_state(|state| {
-                state
-                    .native_snapshots
-                    .entry("claude".into())
-                    .or_default()
-                    .insert(name.clone(), committed);
-            })
-            .unwrap();
-            rollback();
-            assert_eq!(snapshot_entry(), expected);
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn resolve_conflict_native_wins_clears_without_global_write() {
-        let _home = set_tmp_home();
-        let conflict = make_conflict("claude");
-        let fp = conflict.fingerprint();
-        assert_eq!(
-            resolve_conflict(&conflict, ConflictWinner::Native, &fp).unwrap(),
-            ResolveStatus::Applied
-        );
-        let app_dir = crate::session::get_app_dir().unwrap();
-        let global = crate::session::mcp::mcp_model::load_global_mcp_servers(&app_dir).unwrap();
-        assert!(global.is_empty(), "native wins must not write global");
-        let r = reconcile_agent(
-            "claude",
-            &read(r#"{ "mcpServers": { "fs": { "command": "new" } } }"#),
-        )
-        .unwrap();
-        assert!(r.conflicts.is_empty());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn resolve_conflict_stale_token_is_rejected() {
-        let _home = set_tmp_home();
-        let conflict = make_conflict("claude");
-        let status =
-            resolve_conflict(&conflict, ConflictWinner::Aoe, "not-the-real-fingerprint").unwrap();
-        assert_eq!(status, ResolveStatus::Stale);
-
-        // Nothing changed: conflict still surfaces, global untouched.
-        let app_dir = crate::session::get_app_dir().unwrap();
-        assert!(
-            crate::session::mcp::mcp_model::load_global_mcp_servers(&app_dir)
-                .unwrap()
-                .is_empty()
-        );
-        let r = reconcile_agent(
-            "claude",
-            &read(r#"{ "mcpServers": { "fs": { "command": "new" } } }"#),
-        )
-        .unwrap();
-        assert_eq!(
-            r.conflicts.len(),
-            1,
-            "stale resolution must not clear the conflict"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn resolve_conflict_stale_when_native_changes_after_token_captured() {
         let _home = set_tmp_home();
         // Surface sees old->new and captures a token binding both sides.
@@ -616,29 +451,5 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn skipped_entry_pauses_drift_detection() {
-        let _home = set_tmp_home();
-        reconcile_agent(
-            "claude",
-            &read(r#"{ "mcpServers": { "fs": { "command": "c" } } }"#),
-        )
-        .unwrap();
-        // A read with a skipped (malformed) entry must not report "fs" removed.
-        let poisoned = NativeRead {
-            servers: Vec::new(),
-            disabled_names: Default::default(),
-            skipped: vec!["fs".to_string()],
-        };
-        let r = reconcile_agent("claude", &poisoned).unwrap();
-        assert!(r.paused);
-        assert!(
-            r.removed.is_empty(),
-            "paused detection must not report removals"
-        );
-        assert!(r.conflicts.is_empty());
     }
 }

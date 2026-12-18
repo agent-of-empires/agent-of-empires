@@ -1013,6 +1013,8 @@ export interface PluginAgentLaunch {
   oneshot_flag_takes_prompt?: boolean;
   instruction_flag?: string;
   model_flag?: string;
+  session_name_flag?: string;
+  oneshot_cheap_model?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
@@ -3497,6 +3499,35 @@ export async function answerAccessRequest(
     return { ok: false, code: res.headers.get("AoE-Error-Code") ?? body?.error, message: body?.message };
   } catch {
     return { ok: false };
+  }
+}
+
+/** How an answer to a plugin prompt ended. `gone`: no longer open (answered elsewhere, expired
+ *  or withdrawn). `elevation`: Allow needs the passphrase, which the fetch interceptor asks for.
+ *  `refused`: the daemon refused it, the prompt is still open. `unconfirmed`: no receipt came
+ *  back, so the daemon may have passed the answer on. */
+export type PluginPromptAnswer =
+  | { outcome: "answered"; mutation: SessionMutation | null }
+  | { outcome: "gone" | "elevation" | "refused" | "unconfirmed" };
+
+export async function answerPluginPrompt(id: string, promptId: number, accept: boolean): Promise<PluginPromptAnswer> {
+  let res: Response;
+  try {
+    res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/plugin-prompts/${encodeURIComponent(String(promptId))}`,
+      jsonInit("POST", { accept }),
+    );
+  } catch {
+    return { outcome: "unconfirmed" };
+  }
+  if (res.status === 404) return { outcome: "gone" };
+  if (res.status === 403 && res.headers.get("AoE-Error-Code") === "elevation_required") return { outcome: "elevation" };
+  if (res.status >= 500) return { outcome: "unconfirmed" };
+  if (!res.ok) return { outcome: "refused" };
+  try {
+    return { outcome: "answered", mutation: await sessionMutation(res) };
+  } catch {
+    return { outcome: "answered", mutation: null };
   }
 }
 

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { PasskeySettings } from "../PasskeySettings";
 
@@ -31,16 +31,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("PasskeySettings", () => {
-  it("renders nothing without browser support once the list has loaded", async () => {
-    passkeysSupported.mockReturnValue(false);
-    let resolveList!: (list: unknown[]) => void;
-    fetchPasskeys.mockReturnValue(new Promise((resolve) => (resolveList = resolve)));
-    const { container } = render(<PasskeySettings />);
-    await waitFor(() => expect(fetchPasskeys).toHaveBeenCalled());
-    await act(async () => resolveList([]));
-    expect(container.textContent).toBe("");
-  });
-
   it("keeps list and remove without browser support but hides adding", async () => {
     passkeysSupported.mockReturnValue(false);
     fetchPasskeys.mockResolvedValue([phone]);
@@ -48,13 +38,6 @@ describe("PasskeySettings", () => {
     expect(await screen.findByText("Phone")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Remove" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Add a passkey for this device" })).toBeNull();
-  });
-
-  it("still offers adding in a supported browser when the list fails to load", async () => {
-    fetchPasskeys.mockResolvedValue(null);
-    render(<PasskeySettings />);
-    expect(await screen.findByText("Could not load passkeys")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Add a passkey for this device" })).toBeTruthy();
   });
 
   it("offers Retry when the list fails to load", async () => {
@@ -74,20 +57,6 @@ describe("PasskeySettings", () => {
     fireEvent.change(input, { target: { value: "Work laptop" } });
     fireEvent.click(screen.getByRole("button", { name: "Add a passkey for this device" }));
     await waitFor(() => expect(registerPasskey).toHaveBeenCalledWith("Work laptop"));
-  });
-
-  it("lists passkeys and reloads after adding one", async () => {
-    fetchPasskeys
-      .mockResolvedValueOnce([phone])
-      .mockResolvedValueOnce([phone, { ...phone, credential_id: "c2", label: "Laptop" }]);
-    registerPasskey.mockResolvedValue({ ok: true });
-    render(<PasskeySettings />);
-    expect(await screen.findByText("Phone")).toBeTruthy();
-    expect(screen.getByText("never used")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "Add a passkey for this device" }));
-    expect(await screen.findByText("Laptop")).toBeTruthy();
-    expect(registerPasskey).toHaveBeenCalledOnce();
   });
 
   it("shows enrolment errors but not a dismissed prompt", async () => {

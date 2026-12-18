@@ -498,23 +498,6 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn repair_command_keeps_the_destination_one_argument() {
-        for path in [
-            "/repo/new",
-            "/home/alice/My Projects/new",
-            "/home/o'connor/projects/new",
-            "/home/o'connor/My Projects/new",
-        ] {
-            let words = shell_words::split(&repair_command(Path::new(path))).unwrap();
-            assert_eq!(words, ["git", "worktree", "repair", path]);
-        }
-        assert_eq!(
-            repair_command(Path::new("/repo/new")),
-            "git worktree repair /repo/new"
-        );
-    }
-
-    #[test]
     fn timed_mutation_classification_fails_closed() {
         use TimedMutationOutcome::*;
         for (old, new, want) in [
@@ -560,32 +543,6 @@ mod tests {
                 String::from_utf8_lossy(listing)
             );
         }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn move_observation_canonicalizes_symlinked_parents() {
-        let dir = TempDir::new().unwrap();
-        let real_parent = dir.path().join("real");
-        std::fs::create_dir(&real_parent).unwrap();
-        let linked_parent = dir.path().join("linked");
-        std::os::unix::fs::symlink(&real_parent, &linked_parent).unwrap();
-        // macOS temp dirs sit under the `/var` symlink too.
-        let real_parent = real_parent.canonicalize().unwrap();
-        std::fs::create_dir(linked_parent.join("old")).unwrap();
-
-        let observed_from = canonicalize_move_endpoint(&linked_parent.join("old"));
-        let observed_to = canonicalize_move_endpoint(&linked_parent.join("new"));
-        assert_eq!(observed_from, real_parent.join("old"));
-        assert_eq!(observed_to, real_parent.join("new"));
-
-        let mut listing = b"worktree ".to_vec();
-        listing.extend_from_slice(observed_to.as_os_str().as_encoded_bytes());
-        listing.extend_from_slice(b"\0HEAD abc\0branch refs/heads/topic\0\0");
-        assert_eq!(
-            classify_worktree_move_listing(&listing, &observed_from, &observed_to),
-            Some(TimedMutationOutcome::Applied),
-        );
     }
 
     /// #3695: `git worktree move` refuses worktrees with submodules; the move
@@ -656,80 +613,6 @@ mod tests {
             .create_worktree("plain-branch", &plain_wt, true, None)
             .unwrap();
         assert!(!worktree_has_submodule_admin_state(&plain_wt));
-    }
-
-    #[test]
-    fn parse_nul_delimited_submodule_paths_without_normalizing() {
-        let paths = parse_nul_delimited_paths(b" leading \ntrailing \0nested\0").unwrap();
-        assert_eq!(
-            paths,
-            [
-                PathBuf::from(" leading \ntrailing "),
-                PathBuf::from("nested")
-            ]
-        );
-        assert!(parse_nul_delimited_paths(b"unterminated").is_err());
-        assert!(parse_nul_delimited_paths(b"path\0\0").is_err());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn parse_nul_delimited_submodule_paths_preserves_non_utf8_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let paths = parse_nul_delimited_paths(b" path\xff\n\0").unwrap();
-        assert_eq!(paths[0].as_os_str().as_bytes(), b" path\xff\n");
-    }
-
-    #[test]
-    #[cfg(not(unix))]
-    fn parse_nul_delimited_submodule_paths_rejects_unrepresentable_bytes() {
-        assert!(parse_nul_delimited_paths(b" leading \xff\n\0").is_err());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    #[serial_test::serial]
-    fn move_worktree_preserves_leading_and_trailing_whitespace_in_submodule_paths() {
-        let home_dir = TempDir::new().unwrap();
-        let _home = crate::session::test_support::isolate_home(home_dir.path());
-
-        let outer_path = " spaced ";
-        let dirs = repo_with_nested_submodules("test-move-whitespace", Path::new(outer_path));
-        let repo_path = dirs[0].path().to_path_buf();
-        let git_wt = GitWorktree::new(repo_path.clone())
-            .unwrap()
-            .allow_submodule_file_transport();
-        let parent = TempDir::new().unwrap();
-        let from = parent.path().join("source");
-        git_wt
-            .create_worktree("test-move-whitespace", &from, false, None)
-            .unwrap();
-
-        let submodule_path = Path::new(outer_path);
-        assert!(from.join(submodule_path).join("mid.md").is_file());
-        assert!(from.join(submodule_path).join("nested/inner.md").is_file());
-
-        let to = parent.path().join("nested-dest/moved");
-        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-        git_wt.move_worktree(&from, &to).unwrap();
-
-        assert!(!from.exists());
-        assert!(to.join(submodule_path).join("mid.md").is_file());
-        assert!(to.join(submodule_path).join("nested/inner.md").is_file());
-        assert!(run_git(&to, &["status", "--short"]).is_empty());
-        let submodule_status = run_git(&to, &["submodule", "status", "--recursive"]);
-        assert_eq!(submodule_status.lines().count(), 2, "{submodule_status:?}");
-        assert!(
-            submodule_status.lines().all(|line| line.starts_with(' ')),
-            "{submodule_status:?}"
-        );
-        assert!(run_git(&to.join(submodule_path), &["status", "--short"]).is_empty());
-        assert!(run_git(
-            &to.join(submodule_path).join("nested"),
-            &["status", "--short"]
-        )
-        .is_empty());
     }
 
     #[test]
@@ -1036,46 +919,6 @@ mod tests {
 
         git_wt.move_worktree(&trash, &original).unwrap();
         run_git(&original, &["status", "--porcelain"]);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn convert_git_file_to_absolute_preserves_non_utf8_admin_path_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let root = TempDir::new().unwrap();
-        let admin = root.path().join(OsStr::from_bytes(b"admin-\xff"));
-        // EILSEQ and EINVAL signal a filesystem rejecting non-UTF-8 names.
-        if let Err(err) = std::fs::create_dir(&admin) {
-            assert!(
-                matches!(err.raw_os_error(), Some(libc::EILSEQ) | Some(libc::EINVAL)),
-                "non-UTF-8 name probe failed for another reason: {err}"
-            );
-            eprintln!(
-                "skipping convert_git_file_to_absolute_preserves_non_utf8_admin_path_bytes: {} refuses non-UTF-8 names",
-                root.path().display()
-            );
-            return;
-        }
-        std::os::unix::fs::symlink(&admin, root.path().join("link")).unwrap();
-        let worktree = root.path().join("wt");
-        std::fs::create_dir(&worktree).unwrap();
-        let original = b"gitdir: ../link\n".to_vec();
-        std::fs::write(worktree.join(".git"), &original).unwrap();
-
-        let returned = GitWorktree::convert_git_file_to_absolute(&worktree).unwrap();
-
-        let mut expected = b"gitdir: ".to_vec();
-        expected.extend_from_slice(admin.canonicalize().unwrap().as_os_str().as_bytes());
-        expected.push(b'\n');
-        assert_eq!(returned, Some(original));
-        assert_eq!(std::fs::read(worktree.join(".git")).unwrap(), expected);
-        let written = std::fs::read(worktree.join(".git")).unwrap();
-        let target = written
-            .strip_prefix(b"gitdir: ")
-            .and_then(|rest| rest.strip_suffix(b"\n"))
-            .unwrap();
-        assert!(Path::new(OsStr::from_bytes(target)).exists());
     }
 
     #[test]

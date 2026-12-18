@@ -7,6 +7,7 @@ import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
 import { requestNavigate } from "../../lib/sessionRoute";
 import { CornerCount } from "../CornerCount";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
+import { COUNT_PILL } from "../sidebar/styles";
 
 /** Idle color for a sidebar action row. The open page replaces it with the session row's active fill. */
 export const sidebarRowIdleClass = "text-text-secondary hover:bg-surface-800 hover:text-text-primary";
@@ -23,7 +24,7 @@ function PageIconCount({ page }: { page: PluginPage }) {
   );
 }
 
-/** The page's count at the end of a row. Decorative: the row's name carries it. */
+/** The page's count as an accent pill at the end of a row. Decorative: the row's name carries it. */
 export function PageRowCount({ page }: { page: PluginPage }) {
   const count = pageCount(usePluginUiEntries(), page);
   if (!count) return null;
@@ -31,7 +32,7 @@ export function PageRowCount({ page }: { page: PluginPage }) {
     <span
       aria-hidden="true"
       data-testid="plugin-page-count"
-      className="ml-auto shrink-0 font-mono max-md:text-[14px] md:text-meta tabular-nums text-text-dim"
+      className={`ml-auto ${COUNT_PILL} font-mono bg-brand-600 text-text-on-brand`}
     >
       {countText(count.count)}
     </span>

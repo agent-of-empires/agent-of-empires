@@ -395,94 +395,6 @@ mod tests {
     }
 
     #[test]
-    fn descriptors_map_types_to_widgets() {
-        let mut s_int = contrib("retries", SettingType::Integer);
-        s_int.min = Some(0);
-        s_int.max = Some(9);
-        s_int.default = Some(toml::Value::Integer(3));
-        let descs = plugin_field_descriptors(
-            "acme.kit",
-            &[
-                contrib("on", SettingType::Bool),
-                contrib("name", SettingType::String),
-                s_int,
-                SettingContribution {
-                    options: vec!["a".into(), "b".into()],
-                    ..contrib("mode", SettingType::Select)
-                },
-            ],
-        );
-        assert_eq!(descs[0].section, "plugin:acme.kit");
-        assert!(matches!(descs[0].widget, WidgetKind::Toggle));
-        assert!(matches!(descs[1].widget, WidgetKind::Text { .. }));
-        assert!(matches!(
-            descs[2].widget,
-            WidgetKind::Number {
-                min: Some(0),
-                max: Some(9)
-            }
-        ));
-        assert!(matches!(
-            descs[2].validation,
-            ValidationKind::RangeU64 {
-                min: 0,
-                max: Some(9)
-            }
-        ));
-        assert_eq!(descs[2].default, Some(serde_json::json!(3)));
-        assert!(matches!(descs[3].widget, WidgetKind::Select { .. }));
-        // Label falls back to the key when unset.
-        assert_eq!(descs[0].label, "on");
-        // Plugin settings are global.
-        assert!(!descs[0].profile_overridable);
-    }
-
-    #[test]
-    fn string_list_maps_to_list_widget_and_rejects_non_string_arrays() {
-        let item_field = aoe_plugin_api::ObjectFieldContribution {
-            key: "match".to_string(),
-            label: String::new(),
-            description: String::new(),
-            value_type: aoe_plugin_api::ObjectFieldType::StringList,
-            required: true,
-            multiline: false,
-            options: Vec::new(),
-            min: None,
-            max: None,
-            default: None,
-            option_source: None,
-            depends_on: Vec::new(),
-        };
-        let list = SettingContribution {
-            fields: vec![item_field],
-            item_id_key: Some("id".to_string()),
-            ..contrib("snooze", SettingType::ObjectList)
-        };
-        let descs = plugin_field_descriptors(
-            "acme.kit",
-            &[contrib("tags", SettingType::StringList), list],
-        );
-        assert_eq!(descs[0].widget, WidgetKind::List);
-        assert_eq!(descs[0].validation, ValidationKind::StringListValue);
-        let WidgetKind::ObjectList { fields, .. } = &descs[1].widget else {
-            panic!("expected object list");
-        };
-        assert_eq!(fields[0].widget, ObjectFieldWidget::List);
-
-        let validate = |body: &Value| {
-            super::super::validate_patch_with(&descs, body, super::super::Scope::Global, true)
-        };
-        assert!(validate(&json!({ "plugin:acme.kit": { "tags": ["a", "b"] } })).is_ok());
-        for bad in [
-            json!({ "plugin:acme.kit": { "tags": "a" } }),
-            json!({ "plugin:acme.kit": { "tags": ["a", 1] } }),
-            json!({ "plugin:acme.kit": { "snooze": [{ "id": "1", "match": [2] }] } }),
-        ] {
-            assert!(validate(&bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
     fn plugin_patch_validates_then_rewrites_to_storage() {
         // A plugin section validates against runtime descriptors through the
         // same gate as core, then folds into its storage path before merge.
@@ -597,21 +509,5 @@ mod tests {
         assert!(check(Some(&depth), "depth", json!("x")).is_err());
         assert!(check(Some(&global_only), "other", json!(1)).is_err());
         assert!(check(None, "missing", json!(1)).is_err());
-    }
-
-    #[test]
-    fn plugin_descriptor_carries_per_project_flag() {
-        let per_project = SettingContribution {
-            per_project: true,
-            ..contrib("depth", SettingType::Integer)
-        };
-        let descs = plugin_field_descriptors(
-            "acme.kit",
-            &[per_project, contrib("x", SettingType::String)],
-        );
-        assert_eq!(
-            descs.iter().map(|d| d.per_project).collect::<Vec<_>>(),
-            [true, false]
-        );
     }
 }

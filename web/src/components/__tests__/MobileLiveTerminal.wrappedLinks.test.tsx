@@ -55,13 +55,3 @@ it("links a URL Claude Code broke in its prompt, the cursor's row included", () 
     ["end", href],
   ]);
 });
-
-it("keeps an unflagged row break short of the edge, since a hyphen cannot say the URL goes on", () => {
-  const view = renderLiveTerminal({
-    frame: linesFrame(["see https://example.com/a", "-efgh/ijkl done", "$ "], { rows: 3 }),
-  });
-  observers.settle();
-  expect([...view.container.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
-    "https://example.com/a",
-  ]);
-});

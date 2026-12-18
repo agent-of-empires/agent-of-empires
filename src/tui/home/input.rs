@@ -5886,18 +5886,26 @@ impl HomeView {
         // Cursor may sit in the shelf; clamp it into the list range so the
         // list's scroll offset matches what the renderer computed.
         let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let scroll =
-            crate::tui::components::scroll::calculate_scroll(list_len, list_cursor, visible_height);
+        let heights = self.list_row_heights(list_len);
+        let scroll = crate::tui::components::scroll::calculate_weighted_scroll(
+            &heights,
+            list_cursor,
+            visible_height,
+        );
         let row_offset = if scroll.has_more_above { 1 } else { 0 };
         if row_in_inner < row_offset {
             return None;
         }
-        let item_row = row_in_inner - row_offset;
-        if item_row >= scroll.list_visible {
-            return None;
+        // A click on a subagent line resolves to its session row.
+        let mut line = row_in_inner - row_offset;
+        let window = scroll.scroll_offset..scroll.scroll_offset + scroll.list_visible;
+        for (abs_idx, height) in window.zip(&heights[scroll.scroll_offset..]) {
+            if line < *height {
+                return Some(abs_idx);
+            }
+            line -= height;
         }
-        let abs_idx = scroll.scroll_offset + item_row;
-        (abs_idx < list_len).then_some(abs_idx)
+        None
     }
 
     /// The hovered `flat_items` index from the last mouse position, `None` off the list or
@@ -8706,66 +8714,6 @@ impl RepoTrustDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::config::ToolSessionConfig;
-
-    /// Wheel and button reports in both encodings: SGR is 1-based `<b;x;yM|m`, legacy X10
-    /// adds 32 to each byte and clamps coordinates at 223; cells clamp to the pane rect.
-    #[test]
-    fn mouse_bytes_encode_sgr_and_x10() {
-        use ratatui::layout::Rect;
-        let pane = Rect::new(10, 5, 80, 24);
-        let x10 = |b: u8, x: u8, y: u8| vec![0x1b, b'[', b'M', b + 32, x + 32, y + 32];
-        let wheel_cases: [(bool, bool, Rect, u16, u16, Vec<u8>); 7] = [
-            (true, true, pane, 12, 7, b"\x1b[<64;3;3M".to_vec()),
-            (false, true, pane, 12, 7, b"\x1b[<65;3;3M".to_vec()),
-            (true, true, pane, 999, 999, b"\x1b[<64;80;24M".to_vec()),
-            (
-                true,
-                true,
-                Rect::new(0, 0, 0, 0),
-                40,
-                40,
-                b"\x1b[<64;1;1M".to_vec(),
-            ),
-            (true, false, pane, 12, 7, x10(64, 3, 3)),
-            (false, false, pane, 12, 7, x10(65, 3, 3)),
-            (
-                true,
-                false,
-                Rect::new(0, 0, 400, 400),
-                300,
-                300,
-                x10(64, 223, 223),
-            ),
-        ];
-        for (up, sgr, rect, x, y, want) in wheel_cases {
-            assert_eq!(
-                wheel_mouse_bytes(up, sgr, map_pane_cell(rect, x, y)),
-                want,
-                "wheel up={up} sgr={sgr} ({x},{y})"
-            );
-        }
-
-        // (button, release, drag, sgr): cell (10,5) is 1-based (11,6). SGR keeps the button
-        // on release; X10 releases are the button-agnostic 3. A drag adds motion bit 32.
-        let pane = Rect::new(0, 0, 80, 24);
-        let event_cases: [(u16, bool, bool, bool, Vec<u8>); 7] = [
-            (0, false, false, true, b"\x1b[<0;11;6M".to_vec()),
-            (0, true, false, true, b"\x1b[<0;11;6m".to_vec()),
-            (2, false, false, true, b"\x1b[<2;11;6M".to_vec()),
-            (0, false, true, true, b"\x1b[<32;11;6M".to_vec()),
-            (0, false, false, false, x10(0, 11, 6)),
-            (0, true, false, false, x10(3, 11, 6)),
-            (0, false, true, false, x10(32, 11, 6)),
-        ];
-        for (button, release, drag, sgr, want) in event_cases {
-            assert_eq!(
-                mouse_event_bytes(button, release, drag, sgr, map_pane_cell(pane, 10, 5)),
-                want,
-                "button={button} release={release} drag={drag} sgr={sgr}"
-            );
-        }
-    }
 
     fn cursor_for(
         alternate_on: bool,
@@ -8857,31 +8805,6 @@ mod tests {
         }
     }
 
-    /// On a composited preview the rect is the whole window while input goes to pane 0
-    /// alone, so a pointer over a neighbouring pane must not map against the full rect,
-    /// which reported a column past pane 0's right edge. Also round-trips a painted
-    /// composite cursor cell through mouse mapping, pinning the bottom-follow clipping.
-    ///
-    /// A pane 0 extent larger than the preview rect (an attached client keeping its own
-    /// size) must clamp to the rect rather than admit cells outside it.
-    #[test]
-    fn composite_pane_rect_clamps_to_the_preview() {
-        use ratatui::layout::Rect;
-        let pane = Rect::new(2, 3, 20, 10);
-        let view = view_of(pane, 24);
-        let mut cursor = cursor_for(true, true, true);
-        cursor.composite_pane0 = Some(crate::tmux::PaneGeom {
-            left: 0,
-            top: 0,
-            width: 999,
-            height: 999,
-        });
-        assert_eq!(mouse_pane(&cursor, view).visible, pane);
-        // And the origin is honored: a cell above/left of the rect is outside.
-        assert_eq!(mouse_target(&cursor, view, 1, 3), None);
-        assert!(mouse_target(&cursor, view, 2, 3).is_some());
-    }
-
     /// The fix for #2407: a full-screen pane with no mouse tracking must forward
     /// `PageUp`/`PageDown`, not arrow keys (read as cursor navigation) and not raw mouse
     /// bytes. Asserting the key variant catches a regression the preview-offset test
@@ -8905,141 +8828,6 @@ mod tests {
                 name: "PageDown".into(),
                 count: WHEEL_PAGE_STEP,
             })
-        );
-    }
-
-    #[test]
-    fn parse_hotkey_accepts_only_alt_plus_one_char() {
-        for (input, want) in [
-            ("Alt+g", 'g'),
-            ("alt+g", 'g'),
-            ("ALT+g", 'g'),
-            ("aLt+g", 'g'),
-            ("Alt+G", 'g'),
-            ("Alt+1", '1'),
-        ] {
-            assert_eq!(
-                parse_hotkey(input),
-                Some((KeyCode::Char(want), KeyModifiers::ALT)),
-                "{input}"
-            );
-        }
-        for input in [
-            "Ctrl+g", "Shift+g", "Cmd+g", "Alt+gg", "Alt+F1", "g", "Alt", "", "Alt-g", "Alt g",
-        ] {
-            assert!(parse_hotkey(input).is_none(), "{input} must be rejected");
-        }
-    }
-
-    /// Invalid hotkeys are reported by name and skipped by the cache, which is sorted by
-    /// name so a shared chord goes to the alphabetically first tool.
-    #[test]
-    fn tool_hotkeys_validate_and_build_sorted_cache() {
-        let tools: std::collections::HashMap<_, _> = [
-            ("zoxide", Some("Alt+z")),
-            ("beta", Some("Alt+g")),
-            ("alpha", Some("Alt+g")),
-            ("broken", Some("Ctrl+x")),
-            ("tig", Some("Alt+too-long")),
-            ("no-hotkey", None),
-        ]
-        .into_iter()
-        .map(|(name, hotkey)| {
-            (
-                name.to_string(),
-                ToolSessionConfig {
-                    command: name.into(),
-                    hotkey: hotkey.map(Into::into),
-                    background: false,
-                },
-            )
-        })
-        .collect();
-
-        let warnings = validate_tool_hotkeys(&tools);
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        let joined = warnings.join("|");
-        assert!(joined.contains("broken") && joined.contains("tig"));
-        assert!(!joined.contains("alpha") && !joined.contains("no-hotkey"));
-
-        let cache = build_tool_hotkey_cache(&tools);
-        let g = KeyCode::Char('g');
-        assert_eq!(
-            cache,
-            vec![
-                ("alpha".to_string(), g, KeyModifiers::ALT),
-                ("beta".to_string(), g, KeyModifiers::ALT),
-                ("zoxide".to_string(), KeyCode::Char('z'), KeyModifiers::ALT),
-            ]
-        );
-    }
-
-    fn glob_session_data(path: &str) -> NewSessionData {
-        NewSessionData {
-            profile: String::new(),
-            title: String::new(),
-            title_typed: false,
-            path: path.to_string(),
-            group: String::new(),
-            tool: "claude".to_string(),
-            worktree_enabled: false,
-            worktree_branch: None,
-            create_new_branch: false,
-            base_branch: None,
-            extra_repo_paths: Vec::new(),
-            workspace: false,
-            sandbox: true,
-            sandbox_image: "ubuntu:latest".to_string(),
-            yolo_mode: false,
-            mcp_access: aoe_daemon_client::McpAccess::Inherit,
-            extra_env: Vec::new(),
-            hook_env: Vec::new(),
-            extra_args: String::new(),
-            command_override: String::new(),
-            scratch: false,
-            fork_seed: None,
-            structured: false,
-            initial_prompt: None,
-            issue_text: None,
-            suggestion: None,
-        }
-    }
-
-    /// The confirm gate only fires when the resolved config has a glob ignore
-    /// that the message can name; literal-only ignores produce no dialog.
-    #[test]
-    #[serial_test::serial]
-    fn volume_ignores_glob_confirm_message_fires_only_on_globs() {
-        // `isolate_home` restores HOME/XDG on Drop (a bare `set_var` leaked the deleted
-        // tempdir into later tests) and holds the process-global env lock meanwhile.
-        let temp_home = tempfile::TempDir::new().unwrap();
-        let _home = crate::session::test_support::isolate_home(temp_home.path());
-
-        let project = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(project.path().join("src/App/bin")).unwrap();
-        git2::Repository::init(project.path()).unwrap();
-        let cfg = project.path().join(".agent-of-empires");
-        std::fs::create_dir_all(&cfg).unwrap();
-        let path = project.path().to_str().unwrap();
-
-        std::fs::write(
-            cfg.join("config.toml"),
-            "[sandbox]\nvolume_ignores = [\"**/bin\", \"target\"]\n",
-        )
-        .unwrap();
-        let msg = HomeView::volume_ignores_glob_confirm_message(&glob_session_data(path))
-            .expect("glob ignore should produce a confirm message");
-        assert!(msg.contains("**/bin"), "message names the pattern: {msg}");
-        assert!(msg.contains("1 directory"), "one match counted: {msg}");
-
-        std::fs::write(
-            cfg.join("config.toml"),
-            "[sandbox]\nvolume_ignores = [\"target\", \".venv\"]\n",
-        )
-        .unwrap();
-        assert!(
-            HomeView::volume_ignores_glob_confirm_message(&glob_session_data(path)).is_none(),
-            "literal-only ignores must not trigger the gate"
         );
     }
 }

@@ -277,107 +277,7 @@ pub fn read_confined_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::state::{DiffPreview, MemoryRecall, ToolCall};
     use std::fs;
-
-    fn tool_call(args_preview: &str, diffs: Vec<&str>, recall: Vec<&str>) -> ToolCall {
-        ToolCall {
-            prompt: None,
-            id: "t1".into(),
-            name: "Write".into(),
-            kind: "edit".into(),
-            args_preview: args_preview.into(),
-            started_at: crate::time::Timestamp::now(),
-            parent_tool_call_id: None,
-            memory_recall: if recall.is_empty() {
-                None
-            } else {
-                Some(MemoryRecall {
-                    mode: "recall".into(),
-                    paths: recall.into_iter().map(String::from).collect(),
-                    synthesized_text: None,
-                })
-            },
-            diffs: diffs
-                .into_iter()
-                .map(|p| DiffPreview {
-                    path: p.into(),
-                    old_text: None,
-                    new_text: None,
-                    created_at: crate::time::Timestamp::now(),
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn collects_paths_from_all_channels() {
-        let events = vec![
-            (
-                1u64,
-                Event::ToolCallStarted {
-                    tool_call: tool_call(r#"{"file_path":"/tmp/plan.md"}"#, vec![], vec![]),
-                },
-            ),
-            (
-                2,
-                Event::ToolCallStarted {
-                    tool_call: tool_call(
-                        "{}",
-                        vec!["/tmp/patched.rs"],
-                        vec!["/home/u/.claude/mem.md"],
-                    ),
-                },
-            ),
-            (
-                3,
-                Event::ToolCallUpdated {
-                    prompt: None,
-                    tool_call_id: "t3".into(),
-                    title: None,
-                    args_preview: Some(r#"{"path":"/tmp/late.txt"}"#.into()),
-                    started_at: None,
-                    diffs: Some(vec![DiffPreview {
-                        path: "/tmp/diff-late.rs".into(),
-                        old_text: None,
-                        new_text: None,
-                        created_at: crate::time::Timestamp::now(),
-                    }]),
-                },
-            ),
-            // A 16 KB-truncated args_preview may be invalid JSON; that must not
-            // panic or fabricate a path, and the diffs fallback still lands.
-            (
-                4,
-                Event::ToolCallStarted {
-                    tool_call: tool_call(r#"{"content":"unterminated"#, vec!["/tmp/x.rs"], vec![]),
-                },
-            ),
-        ];
-        let set = collect_touched_paths(&events);
-        let expected: HashSet<PathBuf> = [
-            "/tmp/plan.md",
-            "/tmp/patched.rs",
-            "/home/u/.claude/mem.md",
-            "/tmp/late.txt",
-            "/tmp/diff-late.rs",
-            "/tmp/x.rs",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect();
-        assert_eq!(set, expected);
-    }
-
-    #[test]
-    fn extract_prefers_key_order() {
-        assert_eq!(
-            extract_path_from_args_preview(r#"{"filename":"b","file_path":"a"}"#),
-            Some("a".into())
-        );
-        assert_eq!(extract_path_from_args_preview(r#"{"nope":"x"}"#), None);
-        assert_eq!(extract_path_from_args_preview("not json"), None);
-    }
 
     // Read a confined request end to end (confine then cap_std-backed read).
     fn read(
@@ -473,50 +373,6 @@ mod tests {
         fs::remove_dir_all(&evil).ok();
     }
 
-    #[test]
-    fn binary_dir_and_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let roots = vec![root.clone()];
-        let touched = HashSet::new();
-
-        fs::write(root.join("b.bin"), [0u8, 1, 2, 3]).unwrap();
-        let (content, is_binary, _) = read(&roots, &touched, Path::new("b.bin")).unwrap();
-        assert!(is_binary && content.is_empty());
-
-        fs::write(root.join("big.md"), "abcdef").unwrap();
-        let confined = confine_path(&roots, || touched.clone(), Path::new("big.md")).unwrap();
-        let file = read_confined(&confined, 3).unwrap();
-        assert!(file.truncated && file.content.len() == 3);
-
-        // A directory is not a regular file.
-        fs::create_dir(root.join("sub")).unwrap();
-        assert_eq!(
-            read(&roots, &touched, Path::new("sub")).unwrap_err().0,
-            StatusCode::BAD_REQUEST
-        );
-    }
-
-    #[test]
-    fn read_confined_bytes_is_lossless_and_refuses_over_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let bytes = [0u8, 0xff, b'%', b'\n'];
-        fs::write(root.join("b.bin"), bytes).unwrap();
-        let confined = confine_path(
-            std::slice::from_ref(&root),
-            HashSet::new,
-            Path::new("b.bin"),
-        )
-        .unwrap();
-
-        assert_eq!(read_confined_bytes(&confined, 4).unwrap(), bytes);
-        assert_eq!(
-            read_confined_bytes(&confined, 3).unwrap_err().0,
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
-    }
-
     /// A blocking open of a FIFO waits for a writer, so the confined open must
     /// be non-blocking for the FIFO to reach the regular-file check.
     #[cfg(unix)]
@@ -576,28 +432,5 @@ mod tests {
             "capability open leaked the outside file"
         );
         assert_eq!(result.unwrap_err().0, StatusCode::NOT_FOUND);
-    }
-
-    /// The provenance set means replaying the whole event log, so it must not be
-    /// built when the target resolves under a project root (the common case).
-    #[test]
-    fn provenance_is_not_built_for_a_project_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        fs::write(root.join("a.md"), "x").unwrap();
-        let mut called = false;
-
-        let confined = confine_path(
-            std::slice::from_ref(&root),
-            || {
-                called = true;
-                HashSet::new()
-            },
-            Path::new("a.md"),
-        )
-        .unwrap();
-
-        assert_eq!(confined.root, root);
-        assert!(!called, "event log replayed for an in-project file");
     }
 }

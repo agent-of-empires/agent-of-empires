@@ -713,6 +713,19 @@ pub struct AcpConfig {
         web = "local_only:names accounts whose config directories hold credentials"
     )]
     pub rate_limit_failover_accounts: Vec<String>,
+    /// With failover on, treat `rate_limit_failover_accounts` as a preference order: a session
+    /// on one of them is created, started, restarted and woken by a prompt on the first account
+    /// that is not limited, unless the user pinned it by naming one account. Choosing the plain
+    /// agent frees it again. Order the pool from the smallest plan to the largest so the largest
+    /// stays the fallback.
+    #[serde(default)]
+    #[setting(
+        label = "Prefer the first free failover account",
+        widget = "toggle",
+        summary = "Start, restart and wake Sessions on the first failover account that is not limited, unless you named one account for them.",
+        web = "local_only:moves sessions between configured accounts"
+    )]
+    pub rate_limit_prefer_first_account: bool,
     /// Allow the web dashboard's "Update & restart" control to run the
     /// agent's `npm install -g <pkg>` on the host and respawn the worker.
     /// Off by default: the daemon executing a global package install is a
@@ -809,6 +822,7 @@ impl Default for AcpConfig {
             rate_limit_auto_resume: false,
             rate_limit_failover: false,
             rate_limit_failover_accounts: Vec::new(),
+            rate_limit_prefer_first_account: false,
             allow_agent_install: false,
             auto_install_adapters: true,
             acp_defaults: HashMap::new(),
@@ -2764,6 +2778,7 @@ pub struct WebConfig {
     #[setting(
         label = "Notifications from plugins",
         widget = "custom:plugin-notifications",
+        validate = "string_set",
         global_only,
         summary = "Turn a plugin off to silence it on your devices. Its messages in the dashboard still show."
     )]

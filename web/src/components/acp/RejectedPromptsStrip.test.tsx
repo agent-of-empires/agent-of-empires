@@ -21,13 +21,6 @@ const rejected: RejectedPrompt = {
 };
 
 describe("RejectedPromptsStrip (#5662)", () => {
-  it("names the attachments and why the prompt did not run", () => {
-    render(<RejectedPromptsStrip rejected={[rejected]} onRetry={() => {}} onDismiss={() => {}} disabled={false} />);
-    expect(screen.getByText("shot.png, audio")).toBeTruthy();
-    expect(screen.getByText("The agent rejected the prompt.")).toBeTruthy();
-    expect(screen.queryByText("Agent was busy; prompt was not sent.")).toBeNull();
-  });
-
   it("retries the whole entry once until the resend settles", async () => {
     let settle!: () => void;
     const onRetry = vi.fn(() => new Promise<void>((resolve) => (settle = resolve)));

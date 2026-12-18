@@ -1343,9 +1343,19 @@ export function SessionWizard({
         setExtensionOfferNotice("Confirm your passphrase, then try again.");
         return false;
       }
+      // The dialog hands focus back where it was, unless that was Launch, which is disabled now.
+      // A modal opened over the offer, such as the passphrase prompt, keeps it.
+      const holder = document.activeElement?.closest<HTMLElement>('[aria-modal="true"]');
+      if (!holder || holder.dataset.testid === "agent-extension-dialog") panelRef.current?.focus();
       setExtensionOffer(null);
       setExtensionOfferNotice(null);
-      if (!result.ok && (!install ? result.code !== "elevation_required" : true)) {
+      if (!result.ok && install && !result.code && !result.message) {
+        // No answer in time is no refusal: the Daemon goes on with an install it has started.
+        const [what, missing] = pending.offer.is_update ? ["update", "the new version"] : ["install", "it"];
+        toastBus.handler?.error(
+          `Companion extension ${what} not confirmed. It may still finish, so this session may not have ${missing}.`,
+        );
+      } else if (!result.ok && (install || result.code !== "elevation_required")) {
         toastBus.handler?.error(
           `Companion extension not ${install ? "installed" : "saved"}: ${result.message ?? "the Daemon did not confirm it"}`,
         );
@@ -1922,9 +1932,10 @@ export function SessionWizard({
       onBackdrop={onClose}
       // Phones get a bottom sheet sized to its content, so Launch sits under the last row
       // within thumb reach; a long panel grows it to just below the notch and scrolls.
-      panelClassName="md:max-w-lg md:max-h-[min(720px,90vh)]"
+      panelClassName="outline-none md:max-w-lg md:max-h-[min(720px,90vh)]"
       panelProps={{
         ref: panelRef,
+        tabIndex: -1,
         "data-testid": "session-wizard",
         "data-no-bare-shortcuts": true,
         role: "dialog",
