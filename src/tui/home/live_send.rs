@@ -1674,8 +1674,9 @@ impl LiveCaptureWorker {
                 // channel, and resetting the arm latch lets a later re-enable arm afresh for
                 // the same target instead of waiting for a retarget.
                 #[cfg(unix)]
-                let vt_enabled =
-                    !pinned && !scripted_capture && vt_enabled_cell.load(Ordering::Relaxed);
+                let vt_enabled = target.pane.is_none()
+                    && !scripted_capture
+                    && vt_enabled_cell.load(Ordering::Relaxed);
                 #[cfg(unix)]
                 let clipboard_capture_enabled = !pinned
                     && !scripted_capture
@@ -1728,7 +1729,7 @@ impl LiveCaptureWorker {
                     // live mode. With a VT channel armed it costs no more per frame than an
                     // unsplit session: pane 0 still comes from the grid, and only the panes
                     // beside it are re-captured, on their own cadence.
-                    let composite = pane_count > 1;
+                    let composite = !pinned && pane_count > 1;
                     // An OSC 52 clipboard write the displayed pane emitted since the last
                     // cycle, published below under the same retarget guard as the cursor.
                     #[cfg(unix)]
@@ -1814,6 +1815,7 @@ impl LiveCaptureWorker {
                                 .clone()
                                 .expect("authorized VT arm must retain its native lease");
                             last_vt_arm = Some(std::time::Instant::now());
+                            let receipt = target.receipt.clone();
                             pending_vt_arm = Some(PendingArm::spawn(
                                 name.to_owned(),
                                 generation_now,
@@ -1829,7 +1831,12 @@ impl LiveCaptureWorker {
                                                 name, &deadline,
                                             )
                                         })
-                                        .and_then(Result::ok);
+                                        .and_then(Result::ok)
+                                        .filter(|channel| {
+                                            receipt.as_deref().is_none_or(|receipt| {
+                                                channel.matches_input_pane(receipt)
+                                            })
+                                        });
                                     #[cfg(feature = "e2e-tests")]
                                     vt_arm_test_support::report(observation, channel.as_deref());
                                     channel

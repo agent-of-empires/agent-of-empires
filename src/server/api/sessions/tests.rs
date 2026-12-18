@@ -624,6 +624,71 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
 
 #[tokio::test]
 #[serial_test::serial]
+async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
+    use axum::body::to_bytes;
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    crate::session::config::update_config(|config| {
+        config.tools.insert(
+            "proof".into(),
+            crate::session::config::ToolSessionConfig {
+                command: "exec cat".into(),
+                ..Default::default()
+            },
+        );
+    })?;
+    let mut row = Instance::new("aux prepared pane", "/tmp");
+    row.source_profile = "default".into();
+    let id = row.id.clone();
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    for tool in [false, true] {
+        let response = if tool {
+            ensure_tool(
+                State(state.clone()),
+                Path(id.clone()),
+                Ok(Json(crate::daemon::EnsureToolBody {
+                    tool_name: "proof".into(),
+                    size: None,
+                    adoption: None,
+                })),
+            )
+            .await
+            .into_response()
+        } else {
+            ensure_terminal(
+                State(state.clone()),
+                Path(id.clone()),
+                axum::extract::Query(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
+                Ok(None),
+            )
+            .await
+            .into_response()
+        };
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 16_384).await?;
+        assert!(status.is_success(), "{tool}: {status} {body:?}");
+        let prepared: crate::daemon::TerminalTarget = serde_json::from_slice(&body)?;
+        let _owned = crate::tmux::test_helpers::TmuxTestSession::from_name(&prepared.tmux_session);
+        let receipt = prepared
+            .input_pane
+            .expect("auxiliary Ensure must return its proof");
+        let session = crate::tmux::Session::from_name(&prepared.tmux_session);
+        assert_eq!(
+            session.observe_input_pane(&receipt.identity.pane_id)?,
+            receipt
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn tool_ensure_refuses_restricted_or_degraded_runtime() {
     let _home = crate::session::test_support::isolate_app_dir();
     for (read_only, cityhall, degraded, status, code) in [

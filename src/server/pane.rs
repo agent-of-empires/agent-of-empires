@@ -406,26 +406,31 @@ pub(super) async fn publish_auxiliary_after_ensure(
     state: &Arc<AppState>,
     mut instance: crate::session::Instance,
     target: crate::session::AuxiliaryTarget,
-) -> anyhow::Result<crate::daemon::RuntimeCursor> {
+    name: String,
+) -> anyhow::Result<(
+    crate::daemon::RuntimeCursor,
+    crate::session::LegacyToolObservation,
+)> {
     let namespace = state.profile_namespace.read().await;
     let lock = state.instance_lock(&instance.id).await;
     let guard = lock.lock().await;
     let id = instance.id.clone();
     let worker_state = state.clone();
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let native = super::session_store::NativeSessionStore::open(
             worker_state,
             &instance.source_profile,
             None,
         )?;
-        let (_ownership, _) = sample_auxiliary_after_ensure(&native, &mut instance, target, None)?;
-        Ok(())
+        let (_ownership, receipt) =
+            sample_auxiliary_after_ensure(&native, &mut instance, target, Some(&name))?;
+        receipt.ok_or_else(|| AuxiliaryTargetUnavailable.into())
     })
     .await?;
     drop(guard);
     drop(namespace);
     let snapshot = state.runtime.publish(state).await?;
-    result?;
+    let receipt = result?;
     anyhow::ensure!(
         snapshot.value.contents.health == crate::daemon::RuntimeHealth::Healthy,
         crate::session::NativeStoreUnavailable
@@ -439,7 +444,7 @@ pub(super) async fn publish_auxiliary_after_ensure(
             .any(|row| row.id == id),
         crate::session::LifecycleReservationError::Superseded
     );
-    Ok(snapshot.value.cursor.clone())
+    Ok((snapshot.value.cursor.clone(), receipt))
 }
 
 pub(super) enum AuxiliaryStopRequest {
@@ -814,11 +819,10 @@ pub(crate) async fn respawn_container_if_dead(
         });
     }
 
-    let (target, _, receipt) =
-        ensure_native_container_terminal(state, id, index, None, Some(inst)).await?;
+    let (target, _) = ensure_native_container_terminal(state, id, index, None, Some(inst)).await?;
     Ok(LiveShellTarget {
         name: target.tmux_session,
-        receipt,
+        receipt: target.input_pane,
     })
 }
 
@@ -828,11 +832,7 @@ pub(crate) async fn ensure_native_container_terminal(
     index: u32,
     size: Option<(u16, u16)>,
     selected: Option<&crate::session::Instance>,
-) -> anyhow::Result<(
-    crate::daemon::TerminalTarget,
-    crate::daemon::RuntimeCursor,
-    Option<crate::session::LegacyToolObservation>,
-)> {
+) -> anyhow::Result<(crate::daemon::TerminalTarget, crate::daemon::RuntimeCursor)> {
     let selection = selected.map(|row| {
         (
             row.source_profile.clone(),
@@ -842,7 +842,7 @@ pub(crate) async fn ensure_native_container_terminal(
     });
     let worker_state = state.clone();
     let worker_id = id.to_owned();
-    let (target, receipt) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let target = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let handle = tokio::runtime::Handle::current();
         let acquire_scope = || {
             let namespace = handle.block_on(worker_state.profile_namespace.read());
@@ -862,7 +862,6 @@ pub(crate) async fn ensure_native_container_terminal(
             &instance.source_profile,
             None,
         )?;
-        let needs_receipt = selection.is_some();
         let prior_identity_publisher = instance.identity_publisher_launched;
         let mut minted_env = false;
         let (terminal, created) = instance.start_container_terminal_with_hook_in(
@@ -901,7 +900,7 @@ pub(crate) async fn ensure_native_container_terminal(
             &native,
             &mut instance,
             crate::session::AuxiliaryTarget::Container { index },
-            needs_receipt.then_some(terminal.name()),
+            Some(terminal.name()),
         )?;
         let identity = (
             instance.lifecycle_generation,
@@ -919,7 +918,7 @@ pub(crate) async fn ensure_native_container_terminal(
             agent_process_confirmed: false,
             agent_pane_id: None,
             agent_pane_identity: None,
-            input_pane: None,
+            input_pane: receipt,
         };
         let publication = handle.block_on(worker_state.publication.write());
         let mut rows = handle.block_on(worker_state.instances.write());
@@ -952,7 +951,7 @@ pub(crate) async fn ensure_native_container_terminal(
         }
         drop(rows);
         drop(publication);
-        Ok((target, receipt))
+        Ok(target)
     })
     .await??;
     let snapshot = state.runtime.publish(state).await?;
@@ -969,7 +968,7 @@ pub(crate) async fn ensure_native_container_terminal(
             .any(|row| row.id == id),
         crate::session::LifecycleReservationError::Superseded
     );
-    Ok((target, snapshot.value.cursor.clone(), receipt))
+    Ok((target, snapshot.value.cursor.clone()))
 }
 
 /// Send a close frame on a socket we're about to drop before the main loop.
@@ -1357,6 +1356,7 @@ mod tests {
             crate::session::AuxiliaryTarget::Tool {
                 tool_name: "probe".into(),
             },
+            String::new(),
         )
         .await
         .unwrap_err();

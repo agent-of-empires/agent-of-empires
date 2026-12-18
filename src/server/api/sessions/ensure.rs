@@ -135,13 +135,14 @@ pub async fn ensure_tool(
                 &state,
                 instance,
                 crate::session::AuxiliaryTarget::Tool { tool_name },
+                tool.session_name().to_owned(),
             )
             .await
-            .map(|cursor| (tool, created, cursor, identity))
+            .map(|(cursor, receipt)| (tool, created, cursor, identity, receipt))
         }
         Err(error) => Err(error),
     };
-    let (tool, created, cursor, (lifecycle_generation, profile)) = match result {
+    let (tool, created, cursor, (lifecycle_generation, profile), receipt) = match result {
         Ok(tool) => tool,
         Err(error) => {
             if let Some(response) = lifecycle_rejection(&state, &error) {
@@ -185,7 +186,7 @@ pub async fn ensure_tool(
             agent_process_confirmed: false,
             agent_pane_id: None,
             agent_pane_identity: None,
-            input_pane: None,
+            input_pane: Some(receipt),
         }),
     )
 }
@@ -552,13 +553,14 @@ pub async fn ensure_terminal(
                 &state,
                 instance,
                 crate::session::AuxiliaryTarget::Host { index },
+                terminal.name().to_owned(),
             )
             .await
-            .map(|cursor| (terminal, created, cursor, identity))
+            .map(|(cursor, receipt)| (terminal, created, cursor, identity, receipt))
         }
         Err(error) => Err(error),
     };
-    let (terminal, created, cursor, (lifecycle_generation, profile)) = match result {
+    let (terminal, created, cursor, (lifecycle_generation, profile), receipt) = match result {
         Ok(result) => result,
         Err(error) => {
             if let Some(response) = lifecycle_rejection(&state, &error) {
@@ -591,7 +593,7 @@ pub async fn ensure_terminal(
                 agent_process_confirmed: false,
                 agent_pane_id: None,
                 agent_pane_identity: None,
-                input_pane: None,
+                input_pane: Some(receipt),
             }),
         ),
     )
@@ -638,7 +640,7 @@ pub async fn ensure_container_terminal(
     match crate::server::pane::ensure_native_container_terminal(&state, &id, q.index, size, None)
         .await
     {
-        Ok((target, cursor, _)) => {
+        Ok((target, cursor)) => {
             let status = if matches!(&target.status, crate::daemon::TerminalTargetStatus::Created) {
                 StatusCode::CREATED
             } else {

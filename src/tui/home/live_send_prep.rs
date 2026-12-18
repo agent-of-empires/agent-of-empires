@@ -117,14 +117,14 @@ impl HomeView {
                 self.info_dialog = Some(InfoDialog::new("Live send failed", &blocked.to_string()));
                 return Err(());
             }
-            if input_pane.is_none() {
-                self.info_dialog = Some(InfoDialog::new(
-                    "Live send failed",
-                    "Could not confirm the terminal pane. Open live send again.",
-                ));
-                return Err(());
-            }
         }
+        let Some(input_pane) = input_pane else {
+            self.info_dialog = Some(InfoDialog::new(
+                "Live send failed",
+                "Could not confirm the terminal pane. Open live send again.",
+            ));
+            return Err(());
+        };
         let inst = match self.get_instance(session_id) {
             Some(inst) => inst.clone(),
             None => {
@@ -217,7 +217,7 @@ impl HomeView {
             capture_wake,
             lease,
             pinned_pane,
-            input_pane,
+            Some(input_pane),
         ));
         // Start every live-mode entry (including a switch from another
         // session) with a disarmed leader menu, so a half-entered chord
