@@ -123,7 +123,7 @@ pub(crate) use instance::{
 pub(crate) use instance::{is_terminated, resolved_agent_for, UNBOUND_STORE_HINT};
 pub(crate) use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
-    ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
+    PinnedLaunchExited, ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
     RevivalStateChangedBeforeRemoval, TerminalContextResume,
 };
 pub use instance::{
