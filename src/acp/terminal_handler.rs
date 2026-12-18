@@ -216,12 +216,19 @@ mod tests {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("pid");
-        let script = format!("sleep 600 & echo $! > {}; wait", pidfile.display());
+        let script = r#"sleep 600 & echo $! > "$1"; wait"#.to_string();
         let mgr = TerminalManager::new();
         let cwd = dir.path().to_path_buf();
+        let path = pidfile.display().to_string();
         let task = tokio::spawn(async move {
-            mgr.create_and_run("s-orphan", "sh", vec!["-c".into(), script], cwd, None)
-                .await
+            mgr.create_and_run(
+                "s-orphan",
+                "sh",
+                vec!["-c".into(), script, "sh".into(), path],
+                cwd,
+                None,
+            )
+            .await
         });
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let pid = loop {
@@ -259,15 +266,17 @@ mod tests {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("pid");
-        let script = format!(
-            "sleep 600 >/dev/null 2>&1 & echo $! > {}",
-            pidfile.display()
-        );
+        let script = r#"sleep 600 >/dev/null 2>&1 & echo $! > "$1""#.to_string();
         let mgr = TerminalManager::new();
         mgr.create_and_run(
             "s-completed",
             "sh",
-            vec!["-c".into(), script],
+            vec![
+                "-c".into(),
+                script,
+                "sh".into(),
+                pidfile.display().to_string(),
+            ],
             dir.path().to_path_buf(),
             None,
         )
@@ -278,7 +287,12 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        let alive = crate::process::process_executing(pid).unwrap();
+        let mut alive = true;
+        let window = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+        while alive && tokio::time::Instant::now() < window {
+            alive = crate::process::process_executing(pid).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let _ = std::process::Command::new("kill")
             .arg("-9")
             .arg(pid.to_string())
