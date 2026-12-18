@@ -1329,8 +1329,11 @@ mod tests {
                     .await
                     .unwrap();
             let mut seen = Vec::new();
-            for tag in [None, Some("a"), Some("b"), Some("c"), Some("d")] {
-                if let Some(tag) = tag {
+            // Each round leaves a leaked watch frame ready beside the Snapshot, and select picks
+            // at random, so a missing guard slips through all rounds with chance (1/4)^rounds.
+            let tags = std::iter::once(None).chain(('a'..='h').map(|c| Some(c.to_string())));
+            for tag in tags {
+                if let Some(tag) = &tag {
                     report_degraded(&state, tag).await;
                 }
                 loop {
@@ -1342,11 +1345,24 @@ mod tests {
                     }
                 }
             }
-            while owner
-                && !seen
-                    .iter()
-                    .any(|f| matches!(f, RuntimeFrame::Creation(p) if p[0].title == "d"))
-            {
+            // Initial owner frames carry "initial"; only a live update carries the last tag.
+            let live = |seen: &[RuntimeFrame]| {
+                let mut live = [false; 3];
+                for frame in seen {
+                    match frame {
+                        RuntimeFrame::Creation(p) => live[0] |= p[0].title == "h",
+                        RuntimeFrame::Sandbox { progress, .. } => {
+                            live[1] |= progress[0].activity == "h"
+                        }
+                        RuntimeFrame::OwnerDiagnostics { diagnostics, .. } => {
+                            live[2] |= diagnostics[0].message == "h"
+                        }
+                        _ => {}
+                    }
+                }
+                live
+            };
+            while owner && live(&seen) != [true; 3] {
                 seen.push(next_runtime_frame(&mut ws).await);
             }
             for frame in &seen {
@@ -1360,12 +1376,6 @@ mod tests {
                     | RuntimeFrame::OwnerDiagnostics { .. } => assert!(owner, "leaked {frame:?}"),
                 }
             }
-            let kinds = |f: fn(&RuntimeFrame) -> bool| seen.iter().any(f);
-            assert_eq!(kinds(|f| matches!(f, RuntimeFrame::Sandbox { .. })), owner);
-            assert_eq!(
-                kinds(|f| matches!(f, RuntimeFrame::OwnerDiagnostics { .. })),
-                owner
-            );
             state.shutdown.cancel();
             server.abort();
         }
