@@ -53,10 +53,12 @@ export function subscribeTheme(listener: () => void): () => void {
 /** The surface at a page's top edge: "950" under a phone's landing page and drawer, "900" everywhere else. */
 export type PageSurface = "900" | "950";
 let pageSurface: PageSurface = "900";
+// Written out in full: a Rust test looks up every colour variable this source names.
+const SURFACE_VARS = { "900": "--color-surface-900", "950": "--color-surface-950" };
 
 // `theme-color` takes no CSS variable, so the resolved colour is copied into it.
 function paintThemeColor(): void {
-  const color = getComputedStyle(document.documentElement).getPropertyValue(`--color-surface-${pageSurface}`).trim();
+  const color = getComputedStyle(document.documentElement).getPropertyValue(SURFACE_VARS[pageSurface]).trim();
   if (color) document.querySelector('meta[name="theme-color"]')?.setAttribute("content", color);
 }
 
