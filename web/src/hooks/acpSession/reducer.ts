@@ -61,7 +61,15 @@ export type Action =
   | { kind: "settle_inflight_prompt"; id: string }
   | { kind: "rollback_optimistic_prompt"; id: string }
   /** The text of a refused send went back to the composer: its row stays as a Not sent carrier, hidden until a same-id server row lands. */
-  | { kind: "unsent_prompt_restored"; id: string; text: string; attachments?: AcpAttachment[]; reason?: string }
+  | {
+      kind: "unsent_prompt_restored";
+      id: string;
+      text: string;
+      attachments?: AcpAttachment[];
+      reason?: string;
+      /** Raised as the strip's error while the carrier is hidden; goes when its server row lands. */
+      message?: string;
+    }
   /** Carries the send and why it failed, so a row its view's cache lost meanwhile comes back labelled.
    *  `message` is raised as the strip's error when no label is left to say why (the server row landed). */
   | {
@@ -181,9 +189,10 @@ function pruneOptimisticRows(state: AcpState): AcpState {
     if (!serverIds.has(o.id)) kept.push(o);
     else if (o.notSent) {
       if (o.restored) {
-        const { restored: _restored, ...stored } = o;
+        const { restored: _restored, restoredMessage, ...stored } = o;
         kept.push(stored);
         changed = true;
+        if (restoredMessage && interactionError?.message === restoredMessage) interactionError = null;
       } else kept.push(o);
     } else {
       changed = true;
@@ -485,10 +494,11 @@ export function reducer(state: AcpState, action: Action): AcpState {
       // ponytail: a carrier for a prompt with no server row yet lives in memory only (not stored) until its server row lands.
       return {
         ...marked,
+        interactionError: action.message ? { message: action.message, target: undefined } : marked.interactionError,
         optimisticRows: marked.optimisticRows.map((r) => {
           if (r.id !== action.id) return r;
           const { attachments: _kept, ...carrier } = r;
-          return { ...carrier, restored: true };
+          return { ...carrier, restored: true, ...(action.message ? { restoredMessage: action.message } : {}) };
         }),
       };
     }

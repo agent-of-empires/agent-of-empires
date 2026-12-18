@@ -272,7 +272,7 @@ describe("AcpRuntime", () => {
       unsentRows.showSendFailure.mockClear();
     });
 
-    it("goes back in an empty field with its attachments, its row is dropped, and the strip says why", async () => {
+    it("goes back in an empty field with its attachments, and its row carries the message the strip says why", async () => {
       session.activity = [];
       const field = typed("");
       const release = answer(unsent("row-1", [staged]));
@@ -280,11 +280,17 @@ describe("AcpRuntime", () => {
       await flush();
       await click(view, "append");
       await release();
-      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-1", "go", [staged], "Refused (400): too long");
+      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith(
+        "row-1",
+        "go",
+        [staged],
+        "Refused (400): too long",
+        "Could not send prompt (400). too long",
+      );
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(view)).toBe("staged.png");
-      expect(unsentRows.showSendFailure).toHaveBeenCalledWith("Could not send prompt (400). too long");
+      expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
     });
 
     it("stays Not sent while a reopened Session's stored files are loading, which stay as stored", async () => {
@@ -362,7 +368,13 @@ describe("AcpRuntime", () => {
       await release();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(reopened)).toBe("staged.png");
-      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-r", "go", [staged], "Refused (400): too long");
+      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith(
+        "row-r",
+        "go",
+        [staged],
+        "Refused (400): too long",
+        "Could not send prompt (400). too long",
+      );
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
     });
 

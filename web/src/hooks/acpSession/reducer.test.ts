@@ -290,6 +290,17 @@ describe("a labelled prompt whose row is gone", () => {
     expect("restored" in state.optimisticRows[0]).toBe(false);
   });
 
+  it.each([
+    ["is raised, then cleared when the row lands", []],
+    ["is not raised once the row landed", [land]],
+  ] as const)("a restored carrier's message %s", (_label, before) => {
+    const withMessage: Action = { ...restore, message: "Refused" };
+    const next = sent(...before, withMessage);
+    const raised = before.length === 0;
+    expect(next.interactionError).toEqual(raised ? { message: "Refused", target: undefined } : null);
+    expect(sent(...before, withMessage, land).interactionError).toBeNull();
+  });
+
   it("drops the attachments of a hidden restored carrier", () => {
     const image = { kind: "image" as const, mimeType: "image/png", dataB64: "REALBYTES", name: "a.png" };
     const next = run(

@@ -1044,6 +1044,8 @@ export interface ActivityRow {
   notSent?: true;
   /** On a Not sent row: its text was restored to the composer, so the row is shown and stored only once a same-id server row lands (which clears this flag). */
   restored?: true;
+  /** On a restored carrier: the strip message it raised, cleared when its server row lands. Memory only, never stored. */
+  restoredMessage?: string;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;

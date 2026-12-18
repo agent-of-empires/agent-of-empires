@@ -1321,7 +1321,13 @@ export function useAcpSession(
           reason,
         });
       },
-      restoreUnsentPrompt: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
+      restoreUnsentPrompt: (
+        id: string,
+        text: string,
+        attachments?: PromptAttachmentInput[],
+        reason?: string,
+        message?: string,
+      ) => {
         if (sessionId)
           dispatchQueueAction(sessionId, {
             kind: "unsent_prompt_restored",
@@ -1329,6 +1335,7 @@ export function useAcpSession(
             text,
             attachments: attachmentPreviews(attachments),
             reason,
+            message,
           });
       },
       markPromptNotSent: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
