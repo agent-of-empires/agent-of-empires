@@ -2854,8 +2854,7 @@ mod tests {
             Some(crate::cli::Commands::Serve(args)) => args,
             _ => panic!("not serve"),
         };
-        // SAFETY: nextest runs each test in its own process.
-        unsafe { std::env::set_var("AOE_SERVE_PASSPHRASE", "env") };
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_SERVE_PASSPHRASE", "env")]);
         let mut foreground = parse(&[]);
         // SAFETY: nextest runs each test in its own process.
         unsafe { foreground.take_daemon_child_passphrase() };
@@ -2869,8 +2868,7 @@ mod tests {
         assert!(std::env::var_os("AOE_SERVE_PASSPHRASE").is_none());
         assert!(!child.take_cli_secrets_from(&b""[..]).unwrap());
 
-        // SAFETY: as above.
-        unsafe { std::env::set_var("AOE_SERVE_PASSPHRASE", "env") };
+        let _env = _env.and_set("AOE_SERVE_PASSPHRASE", "env");
         let mut with_argv = parse(&["--daemon-child", "--passphrase", "argv"]);
         // SAFETY: nextest runs each test in its own process.
         unsafe { with_argv.take_daemon_child_passphrase() };
