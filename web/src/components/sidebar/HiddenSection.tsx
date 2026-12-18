@@ -82,26 +82,30 @@ export function HiddenSection({
       <div id={HIDDEN_ROWS} {...{ [ROWS]: "" }}>
         {open && (
           <>
-            {section.groups.map((h) => {
-              const id = groupRowsId(h.path);
-              const collapsed = folded.has(h.path);
-              return (
-                <div key={h.path}>
-                  <GroupHeader
-                    ctx={ctx}
-                    full={hiddenGroup(h.path, fullByPath.get(h.path) ?? h.views, collapsed)}
-                    visible={h.views}
-                    hidden
-                    onToggle={() => onToggleGroup(h.path)}
-                    rows={id}
-                  />
-                  <div id={id} {...{ [ROWS]: "" }}>
-                    {(ctx.hasFilter || !collapsed) &&
-                      h.views.map((v) => <SessionRow key={v.key} {...ctx.rowProps(v)} indented />)}
+            {/* One level in, as Repository grouping nests its Groups, so the rows hidden alone after them don't
+                read as the last Group's. */}
+            <div className="pl-3">
+              {section.groups.map((h) => {
+                const id = groupRowsId(h.path);
+                const collapsed = folded.has(h.path);
+                return (
+                  <div key={h.path}>
+                    <GroupHeader
+                      ctx={ctx}
+                      full={hiddenGroup(h.path, fullByPath.get(h.path) ?? h.views, collapsed)}
+                      visible={h.views}
+                      hidden
+                      onToggle={() => onToggleGroup(h.path)}
+                      rows={id}
+                    />
+                    <div id={id} {...{ [ROWS]: "" }}>
+                      {(ctx.hasFilter || !collapsed) &&
+                        h.views.map((v) => <SessionRow key={v.key} {...ctx.rowProps(v)} indented />)}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
             {section.loose.map((v) => (
               <SessionRow key={v.key} {...ctx.rowProps(v)} indented />
             ))}

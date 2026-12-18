@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { SidebarGroupHeader } from "../sidebar/SidebarGroupHeader";
 import type { SidebarGroup } from "../../lib/sidebarGroups";
@@ -57,7 +57,10 @@ function renderHeader(props: Partial<Parameters<typeof SidebarGroupHeader>[0]> =
 
 const text = (id: string) => screen.queryByTestId(id)?.textContent;
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe("SidebarGroupHeader", () => {
   // (case, workspaces, red badge, its tooltip, amber waiting count): Waiting has its own pill.
@@ -132,5 +135,21 @@ describe("SidebarGroupHeader", () => {
     fireEvent.contextMenu(screen.getByTestId("sidebar-group-header"));
     fireEvent.click(screen.getByTestId("sidebar-group-context-menu-settings"));
     expect(onEditProjectSettings).toHaveBeenCalledWith(expect.objectContaining({ id: "__scratch__" }));
+  });
+
+  // iOS Safari raises no contextmenu on a hold.
+  it("opens its menu on a hold, without folding the Group", () => {
+    vi.useFakeTimers();
+    const onClick = vi.fn();
+    const onToggleHidden = vi.fn();
+    renderHeader({ group: group({ kind: "sessionGroup", groupPath: "old" }), onClick, onToggleHidden });
+    const button = screen.getByTestId("sidebar-group-header").querySelector<HTMLElement>("button[aria-expanded]")!;
+    fireEvent.touchStart(button, { touches: [{ clientX: 10, clientY: 10 }] });
+    act(() => vi.advanceTimersByTime(500));
+    fireEvent.touchEnd(button);
+    fireEvent.click(button);
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-hide"));
+    expect(onClick).not.toHaveBeenCalled();
+    expect(onToggleHidden).toHaveBeenCalledOnce();
   });
 });

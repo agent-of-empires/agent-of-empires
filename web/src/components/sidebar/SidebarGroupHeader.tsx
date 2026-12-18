@@ -18,6 +18,7 @@ import { OwnerAvatar } from "../OwnerAvatar";
 import { Tooltip } from "../Tooltip";
 import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
 import { useContextMenu } from "../useContextMenu";
+import { useLongPress } from "./useLongPress";
 import { FoldChevron, PlusIcon } from "../icons";
 import { COUNT_PILL, DISABLED_ICON_BUTTON } from "./styles";
 import { rowSessionCount, type SessionTest } from "./filterGroups";
@@ -62,7 +63,13 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   const hasMenu = archivableCount > 0 || canPin || canUnpin || canEditProject || !!props.onToggleHidden;
   const rowRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>();
+  const openedAtRef = useRef(0);
+  const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
+  // iOS Safari fires no contextmenu on a hold, so a hold opens the menu, as on a Session row.
+  const longPress = useLongPress(hasMenu, (x, y) => {
+    openedAtRef.current = Date.now();
+    openMenu({ x, y });
+  });
   const compact = useSidebarCompact();
 
   const dotClass = STATUS_DOT_CLASS[group.status === "active" ? "Running" : "Idle"] ?? "bg-status-idle";
@@ -122,7 +129,8 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
         {dot}
         <button
           ref={buttonRef}
-          onClick={onClick}
+          onClick={() => !longPress.fired.current && onClick()}
+          {...longPress.handlers}
           onKeyDown={(e) => {
             if (hasMenu && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
               e.preventDefault();
@@ -148,7 +156,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           aria-describedby={dotTip ? dotTipId : undefined}
           onFocus={(e) => e.currentTarget.matches(":focus-visible") && setDotTip("focus")}
           onBlur={() => setDotTip(null)}
-          className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500"
+          className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer rounded select-none [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500"
         >
           <span className="relative h-4 w-4 shrink-0">
             <span
