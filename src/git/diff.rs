@@ -391,12 +391,12 @@ fn oversized_placeholder(
     repo: &git2::Repository,
     workdir: &Path,
     file_path: &Path,
-    base_branch: &str,
+    base_tree: &git2::Tree,
 ) -> Result<Option<FileDiff>> {
     let new_size = std::fs::metadata(workdir.join(file_path))
         .ok()
         .map(|m| m.len());
-    let old_size = get_merge_base_tree(repo, base_branch)?
+    let old_size = base_tree
         .get_path(file_path)
         .ok()
         .and_then(|e| repo.odb().ok()?.read_header(e.id()).ok())
@@ -423,7 +423,8 @@ pub fn compute_file_diff(
     let repo = super::open_repo_at(repo_path)?;
     let workdir = repo.workdir().ok_or(GitError::NotAGitRepo)?.to_path_buf();
 
-    if let Some(diff) = oversized_placeholder(&repo, &workdir, file_path, base_branch)? {
+    let base_tree = get_merge_base_tree(&repo, base_branch)?;
+    if let Some(diff) = oversized_placeholder(&repo, &workdir, file_path, &base_tree)? {
         return Ok(diff);
     }
 
@@ -432,7 +433,7 @@ pub fn compute_file_diff(
         new_content,
         is_binary,
         status,
-    } = read_file_state(&repo, &workdir, file_path, DiffBase::Branch(base_branch))?;
+    } = read_file_state(&repo, &workdir, file_path, &base_tree)?;
 
     let file = |additions, deletions| DiffFile {
         path: file_path.to_path_buf(),
@@ -540,7 +541,7 @@ pub fn compute_file_contents_against(
 ) -> Result<FileContents> {
     let repo = super::open_repo_at(repo_path)?;
     let workdir = repo.workdir().ok_or(GitError::NotAGitRepo)?.to_path_buf();
-    let state = read_file_state(&repo, &workdir, file_path, base)?;
+    let state = read_file_state(&repo, &workdir, file_path, &base_tree(&repo, base)?)?;
     // libgit2's xdiff, not the `similar` crate: xdiff is C compiled optimized
     // regardless of cargo profile and carries git's pathological-input
     // heuristics. `similar`'s Myers took ~20s on a +10k/-13k lockfile churn
@@ -584,12 +585,10 @@ fn read_file_state(
     repo: &git2::Repository,
     workdir: &Path,
     file_path: &Path,
-    base: DiffBase<'_>,
+    base_tree: &git2::Tree,
 ) -> Result<FileState> {
-    let base_tree = base_tree(repo, base)?;
-
     // Get old content from base tree (as bytes first to check for binary)
-    let old_bytes = get_blob_bytes(repo, &base_tree, file_path);
+    let old_bytes = get_blob_bytes(repo, base_tree, file_path);
     let old_is_binary = old_bytes
         .as_ref()
         .map(|b| is_binary_bytes(b))
