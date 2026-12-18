@@ -293,8 +293,6 @@ pub struct SubscriptionStore {
     subs: RwLock<HashMap<String, Subscription>>,
     /// Serializes persistence so a later snapshot cannot be overwritten by an older write.
     persist_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-    /// Client bindings as last written to disk, to retry a failed binding write.
-    persisted_clients: std::sync::Arc<std::sync::Mutex<HashMap<String, Option<[u8; 32]>>>>,
     /// Latest send result per endpoint. In memory only: it is diagnostic, and a restart
     /// resets it to "unknown" rather than writing the store file on every push.
     delivery: std::sync::Mutex<HashMap<String, DeliveryRecord>>,
@@ -316,15 +314,10 @@ impl SubscriptionStore {
                 .unwrap_or_default(),
             Err(_) => HashMap::new(),
         };
-        let persisted_clients = subs
-            .iter()
-            .map(|(endpoint, sub)| (endpoint.clone(), sub.client))
-            .collect();
         Self {
             path,
             subs: RwLock::new(subs),
             persist_lock: Default::default(),
-            persisted_clients: std::sync::Arc::new(std::sync::Mutex::new(persisted_clients)),
             delivery: Default::default(),
         }
     }
@@ -386,18 +379,8 @@ impl SubscriptionStore {
     ) -> anyhow::Result<bool> {
         let changed = {
             let mut guard = self.subs.write().await;
-            let persisted = self
-                .persisted_clients
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(endpoint)
-                .copied()
-                .flatten();
             match guard.get_mut(endpoint) {
-                Some(s)
-                    if &s.owner_token_hash == owner
-                        && (s.client != Some(client) || persisted != Some(client)) =>
-                {
+                Some(s) if &s.owner_token_hash == owner && s.client != Some(client) => {
                     s.client = Some(client);
                     true
                 }
@@ -496,10 +479,8 @@ impl SubscriptionStore {
         // Own the guard in a blocking task so a cancelled caller cannot release it mid-write.
         let serialized = self.persist_lock.clone().lock_owned().await;
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
-        let snapshot_clients = all.iter().map(|s| (s.endpoint.clone(), s.client)).collect();
         let body = serde_json::to_string_pretty(&all)?;
         let path = self.path.clone();
-        let persisted_clients = self.persisted_clients.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _serialized = serialized;
             let tmp = path.with_extension("json.tmp");
@@ -510,7 +491,6 @@ impl SubscriptionStore {
                 std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
             }
             std::fs::rename(&tmp, &path)?;
-            *persisted_clients.lock().unwrap_or_else(|e| e.into_inner()) = snapshot_clients;
             Ok::<(), anyhow::Error>(())
         })
         .await
@@ -638,82 +618,36 @@ struct DwellState {
 /// behind the semaphore and are processed in FIFO order.
 pub const SEND_CONCURRENCY: usize = 8;
 
-/// Hex form of a device client hash, safe inside a tmux size-owner id.
-pub fn client_hex(client: &[u8; 32]) -> String {
-    client.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// The device client encoded in a web live-view size-owner id.
-fn owner_device_client(holder: &str) -> Option<[u8; 32]> {
-    let hex = holder.strip_prefix("live-")?.split('-').next()?;
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut client = [0u8; 32];
-    for (index, byte) in client.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(client)
-}
-
-/// Subscriptions to notify for a session, given its size-owner lock, the existing
-/// per-session active-connection record. A fresh web owner selects that device's
-/// subscriptions, a fresh TUI owner selects none, and a stale or unknown owner
-/// falls back to every subscriber.
-fn select_subscriptions_for_owner(
+/// Subscriptions to notify when a dashboard device is active: only that device's
+/// subscriptions when it has one, else every subscriber.
+fn select_subscriptions_for_device(
     subs: Vec<Subscription>,
-    owner: Option<(&str, u64)>,
-    now_ms: u64,
+    active_client: Option<[u8; 32]>,
 ) -> Vec<Subscription> {
-    let Some((holder, heartbeat)) = owner else {
+    let Some(client) = active_client else {
         return subs;
     };
-    if now_ms.saturating_sub(heartbeat) > crate::tmux::SIZE_OWNER_TTL.as_millis() as u64 {
-        return subs;
-    }
-    if holder.starts_with("tui-") {
-        return Vec::new();
-    }
-    match owner_device_client(holder) {
-        Some(client) => subs
-            .into_iter()
-            .filter(|s| s.client == Some(client))
-            .collect(),
-        None => subs,
+    let targeted: Vec<Subscription> = subs
+        .iter()
+        .filter(|s| s.client == Some(client))
+        .cloned()
+        .collect();
+    if targeted.is_empty() {
+        subs
+    } else {
+        targeted
     }
 }
 
-async fn session_size_owner(state: &super::AppState, session_id: &str) -> Option<(String, u64)> {
-    let (id, title) = {
-        let instances = state.instances.read().await;
-        let inst = instances.iter().find(|i| i.id == session_id)?;
-        (inst.id.clone(), inst.title.clone())
-    };
-    tokio::task::spawn_blocking(move || {
-        let tmux_name = crate::tmux::Session::resolve_name(&id, &title);
-        crate::tmux::Session::from_name(&tmux_name).size_owner()
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-/// Subscriptions to notify for `session_id`: only the device of the connection that holds
-/// the session's size-owner lock when one does (none for a TUI), else every subscriber.
+/// Subscriptions to notify for a session push: the foreground dashboard's device
+/// when it has a subscription, else every subscriber.
 pub async fn subscriptions_for_session(
     state: &super::AppState,
     push: &PushState,
-    session_id: &str,
 ) -> Vec<Subscription> {
     let subs = push.store.snapshot().await;
-    let owner = session_size_owner(state, session_id).await;
-    select_subscriptions_for_owner(
-        subs,
-        owner
-            .as_ref()
-            .map(|(holder, heartbeat)| (holder.as_str(), *heartbeat)),
-        crate::util::now_ms(),
-    )
+    let active = state.active_web_client_within(std::time::Duration::from_secs(30));
+    select_subscriptions_for_device(subs, active)
 }
 
 /// Apply status dwell and cooldown before dispatching push notifications.
@@ -1059,7 +993,7 @@ async fn fire_due_pushes(
         let client = client.clone();
         let semaphore = semaphore.clone();
         work.spawn("server.push_due", async move {
-            let subs = subscriptions_for_session(&app_state, &push, &instance_id).await;
+            let subs = subscriptions_for_session(&app_state, &push).await;
             if subs.is_empty() {
                 return;
             }
@@ -1139,7 +1073,7 @@ pub async fn fire_wake_fired_push(
         return;
     }
 
-    let subs = subscriptions_for_session(&state, &push, session_id).await;
+    let subs = subscriptions_for_session(&state, &push).await;
     if subs.is_empty() {
         return;
     }
@@ -1257,7 +1191,7 @@ pub async fn fire_sandbox_login_push(
         tracing::debug!(target: "push.sandbox_login", session = %session_id, "suppressed: web dashboard is active");
         return;
     }
-    let subs = subscriptions_for_session(&state, &push, session_id).await;
+    let subs = subscriptions_for_session(&state, &push).await;
     if subs.is_empty() {
         return;
     }
@@ -1854,40 +1788,8 @@ mod tests {
         assert_eq!(store.snapshot().await.len(), 0);
     }
 
-    #[tokio::test]
-    async fn failed_binding_persist_retries_on_the_next_status_check() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("store");
-        let store = SubscriptionStore::load_or_empty(dir.join("subs.json"));
-        let owner = [1u8; 32];
-        let sub = Subscription {
-            endpoint: "https://p/a".into(),
-            p256dh: "pk".into(),
-            auth: "auth".into(),
-            owner_token_hash: owner,
-            user_agent: "UA".into(),
-            created_at: Timestamp::now(),
-            generation: 0,
-            origin: "https://aoe.example".into(),
-            client: None,
-        };
-        store.subs.write().await.insert(sub.endpoint.clone(), sub);
-        assert!(store
-            .bind_client("https://p/a", &owner, [2u8; 32])
-            .await
-            .is_err());
-        std::fs::create_dir(&dir).unwrap();
-        assert!(store
-            .bind_client("https://p/a", &owner, [2u8; 32])
-            .await
-            .unwrap());
-        let saved: Vec<Subscription> =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("subs.json")).unwrap()).unwrap();
-        assert_eq!(saved[0].client, Some([2u8; 32]));
-    }
-
     #[test]
-    fn session_pushes_target_the_owner_device_and_skip_a_tui_owner() {
+    fn session_pushes_target_the_active_dashboard_device_and_fall_back() {
         let sub = |endpoint: &str, client: Option<[u8; 32]>| Subscription {
             endpoint: endpoint.into(),
             p256dh: "pk".into(),
@@ -1911,49 +1813,21 @@ mod tests {
             names.sort();
             names
         };
-        let now = 1_000_000;
-        let device = format!("live-{}-9", client_hex(&[1; 32]));
-        let absent = format!("live-{}-9", client_hex(&[3; 32]));
-        let stale = now - crate::tmux::SIZE_OWNER_TTL.as_millis() as u64 - 1;
 
         assert_eq!(
-            endpoints(select_subscriptions_for_owner(all(), None, now)).len(),
-            3,
-            "no owner notifies every subscriber"
-        );
-        assert_eq!(
-            endpoints(select_subscriptions_for_owner(
-                all(),
-                Some((&device, now)),
-                now
-            )),
+            endpoints(select_subscriptions_for_device(all(), Some([1u8; 32]))),
             ["https://p/desktop"],
-            "only the owner device is notified"
-        );
-        assert!(select_subscriptions_for_owner(all(), Some((&absent, now)), now).is_empty());
-        assert!(
-            select_subscriptions_for_owner(all(), Some(("tui-123-4", now)), now).is_empty(),
-            "a TUI owner sends no push"
+            "only the active dashboard device is notified"
         );
         assert_eq!(
-            endpoints(select_subscriptions_for_owner(
-                all(),
-                Some((&device, stale)),
-                now
-            ))
-            .len(),
+            endpoints(select_subscriptions_for_device(all(), Some([3u8; 32]))).len(),
             3,
-            "a stale owner falls back to every subscriber"
+            "an active device without a subscription notifies every subscriber"
         );
         assert_eq!(
-            endpoints(select_subscriptions_for_owner(
-                all(),
-                Some(("live-7", now)),
-                now
-            ))
-            .len(),
+            endpoints(select_subscriptions_for_device(all(), None)).len(),
             3,
-            "an owner without a device id falls back to every subscriber"
+            "no active dashboard device notifies every subscriber"
         );
     }
 

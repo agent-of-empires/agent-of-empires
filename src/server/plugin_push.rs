@@ -40,7 +40,6 @@ pub(crate) fn spawn_consumer(state: Arc<AppState>) {
     };
     let mut requests = host.phone_pushes();
     let work = state.runtime.work.clone();
-    let consumer_work = work.clone();
     work.spawn("server.plugin_push_consumer", async move {
         let client = match build_client() {
             Ok(client) => client,
@@ -66,26 +65,13 @@ pub(crate) fn spawn_consumer(state: Arc<AppState>) {
                 Err(RecvError::Closed) => return,
             };
             seq = next_seq(seq);
-            let (task_state, task_push, task_client, task_limit, task_work) = (
-                state.clone(),
-                push.clone(),
-                client.clone(),
-                limit.clone(),
-                consumer_work.clone(),
-            );
-            consumer_work.spawn("server.plugin_push_messages", async move {
-                for message in messages(&task_state, &task_push, &request, seq).await {
-                    let (push, client, limit) = (
-                        task_push.clone(),
-                        task_client.clone(),
-                        task_limit.clone(),
-                    );
-                    let (app, request) = (task_state.clone(), request.clone());
-                    task_work.spawn("server.plugin_push", async move {
-                        send(&app, &push, &client, &limit, &request, &message).await;
-                    });
-                }
-            });
+            for message in messages(&state, &push, &request, seq).await {
+                let (push, client, limit) = (push.clone(), client.clone(), limit.clone());
+                let (app, request) = (state.clone(), request.clone());
+                state.runtime.work.spawn("server.plugin_push", async move {
+                    send(&app, &push, &client, &limit, &request, &message).await;
+                });
+            }
         }
     });
 }
@@ -138,7 +124,7 @@ async fn messages(
     let subs = if session_id.is_empty() {
         push.store.snapshot().await
     } else {
-        crate::server::push::subscriptions_for_session(state, push, &session_id).await
+        crate::server::push::subscriptions_for_session(state, push).await
     };
     subs.into_iter()
         .filter_map(|sub| {
