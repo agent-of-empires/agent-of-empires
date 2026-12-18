@@ -469,7 +469,11 @@ export function reducer(state: AcpState, action: Action): AcpState {
       // ponytail: a carrier for a prompt with no server row yet lives in memory only (not stored) until its server row lands.
       return {
         ...marked,
-        optimisticRows: marked.optimisticRows.map((r) => (r.id === action.id ? { ...r, restored: true } : r)),
+        optimisticRows: marked.optimisticRows.map((r) => {
+          if (r.id !== action.id) return r;
+          const { attachments: _kept, ...carrier } = r;
+          return { ...carrier, restored: true };
+        }),
       };
     }
     case "enqueue_prompt": {

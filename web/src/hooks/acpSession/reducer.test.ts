@@ -299,6 +299,17 @@ describe("a labelled prompt whose row is gone", () => {
     expect("restored" in state.optimisticRows[0]).toBe(false);
   });
 
+  it("drops the attachments of a hidden restored carrier", () => {
+    const image = { kind: "image" as const, mimeType: "image/png", dataB64: "REALBYTES", name: "a.png" };
+    const next = run(
+      { ...empty(), activity: [server({})] },
+      { kind: "user_prompt", id: "p1", text: "lost", attachments: [image] },
+      { ...restore, attachments: [image] },
+    );
+    expect(next.optimisticRows).toMatchObject([{ id: "p1", notSent: true, restored: true }]);
+    expect("attachments" in next.optimisticRows[0]).toBe(false);
+  });
+
   it("is added back after the last row, with its text", () => {
     const next = sent({ kind: "rollback_optimistic_prompt", id: "p1" }, refuse);
     expect(next.optimisticRows[0]).toMatchObject({ text: "lost", afterId: "a1", sendFailure: "403" });
