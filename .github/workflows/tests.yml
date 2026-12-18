@@ -12,9 +12,10 @@ on:
 # The event keeps a queue run and the push of its fast-forwarded commit apart.
 # Queue generations have distinct refs; cancel-obsolete-queue-runs handles them.
 concurrency:
-  group: tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  # A push to main runs to completion so macOS results and kache seeds land;
-  # a newer push waits as the single pending run.
+  # One group per commit on main: GitHub keeps only one pending run in a group, so
+  # a shared one drops runs when merges come close together. An admin merge skips
+  # the queue, which makes this its only full run.
+  group: tests-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
