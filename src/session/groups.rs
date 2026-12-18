@@ -832,11 +832,13 @@ fn append_section(
 }
 
 /// Append the Hidden section: the hidden groups as headers, then the sessions hidden on
-/// their own. `hidden` holds the live hidden rows the filters keep; `trees` pairs each
-/// listed profile (`None` when one is shown) with its groups.
+/// their own. `hidden` holds the live hidden rows the filters keep, and `ranked` the rows
+/// headers rank by when a filter drops some; `trees` pairs each listed profile (`None` when
+/// one is shown) with its groups.
 pub fn append_hidden_section(
     items: &mut Vec<Item>,
     hidden: &[Instance],
+    ranked: Option<&[Instance]>,
     trees: &[(Option<&str>, &GroupTree)],
     collapsed: bool,
     sort: SortOrder,
@@ -862,29 +864,33 @@ pub fn append_hidden_section(
         pinned: &pinned,
         hidden_section: true,
     };
-    let members: Vec<Vec<Instance>> = trees
+    let members: Vec<(Vec<Instance>, Option<Vec<Instance>>)> = trees
         .iter()
         .map(|(profile, _)| {
-            let own = |i: &&Instance| profile.is_none_or(|p| i.source_profile == p);
-            hidden.iter().filter(own).cloned().collect()
+            let own = |rows: &[Instance]| -> Vec<Instance> {
+                let own = |i: &&Instance| profile.is_none_or(|p| i.source_profile == p);
+                rows.iter().filter(own).cloned().collect()
+            };
+            (own(hidden), ranked.map(own))
         })
         .collect();
-    let mut roots: Vec<(Option<&str>, &Group, &[Instance])> = Vec::new();
-    for ((profile, tree), members) in trees.iter().zip(&members) {
+    let mut roots: Vec<(Option<&str>, &Group, &[Instance], &[Instance])> = Vec::new();
+    for ((profile, tree), (members, ranked)) in trees.iter().zip(&members) {
+        let ranked = ranked.as_ref().unwrap_or(members);
         roots.extend(
             tree.hidden_roots()
                 .into_iter()
-                .map(|g| (*profile, g, &members[..])),
+                .map(|g| (*profile, g, &members[..], &ranked[..])),
         );
     }
     sort_groups(
         &mut roots,
         sort,
-        |(_, g, _)| &g.name,
-        |(_, g, members)| header_time(&g.path, members, sort),
+        |(_, g, ..)| &g.name,
+        |(_, g, _, ranked)| header_time(&g.path, ranked, sort),
     );
-    for (profile, root, members) in roots {
-        flatten_group(root, members, members, items, 1, order, profile);
+    for (profile, root, members, ranked) in roots {
+        flatten_group(root, members, ranked, items, 1, order, profile);
     }
     let by_group = |i: &Instance| {
         trees
@@ -1233,10 +1239,10 @@ mod tests {
 
         let start = items.len();
         let trees = [(None, &tree)];
-        append_hidden_section(&mut items, &hidden, &trees, true, SortOrder::Name);
+        append_hidden_section(&mut items, &hidden, None, &trees, true, SortOrder::Name);
         assert_eq!(group_names(&items[start..]), ["Hidden"], "folded");
         items.truncate(start);
-        append_hidden_section(&mut items, &hidden, &trees, false, SortOrder::Name);
+        append_hidden_section(&mut items, &hidden, None, &trees, false, SortOrder::Name);
         assert_eq!(group_names(&items[start..]), ["Hidden", "old", "new"]);
         assert_eq!(
             session_titles(&items[start..], &hidden),
@@ -1269,7 +1275,7 @@ mod tests {
         let trees = [(trees[0].0, &trees[0].1), (trees[1].0, &trees[1].1)];
         for sort in [SortOrder::Newest, SortOrder::LastActivity] {
             let mut items = Vec::new();
-            append_hidden_section(&mut items, &rows, &trees, false, sort);
+            append_hidden_section(&mut items, &rows, None, &trees, false, sort);
             assert_eq!(
                 session_titles(&items, &rows),
                 ["newer", "older"],

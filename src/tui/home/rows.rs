@@ -324,12 +324,14 @@ impl HomeView {
         mut hidden: Vec<Instance>,
         needs_you_only: bool,
     ) {
+        let ranked = needs_you_only.then(|| hidden.clone());
         if needs_you_only {
             hidden.retain(|inst| self.listed_by_needs_you(inst));
         }
         append_hidden_section(
             items,
             &hidden,
+            ranked.as_deref(),
             &self.hidden_section_trees(),
             self.hidden_section_collapsed && !needs_you_only,
             self.sort_order,

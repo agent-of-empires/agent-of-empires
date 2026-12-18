@@ -2651,6 +2651,52 @@ fn the_hidden_section_does_not_fold_under_needs_you() {
     );
 }
 
+/// Hidden group headers rank by every member, so the needs-you filter does not move them, not
+/// even one it leaves without rows.
+#[test]
+#[serial]
+fn hidden_group_headers_keep_their_order_under_needs_you() {
+    use crate::session::config::SortOrder;
+    use crate::session::Status::{Error, Running};
+    let now = crate::time::Timestamp::now();
+    // Hours old; Needs you lists only the rows in Error.
+    let rows = [
+        ("alone", "match", Error, 3),
+        ("mixed", "match", Error, 4),
+        ("mixed", "rest", Running, 2),
+        ("quiet", "rest", Running, 1),
+    ]
+    .map(|(group, title, status, hours)| {
+        let mut row = instance_in(title, &format!("/tmp/{group}-{title}"), group);
+        row.status = status;
+        row.created_at = now - crate::time::Duration::hours(hours);
+        row.last_accessed_at = Some(row.created_at);
+        row
+    });
+    let mut env = seeded_env(test_home(), &rows, true);
+    let view = &mut env.view;
+    view.hidden_section_collapsed = false;
+    let tree = view.group_trees.get_mut("test").unwrap();
+    for group in ["alone", "mixed", "quiet"] {
+        tree.set_hidden(group, true);
+    }
+    let headers = |view: &HomeView| -> Vec<String> {
+        let groups = view.flat_items.iter().filter_map(|item| match item {
+            Item::Group { path, depth: 1, .. } => Some(path.clone()),
+            _ => None,
+        });
+        groups.collect()
+    };
+    for sort in [SortOrder::Newest, SortOrder::LastActivity] {
+        view.sort_order = sort;
+        view.rebuild_flat_items();
+        assert_eq!(headers(view), ["quiet", "mixed", "alone"], "{sort:?}");
+        view.toggle_needs_you_only();
+        assert_eq!(headers(view), ["quiet", "mixed", "alone"], "{sort:?}, on");
+        view.toggle_needs_you_only();
+    }
+}
+
 /// Creating a session in a hidden group reveals it, so the folded section has to open.
 #[test]
 #[serial]
