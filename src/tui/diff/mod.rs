@@ -262,7 +262,6 @@ impl DiffView {
             tracing::debug!(
                 target: "tui.diff",
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                path = %path.display(),
                 "computed file diff"
             );
             match result {
