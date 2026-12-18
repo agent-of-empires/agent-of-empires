@@ -248,6 +248,21 @@ describe("a labelled prompt whose row is gone", () => {
       if (ids.length) expect(next.optimisticRows[0]).toMatchObject({ text: "lost", afterId: "a1" });
     }
   });
+
+  it.each([
+    ["its own id", server({ id: "p1" })],
+    ["a merged id", server({ mergedPromptIds: ["p1"] })],
+  ])("a refusal after publishing labels the server row with %s, and Dismiss clears it", (_label, row) => {
+    const start = { ...empty(), activity: [row] };
+    const refused = reducer(start, { kind: "mark_prompt_not_sent", id: "p1", text: "lost", reason: "403 refused" });
+    expect(refused.activity[0]).toMatchObject({ notSent: true, sendFailure: "403 refused" });
+    expect(refused.optimisticRows).toEqual([]);
+    const unconfirmed = reducer(start, { kind: "mark_prompt_unconfirmed", id: "p1", text: "lost" });
+    expect(unconfirmed.activity[0].notSent).toBeUndefined();
+    const dismissed = reducer(refused, { kind: "dismiss_labelled_prompt", id: "p1" });
+    expect(dismissed.activity[0].notSent).toBeUndefined();
+    expect(dismissed.activity[0].sendFailure).toBeUndefined();
+  });
 });
 
 describe("where a sent prompt is anchored", () => {

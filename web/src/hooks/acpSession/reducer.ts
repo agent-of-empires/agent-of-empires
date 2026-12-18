@@ -149,6 +149,9 @@ export function toActivityRows(rows: readonly TranscriptRow[], sessionId: string
   return rows.filter(webRendersServerRow).map((r) => transcriptRowToActivity(r, sessionId));
 }
 
+const isPromptRow = (r: ActivityRow, id: string) =>
+  r.kind === "user_prompt" && (r.id === id || !!r.mergedPromptIds?.includes(id));
+
 function settleInflightPrompt(state: AcpState, id: string): AcpState {
   const inflightPromptIds = state.inflightPromptIds.filter((p) => p !== id);
   if (inflightPromptIds.length === state.inflightPromptIds.length) return state;
@@ -429,23 +432,24 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return {
         ...state,
         optimisticRows: state.optimisticRows.filter((r) => r.id !== action.id || (!r.notSent && !r.unconfirmed)),
+        activity: state.activity.map((r) =>
+          isPromptRow(r, action.id) && r.notSent ? { ...r, notSent: undefined, sendFailure: undefined } : r,
+        ),
       };
     case "mark_prompt_not_sent":
     case "mark_prompt_unconfirmed": {
       const mark = action.kind === "mark_prompt_not_sent" ? { notSent: true as const } : { unconfirmed: true as const };
-      let optimisticRows = state.optimisticRows;
+      let { optimisticRows, activity } = state;
+      const failure = action.reason ? { sendFailure: action.reason } : {};
       if (optimisticRows.some((r) => r.id === action.id))
-        optimisticRows = optimisticRows.map((r) =>
-          r.id === action.id ? { ...r, ...mark, ...(action.reason ? { sendFailure: action.reason } : {}) } : r,
-        );
-      // Gone from the view's cache meanwhile, unless its server row has landed.
-      else if (
-        !state.activity.some(
-          (r) => r.kind === "user_prompt" && (r.id === action.id || r.mergedPromptIds?.includes(action.id)),
-        )
-      )
-        optimisticRows = optimisticRows.concat(labelledPrompt(state, action, mark));
-      return settleInflightPrompt({ ...state, optimisticRows }, action.id);
+        optimisticRows = optimisticRows.map((r) => (r.id === action.id ? { ...r, ...mark, ...failure } : r));
+      // Gone from the view's cache meanwhile. A landed server row means the Daemon has it: a refusal after publishing
+      // still labels that row, an unconfirmed send needs no label.
+      else if (activity.some((r) => isPromptRow(r, action.id))) {
+        if (action.kind === "mark_prompt_not_sent")
+          activity = activity.map((r) => (isPromptRow(r, action.id) ? { ...r, ...mark, ...failure } : r));
+      } else optimisticRows = optimisticRows.concat(labelledPrompt(state, action, mark));
+      return settleInflightPrompt({ ...state, optimisticRows, activity }, action.id);
     }
     case "enqueue_prompt": {
       const alreadyQueued = state.queuedPrompts.some((q) => q.id === action.id);
