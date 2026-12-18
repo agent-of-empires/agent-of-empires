@@ -44,7 +44,7 @@ struct RetainedTextCache {
     width: u16,
     theme: Theme,
     roots: Option<crate::acp::session_paths::SessionPathRoots>,
-    message_day: Option<jiff::civil::Date>,
+    message_day: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     text: ratatui::text::Text<'static>,
 }
 
@@ -184,16 +184,17 @@ impl RetainedView {
                         return Ok(None);
                     }
                 }
-                let replay = http.replay_retained_paged(&id, 1000).await?;
-                let show_times = if read_times {
+                let times = async {
+                    if !read_times {
+                        return None;
+                    }
                     Some(http.show_message_times().await.unwrap_or_else(|e| {
                         tracing::warn!(target: "acp.tui", "message time setting fetch failed; times stay hidden: {e}");
                         false
                     }))
-                } else {
-                    None
                 };
-                Ok(Some((replay, show_times)))
+                let (replay, show_times) = tokio::join!(http.replay_retained_paged(&id, 1000), times);
+                Ok(Some((replay?, show_times)))
             }
             .await
             .map_err(|error: crate::acp::client::HttpError| error.to_string());
@@ -281,10 +282,7 @@ impl RetainedView {
             .state
             .as_ref()
             .and_then(|state| state.path_roots.as_ref());
-        let message_day = self.state.as_ref().and_then(|state| {
-            let times = state.message_times.as_ref()?;
-            Some(times.day(crate::time::Timestamp::now()))
-        });
+        let message_day = self.state.as_ref().and_then(render::message_day);
         if self.text_cache.as_ref().is_some_and(|cache| {
             cache.width == width
                 && &cache.theme == theme

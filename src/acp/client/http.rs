@@ -408,11 +408,9 @@ impl HttpClient {
         page_size: u64,
     ) -> Result<ReplayResponse, HttpError> {
         let mut frames = Vec::new();
-        let mut recorded_at = std::collections::BTreeMap::new();
         let (highest_seq, lowest_seq, lost) = self
             .replay_pages(session_id, since, page_size, ReplayKind::Live, |page, _| {
                 frames.extend(page.frames);
-                recorded_at.extend(page.recorded_at);
             })
             .await?;
         Ok(ReplayResponse {
@@ -424,7 +422,7 @@ impl HttpClient {
             has_more: false,
             rows: None,
             history_identity: None,
-            recorded_at,
+            recorded_at: Default::default(),
         })
     }
 

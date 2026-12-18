@@ -1,16 +1,34 @@
 import { useSyncExternalStore } from "react";
 
+/** The viewer's local calendar day and time zone. */
+export interface LocalDay {
+  day: string;
+  zone: string;
+}
+
 // One timer for every subscriber: it fires at the next local midnight, and a tab
-// coming back from the background re-checks, since timers stall while it's hidden.
+// coming back from the background re-checks, since timers stall while it's hidden
+// and the zone may have changed meanwhile.
 const listeners = new Set<() => void>();
 let timer: ReturnType<typeof setTimeout> | undefined;
+let current: LocalDay = read();
 
-function today(): string {
+function read(): LocalDay {
   const now = new Date();
-  return `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+  return {
+    day: `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`,
+    zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  };
+}
+
+// Resolving the zone builds a formatter, so it happens here rather than on every render.
+function refresh() {
+  const next = read();
+  if (next.day !== current.day || next.zone !== current.zone) current = next;
 }
 
 function notify() {
+  refresh();
   for (const listener of listeners) listener();
 }
 
@@ -30,6 +48,7 @@ function onVisible() {
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   if (listeners.size === 1) {
+    refresh();
     schedule();
     document.addEventListener("visibilitychange", onVisible);
   }
@@ -42,7 +61,9 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-/** The local calendar day, so a component re-renders when it changes. */
-export function useLocalDay(): string {
-  return useSyncExternalStore(subscribe, today, today);
+const snapshot = () => current;
+
+/** The local day and zone, so a component re-renders when either changes. */
+export function useLocalDay(): LocalDay {
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
 }

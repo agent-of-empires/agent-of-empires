@@ -65,8 +65,8 @@ pub struct StructuredViewState {
     /// The daemon's notice display policy. Read from `/api/about`, so a
     /// remote-attached view honours that daemon's config.
     pub notice_policy: NoticePolicy,
-    /// The host's zone and clock while message times are on.
-    pub message_times: Option<crate::tui::message_time::MessageTimeStyle>,
+    /// Where message times are read while they are on.
+    pub message_times: Option<crate::tui::message_time::MessageClock>,
     /// When each notice was first rendered here, which the auto-dismiss timeout
     /// counts from. Interior-mutable: the render borrows the state immutably.
     notice_first_seen: RefCell<HashMap<String, Instant>>,
@@ -184,8 +184,8 @@ pub struct TranscriptTextCache {
     pub theme: Theme,
     pub roots: Option<SessionPathRoots>,
     pub full_thinking: bool,
-    /// The day message times were labelled for; `None` while they are off.
-    pub message_day: Option<jiff::civil::Date>,
+    /// The zone and day message times were labelled in; `None` while they are off.
+    pub message_day: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     pub text: ratatui::text::Text<'static>,
     /// Row identity per visual row, so a cached projection can still anchor.
     pub groups: Vec<Option<String>>,
@@ -199,10 +199,10 @@ impl TranscriptTextCache {
         theme: &Theme,
         roots: Option<&SessionPathRoots>,
         full_thinking: bool,
-        message_day: Option<jiff::civil::Date>,
+        message_day: &Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     ) -> bool {
         self.revision == revision
-            && self.message_day == message_day
+            && &self.message_day == message_day
             && self.width == width
             && &self.theme == theme
             && self.roots.as_ref() == roots
@@ -436,7 +436,7 @@ impl StructuredViewState {
         if self.scroll_offset.get() != u16::MAX {
             self.anchor_scroll_to_top_line();
         }
-        self.message_times = show.then(crate::tui::message_time::MessageTimeStyle::from_host);
+        self.message_times = show.then(crate::tui::message_time::MessageClock::default);
     }
 
     /// The next instant the policy will hide a notice now on screen, if any.

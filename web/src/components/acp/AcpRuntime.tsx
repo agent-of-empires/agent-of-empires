@@ -38,6 +38,7 @@ import type {
   PromptAttachmentInput,
   RejectedPrompt,
 } from "../../lib/acpTypes";
+import { useAcpPrefs } from "../../lib/acpPrefs";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
 import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
@@ -267,9 +268,18 @@ export function AcpRuntime({
   );
 
   const visiblyBusy = isVisiblyBusy(acp.state);
+  const { showMessageTimes } = useAcpPrefs();
   const messages = useMemo(
-    () => activityToThreadMessages(displayActivity, visiblyBusy, showClearedTurns, agentProfile.todos, agentProfile),
-    [displayActivity, visiblyBusy, showClearedTurns, agentProfile],
+    () =>
+      activityToThreadMessages(
+        displayActivity,
+        visiblyBusy,
+        showClearedTurns,
+        agentProfile.todos,
+        agentProfile,
+        showMessageTimes,
+      ),
+    [displayActivity, visiblyBusy, showClearedTurns, agentProfile, showMessageTimes],
   );
   const foldGeneration = useMemo(
     () => clearFoldGeneration(displayActivity, showClearedTurns),

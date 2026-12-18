@@ -1941,6 +1941,37 @@ mod tests {
     }
 
     #[tokio::test]
+    /// A live row carries the time the log stored, as a replay reads it back.
+    async fn a_live_row_carries_the_time_the_log_stored() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let (mut socket, server) = connect_test_socket(state.clone()).await;
+        receive_kind(&mut socket, "reduced_state").await;
+        receive_kind(&mut socket, "transcript_snapshot").await;
+        let stored = crate::time::Timestamp::from_millis(1_000).unwrap();
+        publish(
+            &state,
+            AcpBroadcastFrame {
+                session_id: "s-1".into(),
+                seq: 1,
+                event: Arc::new(Event::AgentMessageChunk {
+                    text: "hi".into(),
+                    message_id: None,
+                }),
+                worker_generation: None,
+                sidebar_status: None,
+                recorded_at: Some(stored),
+            },
+        );
+        let frame = receive_kind(&mut socket, "transcript_delta").await;
+        assert_eq!(frame["delta"]["Append"]["at"], serde_json::json!(stored));
+        state.shutdown.cancel();
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     async fn lagged_broadcast_reports_gap_and_rebuilds_control_state() {
         use crate::acp::event_store::EventStore;
 

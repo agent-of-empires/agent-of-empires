@@ -59,6 +59,11 @@ pub struct TranscriptRow {
     /// client keeps it apart from the previous one's text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_start: bool,
+    /// On rows of a Turn no prompt opened (a background task, a wakeup, a resumed
+    /// rate limit): the seq of the event that opened it, so a client can tell
+    /// where that Turn starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unprompted_turn: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,7 +179,7 @@ impl ToolLifecycle {
 
 /// Bump when `observe_prior` or [`TranscriptPrefixState`] changes meaning, so
 /// stored prefix states are rebuilt.
-pub const TRANSCRIPT_FOLD_VERSION: u32 = 4;
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 5;
 
 /// Everything `observe_prior` keeps, so a fold can resume after a stored
 /// prefix exactly as if it had observed that prefix itself.
@@ -194,6 +199,7 @@ pub struct TranscriptPrefixState {
     turn_active: bool,
     turn_has_output: bool,
     steering: bool,
+    unprompted_turn: Option<u64>,
 }
 
 /// The fields that decide which group and message start a chunk row gets.
@@ -208,6 +214,7 @@ pub struct TranscriptGrouping {
     turn_active: bool,
     turn_has_output: bool,
     steering: bool,
+    unprompted_turn: Option<u64>,
 }
 
 /// Folds the ACP `Event` stream into an ordered [`TranscriptRow`] list.
@@ -244,6 +251,8 @@ pub struct TranscriptModel {
     turn_has_output: bool,
     /// Whether a mid-turn prompt steers the running turn rather than opening a new one.
     steering: bool,
+    /// The seq that opened the running Turn when no prompt did, stamped on its rows.
+    unprompted_turn: Option<u64>,
     /// The client holds no rows below this model's, so an open tool's terminal needs a start.
     prior_rows_unseen: bool,
     /// When the event being folded was recorded, for rows rebuilt from the log.
@@ -319,6 +328,7 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
             prior_rows_unseen: _,
             recorded_at: _,
         } = self;
@@ -339,6 +349,7 @@ impl TranscriptModel {
             turn_active: *turn_active,
             turn_has_output: *turn_has_output,
             steering: *steering,
+            unprompted_turn: *unprompted_turn,
         }
     }
 
@@ -361,6 +372,7 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
             prior_rows_unseen: _,
             recorded_at: _,
         } = self;
@@ -374,6 +386,7 @@ impl TranscriptModel {
             turn_active: *turn_active,
             turn_has_output: *turn_has_output,
             steering: *steering,
+            unprompted_turn: *unprompted_turn,
         }
     }
 
@@ -390,6 +403,7 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
         } = grouping;
         Self {
             open_message_group,
@@ -401,6 +415,7 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
             last_seq,
             ..Self::default()
         }
@@ -422,6 +437,7 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
         } = prefix;
         Self {
             rows: Vec::new(),
@@ -441,9 +457,15 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
             prior_rows_unseen: false,
             recorded_at: None,
         }
+    }
+
+    /// Seed the Turn a page starts in, for a fold with no stored state below it.
+    pub(crate) fn set_unprompted_turn(&mut self, unprompted_turn: Option<u64>) {
+        self.unprompted_turn = unprompted_turn;
     }
 
     /// Mark that the client holds none of the rows below this model's.
@@ -457,7 +479,7 @@ impl TranscriptModel {
             return;
         }
         self.last_seq = seq;
-        self.observe_turn(event);
+        self.observe_turn(seq, event);
         self.close_groups(event);
         match event {
             Event::ToolCallStarted { tool_call }
@@ -526,13 +548,22 @@ impl TranscriptModel {
     }
 
     /// The turn flags `apply_event` leaves, judged from tool lifecycles instead of rows.
-    fn observe_turn(&mut self, event: &Event) {
+    fn observe_turn(&mut self, seq: u64, event: &Event) {
         match event {
-            Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => {
-                self.begin_turn()
+            Event::UserPromptSent { synthesized, .. } => {
+                self.begin_turn();
+                self.unprompted_turn = synthesized.then_some(seq);
+            }
+            Event::UserDiffCommentsPrompt { .. } => {
+                self.begin_turn();
+                self.unprompted_turn = None;
             }
             Event::PromptCapabilities { steering, .. } => self.steering = *steering,
-            Event::Stopped { .. } | Event::IncompatibleAgent { .. } => self.turn_active = false,
+            Event::Stopped { .. } => {
+                self.turn_active = false;
+                self.unprompted_turn = Some(seq);
+            }
+            Event::IncompatibleAgent { .. } => self.turn_active = false,
             Event::AgentStartupError { .. } => {
                 self.turn_active = false;
                 self.turn_has_output = true;
@@ -626,6 +657,8 @@ impl TranscriptModel {
                 ..
             } => {
                 self.begin_turn();
+                // A resume has no prompt row, so its rows read as a Turn of their own.
+                self.unprompted_turn = synthesized.then_some(seq);
                 // A rate-limit resume continuation replays a prompt the user
                 // already saw once, before the park; render nothing so the
                 // transcript reads as an uninterrupted continuation instead
@@ -662,6 +695,7 @@ impl TranscriptModel {
                 assembled_markdown,
             } => {
                 self.begin_turn();
+                self.unprompted_turn = None;
                 let mut row = self.grouped_row(
                     format!("user-seq-{seq}"),
                     TranscriptRowKind::UserDiffComments,
@@ -768,6 +802,8 @@ impl TranscriptModel {
                     ));
                 }
                 self.turn_active = false;
+                // Rows after this belong to whatever Turn comes next, until a prompt opens one.
+                self.unprompted_turn = Some(seq);
                 deltas
             }
             // The failure itself is the turn's visible product, so no empty-output notice.
@@ -1170,6 +1206,7 @@ impl TranscriptModel {
 
     fn append(&mut self, mut row: TranscriptRow) -> TranscriptDelta {
         self.stamp(&mut row);
+        row.unprompted_turn = self.unprompted_turn;
         self.row_ids.insert(row.id.clone());
         self.row_seq.insert(row.id.clone(), self.last_seq);
         self.rows.push(row.clone());
@@ -1285,6 +1322,7 @@ impl TranscriptRow {
             elicitation_answers: Vec::new(),
             async_subagent: false,
             message_start: false,
+            unprompted_turn: None,
         }
     }
 }
@@ -1815,6 +1853,8 @@ mod tests {
             message("y", None),
             message("z", Some("m-3")),
             stopped("end_turn"),
+            // A Turn no prompt opened, such as a finished background task.
+            message("later", Some("m-4")),
         ];
         for since in 0..=log.len() {
             let (expected, expected_deltas) = resume(TranscriptModel::new(), &log, 0, since);

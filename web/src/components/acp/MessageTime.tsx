@@ -9,18 +9,22 @@ import { Tooltip } from "../Tooltip";
 export function MessageTime() {
   const { showMessageTimes } = useAcpPrefs();
   const createdAt = useAuiState((s) => s.message.createdAt);
-  // Re-render when the day changes, so today's times gain their date.
-  useLocalDay();
-  if (!showMessageTimes || !(createdAt instanceof Date) || Number.isNaN(createdAt.getTime())) return null;
+  // The placeholder reply shown until the agent's first row is rebuilt with the current time.
+  const placeholder = useAuiState((s) => s.message.metadata.isOptimistic === true);
+  // Re-render when the day or zone changes, so today's times gain their date. Passing the zone
+  // keeps cached formatters from holding on to an old one.
+  const { zone } = useLocalDay();
+  if (!showMessageTimes || placeholder || !(createdAt instanceof Date) || Number.isNaN(createdAt.getTime()))
+    return null;
   return (
-    <Tooltip text={messageTimeFull(createdAt)}>
+    <Tooltip text={messageTimeFull(createdAt, undefined, zone)} multiline>
       <time
         data-testid="message-time"
         dateTime={createdAt.toISOString()}
         tabIndex={0}
         className="text-[11px] md:text-meta tabular-nums text-text-dim"
       >
-        {messageTimeLabel(createdAt, new Date())}
+        {messageTimeLabel(createdAt, new Date(), undefined, zone)}
       </time>
     </Tooltip>
   );

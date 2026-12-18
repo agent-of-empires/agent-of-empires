@@ -1059,6 +1059,8 @@ export interface ActivityRow {
   asyncSubagent?: boolean;
   /** A `message` row that opens a new agent message, so its text starts a new paragraph. */
   messageStart?: boolean;
+  /** On rows of a Turn no prompt opened: the seq that opened it. */
+  unpromptedTurn?: number;
   at: string; // ISO-8601
 }
 
@@ -1087,6 +1089,7 @@ export interface TranscriptRow {
   elicitation_answers?: ElicitationAnswer[];
   async_subagent?: boolean;
   message_start?: boolean;
+  unprompted_turn?: number;
 }
 
 export type TranscriptDelta =
@@ -1151,6 +1154,7 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
       : {}),
     ...(row.async_subagent ? { asyncSubagent: true } : {}),
     ...(row.message_start ? { messageStart: true } : {}),
+    ...(row.unprompted_turn !== undefined ? { unpromptedTurn: row.unprompted_turn } : {}),
   };
 }
 

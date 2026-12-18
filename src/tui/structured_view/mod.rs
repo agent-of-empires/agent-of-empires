@@ -1229,7 +1229,9 @@ fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Op
     let midnight = state
         .message_times
         .as_ref()
-        .and_then(|times| times.stale_after(crate::time::Timestamp::now()))
+        .and_then(|clock| {
+            crate::tui::message_time::stale_after(&clock.zone(), crate::time::Timestamp::now())
+        })
         .map(|after| Instant::now() + after);
     [toast_deadline, notice, wakeup, working, midnight]
         .into_iter()

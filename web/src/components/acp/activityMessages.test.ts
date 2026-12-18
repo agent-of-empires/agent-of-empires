@@ -95,6 +95,15 @@ describe("agent message boundaries", () => {
     expect(texts(rows)).toEqual(expected);
   });
 
+  it("starts a message for a Turn no prompt opened only while message times are on", () => {
+    const rows = [user(), message("Done."), row("m2", "message", "The build failed.", { unpromptedTurn: 7 })];
+    const replies = (split: boolean) =>
+      activityToThreadMessages(rows, false, undefined, undefined, undefined, split).filter(
+        (m) => m.role === "assistant",
+      ).length;
+    expect([replies(false), replies(true)]).toEqual([1, 2]);
+  });
+
   it("carries the server's message_start onto the activity row", () => {
     const wire: TranscriptRow = {
       id: "msg-2",
@@ -103,8 +112,10 @@ describe("agent message boundaries", () => {
       at: AT,
       text: "x",
       message_start: true,
+      unprompted_turn: 7,
     };
     expect(transcriptRowToActivity(wire, "s").messageStart).toBe(true);
+    expect(transcriptRowToActivity(wire, "s").unpromptedTurn).toBe(7);
     expect(transcriptRowToActivity({ ...wire, message_start: undefined }, "s")).not.toHaveProperty("messageStart");
   });
 });

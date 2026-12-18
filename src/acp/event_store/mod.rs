@@ -585,6 +585,19 @@ impl EventStore {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let inserted = events::insert_event(&tx, &self.schema, session_id, seq, &json, now_ms)?;
+        // A repeated seq keeps its first write, so report that write's time.
+        let stored_ms = if inserted != 0 {
+            now_ms
+        } else {
+            tx.query_row(
+                &format!(
+                    "SELECT created_at FROM {} WHERE session_id = ?1 AND seq = ?2",
+                    self.schema.events_table()
+                ),
+                rusqlite::params![session_id, seq as i64],
+                |row| row.get(0),
+            )?
+        };
         if inserted != 0 {
             rate_limit::update_rate_limit_budget(&tx, &self.schema, session_id, seq, event);
             if let Event::WorkflowRunProgress { run_id, .. } = event {
@@ -629,7 +642,8 @@ impl EventStore {
                 prune_superseded_turn_starts(&conn, &self.schema, session_id, cutoff);
             }
         }
-        Ok(crate::time::Timestamp::from_millis(now_ms).unwrap_or_else(crate::time::Timestamp::now))
+        Ok(crate::time::Timestamp::from_millis(stored_ms)
+            .unwrap_or_else(crate::time::Timestamp::now))
     }
 
     /// Record with an explicit `created_at` (ms epoch) for recency-sensitive tests.
@@ -1359,8 +1373,15 @@ mod tests {
     #[test]
     fn record_is_idempotent_and_persisted_shapes_stay_readable() {
         let (tmp, store) = open_store(1000);
-        store.record("s-1", 1, &user_prompt("hi")).unwrap();
-        store.record("s-1", 1, &Event::ThinkingStarted).unwrap();
+        store
+            .record_at("s-1", 1, &user_prompt("hi"), 1_000)
+            .unwrap();
+        let again = store.record_stamped("s-1", 1, &Event::ThinkingStarted);
+        assert_eq!(
+            again.ok(),
+            crate::time::Timestamp::from_millis(1_000),
+            "a repeated seq reports its first write's time"
+        );
         store.record("s-1", 2, &agent_chunk("hi back")).unwrap();
         store.record("s-2", 1, &Event::ThinkingStarted).unwrap();
         drop(store);

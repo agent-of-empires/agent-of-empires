@@ -32,7 +32,7 @@ use crate::acp::state::{
 };
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
 use crate::tui::components::hover::paint_hover_bg;
-use crate::tui::message_time::MessageTimeStyle;
+use crate::tui::message_time::MessageClock;
 use crate::tui::plugin_ui;
 use crate::tui::styles::Theme;
 
@@ -1456,6 +1456,8 @@ pub(super) fn wrapped_transcript_rows(
     tool_output: ToolOutputMode,
 ) -> (Text<'static>, Vec<Option<String>>) {
     let revision = state.transcript.projection_revision();
+    // Read before projecting, so a projection that crosses midnight is rebuilt next frame.
+    let day = message_day(state);
     if let ToolOutputMode::Compact = tool_output {
         let cached = state.transcript_cache.borrow();
         if let Some(hit) = cached.as_ref().filter(|hit| {
@@ -1465,7 +1467,7 @@ pub(super) fn wrapped_transcript_rows(
                 theme,
                 state.path_roots.as_ref(),
                 state.show_full_thinking,
-                message_day(state),
+                &day,
             )
         }) {
             return (hit.text.clone(), hit.groups.clone());
@@ -1481,7 +1483,7 @@ pub(super) fn wrapped_transcript_rows(
             theme: theme.clone(),
             roots: state.path_roots.clone(),
             full_thinking: state.show_full_thinking,
-            message_day: message_day(state),
+            message_day: day,
             text: projected.0.clone(),
             groups: projected.1.clone(),
         });
@@ -1507,13 +1509,14 @@ fn project_transcript_rows(
     tool_output: ToolOutputMode,
 ) -> (Text<'static>, Vec<Option<String>>) {
     let now = crate::time::Timestamp::now();
+    let zone = state.message_times.as_ref().map(MessageClock::zone);
     let text = transcript_lines(
         &state.transcript,
         theme,
         state.path_roots.as_ref(),
         state.show_full_thinking,
         tool_output,
-        state.message_times.as_ref().map(|times| (times, now)),
+        zone.as_ref().map(|zone| (zone, now)),
     );
     let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(text.lines.len());
     let mut groups: Vec<Option<String>> = Vec::with_capacity(text.lines.len());
@@ -2306,10 +2309,13 @@ fn render_agent_message_lines(text: &str) -> Vec<Line<'static>> {
     body
 }
 
-/// The day a cached projection's message times were built for.
-fn message_day(state: &StructuredViewState) -> Option<jiff::civil::Date> {
-    let times = state.message_times.as_ref()?;
-    Some(times.day(crate::time::Timestamp::now()))
+/// The zone and day a cached projection's message times were built in.
+pub(super) fn message_day(
+    state: &StructuredViewState,
+) -> Option<(jiff::tz::TimeZone, jiff::civil::Date)> {
+    let zone = state.message_times.as_ref()?.zone();
+    let day = crate::tui::message_time::day(&zone, crate::time::Timestamp::now());
+    Some((zone, day))
 }
 
 /// A row the dashboard shows as the user's own message.
@@ -2322,27 +2328,26 @@ fn is_user_turn_row(kind: TranscriptRowKind) -> bool {
     )
 }
 
-/// A top-level row of the agent's reply: text, thinking, or a tool card.
-fn is_agent_reply_row(row: &TranscriptRow) -> bool {
+/// A visible top-level agent reply row.
+fn is_agent_reply_row(row: &TranscriptRow, starts: &HashSet<&str>) -> bool {
     match row.kind {
-        TranscriptRowKind::Message | TranscriptRowKind::Thinking => true,
-        TranscriptRowKind::ToolStart => row
-            .tool
-            .as_ref()
-            .is_none_or(|tool| tool.parent_tool_call_id.is_none()),
+        TranscriptRowKind::Message
+        | TranscriptRowKind::Thinking
+        | TranscriptRowKind::EmptyOutput => true,
+        TranscriptRowKind::ToolStart => in_window_parent(row, starts).is_none(),
         _ => false,
     }
 }
 
 /// The time line above a message, when message times are on.
 fn message_time_line(
-    times: Option<(&MessageTimeStyle, crate::time::Timestamp)>,
+    times: Option<(&jiff::tz::TimeZone, crate::time::Timestamp)>,
     at: crate::time::Timestamp,
     theme: &Theme,
 ) -> Option<Line<'static>> {
-    let (times, now) = times?;
+    let (zone, now) = times?;
     Some(Line::from(Span::styled(
-        format!("  {}", times.label(at, now)),
+        format!("  {}", crate::tui::message_time::label(zone, at, now)),
         Style::default().fg(theme.dimmed),
     )))
 }
@@ -2355,7 +2360,7 @@ fn transcript_lines(
     path_roots: Option<&SessionPathRoots>,
     full_thinking: bool,
     tool_output: ToolOutputMode,
-    times: Option<(&MessageTimeStyle, crate::time::Timestamp)>,
+    times: Option<(&jiff::tz::TimeZone, crate::time::Timestamp)>,
 ) -> TranscriptText {
     let rows = transcript.rows();
     // One card per tool call at its start row; the last terminal row wins.
@@ -2396,14 +2401,20 @@ fn transcript_lines(
     let mut out = TranscriptText::new();
     // The agent's side of a turn carries one time, from its first row, as on the web.
     let mut reply_time_due = true;
+    let mut unprompted_turn = None;
     let mut i = 0;
     while i < rows.len() {
         let row = &rows[i];
         out.row_of(group_key(row));
+        // A Turn no prompt opened gets its own time too.
+        if row.unprompted_turn.is_some() && row.unprompted_turn != unprompted_turn {
+            unprompted_turn = row.unprompted_turn;
+            reply_time_due = true;
+        }
         if is_user_turn_row(row.kind) {
             reply_time_due = true;
             out.extend(message_time_line(times, row.at, theme));
-        } else if reply_time_due && is_agent_reply_row(row) {
+        } else if reply_time_due && is_agent_reply_row(row, &starts) {
             reply_time_due = false;
             out.extend(message_time_line(times, row.at, theme));
         }
@@ -3606,13 +3617,14 @@ mod tests {
         );
     }
 
-    /// A prompt, an answer to the agent's question, and each agent turn after them
-    /// carry one time; dates show when it isn't today.
+    /// A prompt, an answer to the agent's question, and each agent turn after them,
+    /// including one with no output and one the agent started, carry one time;
+    /// dates show when it isn't today.
     #[test]
     fn message_times_label_each_prompt_and_turn_once() {
         use crate::acp::approvals::Nonce;
         use crate::acp::elicitations::{ElicitationAnswer, ElicitationOutcome};
-        use crate::acp::state::test_support::{chunk, prompt};
+        use crate::acp::state::test_support::{chunk, prompt, stopped};
         let answered = Event::ElicitationResolved {
             nonce: Nonce("e-1".into()),
             outcome: ElicitationOutcome::Accepted,
@@ -3629,6 +3641,10 @@ mod tests {
             chunk("Done."),
             answered,
             chunk("Continuing."),
+            stopped("prompt_complete"),
+            prompt("/usage"),
+            stopped("prompt_complete"),
+            chunk("The build failed."),
         ]
         .iter()
         .enumerate()
@@ -3639,16 +3655,17 @@ mod tests {
         }
         let mut state = test_state();
         state.transcript.set_rows(model.into_rows());
-        state.message_times = Some(MessageTimeStyle {
-            twelve_hour: false,
-            zone: jiff::tz::TimeZone::UTC,
-        });
-        let rows = render_rows(&state, 80, 30, true);
+        state.message_times = Some(MessageClock::fixed(jiff::tz::TimeZone::UTC));
+        let rows = render_rows(&state, 80, 40, true);
         let labels: Vec<_> = rows
             .iter()
             .filter_map(|r| r.trim().strip_prefix("Feb 3, 2001, "))
             .collect();
-        assert_eq!(labels, ["04:05", "04:06", "04:09", "04:10"], "{rows:?}");
+        assert_eq!(
+            labels,
+            ["04:05", "04:06", "04:09", "04:10", "04:12", "04:13", "04:14"],
+            "{rows:?}"
+        );
     }
 
     /// Two agent messages render as two bubbles; one streamed message
@@ -3919,6 +3936,7 @@ mod tests {
             elicitation_answers: Vec::new(),
             async_subagent: false,
             message_start: false,
+            unprompted_turn: None,
         }
     }
 
