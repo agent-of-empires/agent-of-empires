@@ -22,7 +22,6 @@ interface Props {
   onChanged: () => Promise<void>;
 }
 
-/** The auto start switch of one kind. Turning it on asks first: nobody reads what it starts. */
 interface Acknowledged {
   enabled: boolean;
   cap: number;
@@ -30,6 +29,7 @@ interface Acknowledged {
   retained: boolean;
 }
 
+/** The auto start switch of one kind. Turning it on asks first: nobody reads what it starts. */
 export function SuggestionAutoStart({ provider, source, yolo, disabled, onChanged }: Props) {
   const server = source.auto_start;
   const [ack, setAck] = useState<(Acknowledged & { server: typeof server }) | null>(null);

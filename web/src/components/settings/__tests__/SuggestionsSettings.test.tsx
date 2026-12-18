@@ -28,6 +28,7 @@ const api = vi.hoisted(() => ({
 vi.mock("../../../lib/api", () => api);
 
 const ok = { ok: true, data: undefined };
+api.fetchSuggestionMappings.mockResolvedValue([]);
 const PRESET: SuggestionPreset = {
   agent: "claude",
   view: "structured",
