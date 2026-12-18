@@ -2314,6 +2314,7 @@ mod tests {
             State(state.clone()),
             super::super::peer::ConnectionPeer::Tcp("127.0.0.1:9".parse().unwrap()),
             Some(Extension(AuthenticatedTokenHash([1; 32]))),
+            None,
             HeaderMap::new(),
             Ok(Json(body)),
         )
@@ -2390,6 +2391,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         store.upsert(sub).await.unwrap();
         for path in [vapid, subs] {
