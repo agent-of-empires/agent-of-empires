@@ -19,7 +19,7 @@ import { Tooltip } from "../Tooltip";
 import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
 import { useContextMenu } from "../useContextMenu";
 import { FoldChevron, PlusIcon } from "../icons";
-import { DISABLED_ICON_BUTTON } from "./styles";
+import { COUNT_PILL, DISABLED_ICON_BUTTON } from "./styles";
 import { rowSessionCount, type SessionTest } from "./filterGroups";
 import { NAV_ITEM, onSidebarArrowKey, refocusNearbyWhenRemoved } from "./keyboardNav";
 import type { DragHandleProps } from "./types";
@@ -205,7 +205,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               {otherAttention > 0 && (
                 <Tooltip text={attentionBadgeText(otherAttention, errorCount)}>
                   <span
-                    className="shrink-0 min-w-[1.25rem] rounded-full bg-status-error px-1.5 text-[11px] md:text-meta font-semibold leading-[1.25rem] tabular-nums text-white text-center"
+                    className={`${COUNT_PILL} bg-status-error text-white`}
                     data-testid="sidebar-group-attention-badge"
                     aria-label={`${otherAttention} needing attention`}
                   >

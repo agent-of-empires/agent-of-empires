@@ -71,7 +71,6 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
 import { buildPluginPageActions } from "./lib/pluginPages";
-import { nextAttentionSessionId } from "./lib/sidebarSort";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -722,7 +721,7 @@ function AppContent({
   const sidebarPluginPage = openPluginPage?.placement === "sidebar";
   // Settings, suggestions, and header plugin pages take the full width. A sidebar page keeps the session shell.
   const fullPageView = showSettings || (pluginPageMatch !== null && !sidebarPluginPage) || suggestionsMatch !== null;
-  const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages ?? []), [pluginPages]);
+  const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages), [pluginPages]);
   const suggestionsAction = useMemo<CommandAction>(
     () => ({
       id: "page:suggestions",
@@ -980,8 +979,10 @@ function AppContent({
   // pane shows one of agent / diff / paired, chosen via the picker (#1452).
   const isMdUp = useIsWideViewport();
   const singlePane = !isMdUp;
-  // Between md and the inline threshold the right dock overlays the main area as a sheet.
-  const rightDockSheet = useMediaQuery(SHEET_MEDIA_QUERY, true);
+  // Between md and the inline threshold the right dock overlays the main area as a sheet, and in a wider window
+  // where a sidebar or a plugin page's split leaves the main area too narrow for both.
+  const [mainCramped, setMainCramped] = useState(false);
+  const rightDockSheet = useMediaQuery(SHEET_MEDIA_QUERY, true) || (isMdUp && mainCramped);
   const rightSheetOpen = rightDockSheet && !rightDockCollapsed;
   // Not persisted: a reload shows the agent again.
   const [rightMaximized, setRightMaximized] = useState(false);
@@ -2200,14 +2201,6 @@ function AppContent({
     dispatchFocusTerminal(target);
   }, [activeSessionId, singlePane, fileShown, selectedFile, showPairedTerminal]);
 
-  const { attentionJump } = sidebar;
-
-  const handleJumpToAttention = useCallback(() => {
-    reportFeatureUse("attention_jump");
-    const next = nextAttentionSessionId(attentionJump.orderedIds, attentionJump.attention, activeSessionId);
-    if (next) handleSelectSession(next);
-  }, [attentionJump, activeSessionId, handleSelectSession]);
-
   const handleFocusSidebar = useCallback(() => {
     // Commit the drawer's visible state before moving focus.
     flushSync(() => setSidebarOpen(true));
@@ -2222,7 +2215,6 @@ function AppContent({
       () => ({
         // A focus window has no sidebar and never switches session.
         onNew: focusMode ? noop : handleNewSession,
-        onJumpToAttention: focusMode ? noop : handleJumpToAttention,
         onFocusSidebar: focusMode ? noop : handleFocusSidebar,
         onNewScratch: focusMode ? noop : handleNewScratch,
         onDiff: () => toggleDiff(),
@@ -2289,7 +2281,6 @@ function AppContent({
         toggleTerminalSwitcher,
         handleNewSession,
         handleNewScratch,
-        handleJumpToAttention,
         handleFocusSidebar,
         focusMode,
       ],
@@ -2425,8 +2416,6 @@ function AppContent({
     onNewSession: handleNewSession,
     onNewScratch: handleNewScratch,
     onSelectSession: handleSelectSession,
-    onJumpToAttention: handleJumpToAttention,
-    hasAttentionSession: attentionJump.attention.size > 0,
     onSessionStateAction: handleSessionStateAction,
     onToggleDiff: toggleDiff,
     onOpenSettings: handleOpenSettings,
@@ -2504,6 +2493,7 @@ function AppContent({
             sessionId={activeSessionId}
             readOnly={caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at}
             focus={agentFocus}
+            agentProfile={activeSession?.agent_profile}
           />
         );
       }
@@ -2576,6 +2566,7 @@ function AppContent({
             onToggleCollapse={toggleRightDock}
             sheet={rightDockSheet}
             maximized={rightMaximized}
+            onCramped={setMainCramped}
             left={
               <div className="flex-1 flex flex-col min-h-0 overflow-hidden relative">
                 {selectedFilePath && (
@@ -2612,6 +2603,8 @@ function AppContent({
                           accessRequest={session.access_request}
                           accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
                           accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
+                          pluginPrompts={session.plugin_prompts}
+                          sessionTitle={(id) => sessions.find((s) => s.id === id)?.title}
                           onSessionMutation={applySessionMutation}
                           settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                           agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}

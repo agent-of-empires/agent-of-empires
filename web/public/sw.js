@@ -168,6 +168,19 @@ async function mustShowNotification() {
   }
 }
 
+// Apple revokes after silent pushes, so there a stale notice is shown under its own tag, keeping the newer one, and
+// closed at once.
+async function handleStale(tag, title) {
+  if (!(await mustShowNotification())) return;
+  const staleTag = `${tag}:stale`;
+  await self.registration.showNotification(title, { tag: staleTag, silent: true });
+  try {
+    for (const n of await self.registration.getNotifications({ tag: staleTag })) n.close();
+  } catch {
+    /* getNotifications may be unsupported; the notice then stays until dismissed */
+  }
+}
+
 self.addEventListener("push", (event) => {
   let payload = {};
   if (event.data) {
@@ -207,29 +220,10 @@ self.addEventListener("push", (event) => {
     return;
   }
 
-  // Drop an out-of-order notify that is older than a clear (or newer notify)
-  // already seen for this tag: the request it announces was already handled.
   const tag = payload.tag || "aoe";
-  if (isStaleSeq(tag, payload.seq)) {
-    // Apple revokes after silent pushes, so there the stale notice is shown under its own tag, keeping the newer
-    // one, and closed at once.
-    event.waitUntil(
-      (async () => {
-        if (!(await mustShowNotification())) return;
-        const staleTag = `${tag}:stale`;
-        await self.registration.showNotification(payload.title || "Agent of Empires", { tag: staleTag, silent: true });
-        try {
-          for (const n of await self.registration.getNotifications({ tag: staleTag })) n.close();
-        } catch {
-          /* getNotifications may be unsupported; the notice then stays until dismissed */
-        }
-      })(),
-    );
-    return;
-  }
+  const title = payload.title || "Agent of Empires";
   recordSeq(tag, payload.seq);
 
-  const title = payload.title || "Agent of Empires";
   const options = {
     body: payload.body || "",
     tag,
@@ -251,7 +245,12 @@ self.addEventListener("push", (event) => {
       // A focus-mode window only takes pushes about its own session; others still reach the OS.
       const focusSession = focused ? focusSessionOf(focused) : null;
       const inScope = !focusSession || focusSession === payload.session_id;
-      if (focused && inScope && !(await mustShowNotification())) {
+      const apple = await mustShowNotification();
+      const toast = focused && inScope && !apple;
+      // Drop a notify older than a clear or notify seen for this tag. Checked last: the newer one may come in while
+      // this one waits above.
+      if (isStaleSeq(tag, payload.seq)) return handleStale(tag, title);
+      if (toast) {
         try {
           focused.postMessage({ type: "aoe-push", payload });
         } catch {
@@ -259,12 +258,15 @@ self.addEventListener("push", (event) => {
         }
         return;
       }
+      // iOS can bring an open app forward without firing notificationclick (WebKit bug 268797), which loses the link.
+      // With `navigate`, WebKit 18.4 and later opens the URL itself.
+      if (apple) options.navigate = options.data.url;
       await self.registration.showNotification(title, options);
     })(),
   );
 });
 
-// Tap-to-open. Look for an existing PWA window first so we focus it
+// Tap-to-open, where the system does not open `navigate` itself. Look for an existing PWA window first so we focus it
 // (and navigate if needed) rather than opening a second instance. A focus-mode
 // window already showing the session is focused as is; other focus windows
 // are never navigated away from their session.
@@ -283,7 +285,7 @@ self.addEventListener("notificationclick", (event) => {
             try {
               await client.navigate(target);
             } catch {
-              /* SW may not be able to navigate across origins etc; ignore */
+              continue; // Not controlled by this worker, or still starting: try the next window.
             }
           }
           return client.focus();

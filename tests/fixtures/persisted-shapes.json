@@ -1,5 +1,5 @@
 {
-  "current_version": 81,
+  "current_version": 82,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -84,6 +84,7 @@
         "rate_limit_failover_accounts": [
           "string"
         ],
+        "rate_limit_prefer_first_account": "boolean",
         "replay_events": "number",
         "restrict_agents": "boolean",
         "show_tool_durations": "boolean",
@@ -378,6 +379,9 @@
         "auto_open_terminal_pane": "boolean",
         "mobile_key_bar": "string",
         "notifications_enabled": "boolean",
+        "notify_muted_plugins": [
+          "string"
+        ],
         "notify_on_error": "boolean",
         "notify_on_idle": "boolean",
         "notify_on_waiting": "boolean",
@@ -397,6 +401,7 @@
       }
     },
     "Instance": {
+      "account_pinned": "boolean",
       "acp_effort": "string",
       "acp_mode_id": "string",
       "acp_model_config": {

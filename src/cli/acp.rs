@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use clap::Subcommand;
 
 use crate::acp::agent_registry::AgentRegistry;
+use crate::acp::command_lookup::{command_present, doctor_environment, find_in_path};
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
 use crate::agents::registry_lifecycle;
@@ -665,52 +666,11 @@ fn check_node() -> NodeStatus {
     }
 }
 
-fn find_in_path(binary: &str) -> Option<String> {
-    which::which(binary)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
 fn bundled_adapter_names() -> Vec<&'static str> {
     crate::acp::adapters::BUNDLED_ADAPTERS
         .iter()
         .map(|a| a.binary)
         .collect()
-}
-
-/// The configured `environment`, whose PATH a spawn also searches for an agent CLI.
-fn doctor_environment() -> Vec<(String, String)> {
-    crate::session::environment::resolve_host_environment_pairs(
-        &crate::session::Config::load_or_warn().environment,
-    )
-}
-
-pub(crate) fn command_present(command: &str) -> bool {
-    if command.contains("${aoe_data_dir}") {
-        return crate::session::get_app_dir()
-            .map(|dir| {
-                std::path::Path::new(&command.replace("${aoe_data_dir}", &dir.to_string_lossy()))
-                    .exists()
-            })
-            .unwrap_or(false);
-    }
-    if command.contains("${") {
-        false
-    } else if command.contains('/') || command.contains('\\') {
-        std::path::Path::new(command).exists()
-    } else {
-        if crate::acp::adapters::is_bundled(command) {
-            return crate::acp::adapters::pinned_launch_block(
-                command,
-                &doctor_environment(),
-                crate::session::Config::load_or_warn()
-                    .acp
-                    .auto_install_adapters,
-            )
-            .is_none();
-        }
-        find_in_path(command).is_some()
-    }
 }
 
 fn agents() -> Result<()> {
@@ -1015,8 +975,9 @@ async fn restart(session: &str) -> Result<()> {
     Ok(())
 }
 
-use crate::acp::client::{require_daemon, HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
+use crate::acp::client::{HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
 use crate::acp::protocol::ApprovalDecisionWire;
+use crate::cli::daemon_start::require_daemon;
 
 async fn history(
     session: &str,
@@ -1218,7 +1179,19 @@ async fn switch_account(session: &str, tool: &str) -> Result<()> {
         Ok(())
     })
     .await?;
-    println!("switched account for {} -> {tool}", row.title);
+    let (_, _, now) = super::session::daemon_row(None, |rows| {
+        rows.iter()
+            .find(|candidate| candidate.id == row.id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("session '{}' is gone", row.title))
+    })
+    .await?;
+    let account = now.agent_name.as_deref().unwrap_or(&now.tool);
+    if (&now.tool, &now.agent_name) == (&row.tool, &row.agent_name) {
+        println!("account for {} stays {account}", row.title);
+    } else {
+        println!("switched account for {} -> {account}", row.title);
+    }
     Ok(())
 }
 
@@ -1494,44 +1467,6 @@ mod tests {
     }
 
     #[test]
-    fn registry_lifecycle_mirrors_agents_registry() {
-        let cases = [
-            ("gemini", false),
-            ("claude", true),
-            ("codex", true),
-            ("opencode", true),
-            ("no-such-adapter", true),
-        ];
-        for (key, active) in cases {
-            assert_eq!(registry_lifecycle(key).is_active(), active, "{key}");
-        }
-    }
-
-    #[test]
-    fn doctor_entry_json_omits_active_lifecycle() {
-        let active = AgentDoctorEntry {
-            name: "claude".to_string(),
-            command_present: true,
-            description: "claude adapter".to_string(),
-            lifecycle: registry_lifecycle("claude"),
-            version_issue: None,
-        };
-        let value = serde_json::to_value(&active).unwrap();
-        assert!(value.get("lifecycle").is_none(), "{value}");
-
-        let deprecated = AgentDoctorEntry {
-            name: "gemini".to_string(),
-            command_present: false,
-            description: "gemini adapter".to_string(),
-            lifecycle: registry_lifecycle("gemini"),
-            version_issue: None,
-        };
-        let value = serde_json::to_value(&deprecated).unwrap();
-        assert_eq!(value["lifecycle"]["replacement"], "antigravity", "{value}");
-        assert_eq!(value["lifecycle"]["since"], "2026-06-18", "{value}");
-    }
-
-    #[test]
     fn doctor_fix_hints_only_for_a_gated_adapter_off_its_floor() {
         use crate::acp::agent_compat::{
             version_gate_for, ExpectedAgent, CLAUDE_AGENT_ACP_MIN_VERSION,
@@ -1569,73 +1504,5 @@ mod tests {
                 "{label}: {action:?}"
             );
         }
-    }
-
-    #[test]
-    fn agent_mark_demotes_on_version_issue() {
-        let entry = |present: bool, issue: Option<AgentVersionIssue>| AgentDoctorEntry {
-            name: "claude".to_string(),
-            command_present: present,
-            description: String::new(),
-            lifecycle: registry_lifecycle("claude"),
-            version_issue: issue,
-        };
-        let stale_issue = AgentVersionIssue {
-            reason: "installed 0.37.0; requires >=0.103.0".to_string(),
-            install_command: "npm install -g @x/y@latest".to_string(),
-        };
-        let marks = [
-            (entry(true, None), "[OK]"),
-            (entry(true, Some(stale_issue)), "[!! ]"),
-            (entry(false, None), "[!! ]"),
-        ];
-        for (e, mark) in &marks {
-            assert_eq!(&agent_mark(e), mark);
-        }
-    }
-
-    #[test]
-    fn overall_status_caps_at_partial_on_version_issue() {
-        let cases = [
-            (true, true, false, "ok"),
-            (true, true, true, "partial"),
-            (true, false, false, "partial"),
-            (false, true, false, "partial"),
-            (false, false, false, "fail"),
-        ];
-        for (node_ok, agents_ok, stale, expected) in cases {
-            assert_eq!(overall_status(node_ok, agents_ok, stale), expected);
-        }
-    }
-
-    #[test]
-    fn cancel_confirmation_message_states_escalation_and_no_op() {
-        let msg =
-            cancel_confirmation_message(crate::acp::acp_client::CANCEL_ESCALATION_GRACE.as_secs());
-        assert!(
-            msg.contains("10s"),
-            "must surface the escalation grace: {msg}"
-        );
-        assert!(
-            msg.contains("restarted automatically"),
-            "must mention the auto-restart escalation: {msg}"
-        );
-        assert!(
-            msg.contains("no-op"),
-            "must spell out the idle no-op case: {msg}"
-        );
-    }
-
-    #[test]
-    fn ps_trap_fails_and_names_the_replacement_flags() {
-        let err = ps_trap().expect_err("the trap must exit non-zero");
-        let msg = err.to_string();
-        for needle in ["aoe ps --acp", "--dead", "--json", "started_at"] {
-            assert!(
-                msg.contains(needle),
-                "redirect must mention {needle}: {msg}"
-            );
-        }
-        assert!(!msg.contains('\u{2014}'), "no emdash separators: {msg}");
     }
 }

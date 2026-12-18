@@ -156,6 +156,7 @@ pub(crate) fn instance() -> Value {
         "suggestion": {"provider_id": "p", "id": "i", "profile": "default", "source_url": "https://github.com/o/r/pull/42"},
     });
     let rest = json!({
+        "account_pinned": true,
         "pending_initial_turn": {
             "text": "go",
             "attachments": [{

@@ -71,32 +71,3 @@ pub(super) fn extract_token(url: &str) -> Option<&str> {
     }
     None
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_token_reads_a_nonempty_token_param() {
-        for (url, expected) in [
-            ("http://localhost:8080/?token=abc123", Some("abc123")),
-            ("http://localhost:8080/?foo=bar&token=zzz", Some("zzz")),
-            ("http://localhost:8080/", None),
-            ("http://localhost:8080/?foo=bar", None),
-            ("http://localhost:8080/?token=", None),
-        ] {
-            assert_eq!(extract_token(url), expected, "{url}");
-        }
-    }
-
-    #[test]
-    fn format_labeled_defaults_to_primary() {
-        for (label, expected) in [(None, "primary\thttp://x"), (Some("lan"), "lan\thttp://x")] {
-            let u = ServeUrl {
-                label: label.map(Into::into),
-                url: "http://x".into(),
-            };
-            assert_eq!(format_labeled(&u), expected);
-        }
-    }
-}

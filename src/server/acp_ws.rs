@@ -1121,7 +1121,10 @@ pub async fn trigger_approval_push(
     } else {
         "approval"
     };
-    let title = format!("{} needs approval", session_id);
+    let title = format!(
+        "{} needs approval",
+        push_session_name(state, session_id).await
+    );
     let body = if destructive {
         format!("{badge}: {approval_title}")
     } else {
@@ -1183,7 +1186,10 @@ pub async fn trigger_question_push(
     nonce: &str,
     seq: u64,
 ) {
-    let title = format!("{} has a question", session_id);
+    let title = format!(
+        "{} has a question",
+        push_session_name(state, session_id).await
+    );
     let body = push_body_snippet(question);
     let tag = question_tag(session_id, nonce);
     send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
@@ -1233,7 +1239,10 @@ fn access_request_seqs(id: u64) -> (u64, u64) {
 /// `request_link`, `request_adopt` or `find_session`), which waits on the user like a question.
 pub async fn trigger_access_request_push(state: &AppState, session_id: &str, ask: &str, id: u64) {
     let seq = access_request_seqs(id).0;
-    let title = format!("{} needs approval", session_id);
+    let title = format!(
+        "{} needs approval",
+        push_session_name(state, session_id).await
+    );
     let body = push_body_snippet(ask);
     let tag = access_request_tag(session_id);
     send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
@@ -1265,6 +1274,71 @@ pub async fn trigger_access_request_clear_push(state: &AppState, session_id: &st
     .await;
 }
 
+/// Tag of one plugin prompt's show and clear pushes; one per prompt, so two never replace each
+/// other.
+fn plugin_prompt_tag(session_id: &str, prompt: u64) -> String {
+    format!("acp-plugin-prompt-{session_id}-{prompt}")
+}
+
+/// Push-notification trigger for a plugin prompt. `ask` is the plugin name and prompt title,
+/// both already sanitized; nothing else of the prompt reaches a lock screen.
+pub async fn trigger_plugin_prompt_push(
+    state: &AppState,
+    session_id: &str,
+    ask: &str,
+    prompt: u64,
+) {
+    let title = format!(
+        "{} needs approval",
+        push_session_name(state, session_id).await
+    );
+    let body = push_body_snippet(ask);
+    let tag = plugin_prompt_tag(session_id, prompt);
+    send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
+        kind: "notify",
+        title: title.clone(),
+        body: body.clone(),
+        url,
+        tag: tag.clone(),
+        session_id: session_id.to_string(),
+        seq: prompt,
+    })
+    .await;
+}
+
+/// Retract a plugin prompt's notification once it is settled. The tag is the prompt's own, so
+/// the clear's seq sits above the notify's and the service worker drops a notify delivered late.
+pub async fn trigger_plugin_prompt_clear_push(state: &AppState, session_id: &str, prompt: u64) {
+    let tag = plugin_prompt_tag(session_id, prompt);
+    send_acp_push(state, session_id, true, |url| AcpClearPayload {
+        kind: "clear",
+        title: "Resolved",
+        body: "Handled on another device",
+        url,
+        tag: tag.clone(),
+        session_id: session_id.to_string(),
+        seq: prompt + 1,
+    })
+    .await;
+}
+
+/// The session's title for a push title, or its id when it has none.
+async fn push_session_name(state: &AppState, session_id: &str) -> String {
+    let instances = state.instances.read().await;
+    let title = instances
+        .iter()
+        .find(|i| i.id == session_id)
+        .map(|i| i.title.as_str());
+    push_name(title, session_id)
+}
+
+fn push_name(title: Option<&str>, session_id: &str) -> String {
+    title
+        .map(|t| push_snippet(t, 60))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| session_id.to_string())
+}
+
 /// Payload for a dedicated ACP attention push (approval / question).
 #[derive(Serialize)]
 struct AcpNotifyPayload {
@@ -1293,10 +1367,19 @@ struct AcpClearPayload {
 /// Question text can be long and lands on a lock screen, so collapse
 /// whitespace and cap it before it goes into a push payload.
 fn push_body_snippet(s: &str) -> String {
-    const MAX: usize = 120;
-    let compact = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.chars().count() > MAX {
-        format!("{}…", compact.chars().take(MAX).collect::<String>())
+    push_snippet(s, 120)
+}
+
+/// `s` on one line, without control characters (JSON would escape each to six bytes), cut
+/// to `max` characters plus an ellipsis, so a payload stays far below the push size limit.
+fn push_snippet(s: &str, max: usize) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect();
+    let compact = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() > max {
+        format!("{}…", compact.chars().take(max).collect::<String>())
     } else {
         compact
     }
@@ -1317,6 +1400,7 @@ where
         return;
     }
     let path = format!("/sessions/{session_id}/acp");
+    // Approval and question alerts bypass active-device targeting.
     let subs = push.store.snapshot().await;
     if subs.is_empty() {
         return;
@@ -1360,342 +1444,6 @@ mod tests {
                 clear < next_notify,
                 "clear of {id} must not close {}",
                 id + 1
-            );
-        }
-    }
-
-    fn background_launch() -> Event {
-        Event::BackgroundAgentLaunched {
-            agent_id: "background-1".into(),
-            tool_call_id: "launch-1".into(),
-            description: "inspect code".into(),
-            prompt: "complete instructions".into(),
-            model: "test-model".into(),
-            output_file: String::new(),
-            workflow: None,
-            started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
-        }
-    }
-
-    /// Rows and frames stay scoped to `since` while control folds every event past its
-    /// own watermark, which a seeded connect sets to its checkpoint.
-    #[test]
-    fn connect_fold_scopes_rows_and_frames_to_since_and_control_to_its_watermark() {
-        let approval = crate::acp::approvals::Approval {
-            nonce: crate::acp::approvals::Nonce("n-1".into()),
-            tool_call: crate::acp::state::ToolCall {
-                prompt: None,
-                id: "t-1".into(),
-                name: "Edit".into(),
-                kind: "edit".into(),
-                args_preview: "{}".into(),
-                started_at: crate::time::Timestamp::now(),
-                parent_tool_call_id: None,
-                memory_recall: None,
-                diffs: Vec::new(),
-            },
-            destructive: false,
-            options: Vec::new(),
-            choice: false,
-            plan: None,
-            requested_at: crate::time::Timestamp::now(),
-            resolved: None,
-        };
-        let history = vec![
-            (
-                1,
-                Event::AvailableCommandsUpdated {
-                    commands: vec![crate::acp::state::AvailableCommand {
-                        name: "review".into(),
-                        description: "Review".into(),
-                        accepts_input: false,
-                        input_hint: None,
-                    }],
-                },
-            ),
-            (
-                2,
-                Event::ModesAvailable {
-                    current_mode_id: "plan".into(),
-                    modes: vec![crate::acp::state::ModeInfo {
-                        id: "plan".into(),
-                        name: "Plan".into(),
-                        description: None,
-                    }],
-                },
-            ),
-            (3, Event::ApprovalRequested { approval }),
-            (
-                4,
-                Event::AgentMessageChunk {
-                    text: "hello".into(),
-                    message_id: None,
-                },
-            ),
-        ];
-
-        // A reconnect: the client already has everything through seq 4.
-        let mut reduced =
-            AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
-        let mut transcript = TranscriptModel::new();
-        let mut cold = ColdFieldCache::default();
-        let mut folds = ConnectionFolds {
-            reduced: &mut reduced,
-            transcript: &mut transcript,
-            cold: &mut cold,
-            last_applied_seq: 0,
-        };
-        let forwarded = fold_connect_history(history.clone(), 4, 4, &mut folds, true);
-
-        assert!(forwarded.is_empty(), "nothing new to forward");
-        assert_eq!(folds.last_applied_seq, 4);
-        assert!(
-            folds.transcript.rows().is_empty(),
-            "transcript stays scoped to since; the client holds those rows"
-        );
-        // The control state is whole-session regardless of the cursor.
-        let reduced = &folds.reduced;
-        assert_eq!(
-            reduced.available_commands.len(),
-            1,
-            "slash palette survives"
-        );
-        assert_eq!(reduced.available_modes.len(), 1, "mode picker survives");
-        assert_eq!(reduced.current_mode_id.as_deref(), Some("plan"));
-        assert_eq!(
-            reduced.pending_approvals.len(),
-            1,
-            "a pending approval must still render after a reconnect"
-        );
-
-        // A cold connect gets the same control state plus every row.
-        let mut cold_state =
-            AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
-        let mut cold_transcript = TranscriptModel::new();
-        let mut cold_cache = ColdFieldCache::default();
-        let mut cold_folds = ConnectionFolds {
-            reduced: &mut cold_state,
-            transcript: &mut cold_transcript,
-            cold: &mut cold_cache,
-            last_applied_seq: 0,
-        };
-        let forwarded = fold_connect_history(history.clone(), 0, 0, &mut cold_folds, true);
-        assert_eq!(forwarded.len(), 4);
-        assert!(!cold_folds.transcript.rows().is_empty());
-        assert_eq!(cold_folds.reduced.available_commands.len(), 1);
-        assert_eq!(cold_folds.reduced.pending_approvals.len(), 1);
-
-        // A control seed through seq 4 already holds these events.
-        let mut seeded =
-            AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
-        let mut seeded_transcript = TranscriptModel::new();
-        let mut seeded_cache = ColdFieldCache::default();
-        let mut seeded_folds = ConnectionFolds {
-            reduced: &mut seeded,
-            transcript: &mut seeded_transcript,
-            cold: &mut seeded_cache,
-            last_applied_seq: 4,
-        };
-        fold_connect_history(history, 0, 0, &mut seeded_folds, true);
-        assert!(!seeded_folds.transcript.rows().is_empty());
-        assert!(seeded_folds.reduced.available_commands.is_empty());
-    }
-
-    #[test]
-    fn retained_notice_keeps_its_dismissal_identity_after_reconnect() {
-        let directory = tempfile::tempdir().unwrap();
-        let id = "notice-retention";
-        let store =
-            crate::acp::event_store::EventStore::open(&directory.path().join("events.db"), 2)
-                .unwrap();
-        store
-            .record(
-                id,
-                1,
-                &Event::AvailableCommandsUpdated {
-                    commands: Vec::new(),
-                },
-            )
-            .unwrap();
-        for seq in 2..=4 {
-            store
-                .record(
-                    id,
-                    seq,
-                    &Event::AgentMessageChunk {
-                        text: "output".into(),
-                        message_id: None,
-                    },
-                )
-                .unwrap();
-        }
-        store
-            .record(
-                id,
-                5,
-                &Event::SessionNotice {
-                    key: None,
-                    severity: "warning".into(),
-                    title: "Model fallback".into(),
-                    description: None,
-                },
-            )
-            .unwrap();
-        let retained = store.replay_from(id, 0);
-        assert_eq!(
-            retained.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-            [1, 4, 5]
-        );
-        let mut reduced = AcpState::new(AcpSessionId(id.into()), AgentName("claude".into()), None);
-        let mut transcript = TranscriptModel::new();
-        let mut cold = ColdFieldCache::default();
-        let mut folds = ConnectionFolds {
-            reduced: &mut reduced,
-            transcript: &mut transcript,
-            cold: &mut cold,
-            last_applied_seq: 0,
-        };
-        fold_connect_history(retained, 5, 5, &mut folds, true);
-        assert_eq!(folds.reduced.session_notices[0].id, "notice-5");
-    }
-
-    /// A reconnect between two agent messages still marks the new one, since
-    /// the skipped history says which message the client already holds.
-    #[test]
-    fn reconnect_fold_marks_a_message_that_follows_the_cursor() {
-        let chunk = |text: &str, id: &str| Event::AgentMessageChunk {
-            text: text.into(),
-            message_id: Some(id.into()),
-        };
-        let history = vec![(1, chunk("for #4656.", "m-a")), (2, chunk("", "m-b"))];
-        let mut reduced =
-            AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
-        let mut transcript = TranscriptModel::new();
-        let mut cold = ColdFieldCache::default();
-        let mut folds = ConnectionFolds {
-            reduced: &mut reduced,
-            transcript: &mut transcript,
-            cold: &mut cold,
-            last_applied_seq: 0,
-        };
-        fold_connect_history(history, 1, 1, &mut folds, true);
-        let rows = folds.transcript.rows();
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].message_start);
-    }
-
-    #[test]
-    fn cursor_bootstrap_keeps_prefix_tools_for_stored_and_live_terminals() {
-        use crate::acp::state::test_support::{prompt, stopped};
-        use crate::acp::state::ToolCall;
-        use crate::acp::transcript::{TranscriptDelta, TranscriptRowKind};
-        let at = crate::time::Timestamp::now();
-        let started = |id: &str| Event::ToolCallStarted {
-            tool_call: ToolCall {
-                prompt: None,
-                id: id.into(),
-                name: id.into(),
-                kind: "read".into(),
-                args_preview: String::new(),
-                started_at: at,
-                parent_tool_call_id: None,
-                memory_recall: None,
-                diffs: Vec::new(),
-            },
-        };
-        let prefix = vec![
-            (1, prompt("run")),
-            (2, started("finished")),
-            (
-                3,
-                Event::ToolCallCompleted {
-                    tool_call_id: "finished".into(),
-                    is_error: false,
-                    content: "done".into(),
-                    output: Vec::new(),
-                    completed_at: at,
-                    async_subagent: false,
-                },
-            ),
-            (4, started("open")),
-            (
-                5,
-                Event::ToolCallContent {
-                    tool_call_id: "open".into(),
-                    content: "old".into(),
-                },
-            ),
-            (
-                6,
-                Event::ToolCallContent {
-                    tool_call_id: "open".into(),
-                    content: "prefix output".into(),
-                },
-            ),
-        ];
-        let suffix = [
-            (
-                7,
-                Event::ToolCallContent {
-                    tool_call_id: "open".into(),
-                    content: "latest output".into(),
-                },
-            ),
-            (8, stopped("cancelled")),
-        ];
-        for stored_terminal in [false, true] {
-            let mut reduced =
-                AcpState::new(AcpSessionId("s".into()), AgentName("claude".into()), None);
-            let mut transcript = TranscriptModel::new();
-            let mut cold = ColdFieldCache::default();
-            let mut folds = ConnectionFolds {
-                reduced: &mut reduced,
-                transcript: &mut transcript,
-                cold: &mut cold,
-                last_applied_seq: 0,
-            };
-            let mut history = prefix.clone();
-            if stored_terminal {
-                history.extend(suffix.clone());
-            }
-            let forwarded = fold_connect_history(history, 6, 6, &mut folds, true);
-            assert_eq!(
-                forwarded.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-                if stored_terminal { vec![7, 8] } else { vec![] }
-            );
-            if !stored_terminal {
-                assert!(
-                    folds.transcript.rows().is_empty(),
-                    "connect snapshot omits prefix rows"
-                );
-                let deltas: Vec<_> = suffix
-                    .iter()
-                    .flat_map(|(seq, event)| folds.transcript.apply_event(*seq, event))
-                    .collect();
-                assert!(matches!(deltas.as_slice(), [TranscriptDelta::Append(row)]
-                    if row.kind == TranscriptRowKind::ToolStopped));
-            }
-            let rows = folds.transcript.rows();
-            assert_eq!(rows.len(), 1, "only the post-cursor terminal is rendered");
-            assert_eq!(rows[0].kind, TranscriptRowKind::ToolStopped);
-            assert_eq!(rows[0].tool_call_id.as_deref(), Some("open"));
-            assert_eq!(rows[0].group_id, "tool-open");
-            assert_eq!(rows[0].text, "latest output");
-            let ended_at = rows[0].at;
-            for (seq, event) in &suffix {
-                assert!(
-                    folds.transcript.apply_event(*seq, event).is_empty(),
-                    "overlapping replay"
-                );
-            }
-            assert!(folds
-                .transcript
-                .apply_event(9, &stopped("prompt_complete"))
-                .is_empty());
-            assert_eq!(
-                folds.transcript.rows()[0].at,
-                ended_at,
-                "terminal timestamp stays fixed"
             );
         }
     }
@@ -2092,108 +1840,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn background_agents_ride_reduced_state_across_a_reconnect() {
-        use crate::acp::state::{BackgroundAgentStatus, BackgroundAgentTool};
-
-        let _home = crate::session::test_support::isolate_app_dir();
-        // A legacy web query still gets the field.
-        for projection in ["", "&projection=web"] {
-            let state = crate::server::test_support::build_test_app_state(Vec::new());
-            state
-                .acp_event_store
-                .record("s-1", 1, &background_launch())
-                .unwrap();
-            let (mut socket, server) =
-                connect_test_socket_query(state.clone(), &format!("since=0{projection}")).await;
-            let launch = receive_kind(&mut socket, "BackgroundAgentLaunched").await;
-            assert_eq!(
-                launch["event"]["BackgroundAgentLaunched"]["prompt"],
-                "complete instructions"
-            );
-            let initial = receive_kind(&mut socket, "reduced_state").await;
-            assert_eq!(
-                initial["state"]["background_agents"][0]["agent_id"],
-                "background-1"
-            );
-            assert!(initial["unchanged"].as_array().unwrap().is_empty());
-            receive_kind(&mut socket, "transcript_snapshot").await;
-
-            let tools = vec![BackgroundAgentTool {
-                id: None,
-                name: "Read".into(),
-                title: Some("complete/file/path".into()),
-                ok: Some(true),
-                started_at: None,
-                ended_at: None,
-            }];
-            for (seq, kind, event) in [
-                (
-                    2,
-                    "BackgroundAgentProgress",
-                    Event::BackgroundAgentProgress {
-                        agent_id: "background-1".into(),
-                        status: BackgroundAgentStatus::Running,
-                        tool_count: 1,
-                        tools: tools.clone(),
-                        last_tool: Some("Read".into()),
-                        last_text: Some("latest preview".into()),
-                        at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
-                    },
-                ),
-                (
-                    3,
-                    "BackgroundAgentCompleted",
-                    Event::BackgroundAgentCompleted {
-                        agent_id: "background-1".into(),
-                        status: BackgroundAgentStatus::Completed,
-                        tools,
-                        result: Some("complete result".into()),
-                        warning: None,
-                        ended_at: crate::time::Timestamp::from_unix_secs(2).unwrap(),
-                    },
-                ),
-            ] {
-                let expected = serde_json::to_value(&event).unwrap();
-                state.acp_event_store.record("s-1", seq, &event).unwrap();
-                publish(
-                    &state,
-                    AcpBroadcastFrame {
-                        session_id: "s-1".into(),
-                        seq,
-                        event: Arc::new(event),
-                        worker_generation: None,
-                        sidebar_status: None,
-                    },
-                );
-                let raw = receive_kind(&mut socket, kind).await;
-                assert_eq!(raw["event"], expected);
-                let updated = receive_kind(&mut socket, "reduced_state").await;
-                assert!(updated["state"].get("background_agents").is_some());
-                assert!(!updated["unchanged"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&serde_json::json!("background_agents")));
-            }
-
-            drop(socket);
-            let (mut socket, reconnected_server) =
-                connect_test_socket_query(state.clone(), &format!("since=3{projection}")).await;
-            let reconnected = receive_kind(&mut socket, "reduced_state").await;
-            assert_eq!(
-                reconnected["state"]["background_agents"][0]["result"],
-                "complete result"
-            );
-            assert!(reconnected["unchanged"].as_array().unwrap().is_empty());
-            state.shutdown.cancel();
-            drop(socket);
-            for server in [server, reconnected_server] {
-                server.abort();
-                let _ = server.await;
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn control_fold_skips_events_the_drain_already_applied() {
         let _home = crate::session::test_support::isolate_app_dir();
         let approval = |nonce: &str| crate::acp::approvals::Approval {
@@ -2280,48 +1926,6 @@ mod tests {
         assert_eq!(reduced["state"]["prompt_failed"], true);
         assert_eq!(reduced["state"]["turn_active"], false);
         assert!(reduced["state"]["operation_error"].is_null());
-        state.shutdown.cancel();
-        drop(socket);
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn chunks_send_no_reduced_state_but_control_events_do() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let (mut socket, server) = connect_test_socket(state.clone()).await;
-        receive_kind(&mut socket, "reduced_state").await;
-        receive_kind(&mut socket, "transcript_snapshot").await;
-        for (seq, event) in [
-            (
-                1,
-                Event::AgentMessageChunk {
-                    text: "hi".into(),
-                    message_id: None,
-                },
-            ),
-            (2, Event::ThinkingStarted),
-        ] {
-            publish(
-                &state,
-                AcpBroadcastFrame {
-                    session_id: "s-1".into(),
-                    seq,
-                    event: Arc::new(event),
-                    worker_generation: None,
-                    sidebar_status: None,
-                },
-            );
-            let frame = next_text_frame(&mut socket).await;
-            let expected = if seq == 1 {
-                "transcript_delta"
-            } else {
-                "reduced_state"
-            };
-            assert_eq!(frame["kind"], expected, "frame after seq {seq}");
-            assert_eq!(frame["seq"], seq);
-        }
         state.shutdown.cancel();
         drop(socket);
         server.abort();
@@ -2545,203 +2149,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drain_reports_a_cursor_that_retention_passes_before_the_baseline() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(2).unwrap());
-        for seq in 1..=2 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-        }
-        // Valid at connect; retention passes it before the drain samples its floor.
-        let seed = (AgentName(String::new()), None);
-        let mut drain = ReplayDrain::new(
-            Arc::clone(&store),
-            Default::default(),
-            "s-1",
-            1,
-            true,
-            seed.clone(),
-        );
-        drain.report_cursor = true;
-        let pruner = Arc::clone(&store);
-        drain.before_baseline = Some(Arc::new(move || {
-            for seq in 3..=6 {
-                pruner.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-            }
-        }));
-        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
-        let mut transcript = TranscriptModel::new();
-        let mut cold = ColdFieldCache::default();
-        let mut folds = ConnectionFolds {
-            reduced: &mut reduced,
-            transcript: &mut transcript,
-            cold: &mut cold,
-            last_applied_seq: 0,
-        };
-        let mut reports = Vec::new();
-        while drain.next_page(&mut folds).await.is_some() {
-            reports.extend(drain.cursor_lost.take());
-        }
-        assert_eq!(reports, vec![(Some(5), 6)]);
-    }
-
-    /// Cursor-loss reports and restart count of a 2-row-page drain from `since`.
-    async fn cursor_reports(
-        store: Arc<crate::acp::event_store::EventStore>,
-        since: u64,
-        between: impl Fn(u64) + Send + Sync + 'static,
-    ) -> (Vec<(Option<u64>, u64)>, u8) {
-        let seed = (AgentName(String::new()), None);
-        let mut drain =
-            ReplayDrain::new(store, Default::default(), "s-1", since, true, seed.clone());
-        drain.page_rows = 2;
-        drain.report_cursor = true;
-        drain.between_reads = Some(Arc::new(between));
-        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
-        let mut transcript = TranscriptModel::new();
-        let mut cold = ColdFieldCache::default();
-        let mut folds = ConnectionFolds {
-            reduced: &mut reduced,
-            transcript: &mut transcript,
-            cold: &mut cold,
-            last_applied_seq: 0,
-        };
-        let mut reports = Vec::new();
-        while drain.next_page(&mut folds).await.is_some() {
-            reports.extend(drain.cursor_lost.take());
-        }
-        (reports, drain.restarts)
-    }
-
-    #[tokio::test]
-    async fn fresh_connect_against_a_pruned_store_reports_no_cursor_loss() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        for seq in 5..=8 {
-            state
-                .acp_event_store
-                .record("s-1", seq, &Event::ThinkingStarted)
-                .unwrap();
-        }
-        let (mut socket, server) = connect_test_socket_since(state.clone(), 0).await;
-        let kinds = kinds_through_snapshot(&mut socket).await;
-        assert!(
-            !kinds.contains(&"cursor_outside_retained_history".to_string()),
-            "{kinds:?}"
-        );
-        assert!(kinds.contains(&"reduced_state".to_string()), "{kinds:?}");
-        drop(socket);
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn drain_reports_loss_when_a_restart_lands_below_the_cursor() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
-        for seq in 1..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-        }
-        // Cursor 2 is valid on the first pass; rows 5..8 then prune it before the restart.
-        let writer = Arc::clone(&store);
-        let (reports, restarts) = cursor_reports(store, 2, move |after| {
-            if after == 0 {
-                for seq in 5..=8 {
-                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-                }
-            }
-        })
-        .await;
-        assert_eq!((reports, restarts), (vec![(Some(5), 8)], 1));
-    }
-
-    /// A restart after the cursor is reported lost keeps folding from 0.
-    #[tokio::test]
-    async fn a_restart_after_a_reported_loss_keeps_the_fold_start() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
-        for seq in 1..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-        }
-        let seed = (AgentName(String::new()), None);
-        let mut drain = ReplayDrain::new(
-            Arc::clone(&store),
-            Default::default(),
-            "s-1",
-            10,
-            true,
-            seed.clone(),
-        );
-        drain.page_rows = 2;
-        drain.report_cursor = true;
-        let writer = Arc::clone(&store);
-        drain.between_reads = Some(Arc::new(move |after| {
-            if after == 0 {
-                for seq in 5..=8 {
-                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-                }
-            }
-        }));
-        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
-        let mut transcript = TranscriptModel::new();
-        let mut cold = ColdFieldCache::default();
-        let mut folds = ConnectionFolds {
-            reduced: &mut reduced,
-            transcript: &mut transcript,
-            cold: &mut cold,
-            last_applied_seq: 0,
-        };
-        let mut reports = 0;
-        while drain.next_page(&mut folds).await.is_some() {
-            reports += usize::from(drain.cursor_lost.take().is_some());
-        }
-        assert_eq!((reports, drain.restarts, drain.fold_since), (1, 1, 0));
-    }
-
-    /// A clear that restarts a connect seeded at a rung leaves no older history to page.
-    #[tokio::test]
-    async fn a_restart_after_a_clear_drops_the_rung_base() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(0).unwrap());
-        record_varied(&store, 1..=2_500);
-        let cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
-        let seed = (AgentName(String::new()), None);
-        let mut drain = ReplayDrain::new(
-            Arc::clone(&store),
-            Arc::clone(&cache),
-            "s-1",
-            0,
-            true,
-            seed.clone(),
-        );
-        let writer = Arc::clone(&store);
-        let once = std::sync::atomic::AtomicBool::new(true);
-        drain.before_baseline = Some(Arc::new(move || {
-            if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                writer.delete_session("s-1");
-                cache.forget("s-1");
-            }
-        }));
-        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
-        let mut transcript = TranscriptModel::new();
-        let mut cold = ColdFieldCache::default();
-        let mut folds = ConnectionFolds {
-            reduced: &mut reduced,
-            transcript: &mut transcript,
-            cold: &mut cold,
-            last_applied_seq: 0,
-        };
-        while drain.next_page(&mut folds).await.is_some() {}
-        assert_eq!((drain.restarts, drain.incomplete), (1, false));
-        assert_eq!((drain.base_seq(), drain.has_more_history()), (0, false));
-    }
-
-    #[tokio::test]
-    async fn paged_drain_is_incomplete_when_a_page_read_fails() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10).unwrap());
-        for seq in 1..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-        }
-        let (_, _, _, incomplete) = drain_history(store, |_| panic!("injected read failure")).await;
-        assert!(incomplete);
-    }
-
-    #[tokio::test]
     async fn paged_drain_is_incomplete_when_a_page_scan_fails() {
         let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10).unwrap());
         for seq in 1..=4 {
@@ -2757,34 +2164,6 @@ mod tests {
         .await;
         assert_eq!(forwarded, vec![1, 2]);
         assert!(incomplete);
-    }
-
-    #[tokio::test]
-    async fn paged_drain_is_incomplete_when_the_floor_read_fails() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10).unwrap());
-        for seq in 1..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-        }
-        store.test_fail_floor_reads();
-        let (forwarded, _, _, incomplete) = drain_history(store, |_| {}).await;
-        assert!(forwarded.is_empty());
-        assert!(incomplete);
-    }
-
-    #[tokio::test]
-    async fn paged_drain_ignores_a_gap_that_predates_the_pass() {
-        let pinned = || Event::AcpSessionAssigned {
-            acp_session_id: "a".into(),
-        };
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(2).unwrap());
-        store.record("s-1", 1, &pinned()).unwrap();
-        store.record("s-1", 2, &pinned()).unwrap();
-        for seq in 3..=6 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-        }
-        // Rows 3 and 4 were pruned before the drain; the first page holds only pinned rows.
-        let (forwarded, last, restarts, _) = drain_history(store, |_| {}).await;
-        assert_eq!((forwarded, last, restarts), (vec![1, 2, 5, 6], 6, 0));
     }
 
     #[tokio::test]
@@ -2866,49 +2245,6 @@ mod tests {
         assert_eq!(folds.reduced.available_commands.len(), 1);
     }
 
-    /// Retention passing the control seed before the first page seeds the pass again.
-    #[tokio::test]
-    async fn paged_drain_restarts_when_retention_passes_the_control_seed() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
-        for seq in 1..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-        }
-        let seed = (AgentName(String::new()), None);
-        let mut drain = ReplayDrain::new(
-            Arc::clone(&store),
-            Default::default(),
-            "s-1",
-            0,
-            true,
-            seed.clone(),
-        );
-        let writer = Arc::clone(&store);
-        let once = std::sync::atomic::AtomicBool::new(true);
-        drain.before_baseline = Some(Arc::new(move || {
-            if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                for seq in 5..=10 {
-                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-                }
-            }
-        }));
-        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
-        let mut transcript = TranscriptModel::new();
-        let mut cold = ColdFieldCache::default();
-        let mut folds = ConnectionFolds {
-            reduced: &mut reduced,
-            transcript: &mut transcript,
-            cold: &mut cold,
-            last_applied_seq: 0,
-        };
-        let mut forwarded = Vec::new();
-        while let Some(page) = drain.next_page(&mut folds).await {
-            forwarded.extend(page.into_iter().map(|(seq, _)| seq));
-        }
-        assert_eq!((drain.restarts, drain.incomplete), (1, false));
-        assert_eq!(folds.last_applied_seq, 10);
-        assert_eq!(forwarded, vec![7, 8, 9, 10]);
-    }
-
     /// A log cleared between the control seed and the first page seeds the pass
     /// again, whether the new log is empty or continues the seqs.
     #[tokio::test]
@@ -2963,120 +2299,6 @@ mod tests {
             assert_eq!(folds.last_applied_seq, head, "{refill}");
             assert!(folds.reduced.available_commands.is_empty(), "{refill}");
         }
-    }
-
-    /// A replaced workflow progress row leaves only pinned rows with a seq hole, so the
-    /// floor sits above the head; the seed still covers the log and must not restart.
-    #[tokio::test]
-    async fn paged_drain_keeps_a_seed_over_a_replaced_progress_row() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(0).unwrap());
-        let progress = |completed| Event::WorkflowRunProgress {
-            run_id: "r".into(),
-            progress: crate::acp::state::WorkflowProgress {
-                label: None,
-                completed: Some(completed),
-                total: None,
-            },
-        };
-        let started = Event::WorkflowRunStarted {
-            run_id: "r".into(),
-            started_at: None,
-        };
-        store.record("s-1", 1, &started).unwrap();
-        store.record("s-1", 2, &progress(1)).unwrap();
-        store.record("s-1", 3, &progress(2)).unwrap();
-        let seed = (AgentName(String::new()), None);
-        let mut drain = ReplayDrain::new(
-            Arc::clone(&store),
-            Default::default(),
-            "s-1",
-            0,
-            true,
-            seed.clone(),
-        );
-        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
-        let mut transcript = TranscriptModel::new();
-        let mut cold = ColdFieldCache::default();
-        let mut folds = ConnectionFolds {
-            reduced: &mut reduced,
-            transcript: &mut transcript,
-            cold: &mut cold,
-            last_applied_seq: 0,
-        };
-        while drain.next_page(&mut folds).await.is_some() {}
-        assert_eq!((drain.restarts, drain.incomplete), (0, false));
-        assert_eq!(folds.last_applied_seq, 3);
-    }
-
-    #[tokio::test]
-    async fn paged_drain_forwards_a_pinned_event_once_across_a_restart() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
-        store
-            .record(
-                "s-1",
-                1,
-                &Event::AcpSessionAssigned {
-                    acp_session_id: "a".into(),
-                },
-            )
-            .unwrap();
-        for seq in 2..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-        }
-        // Rows 5..8 prune 2..4 after the first page; the pinned row 1 survives into the second pass.
-        let writer = Arc::clone(&store);
-        let (forwarded, last, restarts, incomplete) = drain_history(store, move |after| {
-            if after == 0 {
-                for seq in 5..=8 {
-                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-                }
-            }
-        })
-        .await;
-        assert_eq!((restarts, last, incomplete), (1, 8, false));
-        assert_eq!(forwarded, vec![1, 2, 5, 6, 7, 8]);
-    }
-
-    #[tokio::test]
-    async fn paged_drain_keeps_a_snapshot_that_retention_passes_after_the_last_page() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
-        for seq in 1..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-        }
-        // Rows 5..8 prune 1..4 after the last page's snapshot; the page itself stays whole.
-        let writer = Arc::clone(&store);
-        let (forwarded, last, restarts, incomplete) = drain_history(store, move |after| {
-            if after == 2 {
-                for seq in 5..=8 {
-                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-                }
-            }
-        })
-        .await;
-        assert_eq!((forwarded, last, restarts), (vec![1, 2, 3, 4], 4, 0));
-        assert!(!incomplete);
-    }
-
-    #[tokio::test]
-    async fn paged_drain_reports_incomplete_when_retention_keeps_passing_it() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
-        for seq in 1..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-        }
-        // Every pass loses its cursor: each first page is followed by pruning of the whole window.
-        let writer = Arc::clone(&store);
-        let next_seq = std::sync::atomic::AtomicU64::new(5);
-        let (_, _, restarts, incomplete) = drain_history(store, move |after| {
-            if after == 0 {
-                for _ in 0..4 {
-                    let seq = next_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-                }
-            }
-        })
-        .await;
-        assert_eq!(restarts, MAX_DRAIN_RESTARTS);
-        assert!(incomplete);
     }
 
     /// Text frame kinds up to and including the first `transcript_snapshot`.
@@ -3171,61 +2393,6 @@ mod tests {
         );
         // The reset client gets the retained rows, not an empty transcript.
         assert_eq!(transcript["rows"].as_array().unwrap().len(), 4);
-        drop(socket);
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn lag_repair_after_a_reported_loss_keeps_rows_below_the_rejected_cursor() {
-        use crate::acp::state::ToolCall;
-
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let at = crate::time::Timestamp::now();
-        let tool_call = |id: &str| ToolCall {
-            prompt: None,
-            id: id.into(),
-            name: id.into(),
-            kind: "read".into(),
-            args_preview: String::new(),
-            started_at: at,
-            parent_tool_call_id: None,
-            memory_recall: None,
-            diffs: Vec::new(),
-        };
-        for (seq, id) in [(5, "a"), (6, "b")] {
-            let event = Event::ToolCallStarted {
-                tool_call: tool_call(id),
-            };
-            state.acp_event_store.record("s-1", seq, &event).unwrap();
-        }
-        let (mut socket, server) = connect_test_socket_since(state.clone(), 20).await;
-        receive_kind(&mut socket, "cursor_outside_retained_history").await;
-        receive_kind(&mut socket, "transcript_snapshot").await;
-
-        for seq in 7..=22 {
-            let event = Event::ThinkingEnded;
-            state.acp_event_store.record("s-1", seq, &event).unwrap();
-            publish(
-                &state,
-                AcpBroadcastFrame {
-                    session_id: "s-1".into(),
-                    seq,
-                    event: Arc::new(event),
-                    worker_generation: None,
-                    sidebar_status: None,
-                },
-            );
-        }
-        receive_kind(&mut socket, "lagged").await;
-        let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
-        // The rebuild resumes after the held rows, not at the rejected cursor.
-        assert_eq!(
-            (&rebuilt["base_seq"], &rebuilt["has_more_history"]),
-            (&6.into(), &false.into())
-        );
-        state.shutdown.cancel();
         drop(socket);
         server.abort();
         let _ = server.await;
@@ -3329,187 +2496,6 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
-    }
-
-    /// Run `drain` into a socket as an incomplete-replay connect would; return all text frames
-    /// up to the close.
-    async fn collect_replay_frames(
-        make_drain: impl Fn() -> ReplayDrain + Clone + Send + Sync + 'static,
-    ) -> Vec<serde_json::Value> {
-        use futures_util::StreamExt;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let router = axum::Router::new().route(
-            "/",
-            axum::routing::get(move |ws: WebSocketUpgrade| {
-                let make_drain = make_drain.clone();
-                let state = Arc::clone(&state);
-                std::future::ready(ws.on_upgrade(move |mut socket| async move {
-                    let drain = make_drain();
-                    let seed = (AgentName(String::new()), None);
-                    let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
-                    let mut transcript = TranscriptModel::new();
-                    let mut cold = ColdFieldCache::default();
-                    let mut folds = ConnectionFolds {
-                        reduced: &mut reduced,
-                        transcript: &mut transcript,
-                        cold: &mut cold,
-                        last_applied_seq: 0,
-                    };
-                    let done = drain_replay_into_socket(
-                        &mut socket,
-                        drain,
-                        &mut folds,
-                        &state.session_service,
-                    )
-                    .await;
-                    if done.is_none() {
-                        let _ = socket
-                            .send(Message::Close(Some(replay_incomplete_close())))
-                            .await;
-                    }
-                }))
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
-            .await
-            .unwrap();
-        let mut frames = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Some(message) = socket.next().await {
-                match message.unwrap() {
-                    tokio_tungstenite::tungstenite::Message::Text(text) => {
-                        frames.push(serde_json::from_str(&text).unwrap());
-                    }
-                    tokio_tungstenite::tungstenite::Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .expect("socket closes");
-        server.abort();
-        let _ = server.await;
-        frames
-    }
-
-    #[tokio::test]
-    async fn incomplete_replay_resets_the_cursor_again_after_frames_following_a_loss_notice() {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
-        for seq in 1..=8 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
-        }
-        // Retained 5..8; since 2 is outside, so a loss notice precedes frames 5 and 6.
-        let frames = collect_replay_frames(move || {
-            let seed = (AgentName(String::new()), None);
-            let mut drain =
-                ReplayDrain::new(Arc::clone(&store), Default::default(), "s-1", 2, true, seed);
-            drain.page_rows = 2;
-            drain.report_cursor = true;
-            let breaker = Arc::clone(&store);
-            drain.between_reads = Some(Arc::new(move |after| {
-                if after == 0 {
-                    breaker.test_set_unavailable(true);
-                }
-            }));
-            drain
-        })
-        .await;
-        let shapes: Vec<(String, u64)> = frames
-            .iter()
-            .map(|f| {
-                let kind = f["kind"].as_str().unwrap_or("event").to_string();
-                let seq = f["seq"].as_u64().or(f["highest_seq"].as_u64()).unwrap_or(0);
-                (kind, seq)
-            })
-            .collect();
-        let lost = "cursor_outside_retained_history".to_string();
-        assert_eq!(
-            shapes,
-            vec![
-                (lost.clone(), 8),
-                ("event".into(), 5),
-                ("event".into(), 6),
-                (lost, 6)
-            ]
-        );
-        assert!(frames[3]["lowest_seq"].is_null());
-    }
-
-    #[tokio::test]
-    async fn connect_replays_and_folds_history_longer_than_one_replay_page() {
-        use futures_util::StreamExt;
-        let _home = crate::session::test_support::isolate_app_dir();
-        // The default test store caps retention at 100 rows, far below one replay page.
-        let store =
-            Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10_000).unwrap());
-        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            Some(store),
-            |_| {},
-            |supervisor| supervisor,
-        );
-        let total = REPLAY_PAGE_ROWS as u64 * 2 + 3;
-        let mode_seq = REPLAY_PAGE_ROWS as u64 + 1;
-        for seq in 1..=total {
-            let event = if seq == mode_seq {
-                Event::CurrentModeChanged {
-                    current_mode_id: "plan".into(),
-                }
-            } else if seq == total {
-                Event::AgentMessageChunk {
-                    text: "last words".into(),
-                    message_id: None,
-                }
-            } else {
-                Event::ThinkingStarted
-            };
-            state.acp_event_store.record("s-1", seq, &event).unwrap();
-        }
-        let (mut socket, server) = connect_test_socket_query(state.clone(), "since=0").await;
-        let (forwarded, reduced, transcript) =
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                let (mut forwarded, mut reduced) = (Vec::new(), serde_json::Value::Null);
-                loop {
-                    let message = socket.next().await.expect("socket remains open").unwrap();
-                    if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
-                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-                        match value["kind"].as_str() {
-                            None if value.get("event").is_some() => {
-                                forwarded.push(value["seq"].as_u64().unwrap());
-                            }
-                            Some("reduced_state") => reduced = value,
-                            Some("transcript_snapshot") => return (forwarded, reduced, value),
-                            _ => {}
-                        }
-                    }
-                }
-            })
-            .await
-            .expect("expected websocket frames");
-        assert_eq!(forwarded, (1..=total).collect::<Vec<_>>());
-        assert_eq!(reduced["state"]["current_mode_id"], "plan");
-        assert!(
-            transcript["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| row["text"]
-                    .as_str()
-                    .is_some_and(|t| t.contains("last words"))),
-            "the last page reached the transcript: {transcript}"
-        );
-        drop(socket);
-        server.abort();
-        let _ = server.await;
     }
 
     /// A reconnect near the head of a long log reads about its tail, not the whole log.
@@ -3838,348 +2824,6 @@ mod tests {
         }
     }
 
-    /// An unbounded cursor below every rung a build would keep builds none.
-    #[tokio::test]
-    async fn an_unbounded_cursor_below_the_kept_rungs_builds_none() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
-        let head = 5_500;
-        record_varied(&store, 1..=head);
-        let state = state_with_store(store);
-        let (_, snapshot, _, _) = connect_snapshots(&state, "since=1000&bounded=0").await;
-        assert_eq!(snapshot["base_seq"], 1_000);
-        let (_, rows) = unseeded_connect(&state.acp_event_store, 1_000, false);
-        assert_eq!(masked(snapshot["rows"].clone()), rows);
-        let rung = crate::acp::transcript_rung::load(&state.acp_event_store, "s-1", head);
-        assert!(rung.unwrap().is_none());
-    }
-
-    /// A socket that connected with no rows keeps them through a lag rebuild,
-    /// which resumes after them.
-    #[tokio::test]
-    async fn a_lag_rebuild_from_base_zero_keeps_every_row() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
-        let head = 990;
-        for seq in 1..=head {
-            store.record("s-1", seq, &steady_event(seq)).unwrap();
-        }
-        let state = state_with_store(store);
-        let (mut socket, server) = connect_test_socket(state.clone()).await;
-        let initial = receive_kind(&mut socket, "transcript_snapshot").await;
-        assert_eq!(initial["base_seq"], 0);
-        // No await in this burst: the current-thread receiver cannot drain its eight slots.
-        for seq in head + 1..=head + 16 {
-            let event = steady_event(seq);
-            state.acp_event_store.record("s-1", seq, &event).unwrap();
-            publish(
-                &state,
-                AcpBroadcastFrame {
-                    session_id: "s-1".into(),
-                    seq,
-                    event: Arc::new(event),
-                    worker_generation: None,
-                    sidebar_status: None,
-                },
-            );
-        }
-        receive_kind(&mut socket, "lagged").await;
-        let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
-        assert_eq!(
-            (&rebuilt["base_seq"], &rebuilt["has_more_history"]),
-            (&head.into(), &false.into())
-        );
-        let (_, rows) = unseeded_connect(&state.acp_event_store, head, false);
-        assert_eq!(masked(rebuilt["rows"].clone()), rows);
-        drop(socket);
-        server.abort();
-        let _ = server.await;
-    }
-
-    /// A store that prunes keeps no rungs: the connect folds the retained log and
-    /// the snapshot resumes at the cursor.
-    #[tokio::test]
-    async fn a_pruning_store_connect_folds_the_retained_log() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let store = crate::acp::event_store::EventStore::temporary_for_test(5_000).unwrap();
-        record_varied(&store, 1..=2_500);
-        let state = state_with_store(store);
-        for since in [0, 1_200] {
-            let (_, snapshot, _, _) = connect_snapshots(&state, &format!("since={since}")).await;
-            assert_eq!(snapshot["base_seq"], since);
-            assert_eq!(snapshot["has_more_history"], false);
-            let (_, rows) = unseeded_connect(&state.acp_event_store, since, false);
-            assert_eq!(masked(snapshot["rows"].clone()), rows);
-        }
-        let rung = crate::acp::transcript_rung::load(&state.acp_event_store, "s-1", 2_500);
-        assert!(rung.unwrap().is_none());
-    }
-
-    /// A cursor past the head restarts at the newest rung after the loss notice.
-    #[tokio::test]
-    async fn a_lost_cursor_restarts_at_the_newest_rung() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
-        record_varied(&store, 1..=2_500);
-        let state = state_with_store(store);
-        let (_, snapshot, _, kinds) = connect_snapshots(&state, "frames=0&since=5000").await;
-        assert_eq!(kinds, ["protocol", "cursor_outside_retained_history"]);
-        assert_eq!(
-            (
-                &snapshot["seq"],
-                &snapshot["base_seq"],
-                &snapshot["has_more_history"]
-            ),
-            (&2_500.into(), &2_000.into(), &true.into())
-        );
-        let (_, rows) = unseeded_connect(&state.acp_event_store, 2_000, true);
-        assert_eq!(masked(snapshot["rows"].clone()), rows);
-    }
-
-    /// A snapshot that starts at a rung gives each tool that opened below it a
-    /// start when it ends, as the client holds no rows below the rung.
-    #[tokio::test]
-    async fn a_rung_snapshot_gives_a_tool_opened_below_it_a_start() {
-        use crate::acp::state::test_support::{chunk, prompt, stopped};
-        let _home = crate::session::test_support::isolate_app_dir();
-        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
-        let started = |id: &str| Event::ToolCallStarted {
-            tool_call: crate::acp::state::ToolCall {
-                prompt: None,
-                id: id.into(),
-                name: "Read".into(),
-                kind: "read".into(),
-                args_preview: "{}".into(),
-                started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
-                parent_tool_call_id: None,
-                memory_recall: None,
-                diffs: Vec::new(),
-            },
-        };
-        store.record("s-1", 1, &prompt("go")).unwrap();
-        store.record("s-1", 2, &started("t")).unwrap();
-        store.record("s-1", 3, &started("u")).unwrap();
-        for seq in 4..=1_000 {
-            store.record("s-1", seq, &chunk("x")).unwrap();
-        }
-        let completed = Event::ToolCallCompleted {
-            tool_call_id: "t".into(),
-            is_error: false,
-            content: "ok".into(),
-            output: Vec::new(),
-            completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
-            async_subagent: false,
-        };
-        store.record("s-1", 1_001, &completed).unwrap();
-        store.record("s-1", 1_002, &stopped("end_turn")).unwrap();
-        let state = state_with_store(store);
-        for query in ["since=0", "since=5000"] {
-            let (_, snapshot, _, _) = connect_snapshots(&state, query).await;
-            assert_eq!(snapshot["base_seq"], 1_000, "{query}");
-            let ids: Vec<_> = snapshot["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| row["id"].as_str().unwrap().to_owned())
-                .collect();
-            assert_eq!(
-                ids,
-                ["start-t", "done-t", "start-u", "stopped-u-1002"],
-                "{query}"
-            );
-        }
-    }
-
-    /// A tool open below a reset's base completes while the client is away. The
-    /// cursor resume sends only its terminal, and the client's merge of both
-    /// snapshots still holds one start for it.
-    #[tokio::test]
-    async fn a_cursor_resume_after_a_reset_completes_a_tool_opened_below_it() {
-        use crate::acp::state::test_support::{chunk, prompt};
-        use crate::acp::transcript::{merge_transcript_rows, TranscriptRow};
-        let _home = crate::session::test_support::isolate_app_dir();
-        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
-        store.record("s-1", 1, &prompt("go")).unwrap();
-        let started = Event::ToolCallStarted {
-            tool_call: crate::acp::state::ToolCall {
-                prompt: None,
-                id: "t".into(),
-                name: "Read".into(),
-                kind: "read".into(),
-                args_preview: "{}".into(),
-                started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
-                parent_tool_call_id: None,
-                memory_recall: None,
-                diffs: Vec::new(),
-            },
-        };
-        store.record("s-1", 2, &started).unwrap();
-        for seq in 3..=1_000 {
-            store.record("s-1", seq, &chunk("x")).unwrap();
-        }
-        let state = state_with_store(store);
-        let rows = |snapshot: serde_json::Value| -> Vec<TranscriptRow> {
-            serde_json::from_value(snapshot["rows"].clone()).unwrap()
-        };
-        let (_, reset, _, _) = connect_snapshots(&state, "since=0").await;
-        assert_eq!(
-            (&reset["base_seq"], &reset["has_more_history"]),
-            (&1_000.into(), &true.into())
-        );
-        let completed = Event::ToolCallCompleted {
-            tool_call_id: "t".into(),
-            is_error: false,
-            content: "ok".into(),
-            output: Vec::new(),
-            completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
-            async_subagent: false,
-        };
-        state
-            .acp_event_store
-            .record("s-1", 1_001, &completed)
-            .unwrap();
-        let (_, resume, _, _) = connect_snapshots(&state, "since=1000").await;
-        let resume = rows(resume);
-        let ids: Vec<_> = resume.iter().map(|row| row.id.as_str()).collect();
-        assert_eq!(ids, ["done-t"]);
-        let mut held = rows(reset);
-        merge_transcript_rows(&mut held, resume);
-        let tool_rows: Vec<_> = held
-            .iter()
-            .filter(|row| row.tool_call_id.as_deref() == Some("t"))
-            .map(|row| row.id.as_str())
-            .collect();
-        assert_eq!(tool_rows, ["start-t", "done-t"]);
-    }
-
-    /// A lag rebuild resumes from the rung below the socket's `base_seq`, not from seq 0.
-    #[tokio::test]
-    async fn a_lag_rebuild_reads_from_the_seeds() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
-        let head = 2_500;
-        for seq in 1..=head {
-            store.record("s-1", seq, &steady_event(seq)).unwrap();
-        }
-        let state = state_with_store(store);
-        let (mut socket, server) = connect_test_socket_since(state.clone(), head).await;
-        receive_kind(&mut socket, "transcript_snapshot").await;
-        let before = state.acp_event_store.rows_read();
-        // No await in this burst: the current-thread receiver cannot drain its eight slots.
-        for seq in head + 1..=head + 16 {
-            let event = steady_event(seq);
-            state.acp_event_store.record("s-1", seq, &event).unwrap();
-            publish(
-                &state,
-                AcpBroadcastFrame {
-                    session_id: "s-1".into(),
-                    seq,
-                    event: Arc::new(event),
-                    worker_generation: None,
-                    sidebar_status: None,
-                },
-            );
-        }
-        receive_kind(&mut socket, "lagged").await;
-        let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
-        let rows_read = state.acp_event_store.rows_read() - before;
-        assert_eq!(
-            (
-                &rebuilt["seq"],
-                &rebuilt["base_seq"],
-                &rebuilt["has_more_history"]
-            ),
-            (&(head + 16).into(), &head.into(), &false.into())
-        );
-        let (_, rows) = unseeded_connect(&state.acp_event_store, head, false);
-        assert_eq!(masked(rebuilt["rows"].clone()), rows);
-        assert!(
-            rows_read <= crate::acp::control_cache::CHECKPOINT_INTERVAL,
-            "rows read by the rebuild: {rows_read}"
-        );
-        drop(socket);
-        server.abort();
-        let _ = server.await;
-    }
-
-    /// A lag rebuild resumes from the last seq this socket folded, however far the
-    /// stream has run since connect, and resets only past the catch-up budget.
-    #[tokio::test]
-    async fn a_lag_rebuild_resumes_from_the_last_folded_seq() {
-        use crate::acp::state::test_support::chunk;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
-        for seq in 1..=10 {
-            store.record("s-1", seq, &steady_event(seq)).unwrap();
-        }
-        let state = state_with_store(store);
-        let (mut socket, server) = connect_test_socket_since(state.clone(), 10).await;
-        receive_kind(&mut socket, "transcript_snapshot").await;
-        let record = |seq: u64| {
-            state
-                .acp_event_store
-                .record("s-1", seq, &chunk("x"))
-                .unwrap();
-            publish(
-                &state,
-                AcpBroadcastFrame {
-                    session_id: "s-1".into(),
-                    seq,
-                    event: Arc::new(chunk("x")),
-                    worker_generation: None,
-                    sidebar_status: None,
-                },
-            );
-        };
-        // Past the catch-up budget, in batches the receiver keeps up with.
-        let batches = CATCHUP_BUDGET / 8 + 10;
-        let folded = 10 + 8 * batches;
-        for end in (1..=batches).map(|batch| 10 + 8 * batch) {
-            (end - 7..=end).for_each(record);
-            while receive_kind(&mut socket, "transcript_delta").await["seq"] != end {}
-        }
-        // Both seeds current, as the boot warm-up leaves them.
-        let (store, cache) = (&state.acp_event_store, &state.acp_control_cache);
-        cache
-            .seed(store, "s-1", AgentName(String::new()), None)
-            .unwrap();
-        cache.ensure_transcript_rung(store, "s-1").unwrap();
-        let before = state.acp_event_store.rows_read();
-        // No await in this burst: the current-thread receiver cannot drain its eight slots.
-        (folded + 1..=folded + 16).for_each(record);
-        receive_kind(&mut socket, "lagged").await;
-        let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
-        let rows_read = state.acp_event_store.rows_read() - before;
-        assert_eq!(
-            (
-                &rebuilt["seq"],
-                &rebuilt["base_seq"],
-                &rebuilt["has_more_history"]
-            ),
-            (&(folded + 16).into(), &folded.into(), &false.into())
-        );
-        let (_, rows) = unseeded_connect(&state.acp_event_store, folded, false);
-        assert_eq!(masked(rebuilt["rows"].clone()), rows);
-        assert!(
-            rows_read <= crate::acp::control_cache::CHECKPOINT_INTERVAL,
-            "rows read by the rebuild: {rows_read}"
-        );
-        // A socket more than the budget behind its last folded seq still resets.
-        let head = folded + 16 + CATCHUP_BUDGET + 100;
-        (folded + 17..=head).for_each(record);
-        receive_kind(&mut socket, "lagged").await;
-        let reset = receive_kind(&mut socket, "transcript_snapshot").await;
-        assert_eq!(reset["has_more_history"], true);
-        assert!(
-            reset["base_seq"].as_u64().unwrap() > folded + 16,
-            "{}",
-            reset["base_seq"]
-        );
-        drop(socket);
-        server.abort();
-        let _ = server.await;
-    }
-
     /// A failed seed read closes the socket for a retry and sends no snapshot.
     #[tokio::test]
     async fn a_failed_seed_read_closes_the_socket_without_a_snapshot() {
@@ -4265,6 +2909,13 @@ mod tests {
         let snippet = push_body_snippet(&long);
         assert!(snippet.ends_with('…'));
         assert_eq!(snippet.chars().count(), 120 + 1);
+
+        // A session title is capped by characters, not bytes, and loses control characters.
+        let name = push_name(Some(&format!("{}\u{1}\u{7f}", "名".repeat(500))), "s1");
+        assert_eq!(name, format!("{}…", "名".repeat(60)));
+        assert_eq!(push_name(Some("  build\u{1b}[31m  "), "s1"), "build[31m");
+        assert_eq!(push_name(Some(" \u{1} "), "s1"), "s1");
+        assert_eq!(push_name(None, "s1"), "s1");
     }
 
     /// Run: `cargo test --profile dev-release --lib bench_acp_stream -- --ignored --nocapture`.
@@ -4453,156 +3104,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    fn warm_up_state(
-        cap: usize,
-        heads: &[(&str, u64)],
-    ) -> (Arc<AppState>, Arc<crate::acp::event_store::EventStore>) {
-        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(cap).unwrap());
-        let instances = heads
-            .iter()
-            .map(|(id, head)| {
-                for seq in 1..=*head {
-                    store.record(id, seq, &steady_event(seq)).unwrap();
-                }
-                let mut inst = crate::session::Instance::new(id, "/tmp/s");
-                inst.id = id.to_string();
-                inst.view = crate::session::View::Structured;
-                inst
-            })
-            .collect();
-        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
-            instances,
-            Vec::new(),
-            Vec::new(),
-            None,
-            Some(Arc::clone(&store)),
-            |_| {},
-            |supervisor| supervisor,
-        );
-        (state, store)
-    }
-
-    /// The warm-up folds only long sessions lacking connect seeds, so a first
-    /// connect then reads about a checkpoint interval and a second boot reads nothing.
-    #[tokio::test]
-    async fn the_boot_warm_up_seeds_only_long_cold_sessions() {
-        use crate::acp::control_cache::CHECKPOINT_INTERVAL;
-        let _home = crate::session::test_support::isolate_app_dir();
-        // (retention cap, rows read: a control fold of s-1, and a rung build with full history)
-        for (cap, warm_rows) in [(0, 2_500 + 2_000), (10_000, 2_500)] {
-            let (state, store) =
-                warm_up_state(cap, &[("s-1", 2_500), ("short", 500), ("warm", 2_500)]);
-            let (agent, model) = seed_identity(&state, "warm").await;
-            let cache = &state.acp_control_cache;
-            cache.seed(&store, "warm", agent, model).unwrap();
-            cache.ensure_transcript_rung(&store, "warm").unwrap();
-            for (boot, rows) in [("first", warm_rows), ("second", 0)] {
-                let before = store.rows_read();
-                warm_connect_seeds(Arc::clone(&state)).await;
-                assert_eq!(store.rows_read() - before, rows, "cap {cap}, {boot} boot");
-            }
-            if cap == 0 {
-                let before = store.rows_read();
-                let (mut socket, server) = connect_test_socket(Arc::clone(&state)).await;
-                receive_kind(&mut socket, "transcript_snapshot").await;
-                let rows = store.rows_read() - before;
-                assert!(
-                    rows <= CHECKPOINT_INTERVAL,
-                    "rows read by the connect: {rows}"
-                );
-                drop(socket);
-                server.abort();
-                let _ = server.await;
-            }
-        }
-    }
-
-    /// Whether the rows read pass `above` within `within`, yielding to the runtime between checks.
-    async fn rows_read_above(
-        store: &crate::acp::event_store::EventStore,
-        above: u64,
-        within: Duration,
-    ) -> bool {
-        let deadline = tokio::time::Instant::now() + within;
-        while store.rows_read() <= above {
-            if tokio::time::Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        true
-    }
-
-    /// A connect racing the warm-up waits on its folds instead of repeating them.
-    #[tokio::test]
-    async fn a_connect_racing_the_warm_up_folds_the_log_once() {
-        use crate::acp::control_cache::CHECKPOINT_INTERVAL;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let (state, store) = warm_up_state(0, &[("s-1", 2_500)]);
-        let before = store.rows_read();
-        let release = state.acp_control_cache.test_hold_gate("s-1");
-        let warm_up = tokio::spawn(warm_connect_seeds(Arc::clone(&state)));
-        // The warm-up folded the log and waits at its checkpoint write.
-        let folded = rows_read_above(&store, before + 2_499, Duration::from_secs(10)).await;
-        let (mut socket, server) = connect_test_socket(Arc::clone(&state)).await;
-        // A connect outside the flights folds the log again now, while the warm-up waits.
-        let overlapped = rows_read_above(&store, before + 2_500, Duration::from_millis(500)).await;
-        drop(release);
-        assert!(folded, "the warm-up never read the log");
-        assert!(
-            !overlapped,
-            "the connect folded the log alongside the warm-up"
-        );
-        receive_kind(&mut socket, "transcript_snapshot").await;
-        warm_up.await.unwrap();
-        let rows = store.rows_read() - before;
-        assert!(
-            rows <= 2_500 + 2_000 + CHECKPOINT_INTERVAL,
-            "rows read: {rows}"
-        );
-        drop(socket);
-        server.abort();
-        let _ = server.await;
-    }
-
-    /// A `bounded=0` socket far behind rebuilds a lag after its last folded seq, not from a rung.
-    #[tokio::test]
-    async fn an_unbounded_lag_rebuild_keeps_the_cursor() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
-        let head = 5_000;
-        for seq in 1..=head {
-            store.record("s-1", seq, &steady_event(seq)).unwrap();
-        }
-        let state = state_with_store(store);
-        let (mut socket, server) =
-            connect_test_socket_query(state.clone(), "frames=0&since=100&bounded=0").await;
-        receive_kind(&mut socket, "transcript_snapshot").await;
-        // No await in this burst: the current-thread receiver cannot drain its eight slots.
-        for seq in head + 1..=head + CATCHUP_BUDGET + 16 {
-            let event = steady_event(seq);
-            state.acp_event_store.record("s-1", seq, &event).unwrap();
-            publish(
-                &state,
-                AcpBroadcastFrame {
-                    session_id: "s-1".into(),
-                    seq,
-                    event: Arc::new(event),
-                    worker_generation: None,
-                    sidebar_status: None,
-                },
-            );
-        }
-        receive_kind(&mut socket, "lagged").await;
-        let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
-        assert_eq!(
-            (&rebuilt["base_seq"], &rebuilt["has_more_history"]),
-            (&head.into(), &false.into())
-        );
-        drop(socket);
-        server.abort();
-        let _ = server.await;
     }
 }

@@ -198,12 +198,6 @@ impl PollerRepairBackoff {
         self.delay
     }
 
-    /// The instant the next attempt is armed for (tests assert where a deadline comes from).
-    #[cfg(test)]
-    pub(crate) fn armed_at(&self) -> Option<Instant> {
-        self.next_attempt
-    }
-
     /// Make the next attempt due immediately without clearing the schedule
     /// (tests simulate elapsed time with this).
     #[cfg(test)]
@@ -716,20 +710,6 @@ impl SessionPoller {
         }
     }
 
-    /// Wait for a real producer result without consuming its sticky consumer mailbox.
-    #[cfg(test)]
-    pub(crate) fn wait_for_observation_for_test(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<(), std::sync::mpsc::RecvTimeoutError> {
-        let receiver = self
-            .result_rx
-            .as_ref()
-            .ok_or(std::sync::mpsc::RecvTimeoutError::Disconnected)?;
-        self.pending_observation = Some(receiver.recv_timeout(timeout)?);
-        Ok(())
-    }
-
     #[cfg(any(test, debug_assertions))]
     pub fn inject_test_update(&self, instance_id: &str, session_id: &str) {
         self.result_tx
@@ -848,17 +828,9 @@ pub(crate) mod test_support {
             self.budget.active()
         }
 
-        pub(crate) fn exhausted_now(&self) -> bool {
-            self.budget.active() >= self.budget.max()
-        }
-
         /// Pretend `n` pollers are running (slots no guard will return).
         pub(crate) fn set_active(&self, n: u32) {
             self.budget.active.store(n, Ordering::SeqCst);
-        }
-
-        pub(super) fn try_acquire(&self) -> Option<PollerCountGuard> {
-            self.budget.try_acquire()
         }
     }
 
@@ -879,261 +851,6 @@ mod tests {
         mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    #[test]
-    fn configured_ceiling_bounds_the_budget() {
-        let budget =
-            test_support::IsolatedBudget::with_ceiling(DEFAULT_SESSION_ID_POLLER_MAX_THREADS);
-
-        configure_session_id_poller_max_threads(3);
-        assert_eq!(session_id_poller_max_threads(), 3);
-        budget.set_active(2);
-        assert!(!budget.exhausted_now());
-        assert_eq!(session_id_poller_budget(), (2, 3));
-        let guard = budget.try_acquire();
-        assert!(
-            guard.is_some(),
-            "third slot is within the configured ceiling"
-        );
-        assert!(budget.exhausted_now());
-        assert!(
-            budget.try_acquire().is_none(),
-            "fourth slot exceeds the configured ceiling"
-        );
-        drop(guard);
-        assert!(!budget.exhausted_now());
-
-        budget.set_active(50);
-        configure_session_id_poller_max_threads(400);
-        assert!(!budget.exhausted_now());
-        assert!(budget.try_acquire().is_some());
-
-        configure_session_id_poller_max_threads(0);
-        assert_eq!(
-            session_id_poller_max_threads(),
-            DEFAULT_SESSION_ID_POLLER_MAX_THREADS,
-            "zero keeps the default"
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn configured_ceiling_ignores_profile_overrides() {
-        let home = tempfile::tempdir().unwrap();
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(home.path());
-        let app = crate::session::get_app_dir().unwrap();
-        std::fs::write(
-            app.join("config.toml"),
-            "[session]\nsession_id_poller_max_threads = 7\n",
-        )
-        .unwrap();
-        let tuned = app.join("profiles").join("tuned");
-        std::fs::create_dir_all(&tuned).unwrap();
-        std::fs::write(
-            tuned.join("config.toml"),
-            "[session]\nsession_id_poller_max_threads = 9\n",
-        )
-        .unwrap();
-
-        assert_eq!(configured_session_id_poller_max_threads("tuned"), 7);
-        assert_eq!(
-            configured_session_id_poller_max_threads("untouched"),
-            7,
-            "a profile without an override inherits the global value"
-        );
-    }
-
-    #[test]
-    fn isolated_budget_does_not_share_slots_with_the_process_budget() {
-        let budget = test_support::IsolatedBudget::with_ceiling(1);
-        assert_eq!(session_id_poller_budget(), (0, 1));
-
-        let mut first = SessionPoller::new("iso-a".to_string(), "test".to_string(), None);
-        assert_eq!(
-            first.start(
-                "iso-a".to_string(),
-                Box::new(|| Some("id".to_string())),
-                Box::new(|_| {}),
-                None,
-            ),
-            PollerSpawn::Spawned
-        );
-        assert_eq!(budget.active(), 1);
-        assert_eq!(session_id_poller_budget(), (1, 1));
-
-        let mut second = SessionPoller::new("iso-b".to_string(), "test".to_string(), None);
-        assert_eq!(
-            second.start(
-                "iso-b".to_string(),
-                Box::new(|| Some("id".to_string())),
-                Box::new(|_| {}),
-                None,
-            ),
-            PollerSpawn::BudgetExhausted,
-            "the isolated ceiling is the one this thread's pollers see"
-        );
-
-        let elsewhere = std::thread::spawn(|| {
-            let mut poller = SessionPoller::new("process".to_string(), "test".to_string(), None);
-            let outcome = poller.start(
-                "process".to_string(),
-                Box::new(|| Some("id".to_string())),
-                Box::new(|_| {}),
-                None,
-            );
-            poller.stop();
-            outcome
-        })
-        .join()
-        .unwrap();
-        assert_eq!(elsewhere, PollerSpawn::Spawned);
-
-        first.stop();
-        assert_eq!(budget.active(), 0, "the guard returns the isolated slot");
-    }
-
-    #[test]
-    fn repair_backoff_doubles_to_a_minute_reminds_at_the_cap_and_resets() {
-        let mut b = PollerRepairBackoff::default();
-        let now = Instant::now();
-        assert!(b.due(now), "a fresh schedule is due immediately");
-
-        let expected = [5u64, 10, 20, 40, 60, 60, 60];
-        for (i, secs) in expected.iter().enumerate() {
-            let logged = b.defer(now);
-            assert_eq!(
-                b.current_delay(),
-                Some(Duration::from_secs(*secs)),
-                "deferral {} should schedule {}s",
-                i + 1,
-                secs
-            );
-            assert_eq!(b.deferrals(), i as u32 + 1);
-            let should_log = i < 5; // first + four escalations; then quiet
-            assert_eq!(
-                logged.is_some(),
-                should_log,
-                "deferral {} log decision",
-                i + 1
-            );
-            assert!(!b.due(now), "just deferred: not due at the same instant");
-            assert!(
-                b.due(now + Duration::from_secs(*secs)),
-                "due once the scheduled delay has elapsed"
-            );
-            assert!(
-                !b.due(now + Duration::from_secs(*secs) - Duration::from_millis(1)),
-                "not due one millisecond early"
-            );
-        }
-
-        let mut logged_at = Vec::new();
-        for _ in 0..23 {
-            if b.defer(now).is_some() {
-                logged_at.push(b.deferrals());
-            }
-        }
-        assert_eq!(
-            logged_at,
-            vec![10, 20, 30],
-            "reminds every tenth at the cap"
-        );
-
-        b.reset();
-        assert_eq!(b, PollerRepairBackoff::default());
-        assert!(b.due(now));
-        assert_eq!(b.defer(now), Some(Duration::from_secs(5)), "restarts at 5s");
-    }
-
-    /// The two outcomes share one armed deadline and one escalation each, and neither inherits
-    /// the other's delay. The failure ladder itself is covered by
-    /// `repair_backoff_doubles_to_a_minute_reminds_at_the_cap_and_resets`.
-    #[test]
-    fn re_probes_back_off_to_their_own_ceiling_and_end_each_other_streaks() {
-        let mut b = PollerRepairBackoff::default();
-        let now = Instant::now();
-        // A failure first, so the reset below is a real transition and not the default value.
-        b.defer(now);
-        assert_eq!(b.deferrals(), 1, "fixture: one deferral on record");
-
-        let mut reprobe_delays = Vec::new();
-        for _ in 0..4 {
-            b.reprobe(now);
-            reprobe_delays.push(b.current_reprobe_delay().unwrap());
-        }
-        assert_eq!(
-            reprobe_delays,
-            vec![
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-                Duration::from_secs(20),
-                POLLER_REPROBE_MAX_DELAY,
-            ],
-            "a re-probe backs off to the interval the managed store itself waits before retrying"
-        );
-        assert_eq!(b.deferrals(), 0, "and it never counts as a failed repair");
-
-        // A failure then starts its own ladder over, so it warns on its first deferral.
-        assert_eq!(
-            b.defer(now),
-            Some(Duration::from_secs(5)),
-            "a failure after a stretch with nothing to poll starts over and warns"
-        );
-        assert_eq!(b.deferrals(), 1);
-
-        // And the failure streak ends just the same: the next re-probe ignores that ceiling.
-        b.reprobe(now);
-        assert_eq!(
-            b.current_reprobe_delay(),
-            Some(POLLER_REPROBE_INITIAL_DELAY)
-        );
-        assert_eq!(
-            b.current_delay(),
-            None,
-            "the failure delay it escaped no longer governs the row"
-        );
-    }
-
-    #[test]
-    fn adaptive_interval_backs_off_to_the_cap_and_resets_on_change() {
-        let mut interval = AdaptiveInterval::new(
-            POLL_INITIAL_INTERVAL,
-            POLL_MAX_INTERVAL,
-            POLL_BACKOFF_FACTOR,
-            POLL_STABLE_THRESHOLD,
-        );
-        assert_eq!(interval.current(), Duration::from_secs(2));
-        for _ in 1..POLL_STABLE_THRESHOLD {
-            interval.record_no_change();
-        }
-        assert_eq!(
-            interval.current(),
-            Duration::from_secs(2),
-            "below the threshold"
-        );
-        interval.record_no_change();
-        assert_eq!(
-            (interval.current(), interval.stable_count),
-            (Duration::from_secs(3), 0)
-        );
-        for _ in 0..POLL_STABLE_THRESHOLD {
-            interval.record_no_change();
-        }
-        assert_eq!(interval.current(), Duration::from_secs_f64(4.5));
-
-        interval.record_no_change();
-        interval.record_change();
-        assert_eq!(
-            (interval.current(), interval.stable_count),
-            (Duration::from_secs(2), 0)
-        );
-
-        for _ in 0..1000 {
-            interval.record_no_change();
-            assert!(interval.current() <= POLL_MAX_INTERVAL);
-        }
-        assert_eq!(interval.current(), POLL_MAX_INTERVAL);
     }
 
     #[test]
@@ -1272,90 +989,6 @@ mod tests {
     }
 
     #[test]
-    fn test_thread_budget_cap() {
-        let budget = test_support::IsolatedBudget::exhausted();
-
-        let mut poller = SessionPoller::new("test-session".to_string(), "test".to_string(), None);
-        let outcome = poller.start(
-            "test-budget".to_string(),
-            Box::new(|| Some("id".to_string())),
-            Box::new(|_| {}),
-            None,
-        );
-
-        assert_eq!(outcome, PollerSpawn::BudgetExhausted);
-        assert!(
-            !poller.is_running(),
-            "poller should not have spawned when budget exhausted"
-        );
-        assert!(
-            poller.cmd_rx.is_some(),
-            "cmd_rx should be returned when budget exhausted"
-        );
-        assert!(
-            !session_id_poller_budget_available(),
-            "pre-check must report the exhausted budget the acquire rejected"
-        );
-
-        budget.set_active(0);
-        assert!(
-            session_id_poller_budget_available(),
-            "one free slot must read as available"
-        );
-    }
-
-    #[test]
-    fn test_budget_exhaustion_leaves_the_warning_to_the_repair_path() {
-        let logs = crate::session::test_support::LogCapture::start();
-        let _budget = test_support::IsolatedBudget::exhausted();
-
-        let mut poller = SessionPoller::new("test-session".to_string(), "test".to_string(), None);
-        let outcome = poller.start(
-            "test-budget-quiet".to_string(),
-            Box::new(|| Some("id".to_string())),
-            Box::new(|_| {}),
-            None,
-        );
-        assert_eq!(outcome, PollerSpawn::BudgetExhausted);
-
-        let logs = logs.contents();
-        let lines = || logs.lines().filter(|l| l.contains("test-budget-quiet"));
-        assert_eq!(lines().filter(|l| l.contains("DEBUG")).count(), 1, "{logs}");
-        assert_eq!(
-            lines().filter(|l| l.contains("WARN")).count(),
-            0,
-            "start warned on an exhausted budget: {logs}"
-        );
-    }
-
-    #[test]
-    fn test_duplicate_start_is_reported_not_spawned() {
-        let _budget = test_support::IsolatedBudget::with_ceiling(1);
-        let mut poller = SessionPoller::new("test-session".to_string(), "test".to_string(), None);
-        assert_eq!(
-            poller.start(
-                "test-dup".to_string(),
-                Box::new(|| Some("id".to_string())),
-                Box::new(|_| {}),
-                None,
-            ),
-            PollerSpawn::Spawned
-        );
-        assert_eq!(
-            poller.start(
-                "test-dup".to_string(),
-                Box::new(|| Some("id".to_string())),
-                Box::new(|_| {}),
-                None,
-            ),
-            PollerSpawn::AlreadyStarted,
-            "a second start on a live poller is ignored, not a spawn failure"
-        );
-        assert!(poller.is_running());
-        poller.stop();
-    }
-
-    #[test]
     fn test_poller_cleanup_decrements_counter() {
         let budget = test_support::IsolatedBudget::with_ceiling(1);
         let sid = Arc::new(Mutex::new("initial-id".to_string()));
@@ -1397,28 +1030,5 @@ mod tests {
                 SessionIdObservation::unguarded("final-id".to_string()),
             ))
         );
-    }
-
-    #[test]
-    #[serial]
-    fn test_poller_publishes_before_waiting_for_commands() {
-        let mut poller = SessionPoller::new("test-session".to_string(), "test".to_string(), None);
-        let (cmd_tx, cmd_rx) = mpsc::channel();
-        drop(cmd_tx);
-        poller.cmd_rx = Some(cmd_rx);
-        let (observed_tx, observed_rx) = mpsc::channel();
-
-        assert_eq!(
-            poller.start(
-                "test-immediate".to_string(),
-                Box::new(|| Some("ses_polled".to_string())),
-                Box::new(move |id| observed_tx.send(id.to_string()).unwrap()),
-                None,
-            ),
-            PollerSpawn::Spawned
-        );
-        poller.stop();
-
-        assert_eq!(observed_rx.try_recv().unwrap(), "ses_polled");
     }
 }

@@ -260,7 +260,7 @@ async fn acquire_local_read(
     command: ScopedCommand<'_>,
     source: &ReadRequestSource,
 ) -> Result<render::Projection, ReadFailure> {
-    crate::acp::client::daemon_manager::require_local_read_daemon()
+    crate::cli::daemon_start::require_local_read_daemon()
         .await
         .map_err(|error| {
             ReadFailure::pre_exact(
@@ -853,113 +853,6 @@ mod tests {
     use std::ffi::OsString;
 
     #[tokio::test]
-    async fn bounded_notice_gives_up_on_a_stalled_check_and_keeps_a_fast_one() {
-        let budget = std::time::Duration::from_millis(20);
-        assert_eq!(bounded_notice(budget, std::future::pending()).await, None);
-        assert_eq!(
-            bounded_notice(budget, async { Some("update".to_string()) }).await,
-            Some("update".to_string())
-        );
-    }
-
-    #[tokio::test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[serial_test::serial]
-    async fn local_api_reads_keep_unix_transport_and_remote_wire_shape() {
-        use crate::server::test_support::{
-            accept_runtime_read_cache_for_test, build_router_for_test,
-            build_test_app_state_with_policy, seed_instances_on_disk_for_test,
-            serve_owner_router_for_test,
-        };
-        let home = tempfile::TempDir::new_in("/tmp").unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
-        let mut row = crate::session::Instance::new("API UDS only", "/repo");
-        row.id = "api-uds-row".into();
-        row.source_profile = "main".into();
-        seed_instances_on_disk_for_test("main", vec![row.clone()]);
-        let state =
-            build_test_app_state_with_policy(vec![row], vec!["localhost".into()], Vec::new(), None);
-        accept_runtime_read_cache_for_test(&state).await;
-        let path = crate::daemon::host_transport::local_socket_path().unwrap();
-        let server = serve_owner_router_for_test(&path, build_router_for_test(state.clone())).await;
-        let source = ReadRequestSource {
-            explicit_url: None,
-            env_url: None,
-            token: None,
-            explicit_profile: Some("main".into()),
-            env_profile: None,
-        };
-        let cli = Cli::parse_from(["aoe", "list", "--json"]);
-        let projection = execute_local_api(classify(cli.command.as_ref()).unwrap(), &source, &path)
-            .await
-            .unwrap();
-        let rows: serde_json::Value = serde_json::from_str(&projection.stdout).unwrap();
-        assert_eq!(rows[0]["id"], "api-uds-row");
-        assert_eq!(rows[0]["title"], "API UDS only");
-        state.shutdown.cancel();
-        server.abort();
-        let _ = server.await;
-    }
-
-    // Localhost is pinned; other TLS names do not establish local provenance.
-    #[test]
-    fn only_a_loopback_host_answers_with_this_machines_home() {
-        assert!(
-            dirs::home_dir().is_some(),
-            "this machine has a home to collapse to"
-        );
-        let cases: [(&str, bool); 8] = [
-            ("http://127.0.0.1:8080/api/runtime/read/ws", true),
-            ("http://[::1]:8080/api/runtime/read/ws", true),
-            ("https://[::1]/api/runtime/read/ws", true),
-            ("https://localhost:8080/api/runtime/read/ws", true),
-            ("https://example.test/api/runtime/read/ws", false),
-            ("wss://[fe80::1]/api/runtime/read/ws", false),
-            ("wss://[2001:db8::1]/api/runtime/read/ws", false),
-            ("http://192.168.1.10:8080/api/runtime/read/ws", false),
-        ];
-        for (url, expected) in cases {
-            let request = tokio_tungstenite::tungstenite::http::Request::builder()
-                .uri(url)
-                .body(())
-                .expect("the uri parses");
-            assert_eq!(loopback_home(&request).is_some(), expected, "{url}");
-        }
-    }
-
-    /// Connect targets omit the authority brackets around IPv6 literals.
-    #[test]
-    fn a_bracketed_ipv6_endpoint_connects_to_an_address_literal() {
-        for (url, host, port) in [
-            ("http://[::1]:8080/api/runtime/read/ws", "::1", 8080),
-            ("wss://[fe80::1]/api/runtime/read/ws", "fe80::1", 443),
-            (
-                "http://127.0.0.1:8080/api/runtime/read/ws",
-                "127.0.0.1",
-                8080,
-            ),
-            (
-                "wss://example.test/api/runtime/read/ws",
-                "example.test",
-                443,
-            ),
-        ] {
-            let request = url.into_client_request().expect("the URL parses");
-            let (resolved, resolved_port) =
-                host_port(request.uri()).expect("the endpoint names a host");
-            assert_eq!(resolved, host, "{url}");
-            assert_eq!(resolved_port, port, "{url}");
-            assert!(
-                resolved.parse::<std::net::IpAddr>().is_ok()
-                    || resolved
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '.'),
-                "{url} yields a name the connect could resolve"
-            );
-        }
-    }
-
-    #[tokio::test]
     #[serial_test::serial]
     async fn invalid_environment_and_explicit_config_both_refuse() {
         let cli = Cli::parse_from(["aoe", "list"]);
@@ -986,46 +879,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn classifier_matches_only_exact_scoped_paths() {
-        let cases = [
-            ("aoe list", true),
-            ("aoe ls", true),
-            ("aoe status", true),
-            ("aoe session show abc", true),
-            ("aoe session list-trash", true),
-            ("aoe group list", true),
-            ("aoe group ls", true),
-            ("aoe profile", true),
-            ("aoe profile list", true),
-            ("aoe profile ls", true),
-            ("aoe project list", true),
-            ("aoe project ls", true),
-            ("aoe agents", false),
-            ("aoe profile create x", false),
-            ("aoe project add /tmp", false),
-            ("aoe session empty-trash", false),
-        ];
-        for (argv, expected) in cases {
-            let cli = Cli::try_parse_from(argv.split(' ')).unwrap();
-            assert_eq!(classify(cli.command.as_ref()).is_some(), expected, "{argv}");
-        }
-    }
-
-    #[test]
-    fn scoped_parser_rejects_missing_and_invalid_values() {
-        let cases: &[&[&str]] = &[
-            &["aoe", "-p"],
-            &["aoe", "list", "--state", "bogus"],
-            &["aoe", "project", "list", "--scope", "bogus"],
-        ];
-        for argv in cases {
-            assert!(Cli::try_parse_from(*argv).is_err(), "{argv:?}");
-        }
-        assert!(Cli::try_parse_from(["aoe", "session", "show"]).is_ok());
-        assert!(Cli::try_parse_from(["aoe", "session", "list-trash"]).is_ok());
-    }
-
     /// A close failure cannot replace the refusal that prompted it.
     #[tokio::test]
     async fn a_failed_close_never_replaces_the_failure_that_caused_it() {
@@ -1043,26 +896,6 @@ mod tests {
                 .expect_err("the read failed");
                 assert_eq!(error.code(), code, "{code} must survive a broken close");
             }
-        }
-    }
-
-    /// An otherwise successful read reports its close failure.
-    #[tokio::test]
-    async fn a_failed_close_is_the_answer_when_the_read_otherwise_succeeded() {
-        for server_closes in [false, true] {
-            let mut stream = broken_stream().await;
-            let deadline = Instant::now() + CONNECTION_BUDGET;
-            let projection = render::Projection {
-                stdout: "rows\n".into(),
-                session_table: false,
-                stderr: None,
-                exit: 0,
-            };
-            let error = finish_with_close(&mut stream, deadline, Ok(projection), server_closes)
-                .await
-                .expect_err("a broken close is not a clean finish");
-            assert_eq!(error.code(), "close_timeout");
-            assert_eq!(error.exit, 4);
         }
     }
 

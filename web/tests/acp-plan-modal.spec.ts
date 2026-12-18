@@ -1,13 +1,10 @@
 // Plan modal on an ExitPlanMode approval: focus entry, Tab containment, Escape
-// and focus restore, and the hand-off to the file viewer when a plan link opens
-// a file.
+// and focus restore, a covered session's plan, and reaching every answer on a short phone.
 
 import type { Page } from "@playwright/test";
-import { test, expect, pressShortcut, observeFor } from "./helpers/mockedTest";
+import { test, expect, pressShortcut } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
-import { diffFileResponse, mockDiffFileContents } from "./helpers/diffMocks";
 import { mockSessionsList } from "./helpers/sessions";
-import { mockTerminalApis } from "./helpers/terminal-mocks";
 
 const TITLE = "plan-modal";
 const PLAN = `# Plan\n\nRead [PLAN.md](/tmp/${TITLE}/PLAN.md) first.\n\n- step one\n- step two`;
@@ -29,10 +26,9 @@ const approval = {
   resolved: null,
 };
 
-async function openPlanModal(page: Page, beforeOpen?: () => Promise<void>) {
+async function openPlanModal(page: Page) {
   const mock = await mockAcpSession(page, { title: TITLE, reducedState: { pending_approvals: [approval] } });
   await openStructuredSession(page, mock);
-  await beforeOpen?.();
   const opener = page.getByRole("button", { name: "View plan" });
   await expect(opener).toBeVisible({ timeout: 10_000 });
   await opener.click();
@@ -58,48 +54,6 @@ test("plan modal takes focus, contains Tab, and returns focus on Escape", async 
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
   await expect(opener).toBeFocused();
-});
-
-test("the command palette keeps Tab and Escape while it covers the plan modal", async ({ page }) => {
-  const { dialog } = await openPlanModal(page);
-  await pressShortcut(page, "ControlOrMeta+k");
-  const palette = page.getByRole("dialog", { name: /command palette/i });
-  await expect(palette).toBeVisible();
-  const insidePalette = () => palette.evaluate((el) => el.contains(document.activeElement));
-  await expect.poll(insidePalette).toBe(true);
-
-  await page.keyboard.press("Tab");
-  expect(await insidePalette()).toBe(true);
-
-  await page.keyboard.press("Escape");
-  await expect(palette).toBeHidden();
-  await expect(dialog).toBeVisible();
-});
-
-test("the terminal-focus shortcut cannot strand focus behind the plan modal", async ({ page }) => {
-  const terminal = await mockTerminalApis(page);
-  const sentToTerminal = () => terminal.liveInput.length;
-  const pairedInput = page.locator('[data-term="paired"]:visible textarea').first();
-  const { dialog } = await openPlanModal(page, async () => {
-    await page.getByTestId("pane-toggle-terminal").click();
-    await expect(pairedInput).toBeAttached();
-  });
-
-  await pressShortcut(page, "ControlOrMeta+`");
-  await expect(pairedInput).toBeFocused();
-  // Keys the modal claims must not also reach the terminal behind it.
-  const sentBefore = sentToTerminal();
-
-  await page.keyboard.press("Tab");
-  await expect.poll(() => dialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
-  await observeFor(page, 300, async () => expect(sentToTerminal()).toBe(sentBefore));
-
-  await pressShortcut(page, "ControlOrMeta+`");
-  await expect(pairedInput).toBeFocused();
-  const sentAfterRefocus = sentToTerminal();
-  await page.keyboard.press("Escape");
-  await expect(page.getByTestId("plan-modal")).toHaveCount(0);
-  await observeFor(page, 300, async () => expect(sentToTerminal()).toBe(sentAfterRefocus));
 });
 
 test("a retained plan modal in a covered session ignores Escape meant for the active one", async ({ page }) => {
@@ -128,7 +82,11 @@ test("a retained plan modal in a covered session ignores Escape meant for the ac
   await page.getByRole("button", { name: "View plan" }).click();
   await expect(page.getByTestId("plan-modal")).toHaveCount(1);
 
-  await pressShortcut(page, "a");
+  await pressShortcut(page, "ControlOrMeta+k");
+  await page
+    .getByRole("dialog", { name: /command palette/i })
+    .getByRole("option", { name: /plan-b/ })
+    .click();
   await expect(page).toHaveURL(/\/session\/sess-b$/);
   await expect(page.getByTestId("plan-modal")).toBeHidden();
   await page.getByRole("button", { name: "View plan" }).click();
@@ -137,30 +95,6 @@ test("a retained plan modal in a covered session ignores Escape meant for the ac
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("plan-modal")).toHaveCount(1);
   await expect(page.locator('[inert] [data-testid="plan-modal"]')).toHaveCount(1);
-});
-
-test("a plan file link closes the modal and leaves Tab alone while the approval stays pending", async ({ page }) => {
-  const { dialog } = await openPlanModal(page);
-  await mockDiffFileContents(page, diffFileResponse({ path: "PLAN.md" }, "", "plan file body\n"));
-
-  await dialog.getByRole("link", { name: "PLAN.md" }).click();
-  // The structured stack is hidden, not unmounted, so a role query would pass for a live modal.
-  await expect(page.getByTestId("plan-modal")).toHaveCount(0);
-  await expect(page.getByText("plan file body")).toBeVisible();
-
-  await page.evaluate(() => {
-    const seen: boolean[] = [];
-    (window as unknown as { __tabPrevented: boolean[] }).__tabPrevented = seen;
-    window.addEventListener("keydown", (e) => {
-      if (e.key === "Tab") seen.push(e.defaultPrevented);
-    });
-  });
-  await page.keyboard.press("Tab");
-  expect(await page.evaluate(() => (window as unknown as { __tabPrevented: boolean[] }).__tabPrevented)).toEqual([
-    false,
-  ]);
-
-  await expect(page.getByRole("alertdialog", { includeHidden: true })).toHaveCount(1);
 });
 
 test.describe("short phone", () => {

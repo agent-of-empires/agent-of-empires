@@ -2,6 +2,7 @@
 
 mod agent_definition;
 pub mod agent_integration;
+pub(crate) mod ask_user;
 pub mod auto_update;
 pub(crate) mod bundled_agents;
 pub mod changelog;
@@ -28,6 +29,7 @@ pub mod host_api;
 pub mod mcp_rewrite;
 pub mod mcp_serve;
 pub(crate) mod message_keys;
+pub(crate) mod phone_push;
 pub mod protocol;
 pub mod provider_call;
 pub mod sandbox;

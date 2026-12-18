@@ -66,16 +66,42 @@ type PromptSendResult =
   | { kind: "queued_gone" }
   /** A replayed receipt recorded a removal, so this prompt never runs and its row never lands. */
   | { kind: "cleared" }
-  | { kind: "retryable_failure"; message: string | null }
-  | { kind: "non_retryable_failure"; message: string | null };
+  /** No answer after the same-id retry, or a 5xx: the Daemon may have admitted it. `message` is the strip's error,
+   *  `reason` the shorter one a labelled row shows; the caller raises whichever applies. */
+  | { kind: "retryable_failure"; message: string | null; reason: string }
+  /** A 4xx: the Daemon refused it. */
+  | { kind: "non_retryable_failure"; message: string | null; reason: string };
 
-/** What one submission did, for a caller that has to follow this send to its turn. */
+/** What one send did, and where it left its text. `message` says why a send failed when the sender knows. */
 export type PromptSendOutcome =
-  /** The Daemon took it; `promptId` is the id its row lands under. `queued` says it waits for
-   *  the running turn instead of starting one. */
-  | { status: "accepted"; promptId: string; queued: boolean }
-  /** Nothing was submitted. `message` says why when the sender knows it. */
-  | { status: "refused"; message: string | null };
+  /** The Daemon took it; `promptId` is the id its row lands under. `queued` says it waits for the running turn. */
+  | { kind: "accepted"; promptId: string; queued: boolean }
+  /** Nothing ran and the caller has nothing to restore: a queue retry row holds the text, or it was removed. */
+  | { kind: "refused"; message: string | null }
+  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller rolls it back or marks it
+   *  Not sent. The caller shows `message` as an error if the text goes back, or `reason` on the row it marks. */
+  | {
+      kind: "unsent";
+      text: string;
+      attachments?: PromptAttachmentInput[];
+      rowId: string | null;
+      message: string | null;
+      reason: string;
+    }
+  /** Its row is labelled unconfirmed: the Daemon may still run it, and a resend would be a new prompt. */
+  | { kind: "uncertain"; rowId: string; message: string | null };
+
+/** How a prompt's attachments show on its transcript row before the server's row replaces it. */
+function attachmentPreviews(attachments: PromptAttachmentInput[] | undefined): AcpAttachment[] {
+  return (attachments ?? []).map((a, i) => ({
+    id: `local-${Date.now()}-${i}`,
+    kind: a.kind,
+    mimeType: a.mimeType,
+    name: a.name,
+    size: Math.floor((a.dataB64.length * 3) / 4),
+    url: `data:${a.mimeType};base64,${a.dataB64}`,
+  }));
+}
 
 /** `/acp/prompt` 202 body (Rust `PromptDispatchResponse`). */
 interface PromptDispatchBody {
@@ -763,15 +789,8 @@ export function useAcpSession(
       queuedPromptId?: string,
       afterEarlier = false,
     ): Promise<PromptSendResult> => {
-      if (!sessionId) return { kind: "retryable_failure", message: null };
-      const previews: AcpAttachment[] = (attachments ?? []).map((a, i) => ({
-        id: `local-${Date.now()}-${i}`,
-        kind: a.kind,
-        mimeType: a.mimeType,
-        name: a.name,
-        size: Math.floor((a.dataB64.length * 3) / 4),
-        url: `data:${a.mimeType};base64,${a.dataB64}`,
-      }));
+      if (!sessionId) return { kind: "retryable_failure", message: null, reason: "" };
+      const previews = attachmentPreviews(attachments);
       dispatchQueueAction(sessionId, {
         kind: "user_prompt",
         id: promptId,
@@ -797,7 +816,11 @@ export function useAcpSession(
         );
         const url = acpUrl(sessionId, "prompt");
         // A transport failure can come after admission. Retry the same submission once.
-        const res = await fetch(url, request).catch(() => fetch(url, request));
+        let retried = false;
+        const res = await fetch(url, request).catch(() => {
+          retried = true;
+          return fetch(url, request);
+        });
         if (!res.ok) {
           const body = await safeText(res, Infinity);
           const detail = body.slice(0, 200);
@@ -818,7 +841,8 @@ export function useAcpSession(
             }
             return { kind: "queued", queuedId: kept.queuedId, submissionId: promptId };
           }
-          const rejected = res.status >= 400 && res.status < 500;
+          // A retry's 4xx (a revoked device's 401, say) can't say whether the first attempt ran.
+          const rejected = res.status >= 400 && res.status < 500 && !retried;
           // The worker is not up yet (idle-stopped or parked): the caller re-queues it, so no banner.
           const workerNotReady = res.status === 503 && detail.startsWith("worker_not_ready");
           const settle = rejected
@@ -827,14 +851,12 @@ export function useAcpSession(
               ? "rollback_optimistic_prompt"
               : "settle_inflight_prompt";
           dispatchQueueAction(sessionId, { kind: settle, id: promptId });
-          const failure = `Could not send prompt (${res.status}). ${detail}`.trim();
-          if (!workerNotReady) {
-            dispatchQueueAction(sessionId, { kind: "error", message: failure });
-          }
           if (workerNotReady) return { kind: "worker_not_ready" };
+          const failure = `Could not send prompt (${res.status}). ${detail}`.trim();
+          const said = detail.trim() ? `: ${detail.trim()}` : "";
           return rejected
-            ? { kind: "non_retryable_failure", message: failure }
-            : { kind: "retryable_failure", message: failure };
+            ? { kind: "non_retryable_failure", message: failure, reason: `Refused (${res.status})${said}` }
+            : { kind: "retryable_failure", message: failure, reason: `Error ${res.status}${said}` };
         }
         let body: PromptDispatchBody = {};
         try {
@@ -874,8 +896,7 @@ export function useAcpSession(
         // Settling is the safe direction: a false idle converges on the next frame, a false active never does.
         dispatchQueueAction(sessionId, { kind: "settle_inflight_prompt", id: promptId });
         const message = `Network error sending prompt: ${describeError(e)}`;
-        dispatchQueueAction(sessionId, { kind: "error", message });
-        return { kind: "retryable_failure", message };
+        return { kind: "retryable_failure", message, reason: "No answer from the Daemon" };
       } finally {
         dispatchQueueAction(sessionId, { kind: "prompt_answered", promptId });
       }
@@ -888,29 +909,56 @@ export function useAcpSession(
   // nothing was submitted, with the sender's reason when there is one.
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]): Promise<PromptSendOutcome> => {
-      if (!sessionId) return { status: "refused", message: null };
+      if (!sessionId) return { kind: "refused", message: null };
       // An archived session never starts on a prompt; the daemon refuses it too.
       if (archivedAtRef.current) {
         const message = "session is archived; unarchive it first";
-        dispatch({ kind: "error", message });
-        return { status: "refused", message };
+        return { kind: "unsent", text, attachments, rowId: null, message, reason: "This session is archived" };
       }
       // Set by the callback below, so a send that never reaches it stays refused.
-      let outcome: PromptSendOutcome = { status: "refused", message: null };
+      let outcome: PromptSendOutcome = { kind: "refused", message: null };
       await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
           const message = "Could not wake this session. Please retry, or unsnooze from the sidebar.";
-          dispatchQueueAction(sessionId, { kind: "error", message });
-          outcome = { status: "refused", message };
+          outcome = {
+            kind: "unsent",
+            text: sent,
+            attachments,
+            rowId: null,
+            message,
+            reason: "Could not wake this session",
+          };
           return;
         }
         const result = await dispatchPromptNow(promptId, sent, attachments, undefined, afterEarlier);
+        if (result.kind === "non_retryable_failure") {
+          outcome = {
+            kind: "unsent",
+            text: sent,
+            attachments,
+            rowId: promptId,
+            message: result.message,
+            reason: result.reason,
+          };
+          return;
+        }
+        if (result.kind === "retryable_failure") {
+          dispatchQueueAction(sessionId, {
+            kind: "mark_prompt_unconfirmed",
+            id: promptId,
+            text: sent,
+            attachments: attachmentPreviews(attachments),
+            reason: result.reason,
+          });
+          outcome = { kind: "uncertain", rowId: promptId, message: result.message };
+          return;
+        }
         if (result.kind === "queued") {
           showServerQueued(sessionId, result.queuedId, sent, attachments, result.submissionId);
           reportAcpInteraction("prompt_queued");
           // The daemon parked it under this row id, which is the id it delivers under.
-          outcome = { status: "accepted", promptId: result.queuedId, queued: true };
+          outcome = { kind: "accepted", promptId: result.queuedId, queued: true };
           return;
         }
         if (result.kind === "worker_not_ready") {
@@ -919,29 +967,25 @@ export function useAcpSession(
           if (queued === "edit_failed") refreshQueue();
           // A refused queue POST leaves the retry row and its banner, and nothing to follow.
           if (queued === "post_failed") {
-            outcome = { status: "refused", message: "Couldn't queue your message on the server; it may not send." };
+            outcome = { kind: "refused", message: "Couldn't queue your message on the server; it may not send." };
             return;
           }
           if (queued === "cleared") {
-            outcome = { status: "refused", message: "This message was removed before it was sent." };
+            outcome = { kind: "refused", message: "This message was removed before it was sent." };
             return;
           }
-          outcome = { status: "accepted", promptId, queued: true };
+          outcome = { kind: "accepted", promptId, queued: true };
           return;
         }
         if (result.kind === "queued_gone") {
-          outcome = { status: "refused", message: "That queued message was already delivered or removed." };
+          outcome = { kind: "refused", message: "That queued message was already delivered or removed." };
           return;
         }
         if (result.kind === "cleared") {
-          outcome = { status: "refused", message: "This message was removed before it was sent." };
+          outcome = { kind: "refused", message: "This message was removed before it was sent." };
           return;
         }
-        // A refusal leaves nothing to follow; its banner says why.
-        outcome =
-          result.kind === "dispatched"
-            ? { status: "accepted", promptId, queued: false }
-            : { status: "refused", message: result.message };
+        outcome = { kind: "accepted", promptId, queued: false };
       });
       return outcome;
     },
@@ -962,9 +1006,13 @@ export function useAcpSession(
         });
         return;
       }
-      await sendPrompt(prompt.text, attachments.length > 0 ? attachments : undefined);
+      const outcome = await sendPrompt(prompt.text, attachments.length > 0 ? attachments : undefined);
+      // The Rejected entry stays to retry or copy from, so the row goes and the strip says why.
+      if (outcome.kind !== "unsent" || !sessionId) return;
+      if (outcome.rowId) dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: outcome.rowId });
+      dispatchQueueAction(sessionId, { kind: "error", message: outcome.message ?? outcome.reason });
     },
-    [sendPrompt],
+    [sendPrompt, sessionId],
   );
 
   // Start replays once per Session. Polls share the same deadline while the replays continue in order.
@@ -1182,6 +1230,9 @@ export function useAcpSession(
           result.kind === "worker_not_ready" ||
           result.kind === "non_retryable_failure"
         ) {
+          // Back in the queue, so no row is labelled: the strip says why.
+          if (result.kind !== "worker_not_ready" && result.message)
+            dispatchQueueAction(sid, { kind: "error", message: result.message });
           showServerQueued(sid, prompt.id, prompt.text, prompt.attachments);
         }
       });
@@ -1231,6 +1282,45 @@ export function useAcpSession(
     [],
   );
 
+  // What a caller does with an unsent prompt's row: drop it once the text is back in the field, or label it. A send
+  // refused before it had a row gets one, labelled, when the field can't take it back.
+  const unsentRows = useMemo(
+    () => ({
+      keepNotSent: (text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
+        if (!sessionId) return;
+        const previews = attachmentPreviews(attachments);
+        dispatchQueueAction(sessionId, {
+          kind: "keep_not_sent_prompt",
+          id: newRandomId(),
+          text,
+          attachments: previews,
+          reason,
+        });
+      },
+      forgetUnsentPrompt: (id: string) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id });
+      },
+      markPromptNotSent: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
+        if (sessionId)
+          dispatchQueueAction(sessionId, {
+            kind: "mark_prompt_not_sent",
+            id,
+            text,
+            attachments: attachmentPreviews(attachments),
+            reason,
+          });
+      },
+      /** A failed send that left no labelled row (its text went back): the strip says why. */
+      showSendFailure: (message: string) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "error", message });
+      },
+      dismissLabelledPrompt: (id: string) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id });
+      },
+    }),
+    [sessionId],
+  );
+
   return {
     state: visibleState,
     queueClearState,
@@ -1244,6 +1334,7 @@ export function useAcpSession(
     cancelSubagent: cancelSubagentById,
     forceEndTurn,
     ...dismissers,
+    ...unsentRows,
     removeQueuedPrompt,
     editQueuedPrompt,
     clearQueue,

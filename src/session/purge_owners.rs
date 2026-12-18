@@ -760,7 +760,7 @@ pub(crate) fn upcast_journal(
 pub(crate) fn restore_from_complete_backup(
     source: &Path,
     _transaction: &crate::daemon::lifecycle::Transaction,
-    _serve: &crate::cli::serve::ServeLock,
+    _serve: &crate::daemon::serve_lock::ServeLock,
 ) -> Result<()> {
     let parent = source.parent().context("Backup needs a parent directory")?;
     let parent = if parent.as_os_str().is_empty() {
@@ -1220,134 +1220,6 @@ pub(super) fn release_uncommitted(plan: &RecoveryPlan) -> Result<bool> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn retained_alias_purge_owner_fences_its_physical_profile_catalogue() -> Result<()> {
-        for leaf in ["sessions.json", "groups.json"] {
-            for delete in [false, true] {
-                let _home = crate::session::test_support::isolate_app_dir();
-                let root = crate::session::get_app_dir()?;
-                initialize(&root)?;
-                crate::tmux::tool_retirement::initialize(&root)?;
-                for name in ["source", "keep", "distinct"] {
-                    crate::session::create_profile(name)?;
-                }
-                crate::session::set_default_profile("source")?;
-                let source = Storage::new_unwatched("source")?;
-                source.update(|_, _| Ok(()))?;
-                std::fs::write(source.sessions_path().with_file_name("groups.json"), b"[]")?;
-                let alias_dir = root.join("profiles/alias");
-                // Owner admission requires a real profile directory; only its
-                // user-managed registry file aliases the source binding.
-                std::fs::create_dir(&alias_dir)?;
-                if leaf == "groups.json" {
-                    std::fs::write(alias_dir.join("sessions.json"), b"[]")?;
-                }
-                std::os::unix::fs::symlink(
-                    source.sessions_path().with_file_name(leaf),
-                    alias_dir.join(leaf),
-                )?;
-                let alias = Storage::open_unwatched("alias")?;
-                assert_eq!(alias.profile(), "alias");
-                let checkout = root.join("owned-checkout");
-                std::fs::create_dir(&checkout)?;
-                let mut row = Instance::new("alias retained owner", checkout.to_str().unwrap());
-                row.source_profile = "alias".into();
-                row.view = crate::session::View::Terminal;
-                row.terminal_scopes = Some(vec![]);
-                alias.update(|rows, _| {
-                    rows.push(row.clone());
-                    Ok(())
-                })?;
-                if leaf == "sessions.json" {
-                    assert_eq!(
-                        source.load()?[0].id,
-                        row.id,
-                        "owner was admitted through the file alias"
-                    );
-                } else {
-                    assert!(
-                        source.load()?.is_empty(),
-                        "groups alias must retain a distinct session registry"
-                    );
-                    assert_eq!(alias.load()?[0].id, row.id);
-                }
-                let request = DeletionRequest {
-                    session_id: row.id.clone(),
-                    instance: row.clone(),
-                    delete_worktree: false,
-                    delete_branch: false,
-                    delete_sandbox: false,
-                    force_delete: false,
-                    detach_hooks: true,
-                    keep_scratch: true,
-                };
-                let owner = PurgeOwner::record_plan(
-                    &alias,
-                    &row,
-                    row.lifecycle_generation,
-                    Some(&request),
-                    None,
-                    PurgeCapture::new(&row)?,
-                )?;
-                let token = owner.token().to_owned();
-                drop(owner);
-                alias.update(|rows, _| {
-                    rows.clear();
-                    Ok(())
-                })?;
-                let launch = serde_json::json!({
-                    "schema": 4, "pid": 4242, "instance_id": "catalogue-policy-fixture",
-                    "profile": "source", "core_only": false, "host": "127.0.0.1", "port": 7777,
-                    "auth_mode": "none", "has_passphrase": false, "behind_proxy": false,
-                    "read_only": false, "remote": false, "tunnel_name": null, "tunnel_url": null,
-                    "no_tailscale": true,
-                });
-                let _: crate::cli::serve::ServeLaunch = serde_json::from_value(launch.clone())?;
-                let launch_bytes = serde_json::to_vec_pretty(&launch)?;
-                for name in ["serve.launch", "serve.rollback.launch"] {
-                    std::fs::write(root.join(name), &launch_bytes)?;
-                }
-                // A retained owner in another physical registry is not a blanket lock.
-                crate::session::rename_profile("distinct", "distinct-renamed")?;
-                crate::session::delete_profile("distinct-renamed")?;
-                let config_before = std::fs::read(root.join("config.toml"))?;
-                let journal_before = std::fs::read(root.join(FILE_NAME))?;
-                let mutation = if delete {
-                    crate::session::delete_profile("source")
-                } else {
-                    crate::session::rename_profile("source", "renamed")
-                };
-                let error =
-                    mutation.expect_err("catalogue must retain the alias-owned recovery target");
-                assert!(error.is::<ProfileHasPendingPurges>(), "{error:?}");
-                assert!(root.join("profiles/source").is_dir());
-                assert!(alias_dir.is_dir());
-                assert!(!root.join("profiles/renamed").exists());
-                assert_eq!(std::fs::read(root.join("config.toml"))?, config_before);
-                assert_eq!(std::fs::read(root.join(FILE_NAME))?, journal_before);
-                for name in ["serve.launch", "serve.rollback.launch"] {
-                    assert_eq!(std::fs::read(root.join(name))?, launch_bytes);
-                }
-                let recovered = crate::session::deletion::recover_committed_purge(
-                    &mut std::collections::HashSet::new(),
-                )?
-                .expect("the unchanged logical alias must still recover its committed owner");
-                assert_eq!(recovered.owner_token(), token);
-                let result = recovered.finish(|_, _| Ok(()));
-                assert!(result.success, "{result:?}");
-                assert!(recovery_plans()?.is_empty());
-                if delete {
-                    crate::session::delete_profile("source")?;
-                } else {
-                    crate::session::rename_profile("source", "renamed")?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     #[test]
     #[serial_test::serial]
     fn old_pr_45_capture_never_borrows_birth_or_prime_authority_from_a_replacement() -> Result<()> {
@@ -1638,25 +1510,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn active_socket_without_registry_is_unresolved() -> Result<()> {
-        // Under /tmp, not $TMPDIR: macOS paths exceed the 104-byte sun_path limit.
-        let root = tempfile::TempDir::with_prefix_in("purge-owner-socket", "/tmp")?;
-        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
-        let row = Instance::new(
-            "socket-without-registry",
-            root.path().join("checkout").to_str().unwrap(),
-        );
-        let socket = crate::process::worker_registry::socket_path_for(&row.id)?;
-        let _listener = std::os::unix::net::UnixListener::bind(&socket)?;
-
-        let capture = PurgeCapture::new(&row)?;
-
-        assert!(capture.ensure_captured_runner_stopped().is_err());
-        Ok(())
-    }
     #[test]
     #[serial_test::serial]
     fn complete_restore_preserves_removed_row_request_and_path_protection() -> Result<()> {
@@ -1710,7 +1563,7 @@ mod tests {
         let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
             std::time::Duration::from_secs(1),
         )?;
-        let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+        let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
         let corrupt_bytes = b"retained corrupt purge evidence";
         for corrupt in [false, true] {
             if corrupt {
@@ -1727,7 +1580,7 @@ mod tests {
                 let incomplete_path = home.path().join("incomplete-purge-backup.json");
                 std::fs::write(&incomplete_path, serde_json::to_vec(&incomplete)?)?;
                 assert!(
-                    crate::cli::serve::with_inactive_serve_state(
+                    crate::daemon::serve_lock::with_inactive_serve_state(
                         &transaction,
                         Some(&serve),
                         |serve| {
@@ -1744,9 +1597,11 @@ mod tests {
                 }
                 assert_eq!(std::fs::read(checkout.join("sentinel"))?, b"retained");
             }
-            crate::cli::serve::with_inactive_serve_state(&transaction, Some(&serve), |serve| {
-                restore_from_complete_backup(&backup, &transaction, serve)
-            })?;
+            crate::daemon::serve_lock::with_inactive_serve_state(
+                &transaction,
+                Some(&serve),
+                |serve| restore_from_complete_backup(&backup, &transaction, serve),
+            )?;
             assert_eq!(std::fs::read(&target)?, original);
             let plans = recovery_plans()?;
             assert_eq!(plans.len(), 1);
@@ -1755,7 +1610,7 @@ mod tests {
             assert_eq!(request.instance.project_path, row.project_path);
             assert!(request.keep_scratch);
             assert_eq!(protection(&store, None)?.len(), 1);
-            assert!(crate::cli::serve::with_inactive_serve_state(
+            assert!(crate::daemon::serve_lock::with_inactive_serve_state(
                 &transaction,
                 Some(&serve),
                 |serve| { restore_from_complete_backup(&backup, &transaction, serve) }

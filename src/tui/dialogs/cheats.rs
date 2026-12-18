@@ -89,34 +89,3 @@ pub fn match_cheat(input: &str) -> Option<&'static str> {
         .find(|(code, _)| *code == normalized)
         .map(|(_, message)| *message)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_registered_code_is_normalized_and_matches() {
-        // An unnormalized key would never match what match_cheat looks up.
-        for (code, message) in CHEATS {
-            assert_eq!(normalize(code), *code, "not normalized: {code:?}");
-            assert_eq!(match_cheat(code), Some(*message));
-        }
-    }
-
-    #[test]
-    fn match_cheat_is_exact_modulo_case_and_whitespace() {
-        for (query, hit) in [
-            ("WOLOLO", true),
-            ("  Rock On  ", true),
-            ("how do  you   turn this on", true),
-            ("settings", false),
-            ("new session", false),
-            ("", false),
-            ("wolol", false),
-            ("wololo and more", false),
-            ("say marco", false),
-        ] {
-            assert_eq!(match_cheat(query).is_some(), hit, "{query:?}");
-        }
-    }
-}

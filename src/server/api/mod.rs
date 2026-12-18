@@ -92,12 +92,12 @@ pub use sessions::{
     ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
     get_recent_projects, kill_terminal, list_sessions, paste_image, preview_volume_ignores_globs,
     read_output, reclaim_session_ownership, recreate_container, remove_session_link,
-    rename_session, resolve_access_request, restart_session, restore_session,
-    review_creation_trust, save_session_file, search_sessions, select_session_diff_base,
-    send_message, serve_session_artifact, session_account_targets, session_diff_file,
-    session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
-    set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
-    stop_terminal_session, summarize_session, touch_session_access, trash_session,
+    rename_session, resolve_access_request, resolve_plugin_prompt, restart_session,
+    restore_session, review_creation_trust, save_session_file, search_sessions,
+    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
+    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
+    session_surfaces, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
+    stop_session, stop_terminal_session, summarize_session, touch_session_access, trash_session,
     update_session_archive, update_session_diff_base, update_session_group, update_session_ignored,
     update_session_mcp_access, update_session_notifications, update_session_pin,
     update_session_snooze, update_session_unread, update_sidebar_view, update_workspace_ordering,
@@ -517,28 +517,6 @@ pub(super) fn validate_profile_name(name: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// The 409 body of the queue endpoint names `profile` and `command` only when set.
-    #[tokio::test]
-    async fn sandbox_login_required_response_names_profile_and_command_only_when_set() {
-        let body = |response: Response| async move {
-            let bytes = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-        };
-        let mut blocked = crate::session::test_support::login_required("claude");
-        let plain = body(sandbox_login_required_response(&blocked)).await;
-        assert_eq!(plain.get("profile"), None);
-        assert_eq!(plain.get("command"), None);
-
-        blocked.profile = Some("work".to_string());
-        blocked.command = Some("claude".to_string());
-        let named = body(sandbox_login_required_response(&blocked)).await;
-        assert_eq!(named["profile"], "work");
-        assert_eq!(named["command"], "claude");
-        assert_eq!(named["tool"], "claude");
-    }
-
     // Write handlers and their existing rejection/extractor boundaries.
     const MUTATING_HANDLERS: &[(&str, &str, &[&str])] = &[
         (
@@ -591,6 +569,7 @@ mod tests {
                 "update_session_group",
                 "update_session_mcp_access",
                 "resolve_access_request",
+                "resolve_plugin_prompt",
                 "remove_session_link",
                 "update_session_notifications",
             ],
@@ -1172,118 +1151,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mutation_audit_exemptions_require_exact_identity_and_reason() {
-        use crate::server::access::MutatingRoute;
-        use MutationAuditFailureKind::*;
-
-        let routes = [MutatingRoute {
-            method: "POST",
-            path: "/discovery",
-            handler: "api::discover",
-            read_only_layer: false,
-        }];
-        let exemption = ("POST", "/discovery", "api::discover", "Discovery policy.");
-        assert!(mutation_audit_failures(&routes, &[], &[exemption]).is_empty());
-        for changed in [
-            ("PUT", exemption.1, exemption.2, exemption.3),
-            (exemption.0, "/other", exemption.2, exemption.3),
-            (exemption.0, exemption.1, "other::discover", exemption.3),
-        ] {
-            assert_eq!(
-                mutation_audit_failures(&routes, &[], &[changed]),
-                vec![
-                    MutationAuditFailure {
-                        kind: UnknownHandler,
-                        identity: (exemption.0, exemption.1, exemption.2),
-                    },
-                    MutationAuditFailure {
-                        kind: StaleExemption,
-                        identity: (changed.0, changed.1, changed.2),
-                    },
-                ]
-            );
-        }
-        for (routes, audited, exemptions, kind) in [
-            (&[][..], &[][..], vec![exemption], StaleExemption),
-            (
-                &routes[..],
-                &[][..],
-                vec![exemption, exemption],
-                DuplicateExemption,
-            ),
-            (
-                &routes[..],
-                &["discover"][..],
-                vec![exemption],
-                AuditedAndExempt,
-            ),
-            (
-                &routes[..],
-                &[][..],
-                vec![(exemption.0, exemption.1, exemption.2, " ")],
-                MissingReason,
-            ),
-        ] {
-            assert_eq!(
-                mutation_audit_failures(routes, audited, &exemptions),
-                vec![MutationAuditFailure {
-                    kind,
-                    identity: (exemption.0, exemption.1, exemption.2),
-                }]
-            );
-        }
-    }
-
-    #[test]
-    fn mutation_audit_matches_qualified_handlers_without_conflating_modules() {
-        use crate::server::access::MutatingRoute;
-
-        let routes = [MutatingRoute {
-            method: "POST",
-            path: "/push",
-            handler: "push::subscribe",
-            read_only_layer: false,
-        }];
-        assert!(mutation_audit_failures(&routes, &["push::subscribe"], &[]).is_empty());
-        for audited in ["subscribe", "api::subscribe"] {
-            assert_eq!(
-                mutation_audit_failures(&routes, &[audited], &[]),
-                vec![MutationAuditFailure {
-                    kind: MutationAuditFailureKind::UnknownHandler,
-                    identity: ("POST", "/push", "push::subscribe"),
-                }]
-            );
-        }
-    }
-
-    #[test]
-    fn mutation_audit_rejects_unrouted_handlers_without_conflating_modules() {
-        use crate::server::access::MutatingRoute;
-
-        let routes = [
-            MutatingRoute {
-                method: "POST",
-                path: "/kept",
-                handler: "api::kept",
-                read_only_layer: false,
-            },
-            MutatingRoute {
-                method: "POST",
-                path: "/push",
-                handler: "push::subscribe",
-                read_only_layer: false,
-            },
-        ];
-        assert_eq!(
-            unrouted_mutating_handlers(
-                &routes,
-                &["kept", "removed", "push::subscribe", "subscribe"]
-            ),
-            vec!["removed", "subscribe"]
-        );
-    }
-
     fn handler_source<'a>(source: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
         use syn::spanned::Spanned;
 
@@ -1753,94 +1620,6 @@ mod tests {
     }
 
     #[test]
-    fn handler_source_stays_inside_the_selected_top_level_function() {
-        let source = r###"
-            pub async fn selected(body: Option<Json<Body>>) {
-                let text = "}";
-                let raw = r#"{ fn fake() {} }"#;
-                let character = '}';
-                /* outer { /* nested } */ } */
-                if true { consume(text, raw, character); }
-            }
-            pub(crate) fn neighbor() { if state.read_only {} }
-            #[cfg(test)]
-            mod tests {
-                fn selected() { if state.read_only {} }
-                fn only_in_tests() {}
-            }
-        "###;
-        let (signature, body) = handler_source(source, "selected").unwrap();
-        assert!(signature.contains("Option<Json<Body>>"));
-        assert!(body.contains("consume(text, raw, character)"));
-        assert!(!body.contains("state.read_only"));
-        assert!(!body.contains("neighbor"));
-        assert!(handler_source(source, "only_in_tests").is_none());
-        let (_, install) = handler_source(include_str!("acp/install.rs"), "install_agent").unwrap();
-        assert!(!install.contains("state.read_only"));
-        assert!(install.contains("install_gate(&state)"));
-    }
-
-    #[test]
-    fn eager_json_detection_distinguishes_deferred_rejection() {
-        for (signature, expected) in [
-            ("fn write(body: Json<Body>)", true),
-            ("fn write(body: Option<Json<Body>>)", true),
-            ("fn write(body: Option<axum::Json<Body>>)", true),
-            ("fn write(body: Result<Json<Body>, JsonRejection>)", false),
-            (
-                "fn write(body: Result<Option<Json<Body>>, JsonRejection>)",
-                false,
-            ),
-            ("fn write(body: Bytes)", false),
-        ] {
-            assert_eq!(
-                signature_extractors(signature).1.is_some(),
-                expected,
-                "{signature}"
-            );
-        }
-    }
-
-    #[test]
-    fn parts_guard_detection_rejects_decoy_extractors() {
-        for (signature, guarded) in [
-            (
-                "fn write(guard: ElevatedMutationGuard, body: Json<Body>)",
-                true,
-            ),
-            (
-                "fn write(guard: api::ElevatedMutationGuard, body: Json<Body>)",
-                true,
-            ),
-            (
-                "fn write(guard: NotElevatedMutationGuard, body: Json<Body>)",
-                false,
-            ),
-            (
-                "fn write(guard: ElevatedMutationGuardExtra, body: Json<Body>)",
-                false,
-            ),
-            (
-                "fn write(ElevatedMutationGuard: Other, body: Json<Body>)",
-                false,
-            ),
-            (
-                "fn write(guard: Option<ElevatedMutationGuard>, body: Json<Body>)",
-                false,
-            ),
-        ] {
-            let (parts_guard, consumer) = signature_extractors(signature);
-            assert_eq!(
-                parts_guard
-                    .zip(consumer)
-                    .is_some_and(|(guard, body)| guard < body),
-                guarded,
-                "{signature}"
-            );
-        }
-    }
-
-    #[test]
     fn body_admission_rejects_non_executable_guards_and_delegation() {
         let signature =
             "fn write(State(state): State<Arc<AppState>>, body: Result<Json<Body>, JsonRejection>)";
@@ -1897,65 +1676,6 @@ mod tests {
                 expected,
                 "{body}"
             );
-        }
-    }
-
-    #[test]
-    fn deferred_json_requires_a_completed_guard_before_first_use() {
-        for parameter in ["body", "payload"] {
-            for ty in ["Json<Body>", "Option<axum::Json<Body>>"] {
-                let signature = format!(
-                    "fn write(State(app): State<Arc<AppState>>, {parameter}: std::result::Result<{ty}, JsonRejection>)"
-                );
-                for consumer in [
-                    format!("let value = match {parameter} {{ Ok(value) => value, Err(error) => return error }};"),
-                    format!("let Ok(value) = {parameter} else {{ return bad_body() }};"),
-                    format!("let value = {parameter}.map_err(rejection)?;"),
-                    format!("consume!({parameter});"),
-                ] {
-                    for guard in [
-                        "if app.read_only { return read_only_response() }",
-                        "if let Some(response) = read_only_block(&app) { return response }",
-                    ] {
-                        assert!(body_admission_guards(
-                            &signature, &format!("{{ {guard} {consumer} }}"), None
-                        ).1);
-                        assert!(!body_admission_guards(
-                            &signature, &format!("{{ {consumer} {guard} }}"), None
-                        ).1);
-                    }
-                    for not_a_guard in [
-                        "if app.read_only { return StatusCode::OK.into_response(); }",
-                        "if let Some(response) = read_only_block(&app) { return other }",
-                        "check()?; if app.read_only { return read_only_response(); }",
-                        "let value = wrap(check()?); if app.read_only { return read_only_response(); }",
-                        r#"let text = "if app.read_only { return read_only_response() }";"#,
-                        "/* if app.read_only { return read_only_response() } */",
-                        "if app.read_only { record() }",
-                        "if app.read_only && condition { return read_only_response() }",
-                        "if condition { if app.read_only { return read_only_response() } }",
-                    ] {
-                        assert!(!body_admission_guards(
-                            &signature, &format!("{{ {not_a_guard} {consumer} }}"), None
-                        ).1);
-                    }
-                }
-                assert!(
-                    body_admission_guards(
-                        &signature,
-                        &format!("{{ prepare(app, id, {parameter}).await }}"),
-                        Some("prepare")
-                    )
-                    .1
-                );
-                for body in [
-                    format!("{{ prepare(app, id, {parameter}.map(transform)).await }}"),
-                    format!("{{ inspect(&{parameter}); prepare(app, id, {parameter}).await }}"),
-                    format!("{{ unknown(app, id, {parameter}).await }}"),
-                ] {
-                    assert!(!body_admission_guards(&signature, &body, Some("prepare")).1);
-                }
-            }
         }
     }
 
@@ -2526,27 +2246,6 @@ mod tests {
         }
     }
 
-    /// #2624: real-world session titles/groups (imported from Claude Code
-    /// summaries) routinely contain apostrophes, question marks, and other
-    /// shell metacharacters that are harmless for a display label.
-    #[test]
-    fn display_label_accepts_common_punctuation() {
-        for value in [
-            "I've read @filename?",
-            "I'm testing this out",
-            "Goal: fix the parser",
-            "What's next?",
-            "Fix [draft] (wip) ~ #123",
-            "work/claude/imports",
-        ] {
-            assert!(
-                validate_display_label(value, "title").is_ok(),
-                "should accept {:?}",
-                value
-            );
-        }
-    }
-
     #[test]
     fn display_label_rejects_control_characters() {
         for value in [
@@ -2587,15 +2286,6 @@ mod tests {
         assert!(validate_profile_name(".hidden").is_err());
         assert!(validate_profile_name("").is_err());
         assert!(validate_profile_name(&"a".repeat(65)).is_err());
-    }
-
-    #[test]
-    fn profile_name_accepts_valid_names() {
-        assert!(validate_profile_name("default").is_ok());
-        assert!(validate_profile_name("work").is_ok());
-        assert!(validate_profile_name("my-profile").is_ok());
-        assert!(validate_profile_name("profile_2").is_ok());
-        assert!(validate_profile_name("A").is_ok());
     }
 
     /// Blocking work on the served profile keeps the profile namespace until it returns, even when

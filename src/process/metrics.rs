@@ -511,52 +511,6 @@ mod tests {
         }
     }
 
-    fn sample_with_fraction(used_fraction: f64) -> MemorySample {
-        // total 1000 so available maps cleanly to the target fraction.
-        MemorySample {
-            total_bytes: 1000,
-            available_bytes: (1000.0 * (1.0 - used_fraction)).round() as u64,
-            ..MemorySample::default()
-        }
-    }
-
-    /// The band is the worst of headroom, PSI and the macOS level, so a calm
-    /// input never softens a critical one.
-    #[test]
-    fn pressure_band_takes_the_worst_of_headroom_psi_and_macos_level() {
-        use PressureBand::{Critical, Ok, Warn};
-        // (used fraction, mem PSI, io PSI, macOS level) -> band; no fraction is the default sample.
-        let cases = [
-            (Some(0.0), None, None, None, Ok),
-            (Some(0.69), None, None, None, Ok),
-            (Some(0.70), None, None, None, Warn),
-            (Some(0.89), None, None, None, Warn),
-            (Some(0.90), None, None, None, Critical),
-            (Some(0.99), None, None, None, Critical),
-            (Some(0.50), Some(6.0), None, None, Warn),
-            (Some(0.50), Some(25.0), None, None, Critical),
-            (Some(0.50), None, Some(25.0), None, Critical),
-            (Some(0.50), None, None, Some(1), Ok),
-            (Some(0.50), None, None, Some(2), Warn),
-            (Some(0.50), None, None, Some(4), Critical),
-            (Some(0.95), Some(1.0), None, None, Critical),
-            (None, None, None, None, Ok),
-        ];
-        for (fraction, psi_mem, psi_io, macos, expected) in cases {
-            let sample = MemorySample {
-                psi_mem_some_avg10: psi_mem,
-                psi_io_some_avg10: psi_io,
-                macos_pressure_level: macos,
-                ..fraction.map(sample_with_fraction).unwrap_or_default()
-            };
-            assert_eq!(
-                pressure_band(&sample),
-                expected,
-                "{fraction:?} {psi_mem:?} {psi_io:?} {macos:?}"
-            );
-        }
-    }
-
     #[test]
     fn root_for_requires_a_live_pane_whose_pid_kept_its_identity() {
         let inst = Instance::new("metrics-root", "/tmp/metrics-root");

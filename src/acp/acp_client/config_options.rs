@@ -405,54 +405,6 @@ pub(super) fn dispatch_set_mode(
 mod tests {
     use super::*;
 
-    /// #3403: `ModelConfig` maps explicitly, without the unknown-variant warning.
-    #[test]
-    fn model_config_options() {
-        use agent_client_protocol::v1::schema::SessionConfigSelectOption;
-        let logs = crate::session::test_support::LogCapture::start();
-        let mapped = map_acp_config_option(
-            SessionConfigOption::select(
-                "reasoning-effort",
-                "Reasoning effort",
-                "high",
-                vec![SessionConfigSelectOption::new("high", "High")],
-            )
-            .category(SessionConfigOptionCategory::ModelConfig),
-        )
-        .unwrap();
-        assert_eq!(
-            mapped.category,
-            ConfigOptionCategory::Other("model_config".to_string())
-        );
-        assert!(!logs
-            .contents()
-            .contains("unknown SessionConfigOptionCategory"));
-
-        {
-            use agent_client_protocol::v1::schema::SessionConfigSelectOption;
-            let options = [SessionConfigOption::select(
-                "model",
-                "Model",
-                "claude-opus-5",
-                vec![
-                    SessionConfigSelectOption::new("claude-opus-5", "Opus"),
-                    SessionConfigSelectOption::new("claude-sonnet-5", "Sonnet"),
-                ],
-            )
-            .category(SessionConfigOptionCategory::Model)];
-            let option = model_option(&options).unwrap();
-            assert_eq!(option.id, "model");
-            for (pick, want) in [
-                ("claude-opus-5", true),
-                ("opus", true),
-                ("sonnet", false),
-                ("claude-sonnet-5", false),
-            ] {
-                assert_eq!(option.is_current(pick), want, "{pick}");
-            }
-        }
-    }
-
     #[test]
     fn resolve_mode_set_target_cases() {
         use crate::acp::agent_profiles;

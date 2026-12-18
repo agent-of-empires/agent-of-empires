@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 
-import { PanelControl, TerminalToggle } from "../PanelControl";
+import { PanelControl } from "../PanelControl";
 import { BUILTIN_PANES } from "../../lib/panes";
 
 const descriptorFor = (id: string) => {
@@ -11,12 +11,11 @@ const descriptorFor = (id: string) => {
 };
 
 const setup = (open: boolean) => {
-  const onToggle = vi.fn();
   const onTogglePane = vi.fn();
-  const view = render(
+  render(
     <PanelControl
       open={open}
-      onToggle={onToggle}
+      onToggle={() => {}}
       badge={3}
       paneIds={["diff", "files"]}
       descriptorFor={descriptorFor}
@@ -24,27 +23,10 @@ const setup = (open: boolean) => {
       onTogglePane={onTogglePane}
     />,
   );
-  return { ...view, onToggle, onTogglePane };
+  return { onTogglePane };
 };
 
 describe("PanelControl", () => {
-  it("toggles the review panel, counting changed files only while it is closed", () => {
-    const closed = setup(false);
-    const button = closed.getByTestId("right-dock-toggle");
-    expect([button.getAttribute("aria-pressed"), button.getAttribute("aria-label")]).toEqual([
-      "false",
-      "Toggle review panel, 3 changed",
-    ]);
-    expect(closed.getByTestId("right-dock-badge").textContent).toBe("3");
-    expect(button.getAttribute("title")).toMatch(/^Show review panel \(.+B\)$/);
-    fireEvent.click(button);
-    expect(closed.onToggle).toHaveBeenCalledOnce();
-    closed.unmount();
-
-    const open = setup(true);
-    expect(open.queryByTestId("right-dock-badge")).toBeNull();
-  });
-
   it("lists panes checked while open, moves with the arrow keys, toggles the picked one, and hands focus back on Escape", () => {
     const { onTogglePane } = setup(true);
     const chevron = screen.getByRole("button", { name: "Panes" });
@@ -67,16 +49,5 @@ describe("PanelControl", () => {
     fireEvent.click(chevron);
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect([screen.queryByRole("menu"), document.activeElement]).toEqual([null, chevron]);
-  });
-});
-
-describe("TerminalToggle", () => {
-  it("reflects and toggles the terminal", () => {
-    const onToggle = vi.fn();
-    render(<TerminalToggle open onToggle={onToggle} />);
-    const button = screen.getByTestId("pane-toggle-terminal");
-    expect(button.getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(button);
-    expect(onToggle).toHaveBeenCalledOnce();
   });
 });

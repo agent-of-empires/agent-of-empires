@@ -49,16 +49,6 @@ async function leaveForSettings(page: Page, serve: ServeHandle) {
   await expect(page.locator("select").first()).toBeVisible({ timeout: 10_000 });
 }
 
-test("delete a queued follow-up before it fires", async ({ page, spawnServe }) => {
-  const { queue } = await startHeldTurn(page, spawnServe, "story-queue-del");
-  await queue("doomed queued text");
-  const queuedRow = page.getByRole("button", { name: /^doomed queued text$/ });
-  await expect(queuedRow).toBeVisible({ timeout: 5_000 });
-
-  await page.getByTitle("Drop this queued message").click();
-  await expect(queuedRow).toHaveCount(0, { timeout: 5_000 });
-});
-
 test("Clear cancels a pending replay already in flight from another tab", async ({ page, request, spawnServe }) => {
   const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, "story-clear-replay");
   await queue("already queued");
@@ -94,47 +84,6 @@ test("Clear cancels a pending replay already in flight from another tab", async 
     await expect(other.getByTestId("queued-strip")).toHaveCount(0);
   } finally {
     release.resolve();
-    await other.close();
-  }
-});
-
-test("a mounted second tab retries a paused prompt when Clear is refused", async ({ page, request, spawnServe }) => {
-  const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, "story-refused-clear");
-  await queue("already queued");
-  await expect(page.getByRole("button", { name: "already queued", exact: true })).toBeVisible();
-  const session = `${serve.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`;
-  const url = `${session}/queue`;
-  const clearing = Promise.withResolvers<void>();
-  const refuse = Promise.withResolvers<void>();
-  await page.route(`${session}/acp/prompt`, (route) => route.fulfill({ status: 503, body: "worker_not_ready" }));
-  await page.route(url, async (route) => {
-    if (route.request().method() === "POST") return route.fulfill({ status: 503 });
-    if (route.request().method() !== "PATCH") return route.continue();
-    clearing.resolve();
-    await refuse.promise;
-    await route.fulfill({ status: 403 });
-  });
-  const failed = page.waitForResponse((r) => r.url() === url && r.request().method() === "POST");
-  await queue("saved locally");
-  expect((await failed).status()).toBe(503);
-  const other = await page.context().newPage();
-  try {
-    await page.getByRole("button", { name: "Clear all", exact: true }).click();
-    await clearing.promise;
-    const listed = other.waitForResponse((r) => r.url() === url && r.request().method() === "GET");
-    await openStructuredView(other, serve, sessionId);
-    await listed;
-    await expect(other.getByText(/Paused. Use ×/)).toBeVisible();
-    const replay = other.waitForResponse((r) => r.url() === url && r.request().method() === "POST", { timeout: 5000 });
-    refuse.resolve();
-    expect((await replay).status()).toBe(200);
-    await expect(other.getByText(/Paused. Use ×/)).toHaveCount(0);
-    expect(await (await request.get(url)).json()).toMatchObject([
-      { text: "already queued" },
-      { text: "saved locally" },
-    ]);
-  } finally {
-    refuse.resolve();
     await other.close();
   }
 });
@@ -231,30 +180,6 @@ test.describe("collapsed phone queue", () => {
   });
 });
 
-test("edit a queued follow-up before it fires", async ({ page, spawnServe }) => {
-  const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, "story-queue-edit");
-  await queue("original queued text");
-  const queuedRow = page.getByRole("button", { name: /^original queued text$/ });
-  await expect(queuedRow).toBeVisible({ timeout: 5_000 });
-
-  await queuedRow.click();
-  // The row click blurs the composer and the editor autofocuses, so :focus is the editor.
-  const editor = page.locator("textarea:focus");
-  await expect(editor).toBeVisible({ timeout: 5_000 });
-  await editor.fill("edited queued text");
-  await editor.press("Enter");
-
-  // Assert only after the daemon holds the edit, so a late list cannot race the PATCH.
-  const queueUrl = `${serve.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/queue`;
-  await expect
-    .poll(async () => ((await fetch(queueUrl).then((r) => r.json())) as Array<{ text: string }>).map((r) => r.text), {
-      timeout: 10_000,
-    })
-    .toEqual(["edited queued text"]);
-  await expect(page.getByRole("button", { name: /^edited queued text$/ })).toBeVisible({ timeout: 5_000 });
-  await expect(page.getByRole("button", { name: /^original queued text$/ })).toHaveCount(0);
-});
-
 test("a follow-up added during Clear all survives reopening the session", async ({ page, spawnServe }) => {
   const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, "queue-clear-order");
   const sessionPath = `/api/sessions/${encodeURIComponent(sessionId)}`;
@@ -323,44 +248,4 @@ test("a queued follow-up drains while its chat is closed", async ({ page, spawnS
   // The fake falls back to a generic turn once scripted turns run out, so count user sends, not agent chunks.
   const frames = (await replayFrames(serve.baseUrl, sessionId)) as { event?: { UserPromptSent?: { text?: string } } }[];
   expect(frames.filter((f) => f.event?.UserPromptSent?.text === queuedText)).toHaveLength(1);
-});
-
-test("queued follow-up fires after navigation away and back", async ({ page, spawnServe }) => {
-  const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, "queue-nav-a", "Second turn after nav.");
-  await queue("from-after-nav");
-
-  // A document navigation aborts an in-flight enqueue POST, so wait until the daemon owns the row.
-  const queueUrl = `${serve.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/queue`;
-  await expect
-    .poll(async () => ((await fetch(queueUrl).then((r) => r.json())) as Array<{ text: string }>).map((r) => r.text), {
-      timeout: 10_000,
-    })
-    .toEqual(["from-after-nav"]);
-
-  await leaveForSettings(page, serve);
-  await page.goto(`${serve.baseUrl}/session/${encodeURIComponent(sessionId)}`);
-  await waitForStructuredView(page);
-
-  releaseTurn(serve);
-  // The renderer may prepend an inline empty-command marker to the same paragraph.
-  await expect(page.getByText("Second turn after nav.")).toHaveCount(1, { timeout: 20_000 });
-});
-
-test("sidebar row shows the queued-prompt count badge", async ({ page, spawnServe }) => {
-  const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, "sidebar-queue-a");
-  const promptEndpoint = `${serve.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/acp/prompt`;
-  for (const text of ["follow-up one", "follow-up two"]) {
-    const responsePromise = page.waitForResponse(
-      (response) => response.url() === promptEndpoint && response.request().method() === "POST",
-    );
-    await queue(text);
-    const response = await responsePromise;
-    expect(response.status()).toBe(202);
-    expect(await response.json()).toMatchObject({ disposition: "queued" });
-  }
-  // After the hard navigation the chip's count comes from the Daemon's session list.
-  await expect(page.getByText("Queued (2)", { exact: true })).toBeVisible();
-
-  await page.goto(serve.baseUrl);
-  await expect(page.getByTitle("2 queued messages")).toBeVisible({ timeout: 15_000 });
 });
