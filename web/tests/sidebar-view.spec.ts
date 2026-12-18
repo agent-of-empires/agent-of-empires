@@ -6,6 +6,7 @@ import { test, expect } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { installSidebarMocks, workspaceId, type MockSessionInput } from "./helpers/sidebarMocks";
 import { dragRow, readVisibleSessionTitles } from "./helpers/sidebar";
+import { sessionResponse } from "./helpers/sessions";
 
 const TOGGLE = "[data-testid='sidebar-view-toggle']";
 const WRAPPERS = "[aria-roledescription='Press and hold to reorder']";
@@ -112,6 +113,58 @@ test.describe("shared sidebar view (#5896)", () => {
     await expect
       .poll(() => readVisibleSessionTitles(page), { timeout: 8_000 })
       .toEqual(["zulu", "yankee", "alpha", "mike"]);
+  });
+
+  test("an Idle push ranks by the Daemon's stamp, so rows hold still through a delayed list read", async ({ page }) => {
+    const IDLE_AT = "2026-01-01T12:00:00Z";
+    // The browser clock runs behind the Daemon's, whose stamp of B's access is after the browser's now.
+    await page.clock.setFixedTime("2026-01-01T11:58:00Z");
+    let stream: import("@playwright/test").WebSocketRoute | undefined;
+    await page.routeWebSocket(/\/api\/sessions\/status\/ws$/, (ws) => void (stream = ws));
+    const handle = await installSidebarMocks(page, {
+      sessions: [],
+      view: { group_by: "project", sort: "last_activity" },
+    });
+    const held: (() => void)[] = [];
+    let holding = false;
+    const row = (id: string, accessed: string, status: string) =>
+      sessionResponse({
+        id,
+        title: id,
+        project_path: `/tmp/${id}`,
+        branch: "main",
+        last_accessed_at: accessed,
+        status,
+      });
+    await page.route(/\/api\/sessions(\?.*)?$/, async (r) => {
+      if (holding) await new Promise<void>((go) => held.push(go));
+      const sessions = [row("A", "2026-01-01T11:59:00Z", "Running"), row("B", "2026-01-01T11:59:30Z", "Idle")];
+      const headers = { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" };
+      await r.fulfill({ headers, json: { sessions, workspace_ordering: [], sidebar_view: handle.view } });
+    });
+    await page.goto("/");
+    await expect.poll(() => readVisibleSessionTitles(page)).toEqual(["A", "B"]);
+    const glyph = page.getByTestId("sidebar-session-row").first().getByTestId("sidebar-status-glyph");
+    const running = await glyph.innerHTML();
+    // A list read is on its way, and stays there until after the push.
+    holding = true;
+    await expect.poll(() => held.length, { timeout: 8_000 }).toBeGreaterThan(0);
+    const frame = {
+      kind: "status",
+      id: "A",
+      status: "Idle",
+      last_idle_at: IDLE_AT,
+      epoch: "mock-runtime",
+      revision: "2",
+    };
+    stream!.send(JSON.stringify(frame));
+    await expect.poll(() => glyph.innerHTML()).not.toBe(running);
+    expect(await readVisibleSessionTitles(page)).toEqual(["A", "B"]);
+    holding = false;
+    const late = page.waitForResponse(/\/api\/sessions(\?.*)?$/);
+    held.splice(0).forEach((go) => go());
+    await late;
+    expect(await readVisibleSessionTitles(page)).toEqual(["A", "B"]);
   });
 
   test("another Client's pick shows up on the next poll, without a reload", async ({ page }) => {
