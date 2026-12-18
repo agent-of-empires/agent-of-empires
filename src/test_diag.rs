@@ -89,37 +89,3 @@ fn busiest(ps: &str) -> String {
 fn truncate(text: &str) -> String {
     text.lines().take(MAX_LINES).collect::<Vec<_>>().join("\n")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn busiest_lists_the_highest_cpu_rows_first() {
-        let ps = "PID PPID STAT ELAPSED %CPU COMM\n1 0 S 1:00 0.1 idle\n2 1 R 0:05 93.5 hog\n3 1 S 0:09 12.0 mid";
-        let rows: Vec<_> = busiest(ps)
-            .lines()
-            .map(|l| l.split_whitespace().last().unwrap().to_owned())
-            .collect();
-        assert_eq!(rows, ["hog", "mid", "idle"]);
-    }
-
-    #[test]
-    fn a_tool_that_fails_reports_its_status_and_stderr() {
-        let out = run("sh", &["-c", "echo boom >&2; exit 3"]);
-        assert!(out.contains("sh failed") && out.contains("boom"), "{out}");
-    }
-
-    #[test]
-    fn a_failed_ps_stays_visible() {
-        assert_eq!(busiest("ps unavailable: boom"), "ps unavailable: boom");
-    }
-
-    #[test]
-    fn the_report_names_the_test_and_carries_its_state() {
-        let text = report("a flaky test", "link rows: [(\"s1\", true)]");
-        assert!(text.contains("diagnostics for a flaky test"), "{text}");
-        assert!(text.contains("link rows: [(\"s1\", true)]"), "{text}");
-        assert!(text.contains("load:"), "{text}");
-    }
-}

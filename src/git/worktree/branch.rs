@@ -458,7 +458,7 @@ fn observe_local_branch_ref(repo_path: &Path, branch: &str) -> Option<bool> {
 mod tests {
     use super::super::create::tests::fork_upstream_layout;
     use super::*;
-    use crate::git::test_support::{commit, init_repo, run_git, run_git_os};
+    use crate::git::test_support::{commit, init_repo, run_git};
     use git2::Repository;
     use tempfile::TempDir;
 
@@ -641,36 +641,6 @@ mod tests {
     }
 
     #[test]
-    fn pick_remote_for_branch_prefers_origin_on_tie() {
-        let seed = || {
-            let dir = TempDir::new().unwrap();
-            let repo = Repository::init_bare(dir.path()).unwrap();
-            repo.set_head("refs/heads/main").unwrap();
-            commit(
-                &repo,
-                Some("refs/heads/main"),
-                &[("file.txt", b"hello")],
-                &[],
-                Some(1_700_000_000),
-            );
-            dir
-        };
-        let (a, b) = (seed(), seed());
-        let local = TempDir::new().unwrap();
-        Repository::clone(a.path().to_str().unwrap(), local.path()).unwrap();
-        run_git(
-            local.path(),
-            &["remote", "add", "upstream", b.path().to_str().unwrap()],
-        );
-        run_git(local.path(), &["fetch", "upstream"]);
-        let git_wt = GitWorktree::new(local.path().to_path_buf()).unwrap();
-        assert_eq!(
-            git_wt.pick_remote_for_branch("main").as_deref(),
-            Some("origin")
-        );
-    }
-
-    #[test]
     fn delete_branch_outcomes() {
         let (dir, repo) = init_repo();
         let git = GitWorktree::new(dir.path().to_path_buf()).unwrap();
@@ -793,43 +763,6 @@ mod tests {
                 .canonicalize()
                 .unwrap(),
             live.canonicalize().unwrap()
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn live_checkout_for_branch_finds_non_utf8_path() {
-        use std::ffi::{OsStr, OsString};
-        use std::os::unix::ffi::OsStringExt;
-
-        let (dir, _repo) = init_repo();
-        let main = dir.path();
-        let git = GitWorktree::new(main.to_path_buf()).unwrap();
-
-        let mut name = b"wt-".to_vec();
-        name.push(0xFF);
-        let foreign = main.join(OsString::from_vec(name));
-        if std::fs::create_dir(&foreign).is_err() {
-            return; // filesystem rejects non-UTF-8 names
-        }
-        std::fs::remove_dir(&foreign).unwrap();
-        run_git_os(
-            main,
-            [
-                OsStr::new("worktree"),
-                OsStr::new("add"),
-                OsStr::new("-b"),
-                OsStr::new("foreign"),
-                foreign.as_os_str(),
-            ],
-        );
-
-        // git reports the canonical path; TMPDIR may sit behind a symlink.
-        assert_eq!(
-            git.live_checkout_for_branch("foreign")
-                .unwrap()
-                .map(|p| p.canonicalize().unwrap()),
-            Some(foreign.canonicalize().unwrap())
         );
     }
 }

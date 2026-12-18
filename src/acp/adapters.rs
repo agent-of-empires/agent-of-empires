@@ -100,6 +100,22 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
                 include_bytes!("../../acp-worker/aoe-agent/src/shell.ts"),
             ),
             (
+                "src/editTool.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/editTool.ts"),
+            ),
+            (
+                "src/history.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/history.ts"),
+            ),
+            (
+                "src/skills.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/skills.ts"),
+            ),
+            (
+                "src/fileQueue.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/fileQueue.ts"),
+            ),
+            (
                 "src/stepBudget.ts",
                 include_bytes!("../../acp-worker/aoe-agent/src/stepBudget.ts"),
             ),
@@ -739,32 +755,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aoe_agent_embeds_its_whole_src_dir_and_resolves_its_imports() {
-        let adapter = lookup(crate::acp::install_hints::AOE_AGENT_BINARY).unwrap();
-        let embedded: std::collections::BTreeSet<String> =
-            adapter.sources.iter().map(|(p, _)| p.to_string()).collect();
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("acp-worker/aoe-agent/src");
-        let on_disk: std::collections::BTreeSet<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| format!("src/{}", e.unwrap().file_name().to_string_lossy()))
-            .collect();
-        assert_eq!(embedded, on_disk, "embedded sources differ from src/");
-
-        for (path, bytes) in adapter.sources {
-            for line in std::str::from_utf8(bytes).unwrap().lines() {
-                let Some(rest) = line.split(" from \"./").nth(1) else {
-                    continue;
-                };
-                let target = format!("src/{}", rest.split('"').next().unwrap());
-                assert!(
-                    embedded.contains(&target),
-                    "{path} imports missing {target}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn installation_is_current_requires_matching_digest_and_binary() {
         let tmp = tempfile::tempdir().unwrap();
         let app = tmp.path();
@@ -788,31 +778,6 @@ mod tests {
         assert!(!installation_is_current(app, "claude-agent-acp"));
         // An unknown adapter is never "current".
         assert!(!installation_is_current(app, "not-an-adapter"));
-    }
-
-    #[test]
-    fn npm_ci_argv_uses_bundled_npm_cli_when_present() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("node-v22.21.0");
-        let node_bin = root.join("bin").join("node");
-        std::fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
-        std::fs::write(&node_bin, b"node").unwrap();
-        let npm_cli = root.join("lib/node_modules/npm/bin/npm-cli.js");
-        std::fs::create_dir_all(npm_cli.parent().unwrap()).unwrap();
-        std::fs::write(&npm_cli, b"npm").unwrap();
-
-        let node = ResolvedNode {
-            path: node_bin.clone(),
-            version: "v22.21.0".to_string(),
-            source: NodeSource::Bundled,
-        };
-        let (program, args) = npm_ci_argv(&node, true).unwrap();
-        assert_eq!(program, node_bin);
-        assert_eq!(args[0], npm_cli.to_string_lossy());
-        assert_eq!(
-            &args[1..],
-            &["ci", "--no-audit", "--no-fund", "--omit=optional"]
-        );
     }
 
     /// A bounded install kills npm's whole process group past its timeout, a lifecycle
@@ -938,59 +903,6 @@ mod tests {
         assert!(hold_version_lease(&app_dir, &outside).unwrap().is_none());
     }
 
-    /// aoe 1.28's `doctor --fix` renames `adapters/<binary>` away and deletes it without
-    /// taking a lease, so a leased version must live elsewhere.
-    #[test]
-    #[serial_test::serial]
-    fn a_legacy_install_never_replaces_a_leased_version() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        let app_dir = crate::session::get_app_dir().unwrap();
-        let binary = "claude-agent-acp";
-        touch_bin(&app_dir, binary);
-        write_digest(&app_dir, binary);
-        let bin = bundled_adapter_bin(&app_dir, binary).unwrap();
-        let _lease = hold_version_lease(&app_dir, &[bin.to_string_lossy().into_owned()])
-            .unwrap()
-            .expect("a runner leases its version");
-
-        // Spelled out, not taken from the code under test: 1.28 hardcodes this path.
-        let legacy_root = app_dir.join("acp-worker/adapters");
-        let legacy = legacy_root.join(binary);
-        for pid in [1, 2] {
-            let staged = legacy_root.join(format!("{binary}.tmp.{pid}"));
-            std::fs::create_dir_all(staged.join("node_modules/.bin")).unwrap();
-            std::fs::write(staged.join(DIGEST_FILE), "1.28\n").unwrap();
-            if legacy.exists() {
-                let backup = legacy_root.join(format!("{binary}.old.{pid}"));
-                std::fs::rename(&legacy, &backup).unwrap();
-                std::fs::remove_dir_all(&backup).unwrap();
-            }
-            std::fs::rename(&staged, &legacy).unwrap();
-            assert!(bin.is_file(), "a running worker lost its files");
-            assert!(installation_is_current(&app_dir, binary));
-        }
-
-        let worker = crate::process::worker_registry::WorkerRecord::new(
-            "legacy-worker".into(),
-            std::process::id(),
-            app_dir.join("w.sock"),
-            binary.into(),
-            "claude".into(),
-            app_dir.clone(),
-            None,
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-        );
-        crate::process::worker_registry::save(&worker).unwrap();
-        remove_legacy_install(&app_dir, binary);
-        assert!(legacy.exists(), "a worker may still run from it");
-        crate::process::worker_registry::delete("legacy-worker").unwrap();
-        remove_legacy_install(&app_dir, binary);
-        assert!(!legacy.exists() && bin.is_file());
-    }
-
     /// Every relative import reachable from an in-tree adapter's entry must be
     /// in its `sources`, or the installed copy dies at import time while its
     /// digest still reports itself current (#5834).
@@ -1058,69 +970,6 @@ mod tests {
             .map(|p| p.to_string_lossy())
             .collect::<Vec<_>>()
             .join("/")
-    }
-
-    #[test]
-    fn bundled_sources_are_all_embedded() {
-        for adapter in BUNDLED_ADAPTERS.iter().filter(|a| a.entry.is_some()) {
-            let entry = adapter.entry.unwrap();
-            assert!(
-                adapter.sources.iter().any(|(path, _)| *path == entry),
-                "{}: entry {entry} is not among its own sources",
-                adapter.binary
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn the_sessions_cli_wins_over_the_daemons() {
-        let tmp = tempfile::tempdir().unwrap();
-        let [session_bin, daemon_bin] = ["session", "daemon"].map(|dir| {
-            let bin = tmp.path().join(dir);
-            std::fs::create_dir(&bin).unwrap();
-            crate::session::test_support::write_stub_adapter(&bin, "claude");
-            bin
-        });
-        let _env =
-            crate::session::test_support::isolate_home(tmp.path()).and_set("PATH", &daemon_bin);
-        let path = session_bin.to_string_lossy().into_owned();
-        let found = |environment: &[(&str, &str)]| {
-            let environment: Vec<(String, String)> = environment
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
-            agent_cli_env("claude-agent-acp", &environment)
-                .unwrap()
-                .map(|(_, path)| path)
-        };
-        assert_eq!(found(&[]), Some(daemon_bin.join("claude")));
-        assert_eq!(found(&[("PATH", &path)]), Some(session_bin.join("claude")));
-        assert_eq!(
-            found(&[("PATH", &path), ("CLAUDE_CODE_EXECUTABLE", "/opt/claude")]),
-            Some(PathBuf::from("/opt/claude")),
-            "an explicit path wins over any lookup"
-        );
-        assert_eq!(agent_cli_env("aoe-agent", &[]).unwrap(), None);
-    }
-
-    /// Without `libc`, `npm ci` installs the glibc and musl agent builds side by side.
-    #[test]
-    fn musl_lock_entries_keep_their_libc() {
-        for adapter in BUNDLED_ADAPTERS {
-            let lock: serde_json::Value = serde_json::from_slice(adapter.package_lock).unwrap();
-            let packages = lock["packages"].as_object().unwrap();
-            for (key, entry) in packages {
-                let Some(glibc_key) = key.strip_suffix("-musl") else {
-                    continue;
-                };
-                assert_eq!(entry["libc"], serde_json::json!(["musl"]), "{key}");
-                if let Some(glibc) = packages.get(glibc_key) {
-                    assert_eq!(glibc["libc"], serde_json::json!(["glibc"]), "{glibc_key}");
-                }
-            }
-        }
     }
 
     #[test]

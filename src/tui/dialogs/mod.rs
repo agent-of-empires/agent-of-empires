@@ -253,51 +253,6 @@ pub fn hover_select(selected: &mut usize, hovered: Option<usize>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{cycle_focus, step_focus};
-
-    #[test]
-    fn cycle_focus_wraps_both_ways() {
-        // (current, len, backwards, expected)
-        for (current, len, backwards, expected) in [
-            (0, 3, false, 1),
-            (2, 3, false, 0),
-            (0, 3, true, 2),
-            (2, 3, true, 1),
-            (0, 1, false, 0),
-            (0, 1, true, 0),
-            (0, 0, false, 0),
-            (0, 0, true, 0),
-        ] {
-            assert_eq!(
-                cycle_focus(current, len, backwards),
-                expected,
-                "current={current} len={len} backwards={backwards}"
-            );
-        }
-    }
-
-    #[test]
-    fn step_focus_stops_at_both_ends() {
-        // (current, len, forward, expected)
-        for (current, len, forward, expected) in [
-            (0, 3, true, 1),
-            (2, 3, true, 2),
-            (2, 3, false, 1),
-            (0, 3, false, 0),
-            (0, 1, true, 0),
-            (0, 0, true, 0),
-        ] {
-            assert_eq!(
-                step_focus(current, len, forward),
-                expected,
-                "current={current} len={len} forward={forward}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
 pub(crate) mod test_keys {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 

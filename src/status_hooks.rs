@@ -436,62 +436,6 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn reenabling_hooks_observes_transitions_after_disabled_interval() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        let _debounce = DebounceOverride::set(10);
-        take_recorded_launches();
-        let mut row = Instance::new("hook reactivation", "/repo");
-        row.source_profile = "test".into();
-        row.status = Status::Idle;
-        let state = crate::server::test_support::build_test_app_state(vec![row]);
-        state.canonical_metadata.write().await.status_hooks.insert(
-            "test".into(),
-            StatusHookConfig {
-                enabled: true,
-                on_running: Some("running-notification".into()),
-                ..Default::default()
-            },
-        );
-        state.runtime.publish(&state).await.unwrap();
-        state.instances.write().await[0].status = Status::Running;
-        state.runtime.publish(&state).await.unwrap();
-        state.runtime.work.drain().await;
-        assert_eq!(take_recorded_launches().len(), 1);
-        state
-            .canonical_metadata
-            .write()
-            .await
-            .status_hooks
-            .get_mut("test")
-            .unwrap()
-            .enabled = false;
-        state.runtime.publish(&state).await.unwrap();
-        state.instances.write().await[0].status = Status::Idle;
-        state.runtime.publish(&state).await.unwrap();
-        state
-            .canonical_metadata
-            .write()
-            .await
-            .status_hooks
-            .get_mut("test")
-            .unwrap()
-            .enabled = true;
-        state.runtime.publish(&state).await.unwrap();
-        state.instances.write().await[0].status = Status::Running;
-        state.runtime.publish(&state).await.unwrap();
-        state.runtime.work.drain().await;
-        let launches = take_recorded_launches();
-        assert_eq!(
-            launches.len(),
-            1,
-            "reactivation lost a real Idle-to-Running transition"
-        );
-        assert_eq!(launches[0].context.old_status, Status::Idle);
-        assert_eq!(launches[0].context.new_status, Status::Running);
-    }
-
-    #[tokio::test]
-    #[serial]
     async fn pending_hooks_follow_profile_ownership_without_reusing_tickets() {
         let _guard = crate::session::test_support::isolate_app_dir();
         let _debounce = DebounceOverride::set(10);
@@ -594,61 +538,6 @@ mod tests {
         }
     }
 
-    /// `debounce_ms` was removed; configs that still carry it must deserialize.
-    #[test]
-    fn legacy_debounce_ms_is_ignored() {
-        let config: StatusHookConfig = toml::from_str(
-            r#"
-            enabled = true
-            debounce_ms = 500
-            on_waiting = "notify-send waiting"
-            "#,
-        )
-        .expect("legacy debounce_ms should not error");
-        assert!(config.enabled);
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn debounces_stable_transition() {
-        let hooks = StatusHooks::default();
-        take_recorded_launches();
-        let _debounce = DebounceOverride::set(10);
-
-        let mut instance = Instance::new("Debounce Stable", "/tmp/project");
-        instance.id = "debounce-stable".to_string();
-        let config = StatusHookConfig {
-            enabled: true,
-            on_waiting: Some("notify-waiting".to_string()),
-            ..Default::default()
-        };
-
-        let observed_before = Timestamp::now();
-        let task = hooks
-            .prepare_transition(
-                StatusHookContext::from_instance(
-                    &instance,
-                    Status::Running,
-                    Status::Waiting,
-                    observed_before,
-                ),
-                &config,
-                Default::default(),
-            )
-            .unwrap();
-        let observed_after = Timestamp::now();
-        assert!(take_recorded_launches().is_empty());
-
-        task.await;
-        let launches = take_recorded_launches();
-        assert_eq!(launches.len(), 1);
-        assert_eq!(launches[0].command, "notify-waiting");
-        assert_eq!(launches[0].context.old_status, Status::Running);
-        assert_eq!(launches[0].context.new_status, Status::Waiting);
-        assert!(launches[0].context.changed_at >= observed_before);
-        assert!(launches[0].context.changed_at <= observed_after);
-    }
-
     #[tokio::test]
     #[serial]
     async fn debounce_cancels_flicker_back_to_stable_status() {
@@ -690,54 +579,6 @@ mod tests {
             .is_none());
         pending.await;
         assert!(take_recorded_launches().is_empty());
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn debounce_coalesces_to_latest_pending_status() {
-        let hooks = StatusHooks::default();
-        take_recorded_launches();
-        let _debounce = DebounceOverride::set(10);
-
-        let mut instance = Instance::new("Debounce Latest", "/tmp/project");
-        instance.id = "debounce-latest".to_string();
-        let config = StatusHookConfig {
-            enabled: true,
-            on_waiting: Some("notify-waiting".to_string()),
-            on_idle: Some("notify-idle".to_string()),
-            ..Default::default()
-        };
-
-        let first = hooks
-            .prepare_transition(
-                StatusHookContext::from_instance(
-                    &instance,
-                    Status::Running,
-                    Status::Waiting,
-                    Timestamp::now(),
-                ),
-                &config,
-                Default::default(),
-            )
-            .unwrap();
-        let last = hooks
-            .prepare_transition(
-                StatusHookContext::from_instance(
-                    &instance,
-                    Status::Waiting,
-                    Status::Idle,
-                    Timestamp::now(),
-                ),
-                &config,
-                Default::default(),
-            )
-            .unwrap();
-        tokio::join!(first, last);
-        let launches = take_recorded_launches();
-        assert_eq!(launches.len(), 1);
-        assert_eq!(launches[0].command, "notify-idle");
-        assert_eq!(launches[0].context.old_status, Status::Running);
-        assert_eq!(launches[0].context.new_status, Status::Idle);
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub(crate) mod access;
 pub(crate) mod access_requests;
 pub(crate) mod acp_events;
 pub mod acp_reconciler;
+pub(crate) mod acp_sandbox;
 pub mod acp_ws;
 pub(crate) mod alias_io;
 pub mod api;
@@ -12,8 +13,8 @@ pub(crate) mod assets;
 pub(crate) mod attach_project;
 pub mod auth;
 pub mod callback;
+pub(crate) mod conversation_summary;
 pub(crate) mod create_progress;
-pub(crate) mod daemon_endpoint;
 pub(crate) mod disk_watch;
 pub mod exposure_auth;
 pub(crate) mod idle_reap;
@@ -31,6 +32,9 @@ mod pane;
 pub mod passkeys;
 pub(crate) mod peer;
 pub(crate) mod plugin_mcp_socket;
+pub(crate) mod plugin_prompts;
+pub(crate) mod plugin_push;
+pub mod plugin_session_api;
 pub mod plugin_status;
 pub mod principal;
 pub mod push;
@@ -41,15 +45,14 @@ pub(crate) mod router;
 pub(crate) mod runtime;
 pub(crate) mod runtime_ws;
 pub(crate) mod sandbox_login;
-mod secure_store;
 pub(crate) mod serve_snapshot;
-pub mod session_credential;
 pub(crate) mod session_identity;
 pub(crate) mod session_service;
 pub(crate) mod session_spawn;
 pub(crate) mod session_status_ws;
 pub(crate) mod session_store;
 pub(crate) mod sleep_inhibit;
+pub(crate) mod smart_rename;
 pub(crate) mod sound_cues;
 pub(crate) mod startup;
 pub(crate) mod startup_recovery;
@@ -62,12 +65,14 @@ mod test_helpers;
 #[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
 pub mod test_support;
-pub(crate) mod token;
 pub mod tunnel;
 
 /// Re-export of the broadcast frame defined in `crate::acp::protocol`, kept under
 /// `crate::server::` so existing supervisor/WS call sites keep resolving without churn.
 pub use crate::acp::protocol::AcpBroadcastFrame;
+pub(crate) use crate::session::mcp::daemon_endpoint;
+pub use crate::session::mcp::session_credential;
+use crate::util::secure_store;
 pub(crate) use access::{is_untrusted_ip_literal, is_wildcard_bind, norm_host};
 #[cfg(feature = "web")]
 pub use assets::web_build_id;
@@ -77,6 +82,7 @@ pub use assets::web_build_id;
 pub fn web_build_id() -> Option<&'static str> {
     None
 }
+use crate::daemon::access_token as token;
 pub(crate) use disk_watch::{
     add_profile_disk_watch, remove_profile_disk_watch, rename_profile_disk_watch,
 };

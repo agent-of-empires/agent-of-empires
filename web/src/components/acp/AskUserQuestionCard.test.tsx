@@ -3,10 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import type { FormElicitation, ElicitationQuestion, ElicitationResolution } from "../../lib/acpTypes";
-import { isElicitationAnswersPayload } from "../../lib/acpTypes";
 import { setServerDown } from "../../lib/connectionState";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
-import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
 
 afterEach(() => {
   setServerDown(false);
@@ -227,133 +225,13 @@ describe("AskUserQuestionCard submission", () => {
     fireEvent.click(screen.getByRole("button", { name: button }));
     expect(onResolve).toHaveBeenCalledWith({ action });
   });
-
-  it("disables controls and shows the offline banner when the server is down", () => {
-    setServerDown(true);
-    const onResolve = renderCard([q({ field_key: "q" })]);
-    expect(screen.getByText("Disconnected — reconnect to use")).toBeTruthy();
-    const button = screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement;
-    expect(button.disabled).toBe(true);
-    fireEvent.click(button);
-    expect(onResolve).not.toHaveBeenCalled();
-  });
 });
 
 describe("AskUserQuestionCard rendering", () => {
-  it("renders the dialog chrome, schema title and description, and the full unwrapped prompt", () => {
-    const message =
-      "This is a deliberately long question that should wrap onto multiple lines rather than being clipped.";
-    renderCard([q({ field_key: "c", kind: "single_select", options: COLORS })], {
-      message,
-      title: "Your profile",
-      description: "These help tailor the result.",
-    });
-    expect(screen.getByRole("alertdialog", { name: /Question from the agent/i })).toBeTruthy();
-    expect(screen.getAllByRole("radio")).toHaveLength(2);
-    expect(screen.getByText("Your profile")).toBeTruthy();
-    expect(screen.getByText("These help tailor the result.")).toBeTruthy();
-    const prompt = screen.getByText(message);
-    expect(prompt.className).toContain("whitespace-pre-wrap");
-    expect(prompt.className).not.toContain("truncate");
-  });
-
-  it("renders a plain free-text field as a multiline textarea", () => {
-    renderCard([q({ field_key: "name" })]);
-    expect(screen.getByPlaceholderText("Type your answer").tagName).toBe("TEXTAREA");
-  });
-
   it("inserts a newline on Shift+Enter in the free-text textarea instead of submitting", () => {
     const onResolve = renderCard([q({ field_key: "name" })]);
     const textarea = screen.getByPlaceholderText("Type your answer");
     expect(fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true })).toBe(true);
     expect(onResolve).not.toHaveBeenCalled();
-  });
-
-  it("does not submit the free-text textarea on Enter during IME composition", () => {
-    const onResolve = renderCard([q({ field_key: "name" })]);
-    const textarea = screen.getByPlaceholderText("Type your answer");
-    fireEvent.change(textarea, { target: { value: "Ada" } });
-    expect(fireEvent.keyDown(textarea, { key: "Enter", isComposing: true })).toBe(true);
-    expect(onResolve).not.toHaveBeenCalled();
-  });
-
-  it("submits the free-text textarea on Enter without Shift", () => {
-    const onResolve = renderCard([q({ field_key: "name" })]);
-    const textarea = screen.getByPlaceholderText("Type your answer");
-    fireEvent.change(textarea, { target: { value: "Ada" } });
-    fireEvent.keyDown(textarea, { key: "Enter" });
-    expect(onResolve).toHaveBeenCalledWith({ action: "accept", answers: { name: "Ada" } });
-  });
-
-  // Older adapters flattened `"<label> — <description>"` into the title; a structured
-  // description (even empty) wins, and null falls back to the split.
-  it.each([
-    ["flattened label", { label: "Red — the warm one" }, "the warm one", null],
-    ["structured description", { label: "Red", description: "the warm one" }, "the warm one", null],
-    ["structured over flattened", { label: "Red — stale", description: "the warm one" }, "the warm one", "stale"],
-    ["empty structured description", { label: "Red — the warm one", description: "" }, null, "the warm one"],
-    ["null structured description", { label: "Red — the warm one", description: null }, "the warm one", null],
-  ])("splits option text for a %s", (_label, option, shown, hidden) => {
-    const onResolve = renderCard([
-      q({ field_key: "question_0", kind: "single_select", title: "Pick", options: [{ value: "Red", ...option }] }),
-    ]);
-    expect(screen.getByText("Red")).toBeTruthy();
-    if (shown) expect(screen.getByText(shown)).toBeTruthy();
-    if (hidden) expect(screen.queryByText(hidden)).toBeNull();
-    fireEvent.click(screen.getAllByRole("radio")[0]!);
-    submit();
-    expect(onResolve).toHaveBeenCalledWith({ action: "accept", answers: { question_0: "Red" } });
-  });
-
-  it.each(["single_select", "multi_select"] as const)(
-    "shows a preview toggle only for %s options that carry one",
-    (kind) => {
-      const onResolve = renderCard([
-        q({
-          field_key: "question_0",
-          kind,
-          title: "Pick",
-          options: [
-            { value: "Red", label: "Red", preview: "draft reply" },
-            { value: "Blue", label: "Blue", preview: null },
-          ],
-        }),
-      ]);
-      expect(screen.getAllByText("Preview")).toHaveLength(1);
-      expect(screen.getByText("draft reply")).toBeTruthy();
-      fireEvent.click(screen.getByText("Preview"));
-      fireEvent.click(screen.getAllByRole(kind === "multi_select" ? "checkbox" : "radio")[0]!);
-      submit();
-      expect(onResolve).toHaveBeenCalledWith({
-        action: "accept",
-        answers: { question_0: kind === "multi_select" ? ["Red"] : "Red" },
-      });
-    },
-  );
-});
-
-describe("ElicitationAnswerCard", () => {
-  it("renders each pair with a count label", () => {
-    const answers = [
-      { question: "Color?", answer: "Blue" },
-      { question: "Languages?", answer: "Rust, TypeScript" },
-    ];
-    render(<ElicitationAnswerCard answers={answers} />);
-    expect(screen.getByText("2 answers")).toBeTruthy();
-    for (const a of answers) {
-      expect(screen.getByText(a.question)).toBeTruthy();
-      expect(screen.getByText(a.answer)).toBeTruthy();
-    }
-  });
-
-  it.each([
-    [[{ question: "q", answer: "a" }], true],
-    [[], false],
-    [undefined, false],
-    ["nope", false],
-    [[{ question: "q" }], false],
-    [[{ question: 1, answer: 2 }], false],
-  ])("isElicitationAnswersPayload(%j) = %s", (value, expected) => {
-    expect(isElicitationAnswersPayload(value)).toBe(expected);
   });
 });

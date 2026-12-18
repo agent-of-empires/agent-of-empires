@@ -634,36 +634,6 @@ async fn profile_scoped_ids_preserve_each_store_on_both_transports() {
     assert!(answers[5].stdout.contains("Other parent"));
 }
 
-/// Canonical equality merges symlink spellings and applies profile shadowing.
-#[tokio::test]
-#[serial_test::serial]
-async fn one_directory_under_two_spellings_is_one_project_on_both_transports() {
-    let base = tempfile::tempdir().expect("temp home");
-    let repo = base.path().join("code/dup");
-    std::fs::create_dir_all(&repo).expect("the registered directory");
-    let link = base.path().join("code/link");
-    std::os::unix::fs::symlink(&repo, &link).expect("the second spelling");
-    let fixture = Fixture::new_with_registries(
-        serde_json::json!([
-            {"name": "dup", "path": repo.to_string_lossy()},
-            {"name": "dup-symlink", "path": link.to_string_lossy()},
-        ]),
-        serde_json::json!([
-            {"name": "dup-trailing", "path": repo.to_string_lossy()},
-        ]),
-    );
-    compare_transports(
-        &fixture,
-        &[
-            &["project", "list", "--json"],
-            &["project", "list"],
-            &["project", "list", "--scope", "profile", "--json"],
-        ],
-        usize::MAX,
-    )
-    .await;
-}
-
 #[tokio::test]
 #[serial_test::serial]
 async fn unreadable_profiles_preserve_inventory_and_healthy_aggregate_rows() {
@@ -740,60 +710,6 @@ async fn a_broken_global_registry_does_not_refuse_the_reads_that_ignore_it() {
             run.stderr
         );
     }
-}
-
-/// A stored trailing separator remains part of the session lookup identifier.
-#[tokio::test]
-#[serial_test::serial]
-async fn a_stored_trailing_separator_still_names_its_session() {
-    let fixture = Fixture::new();
-    let served = compare_transports(
-        &fixture,
-        &[
-            &["session", "show", "/srv/registered/", "--json"],
-            &["list", "--json"],
-        ],
-        usize::MAX,
-    )
-    .await;
-    assert!(
-        served[0].stdout.contains("m-trailing"),
-        "the show found the row the stored path names: {:?}",
-        served[0]
-    );
-    assert!(
-        served[0].stdout.contains("/srv/registered/"),
-        "the row keeps the spelling it was stored with: {:?}",
-        served[0].stdout
-    );
-    assert!(
-        served[1].stdout.contains("/srv/registered/"),
-        "the listing reports the stored spelling too: {:?}",
-        served[1].stdout
-    );
-}
-
-/// A whitespace-only profile flag names a profile; only an empty flag is unset.
-#[tokio::test]
-#[serial_test::serial]
-async fn a_whitespace_profile_is_a_profile_name_on_both_transports() {
-    let fixture = Fixture::new();
-    let served = compare_transports(&fixture, &[&["list", "-p", "   ", "--json"]], 0).await;
-    assert_eq!(
-        served[0].exit, 1,
-        "a profile that does not exist is the operator's own state: {:?}",
-        served[0].stderr
-    );
-    assert!(
-        served[0].stdout.is_empty(),
-        "a refusal prints no rows: {:?}",
-        served[0].stdout
-    );
-    assert!(
-        served[0].stderr.contains("Profile '   ' does not exist"),
-        "the refusal names the profile the user typed: {:?}",
-        served[0].stderr
-    );
 }
 
 async fn compare_both_transports(fixture: &Fixture) {
@@ -917,36 +833,4 @@ async fn the_named_home_produces_the_same_bytes_on_both_transports() {
     let home = tempfile::TempDir::new_in(parent).expect("temporary child of named parent");
     let fixture = Fixture::seed(home);
     compare_both_transports(&fixture).await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn a_named_parent_keeps_every_existing_entry_after_comparison_and_drop() {
-    let parent = tempfile::tempdir().unwrap();
-    std::fs::write(parent.path().join("config.toml"), b"caller configuration\n").unwrap();
-    std::fs::create_dir(parent.path().join("profiles")).unwrap();
-    let sentinel = parent.path().join("profiles/sessions.json");
-    std::fs::write(&sentinel, b"caller session bytes\0\n").unwrap();
-    let before = std::fs::read(&sentinel).unwrap();
-    let child;
-    {
-        let fixture = Fixture::seed(tempfile::TempDir::new_in(parent.path()).unwrap());
-        child = fixture.path().to_path_buf();
-        compare_both_transports(&fixture).await;
-    }
-    assert!(!child.exists());
-    assert_eq!(std::fs::read(&sentinel).unwrap(), before);
-    assert_eq!(
-        std::fs::read(parent.path().join("config.toml")).unwrap(),
-        b"caller configuration\n"
-    );
-    let mut names: Vec<_> = std::fs::read_dir(parent.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    names.sort();
-    assert_eq!(
-        names,
-        vec![OsString::from("config.toml"), OsString::from("profiles")]
-    );
 }

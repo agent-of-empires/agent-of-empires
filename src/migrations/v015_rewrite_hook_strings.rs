@@ -219,7 +219,7 @@ mod tests {
                                 status,
                                 &waiting_tools,
                                 HookInstallTarget::Host,
-                                true,
+                                Some("claude"),
                             ));
                         }
                     }
@@ -371,7 +371,7 @@ mod tests {
             crate::agents::HookStatus::Running,
             &["AskUserQuestion".to_string()],
             crate::hooks::HookInstallTarget::Host,
-            true,
+            Some("claude"),
         );
         let found_hardened = pre_tool.iter().skip(1).any(|m| {
             m["hooks"].as_array().is_some_and(|arr| {

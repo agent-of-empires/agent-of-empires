@@ -65,6 +65,8 @@ environment = ["ANTHROPIC_API_KEY"]
 
 Docker and Podman honor every run-policy option. Apple Container honors `cap_add` / `cap_drop` and ignores `privileged` and `security_opt` with a warning; `extra_run_args` is passed through everywhere. Apple Container also ignores read-only mounts, including the `.git` overlays described in [Git config and hooks](#git-config-and-hooks).
 
+AoE creates containers with `--init`, so PID 1 is a small init that cleans up orphaned processes and passes on the stop signal. An image whose `ENTRYPOINT` must itself be PID 1, such as s6-overlay or systemd, needs `extra_run_args = ["--init=false"]`. AoE also leaves `--init` out when `extra_run_args` sets `--pid` or `--systemd`. Podman takes its init program from the host, usually the `catatonit` package. If Podman finds no init program or shares the PID namespace through `containers.conf` or a pod, or if Apple Container is older than 0.10.0, AoE logs a warning and creates the container without an init.
+
 ## Volume mounts
 
 ### Automatic mounts
@@ -234,8 +236,11 @@ sessions keep the shared store until they are started again.
 
 A sandbox still running during an upgrade remains pending: transcript capture
 pauses until it is stopped, isolated and launched again. If native configuration
-changes throughout isolation, that session remains pending; `aoe migrate`
-continues with other sessions and retries later. A running sandbox whose mounts
+changes throughout isolation, that session also remains pending.
+`aoe migrate` continues with other sessions, names the sandboxes whose native
+history isolation was deferred, and exits with a nonzero status. Address the reported
+blockers, such as stopping a sandbox container and its structured runner, then
+run `aoe migrate` again. A running sandbox whose mounts
 AoE cannot prove clear of `.aoe-sandbox-recovery` holds back moving any original
 there, and `aoe migrate` names it; launches that retire no original proceed.
 In the Daemon's environment, `AOE_DEFER_SANDBOX_MIGRATION=1` skips the move for

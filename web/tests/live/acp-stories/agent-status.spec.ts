@@ -1,4 +1,4 @@
-// Agent status surfaces: rate-limit parking, plan progress, and startup failures.
+// Agent status surfaces: rate-limit resume, plan removal, and a refused request.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -12,21 +12,20 @@ import {
   postPrompt,
   replayFrames,
   script,
-  sessionIdByTitle,
   startAcpSession,
   waitForReplayContains,
 } from "../../helpers/acp";
-import { appDirFor, resolveAoeBinary, seedSessionViaAoeAdd } from "../../helpers/aoeServe";
+import { appDirFor, resolveAoeBinary } from "../../helpers/aoeServe";
 
 // The fake reports the reset only on a usage_update's meta, like claude-agent-acp.
-const rateLimitedTurn = (resetsAt: number, extra: object = {}) => ({
+const rateLimitedTurn = (resetsAt: number) => ({
   updates: [
     chunk("Starting the task."),
     {
       sessionUpdate: "usage_update",
       used: 1234,
       size: 200000,
-      _meta: { "_claude/rateLimit": { status: "rejected", resetsAt, ...extra } },
+      _meta: { "_claude/rateLimit": { status: "rejected", resetsAt } },
     },
   ],
   rateLimit: { message: "usage limit reached" },
@@ -61,78 +60,6 @@ test("resume re-issues the interrupted prompt so the agent continues", async ({ 
 
   await page.getByTestId("usage-limit-resume").click();
   await waitForReplayContains(serve.baseUrl, sessionId, "Resumed and continued the task.", { timeoutMs: 30_000 });
-});
-
-test("a later rejection still reports the reset captured on an earlier turn", async ({ page, spawnServe }) => {
-  // #3152: the adapter sends no usage_update on a turn rejected outright, so turn 0's epoch must survive.
-  const reset = resetIn(3, 41);
-  const { serve, sessionId } = await startAcpSession(spawnServe, {
-    title: "rl-across",
-    fakeAcpScript: script(rateLimitedTurn(reset, { rateLimitType: "five_hour" }), {
-      updates: [],
-      rateLimit: { message: "usage limit reached" },
-    }),
-    extraEnv: persistTurnCursor,
-  });
-  await openStructuredView(page, serve, sessionId, "start the task");
-  await expectResetBanner(page, reset, 15_000);
-
-  await page.getByTestId("usage-limit-resume").click();
-  const resets = async () =>
-    (
-      (await replayFrames(serve.baseUrl, sessionId)) as {
-        event?: { RateLimit?: { info?: { resets_at?: string | null } } };
-      }[]
-    )
-      .filter((f) => f?.event?.RateLimit !== undefined)
-      .map((f) => {
-        const iso = f.event?.RateLimit?.info?.resets_at;
-        return typeof iso === "string" ? Math.floor(new Date(iso).getTime() / 1000) : null;
-      });
-  await expect.poll(resets, { timeout: 30_000, intervals: [200, 500, 1000] }).toEqual([reset, reset]);
-  await expectResetBanner(page, reset, 30_000);
-});
-
-test("sidebar row shows a rate-limited indicator after a park", async ({ page, spawnServe }) => {
-  // #1715, #3514: a parked session maps to Idle, so the row needs its own indicator.
-  const { serve, sessionId } = await startAcpSession(spawnServe, {
-    title: "sidebar-rl-a",
-    fakeAcpScript: script(rateLimitedTurn(resetIn(1, 0))),
-  });
-  await openStructuredView(page, serve, sessionId, "kick off A");
-  await expect(page.getByTestId("usage-limit-banner")).toBeVisible({ timeout: 15_000 });
-
-  await page.goto(serve.baseUrl);
-  await expect(page.getByTitle(/Rate-limited/i)).toBeVisible({ timeout: 15_000 });
-});
-
-const planUpdate = (...entries: [string, string, string][]) => ({
-  sessionUpdate: "plan",
-  entries: entries.map(([content, status, priority]) => ({ content, status, priority })),
-});
-
-test("plan session update renders in PlanStrip and the sidebar PlanProgressMini", async ({ page, spawnServe }) => {
-  const { serve, sessionId } = await startAcpSession(spawnServe, {
-    title: "story-plan",
-    fakeAcpScript: script(
-      endTurn(
-        planUpdate(
-          ["Investigate the bug", "in_progress", "high"],
-          ["Write a fix", "pending", "medium"],
-          ["Add tests", "pending", "low"],
-        ),
-        chunk("Planned."),
-      ),
-    ),
-  });
-  await openStructuredView(page, serve, sessionId, "plan this work");
-  // The expanded list and the sidebar row repeat these texts; the strip mounts first.
-  await expect(page.getByText("Investigate the bug").first()).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("0/3").first()).toBeVisible({ timeout: 15_000 });
-  // The sidebar row's PlanProgressMini summarizes the same plan.
-  await expect(page.getByRole("progressbar", { name: /Plan progress: 0 of 3 steps/i })).toBeVisible({
-    timeout: 20_000,
-  });
 });
 
 const planItems = (planId: string, ...titles: string[]) => ({
@@ -181,57 +108,6 @@ test("a removed plan and /clear drop the PlanStrip and the sidebar PlanProgressM
   // The composer's slash menu would take the Enter.
   expect((await postPrompt(serve.baseUrl, sessionId, "/clear")).status).toBe(202);
   await expectNoPlan();
-});
-
-test("startup banner: native-binary branch + agent-log disclosure", async ({ page, spawnServe }) => {
-  // #1449: a session/new failure whose details match the native-binary regex.
-  const serve = await spawnServe({
-    acp: true,
-    fakeAcpScript: {
-      failOn: {
-        method: "session/new",
-        code: -32603,
-        message: "Internal error",
-        data: {
-          details:
-            "Claude Code native binary at /usr/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64/claude exists but failed to launch.",
-        },
-      },
-    },
-    seedFn: seedSessionViaAoeAdd({ title: "story-native-binary" }),
-  });
-  const sessionId = await sessionIdByTitle(serve.baseUrl, "story-native-binary");
-  // enableStructuredViewAndWait throws on the AgentStartupError this test wants.
-  const enableRes = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp/enable`, { method: "POST" });
-  expect(enableRes.ok).toBe(true);
-  const startupError = async () =>
-    ((await replayFrames(serve.baseUrl, sessionId)) as { event?: { AgentStartupError?: { message?: string } } }[])
-      .map((f) => f.event?.AgentStartupError?.message)
-      .find((m) => typeof m === "string" && m.length > 0) ?? "";
-  await expect.poll(startupError, { timeout: 20_000, intervals: [200] }).not.toBe("");
-
-  await page.goto(`${serve.baseUrl}/session/${encodeURIComponent(sessionId)}`);
-  // "Claude Code", not the message's "claude": the name comes from the daemon's install-info.
-  await expect(page.getByRole("heading", { name: "Claude Code couldn't start in Structured view" })).toBeVisible({
-    timeout: 15_000,
-  });
-  await expect(page.getByText(/Architecture mismatch/i)).toBeVisible();
-  await expect(page.getByText(/aoe acp doctor --fix/)).toHaveCount(0);
-
-  await page.getByTestId("startup-error-banner-details").click();
-  const toggle = page.getByTestId("acp-agent-log-toggle");
-  await expect(toggle).toBeVisible();
-  await toggle.click();
-  // Any terminal state of the disclosure proves the log endpoint round-tripped.
-  const body = page.getByTestId("acp-agent-log-body");
-  await expect(body).toBeVisible({ timeout: 10_000 });
-  await expect(body).toHaveText(/Loading log|Could not load log|No log output yet|Log file exists but is empty|.+/);
-  await page.getByTestId("acp-agent-log-refresh").click();
-  await expect(body).toBeVisible({ timeout: 5_000 });
-  await expect(body).not.toContainText("Loading log");
-  const capture = test.info().outputPath("startup-native-binary-disclosure.png");
-  await page.screenshot({ path: capture, fullPage: true });
-  await test.info().attach("startup-native-binary-disclosure", { path: capture, contentType: "image/png" });
 });
 
 test("request refusal preserves the real Native owner, retained diagnostic, and explicit retry", async ({

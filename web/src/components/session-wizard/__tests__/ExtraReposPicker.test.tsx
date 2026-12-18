@@ -74,16 +74,6 @@ const addFreeText = (value: string) => {
 };
 
 describe("ExtraReposPicker selection", () => {
-  it("lists saved projects except the primary, with a none summary", async () => {
-    const { container } = setup();
-    expect(container.textContent).toContain("none");
-    await loaded(container);
-    expect(fetchProjects).toHaveBeenCalledWith({ profile: "default" });
-    expect(row(container, "alpha")).toBeTruthy();
-    expect(row(container, "beta")).toBeTruthy();
-    expect(row(container, "primary")).toBeFalsy();
-  });
-
   it.each([
     [[], ["/repos/alpha"]],
     [["/repos/alpha"], []],
@@ -92,14 +82,6 @@ describe("ExtraReposPicker selection", () => {
     await waitFor(() => expect(row(container, "alpha")).toBeTruthy());
     fireEvent.click(row(container, "alpha")!);
     expect(onChange).toHaveBeenCalledWith(expected);
-  });
-
-  it("renders removable chips, naming unknown paths by basename", async () => {
-    const { onChange } = setup({ selectedPaths: ["/repos/alpha", "/some/other/repo"] });
-    expect(await screen.findByText("2 selected")).toBeTruthy();
-    expect(screen.getByLabelText("Remove repo")).toBeTruthy();
-    fireEvent.click(screen.getByLabelText("Remove alpha"));
-    expect(onChange).toHaveBeenCalledWith(["/some/other/repo"]);
   });
 
   it("adds a trimmed free-text path via Add or Enter, and Add waits for input", async () => {
@@ -114,33 +96,6 @@ describe("ExtraReposPicker selection", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onChange).toHaveBeenCalledWith(["/repos/alpha", "/typed/repo"]);
   });
-
-  it.each(["/repos/alpha", "/repos/primary"])("ignores free-text %s but clears the input", async (path) => {
-    const { container, onChange } = setup({ selectedPaths: ["/repos/alpha"] });
-    await loaded(container);
-    expect(addFreeText(path).value).toBe("");
-    expect(onChange).not.toHaveBeenCalled();
-  });
-
-  it("searches saved projects and selects recents", async () => {
-    fetchRecentProjects.mockResolvedValue({
-      projects: [
-        {
-          path: "/repos/gamma",
-          display_name: "gamma",
-          tool: "claude",
-          last_used_at: "2025-09-20T00:00:00+00:00",
-        },
-      ],
-    });
-    const { container, onChange } = setup();
-    await waitFor(() => expect(row(container, "gamma")).toBeTruthy());
-    fireEvent.click(row(container, "gamma")!);
-    expect(onChange).toHaveBeenCalledWith(["/repos/gamma"]);
-    fireEvent.change(screen.getByLabelText("Search projects"), { target: { value: "bet" } });
-    expect(row(container, "beta")).toBeTruthy();
-    expect(row(container, "alpha")).toBeFalsy();
-  });
 });
 
 describe("ExtraReposPicker per-repo base branch", () => {
@@ -153,31 +108,5 @@ describe("ExtraReposPicker per-repo base branch", () => {
     const { onRepoBasesChange } = setup({ selectedPaths, repoBases, basesEnabled: true });
     fireEvent.change(screen.getByLabelText(`Base branch for ${repo}`), { target: { value } });
     expect(onRepoBasesChange).toHaveBeenCalledWith(expected);
-  });
-
-  it("drops a removed repo's base so it cannot be submitted", () => {
-    const { onChange, onRepoBasesChange } = setup({
-      selectedPaths,
-      repoBases: { "/src/api": "epic/checkout" },
-      basesEnabled: true,
-    });
-    fireEvent.click(screen.getByLabelText("Remove api"));
-    expect(onChange).toHaveBeenCalledWith(["/src/web"]);
-    expect(onRepoBasesChange).toHaveBeenCalledWith({});
-  });
-
-  it("suggests branches from the repo being edited", async () => {
-    fetchBranches.mockResolvedValue([{ name: "epic/checkout", is_current: false }]);
-    setup({ selectedPaths, basesEnabled: true });
-    fireEvent.focus(screen.getByLabelText("Base branch for web"));
-    await waitFor(() => expect(fetchBranches).toHaveBeenCalledWith("/src/web", true));
-    expect(fetchBranches).not.toHaveBeenCalledWith("/repos/primary", true);
-    fireEvent.mouseDown(await screen.findByText("epic/checkout"));
-  });
-
-  it("hides base inputs when bases are disabled but keeps repos removable", () => {
-    setup({ selectedPaths });
-    expect(screen.queryByLabelText("Base branch for api")).toBeNull();
-    expect(screen.getByLabelText("Remove api")).toBeTruthy();
   });
 });

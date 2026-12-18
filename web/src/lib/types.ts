@@ -68,6 +68,8 @@ export interface SessionResponse {
   mcp_links?: string[];
   /** What this Session asked its user for and still waits on. */
   access_request?: AccessRequest;
+  /** What plugin tools asked this Session's user to allow, oldest first. */
+  plugin_prompts?: PluginPrompt[];
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
   /** Created with its `on_create` hooks skipped, so their setup never ran. */
@@ -156,11 +158,21 @@ export interface SessionResponse {
   next_wakeup_reason?: string;
   monitor_active?: boolean;
   monitor_description?: string;
+  /** The structured Session's newest five working subagents, oldest first; absent when none. */
+  subagents?: SubagentSummary[];
+  /** How many subagents are working; `subagents` lists the newest. */
+  subagents_total?: number;
   /** One-line explanation when a lifecycle action took a non-default path,
    *  e.g. a start that fell back to a fresh conversation because the stored
    *  one could not be resumed. Present only on the start/ensure responses
    *  that carry it; absent on regular session fetches. */
   message?: string;
+}
+
+export interface SubagentSummary {
+  id: string;
+  title: string;
+  state: "running" | "requires_action";
 }
 
 export interface PlanSummary {
@@ -428,6 +440,22 @@ export type AccessRequest = { id: number; reason: string; created_at: string } &
   | { kind: "find"; keywords: string[] }
 );
 
+/** A plugin tool's ask from inside one tool call. Every text field is plugin text the Daemon
+ *  sanitized; render it as plain text only. */
+export interface PluginPrompt {
+  id: number;
+  plugin_id: string;
+  plugin_name: string;
+  tool: string;
+  title: string;
+  summary?: string;
+  details?: { label: string; value: string }[];
+  verbatim?: { label: string; text: string };
+  sessions?: { label: string; session_id: string }[];
+  created_at: string;
+  expires_at: string;
+}
+
 export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
@@ -647,6 +675,7 @@ export type SettingsValidation =
   | { rule: "bool" }
   | { rule: "str" }
   | { rule: "str_list" }
+  | { rule: "string_set" }
   | { rule: "range_u64"; min: number; max?: number }
   | { rule: "range_i64"; min?: number; max?: number }
   | { rule: "one_of"; options: string[] }

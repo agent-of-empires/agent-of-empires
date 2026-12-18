@@ -42,7 +42,7 @@ Levels 3 and 4 are independent. `session_support` declares verified native resum
 
 **2. `AgentDef`** in `src/agents.rs`: add to `AGENTS`, declaring detection, YOLO mode, hooks, lifecycle, and `SessionSupport` where resume argv is verified. Add a capture spec only for an authoritative source, naming one backend plus separate host and sandbox contexts. Hook-based capture must declare `HookIdentityField::SessionId` or `ConversationIdOrSessionId` from the upstream payload contract.
 
-Add a `session_name_flag` arm only from documented argv: it names the agent's own session at launch (`claude --name <title>`) when `session.name_agent_session` is on.
+Set `session_name_flag` on the `AgentDef` only from documented argv: it names the agent's own session at launch (`claude --name <title>`) when `session.name_agent_session` is on. A plugin declares it, and `oneshot_cheap_model`, on `[agent_integrations.launch]`.
 
 **3. Status detection**: an agent whose pane carries state gets a manifest in `src/tmux/detect/manifests/<agent>.toml` and a `detect_<agent>_status` calling into it (see `detect_claude`). Rules are `{id, state, priority, region, matcher}` and the highest-priority match wins, so a new case is a row rather than another branch. The hook file is a rule too (`region = "hook"`), which is what lets a blocking prompt on screen outrank a `running` write. Mark a rule `visible = true` only when it reads state off the agent's own live chrome, which is what lets the poller publish it without a confirming capture. Agents with no pane signal keep a stub returning `Status::Idle`.
 
@@ -66,7 +66,7 @@ An agent that shows a persistent mode line under its input box (Claude Code's `â
 
 **7. Structured view profile**, if the agent ships an ACP server (its CLI accepts `acp` / `--acp`, or it ships a `*-acp` adapter): add the binary to `agent_registry.rs::with_defaults()` keyed on the `src/agents.rs` name, an install hint, and a server profile registered in `resolve()`. That profile in `src/acp/agent_profiles.rs` is the only place to describe the agent: the web reads it from the session's `agent_profile`. Keep profiles conservative: until you have observed the adapter's `_meta` convention for child tool calls, leave `parent_meta_namespaces` and the alias map empty, since missing indentation is safer than fake parent links and an empty alias map renders the correct generic card.
 
-**8. Tests**: update the registry matrix and settings round-trip tests, then cover resume argv, the capture backend, host and sandbox contexts, missing-id fail-closed behavior, `/clear` rotation where supported, restart persistence, and two concurrent sessions in the same cwd. Managed-store tests must prove the launch floor and ownership lease reject stale or peer-owned ids, and hook agents that the declared identity field reaches the pane-scoped sidecar.
+**8. Tests**: update the existing tests that list every agent, then add one test each for resume argv, refusing to resume without an id, and two concurrent sessions in the same cwd, where the agent differs from the ones already covered. Managed-store tests must prove the launch floor and ownership lease reject stale or peer-owned ids, and hook agents that the declared identity field reaches the pane-scoped sidecar.
 
 **9. Verify**:
 

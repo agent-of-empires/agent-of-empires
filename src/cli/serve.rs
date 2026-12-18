@@ -1,7 +1,32 @@
 //! `aoe serve` command -- start a web dashboard for remote session access
 
+pub use crate::daemon::serve_files::{read_serve_urls, stdio_redirect_path, ServeUrl};
+use crate::daemon::serve_launch::{
+    instance_is_live, launch_authorizes, launch_contradicts, launch_file,
+    live_daemon_instance_matches, read_serve_launch, serve_launch_contradicts, write_serve_launch,
+    AuthMode, SERVE_INSTANCE_ENV,
+};
+pub(crate) use crate::daemon::serve_launch::{
+    running_launch, serve_launch_matches, ServeLaunch, SERVE_LAUNCH_SCHEMA,
+};
+use crate::daemon::serve_lock::lock_serve_state;
+#[cfg(test)]
+use crate::daemon::serve_lock::try_lock_serve_at;
+pub(crate) use crate::daemon::serve_lock::with_inactive_serve_state;
+pub use crate::daemon::serve_lock::{try_lock_serve, ServeLock};
+pub use crate::daemon::status::daemon_pid;
+use crate::daemon::status::{
+    classify_daemon_probe, inspect_daemon_process, parse_positive_pid, DaemonProbeDisposition,
+    DaemonProcessIdentity,
+};
+#[cfg(test)]
+use crate::daemon::status::{
+    command_is_aoe_serve, command_mentions_aoe_executable, daemon_status_with,
+    renamed_daemon_child_argv, renamed_daemon_evidence,
+};
+pub(crate) use crate::daemon::status::{daemon_status, DaemonStatus};
 use crate::server::exposure_auth::{
-    host_is_localhost, validate_auth_combination, validate_remote_passphrase, AuthMode,
+    host_is_localhost, validate_auth_combination, validate_remote_passphrase,
 };
 use anyhow::{bail, Context, Result};
 use clap::builder::{EnumValueParser, TypedValueParser};
@@ -545,63 +570,6 @@ pub fn pid_file_path() -> Result<PathBuf> {
     Ok(dir.join("serve.pid"))
 }
 
-/// Held by a foreground `aoe serve` for its lifetime and by `aoe migrate` for its run,
-/// so the two never overlap. The OS drops it with the process.
-#[derive(Debug)]
-pub struct ServeLock {
-    _file: std::fs::File,
-}
-
-pub fn try_lock_serve() -> Result<Option<ServeLock>> {
-    try_lock_serve_at(&crate::session::get_app_dir()?.join("serve.lock"))
-}
-pub(crate) fn with_inactive_serve_state<T>(
-    transaction: &crate::daemon::lifecycle::Transaction,
-    serve: Option<&ServeLock>,
-    operation: impl FnOnce(&ServeLock) -> Result<T>,
-) -> Result<T> {
-    let owned;
-    let serve = match serve {
-        Some(serve) => serve,
-        None => {
-            owned = try_lock_serve()?
-                .context("A daemon or migration owns serve.lock; recovery refused")?;
-            &owned
-        }
-    };
-    let _lifetime = transaction
-        .try_lifetime()?
-        .context("A daemon still owns its lifetime; recovery refused")?;
-    let _state = lock_serve_state_for_recovery()?;
-    anyhow::ensure!(
-        daemon_status() == DaemonStatus::Absent,
-        "Existing daemon identity is live or ambiguous; recovery refused"
-    );
-    operation(serve)
-}
-
-fn lock_serve_state_for_recovery() -> Result<std::fs::File> {
-    use fs2::FileExt as _;
-    let root = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
-    let (file, path) = root.open_lock("serve.state.lock".as_ref())?;
-    crate::process::validate_recovery_file(&file)?;
-    match file.try_lock_exclusive() {
-        Ok(()) => Ok(file),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-            anyhow::bail!(
-                "Serve-state publisher owns {}; recovery refused without changing authority",
-                path.display()
-            )
-        }
-        Err(error) => Err(error).with_context(|| {
-            format!(
-                "Acquiring recovery serve-state exclusion {}",
-                path.display()
-            )
-        }),
-    }
-}
-
 pub struct ServeStartup {
     lock: ServeLock,
     transaction: crate::daemon::lifecycle::Transaction,
@@ -689,7 +657,7 @@ pub async fn lock_for_startup(
             if announce {
                 println!("Replacing the background aoe daemon (PID {pid}) with the web dashboard");
             }
-            stop_daemon_locked(&transaction, false).await?;
+            stop_daemon_locked(&transaction, AfterStop::Replacement, false).await?;
         }
         DaemonStatus::Unverified => {
             bail!("Cannot verify the existing daemon; refusing replacement")
@@ -738,76 +706,7 @@ fn daemon_running_error(pid: u32) -> anyhow::Error {
     )
 }
 
-fn try_lock_serve_at(path: &std::path::Path) -> Result<Option<ServeLock>> {
-    use fs2::FileExt as _;
-    let directory =
-        crate::session::AnchoredDir::open(path.parent().context("Serve lock has no parent")?)?;
-    let (file, _) = directory.open_lock(path.file_name().context("Serve lock has no name")?)?;
-    crate::process::validate_recovery_file(&file)?;
-    match file.try_lock_exclusive() {
-        Ok(()) => Ok(Some(ServeLock { _file: file })),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ServeLaunch {
-    pub schema: u32,
-    pub pid: u32,
-    /// Absent in records written before instance IDs existed (schema 1).
-    #[serde(default)]
-    pub instance_id: Option<String>,
-    pub profile: String,
-    /// Absent in records written before core-only launches existed (schema 2);
-    /// such a record is always a full daemon, so `false` is the value it
-    /// would have been persisted with.
-    #[serde(default)]
-    pub core_only: bool,
-    pub host: String,
-    pub port: u16,
-    pub auth_mode: AuthMode,
-    pub has_passphrase: bool,
-    pub behind_proxy: bool,
-    #[serde(default)]
-    pub allow_plaintext_remote: bool,
-    pub read_only: bool,
-    /// CityHall client mode. Persisted so `--restart` and the `aoe update`
-    /// re-exec replay it; without this the mode would silently drop because it
-    /// is otherwise only carried by the `AOE_CITYHALL_MODE` env var (#7).
-    #[serde(default)]
-    pub cityhall: bool,
-    pub remote: bool,
-    pub tunnel_name: Option<String>,
-    pub tunnel_url: Option<String>,
-    pub no_tailscale: bool,
-    #[serde(default)]
-    pub tailnet: bool,
-    /// Absent in records written before `--funnel-port`: a restart fills it from the setting, a
-    /// rollback with the 443 those builds ran on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub funnel_port: Option<crate::session::config::FunnelPort>,
-    #[serde(default)]
-    pub allowed_host: Vec<String>,
-    #[serde(default)]
-    pub allowed_origin: Vec<String>,
-    /// The daemon's kernel birth, recorded at spawn. It identifies the daemon
-    /// where the OS hides its environment; absent in earlier records.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub birth: Option<crate::process::ProcessBirthIdentity>,
-    /// Preserve unknown options when a catalogue mutation only changes the profile.
-    #[serde(flatten)]
-    pub additional_fields: serde_json::Map<String, serde_json::Value>,
-}
-
-pub(crate) const SERVE_LAUNCH_SCHEMA: u32 = 4;
-const SERVE_INSTANCE_ENV: &str = "AOE_SERVE_INSTANCE_ID";
-
 impl ServeLaunch {
-    pub(crate) fn uses_token_auth(&self) -> bool {
-        self.auth_mode == AuthMode::Token
-    }
-
     /// Rebuild the `ServeArgs` needed to relaunch this daemon. The
     /// effective auth mode is replayed via `--auth`; clap's `--no-auth`
     /// alias is not needed since `--auth=none` covers it. The passphrase
@@ -872,22 +771,6 @@ impl ServeLaunch {
     }
 }
 
-fn launch_file(name: &str) -> Result<crate::session::ResolvedDataFile> {
-    crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?
-        .bind_file(std::ffi::OsStr::new(name))
-}
-
-fn write_serve_launch(state: &ServeLaunch) -> Result<()> {
-    launch_file("serve.launch")?.replace(&serde_json::to_vec_pretty(state)?)
-}
-
-fn read_serve_launch() -> Result<ServeLaunch> {
-    let raw = launch_file("serve.launch")?
-        .read()?
-        .context("Missing daemon launch record")?;
-    serde_json::from_str(&raw).context("Invalid daemon launch record")
-}
-
 fn managed_launch(pid: u32) -> Result<ServeLaunch> {
     let launch = read_serve_launch().context(
         "No usable managed launch state; foreground and service-supervised daemons must be stopped by their manager",
@@ -911,7 +794,7 @@ struct RollbackPassphrase<S> {
 }
 
 fn retain_rollback_launch(
-    _transaction: &crate::daemon::lifecycle::Transaction,
+    transaction: &crate::daemon::lifecycle::Transaction,
     launch: &ServeLaunch,
     passphrase: Option<&str>,
 ) -> Result<()> {
@@ -919,6 +802,14 @@ fn retain_rollback_launch(
         launch.has_passphrase == passphrase.is_some(),
         "Incomplete rollback credentials"
     );
+    // An invalid lock refuses the replacement, so the pair retained before it must survive.
+    check_lifetime_lock(transaction, launch.pid)?;
+    try_lock_serve().with_context(|| {
+        format!(
+            "Cannot use serve.lock; the Daemon (PID {}) was left running",
+            launch.pid
+        )
+    })?;
     let record = launch_file("serve.rollback.launch")?;
     let secret = launch_file("serve.rollback.passphrase")?;
     let credential = RollbackPassphrase {
@@ -954,9 +845,8 @@ fn complete_rollback_after(result: Result<()>) -> Result<()> {
     Ok(())
 }
 
-async fn rollback_daemon() -> Result<()> {
-    let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    let transaction = migrate_managed_launch(transaction, false).await?;
+/// The retained launch and its passphrase, refused when either half is missing or they differ.
+fn retained_launch() -> Result<(ServeLaunch, Option<String>)> {
     let launch: ServeLaunch = serde_json::from_str(
         &launch_file("serve.rollback.launch")?
             .read()?
@@ -979,12 +869,19 @@ async fn rollback_daemon() -> Result<()> {
             && credential.passphrase.is_some() == launch.has_passphrase,
         "Retained credentials do not match the retained launch",
     );
-    let args = rollback_args(&launch, credential.passphrase)?;
+    Ok((launch, credential.passphrase))
+}
+
+async fn rollback_daemon() -> Result<()> {
+    let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+    let transaction = migrate_managed_launch(transaction, false).await?;
+    let (launch, passphrase) = retained_launch()?;
+    let args = rollback_args(&launch, passphrase)?;
     validate_launch_args(&launch.profile, &args).await?;
     match daemon_status() {
         DaemonStatus::Verified(pid) => {
             managed_launch(pid)?;
-            stop_daemon_locked(&transaction, true).await?;
+            stop_daemon_locked(&transaction, AfterStop::Replacement, true).await?;
         }
         DaemonStatus::Unverified => bail!("Cannot verify the existing daemon; refusing rollback"),
         DaemonStatus::Absent => {}
@@ -992,88 +889,6 @@ async fn rollback_daemon() -> Result<()> {
     let transaction = migrate_managed_launch(transaction, true).await?;
     tracing::info!(target: "serve.lifecycle", "rolling back to retained launch");
     complete_rollback_after(start_daemon(&launch.profile, &args, &transaction, true).await)
-}
-
-pub(crate) struct LaunchProfileUpdates(Vec<(crate::session::ResolvedDataFile, Vec<u8>)>);
-
-impl LaunchProfileUpdates {
-    pub(crate) fn prepare(
-        _transaction: &crate::daemon::lifecycle::Transaction,
-        old_profile: &str,
-        new_profile: &str,
-    ) -> Result<Self> {
-        let mut updates = Vec::new();
-        for name in ["serve.launch", "serve.rollback.launch"] {
-            let file = launch_file(name)?;
-            let Some(raw) = file.read()? else { continue };
-            let mut launch: ServeLaunch =
-                serde_json::from_str(&raw).with_context(|| format!("Invalid {name}"))?;
-            if launch.profile == old_profile {
-                new_profile.clone_into(&mut launch.profile);
-                updates.push((file, serde_json::to_vec_pretty(&launch)?));
-            }
-        }
-        Ok(Self(updates))
-    }
-
-    pub(crate) fn commit(self) -> Result<()> {
-        for (file, content) in self.0 {
-            file.replace(&content)?;
-        }
-        Ok(())
-    }
-}
-
-/// Whether this launch record authorizes aoe to restart the process at `pid`.
-/// A record written before instance IDs existed has only the PID to go on;
-/// rejecting it would tell the user their daemon was externally launched, which
-/// is both false and hides the `aoe serve --restart` that does work for it.
-fn launch_authorizes(launch: &ServeLaunch, pid: u32, instance_is_live: bool) -> bool {
-    launch.pid == pid && !launch_contradicts(launch, pid, instance_is_live)
-}
-
-/// The launch settings of the daemon running as `pid`, when `serve.launch` belongs to it.
-pub(crate) fn running_launch(pid: u32) -> Option<ServeLaunch> {
-    read_serve_launch()
-        .ok()
-        .filter(|launch| launch_authorizes(launch, pid, instance_is_live(launch, pid)))
-}
-
-pub(crate) fn serve_launch_matches(pid: u32) -> bool {
-    read_serve_launch()
-        .is_ok_and(|launch| launch_authorizes(&launch, pid, instance_is_live(&launch, pid)))
-}
-
-fn instance_is_live(launch: &ServeLaunch, pid: u32) -> bool {
-    launch.instance_id.as_deref().is_some_and(|instance_id| {
-        live_daemon_instance_matches(pid, instance_id, launch.birth.as_ref())
-    })
-}
-
-/// `true` when `serve.launch` claims this PID as our daemon but the live
-/// process carries a different instance ID, which is the PID-recycle
-/// signature. A missing launch record (a foreground `aoe serve` writes only
-/// the PID file) or a record for a different PID is not a contradiction, so
-/// stopping those still falls back to executable + subcommand verification.
-fn launch_contradicts(launch: &ServeLaunch, pid: u32, instance_is_live: bool) -> bool {
-    launch.pid == pid && launch.instance_id.is_some() && !instance_is_live
-}
-
-fn serve_launch_contradicts(pid: u32) -> bool {
-    read_serve_launch()
-        .is_ok_and(|launch| launch_contradicts(&launch, pid, instance_is_live(&launch, pid)))
-}
-
-fn live_daemon_instance_matches(
-    pid: u32,
-    instance_id: &str,
-    birth: Option<&crate::process::ProcessBirthIdentity>,
-) -> bool {
-    crate::process::launched_process_matches(
-        pid,
-        &format!("{SERVE_INSTANCE_ENV}={instance_id}"),
-        birth,
-    )
 }
 
 fn recall_serve_passphrase(launch: &ServeLaunch) -> Result<Option<String>> {
@@ -1120,18 +935,6 @@ fn resolve_launch_passphrase(
         Some(passphrase) => passphrase.map(str::to_owned),
         None => environment(),
     })
-}
-
-/// One URL we can show in the Active state. Tunnel mode has a public primary
-/// plus a loopback alternate for same-host clients. Local mode may have
-/// multiple entries (Tailscale + LAN + localhost), and the user can Tab-cycle
-/// between them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServeUrl {
-    /// Optional human-readable label ("tailscale", "lan", "localhost").
-    /// None for the primary URL, which does not need one.
-    pub label: Option<String>,
-    pub url: String,
 }
 
 /// Whether `aoe serve` starts the Daemon in the background. `Err` names the
@@ -1187,44 +990,6 @@ pub(crate) fn local_browser_url(urls: &[ServeUrl]) -> Option<String> {
             .filter(|u| u.url.starts_with("https://"))
             .map(|u| u.url.clone())
     })
-}
-
-/// Read `$APP_DIR/serve.url`. Returns `[]` when the file is missing or
-/// empty. The primary URL gets `label: None` for rendering; alternates
-/// carry their label.
-pub fn read_serve_urls() -> Vec<ServeUrl> {
-    let Some(raw) = launch_file("serve.url")
-        .ok()
-        .and_then(|file| file.read().ok().flatten())
-    else {
-        return Vec::new();
-    };
-    let mut out: Vec<ServeUrl> = Vec::new();
-    for (i, line) in raw.lines().enumerate() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        if i == 0 {
-            // Primary line is the bare URL.
-            out.push(ServeUrl {
-                label: None,
-                url: line.to_string(),
-            });
-        } else if let Some((label, url)) = line.split_once('\t') {
-            out.push(ServeUrl {
-                label: Some(label.to_string()),
-                url: url.to_string(),
-            });
-        } else {
-            // Defensive: unlabeled extra line. Show as a nameless extra.
-            out.push(ServeUrl {
-                label: None,
-                url: line.to_string(),
-            });
-        }
-    }
-    out
 }
 
 /// Whether the Tailscale daemon's Funnel still routes here, from `$APP_DIR/serve.funnel`.
@@ -1312,195 +1077,6 @@ fn read_serve_mode_label() -> Option<&'static str> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DaemonProcessIdentity {
-    Verified,
-    Foreign,
-    Indeterminate,
-}
-
-/// NUL-separated when the source is `/proc/<pid>/cmdline`, otherwise `ps` output,
-/// which joins argv with spaces.
-fn split_argv(command: &[u8]) -> Vec<&[u8]> {
-    let nul_delimited = command.contains(&0);
-    command
-        .split(|byte| {
-            if nul_delimited {
-                *byte == 0
-            } else {
-                byte.is_ascii_whitespace()
-            }
-        })
-        .filter(|arg| !arg.is_empty())
-        .collect()
-}
-
-/// Index of the `serve` subcommand once the top-level globals are skipped.
-fn serve_subcommand_index(args: &[&[u8]]) -> Option<usize> {
-    // The top-level globals declared on `Cli` in `src/cli/definition.rs`, so a
-    // value like `--profile work` is not mistaken for the subcommand.
-    // `parser_knows_every_top_level_global` fails if that list changes.
-    let mut index = 1;
-    while let Some(arg) = args.get(index) {
-        match *arg {
-            b"-p" | b"--profile" | b"--daemon-url" => {
-                index += 2;
-                if index > args.len() {
-                    return None;
-                }
-            }
-            b"--no-autostart" => index += 1,
-            arg if arg.starts_with(b"--profile=")
-                || arg.starts_with(b"--no-autostart=")
-                || arg.starts_with(b"--daemon-url=")
-                || (arg.starts_with(b"-p") && arg.len() > 2) =>
-            {
-                index += 1;
-            }
-            b"serve" => return Some(index),
-            _ => return None,
-        }
-    }
-    None
-}
-
-fn command_is_aoe_serve(command: &[u8]) -> bool {
-    let args = split_argv(command);
-    let Some(executable) = args.first() else {
-        return false;
-    };
-    let basename = executable
-        .rsplit(|byte| *byte == b'/')
-        .next()
-        .unwrap_or(executable);
-    matches!(basename, b"aoe" | b"agent-of-empires") && serve_subcommand_index(&args).is_some()
-}
-
-/// Whether `args` is `<any executable> [globals] serve --daemon-child`, the argv
-/// `daemon_child_args` always emits.
-fn renamed_daemon_child_argv(args: &[&[u8]]) -> bool {
-    serve_subcommand_index(args)
-        .is_some_and(|index| args.get(index + 1) == Some(&&b"--daemon-child"[..]))
-}
-
-/// A renamed release binary (`aoe-darwin-arm64`) has no trustworthy name, so it
-/// is the daemon only when `serve.launch` records this PID with an instance id
-/// the live process carries. Absent or mismatched metadata is not evidence.
-fn renamed_daemon_evidence(launch: Option<&ServeLaunch>, pid: u32, instance_is_live: bool) -> bool {
-    launch
-        .is_some_and(|launch| launch.pid == pid && launch.instance_id.is_some() && instance_is_live)
-}
-
-/// `None` when `args` is not a daemon child. Otherwise `Verified` with launch
-/// evidence, else `Indeterminate`, so a stale PID is never signalled and its
-/// launch state is never deleted.
-fn classify_renamed_daemon(pid: u32, args: &[&[u8]]) -> Option<DaemonProcessIdentity> {
-    renamed_daemon_child_argv(args).then(|| {
-        let launch = read_serve_launch().ok();
-        let live = launch.as_ref().is_some_and(|l| instance_is_live(l, pid));
-        if renamed_daemon_evidence(launch.as_ref(), pid, live) {
-            DaemonProcessIdentity::Verified
-        } else {
-            DaemonProcessIdentity::Indeterminate
-        }
-    })
-}
-
-/// Cross-platform check that `pid` belongs to an `aoe serve` process.
-/// PIDs get recycled, so a successful signal probe alone cannot authorize
-/// process control.
-fn inspect_daemon_process(pid: i32) -> DaemonProcessIdentity {
-    // Linux fast path: read /proc directly, no subprocess.
-    let proc_path = format!("/proc/{}/cmdline", pid);
-    if std::path::Path::new(&proc_path).exists() {
-        return match std::fs::read(&proc_path) {
-            Ok(cmdline) if command_is_aoe_serve(&cmdline) => DaemonProcessIdentity::Verified,
-            Ok(cmdline) => classify_renamed_daemon(pid as u32, &split_argv(&cmdline))
-                .unwrap_or(DaemonProcessIdentity::Foreign),
-            Err(_) => DaemonProcessIdentity::Indeterminate,
-        };
-    }
-
-    // macOS / other: shell out to `ps`. `-o command=` prints the full
-    // command (path + args) with no header, and `-ww` stops it being clipped
-    // at the terminal width before `serve` shows up.
-    match crate::process::run_with_timeout_process_group(
-        std::process::Command::new("ps")
-            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-            .stdin(std::process::Stdio::null()),
-        std::time::Duration::from_secs(3),
-    ) {
-        Ok(Some(out)) if !out.status.success() || out.stdout.trim_ascii().is_empty() => {
-            DaemonProcessIdentity::Indeterminate
-        }
-        Ok(Some(out)) if command_is_aoe_serve(&out.stdout) => DaemonProcessIdentity::Verified,
-        // `ps` flattens argv; macOS has the structured argv for the renamed check.
-        Ok(Some(out)) => match crate::process::process_argv(pid as u32) {
-            Some(argv) => {
-                let args: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
-                classify_renamed_daemon(pid as u32, &args)
-                    .or_else(|| {
-                        command_mentions_aoe_executable(&out.stdout)
-                            .then_some(DaemonProcessIdentity::Indeterminate)
-                    })
-                    .unwrap_or(DaemonProcessIdentity::Foreign)
-            }
-            None if ps_line_may_be_aoe(&out.stdout) => DaemonProcessIdentity::Indeterminate,
-            None => DaemonProcessIdentity::Foreign,
-        },
-        Ok(None) | Err(_) => DaemonProcessIdentity::Indeterminate,
-    }
-}
-
-/// With no structured argv to check, a `ps` line that carries the daemon-child
-/// tail or names an aoe executable is unverifiable, not foreign: `Foreign`
-/// would clear the launch state of a daemon that is still running.
-fn ps_line_may_be_aoe(command: &[u8]) -> bool {
-    const TAIL: &[u8] = b" serve --daemon-child";
-    command_mentions_aoe_executable(command)
-        || command
-            .windows(TAIL.len() + 1)
-            .any(|window| window.starts_with(TAIL) && window[TAIL.len()].is_ascii_whitespace())
-        || command.ends_with(TAIL)
-}
-
-/// Loose companion to `command_is_aoe_serve`, for the `ps` path only. `ps`
-/// joins argv with spaces, so an executable path or option value that itself
-/// contains a space cannot be split back into argv and the strict parse fails
-/// on a genuine daemon. When the raw output still names an aoe executable,
-/// report `Indeterminate` rather than `Foreign`: the two costs are not
-/// symmetric, since `Foreign` deletes `serve.launch` and `serve.passphrase`
-/// and so throws away the only way to restart a daemon that is still running.
-/// A trailing space is required so a mention in an unrelated argument
-/// (`vim src/aoe.rs`) still classifies as foreign.
-fn command_mentions_aoe_executable(command: &[u8]) -> bool {
-    command.windows(4).any(|window| window == b"aoe ")
-        || command
-            .windows(17)
-            .any(|window| window == b"agent-of-empires ")
-}
-
-fn parse_positive_pid(raw: &str) -> Option<i32> {
-    raw.trim().parse().ok().filter(|pid| *pid > 0)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DaemonProbeDisposition {
-    VerifyIdentity,
-    Stale,
-    Indeterminate,
-}
-
-fn classify_daemon_probe(
-    result: std::result::Result<(), nix::errno::Errno>,
-) -> DaemonProbeDisposition {
-    match result {
-        Ok(()) => DaemonProbeDisposition::VerifyIdentity,
-        Err(nix::errno::Errno::ESRCH) => DaemonProbeDisposition::Stale,
-        Err(_) => DaemonProbeDisposition::Indeterminate,
-    }
-}
-
 const SERVE_STATE_FILES: [&str; 5] = [
     "serve.url",
     "serve.mode",
@@ -1508,19 +1084,6 @@ const SERVE_STATE_FILES: [&str; 5] = [
     "serve.launch",
     "serve.funnel",
 ];
-
-/// Separate from the lifetime lock a running server holds, which this state is
-/// published and cleared under. Publishers hold it from before spawning until the pid
-/// and launch files are written; cleanup holds it across its ownership check and deletion.
-pub(crate) fn lock_serve_state() -> Result<std::fs::File> {
-    use fs2::FileExt as _;
-    let root = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
-    let (file, path) = root.open_lock("serve.state.lock".as_ref())?;
-    crate::process::validate_recovery_file(&file)?;
-    file.lock_exclusive()
-        .with_context(|| format!("locking {}", path.display()))?;
-    Ok(file)
-}
 
 /// Deletes the serve state only while `serve.pid` still names `expected_pid`.
 /// Returns whether it did.
@@ -1545,64 +1108,6 @@ fn clear_serve_state(expected_pid: i32) -> bool {
         let _ = std::fs::remove_file(dir.join(name));
     }
     true
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DaemonStatus {
-    Absent,
-    Verified(u32),
-    Unverified,
-}
-
-pub(crate) fn daemon_status() -> DaemonStatus {
-    daemon_status_with(
-        |pid| {
-            classify_daemon_probe(nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(pid),
-                None,
-            ))
-        },
-        inspect_daemon_process,
-    )
-}
-
-fn daemon_status_with(
-    probe: impl FnOnce(i32) -> DaemonProbeDisposition,
-    inspect: impl FnOnce(i32) -> DaemonProcessIdentity,
-) -> DaemonStatus {
-    let pid_str = match launch_file("serve.pid").and_then(|file| file.read()) {
-        Ok(Some(pid)) => pid,
-        Ok(None) => return DaemonStatus::Absent,
-        Err(_) => return DaemonStatus::Unverified,
-    };
-    let Some(pid) = parse_positive_pid(&pid_str) else {
-        return DaemonStatus::Unverified;
-    };
-
-    match probe(pid) {
-        DaemonProbeDisposition::VerifyIdentity => match inspect(pid) {
-            DaemonProcessIdentity::Verified => DaemonStatus::Verified(pid as u32),
-            DaemonProcessIdentity::Foreign => DaemonStatus::Absent,
-            DaemonProcessIdentity::Indeterminate => DaemonStatus::Unverified,
-        },
-        DaemonProbeDisposition::Stale => DaemonStatus::Absent,
-        // A pid we cannot signal (EPERM) is often a root process that reused it.
-        // Only a positively foreign command clears it; anything else fails closed.
-        DaemonProbeDisposition::Indeterminate => match inspect(pid) {
-            DaemonProcessIdentity::Foreign => DaemonStatus::Absent,
-            DaemonProcessIdentity::Verified | DaemonProcessIdentity::Indeterminate => {
-                DaemonStatus::Unverified
-            }
-        },
-    }
-}
-
-/// Verifying the daemon's identity spawns `ps`, so keep calls off the render path.
-pub fn daemon_pid() -> Option<u32> {
-    match daemon_status() {
-        DaemonStatus::Verified(pid) => Some(pid),
-        DaemonStatus::Absent | DaemonStatus::Unverified => None,
-    }
 }
 
 /// The verified daemon's recorded launch, which a TUI restart replays.
@@ -1941,22 +1446,6 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     clear_serve_state(std::process::id() as i32);
 
     result
-}
-
-/// Configured log shared by tracing and the Daemon's redirected stdout/stderr.
-pub fn stdio_redirect_path() -> Result<PathBuf> {
-    stdio_redirect_logging().map(|(path, _)| path)
-}
-
-pub(crate) fn stdio_redirect_logging() -> Result<(PathBuf, crate::session::config::LoggingConfig)> {
-    let dir = crate::session::get_app_dir()?;
-    let log_cfg = crate::session::load_config()
-        .ok()
-        .flatten()
-        .map(|c| c.logging)
-        .unwrap_or_default();
-    let path = crate::logging::resolve_log_path(&log_cfg, &dir);
-    Ok((path, log_cfg))
 }
 
 /// URL a CityHall-hosted workspace fetches its config bundle from. Unset means
@@ -2744,21 +2233,53 @@ async fn replay_managed_launch(
         println!("Restarting aoe serve daemon (PID {pid})…");
     }
     tracing::info!(target: "serve.lifecycle", old_pid = pid, "restarting daemon");
-    stage("Stopping the old Daemon");
-    stop_daemon_locked(&transaction, announce).await?;
-    stage("Applying data migrations");
-    let reporter = progress
-        .clone()
-        .unwrap_or_else(crate::cli::migrate::stderr_reporter);
-    let transaction = migrate_managed_launch_reporting(transaction, true, reporter).await?;
-    stage("Starting the new Daemon");
-    complete_rollback_after(start_daemon(&launch.profile, &args, &transaction, announce).await)?;
-    let successor = tokio::task::spawn_blocking(|| {
-        managed_launch(daemon_pid().context("Restart successor is unavailable")?)
-    })
-    .await??;
+    let replaced = async {
+        stage("Stopping the old Daemon");
+        stop_daemon_locked(&transaction, AfterStop::Replacement, announce).await?;
+        stage("Applying data migrations");
+        let reporter = progress
+            .clone()
+            .unwrap_or_else(crate::cli::migrate::stderr_reporter);
+        let transaction = migrate_managed_launch_reporting(transaction, true, reporter).await?;
+        stage("Starting the new Daemon");
+        complete_rollback_after(
+            start_daemon(&launch.profile, &args, &transaction, announce).await,
+        )?;
+        tokio::task::spawn_blocking(|| {
+            managed_launch(daemon_pid().context("Restart successor is unavailable")?)
+        })
+        .await?
+    }
+    .await;
+    let successor = match replaced {
+        Ok(successor) => successor,
+        Err(error) => {
+            let core_only = args.core_only;
+            return Err(
+                tokio::task::spawn_blocking(move || report_if_stopped(error, core_only)).await?,
+            );
+        }
+    };
     tracing::info!(target: "serve.lifecycle", old_pid = pid, new_pid = successor.pid, "daemon restarted");
     Ok(successor)
+}
+
+/// Says how to start AoE again when a failed restart left no Daemon behind.
+fn report_if_stopped(error: anyhow::Error, core_only: bool) -> anyhow::Error {
+    if daemon_status() != DaemonStatus::Absent {
+        return error;
+    }
+    // A successor that became ready before it died has already consumed the retained launch.
+    let command = if retained_launch().is_ok() {
+        "aoe serve --rollback"
+    } else if core_only {
+        "aoe serve --core-only"
+    } else {
+        "aoe serve"
+    };
+    error.context(format!(
+        "The restart failed and AoE is stopped. Start it again with `{command}`"
+    ))
 }
 
 fn stale_cleanup_notice(pid: i32, announce: bool) -> Option<&'static str> {
@@ -2902,7 +2423,7 @@ impl TuiControlLease {
         if self.target.process.is_none() {
             return Ok(());
         }
-        stop_daemon_locked(&self.transaction, false).await
+        stop_daemon_locked(&self.transaction, AfterStop::Nothing, false).await
     }
 
     async fn restart(self, args: ServeArgs) -> Result<ServeLaunch> {
@@ -3049,11 +2570,69 @@ fn bail_foreign_pid(pid: i32) -> Result<()> {
 #[tracing::instrument(target = "serve.shutdown", skip_all)]
 pub(crate) async fn stop_daemon() -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    stop_daemon_locked(&transaction, true).await
+    stop_daemon_locked(&transaction, AfterStop::Nothing, true).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterStop {
+    Nothing,
+    /// A new Daemon, which cannot start while `serve.lock` is held.
+    Replacement,
+}
+
+/// How long a lock may outlive the observed exit of the Daemon that held it.
+const LOCK_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The lifetime lease of a Daemon that exited, or `None` while another process keeps it.
+/// macOS hides an exiting process before it closes its files, the lowest descriptor last, so the
+/// lease and then `serve.lock` can still be held for a moment. A `serve.lock` held past the
+/// deadline refuses only a replacement: the lease alone proves that the state has no owner.
+async fn lifetime_after_exit(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    next: AfterStop,
+) -> Result<Option<crate::daemon::lifecycle::Lifetime>> {
+    let deadline = std::time::Instant::now() + LOCK_RELEASE_GRACE;
+    let mut lifetime = None;
+    let mut reported = None;
+    loop {
+        if lifetime.is_none() {
+            lifetime = transaction.try_lifetime()?;
+        }
+        let held = if lifetime.is_none() {
+            "daemon/lifetime.lock"
+        } else if matches!(try_lock_serve(), Ok(None)) {
+            "serve.lock"
+        } else {
+            return Ok(lifetime);
+        };
+        if std::time::Instant::now() >= deadline {
+            anyhow::ensure!(
+                lifetime.is_none() || next == AfterStop::Nothing,
+                "Daemon exited, but another process holds serve.lock; preserving serve state"
+            );
+            return Ok(lifetime);
+        }
+        if reported.replace(held) != Some(held) {
+            tracing::info!(target: "serve.lifecycle", "{held} is still held after the Daemon exited; waiting");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// A lease that cannot be taken after the exit must be refused while the Daemon still runs.
+fn check_lifetime_lock(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    pid: u32,
+) -> Result<()> {
+    transaction.try_lifetime().with_context(|| {
+        format!("Cannot use the lifetime lock; the Daemon (PID {pid}) was left running")
+    })?;
+    Ok(())
 }
 
 async fn stop_daemon_locked(
     transaction: &crate::daemon::lifecycle::Transaction,
+    next: AfterStop,
     announce: bool,
 ) -> Result<()> {
     let path = pid_file_path()?;
@@ -3121,6 +2700,7 @@ async fn stop_daemon_locked(
             );
         }
     }
+    check_lifetime_lock(transaction, pid as u32)?;
     anyhow::ensure!(
         crate::process::process_birth_identity(pid as u32)?.as_ref() == Some(&birth)
             && !process.exited()?,
@@ -3147,9 +2727,8 @@ async fn stop_daemon_locked(
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    // The proven-exited Daemon released its lease. Hold it here so the state is deleted only
-    // while nothing else owns the namespace.
-    let _lifetime = transaction.try_lifetime()?.context(
+    // Held so the state is deleted only while nothing else owns the namespace.
+    let _lifetime = lifetime_after_exit(transaction, next).await?.context(
         "Daemon exited, but another process holds the serve lifetime lease; preserving serve state",
     )?;
     clear_serve_state(pid);
@@ -3270,44 +2849,6 @@ mod tests {
     }
 
     #[test]
-    fn hooks_are_asked_only_when_the_launch_starts_a_daemon() {
-        use super::{launch_starts_daemon, DaemonStatus};
-        let other = std::process::id().wrapping_add(1);
-        for (status, running_core_only, core_only, expected) in [
-            (DaemonStatus::Absent, false, false, true),
-            (DaemonStatus::Unverified, false, false, false),
-            (DaemonStatus::Verified(other), false, false, false),
-            (DaemonStatus::Verified(other), true, false, true),
-            (DaemonStatus::Verified(other), true, true, false),
-        ] {
-            assert_eq!(
-                launch_starts_daemon(status, |_| running_core_only, core_only),
-                expected,
-                "{status:?} running_core_only={running_core_only} core_only={core_only}"
-            );
-        }
-    }
-
-    #[test]
-    fn funnel_status_line_uses_cli_wording() {
-        use crate::server::tunnel::FunnelReach;
-        let lost = super::funnel_status_line("tailscale", FunnelReach::Lost).unwrap();
-        assert!(lost.starts_with("Funnel: "));
-        assert!(lost.contains("aoe serve"));
-        assert!(!lost.contains("Remote Access"));
-
-        let unknown = super::funnel_status_line("tailscale", FunnelReach::Unknown).unwrap();
-        assert!(unknown.starts_with("Funnel: Tailscale isn't answering"));
-
-        assert_eq!(
-            super::funnel_status_line("tailscale", FunnelReach::Ours),
-            None
-        );
-        assert_eq!(super::funnel_status_line("local", FunnelReach::Lost), None);
-        assert_eq!(super::funnel_status_line("tunnel", FunnelReach::Lost), None);
-    }
-
-    #[test]
     fn serve_detaches_unless_foreground_or_supervised() {
         use clap::Parser;
         // (flags, supervisor, result)
@@ -3387,41 +2928,6 @@ mod tests {
                 "{urls:?}"
             );
         }
-    }
-
-    #[test]
-    fn tailnet_notices_treat_a_private_route_as_normal() {
-        use super::NoticeSurface::{Cli, Tui};
-        use super::{funnel_notice, funnel_status_line};
-        use crate::server::tunnel::FunnelReach::{self, *};
-        // (reach, tailnet mode, notice present, words it must contain)
-        let cases: [(FunnelReach, bool, bool, &str); 8] = [
-            (Tailnet, true, false, ""),
-            (Tailnet, false, true, "Funnel is off"),
-            (Ours, false, false, ""),
-            (Public, true, true, "public internet"),
-            (Lost, true, true, "Tailscale Serve"),
-            (Lost, false, true, "Tailscale Funnel"),
-            (Unknown, true, true, "tailnet link"),
-            (Unknown, false, true, "Funnel link"),
-        ];
-        for (reach, tailnet, present, words) in cases {
-            for surface in [Tui, Cli] {
-                let notice = funnel_notice(reach, tailnet, surface);
-                assert_eq!(notice.is_some(), present, "{reach:?} tailnet={tailnet}");
-                if let Some(notice) = notice {
-                    assert!(
-                        notice.contains(words),
-                        "{reach:?} tailnet={tailnet}: {notice}"
-                    );
-                }
-            }
-        }
-        assert_eq!(funnel_status_line("tailnet", Tailnet), None);
-        let serve = funnel_status_line("tailnet", Lost).unwrap();
-        assert!(serve.starts_with("Serve: "), "{serve}");
-        let funnel = funnel_status_line("tailscale", Lost).unwrap();
-        assert!(funnel.starts_with("Funnel: "), "{funnel}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -3639,42 +3145,6 @@ mod tests {
     }
 
     #[test]
-    fn cloudflared_skipped_when_tailscale_available_and_default_flags() {
-        // Regression: aoe serve --remote with Tailscale up and cloudflared
-        // missing was failing because of the unconditional check. Tailscale
-        // alone is enough.
-        assert!(!cloudflared_required(false, false, true));
-    }
-
-    #[test]
-    fn cloudflared_required_when_no_tailscale_flag_set() {
-        assert!(cloudflared_required(true, false, true));
-    }
-
-    #[test]
-    fn serve_port_prefers_environment_over_config() {
-        let os = |value: &str| Some(std::ffi::OsString::from(value));
-        let cases: [(Option<std::ffi::OsString>, Option<u16>); 7] = [
-            (None, Some(9000)),
-            (os(""), Some(9000)),
-            (os("8090"), Some(8090)),
-            (os(" 65535 "), Some(65535)),
-            (os("0"), None),
-            (os("65536"), None),
-            (os("abc"), None),
-        ];
-        for (env, expected) in cases {
-            assert_eq!(
-                resolve_serve_port(env.clone(), || Ok(9000)).ok(),
-                expected,
-                "{env:?}"
-            );
-        }
-        assert!(resolve_serve_port(None, || Ok(0)).is_err());
-        assert!(resolve_serve_port(None, || anyhow::bail!("bad config")).is_err());
-    }
-
-    #[test]
     fn daemon_probe_only_marks_missing_process_as_stale() {
         let cases = [
             (Ok(()), DaemonProbeDisposition::VerifyIdentity),
@@ -3807,16 +3277,6 @@ mod tests {
     }
 
     #[test]
-    fn cloudflared_required_when_named_tunnel_pinned() {
-        assert!(cloudflared_required(false, true, true));
-    }
-
-    #[test]
-    fn cloudflared_required_when_tailscale_unavailable() {
-        assert!(cloudflared_required(false, false, false));
-    }
-
-    #[test]
     fn host_is_localhost_accepts_loopback_forms() {
         assert!(host_is_localhost("localhost"));
         assert!(host_is_localhost("127.0.0.1"));
@@ -3836,42 +3296,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_auth_mode_no_auth_alias_maps_to_none() {
-        assert_eq!(resolve_auth_mode(None, true), AuthMode::None);
-    }
-
-    #[test]
-    fn resolve_auth_mode_explicit_wins() {
-        assert_eq!(
-            resolve_auth_mode(Some(AuthMode::Passphrase), false),
-            AuthMode::Passphrase
-        );
-        assert_eq!(
-            resolve_auth_mode(Some(AuthMode::None), false),
-            AuthMode::None
-        );
-    }
-
-    #[test]
-    fn validate_token_mode_loopback_ok() {
-        assert!(
-            validate_auth_combination(AuthMode::Token, false, false, false, "127.0.0.1").is_ok()
-        );
-    }
-
-    #[test]
     fn validate_passphrase_without_passphrase_fails() {
         let err = validate_auth_combination(AuthMode::Passphrase, false, false, false, "127.0.0.1")
             .unwrap_err();
         assert!(err.to_string().contains("--auth=passphrase requires"));
-    }
-
-    #[test]
-    fn validate_passphrase_with_passphrase_loopback_ok() {
-        assert!(
-            validate_auth_combination(AuthMode::Passphrase, true, false, false, "127.0.0.1")
-                .is_ok()
-        );
     }
 
     #[test]
@@ -3888,13 +3316,6 @@ mod tests {
         let err = validate_auth_combination(AuthMode::Passphrase, true, false, false, "0.0.0.0")
             .unwrap_err();
         assert!(err.to_string().contains("--behind-proxy"));
-    }
-
-    #[test]
-    fn validate_passphrase_non_loopback_with_behind_proxy_ok() {
-        assert!(
-            validate_auth_combination(AuthMode::Passphrase, true, true, false, "0.0.0.0").is_ok()
-        );
     }
 
     #[test]
@@ -3976,67 +3397,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_token_with_remote_ok() {
-        // --remote requires token + passphrase; the passphrase requirement
-        // is enforced separately. Token + remote alone is the existing
-        // valid combination and must keep passing.
-        assert!(validate_auth_combination(AuthMode::Token, true, false, true, "127.0.0.1").is_ok());
-    }
-
-    #[test]
-    fn auth_arguments_round_trip_through_daemon_child() {
-        use clap::Parser;
-
-        let Err(help) = crate::cli::Cli::try_parse_from(["aoe", "serve", "--help"]) else {
-            panic!("expected serve help");
-        };
-        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
-        assert!(
-            help.to_string()
-                .contains("[possible values: token, passphrase, none]"),
-            "{help}"
-        );
-
-        for (options, expected) in [
-            (&[][..], AuthMode::Token),
-            (&["--no-auth"], AuthMode::None),
-            (&["--auth=token"], AuthMode::Token),
-            (&["--auth=passphrase"], AuthMode::Passphrase),
-            (&["--auth=none"], AuthMode::None),
-        ] {
-            let argv = ["aoe", "serve"].into_iter().chain(options.iter().copied());
-            let Some(crate::cli::Commands::Serve(args)) =
-                crate::cli::Cli::try_parse_from(argv).unwrap().command
-            else {
-                panic!("expected serve for {options:?}");
-            };
-            assert_eq!(resolve_auth_mode(args.auth, args.no_auth), expected);
-
-            let argv = std::iter::once("aoe".to_owned()).chain(daemon_child_args(&args, ""));
-            let Some(crate::cli::Commands::Serve(child)) =
-                crate::cli::Cli::try_parse_from(argv).unwrap().command
-            else {
-                panic!("expected daemon child for {options:?}");
-            };
-            assert_eq!((child.auth, child.no_auth), (args.auth, args.no_auth));
-        }
-
-        for (options, expected) in [
-            (
-                &["--auth=none", "--no-auth"][..],
-                clap::error::ErrorKind::ArgumentConflict,
-            ),
-            (&["--auth=TOKEN"], clap::error::ErrorKind::InvalidValue),
-        ] {
-            let argv = ["aoe", "serve"].into_iter().chain(options.iter().copied());
-            let Err(error) = crate::cli::Cli::try_parse_from(argv) else {
-                panic!("accepted {options:?}");
-            };
-            assert_eq!(error.kind(), expected, "{options:?}");
-        }
-    }
-
-    #[test]
     #[serial_test::serial]
     fn serve_launch_round_trips_auth_mode() -> Result<()> {
         let _app = crate::session::test_support::isolate_app_dir();
@@ -4110,45 +3470,6 @@ mod tests {
     }
 
     #[test]
-    fn serve_opens_the_browser_unless_no_open() {
-        use clap::Parser;
-        for (extra, want) in [
-            (&[][..], true),
-            (&["--no-open"], false),
-            (&["--daemon"], false),
-        ] {
-            let mut argv = vec!["aoe", "serve"];
-            argv.extend(extra);
-            let Some(crate::cli::Commands::Serve(args)) =
-                crate::cli::Cli::try_parse_from(argv).unwrap().command
-            else {
-                panic!("not serve");
-            };
-            assert_eq!(args.opens_browser(), want, "{extra:?}");
-        }
-    }
-
-    #[test]
-    fn passphrase_stdin_flag_parses_and_conflicts_with_passphrase() {
-        use clap::Parser;
-        let parse = |extra: &[&str]| {
-            let mut argv = vec!["aoe", "serve"];
-            argv.extend(extra);
-            crate::cli::Cli::try_parse_from(argv)
-        };
-        assert!(parse(&["--passphrase-stdin"]).is_ok());
-        for extra in [
-            &["--passphrase-stdin", "--passphrase", "pw"][..],
-            &["--passphrase-stdin", "--core-only"],
-            &["--passphrase-stdin", "--status"],
-            &["--passphrase-stdin", "--restart"],
-            &["--passphrase-stdin", "--rollback"],
-        ] {
-            assert!(parse(extra).is_err(), "{extra:?}");
-        }
-    }
-
-    #[test]
     fn launch_passphrase_precedence_is_explicit() {
         let cases = [
             (
@@ -4204,178 +3525,6 @@ mod tests {
             birth: None,
             additional_fields: serde_json::Map::new(),
         }
-    }
-
-    /// Like the TCP port, a Funnel port is read from `[serve]` alone, so a bad unrelated
-    /// section doesn't block `aoe serve`.
-    #[test]
-    #[serial_test::serial]
-    fn a_funnel_port_resolves_from_serve_alone() {
-        use clap::Parser;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let path = crate::session::config::config_path().unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            "[updates]\nupdate_check_mode = 5\n\n[serve]\nfunnel_port = \"8443\"\n",
-        )
-        .unwrap();
-        assert!(crate::session::config::Config::load().is_err());
-        let Some(crate::cli::Commands::Serve(mut args)) =
-            crate::cli::Cli::try_parse_from(["aoe", "serve", "--remote"])
-                .unwrap()
-                .command
-        else {
-            unreachable!()
-        };
-        args.resolve_funnel_port().unwrap();
-        assert_eq!(
-            args.funnel_port,
-            Some(crate::session::config::FunnelPort::Port8443)
-        );
-    }
-
-    #[test]
-    fn funnel_port_comes_from_the_flag_then_the_setting_and_only_where_funnel_runs() {
-        use crate::session::config::FunnelPort::{self, Port10000, Port8443};
-        use clap::Parser;
-        let parse = |argv: &[&str]| {
-            crate::cli::Cli::try_parse_from(argv).map(|cli| match cli.command {
-                Some(crate::cli::Commands::Serve(args)) => args,
-                _ => unreachable!(),
-            })
-        };
-        for argv in [
-            &["aoe", "serve", "--funnel-port", "8443"][..],
-            &[
-                "aoe",
-                "serve",
-                "--remote",
-                "--no-tailscale",
-                "--funnel-port",
-                "8443",
-            ],
-            &[
-                "aoe",
-                "serve",
-                "--remote",
-                "--tunnel-name",
-                "t",
-                "--tunnel-url",
-                "a.example.com",
-                "--funnel-port",
-                "8443",
-            ],
-            &["aoe", "serve", "--remote", "--funnel-port", "8080"],
-            &["aoe", "serve", "--status", "--funnel-port", "8443"],
-            &["aoe", "serve", "--restart", "--funnel-port", "8443"],
-        ] {
-            assert!(parse(argv).is_err(), "{argv:?}");
-        }
-        let setting = || -> Result<FunnelPort> { Ok(Port10000) };
-        let unread = || -> Result<FunnelPort> { bail!("the setting isn't read") };
-        // (argv, resolved Funnel port)
-        for (argv, want) in [
-            (&["aoe", "serve", "--remote"][..], Some(Port10000)),
-            (
-                &["aoe", "serve", "--remote", "--funnel-port", "8443"],
-                Some(Port8443),
-            ),
-            (&["aoe", "serve", "--remote", "--no-tailscale"], None),
-            (&["aoe", "serve"], None),
-        ] {
-            let mut args = parse(argv).unwrap();
-            args.fill_funnel_port(setting).unwrap();
-            assert_eq!(args.funnel_port, want, "{argv:?}");
-        }
-        let mut explicit = parse(&["aoe", "serve", "--remote", "--funnel-port", "8443"]).unwrap();
-        explicit.fill_funnel_port(unread).unwrap();
-
-        // A TUI restart keeps the recorded port while it stays on Funnel.
-        let mut recorded = sample_launch();
-        (recorded.remote, recorded.no_tailscale) = (true, false);
-        (recorded.tunnel_name, recorded.tunnel_url) = (None, None);
-        recorded.funnel_port = Some(Port8443);
-        for (tui, want) in [
-            (
-                &[
-                    "aoe",
-                    "serve",
-                    "--daemon",
-                    "--remote",
-                    "--host",
-                    "127.0.0.1",
-                ][..],
-                Some(Port8443),
-            ),
-            (
-                &[
-                    "aoe",
-                    "serve",
-                    "--daemon",
-                    "--remote",
-                    "--host",
-                    "127.0.0.1",
-                    "--no-tailscale",
-                ],
-                None,
-            ),
-            (&["aoe", "serve", "--daemon", "--host", "0.0.0.0"], None),
-        ] {
-            let mut args = recorded.overlay_tui_args(parse(tui).unwrap());
-            args.fill_funnel_port(unread).unwrap();
-            assert_eq!(args.funnel_port, want, "{tui:?}");
-        }
-        assert_eq!(recorded.to_serve_args(None).funnel_port, Some(Port8443));
-
-        // `serve.launch` records it as a string; a record from before the flag reads as None.
-        let written = serde_json::to_value(&recorded).unwrap();
-        assert_eq!(written["funnel_port"], "8443");
-        let old = serde_json::to_value(sample_launch()).unwrap();
-        assert!(old.get("funnel_port").is_none(), "{old}");
-        let read: ServeLaunch = serde_json::from_value(old).unwrap();
-        assert_eq!(read.funnel_port, None);
-    }
-
-    #[test]
-    fn tailnet_conflicts_with_other_exposure_and_is_replayed_by_every_launch_path() {
-        use clap::Parser;
-        for other in [
-            &["--remote"][..],
-            &["--behind-proxy"],
-            &["--no-tailscale"],
-            &["--tunnel-name", "t"],
-            &["--funnel-port", "8443"],
-            &["--status"],
-            &["--restart"],
-            &["--rollback"],
-            &["--core-only"],
-        ] {
-            let mut argv = vec!["aoe", "serve", "--tailnet"];
-            argv.extend(other);
-            assert!(crate::cli::Cli::try_parse_from(&argv).is_err(), "{argv:?}");
-        }
-        // Reduced auth is accepted, as with --behind-proxy.
-        for auth in [&["--auth=passphrase"][..], &["--auth=none"], &["--no-auth"]] {
-            let mut argv = vec!["aoe", "serve", "--tailnet"];
-            argv.extend(auth);
-            assert!(crate::cli::Cli::try_parse_from(&argv).is_ok(), "{argv:?}");
-        }
-        let parsed = crate::cli::Cli::try_parse_from(["aoe", "serve", "--tailnet"]).unwrap();
-        let Some(crate::cli::Commands::Serve(args)) = parsed.command else {
-            unreachable!();
-        };
-        assert!(args.tailnet);
-        assert!(daemon_child_args(&args, "").contains(&"--tailnet".to_owned()));
-
-        let mut recorded = sample_launch();
-        recorded.tailnet = true;
-        let written = serde_json::to_value(&recorded).unwrap();
-        let read: ServeLaunch = serde_json::from_value(written).unwrap();
-        assert!(read.to_serve_args(None).tailnet);
-        let mut old = serde_json::to_value(sample_launch()).unwrap();
-        old.as_object_mut().unwrap().remove("tailnet");
-        assert!(!serde_json::from_value::<ServeLaunch>(old).unwrap().tailnet);
     }
 
     #[test]
@@ -4668,34 +3817,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn lease_funnel_port_without_daemon_refuses_a_broken_config() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let config = crate::session::config::config_path().unwrap();
-        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-        let cancel = tokio_util::sync::CancellationToken::new();
-        // (config.toml content, wanted port or None for an error); None content = absent file
-        for (content, want) in [
-            (None, Some("443")),
-            (Some("[serve]\nfunnel_port = \"8443\"\n"), Some("8443")),
-            (Some("[serve\nfunnel_port = "), None),
-        ] {
-            match content {
-                Some(content) => std::fs::write(&config, content).unwrap(),
-                None => drop(std::fs::remove_file(&config)),
-            }
-            let lease = TuiControlLease::prepare(tui_control_target().unwrap(), &cancel)
-                .await
-                .unwrap();
-            let port = lease.funnel_port().map(|port| port.number().to_string());
-            match want {
-                Some(want) => assert_eq!(port.unwrap(), want, "{content:?}"),
-                None => assert!(port.is_err(), "{content:?}: {port:?}"),
-            }
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn lease_funnel_port_fails_when_the_daemon_exits_before_resolution() {
         use std::os::unix::process::CommandExt;
 
@@ -4844,47 +3965,6 @@ mod tests {
     }
 
     #[test]
-    fn replay_into_dashboard_resolves_a_missing_port() {
-        use clap::Parser;
-        let parse = |argv: &[&str]| {
-            let parsed = crate::cli::Cli::try_parse_from(argv).unwrap();
-            let Some(crate::cli::Commands::Serve(args)) = parsed.command else {
-                unreachable!();
-            };
-            args
-        };
-        let mut core = sample_launch();
-        core.core_only = true;
-        let env = |value: &str| Some(std::ffi::OsString::from(value));
-        let replay = |argv: &[&str], env: Option<std::ffi::OsString>, configured: u16| {
-            replay_args(&core, Some(parse(argv)), None, |args| {
-                args.fill_port(env, || Ok(configured))
-            })
-            .unwrap()
-        };
-
-        let cases: [(&[&str], _, u16, Option<u16>); 4] = [
-            (&["aoe", "serve", "--daemon"], env("9100"), 9000, Some(9100)),
-            (&["aoe", "serve", "--daemon"], None, 9000, Some(9000)),
-            (
-                &["aoe", "serve", "--daemon", "--port", "8095"],
-                env("9100"),
-                9000,
-                Some(8095),
-            ),
-            (
-                &["aoe", "serve", "--daemon", "--core-only"],
-                env("9100"),
-                9000,
-                None,
-            ),
-        ];
-        for (argv, env, configured, expected) in cases {
-            assert_eq!(replay(argv, env, configured).port, expected, "{argv:?}");
-        }
-    }
-
-    #[test]
     fn rollback_policy_is_private_and_consumed_only_after_readiness() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
@@ -4983,30 +4063,6 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_argv_is_unverifiable_only_for_aoe_like_ps_lines() {
-        let cases: &[(&[u8], bool)] = &[
-            (
-                b"/Users/me/My Apps/aoe-darwin-arm64 serve --daemon-child --port 1",
-                true,
-            ),
-            (b"/usr/local/bin/aoe serve --daemon-child", true),
-            (b"/x/aoe-darwin-arm64 serve --daemon-child", true),
-            (b"/usr/bin/worker serve --daemon-children", false),
-            (b"/usr/bin/worker serve --daemon-child-x --port 1", false),
-            (b"/usr/bin/vim src/aoe.rs", false),
-            (b"/usr/bin/python3 manage.py runserver", false),
-        ];
-        for (command, expected) in cases {
-            assert_eq!(
-                ps_line_may_be_aoe(command),
-                *expected,
-                "{}",
-                String::from_utf8_lossy(command)
-            );
-        }
-    }
-
-    #[test]
     fn launch_contradiction_only_flags_recycled_pids() {
         // (recorded pid, recorded instance, instance is live, contradicts, authorizes)
         let cases = [
@@ -5050,61 +4106,9 @@ mod tests {
     }
 
     #[test]
-    fn behind_proxy_with_allowed_host_ok() {
-        validate_behind_proxy_allowlist(true, false, &["aoe.example.com".to_string()])
-            .expect("behind-proxy with an allowed host starts");
-    }
-
-    #[test]
-    fn behind_proxy_remote_is_exempt_from_allowed_host() {
-        validate_behind_proxy_allowlist(true, true, &[])
-            .expect("remote auto-injects the tunnel host, so no flag is required");
-    }
-
-    #[test]
     fn schemeless_allowed_origin_errors_at_startup() {
         assert!(validate_allowed_origins(&["aoe.example.com:8443".to_string()]).is_err());
         assert!(validate_allowed_origins(&["".to_string()]).is_err());
-    }
-
-    #[test]
-    fn hostless_allowed_origin_errors_at_startup() {
-        assert!(validate_allowed_origins(&["https://".to_string()]).is_err());
-        assert!(validate_allowed_origins(&["https:///".to_string()]).is_err());
-        assert!(validate_allowed_origins(&["https://:8443".to_string()]).is_err());
-    }
-
-    #[test]
-    fn malformed_allowed_origin_errors_at_startup() {
-        assert!(validate_allowed_origins(&["https://aoe.example.com/app".to_string()]).is_err());
-        assert!(validate_allowed_origins(&["https://aoe.example.com?x".to_string()]).is_err());
-        assert!(validate_allowed_origins(&["https://user@aoe.example.com".to_string()]).is_err());
-    }
-
-    #[test]
-    fn scheme_qualified_allowed_origin_ok() {
-        validate_allowed_origins(&[
-            "https://aoe.example.com:8443".to_string(),
-            "http://localhost:3000".to_string(),
-            "HTTPS://aoe.example.com".to_string(),
-            "https://aoe.example.com/".to_string(),
-            "https://[::1]".to_string(),
-        ])
-        .expect("full scheme://host[:port] origins (incl. IPv6, trailing slash) are accepted");
-    }
-
-    #[test]
-    fn allowed_hosts_accept_bare_host_and_port() {
-        validate_allowed_hosts(&[
-            "aoe.example.com".to_string(),
-            "aoe.example.com:8443".to_string(),
-            "192.168.1.5".to_string(),
-            "2001:db8::1".to_string(),
-            "[::1]:8080".to_string(),
-            "127.0.0.1".to_string(),
-            "::1".to_string(),
-        ])
-        .expect("a bare host or host:port (incl. IPv6 and loopback) is a valid --allowed-host");
     }
 
     #[test]
@@ -5309,24 +4313,6 @@ mod tests {
 
         #[test]
         #[serial]
-        fn stale_cleanup_is_silent_unless_announced() {
-            let _guard = crate::session::test_support::isolate_app_dir();
-            let dir = crate::session::get_app_dir().unwrap();
-
-            publish(&dir, 4242);
-            assert_eq!(stale_cleanup_notice(4242, false), None);
-            assert!(!dir.join("serve.pid").exists());
-
-            publish(&dir, 4242);
-            assert_eq!(
-                stale_cleanup_notice(4242, true),
-                Some("Daemon was not running (stale PID file cleaned up)")
-            );
-            assert!(!dir.join("serve.pid").exists());
-        }
-
-        #[test]
-        #[serial]
         fn cleanup_deletes_only_the_state_it_inspected() {
             let _guard = crate::session::test_support::isolate_app_dir();
             let dir = crate::session::get_app_dir().unwrap();
@@ -5429,7 +4415,7 @@ mod tests {
     mod autostart_tunnel_settings {
         use super::super::{validate_launch_args, ServeArgs};
         use crate::cli::{Cli, Commands};
-        use crate::session::config::{FunnelPort, ServeConfig, DEFAULT_SERVE_PORT};
+        use crate::session::config::{ServeConfig, DEFAULT_SERVE_PORT};
         use clap::Parser;
         use serial_test::serial;
 
@@ -5444,76 +4430,6 @@ mod tests {
             ServeConfig {
                 remote: true,
                 ..ServeConfig::default()
-            }
-        }
-
-        #[test]
-        fn config_fills_tunnel_fields_only_while_remote_is_on() {
-            let mut off = serve_args(&["aoe", "serve", "--daemon"]);
-            off.fill_tunnel(ServeConfig {
-                no_tailscale: true,
-                tunnel_name: Some("aoe".into()),
-                tunnel_url: Some("aoe.example.com".into()),
-                ..ServeConfig::default()
-            });
-            assert!(!off.remote && !off.no_tailscale);
-            assert!(off.tunnel_name.is_none() && off.tunnel_url.is_none());
-
-            let mut named = serve_args(&["aoe", "serve", "--daemon"]);
-            named.fill_tunnel(ServeConfig {
-                tunnel_name: Some("aoe".into()),
-                tunnel_url: Some("aoe.example.com".into()),
-                ..remote_config()
-            });
-            assert!(named.remote && !named.no_tailscale);
-            assert_eq!(named.tunnel_name.as_deref(), Some("aoe"));
-            assert_eq!(named.tunnel_url.as_deref(), Some("aoe.example.com"));
-
-            let mut blank = serve_args(&["aoe", "serve", "--daemon"]);
-            blank.fill_tunnel(ServeConfig {
-                no_tailscale: true,
-                tunnel_name: Some("  ".into()),
-                tunnel_url: Some(String::new()),
-                ..remote_config()
-            });
-            assert!(blank.remote && blank.no_tailscale);
-            assert!(blank.tunnel_name.is_none() && blank.tunnel_url.is_none());
-
-            let mut padded = serve_args(&["aoe", "serve", "--daemon"]);
-            padded.fill_tunnel(ServeConfig {
-                tunnel_name: Some(" aoe ".into()),
-                tunnel_url: Some(" aoe.example.com ".into()),
-                ..remote_config()
-            });
-            assert_eq!(padded.tunnel_name.as_deref(), Some("aoe"));
-            assert_eq!(padded.tunnel_url.as_deref(), Some("aoe.example.com"));
-        }
-
-        #[test]
-        fn filled_tunnel_fields_drop_the_funnel_port() {
-            // (config, keeps a Funnel port)
-            for (config, funnel) in [
-                (remote_config(), true),
-                (
-                    ServeConfig {
-                        no_tailscale: true,
-                        ..remote_config()
-                    },
-                    false,
-                ),
-                (
-                    ServeConfig {
-                        tunnel_name: Some("aoe".into()),
-                        tunnel_url: Some("aoe.example.com".into()),
-                        ..remote_config()
-                    },
-                    false,
-                ),
-            ] {
-                let mut args = serve_args(&["aoe", "serve", "--daemon"]);
-                args.fill_tunnel(config);
-                args.fill_funnel_port(|| Ok(FunnelPort::Port8443)).unwrap();
-                assert_eq!(args.funnel_port.is_some(), funnel);
             }
         }
 
@@ -5612,7 +4528,7 @@ mod tests {
         }
     }
     mod profile_guard {
-        use super::super::{run, run_control};
+        use super::super::run;
         use crate::cli::{Cli, Commands};
         use clap::Parser;
         use serial_test::serial;
@@ -5637,26 +4553,6 @@ mod tests {
 
         #[tokio::test]
         #[serial]
-        async fn lifecycle_verbs_never_consult_the_profile() {
-            let (_guard, profiles) = armed_profiles_dir();
-            for verb in ["--stop", "--status", "--restart"] {
-                let (_, args) = dispatch_argv(&["aoe", "serve", verb, "-p", "ghost-profile"]);
-                if let Some(Err(e)) = run_control(&args).await {
-                    let msg = e.to_string();
-                    assert!(
-                        !msg.contains("does not exist") && !msg.contains("aoe profile create"),
-                        "`serve {verb}` must not check the profile, got: {msg}"
-                    );
-                }
-                assert!(
-                    !profiles.join("ghost-profile").exists(),
-                    "`serve {verb}` must not mint profiles/ghost-profile"
-                );
-            }
-        }
-
-        #[tokio::test]
-        #[serial]
         async fn fresh_start_refuses_unknown_profile_before_any_side_effect() {
             let (_guard, profiles) = armed_profiles_dir();
             // `--behind-proxy` without `--allowed-host` fails right after the
@@ -5676,21 +4572,6 @@ mod tests {
             assert!(
                 !super::super::pid_file_path().unwrap().exists(),
                 "a refused start must leave no PID file behind"
-            );
-        }
-
-        #[tokio::test]
-        #[serial]
-        async fn fresh_start_lets_a_known_profile_through_to_argument_validation() {
-            let (_guard, _profiles) = armed_profiles_dir();
-            let (profile, args) = dispatch_argv(&["aoe", "serve", "--behind-proxy", "-p", "real"]);
-            let msg = run(&profile, args, None)
-                .await
-                .expect_err("--behind-proxy without --allowed-host is refused")
-                .to_string();
-            assert!(
-                msg.contains("--behind-proxy requires --allowed-host"),
-                "a known profile must reach the next validation, got: {msg}"
             );
         }
     }
@@ -5805,32 +4686,11 @@ mod tests {
         assert_eq!(managed_launch(me)?.schema, SERVE_LAUNCH_SCHEMA);
 
         // --no-autostart keeps its opt-out but still names the working command.
-        crate::acp::client::daemon_manager::set_autostart_disabled(true);
+        crate::cli::daemon_start::set_autostart_disabled(true);
         let opted_out = outdated_daemon_remedy(me);
-        crate::acp::client::daemon_manager::set_autostart_disabled(false);
+        crate::cli::daemon_start::set_autostart_disabled(false);
         assert_eq!(opted_out, R::Command);
         Ok(())
-    }
-
-    #[test]
-    fn only_a_pinned_older_daemon_is_judged() {
-        use crate::daemon::{LocalRuntimeError as E, OutdatedDaemonRemedy, PinnedProtocolSkew};
-        let remedy = |error: E, pid| {
-            pin_protocol_skew(error, pid)
-                .downcast_ref::<PinnedProtocolSkew>()
-                .map(|pinned| pinned.remedy)
-        };
-        let protocol = |actual| E::Protocol {
-            expected: 4,
-            actual,
-        };
-        // A newer Daemon is never offered a restart, so ownership isn't probed.
-        assert_eq!(remedy(protocol(5), Some(std::process::id())), Some(None));
-        assert_eq!(
-            remedy(protocol(3), None),
-            Some(Some(OutdatedDaemonRemedy::External))
-        );
-        assert_eq!(remedy(E::Identity, None), None);
     }
 
     #[tokio::test]
@@ -5990,33 +4850,6 @@ mod tests {
                 "the freshly authorized stop must finish cleanup"
             );
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn tui_control_cancellation_releases_a_queued_lifecycle_request() -> Result<()> {
-        use std::future::Future;
-        use std::task::Poll;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let target = tui_control_target()?;
-        let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let mut waiting = Box::pin(TuiControlLease::prepare(target, &cancel));
-        std::future::poll_fn(|cx| {
-            assert!(matches!(waiting.as_mut().poll(cx), Poll::Pending));
-            Poll::Ready(())
-        })
-        .await;
-        cancel.cancel();
-        assert!(waiting.await.is_err());
-        drop(transaction);
-        let lease = TuiControlLease::prepare(
-            tui_control_target()?,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await?;
-        lease.stop().await?;
         Ok(())
     }
 

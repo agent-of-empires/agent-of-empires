@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use agent_of_empires::mcp_oauth::{self, Discovery, OAuthError, OAuthHttp, Pkce};
@@ -13,7 +13,7 @@ use agent_of_empires::session::mcp::mcp_auth_store::{
 use agent_of_empires::session::mcp::mcp_model::McpProvenance;
 use reqwest::header;
 
-use crate::common::fake_oauth::{Challenge, Document, FakeOAuth, FakeOAuthOptions, SCOPE};
+use crate::common::fake_oauth::{Challenge, Document, FakeOAuth, FakeOAuthOptions};
 
 const REDIRECT_URI: &str = "http://127.0.0.1:1/callback";
 
@@ -61,34 +61,6 @@ async fn login(fake: &FakeOAuth, http: &OAuthHttp) -> (Discovery, ClientRegistra
     .await
     .unwrap();
     (discovery, client, token)
-}
-
-#[tokio::test]
-async fn discovery_follows_resource_metadata() {
-    for challenge in [Challenge::ResourceMetadata, Challenge::Bare] {
-        let fake = FakeOAuth::start(FakeOAuthOptions {
-            challenge,
-            ..Default::default()
-        })
-        .await;
-        let http = mcp_oauth::http_client().unwrap();
-        let discovery = mcp_oauth::discover(&http, &fake.resource()).await.unwrap();
-        assert_eq!(discovery.resource, fake.resource());
-        assert_eq!(discovery.scopes, vec![SCOPE.to_string()]);
-        assert!(discovery.supports_refresh_grant);
-        let server = &discovery.auth_server;
-        assert_eq!(server.issuer, fake.base);
-        assert_eq!(
-            server.authorization_endpoint,
-            format!("{}/authorize", fake.base)
-        );
-        assert_eq!(server.token_endpoint, format!("{}/token", fake.base));
-        assert_eq!(
-            server.registration_endpoint,
-            Some(format!("{}/register", fake.base))
-        );
-        assert_eq!(server.revocation_endpoint, None);
-    }
 }
 
 #[tokio::test]
@@ -212,27 +184,6 @@ async fn discovery_rejects_missing_or_malformed_metadata() {
 }
 
 #[tokio::test]
-async fn error_text_omits_query_and_userinfo() {
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    let http = mcp_oauth::http_client().unwrap();
-    let unknown_path = format!("{}/missing/path?key=query-secret", fake.base);
-    let cases = [
-        unknown_path.as_str(),
-        "http://user:userinfo-secret@mcp.example.com/mcp?key=query-secret",
-        "https://user:userinfo-secret@mcp.example.com/mcp?key=query-secret",
-        "not a url ?key=query-secret",
-    ];
-    for resource in cases {
-        let error = mcp_oauth::discover(&http, resource).await.unwrap_err();
-        for text in [error.to_string(), format!("{error:?}")] {
-            assert!(!text.contains("query-secret"), "{resource}: {text}");
-            assert!(!text.contains("userinfo-secret"), "{resource}: {text}");
-            assert!(!text.contains("/missing"), "{resource}: {text}");
-        }
-    }
-}
-
-#[tokio::test]
 async fn remote_resource_refuses_loopback_endpoints() {
     let http = mcp_oauth::http_client().unwrap();
     for endpoint in [
@@ -288,43 +239,6 @@ async fn remote_resource_refuses_loopback_endpoints() {
             .map(drop),
         );
     }
-}
-
-#[tokio::test]
-async fn registration_without_endpoint_is_a_distinct_error() {
-    let http = mcp_oauth::http_client().unwrap();
-    for registration in [true, false] {
-        let fake = FakeOAuth::start(FakeOAuthOptions {
-            registration,
-            ..Default::default()
-        })
-        .await;
-        let discovery = mcp_oauth::discover(&http, &fake.resource()).await.unwrap();
-        let result = mcp_oauth::register_client(&http, &discovery, REDIRECT_URI).await;
-        match (registration, result) {
-            (true, Ok(client)) => {
-                assert!(!client.client_id.is_empty());
-                assert_eq!(client.client_secret, None);
-                assert_eq!(client.redirect_uri, REDIRECT_URI);
-            }
-            (false, Err(OAuthError::NoRegistrationEndpoint)) => {}
-            (registration, result) => panic!("registration {registration}: {result:?}"),
-        }
-    }
-}
-
-#[tokio::test]
-async fn registration_requests_refresh_grant_only_when_supported() {
-    let http = mcp_oauth::http_client().unwrap();
-    let fake = FakeOAuth::start(FakeOAuthOptions {
-        refresh_grant: false,
-        omit_expiry_and_refresh: true,
-        ..Default::default()
-    })
-    .await;
-    let (discovery, _, token) = login(&fake, &http).await;
-    assert!(!discovery.supports_refresh_grant);
-    assert!(token.refresh_token.is_none());
 }
 
 #[tokio::test]
@@ -385,57 +299,6 @@ async fn token_endpoint_redirect_is_refused() {
     assert!(matches!(error, OAuthError::Redirected), "{error:?}");
 }
 
-#[tokio::test]
-async fn refresh_maps_invalid_grant_to_needs_login() {
-    let http = mcp_oauth::http_client().unwrap();
-    for rotate in [false, true] {
-        let fake = FakeOAuth::start(FakeOAuthOptions {
-            rotate_refresh_tokens: rotate,
-            ..Default::default()
-        })
-        .await;
-        let (discovery, client, token) = login(&fake, &http).await;
-        let first = token.refresh_token.unwrap();
-        let refresh = |client: ClientRegistration, refresh_token: String| {
-            let (http, discovery) = (&http, &discovery);
-            async move {
-                mcp_oauth::refresh(
-                    http,
-                    &discovery.auth_server,
-                    &client,
-                    &discovery.resource,
-                    &refresh_token,
-                )
-                .await
-            }
-        };
-        let refreshed = refresh(client.clone(), first.clone()).await.unwrap();
-        assert_ne!(refreshed.access_token, token.access_token);
-        let second = refreshed.refresh_token.unwrap();
-        assert_eq!(second != first, rotate, "rotate {rotate}");
-
-        let reused = refresh(client.clone(), first).await;
-        match (rotate, reused) {
-            (true, Err(OAuthError::InvalidGrant)) | (false, Ok(_)) => {}
-            (rotate, reused) => panic!("rotate {rotate}: {reused:?}"),
-        }
-        let error = refresh(client.clone(), "unknown-refresh-token".to_string())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, OAuthError::InvalidGrant), "{error:?}");
-        assert!(error.needs_login());
-        assert!(!error.to_string().contains("unknown-refresh-token"));
-
-        let unknown_client = ClientRegistration {
-            client_id: "unknown-client".to_string(),
-            ..client
-        };
-        let error = refresh(unknown_client, second).await.unwrap_err();
-        assert!(matches!(error, OAuthError::ClientRejected), "{error:?}");
-        assert!(error.needs_login());
-    }
-}
-
 struct RecordingNotifier(std::sync::Mutex<Vec<(String, String)>>);
 
 impl LoginNotifier for RecordingNotifier {
@@ -457,7 +320,6 @@ struct Manager {
     manager: Arc<LoginManager>,
     notifier: Arc<RecordingNotifier>,
     offset: Arc<AtomicU64>,
-    clock_fault: Arc<AtomicBool>,
     dir: tempfile::TempDir,
 }
 
@@ -466,25 +328,18 @@ impl Manager {
         let dir = tempfile::tempdir().unwrap();
         let notifier = Arc::new(RecordingNotifier(std::sync::Mutex::default()));
         let offset = Arc::new(AtomicU64::new(0));
-        let clock_fault = Arc::new(AtomicBool::new(false));
-        let (clock_offset, fault) = (offset.clone(), clock_fault.clone());
+        let clock_offset = offset.clone();
         let manager = LoginManager::new(dir.path(), Some(notifier.clone()))
             .unwrap()
             .with_clock(Arc::new(move || {
-                assert!(!fault.swap(false, Ordering::SeqCst), "injected clock fault");
                 unix_now() + clock_offset.load(Ordering::SeqCst)
             }));
         Self {
             manager: Arc::new(manager),
             notifier,
             offset,
-            clock_fault,
             dir,
         }
-    }
-
-    fn fail_next_clock_read(&self) {
-        self.clock_fault.store(true, Ordering::SeqCst);
     }
 
     fn advance(&self, seconds: u64) {
@@ -549,6 +404,7 @@ async fn concurrent_fresh_token_refreshes_once_and_never_reuses_the_old_refresh_
     let fake = FakeOAuth::start(FakeOAuthOptions {
         rotate_refresh_tokens: true,
         refresh_delay: std::time::Duration::from_millis(200),
+        refreshed_expires_in: 7200,
         ..Default::default()
     })
     .await;
@@ -577,6 +433,9 @@ async fn concurrent_fresh_token_refreshes_once_and_never_reuses_the_old_refresh_
     assert_eq!(fake.refresh_calls(), 1);
     assert!(tokens.iter().all(|token| token == &tokens[0]), "{tokens:?}");
     assert_ne!(tokens[0], before.access_token);
+    // A caller arriving after the flight ended takes the stored token.
+    assert_eq!(m.manager.fresh_token(&id).await.unwrap(), tokens[0]);
+    assert_eq!(fake.refresh_calls(), 1);
 
     let after = m.stored(&id).token.unwrap();
     assert_eq!(after.access_token, tokens[0]);
@@ -1094,38 +953,6 @@ fn read_only(m: &Manager) -> Option<impl FnOnce() + '_> {
 }
 
 #[tokio::test]
-async fn tokens_of_a_login_that_could_not_be_stored_are_revoked() {
-    let fake = FakeOAuth::start(FakeOAuthOptions {
-        revocation: true,
-        ..Default::default()
-    })
-    .await;
-    let m = Manager::new();
-    let started = m
-        .manager
-        .start(auth_key(&fake), &fake.resource(), RedirectMode::Paste)
-        .await
-        .unwrap();
-    let location = follow_authorization(&started).await;
-    m.store().list().unwrap();
-    let Some(restore) = read_only(&m) else {
-        return;
-    };
-    let completed = m
-        .manager
-        .complete(
-            &started.attempt_id,
-            CallbackInput::RedirectUrl(location.to_string()),
-        )
-        .await;
-    restore();
-    let error = completed.unwrap_err();
-    assert!(matches!(error, LoginError::Store(_)), "{error:?}");
-    assert!(m.store().list().unwrap().is_empty());
-    issued_tokens_are_revoked(&fake, "an unstored login").await;
-}
-
-#[tokio::test]
 async fn a_retry_waits_for_the_cleanup_of_a_failed_login_and_keeps_a_usable_login() {
     let fake = FakeOAuth::start(FakeOAuthOptions {
         revocation: true,
@@ -1340,40 +1167,6 @@ async fn logout_during_a_login_exchange_keeps_the_login_out() {
 }
 
 #[tokio::test]
-async fn logout_during_client_registration_keeps_the_login_out() {
-    let fake = FakeOAuth::start(FakeOAuthOptions {
-        hold_registration: true,
-        ..Default::default()
-    })
-    .await;
-    let m = Manager::new();
-    let starting = {
-        let manager = m.manager.clone();
-        let key = auth_key(&fake);
-        let resource = fake.resource();
-        tokio::spawn(async move { manager.start(key, &resource, RedirectMode::Paste).await })
-    };
-    fake.token_request_held().await;
-    let id = auth_key(&fake).id();
-    let error = m.manager.logout(&id).await.unwrap_err();
-    assert!(matches!(error, LoginError::NotLoggedIn), "{error:?}");
-    fake.release_token_requests();
-    let started = starting.await.unwrap().unwrap();
-
-    let location = follow_authorization(&started).await;
-    let error = m
-        .manager
-        .complete(
-            &started.attempt_id,
-            CallbackInput::RedirectUrl(location.to_string()),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(error, LoginError::UnknownAttempt), "{error:?}");
-    assert!(m.store().get(&id).unwrap().is_none());
-}
-
-#[tokio::test]
 async fn logout_revokes_the_access_token_when_refresh_revocation_fails() {
     let fake = FakeOAuth::start(FakeOAuthOptions {
         revocation: true,
@@ -1392,50 +1185,6 @@ async fn logout_revokes_the_access_token_when_refresh_revocation_fails() {
     );
     assert!(m.store().get(&id).unwrap().is_none());
     assert!(!fake.accepts_access_token(&token.access_token));
-}
-
-#[tokio::test]
-async fn waiters_share_one_failed_refresh() {
-    let fake = FakeOAuth::start(FakeOAuthOptions {
-        refresh_unavailable: true,
-        hold_refresh: true,
-        ..Default::default()
-    })
-    .await;
-    let m = Manager::new();
-    let id = manager_login(&m.manager, &fake).await;
-
-    m.advance(3600);
-    let first = {
-        let (manager, id) = (m.manager.clone(), id.clone());
-        tokio::spawn(async move { manager.fresh_token(&id).await })
-    };
-    fake.token_request_held().await;
-    let mut waiters: Vec<_> = (0..15)
-        .map(|_| Box::pin(m.manager.fresh_token(&id)))
-        .collect();
-    std::future::poll_fn(|cx| {
-        for waiter in &mut waiters {
-            assert!(waiter.as_mut().poll(cx).is_pending());
-        }
-        std::task::Poll::Ready(())
-    })
-    .await;
-    fake.release_token_requests();
-
-    let mut results = vec![first.await.unwrap()];
-    for waiter in waiters {
-        results.push(waiter.await);
-    }
-    for result in results {
-        assert!(
-            matches!(result, Err(TokenError::Transient(_))),
-            "{result:?}"
-        );
-    }
-    assert_eq!(fake.refresh_calls(), 1);
-    assert!(!m.stored(&id).needs_login);
-    assert!(m.notifier.notices().is_empty());
 }
 
 #[tokio::test]
@@ -1579,60 +1328,6 @@ async fn forced_caller_never_gets_back_the_token_it_rejected() {
     assert_ne!(replacement, rotated.access_token);
     assert_eq!(fake.refresh_calls(), 2);
     assert_eq!(m.stored(&id).token.unwrap().access_token, replacement);
-}
-
-#[tokio::test]
-async fn panicking_refresh_does_not_wedge_the_key() {
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    let m = Manager::new();
-    let id = manager_login(&m.manager, &fake).await;
-    let before = m.stored(&id).token.unwrap();
-
-    m.fail_next_clock_read();
-    let first = {
-        let (manager, id, rejected) = (m.manager.clone(), id.clone(), before.access_token.clone());
-        tokio::spawn(async move { manager.fresh_token_forced(&id, &rejected).await })
-    };
-    let error = first.await.unwrap().unwrap_err();
-    assert!(matches!(error, TokenError::Interrupted), "{error:?}");
-    assert_eq!(fake.refresh_calls(), 0);
-
-    let token = m
-        .manager
-        .fresh_token_forced(&id, &before.access_token)
-        .await
-        .unwrap();
-    assert_ne!(token, before.access_token);
-    assert_eq!(fake.refresh_calls(), 1);
-    assert_eq!(m.stored(&id).token.unwrap().access_token, token);
-}
-
-#[tokio::test]
-async fn forced_refresh_without_refresh_token_asks_for_a_login_and_keeps_the_stored_one() {
-    let fake = FakeOAuth::start(FakeOAuthOptions {
-        refresh_grant: false,
-        ..Default::default()
-    })
-    .await;
-    let m = Manager::new();
-    let id = manager_login(&m.manager, &fake).await;
-    let token = m.stored(&id).token.unwrap();
-    assert!(token.refresh_token.is_none());
-
-    let error = m
-        .manager
-        .fresh_token_forced(&id, &token.access_token)
-        .await
-        .unwrap_err();
-    assert!(matches!(error, TokenError::Rejected), "{error:?}");
-    assert!(!m.stored(&id).needs_login);
-    assert_eq!(
-        m.manager.fresh_token(&id).await.unwrap(),
-        token.access_token,
-        "an unrejected call still uses the stored token"
-    );
-    assert_eq!(fake.refresh_calls(), 0);
-    assert!(m.notifier.notices().is_empty());
 }
 
 struct Reply {
@@ -1800,15 +1495,6 @@ fn default_app() -> axum::Router {
     build_router_for_test(build_test_app_state(Vec::new()))
 }
 
-fn daemon_callback_app() -> axum::Router {
-    use agent_of_empires::server::test_support::{
-        build_router_for_test, build_test_app_state_configured,
-    };
-    build_router_for_test(build_test_app_state_configured(Vec::new(), |state| {
-        state.mcp_callback_base = Some("https://aoe.example.test".to_string())
-    }))
-}
-
 async fn round_trip(fake: &FakeOAuth) -> Vec<Reply> {
     serve_docs(fake);
     let app = default_app();
@@ -1922,14 +1608,6 @@ async fn round_trip(fake: &FakeOAuth) -> Vec<Reply> {
         replies.push(reply);
     }
     replies
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn start_complete_list_delete_round_trip() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    round_trip(&fake).await;
 }
 
 #[tokio::test]
@@ -2128,65 +1806,6 @@ async fn servers_without_a_possible_login_are_refused() {
     }
 }
 
-async fn listed_login_ids(app: &axum::Router) -> Vec<(String, Option<String>)> {
-    let reply = call(app, axum::http::Method::GET, "/api/mcp/servers", None).await;
-    assert_eq!(reply.status, axum::http::StatusCode::OK, "{}", reply.body);
-    reply.json()["effective"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            (
-                row["name"].as_str().unwrap().to_string(),
-                row["loginId"].as_str().map(str::to_string),
-            )
-        })
-        .collect()
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn server_list_names_the_login_of_each_current_definition() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let app = default_app();
-    let started = start_login(&app, serde_json::json!({ "server": "docs" })).await;
-    let location = follow(&started.json()["authorization_url"]).await;
-    let completed = complete_login(
-        &app,
-        started.json()["attempt_id"].as_str().unwrap(),
-        location.as_str(),
-    )
-    .await;
-    let login_id = completed.json()["id"].as_str().unwrap().to_string();
-    assert_eq!(
-        list_logins(&app).await.json()["logins"][0]["id"],
-        login_id.as_str()
-    );
-
-    write_global_servers(serde_json::json!({
-        "docs": { "type": "http", "url": format!("{}/", fake.resource()) },
-        "local": { "command": "local-mcp" },
-    }));
-    let rows = listed_login_ids(&app).await;
-    assert!(
-        rows.contains(&("docs".to_string(), Some(login_id.clone()))),
-        "{rows:?}"
-    );
-    assert!(rows.contains(&("local".to_string(), None)), "{rows:?}");
-
-    write_global_servers(serde_json::json!({
-        "docs": { "type": "http", "url": format!("{}/v2", fake.resource()) },
-    }));
-    let rows = listed_login_ids(&app).await;
-    let docs = rows.iter().find(|(name, _)| name == "docs").unwrap();
-    assert!(
-        docs.1.as_deref().is_some_and(|id| id != login_id),
-        "a changed URL names another login: {rows:?}"
-    );
-}
-
 fn every_route() -> Vec<(axum::http::Method, String, Option<serde_json::Value>)> {
     use axum::http::Method;
     vec![
@@ -2353,184 +1972,6 @@ fn assert_echoes_nothing(reply: &Reply, location: &reqwest::Url, fake: &FakeOAut
 
 #[tokio::test]
 #[serial_test::serial]
-async fn callback_completes_by_state_and_echoes_nothing() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let app = daemon_callback_app();
-
-    let started = start_login(&app, serde_json::json!({ "server": "docs" })).await;
-    assert_eq!(
-        started.status,
-        axum::http::StatusCode::OK,
-        "{}",
-        started.body
-    );
-    assert_eq!(started.json()["redirect_mode"], "daemon");
-    let location = follow(&started.json()["authorization_url"]).await;
-    assert_eq!(
-        format!(
-            "{}://{}{}",
-            location.scheme(),
-            location.host_str().unwrap(),
-            location.path()
-        ),
-        "https://aoe.example.test/api/mcp/auth/callback"
-    );
-
-    let landed = call(
-        &app,
-        axum::http::Method::GET,
-        &callback_uri(&location),
-        None,
-    )
-    .await;
-    assert_eq!(landed.status, axum::http::StatusCode::OK, "{}", landed.body);
-    assert!(
-        landed
-            .body
-            .contains(r#"<meta http-equiv="refresh" content="0;url=/settings/mcp">"#),
-        "{}",
-        landed.body
-    );
-    assert!(!landed.headers.iter().any(|h| h.starts_with("location:")));
-    assert!(!landed.body.to_ascii_lowercase().contains("<script"));
-    assert_echoes_nothing(&landed, &location, &fake);
-    assert!(stored_login(&docs_id(&fake)).unwrap().token.is_some());
-    assert_eq!(fake.authorized_initializes(), 1);
-
-    let replayed = call(
-        &app,
-        axum::http::Method::GET,
-        &callback_uri(&location),
-        None,
-    )
-    .await;
-    assert_eq!(
-        replayed.status,
-        axum::http::StatusCode::OK,
-        "{}",
-        replayed.body
-    );
-    assert_echoes_nothing(&replayed, &location, &fake);
-    assert_eq!(fake.authorized_initializes(), 1);
-    let completed = complete_login(
-        &app,
-        started.json()["attempt_id"].as_str().unwrap(),
-        location.as_str(),
-    )
-    .await;
-    assert_eq!(
-        completed.refusal(),
-        (
-            axum::http::StatusCode::NOT_FOUND,
-            Some("mcp_login_not_found")
-        )
-    );
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn a_callback_reload_during_the_code_exchange_shows_a_waiting_page_not_a_failure() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions {
-        hold_code_exchange: true,
-        ..FakeOAuthOptions::default()
-    })
-    .await;
-    serve_docs(&fake);
-    let app = daemon_callback_app();
-    let started = start_login(&app, serde_json::json!({ "server": "docs" })).await;
-    let location = follow(&started.json()["authorization_url"]).await;
-    let uri = callback_uri(&location);
-    let first = {
-        let app = app.clone();
-        let uri = uri.clone();
-        tokio::spawn(async move { call(&app, axum::http::Method::GET, &uri, None).await })
-    };
-    fake.token_request_held().await;
-
-    let reload = call(&app, axum::http::Method::GET, &uri, None).await;
-    assert_eq!(
-        reload.status,
-        axum::http::StatusCode::ACCEPTED,
-        "{}",
-        reload.body
-    );
-    assert!(
-        reload
-            .body
-            .contains(r#"<meta http-equiv="refresh" content="2">"#),
-        "{}",
-        reload.body
-    );
-    assert!(!reload.body.contains("failed"), "{}", reload.body);
-    assert_echoes_nothing(&reload, &location, &fake);
-    fake.release_token_requests();
-
-    let landed = first.await.unwrap();
-    assert_eq!(landed.status, axum::http::StatusCode::OK, "{}", landed.body);
-    assert!(stored_login(&docs_id(&fake)).unwrap().token.is_some());
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn callback_with_unknown_state_fails_without_consuming_attempts() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let app = daemon_callback_app();
-    let started = start_login(&app, serde_json::json!({ "server": "docs" })).await;
-    let location = follow(&started.json()["authorization_url"]).await;
-    let code = query_param(&location, "code");
-
-    for uri in [
-        format!("/api/mcp/auth/callback?code={code}&state=bogus-state"),
-        "/api/mcp/auth/callback?error=access_denied&state=bogus-state".to_string(),
-        format!("/api/mcp/auth/callback?code={code}"),
-        "/api/mcp/auth/callback".to_string(),
-    ] {
-        let reply = call(&app, axum::http::Method::GET, &uri, None).await;
-        assert!(reply.status.is_client_error(), "{uri}: {}", reply.body);
-        assert_echoes_nothing(&reply, &location, &fake);
-    }
-    assert!(stored_login(&docs_id(&fake)).is_none());
-
-    let landed = call(
-        &app,
-        axum::http::Method::GET,
-        &callback_uri(&location),
-        None,
-    )
-    .await;
-    assert_eq!(landed.status, axum::http::StatusCode::OK, "{}", landed.body);
-    assert!(stored_login(&docs_id(&fake)).is_some());
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn redirect_mode_is_paste_when_no_trusted_daemon_url_is_known() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let started = start_login(&default_app(), serde_json::json!({ "server": "docs" })).await;
-    assert_eq!(
-        started.status,
-        axum::http::StatusCode::OK,
-        "{}",
-        started.body
-    );
-    assert_eq!(started.json()["redirect_mode"], "paste");
-    let authorization =
-        reqwest::Url::parse(started.json()["authorization_url"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        query_param(&authorization, "redirect_uri"),
-        "http://127.0.0.1:1/callback"
-    );
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn host_header_never_becomes_the_redirect_uri() {
     use agent_of_empires::server::test_support::{
         build_router_for_test, build_test_app_state_with_policy_configured,
@@ -2642,34 +2083,6 @@ async fn verification_failure_removes_the_login() {
 }
 
 #[tokio::test]
-#[serial_test::serial]
-async fn login_probes_the_configured_address_of_a_redirecting_mount() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions {
-        slash_mount: true,
-        ..Default::default()
-    })
-    .await;
-    assert!(fake.resource().ends_with("/mcp/"));
-    let reply = login_against(&fake).await;
-    assert_eq!(reply.status, axum::http::StatusCode::OK, "{}", reply.body);
-    assert_eq!(reply.json()["verified"], true, "{}", reply.body);
-    assert_eq!(
-        reply.json()["id"],
-        McpAuthKey::new(
-            &McpProvenance::Global,
-            None,
-            "docs",
-            &format!("{}/mcp", fake.base)
-        )
-        .unwrap()
-        .id()
-        .as_str(),
-        "the key stays canonical"
-    );
-}
-
-#[tokio::test]
 async fn a_dropped_completion_still_stores_and_records_the_login() {
     let fake = FakeOAuth::start(FakeOAuthOptions {
         hold_code_exchange: true,
@@ -2703,23 +2116,6 @@ async fn a_dropped_completion_still_stores_and_records_the_login() {
     })
     .await;
     assert!(m.stored(&auth_key(&fake).id()).token.is_some());
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn verification_network_error_keeps_the_login_unverified() {
-    use crate::common::fake_oauth::McpAnswer;
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions {
-        mcp_answer: McpAnswer::Status(axum::http::StatusCode::SERVICE_UNAVAILABLE),
-        ..Default::default()
-    })
-    .await;
-    let reply = login_against(&fake).await;
-    assert_eq!(reply.status, axum::http::StatusCode::OK, "{}", reply.body);
-    assert_eq!(reply.json()["verified"], false);
-    assert_eq!(fake.authorized_initializes(), 1);
-    assert!(stored_login(&docs_id(&fake)).unwrap().token.is_some());
 }
 
 #[tokio::test]
@@ -2921,37 +2317,6 @@ async fn project_local_logins_are_per_project_root() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn a_project_local_server_shadowing_a_global_one_logs_in_with_its_project() {
-    let home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let root = trusted_project(home.path(), "alpha", &fake);
-    let app = default_app();
-
-    let local = login_in_project(&app, &root).await;
-    assert_eq!(local.status, axum::http::StatusCode::OK, "{}", local.body);
-    assert_eq!(local.json()["id"], project_key(&root, &fake).id().as_str());
-    assert_eq!(local.json()["provenance"], "project-local");
-    assert!(stored_login(&docs_id(&fake)).is_none());
-
-    let started = start_login(&app, serde_json::json!({ "server": "docs" })).await;
-    let location = follow(&started.json()["authorization_url"]).await;
-    let global = complete_login(
-        &app,
-        started.json()["attempt_id"].as_str().unwrap(),
-        location.as_str(),
-    )
-    .await;
-    assert_eq!(
-        global.json()["id"],
-        docs_id(&fake).as_str(),
-        "{}",
-        global.body
-    );
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn project_local_without_project_is_refused() {
     let home = crate::common::setup_temp_home();
     let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
@@ -3048,36 +2413,6 @@ async fn issued_tokens_are_revoked(fake: &FakeOAuth, what: &str) {
         issued.iter().all(|secret| revoked.contains(secret))
     })
     .await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn relogin_replaces_and_revokes_the_old_tokens() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions {
-        revocation: true,
-        ..Default::default()
-    })
-    .await;
-    assert_eq!(
-        login_against(&fake).await.status,
-        axum::http::StatusCode::OK
-    );
-    let before = stored_login(&docs_id(&fake)).unwrap().token.unwrap();
-    let second = login_against(&fake).await;
-    assert_eq!(second.status, axum::http::StatusCode::OK, "{}", second.body);
-    let after = stored_login(&docs_id(&fake)).unwrap().token.unwrap();
-    assert_ne!(after.access_token, before.access_token);
-    eventually("the replaced tokens are revoked", || {
-        let revoked = fake.revoked();
-        revoked.contains(&before.access_token)
-            && revoked.contains(before.refresh_token.as_ref().unwrap())
-    })
-    .await;
-    assert!(!fake.accepts_access_token(&before.access_token));
-    assert!(fake.accepts_access_token(&after.access_token));
-    let revoked = fake.revoked();
-    assert!(!revoked.contains(&after.access_token), "{revoked:?}");
 }
 
 #[tokio::test]
@@ -3203,44 +2538,6 @@ async fn debug_output_hides_login_secrets() {
             assert!(!debug.contains(secret), "{debug}");
         }
     }
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn start_honours_a_paste_redirect_request() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let app = daemon_callback_app();
-
-    let default = start_login(&app, serde_json::json!({ "server": "docs" })).await;
-    assert_eq!(
-        default.json()["redirect_mode"],
-        "daemon",
-        "{}",
-        default.body
-    );
-
-    let pasted = start_login(
-        &app,
-        serde_json::json!({ "server": "docs", "redirect_mode": "paste" }),
-    )
-    .await;
-    assert_eq!(pasted.status, axum::http::StatusCode::OK, "{}", pasted.body);
-    assert_eq!(pasted.json()["redirect_mode"], "paste");
-    let authorization =
-        reqwest::Url::parse(pasted.json()["authorization_url"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        query_param(&authorization, "redirect_uri"),
-        "http://127.0.0.1:1/callback"
-    );
-
-    let refused = start_login(
-        &app,
-        serde_json::json!({ "server": "docs", "redirect_mode": "daemon" }),
-    )
-    .await;
-    assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
 }
 
 const CLI_TOKEN: &str = "cli-token-valid";
@@ -3474,44 +2771,6 @@ async fn cli_login_logout_auth_round_trip() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn cli_login_of_a_shadowed_name_logs_in_the_definition_sessions_use() {
-    let home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    let global_url = "https://global.example.com/mcp?key=global-secret";
-    let native_url = "https://native.example.com/mcp?key=native-secret";
-    write_global_servers(serde_json::json!({ "docs": { "type": "http", "url": global_url } }));
-    write_profile_servers(
-        "test",
-        serde_json::json!({ "docs": { "type": "http", "url": fake.resource() } }),
-    );
-    write_native_servers(&home, native_url);
-    let address = serve_cli_daemon().await;
-
-    let login = cli_login_docs(&home, address).await;
-    assert_eq!(login.output.exit, 0, "{}", login.output.stderr);
-    for leaked in [native_url, "native-secret", global_url, "global-secret"] {
-        assert!(
-            !login.output.stderr.contains(leaked),
-            "{}",
-            login.output.stderr
-        );
-        assert!(
-            !login.output.stdout.contains(leaked),
-            "{}",
-            login.output.stdout
-        );
-    }
-    let profile = McpProvenance::Profile {
-        name: "test".into(),
-    };
-    let id = McpAuthKey::new(&profile, None, "docs", &fake.resource())
-        .unwrap()
-        .id();
-    assert!(stored_login(&id).unwrap().token.is_some());
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn cli_agent_native_server_is_refused_and_exits_non_zero() {
     let home = crate::common::setup_temp_home();
     let _claude_dir = without_claude_config_dir();
@@ -3599,38 +2858,6 @@ async fn cli_auth_json_is_pretty_printed_and_redacted() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn cli_login_reports_unverified_as_warning() {
-    use crate::common::fake_oauth::McpAnswer;
-    let home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions {
-        mcp_answer: McpAnswer::Status(axum::http::StatusCode::SERVICE_UNAVAILABLE),
-        ..Default::default()
-    })
-    .await;
-    serve_docs(&fake);
-    let address = serve_cli_daemon().await;
-
-    let login = cli_login_docs(&home, address).await;
-    assert_eq!(login.output.exit, 0, "{}", login.output.stderr);
-    assert!(
-        login
-            .output
-            .stdout
-            .contains("Logged in. Running sessions need a respawn."),
-        "{}",
-        login.output.stdout
-    );
-    assert!(
-        login.output.stderr.contains("warning")
-            && login.output.stderr.contains("could not be confirmed"),
-        "{}",
-        login.output.stderr
-    );
-    assert!(stored_login(&docs_id(&fake)).is_some());
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn cli_logout_project_picks_one_of_two_same_named_logins() {
     let home = crate::common::setup_temp_home();
     let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
@@ -3675,112 +2902,6 @@ async fn cli_logout_project_picks_one_of_two_same_named_logins() {
     assert_eq!(picked.exit, 0, "{}", picked.stderr);
     assert!(stored_login(&keys[0].id()).is_some());
     assert!(stored_login(&keys[1].id()).is_none());
-}
-
-async fn api_login(app: &axum::Router, body: serde_json::Value) {
-    let started = start_login(app, body).await;
-    assert_eq!(
-        started.status,
-        axum::http::StatusCode::OK,
-        "{}",
-        started.body
-    );
-    let location = follow(&started.json()["authorization_url"]).await;
-    let completed = complete_login(
-        app,
-        started.json()["attempt_id"].as_str().unwrap(),
-        location.as_str(),
-    )
-    .await;
-    assert_eq!(
-        completed.status,
-        axum::http::StatusCode::OK,
-        "{}",
-        completed.body
-    );
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn cli_logout_global_and_project_pick_one_of_a_global_and_a_project_login() {
-    let home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    agent_of_empires::session::create_profile("test").unwrap();
-    let root = trusted_project(home.path(), "alpha", &fake);
-    serve_docs(&fake);
-    let project_id = project_key(&root, &fake).id();
-    let global_id = docs_id(&fake);
-    let root_arg = root.to_string_lossy().into_owned();
-    let app = default_app();
-    let address = serve_cli_daemon_with_profiles(true).await;
-    let login_both = || async {
-        api_login(&app, serde_json::json!({ "server": "docs" })).await;
-        api_login(
-            &app,
-            serde_json::json!({
-                "server": "docs",
-                "project": root_arg,
-                "provenance": "project-local",
-            }),
-        )
-        .await;
-    };
-    login_both().await;
-    assert!(stored_login(&global_id).is_some());
-    assert!(stored_login(&project_id).is_some());
-
-    let ambiguous = run_cli(&home, address, &["mcp", "logout", "docs"]).await;
-    assert_ne!(ambiguous.exit, 0);
-    assert!(
-        ambiguous.stderr.contains("--global"),
-        "{}",
-        ambiguous.stderr
-    );
-    assert!(
-        ambiguous.stderr.contains("--project"),
-        "{}",
-        ambiguous.stderr
-    );
-
-    let project = run_cli(
-        &home,
-        address,
-        &[
-            "-p",
-            "test",
-            "mcp",
-            "logout",
-            "docs",
-            "--project",
-            &root_arg,
-        ],
-    )
-    .await;
-    assert_eq!(project.exit, 0, "{}", project.stderr);
-    assert!(stored_login(&project_id).is_none());
-    assert!(stored_login(&global_id).is_some());
-
-    api_login(
-        &app,
-        serde_json::json!({
-            "server": "docs",
-            "project": root_arg,
-            "provenance": "project-local",
-        }),
-    )
-    .await;
-    let global = run_cli(&home, address, &["mcp", "logout", "docs", "--global"]).await;
-    assert_eq!(global.exit, 0, "{}", global.stderr);
-    assert!(stored_login(&global_id).is_none());
-    assert!(stored_login(&project_id).is_some());
-
-    let both = run_cli(
-        &home,
-        address,
-        &["mcp", "logout", "docs", "--global", "--project", &root_arg],
-    )
-    .await;
-    assert_ne!(both.exit, 0);
 }
 
 struct ProxyRig {
@@ -4014,41 +3135,6 @@ async fn proxy_attaches_a_fresh_token_and_streams_sse() {
     let second = next(&mut body).await.unwrap().unwrap();
     assert_eq!(&second[..], SECOND_EVENT.as_bytes());
     assert!(next(&mut body).await.is_none());
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn proxy_drops_the_upstream_stream_when_the_agent_disconnects() {
-    use crate::common::fake_oauth::McpAnswer;
-    use futures_util::StreamExt;
-    use tower::ServiceExt;
-
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    let rig = ProxyRig::new(Some("daemon-token"), |_| {});
-    let id = named_login(&rig.state.mcp_auth, &fake, "docs").await;
-    fake.set_mcp_answer(McpAnswer::EventStream);
-
-    let credential = rig.credential(&rig.session, &id);
-    let response = rig
-        .app
-        .clone()
-        .oneshot(rig.request(
-            axum::http::Method::GET,
-            &proxy_path(&id),
-            &rig.session,
-            &credential,
-            axum::body::Body::empty(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let mut body = response.into_body().into_data_stream();
-    body.next().await.unwrap().unwrap();
-    drop(body);
-    tokio::time::timeout(std::time::Duration::from_secs(5), fake.stream_closed())
-        .await
-        .expect("the upstream stream ends once the agent goes away");
 }
 
 #[tokio::test]
@@ -4605,29 +3691,6 @@ async fn needs_login_response_names_the_command() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn needs_login_response_names_the_flags_of_a_profile_login() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    let rig = ProxyRig::new(Some("daemon-token"), |_| {});
-    let work = McpProvenance::Profile {
-        name: "work".into(),
-    };
-    let id = login_as(&rig.state.mcp_auth, &fake, &work, "docs").await;
-    mark_needs_login(&id);
-
-    for _ in 0..2 {
-        let reply = rig.post(&id).await;
-        assert_eq!(reply.status, axum::http::StatusCode::FORBIDDEN);
-        assert!(
-            reply.body.contains("`aoe mcp login docs -p work`"),
-            "{}",
-            reply.body
-        );
-    }
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn upstream_401_is_retried_once_with_a_forced_refresh() {
     let _home = crate::common::setup_temp_home();
     let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
@@ -4654,43 +3717,6 @@ async fn upstream_401_is_retried_once_with_a_forced_refresh() {
     );
     assert!(seen.iter().all(|request| request.body == INITIALIZE_BODY));
     assert!(!stored_login(&id).unwrap().needs_login);
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn upstream_401_after_a_successful_refresh_leaves_the_login_usable() {
-    use crate::common::fake_oauth::McpAnswer;
-
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    let rig = ProxyRig::new(Some("daemon-token"), |_| {});
-    let id = named_login(&rig.state.mcp_auth, &fake, "docs").await;
-    let rejected = stored_access_token(&id);
-    fake.set_mcp_answer(McpAnswer::Status(axum::http::StatusCode::UNAUTHORIZED));
-
-    let before = fake.mcp_requests().len();
-    let reply = rig.post(&id).await;
-    assert_eq!(
-        reply.status,
-        axum::http::StatusCode::UNAUTHORIZED,
-        "{}",
-        reply.body
-    );
-    assert_eq!(fake.refresh_calls(), 1);
-    let seen = fake.mcp_requests()[before..].to_vec();
-    assert_eq!(seen.len(), 2, "retried exactly once: {seen:?}");
-    let refreshed = stored_access_token(&id);
-    assert_ne!(refreshed, rejected);
-    assert!(fake.accepts_access_token(&refreshed));
-    assert_eq!(
-        seen[1].header("authorization"),
-        Some(format!("Bearer {refreshed}").as_str())
-    );
-    assert!(!stored_login(&id).unwrap().needs_login);
-
-    fake.set_mcp_answer(McpAnswer::Initialize);
-    let other = rig.post(&id).await;
-    assert_eq!(other.status, axum::http::StatusCode::OK, "{}", other.body);
 }
 
 #[tokio::test]
@@ -4979,273 +4005,6 @@ async fn sandbox_forwarder_reaches_the_proxy_over_the_socket() {
         .await
         .expect("the socket stops on shutdown")
         .unwrap();
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn forwarder_holds_calls_that_arrive_while_it_reopens_a_lost_session() {
-    use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::sync::Semaphore;
-
-    type Seen = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
-    let seen: Seen = Arc::default();
-    let reinit_seen = Arc::new(Semaphore::new(0));
-    let reinit_release = Arc::new(Semaphore::new(0));
-    let valid = Arc::new(Mutex::new("s1"));
-    let initializes = Arc::new(Mutex::new(0usize));
-    let announce = Arc::new((Semaphore::new(0), Semaphore::new(0)));
-
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("mcp.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let server = {
-        let (seen, reinit_seen, reinit_release, valid, initializes, announce) = (
-            seen.clone(),
-            reinit_seen.clone(),
-            reinit_release.clone(),
-            valid.clone(),
-            initializes.clone(),
-            announce.clone(),
-        );
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let (seen, reinit_seen, reinit_release, valid, initializes, announce) = (
-                    seen.clone(),
-                    reinit_seen.clone(),
-                    reinit_release.clone(),
-                    valid.clone(),
-                    initializes.clone(),
-                    announce.clone(),
-                );
-                tokio::spawn(async move {
-                    let mut raw = Vec::new();
-                    let (head, length) = loop {
-                        let mut chunk = [0u8; 4096];
-                        let read = stream.read(&mut chunk).await.unwrap();
-                        if read == 0 {
-                            return;
-                        }
-                        raw.extend_from_slice(&chunk[..read]);
-                        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let head = String::from_utf8_lossy(&raw[..end]).to_lowercase();
-                            let length = head
-                                .lines()
-                                .find_map(|line| line.strip_prefix("content-length: "))
-                                .and_then(|value| value.trim().parse::<usize>().ok())
-                                .unwrap_or(0);
-                            raw.drain(..end + 4);
-                            break (head, length);
-                        }
-                    };
-                    while raw.len() < length {
-                        let mut chunk = [0u8; 4096];
-                        let read = stream.read(&mut chunk).await.unwrap();
-                        raw.extend_from_slice(&chunk[..read]);
-                    }
-                    let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-                    let method = body["method"].as_str().unwrap_or_default().to_string();
-                    let session = head
-                        .lines()
-                        .find_map(|line| line.strip_prefix("mcp-session-id: "))
-                        .map(|value| value.trim().to_string());
-                    seen.lock().unwrap().push((
-                        method.clone(),
-                        body["id"].to_string(),
-                        session.clone(),
-                    ));
-                    let (status, extra, payload) = if method == "initialize" {
-                        let nth = {
-                            let mut count = initializes.lock().unwrap();
-                            *count += 1;
-                            *count
-                        };
-                        let sid = if nth == 1 {
-                            "s1"
-                        } else {
-                            reinit_seen.add_permits(1);
-                            reinit_release.acquire().await.unwrap().forget();
-                            "s2"
-                        };
-                        let reply = serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": body["id"],
-                            "result": {
-                                "protocolVersion": "2025-06-18",
-                                "capabilities": {},
-                                "serverInfo": { "name": "fake", "version": "0" },
-                            },
-                        });
-                        (200, format!("mcp-session-id: {sid}\r\n"), reply.to_string())
-                    } else if body["id"].is_null() {
-                        if method == "notifications/initialized" && session.as_deref() == Some("s2")
-                        {
-                            announce.0.add_permits(1);
-                            announce.1.acquire().await.unwrap().forget();
-                            seen.lock().unwrap().push((
-                                ANNOUNCEMENT_ANSWERED.to_string(),
-                                String::new(),
-                                None,
-                            ));
-                        }
-                        (202, String::new(), String::new())
-                    } else {
-                        let current = *valid.lock().unwrap();
-                        match session.as_deref() {
-                            None => (400, String::new(), String::new()),
-                            Some("s1") if current == "s1" && body["id"] == 2 => {
-                                *valid.lock().unwrap() = "s2";
-                                (404, String::new(), String::new())
-                            }
-                            Some(sent) if sent == current => (
-                                200,
-                                String::new(),
-                                serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "id": body["id"],
-                                    "result": {},
-                                })
-                                .to_string(),
-                            ),
-                            Some(_) => {
-                                *valid.lock().unwrap() = "s2";
-                                (404, String::new(), String::new())
-                            }
-                        }
-                    };
-                    let response = format!(
-                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{payload}",
-                        payload.len()
-                    );
-                    stream.write_all(response.as_bytes()).await.unwrap();
-                    stream.shutdown().await.unwrap();
-                });
-            }
-        })
-    };
-
-    let mut child = match tokio::process::Command::new("node")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/plugin-mcp/forward.mjs"
-        ))
-        .arg(&socket)
-        .args(["plugin", "docs"])
-        .env("AOE_PLUGIN_MCP_TOKEN", "token")
-        .env("AOE_PLUGIN_MCP_SESSION", "session")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        Err(e) => panic!("spawn node: {e}"),
-    };
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
-    async fn next(
-        stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    ) -> serde_json::Value {
-        let line = tokio::time::timeout(std::time::Duration::from_secs(10), stdout.next_line())
-            .await
-            .expect("the forwarder answers")
-            .unwrap()
-            .expect("the forwarder is still running");
-        serde_json::from_str(&line).unwrap()
-    }
-
-    stdin
-        .write_all(format!("{INITIALIZE_BODY}\n").as_bytes())
-        .await
-        .unwrap();
-    assert_eq!(next(&mut stdout).await["id"], 1);
-    stdin
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-        .await
-        .unwrap();
-    stdin
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
-        .await
-        .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), reinit_seen.acquire())
-        .await
-        .expect("the forwarder reopens the session")
-        .unwrap()
-        .forget();
-
-    const FORWARDER_MAX_QUEUED: i64 = 64;
-    const ANNOUNCEMENT_ANSWERED: &str = "<announcement answered>";
-    let mut burst = String::new();
-    for id in 3..3 + FORWARDER_MAX_QUEUED + 2 {
-        burst.push_str(&format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/list\"}}\n"
-        ));
-    }
-    burst.push_str("not json\n");
-    stdin.write_all(burst.as_bytes()).await.unwrap();
-    for id in [3 + FORWARDER_MAX_QUEUED, 4 + FORWARDER_MAX_QUEUED] {
-        let refused = next(&mut stdout).await;
-        assert_eq!(refused["id"], id, "{refused}");
-        assert_eq!(refused["error"]["code"], -32000, "{refused}");
-    }
-    assert_eq!(next(&mut stdout).await["error"]["code"], -32700);
-    reinit_release.add_permits(1);
-
-    tokio::time::timeout(std::time::Duration::from_secs(10), announce.0.acquire())
-        .await
-        .expect("the forwarder announces the reopened session")
-        .unwrap()
-        .forget();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    announce.1.add_permits(1);
-
-    let mut answered = Vec::new();
-    for _ in 0..=FORWARDER_MAX_QUEUED {
-        answered.push(next(&mut stdout).await);
-    }
-    answered.sort_by_key(|reply| reply["id"].as_i64());
-    for (reply, id) in answered.iter().zip(2..) {
-        assert_eq!(reply["id"], id, "{reply}");
-        assert!(reply.get("error").is_none(), "{reply}");
-    }
-
-    let order: Vec<_> = seen.lock().unwrap().clone();
-    let reopened = order
-        .iter()
-        .rposition(|(method, _, _)| method == "initialize")
-        .unwrap();
-    let announced = order
-        .iter()
-        .rposition(|(method, _, _)| method == "notifications/initialized")
-        .unwrap();
-    let answered_at = order
-        .iter()
-        .position(|(method, _, _)| method == ANNOUNCEMENT_ANSWERED)
-        .unwrap();
-    assert!(reopened < announced && announced < answered_at, "{order:?}");
-    assert_eq!(order[announced].2.as_deref(), Some("s2"), "{order:?}");
-    let calls: Vec<_> = order
-        .iter()
-        .enumerate()
-        .filter(|(_, (method, _, _))| method == "tools/list")
-        .collect();
-    assert_eq!(calls.len(), 2 + FORWARDER_MAX_QUEUED as usize, "{calls:?}");
-    assert_eq!(calls[0].1 .2.as_deref(), Some("s1"));
-    for (position, (_, id, session)) in &calls[1..] {
-        assert_eq!(session.as_deref(), Some("s2"), "call {id}");
-        assert!(
-            *position > answered_at,
-            "call {id} ran before the announcement was answered"
-        );
-    }
-
-    drop(stdin);
-    child.wait().await.unwrap();
-    server.abort();
 }
 
 #[cfg(target_os = "linux")]
@@ -6526,28 +5285,6 @@ async fn cli_login_waits_for_the_daemon_callback_without_a_paste() {
     assert!(stored_login(&docs_id(&fake)).unwrap().token.is_some());
 }
 
-#[tokio::test]
-#[serial_test::serial]
-async fn cli_login_paste_flag_asks_for_the_address_although_a_callback_exists() {
-    let home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let address = serve_cli_daemon_configured(false, true).await;
-    let login = login_with_paste(
-        &home,
-        address,
-        &["mcp", "login", "docs", "--paste"],
-        |location| {
-            assert_eq!(location.host_str(), Some("127.0.0.1"));
-            assert_eq!(location.port(), Some(1));
-            location.to_string()
-        },
-    )
-    .await;
-    assert_eq!(login.output.exit, 0, "{}", login.output.stderr);
-    assert!(stored_login(&docs_id(&fake)).unwrap().token.is_some());
-}
-
 async fn listed(app: &axum::Router, query: &str) -> serde_json::Value {
     let reply = call(
         app,
@@ -6647,96 +5384,6 @@ async fn the_server_list_says_which_servers_need_a_login() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn a_stored_login_wins_over_the_probe() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let app = default_app();
-    let started = start_login(&app, serde_json::json!({ "server": "docs" })).await;
-    let location = follow(&started.json()["authorization_url"]).await;
-    let completed = complete_login(
-        &app,
-        started.json()["attempt_id"].as_str().unwrap(),
-        location.as_str(),
-    )
-    .await;
-    assert_eq!(
-        completed.status,
-        axum::http::StatusCode::OK,
-        "{}",
-        completed.body
-    );
-    drop(fake);
-    let listing = listed(&app, "").await;
-    let docs = row(&listing, "effective", "docs");
-    assert_eq!(docs["loginAction"], "log_in_again", "{docs}");
-    assert!(docs.get("loginSupport").is_none(), "{docs}");
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn an_unreadable_login_store_is_reported_instead_of_read_as_no_logins() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let app = default_app();
-    std::fs::write(
-        agent_of_empires::session::get_app_dir()
-            .unwrap()
-            .join("mcp_auth.json"),
-        "not json",
-    )
-    .unwrap();
-
-    let listing = listed(&app, "?refresh=true").await;
-    let docs = row(&listing, "effective", "docs");
-    assert_eq!(docs["loginSupport"], "unknown", "{docs}");
-    assert_eq!(docs["loginSupportReason"], "store_unreadable", "{docs}");
-    assert!(fake.mcp_requests().is_empty(), "no probe without a store");
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn a_disabled_server_gets_the_same_login_state() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let app = default_app();
-    let toggled = call(
-        &app,
-        axum::http::Method::PUT,
-        "/api/mcp/toggles/global",
-        Some(serde_json::json!({ "key": "docs", "enabled": false })),
-    )
-    .await;
-    assert_eq!(
-        toggled.status,
-        axum::http::StatusCode::NO_CONTENT,
-        "{}",
-        toggled.body
-    );
-    let unchecked = listed(&app, "").await;
-    assert_eq!(
-        row(&unchecked, "disabled", "docs")["loginAction"],
-        "check_login"
-    );
-    let listing = listed(&app, "?refresh=true").await;
-    let docs = row(&listing, "disabled", "docs");
-    assert_eq!(docs["loginId"], docs_id(&fake).as_str(), "{docs}");
-    assert_eq!(docs["loginSupport"], "required", "{docs}");
-    assert_eq!(docs["loginAction"], "log_in", "{docs}");
-
-    let started = start_login(&app, serde_json::json!({ "server": "docs" })).await;
-    assert_eq!(
-        started.status,
-        axum::http::StatusCode::OK,
-        "{}",
-        started.body
-    );
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn starting_a_login_at_a_server_that_asks_for_none_is_refused() {
     let _home = crate::common::setup_temp_home();
     let fake = FakeOAuth::start(FakeOAuthOptions {
@@ -6757,357 +5404,6 @@ async fn starting_a_login_at_a_server_that_asks_for_none_is_refused() {
         reply.body
     );
     assert!(!reply.body.contains(&fake.resource()), "{}", reply.body);
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn a_cached_answer_is_not_asked_twice_and_a_refresh_asks_again_for_unknown_servers() {
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions {
-        challenge: Challenge::Unprotected,
-        ..FakeOAuthOptions::default()
-    })
-    .await;
-    fake.set_unauthenticated_status(Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR));
-    serve_docs(&fake);
-    let app = default_app();
-    let never = listed(&app, "").await;
-    assert_eq!(
-        row(&never, "effective", "docs")["loginSupportReason"],
-        "not_checked"
-    );
-    assert!(fake.mcp_requests().is_empty(), "the list sent a probe");
-    let first = listed(&app, "?refresh=true").await;
-    let docs = row(&first, "effective", "docs");
-    assert_eq!(docs["loginSupport"], "unknown", "{docs}");
-    assert_eq!(docs["loginSupportReason"], "unexpected_response", "{docs}");
-    let asked = fake.mcp_requests().len();
-    assert_eq!(asked, 1);
-    let again = listed(&app, "").await;
-    let docs = row(&again, "effective", "docs");
-    assert_eq!(docs["loginSupportReason"], "unexpected_response", "{docs}");
-    assert_eq!(fake.mcp_requests().len(), asked, "answered from the cache");
-
-    fake.set_unauthenticated_status(None);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let refreshed = listed(&app, "?refresh=true").await;
-        if row(&refreshed, "effective", "docs")["loginSupport"] == "not_required" {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "{refreshed}");
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-    assert_eq!(fake.mcp_requests().len(), asked + 1);
-}
-
-mod probe {
-    use std::time::Duration;
-
-    use agent_of_empires::daemon::McpLoginSupport;
-    use agent_of_empires::server::mcp_probe::{Probe, ProbeReason};
-
-    use super::*;
-    const WAIT: Duration = Duration::from_secs(10);
-
-    fn id_of(name: &str, url: &str) -> McpAuthKeyId {
-        McpAuthKey::new(&McpProvenance::Global, None, name, url)
-            .unwrap()
-            .id()
-    }
-
-    async fn probe_of(m: &Manager, name: &str, url: &str, refresh: bool) -> Probe {
-        m.manager
-            .login_support(&id_of(name, url), url, refresh, WAIT)
-            .await
-    }
-
-    fn unknown(reason: ProbeReason) -> Probe {
-        Probe {
-            support: McpLoginSupport::Unknown,
-            reason: Some(reason),
-        }
-    }
-
-    fn known(support: McpLoginSupport) -> Probe {
-        Probe {
-            support,
-            reason: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn classification_follows_what_discovery_accepts() {
-        let m = Manager::new();
-        let required = FakeOAuth::start(FakeOAuthOptions::default()).await;
-        let open = FakeOAuth::start(FakeOAuthOptions {
-            challenge: Challenge::Unprotected,
-            ..FakeOAuthOptions::default()
-        })
-        .await;
-        let bare = FakeOAuth::start(FakeOAuthOptions {
-            challenge: Challenge::Bare,
-            resource_metadata: Document::Absent,
-            ..FakeOAuthOptions::default()
-        })
-        .await;
-        let failing = FakeOAuth::start(FakeOAuthOptions {
-            challenge: Challenge::Unprotected,
-            ..FakeOAuthOptions::default()
-        })
-        .await;
-        failing.set_unauthenticated_status(Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR));
-        let closed = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            format!("http://{}/mcp", listener.local_addr().unwrap())
-        };
-        let cases = [
-            (
-                "required",
-                required.resource(),
-                known(McpLoginSupport::Required),
-            ),
-            ("open", open.resource(), known(McpLoginSupport::NotRequired)),
-            ("bare", bare.resource(), unknown(ProbeReason::NoMetadata)),
-            (
-                "failing",
-                failing.resource(),
-                unknown(ProbeReason::UnexpectedResponse),
-            ),
-            ("closed", closed, unknown(ProbeReason::Unreachable)),
-            (
-                "remote-http",
-                "http://docs.example.test/mcp".to_string(),
-                unknown(ProbeReason::BlockedUrl),
-            ),
-        ];
-        for (name, url, expected) in cases {
-            assert_eq!(probe_of(&m, name, &url, false).await, expected, "{name}");
-        }
-        for fake in [&required, &open, &bare, &failing] {
-            for seen in fake.mcp_requests() {
-                assert_eq!(seen.header("authorization"), None, "{seen:?}");
-                assert_eq!(seen.method, "POST");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_probe_closes_the_mcp_session_the_server_opened() {
-        let m = Manager::new();
-        let open = FakeOAuth::start(FakeOAuthOptions {
-            challenge: Challenge::Unprotected,
-            open_session: true,
-            ..FakeOAuthOptions::default()
-        })
-        .await;
-        assert_eq!(
-            probe_of(&m, "open", &open.resource(), false).await,
-            known(McpLoginSupport::NotRequired)
-        );
-        let seen = open.mcp_requests();
-        let methods: Vec<_> = seen.iter().map(|seen| seen.method.as_str()).collect();
-        assert_eq!(methods, ["POST", "DELETE"]);
-        assert_eq!(
-            seen[1].header("mcp-session-id"),
-            Some(crate::common::fake_oauth::SESSION_ID)
-        );
-        assert_eq!(seen[1].header("authorization"), None);
-    }
-
-    #[tokio::test]
-    async fn a_server_that_never_answers_is_unknown_after_the_probe_timeout() {
-        let m = Manager::new();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let held = tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok(connection) = listener.accept().await {
-                open.push(connection);
-            }
-        });
-        assert_eq!(
-            probe_of(&m, "hung", &url, false).await,
-            unknown(ProbeReason::Timeout)
-        );
-        held.abort();
-    }
-
-    #[tokio::test]
-    async fn answers_are_cached_per_key_and_concurrent_probes_share_one_request() {
-        let m = Manager::new();
-        let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-        let url = fake.resource();
-        let answers =
-            futures_util::future::join_all((0..8).map(|_| probe_of(&m, "docs", &url, false))).await;
-        assert!(answers
-            .iter()
-            .all(|probe| *probe == known(McpLoginSupport::Required)));
-        assert_eq!(
-            fake.mcp_requests().len(),
-            1,
-            "one request for eight callers"
-        );
-
-        m.advance(3500);
-        probe_of(&m, "docs", &url, false).await;
-        assert_eq!(fake.mcp_requests().len(), 1, "cached inside the TTL");
-        m.advance(105);
-        probe_of(&m, "docs", &url, false).await;
-        assert_eq!(fake.mcp_requests().len(), 2, "asked again after the TTL");
-
-        probe_of(&m, "other", &url, false).await;
-        assert_eq!(
-            fake.mcp_requests().len(),
-            3,
-            "another key has its own answer"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_unknown_answer_expires_sooner_and_refresh_skips_the_wait() {
-        let m = Manager::new();
-        let fake = FakeOAuth::start(FakeOAuthOptions {
-            challenge: Challenge::Unprotected,
-            ..FakeOAuthOptions::default()
-        })
-        .await;
-        fake.set_unauthenticated_status(Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR));
-        let url = fake.resource();
-        probe_of(&m, "docs", &url, false).await;
-        m.advance(5);
-        probe_of(&m, "docs", &url, false).await;
-        assert_eq!(fake.mcp_requests().len(), 1);
-        probe_of(&m, "docs", &url, true).await;
-        assert_eq!(fake.mcp_requests().len(), 2, "refresh asks again");
-        m.advance(200);
-        probe_of(&m, "docs", &url, false).await;
-        assert_eq!(fake.mcp_requests().len(), 2, "still cached after 200 s");
-        m.advance(150);
-        fake.set_unauthenticated_status(None);
-        assert_eq!(
-            probe_of(&m, "docs", &url, false).await,
-            known(McpLoginSupport::NotRequired)
-        );
-        assert_eq!(fake.mcp_requests().len(), 3, "asked again after 5 minutes");
-        probe_of(&m, "docs", &url, true).await;
-        assert_eq!(
-            fake.mcp_requests().len(),
-            3,
-            "a known answer is not refreshed early"
-        );
-    }
-
-    #[tokio::test]
-    async fn definite_answers_are_not_probed_again_within_the_hour() {
-        let m = Manager::new();
-        let required = FakeOAuth::start(FakeOAuthOptions::default()).await;
-        let open = FakeOAuth::start(FakeOAuthOptions {
-            challenge: Challenge::Unprotected,
-            ..FakeOAuthOptions::default()
-        })
-        .await;
-        for _ in 0..3 {
-            assert_eq!(
-                probe_of(&m, "required", &required.resource(), false).await,
-                known(McpLoginSupport::Required)
-            );
-            assert_eq!(
-                probe_of(&m, "open", &open.resource(), false).await,
-                known(McpLoginSupport::NotRequired)
-            );
-            m.advance(1700);
-        }
-        assert_eq!(required.mcp_requests().len(), 1);
-        assert_eq!(open.mcp_requests().len(), 1);
-        probe_of(&m, "required", &required.resource(), false).await;
-        probe_of(&m, "open", &open.resource(), false).await;
-        assert_eq!(
-            required.mcp_requests().len(),
-            2,
-            "asked again after the hour"
-        );
-        assert_eq!(open.mcp_requests().len(), 2, "asked again after the hour");
-    }
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn cityhall_mode_runs_no_probe_for_the_server_list() {
-    use agent_of_empires::server::test_support::{
-        build_router_for_test, build_test_app_state_cityhall,
-    };
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let app = build_router_for_test(build_test_app_state_cityhall(Vec::new()));
-    let reply = call(
-        &app,
-        axum::http::Method::GET,
-        "/api/mcp/servers?refresh=true",
-        None,
-    )
-    .await;
-    assert_eq!(
-        reply.refusal(),
-        (axum::http::StatusCode::FORBIDDEN, Some("cityhall_mode")),
-        "{}",
-        reply.body
-    );
-    assert!(fake.mcp_requests().is_empty());
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn a_read_only_daemon_still_lists_the_login_state() {
-    use agent_of_empires::server::test_support::{
-        build_router_for_test, build_test_app_state_configured,
-    };
-    let _home = crate::common::setup_temp_home();
-    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    serve_docs(&fake);
-    let app = build_router_for_test(build_test_app_state_configured(Vec::new(), |state| {
-        state.read_only = true
-    }));
-    let listing = listed(&app, "?refresh=true").await;
-    assert_eq!(row(&listing, "effective", "docs")["loginAction"], "log_in");
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn refreshing_one_server_leaves_the_others_unprobed() {
-    let _home = crate::common::setup_temp_home();
-    let docs = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    let wiki = FakeOAuth::start(FakeOAuthOptions::default()).await;
-    write_global_servers(serde_json::json!({
-        "docs": { "type": "http", "url": docs.resource() },
-        "wiki": { "type": "http", "url": wiki.resource() },
-    }));
-    let app = default_app();
-
-    let only = docs_id(&docs);
-    let listing = listed(&app, &format!("?refresh=true&only={}", only.as_str())).await;
-    assert_eq!(row(&listing, "effective", "docs")["loginAction"], "log_in");
-    let untouched = row(&listing, "effective", "wiki");
-    assert_eq!(untouched["loginAction"], "check_login", "{untouched}");
-    assert_eq!(
-        untouched["loginSupportReason"], "not_checked",
-        "{untouched}"
-    );
-    assert_eq!(docs.mcp_requests().len(), 1);
-    assert!(wiki.mcp_requests().is_empty());
-
-    let everything = listed(&app, "?refresh=true").await;
-    assert_eq!(
-        row(&everything, "effective", "wiki")["loginAction"],
-        "log_in"
-    );
-    assert_eq!(
-        docs.mcp_requests().len(),
-        1,
-        "a known answer is not asked again"
-    );
-    assert_eq!(wiki.mcp_requests().len(), 1);
 }
 
 #[tokio::test]

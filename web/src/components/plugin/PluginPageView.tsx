@@ -13,7 +13,9 @@ import {
   themePayload,
   type BridgeCall,
   type BridgeId,
+  type PageTabs as PageTabList,
 } from "../../lib/pluginBridge";
+import { PageTabs } from "./PageTabs";
 import { runCall, type MenuArgs, type PageHost } from "./pageBridgeCalls";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
@@ -25,6 +27,7 @@ import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/
 import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
+import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { setPluginPageTextFocused } from "../../lib/editingFocus";
 import { usePersistedFlag } from "../usePersistedFlag";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
@@ -77,10 +80,12 @@ const DEFAULT_SPLIT = 0.5;
 const MIN_SPLIT = 0.2;
 const MAX_SPLIT = 0.8;
 const SPLIT_STEP = 0.05;
+/** The pane header's buttons and some of its title, in pixels. */
+const MIN_BESIDE_WIDTH = 160;
 // A frame still loading after this is shown as failed rather than left blank.
 const FRAME_LOAD_TIMEOUT_MS = 15_000;
 // Rounded so arrow steps land on whole percents.
-const clampSplit = (f: number) => Math.round(Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, f)) * 100) / 100;
+const clampSplit = (f: number, min = MIN_SPLIT) => Math.round(Math.min(MAX_SPLIT, Math.max(min, f)) * 100) / 100;
 
 function loadSplit(side: SplitSide): number {
   const saved = parseFloat(safeGetItem(SPLIT_SIDES[side].storageKey) ?? "");
@@ -102,6 +107,9 @@ function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pag
     bridgeVersion: BRIDGE_VERSION,
     link,
     inputBridge: true,
+    headerTabs: true,
+    inlineMedia: true,
+    workerRequests: true,
   });
 }
 
@@ -241,6 +249,9 @@ export function PluginPageView({
   const [wantsMaximized, setMaximized] = useState(false);
   const splitOpen = shown !== null;
   const maximized = splitOpen && wantsMaximized;
+  const { keyboardHeight } = useMobileKeyboard();
+  // A session below the page is where the keyboard opens, and clears it by itself.
+  const coveredHeight = splitOpen && side === "below" ? 0 : keyboardHeight;
   const selectionRef = useRef({ sessionId: shown, splitView });
   const openSessionRef = useRef<(id: string) => void>(navigateToSession);
   useEffect(() => {
@@ -284,11 +295,21 @@ export function PluginPageView({
     port.current?.postMessage(bridgePush("link", { link }));
   }, [link]);
 
+  // The tabs the open channel asked for; closing it drops them.
+  const [tabs, setTabs] = useState<PageTabList | null>(null);
+  const pickTab = (id: string) => {
+    setMaximized(false);
+    setTabs((list) => list && { ...list, selected: id });
+    port.current?.postMessage(bridgePush("tab", { id }));
+  };
+
   // The last request stays mounted after its menu closes, so a picker it opened can finish.
   const [menuRequest, setMenuRequest] = useState<SessionMenuRequest | null>(null);
   const menuResolve = useRef<((picked: string | null) => void) | null>(null);
   const menuKey = useRef(0);
   const [host] = useState(() => ({
+    workerRequests: { running: 0 },
+    setTabs: (list: PageTabList) => setTabs(list),
     openSession: (id: string, newTab: boolean) => (newTab ? openSessionTab(id) : openSessionRef.current(id)),
     openMenu: ({ x, y, ...rest }: MenuArgs): Promise<string | null> => {
       // The page sends frame coordinates, kept inside its frame; the menu floats in the dashboard viewport.
@@ -320,6 +341,7 @@ export function PluginPageView({
     frameRef.current = frame;
     loads.current = 0;
     closePort(port);
+    setTabs(null);
   }, []);
 
   // The frame load authenticates with the ticket this sets, so mint before rendering it.
@@ -367,9 +389,13 @@ export function PluginPageView({
       }
       // A call that outlives its frame must not open a menu over the next one.
       const live: PageHost = {
+        workerRequests: host.workerRequests,
         openSession: host.openSession,
         openMenu: (r) =>
           port.current === channel ? host.openMenu({ ...r, source: page.title }) : Promise.resolve(null),
+        setTabs: (list) => {
+          if (port.current === channel) host.setTabs(list);
+        },
       };
       runCall(resolved.call, page.plugin_id, live).then(
         (result) => reply((id) => bridgeReply(id, result)),
@@ -423,6 +449,7 @@ export function PluginPageView({
     if (loads.current === 1) setLoadedAttempt(attempt);
     if (loads.current > 1) {
       closePort(port);
+      setTabs(null);
       menuResolve.current?.(null);
       setMenuRequest(null);
       setLost(true);
@@ -467,12 +494,18 @@ export function PluginPageView({
             title={page.title}
             src={`${page.url}#${ticket.nonce}`}
             sandbox="allow-scripts allow-downloads"
+            // For a video's full-screen button. Not `allow="fullscreen"`: WebKit ignores it on this sandboxed frame.
+            allowFullScreen
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
             referrerPolicy="no-referrer"
             onLoad={onFrameLoad}
             // Invisible until loaded: WebKit paints a loading frame white over any background.
             // No pointer events mid-drag: the frame would swallow the divider's mousemoves.
             className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
+            // The hook leaves out the home indicator, which the frame reaches under.
+            style={
+              coveredHeight > 0 ? { marginBottom: `calc(${coveredHeight}px + var(--safe-area-bottom))` } : undefined
+            }
             data-aoe-plugin-page=""
             data-testid="plugin-page-frame"
           />
@@ -500,6 +533,9 @@ export function PluginPageView({
         title={page?.title ?? pageId}
         onBack={onBack}
         placement={pages == null ? null : page?.placement === "sidebar" ? "sidebar" : "header"}
+        wide={wide}
+        tabs={tabs?.tabs.length ? tabs : null}
+        onPickTab={pickTab}
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
@@ -508,29 +544,45 @@ export function PluginPageView({
   );
 }
 
-/** A header page uses the app header on a wide screen and a back row on a phone. A sidebar page puts its title in
- *  the header slot and draws nothing here on a phone. Until the page list arrives, it draws neither. */
+/** A header page uses the app header on a wide screen and a back row on a phone. A sidebar page uses the header
+ *  slot. The page's tabs take the place of its title, which TopBar hides where it draws that itself. Until the page
+ *  list arrives, it draws nothing. */
 function PageHeader({
   title,
   onBack,
   placement,
+  wide,
+  tabs,
+  onPickTab,
 }: {
   title: string;
   onBack: () => void;
   placement: "header" | "sidebar" | null;
+  wide: boolean;
+  tabs: PageTabList | null;
+  onPickTab: (id: string) => void;
 }) {
   const slot = useHeaderPageSlot();
+  const focusedTabRef = useRef<string | null>(null);
   if (placement === null) return null;
-  if (placement === "sidebar") {
-    if (!slot) return null;
+  const bar = tabs && (
+    <PageTabs pageTitle={title} list={tabs} onPick={onPickTab} compact={!wide} focusedRef={focusedTabRef} />
+  );
+  if (slot) {
     return createPortal(
-      <span className="min-w-0 max-w-80 truncate text-[13px] md:text-body font-medium text-text-primary" title={title}>
-        {title}
-      </span>,
+      bar ??
+        (wide && placement === "sidebar" && (
+          <span
+            className="min-w-0 max-w-80 truncate text-[13px] md:text-body font-medium text-text-primary"
+            title={title}
+          >
+            {title}
+          </span>
+        )),
       slot,
     );
   }
-  if (slot) return null;
+  if (placement === "sidebar") return null;
   return (
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button
@@ -542,7 +594,7 @@ function PageHeader({
       >
         <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
       </button>
-      <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">{title}</h1>
+      {bar ?? <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">{title}</h1>}
     </div>
   );
 }
@@ -570,6 +622,14 @@ function SplitLayout({
   const dragging = dragged === side;
   const ref = useRef<HTMLDivElement>(null);
 
+  /** `next` within what fits: beside a sidebar the smallest share can be too narrow for the pane's header. */
+  const fit = useCallback(
+    (next: number) => {
+      const width = side === "beside" && ref.current?.clientWidth;
+      return clampSplit(next, width ? Math.max(MIN_SPLIT, MIN_BESIDE_WIDTH / width) : MIN_SPLIT);
+    },
+    [side],
+  );
   const settle = (next: number) => {
     setFractions((f) => ({ ...f, [side]: next }));
     safeSetItem(storageKey, String(next));
@@ -590,7 +650,7 @@ function SplitLayout({
     const onMove = (e: MouseEvent) => {
       const rect = ref.current?.getBoundingClientRect();
       if (!rect?.[size]) return;
-      const next = clampSplit(
+      const next = fit(
         size === "width" ? (rect.right - e.clientX) / rect.width : (rect.bottom - e.clientY) / rect.height,
       );
       latest = next;
@@ -612,7 +672,7 @@ function SplitLayout({
       setDragged(null);
       if (latest !== null) safeSetItem(storageKey, String(latest));
     };
-  }, [dragging, side, size, storageKey, cursor]);
+  }, [dragging, side, size, storageKey, cursor, fit]);
 
   // Terminals re-fit on resize.
   useEffect(() => {
@@ -642,13 +702,16 @@ function SplitLayout({
               const next = keySteps[e.key];
               if (next === undefined) return;
               e.preventDefault();
-              settle(clampSplit(next));
+              settle(fit(next));
             }}
             className={`${side === "below" ? "h-1 cursor-row-resize" : "w-1 cursor-col-resize"} shrink-0 bg-surface-700/60 hover:bg-brand-600/50 transition-colors duration-75 focus-visible:outline-none focus-visible:bg-brand-500`}
           />
           <div
             className="shrink-0 min-h-0 flex flex-col overflow-hidden"
-            style={{ [size]: maximized ? "100%" : `${percent}%` }}
+            style={{
+              [size]: maximized ? "100%" : `${percent}%`,
+              minWidth: side === "beside" ? MIN_BESIDE_WIDTH : undefined,
+            }}
             data-testid="plugin-page-split-session"
           >
             {session}

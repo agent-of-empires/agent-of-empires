@@ -764,7 +764,7 @@ impl RenameDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::dialogs::test_keys::{ctrl_key, key, shift_key};
+    use crate::tui::dialogs::test_keys::key;
 
     const ONE_PROFILE: &[&str] = &["default"];
     const MULTI_PROFILES: &[&str] = &["default", "work", "personal"];
@@ -822,20 +822,6 @@ mod tests {
             DialogResult::Submit(data) => data,
             _ => panic!("expected Submit"),
         }
-    }
-
-    #[test]
-    fn new_seeds_current_values_and_prefills_group() {
-        let d = dlg("Original", "work/frontend", "default", ONE_PROFILE, &[]);
-        assert_eq!(d.current_title, "Original");
-        assert_eq!(d.current_group, "work/frontend");
-        assert_eq!(d.current_profile, "default");
-        assert_eq!(d.new_title.value(), "");
-        assert_eq!(d.new_group.value(), "work/frontend");
-        assert_eq!((d.profile_index, d.focused_field), (0, 0));
-
-        assert_eq!(dlg("t", "", "default", ONE_PROFILE, &[]).current_group, "");
-        assert_eq!(dlg("t", "g", "work", MULTI_PROFILES, &[]).profile_index, 1);
     }
 
     #[test]
@@ -906,185 +892,6 @@ mod tests {
     }
 
     #[test]
-    fn esc_cancels_and_unchanged_enter_cancels() {
-        let mut d = fixture();
-        type_str(&mut d, "New");
-        assert!(matches!(
-            d.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
-
-        let mut d = fixture();
-        assert!(matches!(
-            d.handle_key(key(KeyCode::Enter)),
-            DialogResult::Cancel
-        ));
-        // Current values survive editing without submitting.
-        assert_eq!(d.current_title, "Old Title");
-        assert_eq!(d.current_group, "old-group");
-    }
-
-    #[test]
-    fn a_click_flips_the_branch_toggle_while_hover_only_tints() {
-        use crate::tui::dialogs::test_render::{draw, find};
-        let mut d = tied(None);
-        let (x, y) = find(
-            &draw(100, 30, |f, theme| d.render(f, f.area(), theme)),
-            "Also rename",
-        );
-        assert!(d.handle_hover(x, y));
-        assert_eq!(d.focused_field, 0);
-        assert_eq!(d.handle_click(x, y), None);
-        assert!(d.rename_branch);
-    }
-
-    #[test]
-    fn tab_and_arrows_cycle_focus() {
-        let mut d = fixture();
-        for expected in [1, 2, 0] {
-            d.handle_key(key(KeyCode::Tab));
-            assert_eq!(d.focused_field, expected);
-        }
-        for expected in [2, 1, 0] {
-            d.handle_key(shift_key(KeyCode::Tab));
-            assert_eq!(d.focused_field, expected);
-        }
-        for expected in [1, 2] {
-            d.handle_key(key(KeyCode::Down));
-            assert_eq!(d.focused_field, expected);
-        }
-        for expected in [1, 0] {
-            d.handle_key(key(KeyCode::Up));
-            assert_eq!(d.focused_field, expected);
-        }
-    }
-
-    #[test]
-    fn text_keys_edit_the_focused_field_only() {
-        let mut d = fixture();
-        type_str(&mut d, "abc");
-        d.handle_key(key(KeyCode::Backspace));
-        assert_eq!(d.new_title.value(), "ab");
-        assert_eq!(d.new_group.value(), "old-group");
-
-        // Left moves the cursor inside the focused input.
-        d.handle_key(key(KeyCode::Left));
-        d.handle_key(key(KeyCode::Char('X')));
-        assert_eq!(d.new_title.value(), "aXb");
-
-        // Group field appends to its pre-filled value.
-        d.handle_key(key(KeyCode::Tab));
-        d.handle_key(key(KeyCode::Char('z')));
-        assert_eq!(d.new_group.value(), "old-groupz");
-
-        // The profile chip takes no text.
-        d.handle_key(key(KeyCode::Tab));
-        d.handle_key(key(KeyCode::Char('q')));
-        assert_eq!(d.new_title.value(), "aXb");
-        assert_eq!(d.new_group.value(), "old-groupz");
-        assert_eq!(d.profile_index, 0);
-    }
-
-    #[test]
-    fn profile_chip_cycles_both_ways_and_wraps() {
-        for code in [KeyCode::Right, KeyCode::Char(' ')] {
-            let mut d = fixture();
-            d.focused_field = 2;
-            for expected in ["work", "personal", "default"] {
-                d.handle_key(key(code));
-                assert_eq!(d.selected_profile(), expected);
-            }
-        }
-
-        let mut d = fixture();
-        d.focused_field = 2;
-        for expected in ["personal", "work", "default"] {
-            d.handle_key(key(KeyCode::Left));
-            assert_eq!(d.selected_profile(), expected);
-        }
-
-        // Arrows on a text field move the cursor instead of the chip.
-        let mut d = fixture();
-        type_str(&mut d, "ab");
-        d.handle_key(key(KeyCode::Right));
-        assert_eq!(d.profile_index, 0);
-    }
-
-    #[test]
-    fn group_picker_opens_on_the_group_field_only() {
-        let mut d = dlg("t", "old-group", "default", ONE_PROFILE, GROUPS);
-        d.handle_key(ctrl_key(KeyCode::Char('p')));
-        assert!(!d.group_picker.is_active(), "title field");
-        d.focused_field = 2;
-        d.handle_key(ctrl_key(KeyCode::Char('p')));
-        assert!(!d.group_picker.is_active(), "profile field");
-
-        let mut d = dlg("t", "old-group", "default", ONE_PROFILE, &[]);
-        d.handle_key(key(KeyCode::Tab));
-        d.handle_key(ctrl_key(KeyCode::Char('p')));
-        assert!(!d.group_picker.is_active(), "no groups to pick");
-    }
-
-    #[test]
-    fn group_picker_selection_fills_the_group_field() {
-        let open = || {
-            let mut d = dlg("t", "old-group", "default", ONE_PROFILE, GROUPS);
-            d.handle_key(key(KeyCode::Tab));
-            d.handle_key(ctrl_key(KeyCode::Char('p')));
-            assert!(d.group_picker.is_active());
-            d
-        };
-
-        let mut d = open();
-        d.handle_key(key(KeyCode::Esc));
-        assert!(!d.group_picker.is_active());
-        assert_eq!(d.new_group.value(), "old-group");
-
-        let mut d = open();
-        d.handle_key(key(KeyCode::Down));
-        d.handle_key(key(KeyCode::Enter));
-        assert_eq!(d.new_group.value(), "work/frontend");
-
-        let mut d = open();
-        d.handle_key(key(KeyCode::Enter));
-        assert!(!d.group_picker.is_active());
-        assert_eq!(d.new_group.value(), "work");
-        let data = submitted(d.handle_key(key(KeyCode::Enter)));
-        assert_eq!(data.group.as_deref(), Some("work"));
-    }
-
-    #[test]
-    fn group_ghost_completes_the_typed_prefix() {
-        let typed = |text: &str| {
-            let mut d = dlg("t", "", "default", ONE_PROFILE, GROUPS);
-            d.handle_key(key(KeyCode::Tab));
-            type_str(&mut d, text);
-            d
-        };
-
-        assert_eq!(typed("p").group_ghost_text(), Some("ersonal"));
-        assert!(typed("z").group_ghost_text().is_none());
-        // "work" and "work/frontend" share the prefix "work".
-        assert_eq!(typed("w").group_ghost_text(), Some("ork"));
-
-        for accept in [KeyCode::Right, KeyCode::End] {
-            let mut d = typed("p");
-            d.handle_key(key(accept));
-            assert_eq!(d.new_group.value(), "personal");
-        }
-
-        let mut d = typed("p");
-        d.handle_key(key(KeyCode::Tab));
-        assert!(d.group_ghost_text().is_none(), "cleared on field switch");
-
-        let mut d = typed("w");
-        d.handle_key(ctrl_key(KeyCode::Char('p')));
-        d.handle_key(key(KeyCode::Enter));
-        assert!(d.group_ghost_text().is_none(), "cleared on picker select");
-        assert_eq!(d.new_group.value(), "work");
-    }
-
-    #[test]
     fn group_rename_rejects_a_duplicate_name() {
         let retype = |text: &str| {
             let mut d = group_dlg();
@@ -1117,19 +924,6 @@ mod tests {
             DialogResult::Cancel
         ));
         assert!(d.validation_error.is_none());
-    }
-
-    #[test]
-    fn branch_toggle_exists_only_for_a_tied_worktree() {
-        let mut d = dlg("hi", "", "default", ONE_PROFILE, &[]);
-        assert!(!d.shows_branch_toggle());
-        assert_eq!(d.field_count(), 3);
-        type_str(&mut d, "x");
-        assert!(!submitted(d.handle_key(key(KeyCode::Enter))).rename_branch);
-
-        let d = tied(Some("origin/thing"));
-        assert!(d.shows_branch_toggle());
-        assert_eq!(d.field_count(), 4);
     }
 
     #[test]

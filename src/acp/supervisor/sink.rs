@@ -63,8 +63,9 @@ pub trait BroadcastSink: Send + Sync + 'static {
     }
     /// Drop all stored events for a session (import retry).
     fn clear_session_events(&self, _session_id: &str) {}
-    /// A launch of the session begins, so whatever it records replaces its last start error.
-    fn launch_started(&self, _session_id: &str) {}
+    /// A launch of the session begins on `account`, so whatever it records replaces its last
+    /// start error and a limit it hits is that account's.
+    fn launch_started(&self, _session_id: &str, _account: Option<&str>) {}
     /// Delete a removed session's events after every earlier write; with `retired_life`, refuse
     /// later publications from that counter life. `checked` reports a failed delete.
     fn delete_session_events(
@@ -116,6 +117,10 @@ pub trait BroadcastSink: Send + Sync + 'static {
     fn open_subagents(&self, _session_id: &str) -> Vec<SubagentRecord> {
         Vec::new()
     }
+    /// Every subagent the log holds, read before each launch.
+    fn logged_subagent_ids(&self, _session_id: &str) -> std::collections::HashSet<String> {
+        Default::default()
+    }
     /// The same rows, carrying `output_file` so `Supervisor::attach` can
     /// resume tailing a sub-agent that survived a daemon restart.
     fn unresolved_background_agent_launches(
@@ -166,14 +171,12 @@ pub struct ChannelSink {
     jobs: Option<mpsc::Sender<Job>>,
     writer: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
-    flushes: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
     topic_deletes: std::sync::atomic::AtomicUsize,
 }
 
 struct Persister {
     writer_progress: Notify,
-    tx: broadcast::Sender<crate::server::AcpBroadcastFrame>,
+    tx: broadcast::Sender<crate::acp::protocol::AcpBroadcastFrame>,
     event_store: Arc<EventStore>,
     /// Live control-state projection read by prompt dispatch.
     control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
@@ -181,6 +184,8 @@ struct Persister {
     /// counter life holds it from its check through its store, and a topic delete from the delete
     /// through retiring the life, so the two never interleave, on the writer or inline.
     retired_lives: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// The account each session's latest launch runs on, stamped on the `RateLimit`s it records.
+    launch_accounts: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Runs transcript rung builds off the writer thread; none outside a runtime.
     runtime: Option<tokio::runtime::Handle>,
 }
@@ -296,7 +301,7 @@ impl DrainWrites<'_> {
 
 impl ChannelSink {
     pub fn new(
-        tx: broadcast::Sender<crate::server::AcpBroadcastFrame>,
+        tx: broadcast::Sender<crate::acp::protocol::AcpBroadcastFrame>,
         event_store: Arc<EventStore>,
         control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
     ) -> Self {
@@ -306,6 +311,7 @@ impl ChannelSink {
             event_store,
             control_cache,
             retired_lives: Default::default(),
+            launch_accounts: Default::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         });
         let (jobs, mut queue) = mpsc::channel(WRITE_QUEUE_CAPACITY);
@@ -336,8 +342,6 @@ impl ChannelSink {
             persister,
             jobs: writer.is_some().then_some(jobs),
             writer,
-            #[cfg(test)]
-            flushes: Default::default(),
             #[cfg(test)]
             topic_deletes: Default::default(),
         }
@@ -373,9 +377,6 @@ impl ChannelSink {
 
     /// Wait until every earlier publication is stored and broadcast.
     pub(super) fn flush(&self) {
-        #[cfg(test)]
-        self.flushes
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (done, wait) = std::sync::mpsc::sync_channel(1);
         self.submit(Job::Flush(done));
         let _ = blocking_io(|| wait.recv());
@@ -424,12 +425,6 @@ impl super::Supervisor<ChannelSink> {
         self.sink
             .topic_deletes
             .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Flushes requested so far, so a test can tell a reader is waiting on the writer.
-    #[cfg(test)]
-    pub(crate) fn test_flushes(&self) -> usize {
-        self.sink.flushes.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -510,11 +505,16 @@ impl BroadcastSink for ChannelSink {
     }
 
     /// Flushes first, so a queued error from the previous launch cannot land after this.
-    fn launch_started(&self, session_id: &str) {
+    fn launch_started(&self, session_id: &str, account: Option<&str>) {
         self.flush();
         self.persister
             .control_cache
             .supersede_start_error(session_id);
+        let mut accounts = super::lock_recover(&self.persister.launch_accounts);
+        match account {
+            Some(account) => accounts.insert(session_id.to_owned(), account.to_owned()),
+            None => accounts.remove(session_id),
+        };
     }
 
     fn delete_session_events(
@@ -616,6 +616,10 @@ impl BroadcastSink for ChannelSink {
         self.flushed_store().open_subagents(session_id)
     }
 
+    fn logged_subagent_ids(&self, session_id: &str) -> std::collections::HashSet<String> {
+        self.flushed_store().logged_subagent_ids(session_id)
+    }
+
     fn unresolved_background_agent_launches(
         &self,
         session_id: &str,
@@ -715,7 +719,7 @@ impl Persister {
                     return;
                 }
                 #[cfg(test)]
-                crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                     "{session_id}#accepted"
                 ));
                 let stored = attachments
@@ -766,6 +770,7 @@ impl Persister {
                     Ok(())
                 };
                 self.control_cache.forget(&session_id);
+                super::lock_recover(&self.launch_accounts).remove(&session_id);
                 // Retired even when the delete failed: the counter is already forgotten.
                 if let Some(life) = retired_life {
                     let entry = retired.entry(session_id).or_default();
@@ -840,17 +845,31 @@ impl Persister {
         let event = inherited.as_ref().map_or(event, |(event, _)| event);
         let diagnosed = event;
         let failure;
-        let (event, persisted) = match blocking_io(|| match (&inherited, &provenance) {
-            (Some((_, source_window)), Some(provenance)) => {
-                self.event_store.record_inherited_rate_limit(
+        let account = matches!(event, Event::RateLimit { .. })
+            .then(|| {
+                super::lock_recover(&self.launch_accounts)
+                    .get(session_id)
+                    .cloned()
+            })
+            .flatten();
+        let (event, persisted) = match blocking_io(|| {
+            let inherited = match (&inherited, &provenance) {
+                (Some((_, source_window)), Some(provenance)) => {
+                    Some((provenance.observed_at_ms, source_window.as_str()))
+                }
+                _ => None,
+            };
+            if inherited.is_some() || account.is_some() {
+                self.event_store.record_rate_limit(
                     session_id,
                     seq,
                     event,
-                    provenance.observed_at_ms,
-                    source_window,
+                    inherited,
+                    account.as_deref(),
                 )
+            } else {
+                self.event_store.record(session_id, seq, event)
             }
-            _ => self.event_store.record(session_id, seq, event),
         }) {
             Ok(()) => (event, true),
             Err(e) => {
@@ -880,7 +899,7 @@ impl Persister {
         };
         self.control_cache
             .record_start_error(session_id, start_error);
-        let _ = self.tx.send(crate::server::AcpBroadcastFrame {
+        let _ = self.tx.send(crate::acp::protocol::AcpBroadcastFrame {
             session_id: session_id.to_string(),
             seq,
             event: Arc::new(event.clone()),
@@ -999,7 +1018,7 @@ mod tests {
         assert_eq!(start_error(), Some(rich.clone()));
 
         // A Retry that rolls back before recording anything still reports the diagnosis.
-        sink.launch_started("s-1");
+        sink.launch_started("s-1", None);
         assert_eq!(start_error(), Some(rich));
         sink.publish_persisted("s-1", 3, &Event::startup_error("node missing"));
         assert_eq!(
@@ -1015,12 +1034,34 @@ mod tests {
         assert_eq!(start_error(), None);
     }
 
+    /// A limit is recorded with the account of the launch that hit it; a launch on no known
+    /// account records none.
+    #[test]
+    fn a_rate_limit_carries_the_account_of_its_launch() {
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let limit = Event::RateLimit {
+            info: RateLimitInfo {
+                status: "limited".into(),
+                resets_at: Some(crate::time::Timestamp::now()),
+                kind: "five_hour".into(),
+            },
+        };
+        let account = |seq| {
+            sink.publish_persisted("s-1", seq, &limit);
+            store.rate_limit_park("s-1").and_then(|park| park.account)
+        };
+        sink.launch_started("s-1", Some("/home/u/.claude-a"));
+        assert_eq!(account(1).as_deref(), Some("/home/u/.claude-a"));
+        sink.launch_started("s-1", None);
+        assert_eq!(account(2), None);
+    }
+
     /// With no writer thread, a purge that runs while a publication from the purged life is between
     /// its check and its store waits for the store, then deletes it.
     #[test]
     #[serial_test::serial]
     fn an_inline_purge_waits_for_an_accepted_publication() {
-        use crate::server::acp_events::retry_test_gate::BlockingGate;
+        use crate::acp::startup_claim::retry_test_gate::BlockingGate;
         use std::sync::atomic::Ordering::SeqCst;
         use std::time::{Duration, Instant};
         let (sink, store, _rx, _tmp) = channel_sink();

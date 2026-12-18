@@ -31,8 +31,16 @@ export function AgentExtensionDialog({ offer, notice, onInstall, onSkip }: Props
       </p>
 
       <div>
-        <p className="text-[13px] md:text-body text-text-primary mb-1">Files AoE writes:</p>
-        <ul className="space-y-1 max-h-40 overflow-y-auto" data-testid="agent-extension-targets">
+        <p id="agent-extension-files" className="text-[13px] md:text-body text-text-primary mb-1">
+          Files AoE writes:
+        </p>
+        {/* A Tab stop, so the arrow keys can scroll to the last file. */}
+        <ul
+          tabIndex={0}
+          aria-labelledby="agent-extension-files"
+          className="space-y-1 max-h-40 overflow-y-auto"
+          data-testid="agent-extension-targets"
+        >
           {offer.targets.map((target) => (
             <li key={target} className="text-[13px] md:text-body font-mono text-text-primary wrap-anywhere">
               {target}

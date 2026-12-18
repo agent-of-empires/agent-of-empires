@@ -12,6 +12,10 @@ use crate::acp::state::RATE_LIMIT_EXHAUSTED_RETRIES_REASON;
 mod failover;
 #[cfg(test)]
 pub(crate) use failover::in_flight as failover_in_flight;
+pub(crate) use failover::{
+    account_key as launch_account, clear_served_accounts, first_free_account_blocking,
+    note_failed_swap, preferred_account,
+};
 pub(crate) use failover::{pending_target as failover_target, Settings as FailoverSettings};
 
 pub(super) const RATE_LIMIT_RESUME_INTERVAL: Duration = Duration::from_secs(15);
@@ -371,6 +375,11 @@ pub(crate) async fn reap_rate_limit_resumes(
         .unwrap_or_else(|| rate_limit_unknown_reset_retry_at(park.recorded_at_ms, streak));
         // A park a swap or resume already touched belongs to the account it ran on then.
         let first_sight = park.last_resume_attempt_ms.is_none();
+        // A session that moved off the account its park hit has nothing left to fail over.
+        let on_parked_account = park
+            .account
+            .as_ref()
+            .is_none_or(|account| failover::account_key(&row).as_ref() == Some(account));
         // The park's own reset is evidence for its window whichever wake was chosen: it is
         // recorded with its original observation, so a sibling's older report cannot overwrite
         // it and a generic report later corrected cannot take the window with it. Without a
@@ -392,7 +401,7 @@ pub(crate) async fn reap_rate_limit_resumes(
         if let Some((evidence, until)) =
             evidence.filter(|_| failover_settings.enabled && first_sight)
         {
-            failover::record_limit(state, &row, &evidence, until, park.observed_at_ms).await;
+            failover::record_limit(state, &row, &park, &evidence, until, park.observed_at_ms).await;
         }
         let Some(latest_seq) = query_store(
             &state.acp_event_store,
@@ -408,6 +417,7 @@ pub(crate) async fn reap_rate_limit_resumes(
         // falls through to the timed resume, whose budget ends in the terminal park.
         if failover_settings.enabled
             && first_sight
+            && on_parked_account
             && streak < RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES
             && failover::maybe_fail_over(
                 state,
@@ -504,51 +514,10 @@ pub(crate) async fn reap_rate_limit_resumes(
 #[cfg(test)]
 mod tests {
     use super::super::test_fixtures::{
-        enable_auto_resume, queued_prompt, startup_errors, structured_instance, test_state, Tick,
+        enable_auto_resume, queued_prompt, startup_errors, test_state, Tick,
     };
     use super::*;
     use crate::acp::Event;
-
-    /// #3152 / #3688: no reported reset still retries, doubling per redelivery.
-    #[test]
-    fn unknown_reset_backs_off_per_redelivery_spent() {
-        let recorded_at = crate::time::Timestamp::from_unix_secs(1_500_000).unwrap();
-        let at = |n| rate_limit_unknown_reset_retry_at(recorded_at.as_millis(), n) - recorded_at;
-        let hour = crate::time::Duration::seconds(RATE_LIMIT_UNKNOWN_RESET_RETRY_SECS);
-        for (n, factor) in [(0, 1), (1, 2), (2, 4), (3, 8), (4, 16)] {
-            assert_eq!(at(n), hour * factor);
-        }
-        let total = (0..RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES)
-            .fold(crate::time::Duration::ZERO, |acc, n| acc + at(n));
-        assert_eq!(total, hour * 31);
-        assert_eq!(at(RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES + 50), hour * 16);
-
-        let recorded = crate::time::Timestamp::from_unix_secs(1_000_000).unwrap();
-        let ms = recorded.as_millis();
-        let secs = crate::time::Duration::seconds;
-        let cases = [
-            (
-                "far future reset",
-                recorded + crate::time::Duration::hours(1),
-                15,
-                recorded + crate::time::Duration::hours(1) + secs(15),
-            ),
-            (
-                "past reset floors",
-                recorded - secs(5),
-                0,
-                recorded + secs(RATE_LIMIT_MIN_PARK_SECS),
-            ),
-            ("grace above floor", recorded, 120, recorded + secs(120)),
-        ];
-        for (name, resets_at, grace, expected) in cases {
-            assert_eq!(
-                rate_limit_resume_at(resets_at, ms, grace),
-                expected,
-                "{name}"
-            );
-        }
-    }
 
     /// A session parked on an elapsed limit with `redeliveries` resume cycles
     /// behind it; events are backdated an hour. Its pending-turn slot is empty.
@@ -650,24 +619,6 @@ mod tests {
                 Event::Stopped { reason, .. } => Some(reason),
                 _ => None,
             })
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn rate_limit_resume_backs_off_after_a_failed_attempt() {
-        let id = "sess-3514-backoff";
-        let (_home, state, _project) = parked_with_continuation(id, 0).await;
-        state
-            .acp_supervisor
-            .publish_rate_limit_auto_resumed(id, Timestamp::now(), false);
-        state
-            .acp_supervisor
-            .publish_startup_error(id, "spawn failed".into());
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-        assert!(released.is_empty() && attempted.contains(id));
     }
 
     /// The resume loop holds a park even behind a newer startup error, so it
@@ -930,63 +881,6 @@ mod tests {
             .count()
     }
 
-    /// Only a row minted after the limit replaced the turn. A row before it and
-    /// a limit that was never recorded both leave the continuation standing: the
-    /// interrupted request is the older one and losing it is final.
-    #[test]
-    fn only_a_row_minted_after_the_limit_supersedes() {
-        let limit = crate::time::Timestamp::from_unix_secs(1_700_000_000).unwrap();
-        let limit_ms = limit.as_millis();
-        let row = |seq: u64, created_at: &str| crate::daemon::QueuedPromptEntry {
-            id: format!("q-{seq}"),
-            seq,
-            text: String::new(),
-            attachments: Vec::new(),
-            created_at: created_at.into(),
-            origin_device: None,
-            origin_plugin: None,
-            origin_session: None,
-            origin: crate::daemon::PromptOrigin::Unknown,
-        };
-        let after = crate::time::Timestamp::from_unix_secs(1_700_000_001)
-            .unwrap()
-            .to_rfc3339();
-        let before = crate::time::Timestamp::from_unix_secs(1_699_999_999)
-            .unwrap()
-            .to_rfc3339();
-        let times = |rows: &[crate::daemon::QueuedPromptEntry]| {
-            rows.iter().filter_map(row_minted_at_ms).collect::<Vec<_>>()
-        };
-        let cases = [
-            (
-                "row after the limit",
-                vec![row(1, &after)],
-                Some(limit_ms),
-                true,
-            ),
-            (
-                "row before the limit",
-                vec![row(1, &before)],
-                Some(limit_ms),
-                false,
-            ),
-            ("limit never recorded", vec![row(1, &after)], None, false),
-            (
-                "follow-up queued before the park, replacement after",
-                vec![row(1, &before), row(2, &after)],
-                Some(limit_ms),
-                true,
-            ),
-        ];
-        for (name, rows, recorded, expected) in cases {
-            assert_eq!(
-                queue_supersedes(&times(&rows), recorded),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
     /// #4092: a queued prompt owns the next turn when at least one row was
     /// minted after the limit that interrupted it. A row queued while the
     /// interrupted turn was still running
@@ -1109,41 +1003,6 @@ mod tests {
         );
     }
 
-    /// A prompt submission owns the session, so the pass refuses rather than
-    /// stalling its single sequential run behind it: the held slot keeps the
-    /// resume pass off, nothing is released and no breadcrumb is spent, and
-    /// the next cadence retries (#4092).
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn the_pass_refuses_while_a_prompt_submission_owns_the_session() {
-        let id = "sess-4092-contended";
-        let (_home, state, _project) = parked(id, 0).await;
-        assert!(
-            state.acp_event_store.rate_limit_park(id).is_some(),
-            "the fixture must arm a park, or the pass skips it for an unrelated reason"
-        );
-        let _submission = state.session_service.prompt_submission(id).await;
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        let released = tokio::time::timeout(
-            Duration::from_secs(5),
-            reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()),
-        )
-        .await
-        .expect("a contended submission guard must not block the tick");
-
-        assert!(
-            attempted.contains(id),
-            "the session stays held until the next cadence"
-        );
-        assert!(
-            !released.contains(id),
-            "nothing was resumed, so nothing is released"
-        );
-        assert_eq!(pending_turn(&state, id).await, None);
-        assert_eq!(auto_resumed_breadcrumbs(&state, id), 0);
-    }
-
     /// Two accounts of one agent, failover on with `claude-b` in the pool, and the
     /// session's row on `claude-a`.
     async fn failover_session(
@@ -1195,61 +1054,6 @@ mod tests {
         );
     }
 
-    /// With the failover off the account table is never touched: a park keeps its own schedule
-    /// and nothing it reports lands in, or is read from, the table.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_park_leaves_the_account_table_alone_when_failover_is_off() {
-        let id = "sess-failover-off";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        std::fs::write(
-            crate::session::get_app_dir().unwrap().join("config.toml"),
-            "[acp]\nrate_limit_auto_resume = true\nrate_limit_failover = false\n\
-             [session.agent_detect_as]\nclaude-a = \"claude\"\n\
-             [session.agent_config_dir]\nclaude-a = \"~/.claude-a\"\n",
-        )
-        .unwrap();
-        crate::session::config::profile_config::resolve_config_or_warn(
-            &crate::session::config::effective_profile("default"),
-        );
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-        assert!(
-            state
-                .acp_event_store
-                .account_state(&account_key_of("claude-a"))
-                .is_none(),
-            "no account state is written while the failover is off"
-        );
-    }
-
-    /// A running swap has already moved the row onto its target, so the list still names that
-    /// target instead of recomputing one from the moved row.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn the_list_keeps_naming_the_target_of_a_running_swap() {
-        let id = "sess-failover-running";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        state.instances.write().await[0].tool = "claude-b".into();
-        let _running = failover::hold_in_flight(id, "claude-b");
-
-        state.runtime.publish(&state).await.unwrap();
-        let response = crate::server::api::list_sessions(
-            axum::extract::State(Arc::clone(&state)),
-            axum::extract::Query(crate::daemon::ListSessionsQuery { state: None }),
-            axum::http::HeaderMap::new(),
-        )
-        .await;
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&body).unwrap();
-        let row = envelope.sessions.into_iter().find(|s| s.id == id).unwrap();
-        assert_eq!(row.rate_limit_failover_to.as_deref(), Some("claude-b"));
-    }
-
     /// While a swap runs, its launch can fail and leave the row naming the target before the
     /// rollback puts the old account back. A park seen in that window belongs to the old account:
     /// the reaper must not write its window under the target, whether it reads the row during the
@@ -1282,7 +1086,8 @@ mod tests {
         // A snapshot taken then, used after the rollback restored the old account.
         state.instances.write().await[0].tool = before.tool.clone();
         drop(running);
-        failover::record_limit(&state, &target_snapshot, &weekly, until, 1).await;
+        let park = state.acp_event_store.rate_limit_park(id).unwrap();
+        failover::record_limit(&state, &target_snapshot, &park, &weekly, until, 1).await;
         assert!(
             state.acp_event_store.account_state(&key_b).is_none(),
             "a stale snapshot of the target cannot write the old account's window"
@@ -1300,6 +1105,139 @@ mod tests {
         .await
         .wake
         .is_none());
+    }
+
+    /// A wake or restart can move a parked session to another account before anything
+    /// supersedes its park. The limit stays with the account the launch hit it on, and the
+    /// session that left that account is not failed over again.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_limit_stays_with_the_account_that_hit_it() {
+        let id = "sess-park-account";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        let store = &state.acp_event_store;
+        let key_a = account_key_of("claude-a");
+        let week = Timestamp::now() + crate::time::Duration::days(7);
+        let limit = Event::RateLimit {
+            info: crate::acp::state::RateLimitInfo {
+                status: "limited".into(),
+                resets_at: Some(week),
+                kind: "seven_day".into(),
+            },
+        };
+        let seq = store.highest_seq(id) + 1;
+        store
+            .record_rate_limit(id, seq, &limit, None, Some(&key_a))
+            .unwrap();
+        store
+            .record(
+                id,
+                seq + 1,
+                &Event::Stopped {
+                    reason: "rate_limited".into(),
+                    initiator: None,
+                },
+            )
+            .unwrap();
+        state.instances.write().await[0].tool = "claude-b".into();
+
+        let mut attempted: HashSet<String> = [id.to_string()].into();
+        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+
+        assert!(
+            store.account_state(&account_key_of("claude-b")).is_none(),
+            "the limit is not the new account's"
+        );
+        assert!(
+            store
+                .account_state(&key_a)
+                .and_then(|account| account.window("seven_day").map(|w| w.until_ms))
+                .is_some_and(|until| until >= week.as_millis()),
+            "the account that hit the limit keeps it"
+        );
+        assert_eq!(state.instances.read().await[0].tool, "claude-b");
+    }
+
+    /// A turn that reached the model on an account proves its recorded limit is over, and an
+    /// older report replayed afterwards cannot bring the limit back. A turn a local command ended
+    /// without the model proves nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_turn_served_by_a_limited_account_ends_its_limit() {
+        let id = "sess-served-turn";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        let store = &state.acp_event_store;
+        let key = account_key_of("claude-a");
+        let now_ms = Timestamp::now().as_millis();
+        let week_ms = 7 * 24 * 3_600_000;
+        store.record_account_limit(&key, now_ms + week_ms, "seven_day", now_ms - 60_000, false);
+        store.record_account_limit(
+            &key,
+            now_ms + week_ms,
+            "seven_day_opus",
+            now_ms - 60_000,
+            false,
+        );
+        let in_force = |store: &crate::acp::event_store::EventStore, kind: &str| {
+            store
+                .account_state(&key)
+                .unwrap()
+                .window(kind)
+                .is_some_and(|window| window.until_ms > Timestamp::now().as_millis())
+        };
+        let limited = |store: &crate::acp::event_store::EventStore| in_force(store, "seven_day");
+        let turn = |model: bool| {
+            let mut events = vec![Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
+                text: "/usage".into(),
+                attachments: Vec::new(),
+                prompt_id: None,
+                synthesized: false,
+                origin_plugin: None,
+                origin_session: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
+            }];
+            if model {
+                events.push(Event::AgentThoughtChunk {
+                    text: "thinking".into(),
+                    message_id: None,
+                });
+            }
+            events.push(Event::Stopped {
+                reason: "prompt_complete".into(),
+                initiator: None,
+            });
+            for event in events {
+                let seq = store.highest_seq(id) + 1;
+                store
+                    .record_at(id, seq, &event, Timestamp::now().as_millis())
+                    .unwrap();
+            }
+        };
+
+        failover::clear_served_accounts(&state).await;
+        turn(false);
+        failover::clear_served_accounts(&state).await;
+        assert!(limited(store), "a local command proves nothing");
+
+        turn(true);
+        failover::clear_served_accounts(&state).await;
+        assert!(!limited(store), "the account served a turn");
+        assert!(
+            in_force(store, "seven_day_opus"),
+            "a model's own window may still hold for that model"
+        );
+
+        store.record_account_limit(&key, now_ms + week_ms, "seven_day", now_ms - 60_000, false);
+        assert!(!limited(store), "an older report stays over");
+        store.record_account_limit(
+            &key,
+            now_ms + week_ms,
+            "seven_day",
+            Timestamp::now().as_millis() + 1,
+            false,
+        );
+        assert!(limited(store), "a newer report limits it again");
     }
 
     /// An agent whose conversation AoE cannot locate in an account root has no account here: its
@@ -1408,160 +1346,6 @@ mod tests {
         assert_eq!(pending_turn(&state, id).await, Some(true));
     }
 
-    /// With every pool account limited there is no target: the park runs the timed
-    /// resume under its budget, and at the cap it still ends in the terminal park. The pool is
-    /// limited in another window than the park's own, whose reset has passed.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_entirely_limited_pool_keeps_the_redelivery_budget() {
-        let max = RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES as usize;
-        for (streak, released, reason) in [
-            (0, true, "rate_limited"),
-            (max, false, RATE_LIMIT_EXHAUSTED_RETRIES_REASON),
-        ] {
-            let id = "sess-failover-pool-limited";
-            let (_home, state, _project, _registry) = failover_session(id, streak).await;
-            for tool in ["claude-a", "claude-b"] {
-                state.acp_event_store.record_account_limit(
-                    &account_key_of(tool),
-                    Timestamp::now().as_millis() + 3_600_000,
-                    "other_window",
-                    Timestamp::now().as_millis(),
-                    false,
-                );
-            }
-            let mut attempted: HashSet<String> = [id.to_string()].into();
-
-            let out = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-            assert!(!failover::in_flight(id), "no failover was started");
-            assert_eq!(out.contains(id), released, "streak={streak}");
-            assert_eq!(latest_stop_reason(&state, id).as_deref(), Some(reason));
-        }
-    }
-
-    /// The list response names the account a failover is about to move a parked session to, so
-    /// the banner shows the switch instead of a choice; with no headroom in the pool, or with
-    /// the failover off, it stays absent and the choice remains.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn the_session_list_announces_a_pending_failover_only_while_one_can_happen() {
-        let id = "sess-failover-signal";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        let listed = || async {
-            state.runtime.publish(&state).await.unwrap();
-            let response = crate::server::api::list_sessions(
-                axum::extract::State(Arc::clone(&state)),
-                axum::extract::Query(crate::daemon::ListSessionsQuery { state: None }),
-                axum::http::HeaderMap::new(),
-            )
-            .await;
-            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-                .await
-                .unwrap();
-            let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&body).unwrap();
-            let row = envelope.sessions.into_iter().find(|s| s.id == id).unwrap();
-            assert!(row.rate_limit.is_some(), "the fixture session is parked");
-            row.rate_limit_failover_to
-        };
-        assert_eq!(listed().await.as_deref(), Some("claude-b"));
-
-        let now_ms = Timestamp::now().as_millis();
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-b"),
-            now_ms + 3_600_000,
-            "usage",
-            now_ms,
-            false,
-        );
-        assert_eq!(listed().await, None, "no pool account has headroom");
-
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-b"),
-            now_ms - 1,
-            "usage",
-            now_ms + 1,
-            false,
-        );
-        assert_eq!(listed().await.as_deref(), Some("claude-b"), "it freed up");
-
-        crate::session::config::update_config(|c| c.acp.rate_limit_failover = false).unwrap();
-        assert_eq!(listed().await, None, "failover is off");
-    }
-
-    /// A park made while the whole pool was limited fails over on a later pass once an
-    /// account frees up, as long as the timed resume has not fired yet.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_park_made_while_the_pool_was_limited_fails_over_when_an_account_frees_up() {
-        let id = "sess-failover-later";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        let now_ms = Timestamp::now().as_millis();
-        // The park's own window is two hours out, and both accounts are limited that long.
-        let resets_at = Timestamp::now() + crate::time::Duration::hours(2);
-        let next = state.acp_event_store.highest_seq(id);
-        for (offset, event) in [
-            Event::RateLimit {
-                info: crate::acp::state::RateLimitInfo {
-                    status: "limited".into(),
-                    resets_at: Some(resets_at),
-                    kind: "usage".into(),
-                },
-            },
-            Event::Stopped {
-                reason: "rate_limited".into(),
-                initiator: None,
-            },
-        ]
-        .iter()
-        .enumerate()
-        {
-            state
-                .acp_event_store
-                .record_at(id, next + 1 + offset as u64, event, now_ms)
-                .unwrap();
-        }
-        state
-            .acp_supervisor
-            .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
-        for tool in ["claude-a", "claude-b"] {
-            state.acp_event_store.record_account_limit(
-                &account_key_of(tool),
-                now_ms + 7_200_000,
-                "usage",
-                now_ms,
-                false,
-            );
-        }
-        let park = state
-            .acp_event_store
-            .rate_limit_park(id)
-            .unwrap()
-            .recorded_at_ms;
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-        assert!(released.is_empty(), "the window has not elapsed");
-        assert!(
-            failover::attempts_made(id, park).is_none(),
-            "no pool account had headroom, so nothing was tried"
-        );
-
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-b"),
-            now_ms - 1,
-            "usage",
-            now_ms + 1,
-            false,
-        );
-        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-        failover_settled(id).await;
-        assert!(
-            failover::attempts_made(id, park).is_some(),
-            "the freed account was tried on the next pass"
-        );
-    }
-
     /// A fresh session parked on an account-wide limit never saw the dated reset, so its own
     /// park has none. The account's reported deadline, still in force for the same window,
     /// stands in for it: the timed resume waits for it instead of the 1h estimate, and the
@@ -1634,119 +1418,6 @@ mod tests {
         );
     }
 
-    /// A later report for the account's window extended the deadline past the one an old
-    /// park's status names: the old text must not release the session early.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_status_reset_never_outranks_a_newer_reported_deadline() {
-        let id = "sess-failover-text-vs-report";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        let recorded = Timestamp::now() - crate::time::Duration::days(3);
-        let (_, day) = utc_midnight(recorded + crate::time::Duration::days(1));
-        let status =
-            format!("Internal error: You've hit your weekly limit · resets {day}, 12am (UTC)");
-        let next = state.acp_event_store.highest_seq(id);
-        for (offset, event) in [
-            Event::RateLimit {
-                info: crate::acp::state::RateLimitInfo {
-                    status,
-                    resets_at: None,
-                    kind: "rate_limit".into(),
-                },
-            },
-            Event::Stopped {
-                reason: "rate_limited".into(),
-                initiator: None,
-            },
-        ]
-        .iter()
-        .enumerate()
-        {
-            state
-                .acp_event_store
-                .record_at(id, next + 1 + offset as u64, event, recorded.as_millis())
-                .unwrap();
-        }
-        state
-            .acp_supervisor
-            .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
-        let now_ms = Timestamp::now().as_millis();
-        for tool in ["claude-a", "claude-b"] {
-            state.acp_event_store.record_account_limit(
-                &account_key_of(tool),
-                now_ms + 24 * 3_600_000,
-                "seven_day",
-                now_ms - 1_000,
-                false,
-            );
-        }
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-        assert!(
-            released.is_empty() && attempted.contains(id),
-            "the text named a reset two days ago; the account reported one a day from now"
-        );
-    }
-
-    /// A park that already carries a reset (parsed or captured) still yields to a later report
-    /// of the same window on the account, and an unnamed report counts for a named park.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_dated_park_yields_to_a_later_reported_deadline() {
-        for (reported_kind, id) in [
-            ("seven_day", "sess-dated-named"),
-            ("rate_limit", "sess-dated-unnamed"),
-        ] {
-            let (_home, state, _project, _registry) = failover_session(id, 0).await;
-            let recorded = Timestamp::now() - crate::time::Duration::hours(2);
-            let next = state.acp_event_store.highest_seq(id);
-            for (offset, event) in [
-                Event::RateLimit {
-                    info: crate::acp::state::RateLimitInfo {
-                        status: "You've hit your weekly limit".into(),
-                        resets_at: Some(Timestamp::now() - crate::time::Duration::hours(1)),
-                        kind: "seven_day".into(),
-                    },
-                },
-                Event::Stopped {
-                    reason: "rate_limited".into(),
-                    initiator: None,
-                },
-            ]
-            .iter()
-            .enumerate()
-            {
-                state
-                    .acp_event_store
-                    .record_at(id, next + 1 + offset as u64, event, recorded.as_millis())
-                    .unwrap();
-            }
-            state
-                .acp_supervisor
-                .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
-            let now_ms = Timestamp::now().as_millis();
-            for tool in ["claude-a", "claude-b"] {
-                state.acp_event_store.record_account_limit(
-                    &account_key_of(tool),
-                    now_ms + 24 * 3_600_000,
-                    reported_kind,
-                    now_ms - 1_000,
-                    false,
-                );
-            }
-            let mut attempted: HashSet<String> = [id.to_string()].into();
-
-            let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-            assert!(
-                released.is_empty() && attempted.contains(id),
-                "{reported_kind}: the park's own reset passed an hour ago, the account's runs a day more"
-            );
-        }
-    }
-
     /// Of a dated park and the account's report for its window, the one observed last stands,
     /// whichever way it moves the deadline.
     #[tokio::test]
@@ -1814,159 +1485,6 @@ mod tests {
         }
     }
 
-    /// A legacy park whose text names only a clock time was recorded after that time passed (a
-    /// delayed write): reading it against the recorded time would roll the reset to tomorrow, so
-    /// it keeps the timed schedule and the account holds an estimate.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_legacy_clock_only_park_recorded_after_its_reset_keeps_the_timed_schedule() {
-        let id = "sess-legacy-clock-only";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        let recorded = Timestamp::now() - crate::time::Duration::hours(3);
-        let clock = jiff::Timestamp::from_second(
-            (recorded - crate::time::Duration::hours(1)).as_unix_secs(),
-        )
-        .unwrap()
-        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-        .strftime("%-I:%M%p")
-        .to_string();
-        let status = format!("Internal error: You've hit your limit · resets {clock} (UTC)");
-        let next = state.acp_event_store.highest_seq(id);
-        for (offset, event) in [
-            Event::RateLimit {
-                info: crate::acp::state::RateLimitInfo {
-                    status,
-                    resets_at: None,
-                    kind: "rate_limit".into(),
-                },
-            },
-            Event::Stopped {
-                reason: "rate_limited".into(),
-                initiator: None,
-            },
-        ]
-        .iter()
-        .enumerate()
-        {
-            state
-                .acp_event_store
-                .record_at(id, next + 1 + offset as u64, event, recorded.as_millis())
-                .unwrap();
-        }
-        state
-            .acp_supervisor
-            .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
-        let now_ms = Timestamp::now().as_millis();
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-b"),
-            now_ms + 3_600_000,
-            "other_window",
-            now_ms,
-            false,
-        );
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-        let stored = state
-            .acp_event_store
-            .account_state(&account_key_of("claude-a"))
-            .unwrap();
-        let window = stored.window("rate_limit").unwrap();
-        assert!(window.estimated, "no reset was read from the text");
-        assert_eq!(window.until_ms, recorded.as_millis() + 3_600_000);
-    }
-
-    /// Two sessions parked on one account's weekly window with no reset of their own. The older
-    /// parked before the account's reported deadline ran out, the later after it, so the later
-    /// one only records an estimate. Whichever the reaper handles first, the older one wakes at
-    /// the reported deadline, not on its own timed schedule.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_later_parks_estimate_leaves_the_older_parks_baseline() {
-        const MIN_MS: i64 = 60_000;
-        let (older, later) = ("sess-baseline-older", "sess-baseline-later");
-        for later_first in [true, false] {
-            let (first, second) = if later_first {
-                (later, older)
-            } else {
-                (older, later)
-            };
-            let (_home, state, project, _registry) = failover_session(first, 0).await;
-            {
-                let mut second_row = structured_instance(second, &project.path().to_string_lossy());
-                second_row.tool = "claude-a".into();
-                second_row.detect_as = "claude".into();
-                state.instances.write().await.push(second_row);
-            }
-            let now_ms = Timestamp::now().as_millis();
-            for (id, parked_at) in [(older, now_ms - 40 * MIN_MS), (later, now_ms - 5 * MIN_MS)] {
-                let next = state.acp_event_store.highest_seq(id);
-                for (offset, event) in [
-                    Event::UserPromptSent {
-                        merged_prompt_ids: Vec::new(),
-                        text: "run the nightly task".into(),
-                        attachments: Vec::new(),
-                        prompt_id: None,
-                        synthesized: false,
-                        origin_plugin: None,
-                        origin_session: None,
-                        origin: crate::daemon::PromptOrigin::Unknown,
-                    },
-                    Event::RateLimit {
-                        info: crate::acp::state::RateLimitInfo {
-                            status: "You've hit your weekly limit".into(),
-                            resets_at: None,
-                            kind: "seven_day".into(),
-                        },
-                    },
-                    Event::Stopped {
-                        reason: "rate_limited".into(),
-                        initiator: None,
-                    },
-                ]
-                .iter()
-                .enumerate()
-                {
-                    state
-                        .acp_event_store
-                        .record_at(id, next + 1 + offset as u64, event, parked_at)
-                        .unwrap();
-                }
-                state
-                    .acp_supervisor
-                    .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
-            }
-            // The account's reported weekly deadline ran out ten minutes ago; the pool has no room.
-            state.acp_event_store.record_account_limit(
-                &account_key_of("claude-a"),
-                now_ms - 10 * MIN_MS,
-                "seven_day",
-                now_ms - 300 * MIN_MS,
-                false,
-            );
-            state.acp_event_store.record_account_limit(
-                &account_key_of("claude-b"),
-                now_ms + 24 * 60 * MIN_MS,
-                "other_window",
-                now_ms,
-                false,
-            );
-            let mut attempted: HashSet<String> = [older.to_string(), later.to_string()].into();
-
-            let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-            assert!(
-                released.contains(older),
-                "later handled first: {later_first}; the older park wakes at the reported deadline"
-            );
-            assert!(
-                !released.contains(later),
-                "later handled first: {later_first}; the later park keeps its own schedule"
-            );
-        }
-    }
-
     /// Seeds `id` with a prompt, a `RateLimit` and its stop, recorded at `at_ms`; the limit is
     /// recorded through `record_inherited_rate_limit` when `inherited` names its source window.
     fn park_at(
@@ -2004,176 +1522,6 @@ mod tests {
         state
             .acp_supervisor
             .hydrate_seqs([(id.to_string(), store.highest_seq(id))]);
-    }
-
-    /// A weekly park's own reset is evidence for the weekly window even when a newer window-less
-    /// report extends the wake past it. If the session then moves away and that report is
-    /// corrected to an earlier deadline, the account is still held until the weekly reset, not
-    /// the corrected deadline.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_weekly_parks_reset_outlives_a_corrected_window_less_report() {
-        const HOUR_MS: i64 = 3_600_000;
-        let id = "sess-own-evidence";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        let now_ms = Timestamp::now().as_millis();
-        let weekly_reset = Timestamp::from_millis(now_ms + 5 * HOUR_MS).unwrap();
-        let weekly_wake = rate_limit_resume_at(
-            weekly_reset,
-            now_ms - 5 * HOUR_MS,
-            RATE_LIMIT_AUTO_RESUME_GRACE_SECS,
-        );
-        park_at(
-            &state,
-            id,
-            now_ms - 5 * HOUR_MS,
-            crate::acp::state::RateLimitInfo {
-                status: "You've hit your weekly limit".into(),
-                resets_at: Some(weekly_reset),
-                kind: "seven_day".into(),
-            },
-            None,
-        );
-        let key = account_key_of("claude-a");
-        // A window-less report, observed after the park, reaches an hour past the weekly reset.
-        state.acp_event_store.record_account_limit(
-            &key,
-            now_ms + 6 * HOUR_MS,
-            "rate_limit",
-            now_ms - 4 * HOUR_MS,
-            false,
-        );
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-b"),
-            now_ms + 24 * HOUR_MS,
-            "other_window",
-            now_ms,
-            false,
-        );
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-        // The session moves away; its window-less report is corrected to end sooner.
-        state.acp_event_store.record_account_limit(
-            &key,
-            now_ms + 2 * HOUR_MS,
-            "rate_limit",
-            now_ms - HOUR_MS,
-            false,
-        );
-        let account = state.acp_event_store.account_state(&key).unwrap();
-        let weekly = account
-            .window("seven_day")
-            .expect("the weekly window is held");
-        assert_eq!(weekly.until_ms, weekly_wake.as_millis());
-        assert_eq!(weekly.observed_at_ms, now_ms - 5 * HOUR_MS);
-        assert!(
-            !account.has_headroom(now_ms + 3 * HOUR_MS),
-            "the weekly window still holds the account"
-        );
-    }
-
-    /// A reset an undated weekly rejection copied from a window-less report is that report's, not
-    /// the weekly window's own: it may not replace a genuine weekly report that reaches further.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_inherited_window_less_reset_never_replaces_a_weekly_report() {
-        const HOUR_MS: i64 = 3_600_000;
-        let id = "sess-inherited-generic";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        let now_ms = Timestamp::now().as_millis();
-        // The rejection was recorded three hours ago and copied a reset that ended ten minutes
-        // ago, from a window-less report observed then.
-        park_at(
-            &state,
-            id,
-            now_ms - 3 * HOUR_MS,
-            crate::acp::state::RateLimitInfo {
-                status: "You've hit your weekly limit".into(),
-                resets_at: Timestamp::from_millis(now_ms - 10 * 60_000),
-                kind: "seven_day".into(),
-            },
-            Some((now_ms - 3 * HOUR_MS, "rate_limit")),
-        );
-        // The account's genuine weekly report, observed before it, reaches four hours ahead.
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-a"),
-            now_ms + 4 * HOUR_MS,
-            "seven_day",
-            now_ms - 5 * HOUR_MS,
-            false,
-        );
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-b"),
-            now_ms + 24 * HOUR_MS,
-            "other_window",
-            now_ms,
-            false,
-        );
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-        assert!(
-            !released.contains(id),
-            "the weekly report outlasts the window-less reset the park copied"
-        );
-        let weekly = state
-            .acp_event_store
-            .account_state(&account_key_of("claude-a"))
-            .unwrap();
-        assert_eq!(
-            weekly.window("seven_day").map(|w| w.until_ms),
-            Some(now_ms + 4 * HOUR_MS)
-        );
-    }
-
-    /// Two sessions on one account. This one's undated weekly rejection copied a window-less reset
-    /// to eight hours ahead, observed five hours ago. The other session's later window-less
-    /// report corrected the account's deadline to half an hour after it was observed, so it is
-    /// over, and it predates this park. No other account is free. The corrected report still
-    /// invalidates the older reset: the park falls back to its timed schedule, not to 8 hours.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_elapsed_correction_invalidates_the_reset_a_park_carries() {
-        const HOUR_MS: i64 = 3_600_000;
-        let id = "sess-elapsed-correction";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        let now_ms = Timestamp::now().as_millis();
-        park_at(
-            &state,
-            id,
-            now_ms - 3 * HOUR_MS,
-            crate::acp::state::RateLimitInfo {
-                status: "You've hit your weekly limit".into(),
-                resets_at: Timestamp::from_millis(now_ms + 8 * HOUR_MS),
-                kind: "seven_day".into(),
-            },
-            Some((now_ms - 5 * HOUR_MS, "rate_limit")),
-        );
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-a"),
-            now_ms - 7 * HOUR_MS / 2,
-            "rate_limit",
-            now_ms - 4 * HOUR_MS,
-            false,
-        );
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-b"),
-            now_ms + 24 * HOUR_MS,
-            "other_window",
-            now_ms,
-            false,
-        );
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-        assert!(
-            released.contains(id),
-            "the timed schedule applies once the carried reset is invalidated"
-        );
     }
 
     /// A named park that inherited a window-less reset, written while the failover was off, leaves
@@ -2231,329 +1579,5 @@ mod tests {
             "never promoted to the park's own window"
         );
         assert!(!account.has_headroom(now_ms));
-    }
-
-    /// A newer window-less report may only lengthen a named park's explicit reset: it can
-    /// describe another window of the account, so it never ends the park sooner.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_unnamed_report_never_shortens_a_named_explicit_reset() {
-        const HOUR_MS: i64 = 3_600_000;
-        // (id, report deadline in hours from now, session is released)
-        for (id, report_until, released) in [
-            ("sess-unnamed-shorter", -1, false),
-            ("sess-unnamed-longer", 24, false),
-        ] {
-            let (_home, state, _project, _registry) = failover_session(id, 0).await;
-            let recorded = Timestamp::now() - crate::time::Duration::hours(2);
-            let next = state.acp_event_store.highest_seq(id);
-            for (offset, event) in [
-                Event::RateLimit {
-                    info: crate::acp::state::RateLimitInfo {
-                        status: "You've hit your weekly limit".into(),
-                        resets_at: Some(Timestamp::now() + crate::time::Duration::hours(10)),
-                        kind: "seven_day".into(),
-                    },
-                },
-                Event::Stopped {
-                    reason: "rate_limited".into(),
-                    initiator: None,
-                },
-            ]
-            .iter()
-            .enumerate()
-            {
-                state
-                    .acp_event_store
-                    .record_at(id, next + 1 + offset as u64, event, recorded.as_millis())
-                    .unwrap();
-            }
-            state
-                .acp_supervisor
-                .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
-            let now_ms = Timestamp::now().as_millis();
-            state.acp_event_store.record_account_limit(
-                &account_key_of("claude-a"),
-                now_ms + report_until * HOUR_MS,
-                "rate_limit",
-                now_ms - 1_000,
-                false,
-            );
-            state.acp_event_store.record_account_limit(
-                &account_key_of("claude-b"),
-                now_ms + 24 * HOUR_MS,
-                "other_window",
-                now_ms,
-                false,
-            );
-            let mut attempted: HashSet<String> = [id.to_string()].into();
-
-            let got = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-            assert_eq!(got.contains(id), released, "{id}");
-        }
-    }
-
-    /// A rejection that inherited its reset repeats it in a newer event; the reset was still
-    /// observed when it first appeared, so a correction another session recorded in between
-    /// stands, and the later event never overwrites it.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_inherited_reset_keeps_its_original_observation_time() {
-        const HOUR_MS: i64 = 3_600_000;
-        let id = "sess-obs-inherited";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        let now_ms = Timestamp::now().as_millis();
-        let reset = Timestamp::now() + crate::time::Duration::hours(10);
-        let next = state.acp_event_store.highest_seq(id);
-        let limit = Event::RateLimit {
-            info: crate::acp::state::RateLimitInfo {
-                status: "You've hit your weekly limit".into(),
-                resets_at: Some(reset),
-                kind: "seven_day".into(),
-            },
-        };
-        let stopped = Event::Stopped {
-            reason: "rate_limited".into(),
-            initiator: None,
-        };
-        // Report four hours ago; a later rejection inherited it, carrying that time.
-        let store = &state.acp_event_store;
-        store
-            .record_at(id, next + 1, &limit, now_ms - 4 * HOUR_MS)
-            .unwrap();
-        store
-            .record_inherited_rate_limit(id, next + 2, &limit, now_ms - 4 * HOUR_MS, "seven_day")
-            .unwrap();
-        store
-            .record_at(id, next + 3, &stopped, now_ms - HOUR_MS)
-            .unwrap();
-        state
-            .acp_supervisor
-            .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
-        // Another session corrected the window two hours ago: it has already cleared.
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-a"),
-            now_ms - HOUR_MS,
-            "seven_day",
-            now_ms - 2 * HOUR_MS,
-            false,
-        );
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-b"),
-            now_ms + 24 * HOUR_MS,
-            "other_window",
-            now_ms,
-            false,
-        );
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-        assert!(
-            released.contains(id),
-            "the correction is newer than the reset's first observation"
-        );
-        let stored = state
-            .acp_event_store
-            .account_state(&account_key_of("claude-a"))
-            .unwrap();
-        assert_eq!(
-            stored.window("seven_day").unwrap().until_ms,
-            now_ms - HOUR_MS,
-            "the inherited copy must not overwrite the correction"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_direct_report_repeating_a_reset_is_observed_when_it_is_repeated() {
-        const HOUR_MS: i64 = 3_600_000;
-        let id = "sess-obs-reported-again";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        let now_ms = Timestamp::now().as_millis();
-        let reset = Timestamp::now() + crate::time::Duration::hours(10);
-        let limit = Event::RateLimit {
-            info: crate::acp::state::RateLimitInfo {
-                status: "You've hit your weekly limit".into(),
-                resets_at: Some(reset),
-                kind: "seven_day".into(),
-            },
-        };
-        let stopped = Event::Stopped {
-            reason: "rate_limited".into(),
-            initiator: None,
-        };
-        // This session reports the reset, a sibling on the account corrects it, then this
-        // session reports the same reset again: its history reads A, A, but the second is a
-        // fresh observation, newer than the correction.
-        let store = &state.acp_event_store;
-        let next = store.highest_seq(id);
-        store
-            .record_at(id, next + 1, &limit, now_ms - 4 * HOUR_MS)
-            .unwrap();
-        store
-            .record_at(id, next + 2, &limit, now_ms - HOUR_MS)
-            .unwrap();
-        store
-            .record_at(id, next + 3, &stopped, now_ms - HOUR_MS)
-            .unwrap();
-        state
-            .acp_supervisor
-            .hydrate_seqs([(id.to_string(), store.highest_seq(id))]);
-        store.record_account_limit(
-            &account_key_of("claude-a"),
-            now_ms - HOUR_MS,
-            "seven_day",
-            now_ms - 2 * HOUR_MS,
-            false,
-        );
-        store.record_account_limit(
-            &account_key_of("claude-b"),
-            now_ms + 24 * HOUR_MS,
-            "other_window",
-            now_ms,
-            false,
-        );
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-        assert!(
-            !released.contains(id),
-            "the fresh report outranks the older correction"
-        );
-        let stored = store.account_state(&account_key_of("claude-a")).unwrap();
-        assert!(
-            stored.window("seven_day").unwrap().until_ms > now_ms + 9 * HOUR_MS,
-            "the correction must not wake the session early"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_newer_confirmation_of_the_same_deadline_is_recorded() {
-        const HOUR_MS: i64 = 3_600_000;
-        let id = "sess-obs-confirmed";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        let now_ms = Timestamp::now().as_millis();
-        let reset = Timestamp::from_millis(now_ms + 10 * HOUR_MS).unwrap();
-        let deadline_ms =
-            now_ms + 10 * HOUR_MS + i64::from(RATE_LIMIT_AUTO_RESUME_GRACE_SECS) * 1000;
-        let store = &state.acp_event_store;
-        let next = store.highest_seq(id);
-        let limit = Event::RateLimit {
-            info: crate::acp::state::RateLimitInfo {
-                status: "You've hit your weekly limit".into(),
-                resets_at: Some(reset),
-                kind: "seven_day".into(),
-            },
-        };
-        let stopped = Event::Stopped {
-            reason: "rate_limited".into(),
-            initiator: None,
-        };
-        // The session confirms, an hour ago, the deadline the table already holds from a
-        // report four hours old.
-        store
-            .record_at(id, next + 1, &limit, now_ms - HOUR_MS)
-            .unwrap();
-        store
-            .record_at(id, next + 2, &stopped, now_ms - HOUR_MS)
-            .unwrap();
-        state
-            .acp_supervisor
-            .hydrate_seqs([(id.to_string(), store.highest_seq(id))]);
-        let key = account_key_of("claude-a");
-        store.record_account_limit(&key, deadline_ms, "seven_day", now_ms - 4 * HOUR_MS, false);
-        store.record_account_limit(
-            &account_key_of("claude-b"),
-            now_ms + 24 * HOUR_MS,
-            "other_window",
-            now_ms,
-            false,
-        );
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-        // A sibling's delayed report, observed between the two, must not override it.
-        store.record_account_limit(
-            &key,
-            now_ms - HOUR_MS,
-            "seven_day",
-            now_ms - 2 * HOUR_MS,
-            false,
-        );
-        let stored = store.account_state(&key).unwrap();
-        let window = stored.window("seven_day").unwrap();
-        assert_eq!(window.until_ms, deadline_ms);
-        assert_eq!(window.observed_at_ms, now_ms - HOUR_MS);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_undated_park_uses_the_accounts_reported_deadline() {
-        let id = "sess-failover-undated";
-        let (_home, state, _project, _registry) = failover_session(id, 0).await;
-        // The park carries no reset time; it was recorded two hours ago.
-        let two_hours_ago = (Timestamp::now() - crate::time::Duration::hours(2)).as_millis();
-        let next = state.acp_event_store.highest_seq(id);
-        for (offset, event) in [
-            Event::RateLimit {
-                info: crate::acp::state::RateLimitInfo::undated(),
-            },
-            Event::Stopped {
-                reason: "rate_limited".into(),
-                initiator: None,
-            },
-        ]
-        .iter()
-        .enumerate()
-        {
-            state
-                .acp_event_store
-                .record_at(id, next + 1 + offset as u64, event, two_hours_ago)
-                .unwrap();
-        }
-        state
-            .acp_supervisor
-            .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
-        let kind = state
-            .acp_event_store
-            .latest_rate_limit_event(id)
-            .map(|(info, _)| info.kind)
-            .unwrap();
-        // The weekly reset was reported on another session two days out; the pool has no room.
-        let now_ms = Timestamp::now().as_millis();
-        let two_days = now_ms + 2 * 24 * 3600 * 1000;
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-a"),
-            two_days,
-            &kind,
-            now_ms - 1_000,
-            false,
-        );
-        state.acp_event_store.record_account_limit(
-            &account_key_of("claude-b"),
-            two_days,
-            &kind,
-            now_ms - 1_000,
-            false,
-        );
-        let mut attempted: HashSet<String> = [id.to_string()].into();
-
-        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-
-        assert!(
-            released.is_empty() && attempted.contains(id),
-            "the 1h estimate elapsed long ago; the reported deadline is two days out"
-        );
-        let stored = state
-            .acp_event_store
-            .account_state(&account_key_of("claude-a"))
-            .unwrap();
-        let window = stored.window(&kind).unwrap();
-        assert_eq!((window.until_ms, window.estimated), (two_days, false));
     }
 }

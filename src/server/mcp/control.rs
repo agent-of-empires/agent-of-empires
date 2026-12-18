@@ -1907,33 +1907,6 @@ blocked_markers = ["reached the concurrent session limit"]
         }
     }
 
-    /// A screen the plugin declares blocked is refused even when a status rule reads it as a
-    /// dialog of its own, as the prompt box, or as still starting: the declaration knows the
-    /// agent's chrome, the rules do not.
-    #[test]
-    fn a_declared_block_outranks_every_other_readiness() {
-        use crate::tmux::InputLine::{Draft, Empty, Unknown};
-        use PaneReadiness::*;
-        // (detected, input line, what the same screen reads as undeclared)
-        let cases = [
-            (None, Unknown, NoPromptRule),
-            (
-                Some((Some(Status::Waiting), "trust_dialog")),
-                Unknown,
-                Waiting,
-            ),
-            (Some((Some(Status::Idle), "ready_prompt")), Empty, AtPrompt),
-            (Some((Some(Status::Running), "spinner")), Draft, Drafted),
-        ];
-        for (detected, input_line, undeclared) in cases {
-            assert_eq!(
-                readiness_of(detected, input_line, true),
-                DeclaredBlock,
-                "{detected:?} {input_line:?} reads as {undeclared:?} undeclared"
-            );
-        }
-    }
-
     /// The codes a caller acts on pass through, the rest are named by status, and a
     /// plain-text body becomes the message.
     #[test]

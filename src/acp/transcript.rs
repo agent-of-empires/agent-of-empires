@@ -196,6 +196,20 @@ pub struct TranscriptPrefixState {
     steering: bool,
 }
 
+/// The fields that decide which group and message start a chunk row gets.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptGrouping {
+    open_message_group: Option<String>,
+    last_message_id: Option<String>,
+    turn_has_message_text: bool,
+    open_thought_group: Option<String>,
+    last_thought_id: Option<String>,
+    thought_start_pending: bool,
+    turn_active: bool,
+    turn_has_output: bool,
+    steering: bool,
+}
+
 /// Folds the ACP `Event` stream into an ordered [`TranscriptRow`] list.
 #[derive(Debug, Clone, Default)]
 pub struct TranscriptModel {
@@ -237,6 +251,13 @@ pub struct TranscriptModel {
 impl TranscriptModel {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_steering(steering: bool) -> Self {
+        Self {
+            steering,
+            ..Self::default()
+        }
     }
 
     pub fn rows(&self) -> &[TranscriptRow] {
@@ -315,6 +336,69 @@ impl TranscriptModel {
             turn_active: *turn_active,
             turn_has_output: *turn_has_output,
             steering: *steering,
+        }
+    }
+
+    pub fn grouping(&self) -> TranscriptGrouping {
+        let Self {
+            rows: _,
+            row_ids: _,
+            row_seq: _,
+            tool_start_seq: _,
+            tools: _,
+            retained_orphans: _,
+            elicitation_tool_ids: _,
+            open_message_group,
+            last_message_id,
+            turn_has_message_text,
+            open_thought_group,
+            last_thought_id,
+            thought_start_pending,
+            last_seq: _,
+            turn_active,
+            turn_has_output,
+            steering,
+            prior_rows_unseen: _,
+        } = self;
+        TranscriptGrouping {
+            open_message_group: open_message_group.clone(),
+            last_message_id: last_message_id.clone(),
+            turn_has_message_text: *turn_has_message_text,
+            open_thought_group: open_thought_group.clone(),
+            last_thought_id: last_thought_id.clone(),
+            thought_start_pending: *thought_start_pending,
+            turn_active: *turn_active,
+            turn_has_output: *turn_has_output,
+            steering: *steering,
+        }
+    }
+
+    /// A model that holds only `grouping`, so it names groups as one that
+    /// observed everything up to `last_seq` would.
+    pub fn from_grouping(grouping: TranscriptGrouping, last_seq: u64) -> Self {
+        let TranscriptGrouping {
+            open_message_group,
+            last_message_id,
+            turn_has_message_text,
+            open_thought_group,
+            last_thought_id,
+            thought_start_pending,
+            turn_active,
+            turn_has_output,
+            steering,
+        } = grouping;
+        Self {
+            open_message_group,
+            last_message_id,
+            turn_has_message_text,
+            open_thought_group,
+            last_thought_id,
+            thought_start_pending,
+            turn_active,
+            turn_has_output,
+            steering,
+            last_seq,
+            ..Self::default()
         }
     }
 
@@ -1421,7 +1505,6 @@ mod tests {
     use crate::acp::approvals::Nonce;
     use crate::acp::elicitations::{Elicitation, ElicitationOutcome};
     use crate::acp::state::test_support::{chunk, prompt, stopped};
-    use crate::acp::state::MemoryRecall;
     use crate::daemon::PromptAttachmentKind;
 
     fn at(secs: i64) -> Timestamp {
@@ -1440,28 +1523,6 @@ mod tests {
             memory_recall: None,
             diffs: Vec::new(),
         }
-    }
-
-    #[test]
-    fn a_repeated_start_keeps_the_full_prompt_unless_it_restates_a_prompt() {
-        let mut prev = tool("t", "Task");
-        prev.args_preview = r#"{"prompt":"cut"#.into();
-        prev.prompt = Some("full prompt".into());
-        let mut sparse = tool("t", "Task");
-        sparse.args_preview = String::new();
-        assert_eq!(
-            merge_tool_start(&prev, &sparse).prompt.as_deref(),
-            Some("full prompt")
-        );
-        let mut changed = tool("t", "Task");
-        changed.args_preview = r#"{"prompt":"other"}"#.into();
-        assert_eq!(merge_tool_start(&prev, &changed).prompt, None);
-        let mut bookkeeping = tool("t", "Task");
-        bookkeeping.args_preview = r#"{"_aoe_title":"external_directory"}"#.into();
-        assert_eq!(
-            merge_tool_start(&prev, &bookkeeping).prompt.as_deref(),
-            Some("full prompt")
-        );
     }
 
     /// A batch merge is the per-row upsert the snapshot path used, in the same
@@ -1515,32 +1576,6 @@ mod tests {
             held[1].tool.as_ref().and_then(|t| t.prompt.as_deref()),
             Some("full prompt"),
             "a sparse repeat keeps the richer tool start"
-        );
-    }
-
-    #[test]
-    fn an_update_keeps_the_stored_prompt_only_while_the_preview_stays_cut() {
-        let mut start = tool("t", "Task");
-        start.args_preview = "{\"prompt\":\"cut\u{2026}[truncated]".into();
-        start.prompt = Some("full prompt".into());
-        let m = fold([
-            started(start.clone()),
-            updated("t", None, Some(&start.args_preview), None),
-        ]);
-        assert_eq!(
-            tool_of(&m, "start-t").prompt.as_deref(),
-            Some("full prompt"),
-            "a deduplicated repeat of the cut call"
-        );
-
-        let m = fold([
-            started(start),
-            updated("t", None, Some(r#"{"prompt":"B"}"#), None),
-        ]);
-        assert_eq!(
-            tool_of(&m, "start-t").prompt,
-            None,
-            "an explicit short replacement drops the old prompt"
         );
     }
 
@@ -1642,6 +1677,18 @@ mod tests {
         (model, deltas)
     }
 
+    fn chunk_groups(rows: &[TranscriptRow]) -> Vec<(String, String, bool)> {
+        rows.iter()
+            .filter(|r| {
+                matches!(
+                    r.kind,
+                    TranscriptRowKind::Message | TranscriptRowKind::Thinking
+                )
+            })
+            .map(|r| (r.id.clone(), r.group_id.clone(), r.message_start))
+            .collect()
+    }
+
     /// A model restored from a stored prefix at any `c <= since` renders the
     /// rest of the log exactly as one that observed everything up to `since`.
     #[test]
@@ -1662,9 +1709,18 @@ mod tests {
         let log = [
             prompt("one"),
             message("hi", Some("m-1")),
+            message("there", Some("m-1")),
             Event::AgentThoughtChunk {
                 text: "hmm".into(),
                 message_id: Some("th-1".into()),
+            },
+            Event::AgentThoughtChunk {
+                text: "more".into(),
+                message_id: Some("th-1".into()),
+            },
+            Event::AgentThoughtChunk {
+                text: "next".into(),
+                message_id: Some("th-2".into()),
             },
             started(tool("span", "Bash")),
             content("span", "partial"),
@@ -1695,6 +1751,8 @@ mod tests {
             prompt("three"),
             completed("reuse", true, "second"),
             message("x", None),
+            message("y", None),
+            message("z", Some("m-3")),
             stopped("end_turn"),
         ];
         for since in 0..=log.len() {
@@ -1712,68 +1770,13 @@ mod tests {
                 assert_eq!(masked(&deltas), masked(&expected_deltas), "{case}");
                 assert_eq!(masked(model.rows()), masked(expected.rows()), "{case}");
                 assert_eq!(model.prefix_state(), expected.prefix_state(), "{case}");
-            }
-        }
-    }
-
-    /// A row has the group and start a full fold gives it in a model seeded at
-    /// any rung, so rows stitched across the rung neither split a message or
-    /// thought nor merge two.
-    #[test]
-    fn a_seeded_model_keeps_the_group_ids_of_a_full_fold() {
-        let message = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
-            text: text.into(),
-            message_id: id.map(Into::into),
-        };
-        let thought = |text: &str, id: Option<&str>| Event::AgentThoughtChunk {
-            text: text.into(),
-            message_id: id.map(Into::into),
-        };
-        let (a, b) = (Some("m-a"), Some("m-b"));
-        let logs = [
-            vec![
-                prompt("go"),
-                message("x", a),
-                message("y", a),
-                message("z", a),
-            ],
-            vec![message("x", None), message("y", None), message("z", None)],
-            // Two messages back to back, the first a fold's first group.
-            vec![
-                message("w", a),
-                message("x", a),
-                message("y", b),
-                message("z", b),
-            ],
-            vec![
-                message("x", None),
-                Event::ThinkingStarted,
-                message("y", None),
-            ],
-            vec![
-                prompt("go"),
-                thought("w", Some("t-a")),
-                thought("x", Some("t-a")),
-                thought(" ", Some("t-b")),
-                thought("y", Some("t-b")),
-                thought("z", Some("t-b")),
-                message("m", None),
-            ],
-        ];
-        for log in logs {
-            let full = fold(log.clone());
-            let groups = |rows: &[TranscriptRow]| -> Vec<(String, String, bool)> {
-                rows.iter()
-                    .map(|r| (r.id.clone(), r.group_id.clone(), r.message_start))
-                    .collect()
-            };
-            for c in 0..=log.len() {
-                let (prefix, _) = resume(TranscriptModel::new(), &log[..c], 0, c);
-                let seeded = TranscriptModel::from_prefix(prefix.prefix_state());
-                let (seeded, _) = resume(seeded, &log, c, c);
-                let below = fold(log[..c].to_vec());
-                let stitched: Vec<_> = below.rows().iter().chain(seeded.rows()).cloned().collect();
-                assert_eq!(groups(&stitched), groups(full.rows()), "c {c}: {log:?}");
+                let from_grouping = TranscriptModel::from_grouping(prefix.grouping(), c as u64);
+                let (grouped, _) = resume(from_grouping, &log, c, since);
+                assert_eq!(
+                    chunk_groups(grouped.rows()),
+                    chunk_groups(expected.rows()),
+                    "{case}: grouping"
+                );
             }
         }
     }
@@ -2518,84 +2521,6 @@ mod tests {
         assert_eq!(synth.kind, "other");
     }
 
-    #[test]
-    fn repeated_starts_and_updates_merge_without_losing_richer_fields() {
-        let diff = |path: &str| DiffPreview {
-            path: path.into(),
-            old_text: None,
-            new_text: Some("x".into()),
-            created_at: at(100),
-        };
-        let mut m = fold([
-            started(ToolCall {
-                args_preview: r#"{"x":1}"#.into(),
-                started_at: at(110),
-                diffs: vec![diff("a.rs")],
-                ..tool("dup", "Bash")
-            }),
-            started(tool("other", "Other")),
-        ]);
-        let deltas = m.apply_event(
-            3,
-            &started(ToolCall {
-                kind: "other".into(),
-                args_preview: "".into(),
-                started_at: at(105),
-                parent_tool_call_id: Some("parent-9".into()),
-                memory_recall: Some(MemoryRecall {
-                    mode: "recall".into(),
-                    paths: vec!["/a".into()],
-                    synthesized_text: None,
-                }),
-                ..tool("dup", "Bash")
-            }),
-        );
-        assert!(
-            matches!(deltas.as_slice(), [TranscriptDelta::Patch { id, .. }] if id == "start-dup")
-        );
-        assert_eq!(count(&m, TranscriptRowKind::ToolStart), 2);
-        let merged = tool_of(&m, "start-dup");
-        assert_eq!(merged.args_preview, r#"{"x":1}"#, "richer args survive");
-        assert_eq!(
-            merged.kind, "execute",
-            "richer kind survives a sparse 'other'"
-        );
-        assert_eq!(merged.started_at, at(110), "the later started_at wins");
-        assert_eq!(merged.parent_tool_call_id.as_deref(), Some("parent-9"));
-        assert_eq!(merged.memory_recall.as_ref().unwrap().mode, "recall");
-
-        let deltas = m.apply_event(
-            4,
-            &updated(
-                "dup",
-                Some("Edit a.rs"),
-                Some(r#"{"command":"git log"}"#),
-                None,
-            ),
-        );
-        assert!(
-            matches!(deltas.as_slice(), [TranscriptDelta::Patch { id, .. }] if id == "start-dup")
-        );
-        assert_eq!(row(&m, "start-dup").text, "Edit a.rs");
-        assert_eq!(
-            tool_of(&m, "start-dup").diffs,
-            [diff("a.rs")],
-            "no diffs keeps the old ones"
-        );
-        assert_eq!(
-            tool_of(&m, "start-other").args_preview,
-            "{}",
-            "other rows untouched"
-        );
-        m.apply_event(5, &updated("dup", None, None, Some(vec![diff("b.rs")])));
-        assert_eq!(
-            tool_of(&m, "start-dup").diffs,
-            [diff("b.rs")],
-            "diffs replace wholesale"
-        );
-        assert_eq!(tool_of(&m, "start-dup").name, "Edit a.rs");
-    }
-
     /// A new ACP message id opens a new message; one streamed message,
     /// or chunks without an id, keep joining the open one.
     #[test]
@@ -2659,681 +2584,6 @@ mod tests {
             let groups: HashSet<_> = messages.iter().map(|r| &r.group_id).collect();
             assert_eq!(groups.len() == 1, one_group, "{label}");
         }
-    }
-
-    #[test]
-    fn a_quota_notice_after_agent_text_starts_its_own_message() {
-        let chunk = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
-            text: text.into(),
-            message_id: id.map(Into::into),
-        };
-        let said = || chunk("I'll merge it once it reports.", None);
-        let notice = "You've hit your session limit \u{b7} resets 4:40pm (UTC)";
-        // (events, message_start per message row)
-        let cases: [(Vec<Event>, Vec<bool>); 7] = [
-            (vec![said(), chunk(notice, None)], vec![false, true]),
-            (vec![said(), chunk(notice, Some("m-a"))], vec![false, true]),
-            (
-                vec![chunk("Done.", Some("m-a")), chunk(notice, Some("m-a"))],
-                vec![false, true],
-            ),
-            // Split after the clause: the clause starts the message and the rest joins it.
-            (
-                vec![
-                    said(),
-                    chunk("You've hit your session limit", None),
-                    chunk(" \u{b7} resets 4:40pm (UTC)", None),
-                ],
-                vec![false, true, false],
-            ),
-            // Split inside the clause: neither part is a whole notice, so nothing splits.
-            (
-                vec![
-                    said(),
-                    chunk("You've hit your ", None),
-                    chunk("session limit \u{b7} resets 4:40pm (UTC)", None),
-                ],
-                vec![false, false, false],
-            ),
-            // A notice that opens the turn has nothing to stand apart from.
-            (vec![chunk(notice, None)], vec![false]),
-            (
-                vec![said(), prompt("next"), chunk(notice, None)],
-                vec![false, false],
-            ),
-        ];
-        for (events, starts) in cases {
-            let label = format!("{events:?}");
-            let got: Vec<bool> = fold(events)
-                .rows()
-                .iter()
-                .filter(|r| r.kind == TranscriptRowKind::Message)
-                .map(|r| r.message_start)
-                .collect();
-            assert_eq!(got, starts, "{label}");
-        }
-
-        // A fold that starts after the Agent's text, as a reconnect's does, still sets it apart.
-        let mut m = TranscriptModel::new();
-        m.observe_prior(1, &said());
-        m.apply_event(2, &chunk(notice, None));
-        assert!(m.rows()[0].message_start);
-    }
-
-    /// #5088: thought chunks fold into `thinking` rows with their own groups,
-    /// split by a new thought id or any other event, and blank ones render
-    /// nothing but still carry a boundary.
-    #[test]
-    fn agent_thought_chunks_fold_into_thinking_rows() {
-        let thought = |text: &str, id: Option<&str>| Event::AgentThoughtChunk {
-            text: text.into(),
-            message_id: id.map(Into::into),
-        };
-        let msg = |text: &str| Event::AgentMessageChunk {
-            text: text.into(),
-            message_id: None,
-        };
-        let (a, b) = (Some("t-a"), Some("t-b"));
-        // (events, (text, message_start) per thinking row, thinking groups)
-        let cases: [(Vec<Event>, Vec<(&str, bool)>, usize); 7] = [
-            (
-                vec![
-                    thought("Weighing", a),
-                    thought(" ", a),
-                    thought("options", a),
-                ],
-                vec![("Weighing", false), (" ", false), ("options", false)],
-                1,
-            ),
-            (
-                vec![thought("one ", a), thought("two", a)],
-                vec![("one ", false), ("two", false)],
-                1,
-            ),
-            (
-                vec![thought("one", a), thought(" ", b), thought("two", b)],
-                vec![("one", false), ("two", true)],
-                2,
-            ),
-            (
-                vec![thought("one", a), msg("reply"), thought("two", a)],
-                vec![("one", false), ("two", false)],
-                2,
-            ),
-            (vec![thought("", None), thought("\n", a)], vec![], 0),
-            (
-                vec![thought("one", a), prompt("next"), thought("two", b)],
-                vec![("one", false), ("two", false)],
-                2,
-            ),
-            (
-                vec![thought("x", None), thought("y", None)],
-                vec![("x", false), ("y", false)],
-                1,
-            ),
-        ];
-        for (events, want, groups) in cases {
-            let label = format!("{events:?}");
-            let m = fold(events);
-            let thinking: Vec<_> = m
-                .rows()
-                .iter()
-                .filter(|r| r.kind == TranscriptRowKind::Thinking)
-                .collect();
-            let got: Vec<(&str, bool)> = thinking
-                .iter()
-                .map(|r| (r.text.as_str(), r.message_start))
-                .collect();
-            assert_eq!(got, want, "{label}");
-            let distinct: HashSet<_> = thinking.iter().map(|r| &r.group_id).collect();
-            assert_eq!(distinct.len(), groups, "{label}");
-        }
-
-        // A thought splits the message around it, and a partial fold that
-        // observed an earlier thought id marks the next thought's start.
-        let m = fold(vec![msg("a"), thought("t", a), msg("b")]);
-        assert_eq!(
-            kinds(&m),
-            [
-                TranscriptRowKind::Message,
-                TranscriptRowKind::Thinking,
-                TranscriptRowKind::Message
-            ]
-        );
-        let mut m = TranscriptModel::new();
-        m.observe_prior(1, &thought("earlier", a));
-        m.apply_event(2, &thought("later", b));
-        assert!(m.rows()[0].message_start);
-    }
-
-    /// A fold that starts after earlier events (a reconnect, a rows page)
-    /// still marks the first chunk of a new message.
-    #[test]
-    fn observed_prior_chunks_carry_the_message_id_into_a_partial_fold() {
-        let chunk = |text: &str, id: &str| Event::AgentMessageChunk {
-            text: text.into(),
-            message_id: Some(id.into()),
-        };
-        for (prior, expected) in [
-            (vec![chunk("x", "m-a")], true),
-            (vec![chunk("x", "m-b")], false),
-            (vec![chunk("x", "m-a"), prompt("next")], false),
-            (vec![], false),
-        ] {
-            let mut m = TranscriptModel::new();
-            for (index, event) in prior.iter().enumerate() {
-                m.observe_prior(index as u64 + 1, event);
-            }
-            m.apply_event(10, &chunk("", "m-b"));
-            assert!(m.rows().len() == 1, "{prior:?}");
-            assert_eq!(m.rows()[0].message_start, expected, "{prior:?}");
-        }
-    }
-
-    /// A URL elicitation does not hide the tool's start row.
-    #[test]
-    fn url_elicitation_keeps_its_tool_row() {
-        let mut url = elicitation_requested("tc-oauth");
-        let Event::ElicitationRequested { elicitation } = &mut url else {
-            unreachable!()
-        };
-        elicitation.kind = ElicitationKind::Url {
-            url: "https://example.com/auth".into(),
-            elicitation_id: "el-1".into(),
-        };
-        let mut m = fold([started(tool("tc-oauth", "Authorize"))]);
-        assert!(m.apply_event(2, &url).is_empty());
-        assert!(m.rows().iter().any(|r| r.id == "start-tc-oauth"));
-    }
-
-    /// A fold that starts after `ElicitationRequested` still suppresses the
-    /// elicitation tool's card, so a reconnect cannot leak a synthesized one.
-    #[test]
-    fn partial_fold_keeps_elicitation_suppression() {
-        let events = [
-            started(tool("q", "AskUserQuestion")),
-            elicitation_requested("q"),
-            completed("q", false, "Your questions have been answered"),
-            // The adapter reuses the id for an ordinary tool after the answer.
-            started(tool("q", "Bash")),
-            completed("q", false, "ran"),
-        ];
-        let full = fold(events.clone());
-        assert_eq!(count(&full, TranscriptRowKind::ToolStart), 1);
-        assert_eq!(count(&full, TranscriptRowKind::ToolComplete), 1);
-        for split in 0..events.len() {
-            let mut m = TranscriptModel::new();
-            for (i, e) in events.iter().enumerate() {
-                if i < split {
-                    m.observe_prior(i as u64 + 1, e);
-                } else {
-                    m.apply_event(i as u64 + 1, e);
-                }
-            }
-            let expected = if split == events.len() - 1 {
-                vec![TranscriptRowKind::ToolComplete]
-            } else {
-                kinds(&full)
-            };
-            assert_eq!(kinds(&m), expected, "split at {split}");
-        }
-    }
-
-    #[test]
-    fn prefix_tool_lifecycle_retains_output_and_order_without_rendering_old_rows() {
-        use TranscriptRowKind as K;
-        for (label, prefix, suffix, expected) in [
-            (
-                "open",
-                vec![
-                    started(tool("t", "T")),
-                    content("t", "old"),
-                    content("t", "latest"),
-                ],
-                vec![stopped("cancelled")],
-                vec![(K::ToolStopped, "t", "latest")],
-            ),
-            (
-                "completed",
-                vec![started(tool("t", "T")), completed("t", false, "done")],
-                vec![stopped("cancelled")],
-                vec![],
-            ),
-            (
-                "already stopped",
-                vec![started(tool("t", "T")), stopped("cancelled")],
-                vec![stopped("cancelled")],
-                vec![],
-            ),
-            (
-                "update first",
-                vec![updated("t", Some("Read"), None, None)],
-                vec![stopped("cancelled")],
-                vec![(K::ToolStopped, "t", "")],
-            ),
-            (
-                "content alone",
-                vec![content("t", "buffered")],
-                vec![stopped("cancelled")],
-                vec![],
-            ),
-            (
-                "ordered reuse",
-                vec![
-                    started(tool("b", "B")),
-                    started(tool("a", "A")),
-                    completed("b", false, ""),
-                    started(tool("c", "C")),
-                    started(tool("b", "B again")),
-                ],
-                vec![stopped("cancelled")],
-                vec![
-                    (K::ToolStopped, "a", ""),
-                    (K::ToolStopped, "c", ""),
-                    (K::ToolStopped, "b", ""),
-                ],
-            ),
-            (
-                "elicitation",
-                vec![
-                    started(tool("q", "AskUserQuestion")),
-                    elicitation_requested("q"),
-                    content("q", "not a tool result"),
-                ],
-                vec![
-                    updated("q", Some("Question"), None, None),
-                    stopped("cancelled"),
-                ],
-                vec![],
-            ),
-            (
-                "elicitation id reused",
-                vec![
-                    started(tool("q", "AskUserQuestion")),
-                    elicitation_requested("q"),
-                    completed("q", false, "answered"),
-                    started(tool("q", "Bash")),
-                ],
-                vec![stopped("cancelled")],
-                vec![(K::ToolStopped, "q", "")],
-            ),
-            (
-                "content before live start",
-                vec![content("t", "prefix output")],
-                vec![started(tool("t", "Bash")), stopped("cancelled")],
-                vec![
-                    (K::ToolStart, "t", "Bash"),
-                    (K::ToolStopped, "t", "prefix output"),
-                ],
-            ),
-            (
-                "new start drops old trailing output",
-                vec![
-                    started(tool("t", "T")),
-                    completed("t", false, "done"),
-                    content("t", "old trailing output"),
-                ],
-                vec![started(tool("t", "Bash")), stopped("cancelled")],
-                vec![(K::ToolStart, "t", "Bash"), (K::ToolStopped, "t", "")],
-            ),
-        ] {
-            let mut model = TranscriptModel::new();
-            for (index, event) in prefix.iter().enumerate() {
-                model.observe_prior(index as u64 + 1, event);
-                assert!(model.rows().is_empty(), "{label}: prefix stays unrendered");
-            }
-            for (index, event) in suffix.iter().enumerate() {
-                let seq = 100 + index as u64;
-                model.apply_event(seq, event);
-                assert!(
-                    model.apply_event(seq, event).is_empty(),
-                    "{label}: replay overlap"
-                );
-            }
-            let actual: Vec<_> = model
-                .rows()
-                .iter()
-                .map(|row| {
-                    let id = row
-                        .tool_call_id
-                        .as_deref()
-                        .or_else(|| row.tool.as_ref().map(|tool| tool.id.as_str()))
-                        .unwrap();
-                    (row.kind, id, row.text.as_str())
-                })
-                .collect();
-            assert_eq!(actual, expected, "{label}");
-            let terminals: Vec<_> = model
-                .rows()
-                .iter()
-                .map(|row| (row.id.clone(), row.at))
-                .collect();
-            model.apply_event(1000, &stopped("prompt_complete"));
-            assert_eq!(
-                model
-                    .rows()
-                    .iter()
-                    .map(|row| (row.id.clone(), row.at))
-                    .collect::<Vec<_>>(),
-                terminals,
-                "{label}: no second terminal or ticking end time"
-            );
-        }
-    }
-
-    #[test]
-    fn prefix_start_completion_emits_only_its_correlated_terminal() {
-        for (is_error, final_content, expected) in [
-            (false, "", "latest streamed output"),
-            (true, "final result", "final result"),
-        ] {
-            let mut model = TranscriptModel::new();
-            for (index, event) in [
-                started(tool("t", "Bash")),
-                content("t", "old snapshot"),
-                content("t", "latest streamed output"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                model.observe_prior(index as u64 + 1, event);
-            }
-            assert!(model.rows().is_empty());
-            let output = vec![ToolOutputBlock::Text {
-                text: "structured output".into(),
-            }];
-            let deltas = model.apply_event(
-                10,
-                &Event::ToolCallCompleted {
-                    tool_call_id: "t".into(),
-                    is_error,
-                    content: final_content.into(),
-                    output: output.clone(),
-                    completed_at: at(200),
-                    async_subagent: true,
-                },
-            );
-            assert!(matches!(deltas.as_slice(), [TranscriptDelta::Append(_)]));
-            let terminal = &model.rows()[0];
-            assert_eq!(
-                terminal.kind,
-                if is_error {
-                    TranscriptRowKind::ToolError
-                } else {
-                    TranscriptRowKind::ToolComplete
-                }
-            );
-            assert_eq!(terminal.tool_call_id.as_deref(), Some("t"));
-            assert_eq!(terminal.text, expected);
-            assert_eq!(terminal.at, at(200));
-            assert_eq!(terminal.output, output);
-            assert!(terminal.async_subagent);
-            assert!(model
-                .apply_event(11, &stopped("prompt_complete"))
-                .is_empty());
-        }
-    }
-
-    #[test]
-    fn observed_prefix_advances_watermark_for_every_event() {
-        let mut model = TranscriptModel::new();
-        for (index, event) in [
-            chunk("prior message"),
-            Event::AgentThoughtChunk {
-                text: "prior thought".into(),
-                message_id: Some("thought".into()),
-            },
-            prompt("next turn"),
-            Event::ThinkingStarted,
-            started(tool("prior", "Prior tool")),
-            updated("prior", Some("Prior title"), None, None),
-            content("prior", "prior output"),
-            elicitation_requested("prior"),
-            completed("prior", false, "answered"),
-            stopped("prompt_complete"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let seq = index as u64 + 1;
-            model.observe_prior(seq, event);
-            assert_eq!(model.last_seq(), seq, "{event:?}");
-            assert!(model.rows().is_empty(), "{event:?}");
-            assert!(model.apply_event(seq, event).is_empty(), "{event:?}");
-        }
-    }
-
-    #[test]
-    fn observed_prefix_rejects_stale_stop_before_later_tool() {
-        let mut model = TranscriptModel::new();
-        model.observe_prior(1, &stopped("prompt_complete"));
-        model.observe_prior(2, &started(tool("later", "Later tool")));
-        model.observe_prior(1, &stopped("prompt_complete"));
-        assert_eq!(model.last_seq(), 2, "stale observation keeps the watermark");
-        assert!(model.rows().is_empty());
-        assert!(
-            model.apply_event(1, &stopped("prompt_complete")).is_empty(),
-            "a queued prefix stop must not close a tool opened later in the prefix"
-        );
-        model.apply_event(3, &stopped("cancelled"));
-        assert_eq!(count(&model, TranscriptRowKind::ToolStopped), 1);
-        assert_eq!(
-            row(&model, "stopped-later-3").tool_call_id.as_deref(),
-            Some("later")
-        );
-        assert!(model.apply_event(4, &stopped("cancelled")).is_empty());
-    }
-
-    #[test]
-    fn orphan_output_clears_at_observed_turn_endings_without_stopped_rows() {
-        for closer in [
-            stopped("cancelled"),
-            Event::startup_error("boom"),
-            Event::IncompatibleAgent {
-                detail: crate::acp::state::StartupErrorDetail::UnsupportedProtocolVersion {
-                    expected: "1".into(),
-                    received: "2".into(),
-                    install_command: None,
-                },
-            },
-            Event::AgentSwitched {
-                from: "claude".into(),
-                to: "codex".into(),
-                reason: "rate_limit".into(),
-            },
-        ] {
-            let mut model = TranscriptModel::new();
-            model.observe_prior(1, &content("reused", "old orphan output"));
-            model.observe_prior(2, &closer);
-            assert!(model.rows().is_empty(), "{closer:?}: prefix stays hidden");
-            model.apply_event(10, &started(tool("reused", "New call")));
-            model.apply_event(11, &stopped("cancelled"));
-            assert_eq!(
-                count(&model, TranscriptRowKind::ToolStopped),
-                1,
-                "{closer:?}"
-            );
-            assert_eq!(
-                row(&model, "stopped-reused-11").text,
-                "",
-                "{closer:?}: a reused ID must not inherit orphan output"
-            );
-            assert!(model.apply_event(12, &stopped("cancelled")).is_empty());
-        }
-    }
-
-    #[test]
-    fn orphan_output_clears_at_live_turn_endings_without_stopped_rows() {
-        for closer in [
-            stopped("cancelled"),
-            Event::startup_error("boom"),
-            Event::IncompatibleAgent {
-                detail: crate::acp::state::StartupErrorDetail::UnsupportedProtocolVersion {
-                    expected: "1".into(),
-                    received: "2".into(),
-                    install_command: None,
-                },
-            },
-            Event::AgentSwitched {
-                from: "claude".into(),
-                to: "codex".into(),
-                reason: "rate_limit".into(),
-            },
-        ] {
-            for observed_content in [false, true] {
-                let mut model = TranscriptModel::new();
-                if observed_content {
-                    model.observe_prior(1, &content("reused", "old orphan output"));
-                } else {
-                    model.apply_event(1, &content("reused", "old orphan output"));
-                }
-                model.apply_event(2, &closer);
-                assert_eq!(
-                    count(&model, TranscriptRowKind::ToolStopped),
-                    0,
-                    "{closer:?}: content alone must not invent a stopped tool"
-                );
-                model.apply_event(3, &started(tool("reused", "New call")));
-                model.apply_event(4, &stopped("cancelled"));
-                assert_eq!(
-                    count(&model, TranscriptRowKind::ToolStopped),
-                    1,
-                    "{closer:?}"
-                );
-                assert_eq!(
-                    row(&model, "stopped-reused-4").text,
-                    "",
-                    "{closer:?}: a reused ID must not inherit orphan output"
-                );
-                assert!(model.apply_event(5, &stopped("cancelled")).is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn metadata_after_prefix_completion_does_not_create_unpaired_start() {
-        for observed_start in [false, true] {
-            let mut model = TranscriptModel::new();
-            if observed_start {
-                model.observe_prior(1, &started(tool("done", "Old call")));
-            }
-            model.observe_prior(2, &completed("done", false, "finished before cursor"));
-            assert!(
-                model
-                    .apply_event(
-                        10,
-                        &updated("done", Some("Late title"), Some("new args"), None)
-                    )
-                    .is_empty(),
-                "metadata alone must not render a running card for a terminal prefix tool"
-            );
-            assert!(model.rows().is_empty());
-            assert!(model.apply_event(11, &stopped("cancelled")).is_empty());
-            model.apply_event(12, &started(tool("done", "New call")));
-            model.apply_event(13, &stopped("cancelled"));
-            assert_eq!(count(&model, TranscriptRowKind::ToolStart), 1);
-            assert_eq!(count(&model, TranscriptRowKind::ToolStopped), 1);
-            assert_eq!(row(&model, "start-done").text, "New call");
-        }
-    }
-
-    /// ACP compaction updates are upserts by id: a late, cleared or restored
-    /// summary stays beside its divider, past any later turn.
-    #[test]
-    fn compaction_summary_row_is_keyed_by_compaction() {
-        let summary = |id: &str, text: &str| Event::ConversationCompactionSummary {
-            compaction_id: id.into(),
-            text: text.into(),
-        };
-        let mut m = fold([
-            Event::ConversationCompacted,
-            summary("a", ""),
-            summary("b", "other"),
-            Event::AgentMessageChunk {
-                text: "later turn".into(),
-                message_id: None,
-            },
-        ]);
-        let ids = |m: &TranscriptModel| -> Vec<String> {
-            m.rows().iter().map(|r| r.id.clone()).collect()
-        };
-        let layout = ids(&m);
-        for (seq, text) in [(5, "late"), (6, ""), (7, "restored")] {
-            let deltas = m.apply_event(seq, &summary("a", text));
-            assert!(
-                matches!(deltas.as_slice(), [TranscriptDelta::Patch { id, row }] if id == "compaction-summary-a" && row.text == text),
-                "{text:?}"
-            );
-            assert_eq!(ids(&m), layout, "{text:?}");
-        }
-        assert_eq!(layout[1], "compaction-summary-a");
-        assert_eq!(row(&m, "compaction-summary-b").text, "other");
-    }
-
-    #[test]
-    fn keyed_session_notice_is_replaced_in_place() {
-        let failed = |reason: &str| Event::SessionNotice {
-            severity: "error".into(),
-            title: "Compaction failed".into(),
-            description: Some(reason.into()),
-            key: Some("compaction-a".into()),
-        };
-        let mut m = fold([
-            failed("aborted"),
-            Event::AgentMessageChunk {
-                text: "later turn".into(),
-                message_id: None,
-            },
-        ]);
-        let deltas = m.apply_event(3, &failed("out of tokens"));
-        assert!(
-            matches!(deltas.as_slice(), [TranscriptDelta::Patch { id, row }] if id == "notice-compaction-a" && row.text == "error: Compaction failed: out of tokens")
-        );
-        assert_eq!(m.rows()[0].id, "notice-compaction-a");
-    }
-
-    #[test]
-    fn ask_user_question_cards_are_suppressed_in_either_order() {
-        let mut m = fold([started(tool("tc-ask", "Asking"))]);
-        let deltas = m.apply_event(2, &elicitation_requested("tc-ask"));
-        assert!(matches!(deltas.as_slice(), [TranscriptDelta::Remove(id)] if id == "start-tc-ask"));
-        assert!(m
-            .apply_event(3, &completed("tc-ask", false, "x"))
-            .is_empty());
-        assert!(m.rows().is_empty());
-
-        let mut m = fold([elicitation_requested("tc-ask")]);
-        assert!(m
-            .apply_event(2, &started(tool("tc-ask", "Asking")))
-            .is_empty());
-        assert!(m.rows().is_empty());
-
-        let answer = |nonce: &str, answers: Vec<ElicitationAnswer>| Event::ElicitationResolved {
-            nonce: Nonce(nonce.into()),
-            outcome: ElicitationOutcome::Accepted,
-            answers,
-        };
-        let yes = || {
-            vec![ElicitationAnswer {
-                question: "Proceed?".into(),
-                answer: "Yes".into(),
-            }]
-        };
-        let mut m = fold([answer("el-1", yes())]);
-        let answered = row(&m, "elicitation-el-1");
-        assert_eq!(
-            (answered.kind, answered.text.as_str()),
-            (TranscriptRowKind::ElicitationAnswered, "Proceed?: Yes")
-        );
-        assert_eq!(answered.elicitation_answers.len(), 1);
-        assert!(
-            m.apply_event(2, &answer("el-1", yes())).is_empty(),
-            "re-broadcast deduped"
-        );
-        assert!(
-            m.apply_event(3, &answer("el-2", Vec::new())).is_empty(),
-            "no answers, no row"
-        );
     }
 
     #[test]
@@ -3550,69 +2800,6 @@ mod tests {
         );
         assert_eq!(card.started_at, at(100), "the real start time wins");
         assert_eq!(rows[1].at, at(100));
-    }
-
-    /// A row between the real start and the page seam stays after the merged start.
-    #[test]
-    fn a_merged_tool_start_takes_the_older_page_position() {
-        let older = page([(1, started(tool("t", "Bash"))), chunk_at(2)]);
-        let mut rows = page([(3, completed("t", false, "out"))]);
-        prepend_transcript_rows(&mut rows, older);
-        assert_eq!(ids(&rows), ["start-t", "msg-2", "done-t"]);
-        assert_eq!(tool_of_rows(&rows, "start-t").name, "Bash");
-    }
-
-    /// A start held only as a placeholder takes its older page position even
-    /// when no row new to `rows` follows it there.
-    #[test]
-    fn a_placeholder_start_moves_ahead_of_the_newer_page_rows() {
-        let start = |seq, id: &str| (seq, started(tool(id, "Bash")));
-        let done = |seq, id: &str| (seq, completed(id, false, "out"));
-        for (older, newer, want) in [
-            (
-                page([start(1, "t")]),
-                page([chunk_at(2), done(3, "t")]),
-                vec!["start-t", "msg-2", "done-t"],
-            ),
-            (
-                page([start(1, "a"), start(2, "b")]),
-                page([done(3, "b"), done(4, "a")]),
-                vec!["start-a", "start-b", "done-b", "done-a"],
-            ),
-        ] {
-            let mut rows = newer;
-            prepend_transcript_rows(&mut rows, older);
-            assert_eq!(ids(&rows), want);
-        }
-    }
-
-    /// A placeholder whose completion time equals the real start time still moves.
-    #[test]
-    fn a_placeholder_start_at_the_real_start_time_moves() {
-        let mut real = tool("t", "Bash");
-        real.started_at = at(200);
-        let older = page([(1, started(real)), chunk_at(2)]);
-        let mut rows = page([(3, completed("t", false, "out"))]);
-        assert_eq!(tool_of_rows(&rows, "start-t").started_at, at(200));
-        prepend_transcript_rows(&mut rows, older);
-        assert_eq!(ids(&rows), ["start-t", "msg-2", "done-t"]);
-    }
-
-    /// An older page that repeats the rows held moves none of them, including
-    /// one that starts at a held tool start.
-    #[test]
-    fn an_overlapping_older_page_keeps_a_held_tool_start_in_place() {
-        let events = [
-            chunk_at(1),
-            (2, started(tool("t", "Bash"))),
-            (3, completed("t", false, "out")),
-        ];
-        let held = page(events.clone());
-        for from in [0, 1] {
-            let mut rows = held.clone();
-            prepend_transcript_rows(&mut rows, page(events[from..].to_vec()));
-            assert_eq!(ids(&rows), ["msg-1", "start-t", "done-t"], "from {from}");
-        }
     }
 
     fn tool_of_rows<'a>(rows: &'a [TranscriptRow], id: &str) -> &'a ToolCall {

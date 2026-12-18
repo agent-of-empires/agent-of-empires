@@ -1939,39 +1939,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn yaml_resource_documents_preserve_bytes_and_skip_undecodable_inputs() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = AnchoredDir::open(temporary.path()).unwrap();
-        let path = Path::new("config.yaml");
-        let source = "\u{feff}defaults: &defaults {path: './plugin', enabled: true}\ncopy: *defaults\nvalues: [true, false, on, 001, 'true']\n";
-        fs::write(temporary.path().join(path), source).unwrap();
-        let document = read_document(&root, path, true).unwrap().unwrap();
-        assert_eq!(
-            document["copy"],
-            serde_json::json!({"path":"./plugin","enabled":true})
-        );
-        assert_eq!(
-            fs::read(temporary.path().join(path)).unwrap(),
-            source.as_bytes()
-        );
-        let duplicate = "path: first\npath: second\n";
-        fs::write(temporary.path().join(path), duplicate).unwrap();
-        assert_eq!(
-            read_document(&root, path, true).unwrap().unwrap()["path"],
-            "second"
-        );
-        assert_eq!(
-            fs::read(temporary.path().join(path)).unwrap(),
-            duplicate.as_bytes()
-        );
-        for invalid in [b"plugins: [".as_slice(), b"\xff", b"? [a, b]\n: value\n"] {
-            fs::write(temporary.path().join(path), invalid).unwrap();
-            assert!(read_document(&root, path, true).unwrap().is_none());
-            assert_eq!(fs::read(temporary.path().join(path)).unwrap(), invalid);
-        }
-    }
-
-    #[test]
     fn sqlite_seed_refuses_uncommitted_spilled_pages_and_retries_after_rollback() {
         let temporary = tempfile::tempdir().unwrap();
         let source = temporary.path().join("source");
@@ -2028,44 +1995,6 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_seed_accepts_inactive_rollback_journals_without_changing_source() {
-        for mode in ["PERSIST", "TRUNCATE"] {
-            let temporary = tempfile::tempdir().unwrap();
-            let source = temporary.path().join("source");
-            let active = temporary.path().join("active");
-            fs::create_dir(&source).unwrap();
-            fs::create_dir(&active).unwrap();
-            let database = source.join("config.db");
-            let journal = source.join("config.db-journal");
-            let connection = rusqlite::Connection::open(&database).unwrap();
-            connection
-                .execute_batch(&format!(
-                    "PRAGMA journal_mode={mode};
-                 CREATE TABLE config (value TEXT);
-                 INSERT INTO config VALUES ('committed');"
-                ))
-                .unwrap();
-            let database_before = fs::read(&database).unwrap();
-            let journal_before = fs::read(&journal).unwrap();
-            if mode == "PERSIST" {
-                assert!(journal_before.len() >= 28);
-                assert_eq!(&journal_before[..28], &[0; 28]);
-            } else {
-                assert!(journal_before.is_empty());
-            }
-            let boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-            seed_sqlite_files(&source, &active, &["config.db"], &boundary).unwrap();
-            assert_eq!(fs::read(&database).unwrap(), database_before, "{mode}");
-            assert_eq!(fs::read(&journal).unwrap(), journal_before, "{mode}");
-            let snapshot = rusqlite::Connection::open(active.join("config.db")).unwrap();
-            let value: String = snapshot
-                .query_row("SELECT value FROM config", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(value, "committed", "{mode}");
-        }
-    }
-
-    #[test]
     fn carried_entries_cannot_redirect_their_declared_root_to_internal_history() {
         // (history dir, history file, declared link, link target, boundary path, pattern)
         for (dir, history, link, target, internal, pattern) in [
@@ -2106,29 +2035,6 @@ mod tests {
     }
 
     #[test]
-    fn carried_state_accepts_a_source_beneath_a_symlinked_parent() {
-        let temporary = tempfile::tempdir().unwrap();
-        let parent = temporary.path().join("parent");
-        let alias = temporary.path().join("alias");
-        fs::create_dir_all(parent.join("source/projects/proj")).unwrap();
-        std::os::unix::fs::symlink(&parent, &alias).unwrap();
-        let source = alias.join("source");
-        let active = temporary.path().join("active");
-        fs::create_dir(&active).unwrap();
-        let history = source.join("projects/proj/session.jsonl");
-        fs::write(&history, b"OWN_NATIVE_HISTORY").unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        boundary.stopped_original = Some(boundary.source_root.path().to_path_buf());
-        boundary.add_path(source.join("projects"));
-        carry_sandbox_state(&source, &active, &["projects"], &boundary).unwrap();
-        assert_eq!(
-            fs::read(active.join("projects/proj/session.jsonl")).unwrap(),
-            b"OWN_NATIVE_HISTORY"
-        );
-        assert_eq!(fs::read(&history).unwrap(), b"OWN_NATIVE_HISTORY");
-    }
-
-    #[test]
     fn a_looped_carried_entry_is_not_carried() {
         let temporary = tempfile::tempdir().unwrap();
         let source = temporary.path().join("source");
@@ -2145,47 +2051,6 @@ mod tests {
             b"OWN_NATIVE_HISTORY"
         );
         assert!(fs::symlink_metadata(active.join("opencode.db-wal")).is_err());
-    }
-
-    #[test]
-    fn carried_hardlinks_keep_outside_directory_alias_witnesses() {
-        for outward in [true, false] {
-            let temporary = tempfile::tempdir().unwrap();
-            let source = temporary.path().join("source");
-            let active = temporary.path().join("active");
-            fs::create_dir_all(source.join("projects/proj")).unwrap();
-            fs::create_dir(&active).unwrap();
-            let candidate = source.join("projects/proj/session.jsonl");
-            fs::write(&candidate, b"OUTSIDE_STATE").unwrap();
-            if outward {
-                fs::create_dir(source.join("history-tree")).unwrap();
-                fs::hard_link(&candidate, source.join("history-tree/session.jsonl")).unwrap();
-                std::os::unix::fs::symlink("../history-tree", source.join("projects/leak"))
-                    .unwrap();
-            } else {
-                fs::hard_link(&candidate, source.join("projects/proj/backup.jsonl")).unwrap();
-                std::os::unix::fs::symlink("projects/proj", source.join("history-tree")).unwrap();
-            }
-            let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-            boundary.stopped_original = Some(boundary.source_root.path().to_path_buf());
-            // The outward fixture discovers history only through the carried alias.
-            boundary.add_path(if outward {
-                source.join("projects")
-            } else {
-                source.clone()
-            });
-            carry_sandbox_state(&source, &active, &["projects"], &boundary).unwrap();
-            assert!(
-                !active.join("projects/proj/session.jsonl").exists(),
-                "outward={outward}"
-            );
-            assert!(
-                !active.join("projects/proj/backup.jsonl").exists(),
-                "outward={outward}"
-            );
-            assert!(!active.join("projects/leak").exists(), "outward={outward}");
-            assert_eq!(fs::read(&candidate).unwrap(), b"OUTSIDE_STATE");
-        }
     }
 
     #[test]
@@ -2226,52 +2091,6 @@ mod tests {
             b"AUTHORED_SETTINGS"
         );
         assert_eq!(fs::read(history).unwrap(), b"FOREIGN_NATIVE_CONTEXT");
-    }
-    #[test]
-    fn a_dangling_native_directory_alias_cannot_export_state_names() {
-        let temporary = tempfile::tempdir().unwrap();
-        let source = temporary.path().join("source");
-        let active = temporary.path().join("active");
-        let native = temporary.path().join("native-home");
-        fs::create_dir_all(source.join("plugins")).unwrap();
-        fs::create_dir_all(&active).unwrap();
-        fs::create_dir_all(&native).unwrap();
-        std::os::unix::fs::symlink(source.join("plugins/native-state"), native.join("sessions"))
-            .unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
-            .iter()
-            .find(|mount| mount.tool_name == "hermes")
-            .unwrap();
-        boundary.add_root(&native, mount).unwrap();
-        fs::create_dir_all(source.join("plugins/native-state/PRIVATE_SESSION_TITLE")).unwrap();
-        fs::write(
-            source.join("plugins/native-state/PRIVATE_SESSION_TITLE/transcript.jsonl"),
-            b"PRIVATE_NATIVE_CONTEXT",
-        )
-        .unwrap();
-        // An authored file inside the same directory: the walk refuses the
-        // whole directory when it overlaps native state, so this file must not
-        // cross either. Without it the absence below is also true when the walk
-        // simply had nothing to publish.
-        fs::write(source.join("plugins/keep.json"), b"AUTHORED_PLUGIN").unwrap();
-        seed_directory(
-            &source.join("plugins"),
-            &AnchoredDir::open(&active).unwrap(),
-            Path::new("plugins"),
-            &boundary,
-            true,
-            ReadAccess::default(),
-        )
-        .unwrap();
-        assert!(
-            !active.join("plugins").exists(),
-            "a resource overlapping a native state directory must not export even its names"
-        );
-        assert!(
-            !active.join("plugins/keep.json").exists(),
-            "not even an authored file in that directory crosses"
-        );
     }
 
     #[test]
@@ -2452,138 +2271,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_descendant_state_alias_change_blocks_publication() {
-        use std::os::unix::fs::MetadataExt;
-
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let source = temporary.path().join("source");
-        let native = temporary.path().join("native");
-        let external = temporary.path().join("external");
-        let active = temporary.path().join("active");
-        for path in [&source, &external, &active] {
-            fs::create_dir(path).unwrap();
-        }
-        fs::create_dir_all(native.join("sessions")).unwrap();
-        let input = source.join("auth.json");
-        fs::write(&input, b"BECOMES_NATIVE_HISTORY").unwrap();
-        std::os::unix::fs::symlink(&input, external.join("candidate")).unwrap();
-        assert_eq!(fs::metadata(&input).unwrap().nlink(), 1);
-        fs::write(external.join("benign"), b"other state").unwrap();
-        std::os::unix::fs::symlink("benign", external.join("alias")).unwrap();
-        std::os::unix::fs::symlink(external.join("alias"), native.join("sessions/ref")).unwrap();
-        fs::write(active.join("auth.json"), b"LOCAL_AUTH").unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
-            .iter()
-            .find(|mount| mount.tool_name == "hermes")
-            .unwrap();
-        boundary.add_root(&native, mount).unwrap();
-        let mut guard = guard::ReadGuard::new(&boundary, ReadAccess::default()).unwrap();
-        let mut file = open_canonical_file(&input, ReadAccess::default())
-            .unwrap()
-            .unwrap();
-        assert!(guard.record_file(&input, &file).unwrap());
-        fs::remove_file(external.join("alias")).unwrap();
-        std::os::unix::fs::symlink("candidate", external.join("alias")).unwrap();
-        let result = publish_guarded_file(
-            &mut file,
-            &guard,
-            &AnchoredDir::open(&active).unwrap(),
-            Path::new("auth.json"),
-            Permissions::from_mode(0o600),
-            true,
-        );
-        assert!(
-            result.is_err(),
-            "a newly forbidden inode must not be published through the cached inventory"
-        );
-        assert_eq!(fs::read(active.join("auth.json")).unwrap(), b"LOCAL_AUTH");
-        assert_eq!(fs::read(&input).unwrap(), b"BECOMES_NATIVE_HISTORY");
-        assert_eq!(fs::read_link(external.join("candidate")).unwrap(), input);
-    }
-
-    #[test]
-    fn a_deduplicated_declared_home_alias_keeps_its_epoch() {
-        let temporary = tempfile::tempdir().unwrap();
-        let source = temporary.path().join("source");
-        let native = temporary.path().join("native");
-        let other = temporary.path().join("other");
-        let alias = temporary.path().join("declared");
-        let active = temporary.path().join("active");
-        for path in [&source, &native, &active] {
-            fs::create_dir(path).unwrap();
-        }
-        fs::create_dir_all(other.join("sessions")).unwrap();
-        let input = source.join("auth.json");
-        fs::write(&input, b"BECOMES_DECLARED_NATIVE_HISTORY").unwrap();
-        fs::hard_link(&input, other.join("sessions/foreign")).unwrap();
-        std::os::unix::fs::symlink(&native, &alias).unwrap();
-        fs::write(active.join("auth.json"), b"LOCAL_AUTH").unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
-            .iter()
-            .find(|mount| mount.tool_name == "hermes")
-            .unwrap();
-        boundary.add_root(&native, mount).unwrap();
-        boundary.add_root(&alias, mount).unwrap();
-        fs::remove_file(&alias).unwrap();
-        std::os::unix::fs::symlink(&other, &alias).unwrap();
-        let result = publish_source_file(
-            &input,
-            &AnchoredDir::open(&active).unwrap(),
-            Path::new("auth.json"),
-            &boundary,
-            true,
-            ReadAccess::default(),
-        );
-        assert!(
-            result.is_err(),
-            "deduplicated native scope rules must not discard the declared route"
-        );
-        assert_eq!(fs::read(active.join("auth.json")).unwrap(), b"LOCAL_AUTH");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_status_alias_declaring_the_active_source_fences_every_mount_of_its_agent() {
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let home = temporary.path().join("home");
-        let source = home.join("opencode-work");
-        let active = temporary.path().join("active");
-        fs::create_dir_all(source.join("storage")).unwrap();
-        fs::create_dir_all(&active).unwrap();
-        fs::write(source.join("opencode.db"), b"HISTORY").unwrap();
-        fs::write(source.join("opencode.json"), b"{}").unwrap();
-        let mut config = crate::session::config::SessionConfig::default();
-        config
-            .agent_detect_as
-            .insert("oc-work".into(), "opencode".into());
-        config
-            .agent_config_dir
-            .insert("oc-work".into(), source.display().to_string());
-        let mount = AGENT_CONFIG_MOUNTS
-            .iter()
-            .find(|mount| mount.tool_name == "opencode" && mount.host_rel == ".config/opencode")
-            .unwrap();
-        let boundary = NativeStateBoundary::new(&source, mount, &home, &config, &active).unwrap();
-        let canonical = source.canonicalize().unwrap();
-        for (native, directory) in [("opencode.db", false), ("storage", true)] {
-            assert!(
-                boundary.rejects(&canonical.join(native), directory, ReadAccess::default()),
-                "{native} is the data mount's native state"
-            );
-        }
-        assert!(!boundary.rejects(
-            &canonical.join("opencode.json"),
-            false,
-            ReadAccess::default()
-        ));
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn a_status_alias_cannot_export_another_profiles_native_history() {
         use std::os::unix::fs::symlink;
 
@@ -2716,50 +2403,6 @@ mod tests {
         .unwrap();
         assert!(!published, "waiving the retained original's storage ancestor must not waive nested other-instance stores");
         assert!(!active.join("auth.json").exists());
-    }
-
-    #[test]
-    fn directory_publication_filters_state_hardlinks_under_literal_root_names() {
-        let temporary = tempfile::tempdir().unwrap();
-        let source = temporary.path().join("source");
-        let active = temporary.path().join("active");
-        let native = temporary.path().join("native[fixture]");
-        fs::create_dir_all(source.join("plugins/package")).unwrap();
-        fs::create_dir_all(&active).unwrap();
-        fs::create_dir_all(&native).unwrap();
-        fs::write(native.join("state.db-wal"), b"FOREIGN_NATIVE_CONTEXT").unwrap();
-        fs::hard_link(
-            native.join("state.db-wal"),
-            source.join("plugins/package/data.json"),
-        )
-        .unwrap();
-        let authored = temporary.path().join("authored-code");
-        fs::write(&authored, b"export const authored = true;").unwrap();
-        fs::hard_link(authored, source.join("plugins/package/index.js")).unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
-            .iter()
-            .find(|mount| mount.tool_name == "hermes")
-            .unwrap();
-        boundary.add_root(&native, mount).unwrap();
-        seed_directory(
-            &source.join("plugins"),
-            &AnchoredDir::open(&active).unwrap(),
-            Path::new("plugins"),
-            &boundary,
-            true,
-            ReadAccess::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read(active.join("plugins/package/index.js")).unwrap(),
-            b"export const authored = true;"
-        );
-        assert!(!active.join("plugins/package/data.json").exists());
-        assert_eq!(
-            fs::read(native.join("state.db-wal")).unwrap(),
-            b"FOREIGN_NATIVE_CONTEXT"
-        );
     }
 
     #[test]

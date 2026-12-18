@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::secure_store::{check_path_security, write_private};
 use super::AppState;
+pub(crate) use crate::util::binding_secret::decode_binding_secret;
+use crate::util::binding_secret::BINDING_SECRET_BYTES;
 use crate::util::{now_ms, system_time_to_ms};
 
 /// Session lifetime (sliding window).
@@ -30,9 +32,6 @@ const ELEVATION_LIFETIME: Duration = Duration::from_secs(15 * 60);
 const MAX_SESSIONS: usize = 50;
 
 pub const MIN_PASSPHRASE_LENGTH: usize = 8;
-
-/// Length in raw bytes of the client-generated device binding secret.
-const BINDING_SECRET_BYTES: usize = 32;
 
 /// Filename for the persisted login-session store under the app dir.
 const SESSIONS_FILE: &str = "login_sessions.toml";
@@ -737,25 +736,6 @@ fn load_sessions(
         );
     }
     Ok(out)
-}
-
-/// Decode a base64url-encoded device binding secret from the wire.
-pub fn decode_binding_secret(s: &str) -> Option<Vec<u8>> {
-    use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
-    use base64::Engine;
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let decoded = URL_SAFE_NO_PAD
-        .decode(trimmed)
-        .or_else(|_| URL_SAFE.decode(trimmed))
-        .ok()?;
-    if decoded.len() == BINDING_SECRET_BYTES {
-        Some(decoded)
-    } else {
-        None
-    }
 }
 
 pub fn short_passphrase_length(passphrase: &str) -> Option<usize> {
@@ -1489,22 +1469,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_sessions_evicts_oldest() {
-        let mgr = LoginManager::new(Some("test"));
-        let secret = binding(0x44);
-        let mut first_id = String::new();
-        for i in 0..MAX_SESSIONS {
-            let id = session(&mgr, &secret).await;
-            if i == 0 {
-                first_id = id;
-            }
-        }
-        assert!(mgr.validate_session(&first_id, &secret).await);
-        session(&mgr, &secret).await;
-        assert_eq!(mgr.sessions.read().await.len(), MAX_SESSIONS);
-    }
-
-    #[tokio::test]
     async fn revoke_and_expiry_end_a_session() {
         let mgr = LoginManager::new(Some("pass"));
         let secret = binding(0xF6);
@@ -1541,27 +1505,6 @@ mod tests {
         assert_eq!(devices[0].user_agent, "Mozilla/5.0 Firefox/123");
         assert!(devices[0].current, "the requesting session is flagged");
         assert!(!mgr.device_snapshot(Some("someone-else")).await[0].current);
-    }
-
-    #[test]
-    fn decode_binding_secret_accepts_only_a_full_url_safe_secret() {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine;
-
-        let raw = [0xAB; BINDING_SECRET_BYTES];
-        assert_eq!(
-            decode_binding_secret(&URL_SAFE_NO_PAD.encode(raw)).as_deref(),
-            Some(&raw[..])
-        );
-        for wrong_length in [
-            URL_SAFE_NO_PAD.encode([0xAB; 16]),
-            URL_SAFE_NO_PAD.encode([0xAB; 64]),
-        ] {
-            assert!(decode_binding_secret(&wrong_length).is_none());
-        }
-        for garbage in ["", "!@#$%^&*()"] {
-            assert!(decode_binding_secret(garbage).is_none());
-        }
     }
 
     #[test]

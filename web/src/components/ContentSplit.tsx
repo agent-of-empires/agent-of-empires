@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
@@ -17,6 +17,8 @@ interface Props {
   sheet?: boolean;
   /** The right pane takes the whole width, hiding (not unmounting) the left. */
   maximized?: boolean;
+  /** Whether both panes at their narrowest fit no longer, such as in a plugin page's split. */
+  onCramped?: (cramped: boolean) => void;
 }
 
 function loadSavedWidth(): number {
@@ -28,7 +30,15 @@ function loadSavedWidth(): number {
   return DEFAULT_DIFF_WIDTH;
 }
 
-export function ContentSplit({ left, right, collapsed, onToggleCollapse, sheet = false, maximized = false }: Props) {
+export function ContentSplit({
+  left,
+  right,
+  collapsed,
+  onToggleCollapse,
+  sheet = false,
+  maximized = false,
+  onCramped,
+}: Props) {
   const [diffWidth, setDiffWidth] = useState(loadSavedWidth);
   // Publish the live width so the TopBar's right zone can size itself to match the panel column and extend the
   // divider up through the header, mirroring the sidebar.
@@ -37,6 +47,20 @@ export function ContentSplit({ left, right, collapsed, onToggleCollapse, sheet =
   }, [diffWidth]);
   const containerRef = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el || !onCramped) return;
+    // Zero without layout, as in a hidden pane.
+    const measure = () => onCramped(el.clientWidth > 0 && el.clientWidth < MIN_TERMINAL_WIDTH + MIN_DIFF_WIDTH);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      onCramped(false);
+    };
+  }, [onCramped]);
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();

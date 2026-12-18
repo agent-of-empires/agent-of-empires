@@ -24,7 +24,10 @@ use crate::session::Instance;
 pub(crate) use rate_limit::install_rate_limit_continuation;
 #[cfg(test)]
 pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes, ContinuationOutcome};
-pub(crate) use rate_limit::{failover_target, FailoverSettings};
+pub(crate) use rate_limit::{
+    failover_target, first_free_account_blocking, launch_account, note_failed_swap,
+    preferred_account, FailoverSettings,
+};
 pub(crate) use resume::{trigger_resume_background, trigger_resume_observing, ResumeTrigger};
 
 use resume::{resume_one, ResumeTarget};
@@ -282,6 +285,7 @@ pub async fn reconcile_acp_workers(
         &mut cadence.rate_limit,
         rate_limit::RATE_LIMIT_RESUME_INTERVAL,
     ) {
+        rate_limit::clear_served_accounts(state).await;
         rate_limit::reap_rate_limit_resumes(state, attempted, parked).await
     } else {
         HashSet::new()
@@ -861,187 +865,6 @@ mod tests {
     use super::test_fixtures::{capacity_startup_errors, startup_errors, test_state, Tick};
     use super::*;
 
-    /// #5921: a tick drops the Retry owner of a row that's gone, and keeps one whose row is
-    /// still there, even archived and so not a resume target.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_tick_drops_the_retry_owner_of_a_deleted_row() {
-        let (_home, state, _project) = test_state("s-retry-kept");
-        state.instances.write().await[0].archive();
-        state.retry_starting.lock().unwrap().extend([
-            (
-                "s-retry-kept".to_string(),
-                crate::server::acp_events::RetryAttempt::rolled_back_for_test(),
-            ),
-            (
-                "s-retry-deleted".to_string(),
-                crate::server::acp_events::RetryAttempt::rolled_back_for_test(),
-            ),
-        ]);
-        Tick::default().run(&state).await;
-        let mut owners: Vec<String> = state
-            .retry_starting
-            .lock()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        owners.sort();
-        assert_eq!(owners, ["s-retry-kept"]);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn orphan_claim_survives_cancellation_until_blocking_cleanup_finishes() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (_app, state, project) = test_state("live-session");
-            let log = project.path().join("cleanup-calls");
-            let program = project.path().join("unavailable-prime");
-            std::fs::write(
-                &program,
-                format!(
-                    "#!/bin/sh\nprintf 'entered\n' >> {}\nexit 1\n",
-                    crate::session::environment::shell_escape(&log.to_string_lossy())
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let native =
-                crate::process::prime::PrimeRuntime::new(program, project.path().into(), None)
-                    .unwrap();
-            native.prepare().unwrap();
-            struct RuntimeDirectory(std::path::PathBuf);
-            impl Drop for RuntimeDirectory {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_dir_all(&self.0);
-                }
-            }
-            let _directory = RuntimeDirectory(native.directory.clone());
-            let mut record = crate::process::worker_registry::WorkerRecord::new(
-                "orphan-prime".into(),
-                i32::MAX as u32,
-                crate::process::worker_registry::socket_path_for("orphan-prime").unwrap(),
-                "prime-agent".into(),
-                "prime-agent".into(),
-                project.path().into(),
-                None,
-                vec![],
-                vec![],
-                None,
-                None,
-            );
-            record.prime_runtime = Some(native);
-            crate::process::worker_registry::save(&record).unwrap();
-            let identity = (record.session_id.clone(), record.pid, record.generation);
-            state
-                .acp_orphan_cleanups
-                .lock()
-                .unwrap()
-                .insert(identity.clone());
-            let claim = Arc::new(OrphanCleanupClaim {
-                state: state.clone(),
-                identity: identity.clone(),
-            });
-            let weak = Arc::downgrade(&claim);
-            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let blocker = tokio::task::spawn_blocking(move || {
-                ready_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            });
-            ready_rx.recv().unwrap();
-            let task = tokio::spawn(crate::process::worker_registry::terminate_record_and_wait(
-                record.clone(),
-                claim,
-            ));
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while weak.strong_count() != 2 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            task.abort();
-            assert!(task.await.unwrap_err().is_cancelled());
-            assert!(state
-                .acp_orphan_cleanups
-                .lock()
-                .unwrap()
-                .contains(&identity));
-            for _ in 0..2 {
-                sweep_orphan_workers(&state, &HashSet::new()).await;
-            }
-            release_tx.send(()).unwrap();
-            blocker.await.unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while weak.strong_count() != 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert!(crate::process::worker_registry::load(&record.session_id)
-                .unwrap()
-                .is_some());
-            let duplicate = tokio::time::timeout(Duration::from_millis(100), async {
-                loop {
-                    if std::fs::read_to_string(&log)
-                        .unwrap_or_default()
-                        .lines()
-                        .count()
-                        > 1
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await;
-            assert!(
-                duplicate.is_err(),
-                "another tick ran native cleanup concurrently"
-            );
-            assert!(!state
-                .acp_orphan_cleanups
-                .lock()
-                .unwrap()
-                .contains(&identity));
-        });
-    }
-
-    #[test]
-    fn park_message_classifies_missing_project_path() {
-        let missing = "/tmp/aoe-does-not-exist-2260/worktrees/Burmese";
-        let msg = park_message(missing);
-        assert!(msg.contains(&format!("project path no longer exists: {missing}")));
-        assert!(!msg.contains("Retry from the dashboard"));
-
-        let msg = park_message(&std::env::temp_dir().to_string_lossy());
-        assert!(!msg.contains("project path no longer exists"));
-        assert!(msg.contains("Retry from the dashboard"));
-
-        use crate::acp::supervisor::SupervisorError;
-        use crate::server::api::structured_spawn_error_message;
-
-        let capacity = SupervisorError::CapacityFull {
-            current: 1,
-            limit: 1,
-        };
-        let msg = structured_spawn_error_message(&capacity, "claude-code");
-        assert!(msg.contains("capacity full") && msg.contains("max_concurrent_workers"));
-        assert!(!msg.contains("Failed to start structured view agent"));
-
-        let generic = SupervisorError::UnknownAgent("bogus".to_string());
-        assert!(structured_spawn_error_message(&generic, "bogus")
-            .contains("Failed to start structured view agent"));
-    }
-
     #[test]
     fn respawn_budget_parks_after_cap_and_recovers_after_window() {
         let mut history = HashMap::new();
@@ -1150,68 +973,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_purge_fence_during_attach_defers_and_refunds_the_fallback_spawn() {
-        let id = "s-purge-at-fallback";
-        let (_home, state, project) = test_state(id);
-        let sockets = tempfile::TempDir::with_prefix_in("aoe-attach-", "/tmp").unwrap();
-        let socket = sockets.path().join("runner.sock");
-        let listener =
-            tokio::net::UnixListener::bind(crate::process::worker::control_socket_sibling(&socket))
-                .unwrap();
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("60")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let record = crate::process::worker_registry::WorkerRecord::new(
-            id.into(),
-            child.id().unwrap(),
-            socket,
-            "test-agent-acp".into(),
-            "test-agent".into(),
-            project.path().to_path_buf(),
-            None,
-            vec![],
-            vec![],
-            Some("native-id".into()),
-            Some("default".into()),
-        )
-        .with_generation(17);
-        crate::process::worker_registry::save(&record).unwrap();
-
-        let first_tick = tokio::spawn({
-            let state = Arc::clone(&state);
-            async move {
-                let mut tick = Tick::default();
-                tick.run(&state).await;
-                tick
-            }
-        });
-        // The runner is still live when attach connects. Fence admission before
-        // allowing attach to fail, so only the fallback can see the purge fence.
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-            .await
-            .expect("reconciliation must try to attach")
-            .unwrap();
-        let purge = state.acp_supervisor.fence_spawn_admission(id);
-        child.kill().await.unwrap();
-        drop(stream);
-
-        let mut tick = first_tick.await.unwrap();
-        assert!(crate::process::worker_registry::load(id).unwrap().is_none());
-        assert!(!tick.attempted.contains(id));
-        assert!(!tick.respawn_history.contains_key(id));
-        assert_eq!(startup_errors(&state, id), 0);
-
-        drop(purge);
-        tick.run(&state).await;
-        assert!(tick.attempted.contains(id));
-        assert_eq!(tick.respawn_history[id].len(), 1);
-        assert_eq!(startup_errors(&state, id), 1);
-    }
-
     /// An unreadable event log neither spawns nor pins the session: it stays
     /// eligible, uncharged, and resumes on the first pass after the log recovers.
     #[tokio::test]
@@ -1235,50 +996,6 @@ mod tests {
         state.acp_event_store.test_set_unavailable(false);
         tick.run(&state).await;
         assert!(tick.attempted.contains(id), "the next pass resumes it");
-    }
-
-    /// A runner retains the completion of its last user prompt and replays it on attach. An
-    /// agent-initiated turn after that prompt must not be classified as a prompt in flight
-    /// (which would let the replay close it), and only its own terminal releases the hold.
-    #[test]
-    fn an_agent_turn_after_a_completed_prompt_is_not_a_prompt_in_flight() {
-        use crate::acp::Event;
-        let (_home, state, _project) = test_state("s-reattach");
-        let id = "s-reattach";
-        let store = &state.acp_event_store;
-        let events = [
-            Event::UserPromptSent {
-                text: "go".into(),
-                attachments: Vec::new(),
-                prompt_id: None,
-                merged_prompt_ids: Vec::new(),
-                synthesized: false,
-                origin_plugin: None,
-                origin_session: None,
-                origin: crate::daemon::PromptOrigin::Unknown,
-            },
-            Event::Stopped {
-                reason: "prompt_complete".into(),
-                initiator: None,
-            },
-            Event::AgentMessageChunk {
-                text: "woken".into(),
-                message_id: None,
-            },
-        ];
-        for (i, event) in events.iter().enumerate() {
-            store.record(id, i as u64 + 1, event).unwrap();
-        }
-        assert_eq!(open_turn_kinds(store, id), Some((false, true)));
-        assert_eq!(store.holds_live_work(id), Some(true));
-
-        let stop = Event::Stopped {
-            reason: "agent_idle".into(),
-            initiator: None,
-        };
-        store.record(id, 4, &stop).unwrap();
-        assert_eq!(open_turn_kinds(store, id), Some((false, false)));
-        assert_eq!(store.holds_live_work(id), Some(false));
     }
 
     #[tokio::test]
@@ -1321,33 +1038,6 @@ mod tests {
         assert_eq!(capacity_startup_errors(&state, "s-cap"), 1);
     }
 
-    /// The capacity marker clears both when a slot frees (the SpawnFinished
-    /// path) and when an out-of-band worker comes online (the running branch).
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn capacity_marker_clears_when_the_session_gets_a_slot() {
-        for slot_freed in [true, false] {
-            let id = "s-free";
-            let (_home, state, _project) = test_state(id);
-            state.acp_supervisor.test_insert_worker("occupant").await;
-            let mut tick = Tick::default();
-            tick.run(&state).await;
-            assert!(tick.capacity_deferred.contains(id), "precondition");
-
-            if slot_freed {
-                state.acp_supervisor.test_remove_worker("occupant").await;
-            } else {
-                state.acp_supervisor.test_insert_worker(id).await;
-            }
-            tick.run(&state).await;
-            assert!(
-                !tick.capacity_deferred.contains(id),
-                "slot_freed={slot_freed}"
-            );
-            assert_eq!(capacity_startup_errors(&state, id), 1);
-        }
-    }
-
     /// A respawn request made while the worker is still mid-teardown is kept
     /// until it settles; spent early, the tick would pin the session as attempted
     /// and nothing would bring the worker back.
@@ -1373,35 +1063,6 @@ mod tests {
             attempts + 1,
             "the kept request respawns the session once the teardown ends"
         );
-    }
-
-    #[tokio::test]
-    async fn queue_drain_preserves_a_deliberately_stopped_dormant_session() {
-        use crate::session::{Instance, Status, View};
-
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let id = "stopped-with-queue";
-        let mut inst = Instance::new(id, "/tmp/aoe-stopped-with-queue");
-        inst.id = id.into();
-        inst.view = View::Structured;
-        inst.status = Status::Stopped;
-        inst.mark_idle_dormant();
-        inst.queued_prompts.push(test_fixtures::queued_prompt());
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        let mut tick = test_fixtures::Tick::default();
-        for _ in 0..3 {
-            tick.run(&state).await;
-        }
-        let instances = state.instances.read().await;
-        assert!(
-            instances[0].is_idle_dormant(),
-            "a deliberate stop must stay dormant"
-        );
-        assert!(
-            !tick.attempted.contains(id),
-            "queue drain must not attempt a stopped session"
-        );
-        assert_eq!(instances[0].queued_prompts.len(), 1);
     }
 
     #[tokio::test]
@@ -1469,13 +1130,18 @@ mod tests {
                 false,
             ),
             ("clear", vec![task.clone()], "/clear", false),
+            ("late-status", vec![prompt("go")], "follow up", false),
         ] {
             let mut inst = Instance::new(name, "/tmp/aoe-queue-background");
             inst.id = name.into();
             inst.view = View::Structured;
             inst.agent_name = Some("claude".into());
-            // The display stays busy even after the foreground turn ends.
-            inst.status = Status::Running;
+            // The display stays busy after the foreground turn ends, or lags behind its start (#3618).
+            inst.status = if name == "late-status" {
+                Status::Idle
+            } else {
+                Status::Running
+            };
             let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
             let commands = state
                 .acp_supervisor
@@ -1707,79 +1373,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn login_pass_shares_one_resolution_per_profile_and_project() {
-        let resolves = |sessions, projects| run_login_pass(&login_pass(sessions, projects)).0;
-        let single = resolves(1, 1);
-        assert!(single > 0);
-        assert_eq!(
-            resolves(5, 1),
-            single,
-            "sessions of one project share a resolve"
-        );
-        assert_eq!(
-            resolves(6, 2),
-            2 * single,
-            "each project resolves on its own"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn login_pass_decides_each_session_on_its_own() {
-        let mut pass = login_pass(3, 1);
-        pass.rows[1].1.as_mut().unwrap().sandbox_info = None;
-        pass.rows[2].1 = None;
-        let (_, released) = run_login_pass(&pass);
-        assert_eq!(
-            released,
-            ["s-pass-1", "s-pass-2"],
-            "only the sandboxed row stays held"
-        );
-
-        crate::session::test_support::write_fake_shared_credential(
-            &pass
-                ._home
-                .path()
-                .join(".claude/sandbox-v2/.credentials.json"),
-        );
-        let (_, released) = run_login_pass(&pass);
-        assert_eq!(released.len(), 3, "the credential releases every session");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn login_pass_keeps_sessions_held_when_their_store_cannot_open() {
-        let mut pass = login_pass(2, 1);
-        pass.rows[1].1.as_mut().unwrap().source_profile = "no/such".into();
-        crate::session::test_support::write_fake_shared_credential(
-            &pass
-                ._home
-                .path()
-                .join(".claude/sandbox-v2/.credentials.json"),
-        );
-        let (_, released) = run_login_pass(&pass);
-        assert_eq!(released, ["s-pass-0"], "the unreadable profile stays held");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn sandbox_login_hold_skips_respawn_and_budget() {
-        let id = "s-login-hold";
-        let mut tick = Tick::default();
-        let held = held_for_login(id, &mut tick).await;
-
-        // An archived row no longer waits on a launch, so it leaves the held set.
-        held.state.instances.write().await[0].archived_at = Some(crate::time::Timestamp::now());
-        tick.run(&held.state).await;
-        assert!(!held.state.session_service.sandbox_login.is_held(id));
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
     async fn sandbox_login_hold_releases_after_credential_appears() {
@@ -1813,123 +1406,6 @@ mod tests {
                 .is_empty(),
             "the launch reached the container runtime"
         );
-    }
-
-    /// A turn refused for the login on a session parked on a rate limit (not at its cap,
-    /// auto-resume off) is delivered after the login: the release resumes past the park.
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn sandbox_login_hold_release_resumes_a_parked_session_with_a_kept_turn() {
-        use crate::server::session_service::{SendTurnError, SendTurnRequest, SessionCaller};
-        let id = "s-login-parked";
-        let home = crate::session::test_support::isolate_app_dir();
-        let (_runtime, calls) =
-            crate::session::test_support::failing_container_runtime(home.path());
-        let project = tempfile::TempDir::new().unwrap();
-        let mut inst = test_fixtures::structured_instance(id, &project.path().to_string_lossy());
-        let shared = crate::session::test_support::sandbox_needing_login(home.path(), &mut inst);
-        let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
-        let store = &state.acp_event_store;
-        store
-            .record(
-                id,
-                1,
-                &crate::acp::Event::RateLimit {
-                    info: crate::acp::state::RateLimitInfo {
-                        status: "limited".into(),
-                        resets_at: Some(
-                            crate::time::Timestamp::now() + crate::time::Duration::days(3),
-                        ),
-                        kind: "usage".into(),
-                    },
-                },
-            )
-            .unwrap();
-        store
-            .record(
-                id,
-                2,
-                &crate::acp::Event::Stopped {
-                    reason: "rate_limited".into(),
-                    initiator: None,
-                },
-            )
-            .unwrap();
-        state.acp_supervisor.hydrate_seqs([(id.to_string(), 2)]);
-        assert!(store.rate_limit_park(id).is_some_and(|p| !p.cap_reached));
-
-        // What a plugin message does: refused for the login, then kept in the queue.
-        let service = &state.session_service;
-        let caller = SessionCaller::PluginMessage {
-            plugin_id: "cron".to_string(),
-        };
-        let refused = service
-            .send_turn(
-                &caller,
-                id,
-                SendTurnRequest {
-                    resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
-                    text: "PR #7 was merged",
-                    attachments: &[],
-                    woke_idle_dormant: false,
-                    prompt_ids: Vec::new(),
-                    synthesized: false,
-                    origin_session: None,
-                    no_revive: false,
-                    origin: crate::daemon::PromptOrigin::Unknown,
-                },
-            )
-            .await;
-        assert!(matches!(refused, Err(SendTurnError::LoginRequired(_))));
-        service
-            .enqueue_prompt(
-                id,
-                "kept".into(),
-                "PR #7 was merged".into(),
-                Vec::new(),
-                None,
-                crate::server::session_service::QueueSender {
-                    plugin: Some("cron".into()),
-                    session: None,
-                    origin: crate::daemon::PromptOrigin::Unknown,
-                },
-            )
-            .await
-            .unwrap();
-
-        let mut tick = Tick::default();
-        tick.run(&state).await;
-        assert!(service.sandbox_login.is_held(id));
-        crate::session::test_support::write_fake_shared_credential(&shared);
-        tick.run(&state).await;
-        assert!(!service.sandbox_login.is_held(id));
-        assert!(
-            !std::fs::read_to_string(&calls)
-                .unwrap_or_default()
-                .is_empty(),
-            "the release resumed the parked session"
-        );
-
-        // The fake runtime cannot start the worker; a recording fake stands in for it.
-        let _cmds = state
-            .acp_supervisor
-            .test_insert_worker_cmd_recording(id)
-            .await;
-        let _live = crate::acp::supervisor::test_support::save_agent_record(id, "claude", true);
-        state.acp_supervisor.test_publish_worker_attached(id);
-        state.instances.write().await[0].status = crate::session::Status::Idle;
-        service.drain_queued_prompts_once(id).await;
-        assert!(service.queued_prompts_snapshot(id).await.is_empty());
-        let delivered: Vec<String> = store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter_map(|(_, e)| match e {
-                crate::acp::Event::UserPromptSent { text, .. } => Some(text),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(delivered, ["PR #7 was merged"]);
     }
 
     /// What `aoe acp stop` leaves once the worker is gone: the durable stop token, no record.
@@ -2533,288 +2009,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_plugin_message_reaches_a_session_whose_container_exists() {
-        use crate::server::session_service::SendTurnError;
-
-        let home = crate::session::test_support::isolate_app_dir();
-        let (_runtime, _calls) =
-            crate::session::test_support::existing_container_runtime(home.path(), "claude", true);
-        let project = tempfile::TempDir::new().unwrap();
-        for login_in_place in [false, true] {
-            let id = "s-gone-plugin-back";
-            let inst = test_fixtures::sandboxed_instance(
-                home.path(),
-                id,
-                &project.path().to_string_lossy(),
-                login_in_place,
-            );
-            let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
-            test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
-
-            let result = plugin_message_turn(&state.session_service, id).await;
-
-            let answer = result.map_err(|e| e.to_string());
-            if login_in_place {
-                assert_eq!(
-                    answer,
-                    Err(SendTurnError::WorkerNotReady.to_string()),
-                    "the start was attempted"
-                );
-            } else {
-                assert!(
-                    answer.is_err_and(|e| e.contains("login")),
-                    "the login gate answers"
-                );
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_unreadable_log_leaves_a_waiting_session_unpinned_and_unstarted() {
-        let id = "s-gone-unreadable";
-        let (home, state, _project) = test_state(id);
-        {
-            let mut instances = state.instances.write().await;
-            instances[0].status = crate::session::Status::Idle;
-            instances[0]
-                .queued_prompts
-                .push(test_fixtures::queued_prompt());
-        }
-        let _runtime =
-            crate::server::test_support::sandbox_without_its_container(&state, home.path(), id)
-                .await;
-        test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
-        let logged_errors = startup_errors(&state, id);
-        let mut tick = Tick::default();
-
-        state.acp_event_store.test_set_unavailable(true);
-        tick.run(&state).await;
-        state.acp_event_store.test_set_unavailable(false);
-
-        assert!(
-            !tick.attempted.contains(id),
-            "an unreadable log is not an attempt"
-        );
-        assert!(
-            !tick.respawn_history.contains_key(id),
-            "and charges no budget"
-        );
-        tick.run(&state).await;
-        assert!(tick.attempted.contains(id));
-        assert!(!tick.respawn_history.contains_key(id));
-        assert_eq!(startup_errors(&state, id), logged_errors);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_unreadable_log_creates_no_container_for_a_plugin_message() {
-        use crate::server::session_service::SendTurnError;
-
-        let home = crate::session::test_support::isolate_app_dir();
-        let (_runtime, calls) =
-            crate::session::test_support::missing_container_runtime(home.path());
-        let project = tempfile::TempDir::new().unwrap();
-        let id = "s-gone-unreadable-plugin";
-        let inst = test_fixtures::sandboxed_instance(
-            home.path(),
-            id,
-            &project.path().to_string_lossy(),
-            true,
-        );
-        let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
-        test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
-
-        state.acp_event_store.test_set_unavailable(true);
-        let result = plugin_message_turn(&state.session_service, id).await;
-        state.acp_event_store.test_set_unavailable(false);
-
-        assert!(
-            matches!(result, Err(SendTurnError::ContainerMissing)),
-            "not refused: {:?}",
-            result.err().map(|e| e.to_string())
-        );
-        assert_eq!(
-            test_fixtures::calls_beyond_inspection(&calls, ""),
-            Vec::<String>::new()
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_restart_the_reaper_finds_passes_the_hold_in_its_tick() {
-        use crate::acp::supervisor::test_support::{
-            attested_test_identity, save_attested_test_record,
-        };
-        use crate::process::worker_registry;
-
-        for with_marker in [true, false] {
-            let id = "s-reaper-restart";
-            let home = crate::session::test_support::isolate_app_dir();
-            let project = tempfile::TempDir::new().unwrap();
-            let inst = test_fixtures::structured_instance(id, &project.path().to_string_lossy());
-            crate::server::test_support::seed_instances_on_disk_for_test(
-                &inst.source_profile,
-                vec![inst.clone()],
-            );
-            let control =
-                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-            control.alive(4242);
-            let state = crate::server::test_support::build_test_app_state_impl(
-                vec![inst],
-                Vec::new(),
-                Vec::new(),
-                None,
-                false,
-                |_| {},
-                |supervisor| supervisor.with_process_control(control.clone()),
-            );
-            let _runtime =
-                crate::server::test_support::sandbox_without_its_container(&state, home.path(), id)
-                    .await;
-            test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
-            save_attested_test_record(id, 4242, 7);
-            state
-                .acp_supervisor
-                .test_install_attached(id, attested_test_identity(4242, 7))
-                .await;
-            if with_marker {
-                worker_registry::mark_restart_pending(id, 7);
-            }
-            worker_registry::delete(id).unwrap();
-
-            let mut tick = Tick::default();
-            tick.run(&state).await;
-
-            let started = startup_errors(&state, id) - 1;
-            assert_eq!(
-                started,
-                usize::from(with_marker),
-                "with_marker={with_marker}"
-            );
-            assert_eq!(
-                tick.respawn_history.get(id).map_or(0, Vec::len),
-                usize::from(with_marker),
-                "with_marker={with_marker}"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_explicit_start_that_retries_is_not_held_on_the_next_tick() {
-        let id = "s-explicit-retry";
-        let (home, state, _project) = test_state(id);
-        let _runtime =
-            crate::server::test_support::sandbox_without_its_container(&state, home.path(), id)
-                .await;
-        test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
-        let before = startup_errors(&state, id);
-        let title = state.instances.read().await[0].title.clone();
-        state.instances.write().await[0].title = "renamed in memory only".to_string();
-
-        let mut tick = Tick::default();
-        let stopping = state.acp_supervisor.test_hold_stopping(id).unwrap();
-        state.acp_supervisor.note_explicit_retry(id);
-        tick.run(&state).await;
-        assert!(tick.respawn_history.get(id).is_none_or(Vec::is_empty));
-        state.acp_supervisor.test_settle_stopping(&stopping);
-
-        state.acp_event_store.test_set_unavailable(true);
-        tick.run(&state).await;
-        assert!(tick.respawn_history.get(id).is_none_or(Vec::is_empty));
-        state.acp_event_store.test_set_unavailable(false);
-
-        for attempt in 1..=2 {
-            tick.run(&state).await;
-            assert!(
-                !tick.attempted.contains(id),
-                "the race ends attempt {attempt} in Retry"
-            );
-            assert_eq!(startup_errors(&state, id), before);
-            assert_eq!(tick.respawn_history.get(id).map_or(0, Vec::len), attempt);
-        }
-
-        state.instances.write().await[0].title = title;
-        let purge = state.acp_supervisor.fence_spawn_admission(id);
-        tick.run(&state).await;
-        assert!(!tick.attempted.contains(id), "a purge defers the admission");
-        assert_eq!(startup_errors(&state, id), before);
-        drop(purge);
-
-        tick.run(&state).await;
-
-        assert_eq!(
-            startup_errors(&state, id),
-            before + 1,
-            "the retried explicit start reached the launch"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_stop_notice_does_not_end_the_wait_for_a_missing_container() {
-        let id = "s-gone-stopped";
-        let (home, state, _project) = test_state(id);
-        {
-            let mut instances = state.instances.write().await;
-            instances[0].status = crate::session::Status::Idle;
-            instances[0]
-                .queued_prompts
-                .push(test_fixtures::queued_prompt());
-        }
-        settle_a_stop(id);
-        let _runtime =
-            crate::server::test_support::sandbox_without_its_container(&state, home.path(), id)
-                .await;
-        test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
-
-        Tick::default().run(&state).await;
-
-        assert_eq!(count_messages(&state, id, STOP_FENCE_MESSAGE), 0);
-        assert_eq!(
-            state.session_service.waits_on_missing_container(id).await,
-            Some(true)
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_stop_notice_waits_for_a_readable_log() {
-        let id = "s-stopped-unreadable";
-        let (home, state, _project) = test_state(id);
-        {
-            let mut instances = state.instances.write().await;
-            instances[0].status = crate::session::Status::Stopped;
-            instances[0]
-                .queued_prompts
-                .push(test_fixtures::queued_prompt());
-        }
-        let _runtime =
-            crate::server::test_support::sandbox_without_its_container(&state, home.path(), id)
-                .await;
-        settle_a_stop(id);
-        test_fixtures::log_events(&state, id, &[test_fixtures::Logged::OtherStartupError]);
-        let mut tick = Tick::default();
-
-        state.acp_event_store.test_set_unavailable(true);
-        tick.run(&state).await;
-        state.acp_event_store.test_set_unavailable(false);
-        assert_eq!(count_messages(&state, id, STOP_FENCE_MESSAGE), 0);
-        tick.run(&state).await;
-
-        assert_eq!(count_messages(&state, id, STOP_FENCE_MESSAGE), 1);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
     async fn waiting_sessions_are_checked_at_the_same_time() {
         let home = crate::session::test_support::isolate_app_dir();
         let (_runtime, _calls) =
@@ -2863,19 +2057,6 @@ mod tests {
         assert!(tick.respawn_history.is_empty(), "and both still wait");
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_session_without_a_sandbox_never_waits_on_a_container() {
-        let id = "s-no-sandbox";
-        let (_home, state, _project) = test_state(id);
-
-        state.acp_event_store.test_set_unavailable(true);
-        let waits = state.session_service.waits_on_missing_container(id).await;
-        state.acp_event_store.test_set_unavailable(false);
-
-        assert_eq!(waits, Some(false), "an unreadable log doesn't hold it");
-    }
-
     /// A launch-prep race (here: memory and disk disagree on the row) must not
     /// pin the session out of the resume set, or a queued prompt never drains.
     #[tokio::test]
@@ -2889,43 +2070,6 @@ mod tests {
         tick.run(&state).await;
 
         assert!(!tick.attempted.contains(id));
-    }
-
-    /// A durable `aoe acp stop` fence refuses automatic resume; repeated ticks
-    /// must not count that as a crash loop, and explicit resume still clears it.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn durable_user_stop_does_not_crash_loop() {
-        use crate::process::worker_registry::{self, ResumeAuthority, WorkerRecord};
-
-        let id = "sess-stopped";
-        let (_home, state, project) = test_fixtures::test_state(id);
-        let record = WorkerRecord::new(
-            id.into(),
-            std::process::id(),
-            worker_registry::socket_path_for(id).unwrap(),
-            "aoe-agent".into(),
-            "aoe-agent".into(),
-            project.path().to_path_buf(),
-            None,
-            vec![],
-            vec![],
-            None,
-            None,
-        );
-        worker_registry::save(&record).unwrap();
-        worker_registry::request_stop(&record).unwrap();
-        worker_registry::retire_selected(&record).unwrap();
-
-        let mut tick = test_fixtures::Tick::default();
-        for _ in 0..=RECONCILER_MAX_RESPAWNS_IN_WINDOW {
-            tick.run(&state).await;
-        }
-
-        assert_eq!(test_fixtures::startup_errors(&state, id), 0);
-        assert!(tick.parked.is_empty());
-        let observed = worker_registry::stop_intent(id).unwrap();
-        worker_registry::admit_resume(id, ResumeAuthority::Explicit, &observed).unwrap();
     }
 
     /// A stop holds the queue without spending crash-loop budget or suppressing

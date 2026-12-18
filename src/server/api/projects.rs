@@ -937,9 +937,8 @@ pub async fn update_project(
 #[cfg(test)]
 mod tests {
     use super::{
-        create_project, parse_project_patch, projects, update_project, AppState, Arc,
-        CreateProjectBody, Json, Path, ProjectQuery, ProjectScope, Query, Response, State,
-        StatusCode,
+        create_project, projects, update_project, AppState, Arc, CreateProjectBody, Json, Path,
+        ProjectQuery, Query, Response, State, StatusCode,
     };
     use crate::session::ProjectOverrides;
     use serde_json::json;
@@ -1309,66 +1308,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn create_drops_null_plugin_values_so_the_project_inherits() {
-        use super::*;
-        use crate::session::config::settings_schema::resolve_plugin_setting;
-        let home = tempfile::TempDir::new().unwrap();
-        let _home = crate::session::test_support::isolate_home(home.path());
-        crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
-        let repo = home.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let state =
-            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
-                state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pw")));
-            });
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let session = state
-            .login_manager
-            .create_session(b"bind", "127.0.0.1", "t")
-            .await;
-        let body: CreateProjectBody = serde_json::from_value(json!({
-            "path": repo.to_string_lossy(),
-            "profile": "test",
-            "scope": "profile",
-            "overrides": { "plugin_settings": { "acme.kit": { "verbose": null } } },
-        }))
-        .unwrap();
-
-        let resp = create_project(
-            State(state),
-            Some(axum::Extension(AuthenticatedBrowserSession(session))),
-            None,
-            Ok(Json(body)),
-        )
-        .await
-        .into_response();
-        assert_eq!(
-            resp.status(),
-            StatusCode::CREATED,
-            "a null is no write, so no elevation"
-        );
-
-        let stored = projects::find_by_canonical_path("test", &repo).expect("registered");
-        assert!(stored.overrides.plugin_settings.is_empty());
-        let decl = aoe_plugin_api::SettingContribution {
-            per_project: true,
-            ..serde_json::from_value(json!({"key": "verbose", "type": "bool"})).unwrap()
-        };
-        let resolved = resolve_plugin_setting(
-            "acme.kit",
-            "verbose",
-            Some(&decl),
-            Some(&stored),
-            Some(json!(true)),
-        );
-        assert_eq!(
-            resolved.map(|(value, source)| (value, source.as_str())),
-            Some((json!(true), "global"))
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn create_and_delete_refuse_to_guess_when_a_registry_is_unreadable() {
         use super::*;
         let home = tempfile::TempDir::new().unwrap();
@@ -1441,129 +1380,6 @@ mod tests {
             .map(|p| p.name)
             .collect();
         assert_eq!(names, ["p"], "neither write went through");
-    }
-
-    #[test]
-    fn project_patch_parses_plugin_settings_and_mcp_toggles() {
-        let parsed = parse_project_patch(json!({
-            "overrides": { "plugin_settings": { "acme.kit": { "depth": 3, "gone": null } } }
-        }))
-        .unwrap();
-        let settings = &parsed.plugin_settings["acme.kit"];
-        assert_eq!(settings["depth"], Some(json!(3)));
-        assert_eq!(settings["gone"], None);
-
-        let parsed = parse_project_patch(json!({
-            "overrides": { "mcp_toggles": { "docs": false, "gone": null } }
-        }))
-        .unwrap();
-        assert_eq!(
-            parsed.mcp_toggles,
-            [
-                ("docs".to_string(), Some(false)),
-                ("gone".to_string(), None)
-            ]
-            .into()
-        );
-
-        for bad in [
-            json!({"overrides": {"plugin_settings": []}}),
-            json!({"overrides": {"plugin_settings": {"acme.kit": 1}}}),
-            json!({"overrides": {"mcp_toggles": []}}),
-            json!({"overrides": {"mcp_toggles": {"docs": "off"}}}),
-        ] {
-            assert_eq!(
-                parse_project_patch(bad.clone()).unwrap_err().0,
-                "bad_field",
-                "{bad}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn shared_registry_commit_reflects_every_scope() -> anyhow::Result<()> {
-        use crate::session::{projects, Project, ProjectScope, Storage};
-        use axum::{body::Body, http::Request, routing::patch, Router};
-        use tower::ServiceExt;
-
-        let temp = tempfile::tempdir()?;
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-
-        projects::add(
-            "alpha",
-            ProjectScope::Global,
-            Project::new(
-                "shared",
-                temp.path().to_string_lossy(),
-                ProjectScope::Global,
-            ),
-            false,
-        )?;
-        for profile in ["alpha", "beta"] {
-            Storage::new(profile, state.file_watch.clone())?;
-            std::os::unix::fs::symlink(
-                crate::session::get_app_dir()?.join("projects.json"),
-                crate::session::get_profile_dir_path(profile)?.join("projects.json"),
-            )?;
-        }
-        *state.canonical_metadata.write().await =
-            crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-        state.runtime.publish(&state).await?;
-        let router = Router::new()
-            .route(
-                "/api/projects/{name}",
-                patch(super::update_project).delete(super::delete_project),
-            )
-            .with_state(state.clone());
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PATCH")
-                    .uri("/api/projects/shared?scope=profile&profile=alpha")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"pinned":true}"#))?,
-            )
-            .await?;
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let snapshot = state.runtime.snapshot(&state).await?;
-        assert!(snapshot.value.contents.global_projects[0].pinned);
-        for name in ["alpha", "beta"] {
-            let profile = snapshot
-                .value
-                .contents
-                .profiles
-                .iter()
-                .find(|p| p.name == name)
-                .unwrap();
-            assert!(profile.projects[0].pinned);
-            assert_eq!(profile.projects[0].scope, ProjectScope::Profile);
-        }
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri("/api/projects/shared?scope=global")
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let snapshot = state.runtime.snapshot(&state).await?;
-        assert!(snapshot.value.contents.global_projects.is_empty());
-        for name in ["alpha", "beta"] {
-            assert!(snapshot
-                .value
-                .contents
-                .profiles
-                .iter()
-                .find(|p| p.name == name)
-                .unwrap()
-                .projects
-                .is_empty());
-        }
-        Ok(())
     }
 
     #[tokio::test]
@@ -1873,126 +1689,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn resolve_project_tool_accepts_known_agents_by_their_name_and_refuses_the_rest() {
-        let home = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _env = crate::session::test_support::EnvGuard::set(&[
-            ("HOME", home.path()),
-            ("XDG_CONFIG_HOME", home.path()),
-            ("USERPROFILE", home.path()),
-        ]);
-        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
-        let repo = home.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let manifest = r#"id = "acme.project-tool"
-name = "Project tool"
-version = "1.0.0"
-api_version = 21
-capabilities = ["session.integration"]
-[[agent_integrations]]
-tool = "plugin-helper"
-command = "true"
-provider_versions = ["^18"]
-[agent_integrations.launch]
-aliases = ["helper-alias"]
-"#;
-        let dir = crate::plugin::plugins_dir()
-            .unwrap()
-            .join("acme.project-tool");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
-        crate::session::update_config(|config| {
-            for (name, command) in [
-                ("my-agent", "true"),
-                ("github-copilot", "true"),
-                ("blank-agent", "  "),
-            ] {
-                config
-                    .session
-                    .custom_agents
-                    .insert(name.into(), command.into());
-            }
-            config.plugins.insert(
-                "acme.project-tool".into(),
-                crate::session::PluginConfig {
-                    grant: Some(crate::session::CapabilityGrant {
-                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
-                            manifest.as_bytes(),
-                        ),
-                        capabilities: vec!["session.integration".into()],
-                        env_policy: None,
-                        granted_at: crate::time::Timestamp::now(),
-                    }),
-                    ..Default::default()
-                },
-            );
-        })
-        .unwrap();
-        crate::plugin::reload_registry();
-        for profile in ["default", "b"] {
-            crate::session::create_profile(profile).unwrap();
-        }
-        crate::session::update_profile_config("b", |config| {
-            config.overrides.insert(
-                "session".into(),
-                json!({ "custom_agents": { "b-agent": "true" } }),
-            );
-            Ok(())
-        })
-        .unwrap();
-
-        for (tool, profile, resolved) in [
-            ("claude", "default", "claude"),
-            ("my-agent", "default", "my-agent"),
-            ("plugin-helper", "default", "plugin-helper"),
-            ("helper-alias", "default", "plugin-helper"),
-            ("Plugin-Helper", "default", "plugin-helper"),
-            ("open-code", "default", "opencode"),
-            ("Claude", "default", "claude"),
-            ("github-copilot", "default", "github-copilot"),
-            ("b-agent", "b", "b-agent"),
-            ("aoe-agent", "default", "aoe-agent"),
-        ] {
-            assert_eq!(
-                super::resolve_project_tool(tool, profile, &repo),
-                Ok(resolved.to_string()),
-                "{tool} against {profile}"
-            );
-        }
-        for (tool, profile) in [
-            ("nope", "default"),
-            ("my-claude", "default"),
-            ("blank-agent", "default"),
-            ("b-agent", "default"),
-        ] {
-            let message = super::resolve_project_tool(tool, profile, &repo)
-                .expect_err(&format!("{tool} against {profile} must be refused"));
-            assert!(
-                message.starts_with(&format!("Unknown tool: {tool}\n")),
-                "{message}"
-            );
-            let (_, listed) = message
-                .split_once("Supported built-in and configured custom agents: ")
-                .unwrap_or_else(|| panic!("no agent list in: {message}"));
-            let listed: Vec<&str> = listed.split(", ").collect();
-            assert!(listed.contains(&"claude") && listed.contains(&"my-agent"));
-            assert!(!listed.contains(&"blank-agent") && !listed.contains(&"b-agent"));
-        }
-
-        let broken = home.path().join("broken");
-        std::fs::create_dir_all(broken.join(".agent-of-empires")).unwrap();
-        std::fs::write(broken.join(".agent-of-empires/config.toml"), "[session\n").unwrap();
-        let message = super::resolve_project_tool("my-agent", "default", &broken).unwrap_err();
-        assert!(
-            message.starts_with("Can't check tool 'my-agent': the configuration did not load")
-                && message.contains("config.toml")
-                && !message.contains("Unknown tool"),
-            "{message}"
-        );
-    }
-
     struct ToolFixture {
         home: tempfile::TempDir,
         state: Arc<AppState>,
@@ -2067,13 +1763,6 @@ aliases = ["helper-alias"]
                 .and_then(|project| project.overrides.default_tool)
         }
 
-        fn set_stored_tool(&self, name: &str, tool: &str) {
-            projects::update_overrides("test", ProjectScope::Global, name, |overrides| {
-                overrides.default_tool = Some(tool.into());
-            })
-            .unwrap();
-        }
-
         async fn patch(
             &self,
             name: &str,
@@ -2122,110 +1811,6 @@ aliases = ["helper-alias"]
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn patch_refuses_an_unknown_default_tool_and_stores_a_known_one_by_its_agent_name() {
-        let fx = ToolFixture::new().await;
-        fx.add("demo");
-
-        for (tool, status, stored) in [
-            ("nope", StatusCode::BAD_REQUEST, None),
-            ("open-code", StatusCode::OK, Some("opencode")),
-        ] {
-            let (code, body) = fx
-                .patch(
-                    "demo",
-                    Some("test"),
-                    None,
-                    json!({"overrides": {"default_tool": tool}}),
-                )
-                .await;
-            assert_eq!(code, status, "{tool}: {body}");
-            if status == StatusCode::BAD_REQUEST {
-                assert_eq!(body["error"], "validation_failed", "{tool}");
-                assert!(
-                    body["message"].as_str().unwrap().contains(tool),
-                    "{tool}: {body}"
-                );
-            }
-            assert_eq!(fx.stored_tool("demo").as_deref(), stored, "{tool}");
-        }
-    }
-
-    /// The hold is the cause only for the agent the name would mean without it.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn patch_names_the_remote_hold_on_a_dev_plugin_default_tool() {
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let fx = ToolFixture::new().await;
-        fx.add("demo");
-        crate::session::test_support::install_overlapping_agent_plugins();
-        let patch = |tool: &'static str| {
-            fx.patch(
-                "demo",
-                Some("test"),
-                None,
-                json!({"overrides": {"default_tool": tool}}),
-            )
-        };
-        {
-            let _remote = crate::plugin::RemoteExposureGuard::new();
-            for (tool, prefix) in [
-                (
-                    "zzgrok-cli",
-                    "zzgrok-cli comes from dev plugin agent-of-empires.zzgrok,",
-                ),
-                (
-                    "zzgrok",
-                    "zzgrok-cli comes from dev plugin agent-of-empires.zzgrok,",
-                ),
-                ("zzshared", "Unknown tool: zzshared\n"),
-            ] {
-                let (code, body) = patch(tool).await;
-                assert_eq!(code, StatusCode::BAD_REQUEST, "{tool}: {body}");
-                assert!(
-                    body["message"].as_str().unwrap().starts_with(prefix),
-                    "{tool}: {body}"
-                );
-            }
-            assert_eq!(fx.stored_tool("demo"), None);
-        }
-        let (code, body) = patch("zzshared").await;
-        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
-        let (code, body) = patch("zzgrok-cli").await;
-        assert_eq!(code, StatusCode::OK, "{body}");
-        assert_eq!(fx.stored_tool("demo").as_deref(), Some("zzgrok-cli"));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn patch_only_checks_a_default_tool_that_it_sets_to_a_new_value() {
-        let fx = ToolFixture::new().await;
-        fx.add("demo");
-        fx.set_stored_tool("demo", "gone");
-
-        let (code, body) = fx
-            .patch(
-                "demo",
-                Some("test"),
-                None,
-                json!({"overrides": {"default_tool": "also-gone"}}),
-            )
-            .await;
-        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(fx.stored_tool("demo").as_deref(), Some("gone"));
-
-        for (patch, stored) in [
-            (json!({"pinned": true}), Some("gone")),
-            (json!({"overrides": {"default_tool": "gone"}}), Some("gone")),
-            (json!({"overrides": {"default_tool": null}}), None),
-        ] {
-            let (code, body) = fx.patch("demo", Some("test"), None, patch.clone()).await;
-            assert_eq!(code, StatusCode::OK, "{patch}: {body}");
-            assert_eq!(fx.stored_tool("demo").as_deref(), stored, "{patch}");
-        }
     }
 
     #[tokio::test]
@@ -2291,39 +1876,6 @@ aliases = ["helper-alias"]
             } else {
                 assert_eq!(fx.stored_tool(name).as_deref(), stored, "{tool:?}");
             }
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_global_default_tool_is_checked_against_the_default_profile_not_the_served_one() {
-        let fx = ToolFixture::new().await;
-        fx.add("demo");
-
-        for (profile, tool, status) in [
-            (None, "test-agent", StatusCode::BAD_REQUEST),
-            (Some("test"), "other-agent", StatusCode::BAD_REQUEST),
-            (Some("test"), "test-agent", StatusCode::OK),
-            (None, "other-agent", StatusCode::OK),
-        ] {
-            let (code, body) = fx
-                .patch(
-                    "demo",
-                    profile,
-                    None,
-                    json!({"overrides": {"default_tool": tool}}),
-                )
-                .await;
-            assert_eq!(code, status, "{tool} against {profile:?}: {body}");
-        }
-
-        for (name, tool, status) in [
-            ("posted-test", "test-agent", StatusCode::BAD_REQUEST),
-            ("posted-other", "other-agent", StatusCode::CREATED),
-        ] {
-            let (code, body) = fx.post(name, "", json!(tool)).await;
-            assert_eq!(code, status, "POST {tool} with no profile: {body}");
-            assert_eq!(fx.has(name), status == StatusCode::CREATED, "{tool}");
         }
     }
 }

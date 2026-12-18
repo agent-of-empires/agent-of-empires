@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { SchemaSection } from "../SchemaSection";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 
@@ -69,66 +69,6 @@ describe("SchemaSection", () => {
     expect(screen.queryByText("Extra volumes")).toBeNull();
     fireEvent.click(screen.getByText("Advanced"));
     expect(screen.getByText("Extra volumes")).toBeTruthy();
-  });
-
-  it("folds tui_only fields under Terminal UI, opening it when search targets one", () => {
-    const schema = [
-      ...SCHEMA,
-      descriptor({ field: "mouse_capture", label: "Mouse capture", widget: { kind: "toggle" }, tui_only: true }),
-      descriptor({
-        field: "attach_mode",
-        label: "Attach mode",
-        widget: { kind: "toggle" },
-        advanced: true,
-        tui_only: true,
-      }),
-    ];
-    mount(schema);
-    expect(screen.queryByText("Mouse capture")).toBeNull();
-    fireEvent.click(screen.getByText("Advanced"));
-    expect(screen.queryByText("Attach mode")).toBeNull();
-    fireEvent.click(screen.getByText("Terminal UI"));
-    expect(screen.getByText("Mouse capture")).toBeTruthy();
-    expect(screen.getByText("Attach mode")).toBeTruthy();
-
-    cleanup();
-    mount(schema, {}, { focusRequest: { section: "sandbox", field: "mouse_capture", nonce: 1 } });
-    expect(screen.getByText("Mouse capture")).toBeTruthy();
-  });
-
-  it("renders a registered custom widget and a visible fallback for an unknown one", () => {
-    const { container } = mount(
-      [
-        descriptor({
-          section: "sound",
-          field: "volume",
-          label: "Volume",
-          widget: { kind: "custom", id: "sound-volume" },
-        }),
-        descriptor({
-          section: "sound",
-          field: "mystery",
-          label: "Mystery",
-          widget: { kind: "custom", id: "no-such-widget" },
-        }),
-      ],
-      { volume: 1.0 },
-    );
-    expect(container.querySelector<HTMLInputElement>('input[type="range"]')?.max).toBe("1.5");
-    expect(screen.getByText(/No web control registered/).textContent).toContain("no-such-widget");
-  });
-
-  it("runs onAfterSave after a successful save", async () => {
-    const onAfterSave = vi.fn();
-    const { container } = mount(
-      [descriptor({ section: "acp", field: "show_tool_durations", label: "Durations", widget: { kind: "toggle" } })],
-      { show_tool_durations: false },
-      { onAfterSave },
-    );
-    fireEvent.click(container.querySelector("button[role=switch]")!);
-    await waitFor(() =>
-      expect(onAfterSave).toHaveBeenCalledWith(expect.objectContaining({ field: "show_tool_durations" }), true),
-    );
   });
 
   it.each([

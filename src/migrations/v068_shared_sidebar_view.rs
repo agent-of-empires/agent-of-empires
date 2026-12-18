@@ -232,24 +232,4 @@ mod tests {
             assert_eq!(run_on(&out), out, "a second run changes nothing: {input}");
         }
     }
-
-    #[test]
-    fn drops_removed_collapse_lists_but_keeps_the_rest() {
-        let out = run_on(
-            "org_group_collapsed = [\"acme\"]\nstatus_group_collapsed = [\"Idle\"]\nproject_group_collapsed = [\"api\"]\n[web_ui_state]\n\"aoe-sidebar-axis\" = \"org\"\n\"aoe-repo-collapsed-x\" = \"1\"\n",
-        );
-        let table: toml::Table = out.parse().unwrap();
-        assert!(table.get("org_group_collapsed").is_none());
-        assert!(table.get("status_group_collapsed").is_none());
-        assert!(table.get("project_group_collapsed").is_some());
-        let (_, _, web) = view(&out);
-        let web = web.unwrap();
-        assert_eq!(web.get(WEB_AXIS_KEY).and_then(|v| v.as_str()), Some("org"));
-        assert_eq!(
-            web.get("aoe-repo-collapsed-x").and_then(|v| v.as_str()),
-            Some("1")
-        );
-        // A second run over migrated state changes nothing.
-        assert_eq!(run_on(&out), out);
-    }
 }

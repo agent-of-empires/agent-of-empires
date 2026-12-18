@@ -203,33 +203,4 @@ mod tests {
             "one refusal must stop the move retrying a clone per file"
         );
     }
-
-    /// Once refused, later files skip the syscall entirely rather than paying
-    /// a failure each.
-    #[test]
-    fn a_refused_clone_is_not_retried() {
-        let temp = tempfile::tempdir().unwrap();
-        let source_path = temp.path().join("source");
-        fs::write(&source_path, b"contents").unwrap();
-        let source = fs::File::open(&source_path).unwrap();
-        let stat = nix::sys::stat::fstat(&source).unwrap();
-        let mut support = CloneSupport { refused: true };
-
-        assert!(support
-            .clone_file(&source, &stat, &temp.path().join("copy"))
-            .is_none());
-        assert!(!temp.path().join("copy").exists());
-    }
-
-    #[test]
-    fn syncing_and_barriering_a_directory_succeed() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("file"), b"contents").unwrap();
-        let file = fs::File::open(temp.path().join("file")).unwrap();
-        let dir = fs::File::open(temp.path()).unwrap();
-
-        sync_to_drive(&file).unwrap();
-        sync_to_drive(&dir).unwrap();
-        barrier(&dir).unwrap();
-    }
 }

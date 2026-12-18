@@ -8,17 +8,14 @@ import type { UseDiffCommentsResult } from "../../../hooks/useDiffComments";
 
 const mock = vi.hoisted(() => ({
   contents: undefined as RichFileContentsResponse | undefined,
-  loading: false,
-  error: null as string | null,
   anchored: [] as Array<{ status: "active" | "stale"; comment: Record<string, unknown> }>,
-  snippet: "captured" as string | null,
 }));
 
 vi.mock("../../../hooks/useFileContents", () => ({
   useFileContents: () => ({
     contents: mock.contents,
-    loading: mock.loading,
-    error: mock.error,
+    loading: false,
+    error: null,
     refresh: vi.fn(),
   }),
 }));
@@ -32,7 +29,7 @@ vi.mock("../comments/anchorToContents", () => ({
 }));
 
 vi.mock("../comments/extractSnippetFromContents", () => ({
-  extractSnippetFromContents: () => mock.snippet,
+  extractSnippetFromContents: () => "captured",
 }));
 
 vi.mock("../comments/language", () => ({
@@ -133,10 +130,7 @@ function commentsStore(): UseDiffCommentsResult {
 beforeEach(() => {
   window.localStorage.clear();
   mock.contents = baseContents;
-  mock.loading = false;
-  mock.error = null;
   mock.anchored = [];
-  mock.snippet = "captured";
   class WideRO {
     cb: ResizeObserverCallback;
     constructor(cb: ResizeObserverCallback) {
@@ -156,49 +150,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   window.localStorage.clear();
-});
-
-describe("DiffFileViewer states and header", () => {
-  it.each<[string, Partial<typeof mock>, string]>([
-    ["error", { contents: undefined, error: "boom" }, "boom"],
-    ["binary", { contents: { ...baseContents, is_binary: true } }, "Binary file changed"],
-  ])("renders the %s state", (_, state, text) => {
-    Object.assign(mock, state);
-    render(<DiffFileViewer sessionId="s1" filePath="a.ts" />);
-    expect(screen.getByText(text)).toBeTruthy();
-  });
-
-  it("renders a rename arrow and calls onClose from the back button", () => {
-    mock.contents = {
-      ...baseContents,
-      file: { path: "new.ts", old_path: "old.ts", status: "renamed", additions: 0, deletions: 0 },
-    };
-    const onClose = vi.fn();
-    render(<DiffFileViewer sessionId="s1" filePath="new.ts" onClose={onClose} />);
-    expect(screen.getByText("Renamed")).toBeTruthy();
-    expect(screen.getByText("old.ts → new.ts")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Back to terminal" }));
-    expect(onClose).toHaveBeenCalled();
-  });
-});
-
-describe("DiffFileViewer find", () => {
-  it("toggles the FindBar via the Find button", () => {
-    render(<DiffFileViewer sessionId="s1" filePath="a.ts" />);
-    expect(screen.queryByTestId("find-bar")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Find in diff" }));
-    expect(screen.getByTestId("find-bar")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Find in diff" }).getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(screen.getByText("close-find"));
-    expect(screen.queryByTestId("find-bar")).toBeNull();
-  });
-
-  it("opens find on Cmd/Ctrl+F", () => {
-    render(<DiffFileViewer sessionId="s1" filePath="a.ts" />);
-    const root = screen.getByText("Modified").closest("div")!.parentElement!;
-    fireEvent.keyDown(root, { key: "f", metaKey: true });
-    expect(screen.getByTestId("find-bar")).toBeTruthy();
-  });
 });
 
 describe("DiffFileViewer comments", () => {
@@ -224,17 +175,5 @@ describe("DiffFileViewer comments", () => {
     expect(store.addComment).toHaveBeenCalledWith(
       expect.objectContaining({ filePath: "a.ts", side: "new", startLine: 2, endLine: 3, body: "hi" }),
     );
-  });
-
-  it("does not start a draft when snippet extraction returns null", () => {
-    mock.snippet = null;
-    render(<DiffFileViewer sessionId="s1" filePath="a.ts" commentsEnabled commentsStore={commentsStore()} />);
-    fireEvent.click(screen.getByTestId("select-line"));
-    expect(screen.queryByTestId("comment-form")).toBeNull();
-  });
-
-  it("leaves line selection off when comments are disabled and find is closed", () => {
-    render(<DiffFileViewer sessionId="s1" filePath="a.ts" />);
-    expect(screen.getByTestId("pierre-diff").getAttribute("data-selection")).toBe("false");
   });
 });

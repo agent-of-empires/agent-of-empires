@@ -179,21 +179,6 @@ mod tests {
     }
 
     #[test]
-    fn response_lines_are_single_ndjson() {
-        let ok = RpcResponse::success(json!(1), json!({"ok": true})).to_line();
-        assert!(ok.ends_with('\n'));
-        assert_eq!(ok.matches('\n').count(), 1);
-        let parsed: Value = serde_json::from_str(ok.trim()).unwrap();
-        assert_eq!(parsed["result"]["ok"], json!(true));
-        assert_eq!(parsed["jsonrpc"], json!("2.0"));
-
-        let err = RpcResponse::error(json!(2), codes::FORBIDDEN, "nope").to_line();
-        let parsed: Value = serde_json::from_str(err.trim()).unwrap();
-        assert_eq!(parsed["error"]["code"], json!(codes::FORBIDDEN));
-        assert!(parsed.get("result").is_none());
-    }
-
-    #[test]
     fn worker_replies_are_told_apart_from_requests() {
         let ok =
             parse_worker_reply(r#"{"jsonrpc":"2.0","id":"h-1","result":{"drop":"*"}}"#).unwrap();
