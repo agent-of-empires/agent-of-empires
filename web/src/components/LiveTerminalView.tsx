@@ -177,6 +177,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     clearPipeNoticeDismissal,
     (reason) => {
       if (reason === "unconfirmed") holdNotice("Terminal input was not confirmed.", true);
+      else if (reason === "not_owner") holdNotice("Not sent. Take control to type.");
       else holdNotice("Not sent: terminal not connected.");
     },
   );
@@ -759,7 +760,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
 
       {composeOpen && (
         <TerminalComposeSheet
-          key={draftKey}
           draftKey={draftKey}
           title={session.title}
           bottomInset={keyboardHeight}

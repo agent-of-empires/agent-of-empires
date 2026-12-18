@@ -1315,6 +1315,7 @@ const COMPOSITE_LAYOUT_MS: u64 = 300;
 struct CompositeCaptureState<'a> {
     layout: &'a mut Option<(std::time::Instant, crate::tmux::composite::WindowLayout)>,
     last_pane_probe: &'a mut Option<std::time::Instant>,
+    used_grid: &'a mut bool,
 }
 fn capture_composited_over_grid(
     name: &str,
@@ -1377,6 +1378,7 @@ fn capture_composited_over_grid(
     // the preview must not advertise any to scroll into.
     cursor.history_size = 0;
     cursor.composite_pane0 = Some(first);
+    *state.used_grid = true;
     (
         Some(layout.composite_with_first_pane_rows(channel.pane_id(), &rows)),
         Some(cursor),
@@ -1517,6 +1519,7 @@ impl LiveCaptureWorker {
             let mut last_published_budget: usize = 0;
             let mut last_published_cursor: Option<crate::tmux::PaneCursor> = None;
             let mut last_input_receipt = None;
+            let mut fallback_receipt: Option<crate::session::LegacyToolObservation> = None;
             // When the frame that is currently in the mailbox (or the last
             // one consumed) was published, for the inter-publish floor.
             let mut last_published_at: Option<std::time::Instant> = None;
@@ -1612,6 +1615,7 @@ impl LiveCaptureWorker {
                     last_published_budget = 0;
                     last_published_cursor = None;
                     last_input_receipt = None;
+                    fallback_receipt = None;
 
                     // The new pane's first frame must not inherit the old
                     // pane's floor or debounce hold.
@@ -1718,6 +1722,12 @@ impl LiveCaptureWorker {
                     {
                         last_pane_probe = Some(std::time::Instant::now());
                         let seen = probe_pane_count(name, &command_deadline);
+                        if fallback_receipt.as_ref().is_some_and(|receipt| {
+                            crate::tmux::utils::first_pane_id_with_deadline(name, &command_deadline)
+                                .is_some_and(|pane| pane != receipt.identity.pane_id)
+                        }) {
+                            fallback_receipt = None;
+                        }
                         if seen != pane_count {
                             // Layout changed under us; the cached rectangles no
                             // longer describe this window.
@@ -1794,13 +1804,40 @@ impl LiveCaptureWorker {
                         Option<String>,
                         Option<crate::tmux::PaneCursor>,
                     )> = None;
-                    // Whether the frame is pane 0's VT grid, for the link trace.
+                    #[cfg(unix)]
+                    let using_grid = vt_enabled && vt_source.is_some();
+                    #[cfg(not(unix))]
+                    let using_grid = false;
+                    let passive = !live_cell.load(Ordering::Relaxed) && !scripted_capture;
+                    let cached_capture = if passive && !using_grid {
+                        fallback_receipt.as_ref().map(|receipt| {
+                            crate::tmux::Session::from_name(name)
+                                .capture_bound_window_with_deadline(
+                                    lines,
+                                    receipt,
+                                    false,
+                                    &command_deadline,
+                                )
+                        })
+                    } else {
+                        None
+                    };
+                    let used_fallback_receipt = matches!(cached_capture, Some(Ok(_)));
+                    if cached_capture.as_ref().is_some_and(Result::is_err) {
+                        fallback_receipt = None;
+                    }
+                    let cached_capture = cached_capture.map(|result| {
+                        result.map_or((None, None), |frame| (Some(frame.content), frame.cursor))
+                    });
+                    // Whether this frame carries the VT grid's cursor and receipt.
                     #[cfg(unix)]
                     let mut from_grid = false;
                     #[cfg(not(unix))]
                     let from_grid = false;
                     #[cfg(unix)]
-                    let (capture, cursor_now) = if let Some(capture) = capture_override {
+                    let (capture, cursor_now) = if let Some(capture) =
+                        capture_override.or(cached_capture)
+                    {
                         capture
                     } else if vt_enabled {
                         if vt_authorized
@@ -1883,6 +1920,7 @@ impl LiveCaptureWorker {
                                         CompositeCaptureState {
                                             layout: &mut composite_layout,
                                             last_pane_probe: &mut last_pane_probe,
+                                            used_grid: &mut from_grid,
                                         },
                                         pane_count,
                                         lines,
@@ -1917,13 +1955,14 @@ impl LiveCaptureWorker {
                         capture_via_tmux(&target, lines, forward_empty, &command_deadline)
                     };
                     #[cfg(not(unix))]
-                    let (capture, cursor_now) = if let Some(capture) = capture_override {
-                        capture
-                    } else if composite {
-                        capture_composited(name, lines, forward_empty, &command_deadline)
-                    } else {
-                        capture_via_tmux(&target, lines, forward_empty, &command_deadline)
-                    };
+                    let (capture, cursor_now) =
+                        if let Some(capture) = capture_override.or(cached_capture) {
+                            capture
+                        } else if composite {
+                            capture_composited(name, lines, forward_empty, &command_deadline)
+                        } else {
+                            capture_via_tmux(&target, lines, forward_empty, &command_deadline)
+                        };
                     // A passive mouse event needs the same receipt as the frame that encoded it.
                     #[cfg(unix)]
                     let grid_receipt = vt_source
@@ -1934,30 +1973,30 @@ impl LiveCaptureWorker {
                     let grid_receipt: Option<
                         &crate::session::LegacyToolObservation,
                     > = None;
-                    let (capture, cursor_now, input_receipt) = if !live_cell.load(Ordering::Relaxed)
-                        && cursor_now.is_some_and(|c| c.alternate_on)
-                    {
+                    let input_receipt = if passive && cursor_now.is_some_and(|c| c.alternate_on) {
                         if let Some(receipt) = grid_receipt {
-                            (capture, cursor_now, Some(receipt.clone()))
-                        } else if let Some((frame, receipt)) =
-                            capture_input_pane(name).ok().and_then(|receipt| {
-                                let frame = crate::tmux::Session::from_name(name)
-                                    .capture_bound_window_with_deadline(
-                                        lines,
-                                        &receipt,
-                                        false,
-                                        &command_deadline,
-                                    )
-                                    .ok()?;
-                                Some((frame, receipt))
-                            })
-                        {
-                            (Some(frame.content), frame.cursor, Some(receipt))
+                            Some(receipt.clone())
+                        } else if used_fallback_receipt {
+                            fallback_receipt.clone()
                         } else {
-                            (capture, cursor_now, None)
+                            if !using_grid && fallback_receipt.is_none() {
+                                fallback_receipt = crate::tmux::utils::first_pane_id_with_deadline(
+                                    name,
+                                    &command_deadline,
+                                )
+                                .and_then(|pane| {
+                                    crate::tmux::Session::from_name(name)
+                                        .observe_input_pane(&pane)
+                                        .ok()
+                                });
+                            }
+                            None
                         }
                     } else {
-                        (capture, cursor_now, None)
+                        if capture.is_some() {
+                            fallback_receipt = None;
+                        }
+                        None
                     };
                     // Chunk-arrival timing for the repaint-quiescence debounce, only while
                     // sampling a live VT grid; `None` on the capture fallback and non-unix,

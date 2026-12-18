@@ -71,6 +71,7 @@ const INITIAL_STATE: LiveTerminalState = {
 };
 
 export type LiveOwnerKind = "web" | "tui";
+type InputFailure = "disconnected" | "not_owner" | "unconfirmed";
 
 /** `size_owner.owner` arrives with #5543; any other value reads as unknown. */
 function ownerKindOf(msg: object): LiveOwnerKind | null {
@@ -85,11 +86,11 @@ export function useLiveTerminal(
   onClipboard?: (text: string) => void,
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
-  onInputFailure?: (reason: "disconnected" | "unconfirmed") => void,
+  onInputFailure?: (reason: InputFailure) => void,
 ) {
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
-  const handleInputFailure = useEffectEvent((reason: "disconnected" | "unconfirmed") => onInputFailure?.(reason));
+  const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
@@ -236,10 +237,10 @@ export function useLiveTerminal(
       inflater = null;
     };
 
-    const discardPendingInput = () => {
+    const discardPendingInput = (reason: InputFailure = "disconnected") => {
       if (pendingInputRef.current.length === 0) return;
       pendingInputRef.current = [];
-      handleInputFailure("disconnected");
+      handleInputFailure(reason);
     };
 
     function connect() {
@@ -332,6 +333,7 @@ export function useLiveTerminal(
               : { ...prev, isOwner: owner, ownerKnown: true, ownerKind },
           );
           if (owner) flushPendingInput();
+          else discardPendingInput("not_owner");
           return;
         }
         if (msg.type === "transport") {

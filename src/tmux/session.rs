@@ -2267,12 +2267,10 @@ impl Session {
         }
         if matches!(verb, "send-keys" | "paste-buffer") {
             let post_mode = format!("#{{&&:{condition},#{{==:#{{pane_in_mode}},0}}}}");
-            let mode = "#{||:#{==:#{pane_in_mode},0},#{==:#{pane_mode},copy-mode}}";
-            condition = format!("#{{&&:{condition},{mode}}}");
             let quit = InputPane::quoted(&format!("copy-mode -q -t {target_word}"));
-            // `after-copy-mode` hooks can change the target or synchronization.
+            // Mode-exit hooks can change the target or synchronization.
             effect = format!(
-                "if-shell -t {target_word} -F '#{{==:#{{pane_mode}},copy-mode}}' {quit} ; if-shell -t {target_word} -F {} {} {}",
+                "if-shell -t {target_word} -F '#{{!=:#{{pane_in_mode}},0}}' {quit} ; if-shell -t {target_word} -F {} {} {}",
                 InputPane::quoted(&post_mode),
                 InputPane::quoted(&effect),
                 InputPane::quoted(refused)
@@ -5103,7 +5101,7 @@ mod tests {
         );
         command(&["set-hook", "-u", "-t", sid, "after-copy-mode"])?;
         command(&["set-window-option", "-t", &pane, "synchronize-panes", "off"])?;
-        command(&["copy-mode", "-t", &pane])?;
+        command(&["choose-tree", "-s", "-t", &pane])?;
         Session::send_observed_input_bytes(&receipt, b"fresh\r", || {})?;
         wait_for_text(&session, "received:<fresh>", "guarded receiver", |s| {
             s.capture_pane(20)

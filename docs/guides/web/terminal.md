@@ -51,7 +51,7 @@ For a sandboxed session, a **Host** / **Container** control on the dock's tab st
 
 If the WebSocket drops (network blip, tunnel re-auth, daemon restart), the terminal reconnects on a fast-start retry ladder (200ms, 400ms, 800ms, 1.5s, 3s, 6s, 10s) so transient warm-up failures recover in well under five seconds. A **Reconnecting…** banner shows only once a drop outlasts two seconds, so a phone resuming from the background redials quietly, and not while the dashboard's Daemon unreachable banner already says so. Once the ladder is spent, **Connection lost** offers **Retry**; an exited agent shows **Agent exited** with **Restart** instead of looping.
 
-Keystrokes typed during a redial are not queued for the new pane. If the connection drops before Compose confirms delivery, the draft stays in the browser. Check the pane before retrying: some or all of the input may already have reached it.
+Keystrokes typed during a redial are not queued for the new pane.
 
 ### Terminal WebSocket close codes
 

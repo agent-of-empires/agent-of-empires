@@ -587,6 +587,22 @@ describe("read-only policy", () => {
     expect(next.bytes()).toEqual([]);
   });
 
+  it("discards the first socket queue on a view-only answer instead of replaying on Take control", () => {
+    const onFailure = vi.fn();
+    const { result } = renderHook(() => useLiveTerminal("s1", false, "live-ws", undefined, undefined, onFailure));
+    const ws = FakeWS.sockets[0]!;
+    ws.open();
+    expect(result.current.sendData("earlier prompt")).toBe(true);
+    ws.deliver({ type: "size_owner", is_owner: false });
+    expect(onFailure).toHaveBeenCalledExactlyOnceWith("not_owner");
+    expect(ws.bytes()).toEqual([]);
+    ws.deliver({ type: "size_owner", is_owner: true });
+    expect(ws.bytes()).toEqual([]);
+    expect(result.current.sendData("new prompt")).toBe(true);
+    expect(ws.bytes()).toEqual(["new prompt"]);
+    expect(onFailure).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, true])("reports discarded input exactly once (close callback: %s)", (closed) => {
     const onDiscarded = vi.fn();
     const { result } = renderHook(() => useLiveTerminal("s1", false, "live-ws", undefined, undefined, onDiscarded));
