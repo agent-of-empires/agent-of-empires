@@ -1308,7 +1308,10 @@ mod tests {
     #[serial_test::serial]
     async fn runtime_ws_sends_progress_and_owner_diagnostics_only_to_the_local_owner() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let app = crate::session::get_app_dir().unwrap();
+        let app = crate::session::get_app_dir()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
         for (n, owner) in [false, true].into_iter().enumerate() {
             let state = crate::server::test_support::build_test_app_state(Vec::new());
             report_degraded(&state, "initial").await;
