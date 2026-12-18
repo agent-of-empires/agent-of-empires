@@ -664,16 +664,18 @@ mod tests {
             panic!("relocation should succeed");
         };
         let holding = Path::new(&moved.project_path).canonicalize().unwrap();
+        let at_holding =
+            |entry: &WorktreeEntry| entry.path.canonicalize().ok().as_ref() == Some(&holding);
         let listed = git.list_worktrees_with_abandoned_purges().unwrap();
-        assert!(listed.iter().any(|entry| entry.path == holding));
+        assert!(listed.iter().any(at_holding));
 
         row.pre_trash_project_path = Some(worktree.to_string_lossy().into_owned());
         let (orphans, _) = find_orphaned_worktrees(std::slice::from_ref(&row), &git).unwrap();
-        assert!(!orphans.iter().any(|entry| entry.path == holding));
+        assert!(!orphans.iter().any(at_holding));
 
         // A refused recovery leaves a live row at the original path with no marker.
         row.pre_trash_project_path = None;
         let (orphans, _) = find_orphaned_worktrees(std::slice::from_ref(&row), &git).unwrap();
-        assert!(!orphans.iter().any(|entry| entry.path == holding));
+        assert!(!orphans.iter().any(at_holding));
     }
 }
