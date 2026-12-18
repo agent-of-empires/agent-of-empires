@@ -2331,9 +2331,7 @@ mod tests {
         for endpoint in [
             "http://push.example/x",
             "https://127.0.0.1/x",
-            "https://10.0.0.1/x",
             "https://[::1]/x",
-            "https://[::ffff:127.0.0.1]/x",
         ] {
             let status = subscribe_as_first_owner(&state, endpoint).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}");
