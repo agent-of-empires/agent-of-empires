@@ -1282,6 +1282,8 @@ the report the Client showed.
 The request needs an elevated session or a local peer. It is refused in
 read-only and CityHall mode.
 
+Each refusal carries its code in `AoE-Error-Code` and the body's `error`.
+
 - `202` with `{}`: the restart was started.
 - `409` with `report_changed`: another binary was reported, or the reported file
   changed on disk, since the Client read `report_id`. Show the new report before

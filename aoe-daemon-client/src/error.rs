@@ -127,6 +127,10 @@ pub enum ApiErrorCode {
     McpLoginInvalid,
     McpLoginRateLimited,
     McpAuthFailed,
+    ReplacedBinaryRejected,
+    ReportChanged,
+    DaemonRestartUnavailable,
+    DaemonRestartFailed,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -230,6 +234,10 @@ impl ApiErrorCode {
             Self::McpLoginInvalid => "mcp_login_invalid",
             Self::McpLoginRateLimited => "mcp_login_rate_limited",
             Self::McpAuthFailed => "mcp_auth_failed",
+            Self::ReplacedBinaryRejected => "replaced_binary_rejected",
+            Self::ReportChanged => "report_changed",
+            Self::DaemonRestartUnavailable => "daemon_restart_unavailable",
+            Self::DaemonRestartFailed => "daemon_restart_failed",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -280,6 +288,9 @@ impl ApiErrorCode {
             | Self::HostOnlyAgentWorkerStopped
             | Self::ModelPinned
             | Self::PullReplaced
+            | Self::ReplacedBinaryRejected
+            | Self::ReportChanged
+            | Self::DaemonRestartUnavailable
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
@@ -322,9 +333,10 @@ impl ApiErrorCode {
             | Self::PluginTreeHashMismatch
             | Self::McpAuthFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
-            Self::StartFailed | Self::SandboxMigrationFailed | Self::QueueClearNotSaved => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::StartFailed
+            | Self::SandboxMigrationFailed
+            | Self::QueueClearNotSaved
+            | Self::DaemonRestartFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
@@ -461,6 +473,10 @@ impl ApiErrorCode {
             b"mcp_login_invalid" => Self::McpLoginInvalid,
             b"mcp_login_rate_limited" => Self::McpLoginRateLimited,
             b"mcp_auth_failed" => Self::McpAuthFailed,
+            b"replaced_binary_rejected" => Self::ReplacedBinaryRejected,
+            b"report_changed" => Self::ReportChanged,
+            b"daemon_restart_unavailable" => Self::DaemonRestartUnavailable,
+            b"daemon_restart_failed" => Self::DaemonRestartFailed,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -853,6 +869,10 @@ mod tests {
             McpLoginRateLimited,
             McpAuthFailed,
             McpServerNoLoginNeeded,
+            ReplacedBinaryRejected,
+            ReportChanged,
+            DaemonRestartUnavailable,
+            DaemonRestartFailed,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

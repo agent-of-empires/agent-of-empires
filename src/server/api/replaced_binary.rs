@@ -8,8 +8,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use super::api_error;
+use super::api_error_with_code_header;
 use super::mutation_guard::ElevatedMutationGuard;
+use crate::daemon::ApiErrorCode;
 use crate::server::principal::{authorize, Capability, Principal};
 use crate::server::state::AppState;
 
@@ -97,9 +98,8 @@ pub async fn report_replaced_binary(
         None
     };
     let Some(file) = file else {
-        return api_error(
-            StatusCode::CONFLICT,
-            "replaced_binary_rejected",
+        return api_error_with_code_header(
+            ApiErrorCode::ReplacedBinaryRejected,
             "The reported binary is not a newer, absolute path to an executable file",
         );
     };
@@ -138,11 +138,7 @@ pub async fn restart_daemon(
     })
     .await
     .unwrap_or_else(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "daemon_restart_failed",
-            error.to_string(),
-        )
+        api_error_with_code_header(ApiErrorCode::DaemonRestartFailed, error.to_string())
     })
 }
 
@@ -193,11 +189,8 @@ pub(crate) async fn restart_with(
     can_restart: impl FnOnce() -> bool + Send + 'static,
     spawn: impl FnOnce(&Path) -> std::io::Result<tokio::process::Child>,
 ) -> (Response, Option<tokio::task::JoinHandle<()>>) {
-    let refuse = |code: &str, message: &str| {
-        let response = api_error(StatusCode::CONFLICT, code, message.to_string());
-        (response, None)
-    };
-    let unavailable = |message: &str| refuse("daemon_restart_unavailable", message);
+    let refuse = |code, message: &str| (api_error_with_code_header(code, message), None);
+    let unavailable = |message: &str| refuse(ApiErrorCode::DaemonRestartUnavailable, message);
     let (exe, reported_file) = {
         let mut binary = lock(&state);
         if binary.restarting {
@@ -208,7 +201,7 @@ pub(crate) async fn restart_with(
         };
         if held.id != report_id {
             return refuse(
-                "report_changed",
+                ApiErrorCode::ReportChanged,
                 "Another binary was reported. Review it before restarting.",
             );
         }
@@ -233,7 +226,7 @@ pub(crate) async fn restart_with(
         return match file {
             None => unavailable("The reported binary is no longer an executable file"),
             Some(_) => refuse(
-                "report_changed",
+                ApiErrorCode::ReportChanged,
                 "The reported binary changed on disk since it was reported.",
             ),
         };
@@ -252,11 +245,8 @@ pub(crate) async fn restart_with(
                 exe.display()
             );
             lock(&state).restarting = false;
-            let response = api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "daemon_restart_failed",
-                e.to_string(),
-            );
+            let response =
+                api_error_with_code_header(ApiErrorCode::DaemonRestartFailed, e.to_string());
             (response, None)
         }
     }
@@ -580,9 +570,11 @@ mod tests {
             watch.await.unwrap();
         }
         let status = response.status().as_u16();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await;
-        let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
-        let error = body["error"].as_str().unwrap_or("").to_string();
+        let error = response
+            .headers()
+            .get(crate::daemon::ERROR_CODE_HEADER)
+            .map_or("", |code| code.to_str().unwrap())
+            .to_string();
         let spawned = spawned.lock().unwrap().clone();
         ((status, error), spawned)
     }
