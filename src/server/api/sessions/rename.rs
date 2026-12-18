@@ -593,8 +593,6 @@ async fn edit_session(
                     })?
                     .to_string_lossy()
                     .into_owned();
-            // A row left at a trash holding path by a failed undo carries a marker.
-            after.pre_trash_project_path = None;
             if rename_branch {
                 after.worktree_info.as_mut().expect("checked above").branch =
                     crate::session::builder::git_sanitize_branch_name(name);
@@ -607,6 +605,10 @@ async fn edit_session(
                     rename_branch,
                 ),
             };
+            if after.project_path != before.project_path {
+                // The marker belongs to the holding path the worktree just left.
+                after.pre_trash_project_path = None;
+            }
             if allow_unchanged {
                 ensure_idle(before.status.blocks_worktree_edit(), change, false)?;
             } else {

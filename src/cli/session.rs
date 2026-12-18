@@ -2011,9 +2011,11 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
             inst.title = effective_title.clone();
         }
         if let Some(path) = &new_path {
+            if inst.project_path != *path {
+                // The marker belongs to the holding path the worktree just left.
+                inst.pre_trash_project_path = None;
+            }
             inst.project_path = path.clone();
-            // A row left at a trash holding path by a failed undo carries a marker.
-            inst.pre_trash_project_path = None;
         }
         if let Some(branch) = &new_branch {
             if let Some(wt) = inst.worktree_info.as_mut() {
