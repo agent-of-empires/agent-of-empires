@@ -971,7 +971,7 @@ pub(crate) fn attach_planned(
             // record is superseded by the entry for that same repo inside `workspace_info.repos`.
             inst.project_path = new_project_path;
             inst.worktree_info = None;
-            // A row left at a trash holding path by a failed undo carries a marker.
+            // The move left any trash holding path a failed undo had stranded the worktree at.
             inst.pre_trash_project_path = None;
         }
         Ok(())

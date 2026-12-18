@@ -22,6 +22,8 @@ pub enum RenameRefusal {
     ContainerHoldsWorktree,
     #[error("Renaming is unified while Tie Worktree Directory to Session Name is on; rename the session instead")]
     Tied,
+    #[error("This worktree is waiting in the trash holding area after a failed move back; Trash then Restore the session before moving it")]
+    InTrashHolding,
 }
 
 /// Refuse a title, profile or path change that collides with another row.
@@ -64,6 +66,18 @@ pub fn ensure_unique_title(
 pub struct WorktreeChange {
     pub moves_dir: bool,
     pub renames_branch: bool,
+}
+
+/// A live row whose worktree waits in the trash holding area (a failed undo
+/// left the marker) cannot have its directory moved until it is restored.
+pub fn ensure_not_in_trash_holding(
+    row: &Instance,
+    change: WorktreeChange,
+) -> Result<(), RenameRefusal> {
+    if change.moves_dir && !row.is_trashed() && row.pre_trash_project_path.is_some() {
+        return Err(RenameRefusal::InTrashHolding);
+    }
+    Ok(())
 }
 
 /// An active session blocks a worktree change. `strict` also refuses a no-op
@@ -172,6 +186,19 @@ mod tests {
             Err(RenameRefusal::Running)
         ));
         assert!(worktree_edit_gate("id", false, false, MOVE, false).is_ok());
+    }
+
+    #[test]
+    fn marked_live_row_refuses_only_a_directory_move() {
+        let mut row = Instance::new("s", "/repo/.aoe-trash/id");
+        row.pre_trash_project_path = Some("/repo/wt".into());
+        assert!(matches!(
+            ensure_not_in_trash_holding(&row, MOVE),
+            Err(RenameRefusal::InTrashHolding)
+        ));
+        assert!(ensure_not_in_trash_holding(&row, BRANCH).is_ok());
+        row.pre_trash_project_path = None;
+        assert!(ensure_not_in_trash_holding(&row, MOVE).is_ok());
     }
 
     #[test]

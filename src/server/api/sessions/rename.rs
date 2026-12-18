@@ -9,8 +9,8 @@ use crate::daemon::{
 };
 use crate::server::api::api_error_with_code_header;
 use crate::session::rename_transaction::{
-    apply_worktree_edit, ensure_container_released, ensure_idle, ensure_unique, rekey_tmux,
-    rekey_warning, RenameRefusal, WorktreeChange,
+    apply_worktree_edit, ensure_container_released, ensure_idle, ensure_not_in_trash_holding,
+    ensure_unique, rekey_tmux, rekey_warning, RenameRefusal, WorktreeChange,
 };
 use crate::session::worktree_edit::{self, WorktreeEditError};
 use crate::session::worktree_reconcile::{inspect_worktree_path, WorktreePathResolution};
@@ -605,10 +605,7 @@ async fn edit_session(
                     rename_branch,
                 ),
             };
-            if after.project_path != before.project_path {
-                // The marker belongs to the holding path the worktree just left.
-                after.pre_trash_project_path = None;
-            }
+            ensure_not_in_trash_holding(&before, change)?;
             if allow_unchanged {
                 ensure_idle(before.status.blocks_worktree_edit(), change, false)?;
             } else {
@@ -965,6 +962,7 @@ fn session_edit_error(
                 ApiErrorCode::SessionRunning
             }
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
+            RenameRefusal::InTrashHolding => ApiErrorCode::WorktreeEditConflict,
         };
         return if cli_worktree {
             api_error_with_code_header(code, refusal.to_string())

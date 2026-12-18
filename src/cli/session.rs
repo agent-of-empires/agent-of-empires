@@ -11,8 +11,8 @@ use crate::daemon::{
     UpdateSnoozeBody, RUNTIME_PROTOCOL_VERSION,
 };
 use crate::session::rename_transaction::{
-    apply_worktree_edit, ensure_unique, rekey_tmux, rekey_warning, worktree_edit_gate,
-    WorktreeChange,
+    apply_worktree_edit, ensure_not_in_trash_holding, ensure_unique, rekey_tmux, rekey_warning,
+    worktree_edit_gate, WorktreeChange,
 };
 use crate::session::{
     acquire_session_identity_lock, is_terminated, GroupTree, Instance, ResumeIntent, StartOutcome,
@@ -1961,6 +1961,13 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
             args.rename_branch,
         );
         let is_sandboxed = inst.is_sandboxed();
+        ensure_not_in_trash_holding(
+            &inst,
+            WorktreeChange {
+                moves_dir: moves_worktree,
+                renames_branch,
+            },
+        )?;
         if moves_worktree || renames_branch {
             let mut live = inst.clone();
             live.source_profile = profile.to_string();
@@ -2011,10 +2018,6 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
             inst.title = effective_title.clone();
         }
         if let Some(path) = &new_path {
-            if inst.project_path != *path {
-                // The marker belongs to the holding path the worktree just left.
-                inst.pre_trash_project_path = None;
-            }
             inst.project_path = path.clone();
         }
         if let Some(branch) = &new_branch {
