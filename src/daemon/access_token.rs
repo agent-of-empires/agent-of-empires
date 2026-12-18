@@ -119,7 +119,11 @@ impl TokenManager {
 
         // Persist to disk
         if let Ok(app_dir) = crate::session::get_app_dir() {
-            write_secret_file(&app_dir.join("serve.token"), &new_token).await;
+            let path = app_dir.join("serve.token");
+            if let Err(error) = try_write_secret_file(&path, &new_token).await {
+                tracing::warn!(target: "auth.token", path = %path.display(), %error, "failed to persist rotated token; removing the stale file");
+                let _ = tokio::fs::remove_file(&path).await;
+            }
         }
 
         info!(
