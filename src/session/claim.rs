@@ -175,16 +175,19 @@ pub(crate) fn recover_failed_undo(
             "the holding directory exists but is not confirmed as the session's registered worktree",
         )
     } else {
+        let repointed = std::cell::Cell::new(false);
         match store.update(|rows, _| {
-            Ok(commit_failed_undo(
-                rows,
-                &instance.id,
-                observed_generation,
-                relocation,
-            ))
+            let applied = commit_failed_undo(rows, &instance.id, observed_generation, relocation);
+            repointed.set(applied);
+            Ok(applied)
         }) {
             Ok(true) => UndoRecovery::Repointed,
             Ok(false) => {
+                UndoRecovery::Unchanged("the row changed since the race, so it was not repointed")
+            }
+            Err(error)
+                if error.is::<crate::session::SessionCommitApplied>() && !repointed.get() =>
+            {
                 UndoRecovery::Unchanged("the row changed since the race, so it was not repointed")
             }
             Err(error) if error.is::<crate::session::SessionCommitApplied>() => {
