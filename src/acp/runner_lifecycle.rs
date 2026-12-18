@@ -2254,13 +2254,21 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        let mut lines = BufReader::new(runner.stdout.take().unwrap()).lines();
-        let mut pid_of = |name: &str| -> u32 {
-            let line = lines.next().unwrap().unwrap();
-            line.strip_prefix(name).unwrap().trim().parse().unwrap()
-        };
-        let (agent, esc) = (pid_of("agent"), pid_of("esc"));
+        let stdout = runner.stdout.take().unwrap();
         let runner_pid = runner.id();
+        let mut guard = SetupGuard {
+            runner: Some(runner),
+            child: None,
+        };
+        let mut pids = std::collections::HashMap::new();
+        let mut lines = BufReader::new(stdout).lines();
+        while pids.len() < 2 {
+            let line = lines.next().unwrap().unwrap();
+            let (name, pid) = line.split_once(' ').unwrap();
+            pids.insert(name.to_string(), pid.parse::<u32>().unwrap());
+            guard.child = pids.get("esc").copied();
+        }
+        let (agent, esc) = (pids["agent"], pids["esc"]);
         wait_until("the child to leave the runner group", || {
             (unsafe { libc::getpgid(esc as i32) }) == esc as i32
         });
@@ -2284,9 +2292,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let survived = crate::process::process_executing(esc).unwrap();
-        unsafe { libc::kill(esc as i32, libc::SIGKILL) };
-        let _ = runner.kill();
-        let _ = runner.wait();
         assert!(!survived, "the setsid child survived the stop");
     }
 
