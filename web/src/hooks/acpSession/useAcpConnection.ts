@@ -110,6 +110,7 @@ export function useAcpConnection(
   // True while a dial is replaying, before its socket exists.
   const dialingRef = useRef(false);
   const hiddenAtRef = useRef(0);
+  const openedAtRef = useRef(0);
   const retryCountRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const connectRef = useRef<(() => void) | null>(null);
@@ -173,8 +174,9 @@ export function useAcpConnection(
       if (document.visibilityState !== "visible") return;
       const hiddenAt = hiddenAtRef.current;
       hiddenAtRef.current = 0;
-      // A socket the browser still reports OPEN or CONNECTING can be dead after a suspend.
-      if (hiddenLongEnough(hiddenAt)) redial();
+      // A socket the browser still reports OPEN or CONNECTING can be dead after a suspend. A socket
+      // that completed its handshake while hidden is fresh, but still gets the liveness check below.
+      if (hiddenLongEnough(hiddenAt) && openedAtRef.current <= hiddenAt) redial();
       else tryAutoReconnect();
     };
     const onVisibility = () => {
@@ -481,6 +483,7 @@ export function useAcpConnection(
       dialGenRef.current += 1;
       clearRecovery();
       dialingRef.current = true;
+      openedAtRef.current = 0;
       if (wsRef.current) {
         closeQuietly(wsRef.current);
         wsRef.current = null;
@@ -525,6 +528,7 @@ export function useAcpConnection(
         const markOpen = () => {
           clearTimeout(handshakeTimer);
           opened = true;
+          openedAtRef.current = Date.now();
           setStatus("open");
           setHasEverOpened(true);
           setReplayedWhileDown(false);

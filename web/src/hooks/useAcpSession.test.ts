@@ -207,6 +207,32 @@ describe("reconnect (#1130)", () => {
     expect(sockets.length).toBe(before + 1);
   });
 
+  it("keeps a socket that opened while hidden and checks its liveness on resume", async () => {
+    const { result } = render("sess-hidden-open");
+    await flushAsync();
+    const first = lastSocket();
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      first.drop();
+    });
+    await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
+    await flushAsync();
+    const replacement = lastSocket();
+    replacement.open();
+    await flushAsync();
+
+    act(() => {
+      vi.advanceTimersByTime(RESUME_HIDDEN_MIN_MS);
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await flushAsync();
+    expect(replacement.readyState).toBe(FakeWebSocket.OPEN);
+    expect(sockets).toHaveLength(2);
+    expect(result.current.status).toBe("open");
+  });
+
   it("keeps an OPEN socket through a short hide", async () => {
     await openSession("sess-resume-short");
     const first = lastSocket();
