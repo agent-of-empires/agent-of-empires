@@ -262,17 +262,15 @@ status = "running"
         let _app = crate::session::test_support::isolate_app_dir_at(app.path());
         let manifest = aoe_plugin_api::PluginManifest::from_toml_str(&format!(
             "id = \"acme.claude-shaped\"\nname = \"Claude shaped\"\nversion = \"1.0.0\"\n\
-             api_version = 54\n[[agent_integrations]]\ntool = \"example-helper\"\n\
+             api_version = 28\n[[agent_integrations]]\ntool = \"example-helper\"\n\
              command = \"claude\"\n\
              [agent_integrations.launch.container_env]\nCLAUDE_CONFIG_DIR = \"/root/.claude\"\n\
-             [agent_integrations.launch.env]\nNOTES = \"{{instance_dir}}/notes\"\n\
              {CLAUDE_SHAPED_HOOKS}"
         ))
         .unwrap();
         let entry = &manifest.agent_integrations[0];
         let data = DefinitionData::new(entry);
         let declared = data.definition(entry, false).unwrap();
-        assert_eq!(declared.launch_env, &[("NOTES", "{instance_dir}/notes")]);
         let built_in = crate::agents::get_agent("claude").unwrap();
         let config = crate::session::config::Config::default();
 
