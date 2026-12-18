@@ -29,7 +29,7 @@ for i in $(seq 1 100); do
   done
 done
 
-git ls-files 'drivers/*.c' | head -200 | while read -r f; do
+git ls-files 'drivers/*.c' | awk 'NR<=200' | while read -r f; do
   echo '// bench' >> "$f"
 done
 
