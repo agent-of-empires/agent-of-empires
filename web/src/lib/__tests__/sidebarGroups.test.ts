@@ -101,13 +101,18 @@ describe("buildSessionGroups", () => {
 
   it("splits a workspace whose sessions span groups, keeping its real id", () => {
     const [feature, fix] = build([
-      workspace("w1", [session({ id: "a", group_path: "feature" }), session({ id: "b", group_path: "fix" })]),
+      workspace("w1", [
+        session({ id: "a", group_path: "feature" }),
+        session({ id: "b", group_path: "fix", tool: "codex" }),
+      ]),
     ]);
     expect([feature!.id, fix!.id]).toEqual(["feature", "fix"]);
     expect([wsIds(feature!), wsIds(fix!)]).toEqual([["w1"], ["w1"]]);
     expect(feature!.workspaces[0]!.key).not.toBe(fix!.workspaces[0]!.key);
     expect(feature!.workspaces[0]!.workspace.sessions.map((s) => s.id)).toEqual(["a"]);
     expect(fix!.workspaces[0]!.workspace.sessions.map((s) => s.id)).toEqual(["b"]);
+    // The filter matches a row by its agents.
+    expect([feature!, fix!].map((g) => g.workspaces[0]!.workspace.agents)).toEqual([["claude"], ["codex"]]);
   });
 
   it("gives visible Sessions, those hidden alone and each hidden Group's a row of their own", () => {

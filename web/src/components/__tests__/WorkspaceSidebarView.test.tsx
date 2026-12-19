@@ -260,6 +260,20 @@ describe("the Hidden section", () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-hidden-toggle")));
   });
 
+  it("moves focus to the restored header when the only Group, folded, is unhidden", async () => {
+    const hidden = [ws("last", { group_path: "work", hidden: true, hidden_group: "work" })];
+    const { rerender } = render(sidebar(hidden, sidebarProps(hidden, { hiddenGroups: { default: ["work"] } })));
+    fireEvent.click(screen.getByTestId("sidebar-hidden-toggle"));
+    within(screen.getByTestId("sidebar-group-header")).getByRole("button", { expanded: true }).focus();
+    setGroupHidden(screen.getByTestId("sidebar-group-header"));
+
+    const back = [ws("last", { group_path: "work" })];
+    const folded = sidebarProps(back);
+    rerender(sidebar(back, { ...folded, groups: folded.groups.map((g) => ({ ...g, collapsed: true })) }));
+    const header = within(screen.getByTestId("sidebar-group-header")).getByRole("button", { expanded: false });
+    await waitFor(() => expect(document.activeElement).toBe(header));
+  });
+
   it("hides a Group only in the profiles where no other Group hides it yet", () => {
     renderSidebar(
       [

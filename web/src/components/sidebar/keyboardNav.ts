@@ -70,9 +70,9 @@ export function onSidebarArrowKey(e: KeyboardEvent<HTMLElement>): void {
 
 /**
  * Once `header` leaves the sidebar (its Group emptied, as after Archive all), move focus to the nearest
- * Group header still there: the next ones first, then the previous ones nearest first. With no header left
- * (a lone Ungrouped is headerless), focus goes to the first live session row, or without one to the Hidden
- * section's toggle. Nothing moves if focus left the header before then.
+ * Group header still there: the next ones first, then the previous ones nearest first, then one that came
+ * back (Unhide). With no header left (a lone Ungrouped is headerless), focus goes to the first live session
+ * row, or without one to the Hidden section's toggle. Nothing moves if focus left the header before then.
  */
 export function refocusNearbyWhenRemoved(header: HTMLElement, timeoutMs = 10_000): void {
   const sidebar = header.closest<HTMLElement>(SIDEBAR);
@@ -83,6 +83,8 @@ export function refocusNearbyWhenRemoved(header: HTMLElement, timeoutMs = 10_000
   const rows = document.getElementById(header.getAttribute("aria-controls") ?? "");
   // A parent can go with its last subgroup, so every candidate is kept and checked when it's time.
   const candidates = [...headers.slice(at + 1).filter((el) => !rows?.contains(el)), ...headers.slice(0, at).reverse()];
+  const firstLive = (selector: string) =>
+    navItems(sidebar).find((el) => el.closest(selector) && !el.closest(`${SUNK_SECTION}, ${HIDDEN_SECTION}`));
   let left = false;
   // Focus leaving while the header is still mounted (a click elsewhere, even on nothing) means the
   // user moved on. Chrome also fires focusout as a focused node is removed, before it's detached,
@@ -104,7 +106,8 @@ export function refocusNearbyWhenRemoved(header: HTMLElement, timeoutMs = 10_000
     if (left || (active && active !== document.body)) return;
     const target =
       candidates.find((el) => el.isConnected) ??
-      navItems(sidebar).find((el) => el.matches(SESSION_ROW) && !el.closest(`${SUNK_SECTION}, ${HIDDEN_SECTION}`)) ??
+      firstLive(GROUP_HEADER) ??
+      firstLive(SESSION_ROW) ??
       sidebar.querySelector<HTMLElement>(HIDDEN_TOGGLE);
     target?.focus();
   });

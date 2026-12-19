@@ -118,6 +118,7 @@ function sliceWorkspace(ws: Workspace, sessions: SessionResponse[], idleDecayWin
   const next: Workspace = {
     ...ws,
     sessions,
+    agents: [...new Set(sessions.map((s) => s.tool))],
     status: sessions.some((s) => isSessionActive(s, idleDecayWindowMs)) ? "active" : "idle",
   };
   const prev = groupSlices.get(sessions[0]!);

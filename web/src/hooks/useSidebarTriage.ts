@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import {
   reclaimSessionOwnership,
@@ -75,9 +75,15 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
     [setOverride],
   );
 
+  // Sessions with a Hide in flight and no pin action since.
+  const hiding = useRef(new Set<string>());
+
   const pin = useCallback(
     (ws: Workspace, pinned: boolean) =>
-      triage("pin_toggle", ws, { pinned }, { pinned: null }, (id) => setSessionPin(id, pinned)),
+      triage("pin_toggle", ws, { pinned }, { pinned: null }, (id) => {
+        hiding.current.delete(id);
+        return setSessionPin(id, pinned);
+      }),
     [triage],
   );
 
@@ -126,8 +132,16 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
         return;
       }
       const hidden = s.hidden_at == null;
+      if (hidden) hiding.current.add(s.id);
       void setSessionHidden(s.id, hidden).then((row) => {
+        const unpinned = hiding.current.delete(s.id);
         if (row == null) reportError(hidden ? "Failed to hide session" : "Failed to unhide session");
+        // Hide clears the pin on the Daemon, so no poll would confirm a pin still pending here.
+        else if (hidden && unpinned)
+          setOverlay(
+            (prev) =>
+              new Map([...prev].map(([k, o]) => [k, o.sessionId === s.id ? withOverride(o, { pinned: null }) : o])),
+          );
       });
     },
     [groupHiddenToggle],
