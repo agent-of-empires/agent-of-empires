@@ -697,7 +697,8 @@ The response is an object, not a bare array:
   "sidebar_view": { "group_by": "project", "sort": "custom" },
   "group_order": { "default": ["work", "work/api"] },
   "hidden_groups": { "default": ["old"] },
-  "trashed_count": 0
+  "trashed_count": 0,
+  "incomplete": false
 }
 ```
 
@@ -705,6 +706,9 @@ The response is an object, not a bare array:
 - `trashed_count`: the trashed rows in the whole snapshot, whatever `state`
   filtered out, so a client that lists without the trash can still show its
   size.
+- `incomplete`: `true` while the Daemon's last read of the stored Sessions
+  failed in part, so rows may be missing. Do not treat a missing Session as
+  deleted then.
 - `workspace_ordering`: the shared Custom order of workspaces, so a client can
   render them in place without a second request. Workspaces never moved come
   first, newest first, then the persisted order. Each row's `sort_index` is its

@@ -4435,6 +4435,42 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
     );
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn list_sessions_is_incomplete_while_a_stored_row_cannot_be_read() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let state = crate::server::test_support::build_test_app_state(vec![]);
+    let storage = Storage::new("main", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(Instance::new("readable", "/tmp/readable"));
+        Ok(())
+    })?;
+    let readable = std::fs::read(storage.sessions_path())?;
+    let mut damaged: Vec<serde_json::Value> = serde_json::from_slice(&readable)?;
+    damaged.push(serde_json::json!({"id": 5}));
+
+    for (stored, incomplete) in [(serde_json::to_vec(&damaged)?, true), (readable, false)] {
+        std::fs::write(storage.sessions_path(), stored)?;
+        let (loaded, metadata) = crate::server::reload::load_profiles_for_reload(&state.file_watch);
+        crate::server::reload::reload_state_instances_from_disk(
+            &state,
+            loaded,
+            vec![],
+            crate::server::state::StatusSource::DiskOnly,
+            0,
+            metadata,
+            Default::default(),
+        )
+        .await;
+        state.runtime.publish(&state).await?;
+        let view = list_sessions_envelope(&state, SessionFilter::default()).await?;
+        let envelope = serde_json::to_value(view)?;
+        assert_eq!(envelope["sessions"].as_array().map(Vec::len), Some(1));
+        assert_eq!(envelope["incomplete"], incomplete);
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn wait_until_left_starting_resolves_on_broadcast() {
     let mut inst = Instance::new("starting", "/tmp/wait-b");
@@ -7173,6 +7209,7 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
         let _ = crate::tmux::tmux_command()
             .args(["kill-session", "-t", &pane])
             .output();
+        crate::tmux::test_helpers::settle_server();
         assert_eq!(response.status(), want, "stored_row={stored_row}");
         if stored_row {
             assert!(storage.load().unwrap()[0].is_archived());

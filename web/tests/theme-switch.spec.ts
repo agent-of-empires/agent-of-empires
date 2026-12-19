@@ -96,7 +96,35 @@ test.describe("Theme bootstrap (#1189)", () => {
       .toBe("#282a36");
     const dataTheme = await page.evaluate(() => document.documentElement.dataset.theme);
     expect(dataTheme).toBe("dracula");
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", "#282a36");
 
     expect(violations).toEqual([]);
   });
+});
+
+test("on a phone the browser's bar matches the landing page, Settings and sign-in through a theme change", async ({
+  page,
+}) => {
+  const light = { ...dracula(), name: "latte", appearance: "light" as const };
+  light.web = { cssVars: { ...light.web.cssVars, "--color-surface-900": "#eff1f5", "--color-surface-950": "#dce0e8" } };
+  let current: ResolvedThemePayload = dracula();
+  let signedIn = true;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/theme/current", (r) => r.fulfill({ json: current }));
+  await page.route("**/api/login/status*", (r) => r.fulfill({ json: { required: true, authenticated: signedIn } }));
+  const bar = page.locator('meta[name="theme-color"]');
+
+  await page.goto("/");
+  await expect(bar).toHaveAttribute("content", "#161721");
+  current = light;
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("aoe:theme-picker-changed")));
+  await expect(bar).toHaveAttribute("content", "#dce0e8");
+
+  await page.goto("/settings");
+  await expect(bar).toHaveAttribute("content", "#eff1f5");
+
+  signedIn = false;
+  await page.goto("/");
+  await expect(page.locator('input[type="password"]')).toBeVisible();
+  await expect(bar).toHaveAttribute("content", "#eff1f5");
 });

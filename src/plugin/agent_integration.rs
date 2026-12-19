@@ -694,6 +694,19 @@ pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribu
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
 }
 
+/// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
+/// consent may list as copied. Mirrors `launch_declaration_applies`: a
+/// reserved-namespace launch declaration (manifest validation gives it API 21),
+/// not an ACP-only takeover.
+pub(crate) fn applies_sandbox_mounts(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+) -> bool {
+    claims_bundled(integration)
+        && takes_over(plugin_id, integration)
+        && crate::session::config::container_config::sandbox_mounts_apply(integration)
+}
+
 /// Digest of the bundled env every inheriting takeover in `integrations` keeps,
 /// so a grant is bound to it. `None` when no takeover inherits.
 pub(crate) fn inherited_env_policy(
@@ -1029,6 +1042,57 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             display_command(&trust.file),
             relocated,
             trust.sandbox
+        ));
+    }
+    let applied_mounts = if applies_sandbox_mounts(plugin_id, integration) {
+        &integration.sandbox_mounts[..]
+    } else {
+        &[]
+    };
+    for mount in applied_mounts {
+        let list = |label: &str, names: &[String]| {
+            (!names.is_empty()).then(|| {
+                format!(
+                    "{label}: {}",
+                    names
+                        .iter()
+                        .map(|name| display_command(name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+        };
+        let home: Vec<String> = mount
+            .home_seed_files
+            .iter()
+            .map(|file| file.name.clone())
+            .collect();
+        let refreshed: Vec<String> = mount
+            .copy_files
+            .iter()
+            .filter(|name| !mount.preserve_files.contains(name))
+            .cloned()
+            .collect();
+        let parts: Vec<String> = [
+            list("refreshed each launch", &refreshed),
+            list("seeded when absent", &mount.copy_dirs),
+            list("kept once present", &mount.preserve_files),
+            list("imports followed in", &mount.follow_imports_in),
+            list("home files", &home),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let detail = if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", parts.join("; "))
+        };
+        lines.push(format!(
+            "  sandbox mount: copies ~/{} into the sandbox at /root/{}{detail}; new stores are also seeded from the bundled {} defaults",
+            display_command(&mount.host_dir),
+            display_command(&mount.container_dir),
+            display_command(&integration.tool)
         ));
     }
     if let Some(acp) = &integration.acp {
@@ -4086,6 +4150,84 @@ api_version = 36
         let lines = consent_lines("acme.helper", &integration).join("\n");
         assert!(!lines.contains('\u{202e}') && !lines.contains('\u{1b}'));
         assert!(lines.contains("\\u{202e}") && lines.contains("\\u{1b}"));
+    }
+
+    /// The prompt lists only mounts a launch would apply: a takeover's rows
+    /// that pin to the bundled fallback's.
+    #[test]
+    fn consent_lines_disclose_the_sandbox_mounts_a_launch_applies() {
+        use aoe_plugin_api::agent_integration::{
+            AcpProxy, AgentHomeSeedFile, AgentLaunchDeclaration, AgentSandboxMount, HomeSeed,
+        };
+        let mount = |dir: &str| AgentSandboxMount {
+            host_dir: dir.into(),
+            container_dir: dir.into(),
+            config_dir_env_var: None,
+            copy_files: vec![
+                "settings.json".into(),
+                "a\u{1b}b".into(),
+                "CLAUDE.md".into(),
+            ],
+            copy_dirs: vec!["skills".into()],
+            preserve_files: vec!["settings.json".into()],
+            native_state: vec![],
+            host_process_markers: vec![],
+            follow_imports_in: vec!["CLAUDE.md".into()],
+            retains_native_resume: false,
+            home_seed_files: vec![AgentHomeSeedFile {
+                name: ".claude.json".into(),
+                seed: HomeSeed::ClaudeOnboarding,
+            }],
+        };
+        let integration = |tool: &str, dir: &str| AgentIntegrationContribution {
+            tool: tool.into(),
+            command: Some(format!("{tool}-next")),
+            launch: Some(AgentLaunchDeclaration::default()),
+            sandbox_mounts: vec![mount(dir)],
+            ..Default::default()
+        };
+        let shown = |id: &str, integration: &AgentIntegrationContribution| {
+            consent_lines(id, integration).join("\n")
+        };
+
+        let applied = shown("aoe.claude", &integration("claude", ".claude"));
+        assert!(
+            applied.contains(
+                "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: a\\u{1b}b, CLAUDE.md; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json); new stores are also seeded from the bundled claude defaults"
+            ),
+            "{applied}"
+        );
+        let acp_only = AgentIntegrationContribution {
+            launch: None,
+            command: None,
+            acp: Some(AcpDeclaration {
+                id: "claude".into(),
+                aliases: Vec::new(),
+                display_name: "claude".into(),
+                proxy: AcpProxy {
+                    command: "bin/proxy".into(),
+                    protocol_version: 1,
+                    primitive_schema_version: 3,
+                },
+                adapter: None,
+                adapter_args: Vec::new(),
+                env: Default::default(),
+                compat: None,
+                profile: Default::default(),
+                failure_policy: AcpFailurePolicy::Refuse,
+            }),
+            ..integration("claude", ".claude")
+        };
+        for (id, integration) in [
+            ("acme.claude", integration("claude", ".claude")),
+            ("acme.helper", integration("helper", ".helper")),
+            ("aoe.claude", integration("claude", ".elsewhere")),
+            ("aoe.omp", integration("omp", ".omp")),
+            ("aoe.claude", acp_only),
+        ] {
+            let lines = shown(id, &integration);
+            assert!(!lines.contains("sandbox mount"), "{id}: {lines}");
+        }
     }
 
     /// A launch applies `launch.env`, so the prompt has to show that map.

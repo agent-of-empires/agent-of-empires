@@ -1042,9 +1042,16 @@ export interface ActivityRow {
   originSession?: string;
   /** A `user_prompt` row whose send failed while the composer held newer text: shown, never delivered. */
   notSent?: true;
+  /** On a Not sent row: its text was restored to the composer, so the row is shown and stored only once a same-id server row lands (which clears this flag). */
+  restored?: true;
+  /** On a restored carrier: the strip message it raised, cleared when its server row lands. Memory only, never stored. */
+  restoredMessage?: string;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;
+  /** On a Not confirmed row: the receipt's message, raised once as the strip's error if the server row lands first.
+   *  Memory only, never stored. */
+  unconfirmedMessage?: string;
   /** On a Not sent or Not confirmed row: why, from the failed send (the Daemon's status and trimmed detail). */
   sendFailure?: string;
   /** On an optimistic `user_prompt` row: the last server row when it was sent, null for an empty transcript, unset if

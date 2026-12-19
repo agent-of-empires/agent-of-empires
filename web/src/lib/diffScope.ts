@@ -37,6 +37,11 @@ export function saveDiffScope(sessionId: string, scope: DiffScope): void {
   safeSetItem(KEY, JSON.stringify(all));
 }
 
+/** The Sessions with a stored diff scope. */
+export function storedDiffScopeSessionIds(): string[] {
+  return Object.keys(read());
+}
+
 export function sweepOrphanDiffScopes(live: ReadonlySet<string>): void {
   const all = read();
   const kept = Object.entries(all).filter(([id]) => live.has(id));

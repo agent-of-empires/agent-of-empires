@@ -296,6 +296,20 @@ export function hasDraftAttachments(sessionId: string): boolean {
   return readMarker(sessionId)?.saved === true;
 }
 
+/** The Sessions with a draft or draft attachments stored in this browser. */
+export function storedDraftSessionIds(): string[] {
+  const ids: string[] = [];
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const sid = sessionIdFromKey(window.localStorage.key(i) ?? "");
+      if (sid !== null) ids.push(sid);
+    }
+  } catch {
+    // Storage unavailable.
+  }
+  return ids;
+}
+
 // Remove drafts for sessions not in the active set (deleted in another tab or device).
 export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>): void {
   if (typeof window === "undefined") return;
@@ -324,7 +338,8 @@ export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>): void {
 async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string>): Promise<void> {
   try {
     for (const sid of await listAttachmentSessionIds()) {
-      if (!activeSessionIds.has(sid)) await chainAttachmentWrite(sid, () => deleteAttachments(sid));
+      // A marker means a Session first stored after the keep set was built; a gone one's went just before.
+      if (!activeSessionIds.has(sid) && !readMarker(sid)) await chainAttachmentWrite(sid, () => deleteAttachments(sid));
     }
   } catch {
     // IndexedDB unavailable; the sweep is best-effort.

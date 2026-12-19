@@ -759,6 +759,7 @@ fn tui_send_refuses_a_shelved_live_pane() {
             let _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &pane])
                 .output();
+            crate::tmux::test_helpers::settle_server();
             assert!(
                 env.view
                     .get_instance(&inst.id)

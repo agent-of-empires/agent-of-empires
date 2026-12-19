@@ -1749,6 +1749,19 @@ fn cli_serve_disabled_web_replay_preserves_owner_and_credentials() {
     h.run_cli_ok(&["plugin", "enable", "aoe.web"]);
     h.run_cli_ok(&["serve", "--rollback"]);
     assert_original_passphrase_login(&h, passphrase);
+
+    let (_, token) = loopback_serve_endpoint(&h).expect("serve endpoint");
+    let debug_log = app_dir_in(h.home_path()).join("debug.log");
+    let log = wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        let log = std::fs::read_to_string(&debug_log).unwrap_or_default();
+        if log.contains("passphrase login successful") {
+            Ok(log)
+        } else {
+            Err(format!("no login log line yet: {log}"))
+        }
+    });
+    assert!(!log.contains(passphrase), "the log leaks the passphrase");
+    assert!(!log.contains(&token), "the log leaks the serve token");
 }
 
 #[cfg(feature = "web")]

@@ -1775,26 +1775,7 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
         (String::new(), "stopped".to_string())
     } else {
         let raw = tmux_session.capture_pane(args.lines)?;
-        let rules_tool =
-            crate::tmux::status_rules::detection_tool(profile, &inst.tool, &inst.detect_as);
-        let status = if let Some((status, _)) =
-            inst.detect_pane_now(profile, &tmux_session, Some((&raw, args.lines)), None)
-        {
-            status.unwrap_or(inst.status)
-        } else {
-            let hook = crate::hooks::read_hook_status(&inst.id)
-                .map(|status| crate::tmux::detect::HookObservation {
-                    status,
-                    age: crate::hooks::read_hook_status_age(&inst.id),
-                })
-                .filter(|_| !crate::tmux::status_rules::has_rules(profile, &rules_tool));
-            match hook {
-                Some(hook) => hook.status,
-                None => tmux_session
-                    .detect_status(profile, &rules_tool)
-                    .unwrap_or_default(),
-            }
-        };
+        let status = captured_status(profile, inst, &tmux_session, &raw, args.lines);
         let content = if args.strip_ansi {
             crate::tmux::utils::strip_ansi(&raw)
         } else {
@@ -1818,6 +1799,37 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The status shown beside a capture. A dead pane is an error whatever its last frame reads as,
+/// as in the status poll.
+fn captured_status(
+    profile: &str,
+    inst: &Instance,
+    session: &crate::tmux::Session,
+    raw: &str,
+    lines: usize,
+) -> Status {
+    let status = if let Some((status, _)) =
+        inst.detect_pane_now(profile, session, Some((raw, lines)), None)
+    {
+        status.unwrap_or(inst.status)
+    } else {
+        let rules_tool =
+            crate::tmux::status_rules::detection_tool(profile, &inst.tool, &inst.detect_as);
+        let hook = crate::hooks::read_hook_status(&inst.id)
+            .filter(|_| !crate::tmux::status_rules::has_rules(profile, &rules_tool));
+        match hook {
+            Some(status) => status,
+            None => session
+                .detect_status(profile, &rules_tool)
+                .unwrap_or_default(),
+        }
+    };
+    match status {
+        Status::Idle | Status::Running | Status::Waiting if session.is_pane_dead() => Status::Error,
+        other => other,
+    }
 }
 
 fn rename_success_message(
@@ -3604,6 +3616,81 @@ mod import_tests {
             ("id-4", false),
         ] {
             assert_eq!(already_imported(&instances, id), claimed, "{id}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod dead_pane_tests {
+    use super::captured_status;
+    use crate::session::{Instance, Status};
+    use crate::tmux::test_helpers::{
+        only_pane_id, require_tmux, settle_server, wait_for_pane_dead, TmuxTestSession,
+    };
+
+    /// A dead pane is an error to the status poll and to `session capture`, whatever its last
+    /// frame shows; a live one keeps the status that frame gives it.
+    #[test]
+    #[serial_test::serial]
+    fn a_dead_pane_is_an_error_to_the_poll_and_to_a_capture() {
+        require_tmux!();
+        const VIEWER: &str = "Showing detailed transcript \u{b7} ctrl+o to toggle";
+        const DIALOG: &str =
+            "Do you want to proceed?\n  \u{276f} 1. Yes\n    2. No\n\n  Esc to cancel";
+        let home = crate::session::test_support::isolate_app_dir();
+        let frame = home.path().join("frame.txt");
+        // (agent, last frame, status before, dead, want); kiro has no manifest.
+        for (tool, screen, before, dead, want) in [
+            ("claude", VIEWER, Status::Running, true, Status::Error),
+            ("claude", VIEWER, Status::Running, false, Status::Running),
+            ("claude", DIALOG, Status::Idle, true, Status::Error),
+            ("claude", DIALOG, Status::Idle, false, Status::Waiting),
+            ("kiro", "Kiro", Status::Running, true, Status::Error),
+            ("kiro", "Kiro", Status::Running, false, Status::Idle),
+        ] {
+            let case = format!("{tool} dead={dead} {screen:?}");
+            // tmux scrolls the top line away when it reports the death.
+            std::fs::write(&frame, format!("\n\n{screen}")).unwrap();
+            let mut inst = Instance::new("dead pane", "/tmp/dead-pane");
+            inst.tool = tool.into();
+            inst.source_profile = "default".into();
+            inst.status = before;
+            let session = inst.tmux_session().unwrap();
+            settle_server();
+            let _guard = TmuxTestSession::from_name(session.name());
+            let script = format!("cat '{}'; exec cat", frame.display());
+            let mut args: Vec<String> = ["new-session", "-d", "-s", session.name()]
+                .into_iter()
+                .chain(["-x", "120", "-y", "40", &script])
+                .map(str::to_owned)
+                .collect();
+            crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
+            let tmux = |args: &[&str]| {
+                let done = crate::tmux::tmux_command().args(args).status().unwrap();
+                assert!(done.success(), "{case}: {args:?}");
+            };
+            tmux(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            let pane = only_pane_id(session.name());
+            let painted = screen.lines().last().unwrap().trim();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !session.capture_pane(50).unwrap().contains(painted) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{case}: never painted"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if dead {
+                tmux(&["set-option", "-p", "-t", &pane, "remain-on-exit", "on"]);
+                tmux(&["send-keys", "-t", &pane, "C-d"]);
+                wait_for_pane_dead(&pane);
+            }
+            crate::tmux::refresh_session_cache();
+
+            let raw = session.capture_pane(50).unwrap();
+            let captured = captured_status("default", &inst, &session, &raw, 50);
+            inst.update_status_with_metadata(None, Some(session.name()));
+            assert_eq!((inst.status, captured), (want, want), "{case}: {raw}");
         }
     }
 }

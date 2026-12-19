@@ -694,6 +694,7 @@ impl serde::Serialize for SessionsView {
             group_order: GroupOrder<'a>,
             hidden_groups: std::collections::BTreeMap<&'a str, Vec<&'a str>>,
             trashed_count: usize,
+            incomplete: bool,
         }
         let rows = &self.snapshot.value.contents.sessions;
         let contents = &self.snapshot.value.contents;
@@ -723,6 +724,7 @@ impl serde::Serialize for SessionsView {
             } else {
                 rows.iter().filter(|row| row.trashed_at.is_some()).count()
             },
+            incomplete: contents.health != crate::daemon::RuntimeHealth::Healthy,
         }
         .serialize(serializer)
     }
