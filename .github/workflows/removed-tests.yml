@@ -21,7 +21,8 @@ jobs:
     name: Removed tests
     if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Three reads with three tries of 60 s each, plus the comment.
+    timeout-minutes: 12
     permissions:
       contents: read
       pull-requests: write
