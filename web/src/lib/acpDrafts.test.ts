@@ -15,7 +15,7 @@ import {
   sweepOrphanDrafts,
 } from "./acpDrafts";
 import type { PromptAttachmentInput } from "./acpTypes";
-import { deleteAttachments, listAttachmentSessionIds, loadState } from "./attachmentStore";
+import { deleteAttachmentsUpTo, listAttachmentSessionIds, loadState } from "./attachmentStore";
 import { toastBus } from "./toastBus";
 
 // Lets a test hold a save in flight so queued-write ordering is exercised without sleeps.
@@ -79,7 +79,7 @@ function listen(filter: string[]) {
 beforeEach(async () => {
   window.localStorage.clear();
   __resetDraftPersistFailureNotifications();
-  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachments(id)));
+  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachmentsUpTo(id, [Infinity, ""])));
 });
 
 // Sorted ids that hold a draft in IndexedDB; a clear leaves a tombstone, which is not a draft.
@@ -119,10 +119,16 @@ describe("text drafts", () => {
 
 describe("sweepOrphanDrafts", () => {
   it("removes text and attachment drafts for inactive sessions only", async () => {
+    const t = Date.now();
     setDraft("s-keep", "alive");
     await setDraftAttachments("s-keep", [img("keep")]);
     setDraft("s-orphan", "gone");
     await setDraftAttachments("s-orphan", [img("gone")]);
+    // Another tab saves "s-late" after the sweep found no marker for it: its newer record must stay.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(t + 2000);
+    await setDraftAttachments("s-late", [img("late")]);
+    localStorage.removeItem("acp:draft-attachments-v2:s-late");
+    clock.mockReturnValue(t + 1000);
     localStorage.setItem("aoe:other", "untouched");
     sweepOrphanDrafts(new Set(["s-keep"]));
     expect(getDraft("s-keep")).toBe("alive");
@@ -130,7 +136,8 @@ describe("sweepOrphanDrafts", () => {
     expect(localStorage.getItem("acp:draft:s-orphan")).toBeNull();
     expect(localStorage.getItem("acp:draft-attachments-v2:s-orphan")).toBeNull();
     expect(localStorage.getItem("aoe:other")).toBe("untouched");
-    await vi.waitFor(async () => expect(await storedIds()).toEqual(["s-keep"]));
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(["s-keep", "s-late"]));
+    clock.mockRestore();
   });
 
   it("notifies once only when something was removed", () => {

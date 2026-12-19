@@ -159,11 +159,6 @@ export async function deleteAttachmentsUpTo(sessionId: string, upTo: Revision): 
   });
 }
 
-/** Removes the record outright, tombstone included. Only for sessions that no longer exist. */
-export async function deleteAttachments(sessionId: string): Promise<void> {
-  await run("readwrite", (s) => s.delete(sessionId));
-}
-
 export async function listAttachmentSessionIds(): Promise<string[]> {
   const keys = await run("readonly", (s) => s.getAllKeys());
   return keys.filter((k): k is string => typeof k === "string");

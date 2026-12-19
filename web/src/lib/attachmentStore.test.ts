@@ -5,7 +5,6 @@ import { describe, expect, it, vi } from "vitest";
 import {
   clearAttachments,
   compareRevisions,
-  deleteAttachments,
   deleteAttachmentsUpTo,
   loadAttachments,
   loadState,
@@ -29,7 +28,7 @@ describe("attachmentStore", () => {
     expect(await loadState("s-rev")).toEqual({ rev: [250, "a"], saved: false });
     await saveAttachments("s-rev", att("AFTER"), [300, "a"]);
     expect(await loadState("s-rev")).toEqual({ rev: [300, "a"], saved: true });
-    await deleteAttachments("s-rev");
+    await deleteAttachmentsUpTo("s-rev", [300, "a"]);
     expect(await loadAttachments("s-rev")).toBeUndefined();
   });
 
