@@ -125,8 +125,10 @@ impl<'a> DetectionPlan<'a> {
     ) -> Option<Self> {
         let mut plan = Self::for_manifest(profile, rules_tool, agent)?;
         if plan.detector.is_some() {
-            if let Some(owner) = declared_owner(instance, agent) {
-                plan.detector = super::detect::detector_preferring_declared(agent, Some(owner));
+            if let Some(declared) = declared_owner(instance, agent)
+                .and_then(|owner| super::detect::declared_detector_of(agent, owner))
+            {
+                plan.detector = Some(declared);
                 plan.owned = true;
             }
         }
@@ -214,11 +216,6 @@ impl<'a> DetectionPlan<'a> {
                 }
             },
         )
-    }
-
-    /// The mode line core reads, whichever detector decides the status.
-    pub fn mode_label<'c>(&self, clean: &'c str) -> Option<&'c str> {
-        self.mode_detector.mode_label(clean)
     }
 }
 

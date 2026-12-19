@@ -207,20 +207,15 @@ static MANIFESTS: LazyLock<HashMap<&'static str, Detector>> = LazyLock::new(|| {
 });
 
 /// A built-in manifest outranks a plugin's declared rules, unless the Session's launch owner
-/// says otherwise: see [`detector_preferring_declared`].
+/// says otherwise: see [`declared_detector_of`].
 pub(super) fn detector(agent: &str) -> Option<&'static Detector> {
     MANIFESTS.get(agent).or_else(|| declared::detector(agent))
 }
 
-/// As [`detector`], except that the rules `owner` declared for `agent` outrank the built-in
-/// manifest: `owner` is the plugin id a Session's launch owner names (ADR 0008).
-pub(super) fn detector_preferring_declared(
-    agent: &str,
-    owner: Option<&str>,
-) -> Option<&'static Detector> {
-    owner
-        .and_then(|plugin| declared::detector_of(agent, plugin))
-        .or_else(|| detector(agent))
+/// The rules `owner` declared for `agent`, which outrank the built-in manifest for a Session
+/// whose launch owner names that plugin id (ADR 0008).
+pub(super) fn declared_detector_of(agent: &str, owner: &str) -> Option<&'static Detector> {
+    declared::detector_of(agent, owner)
 }
 
 /// Replaces the pane rules plugins declared for their agents. An agent left out
