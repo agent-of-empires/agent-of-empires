@@ -896,12 +896,21 @@ impl ProfileCatalogueTransaction {
 
     pub(crate) fn create(&self, name: &str) -> Result<()> {
         validate_new_profile_name(name)?;
+        let profiles = self.root.join("profiles");
+        anyhow::ensure!(
+            !profiles.join(name).try_exists()?,
+            "Profile '{}' already exists",
+            name
+        );
         // Stored before the directory exists: it already resolves to this, so a failed write
         // leaves no Profile behind and a failed create changes nothing.
         if let Some(keep) = self.unset_default_to_keep()? {
-            update_config(|config| config.default_profile = keep)?;
+            update_config(|config| {
+                if config.default_profile.is_empty() {
+                    config.default_profile = keep;
+                }
+            })?;
         }
-        let profiles = self.root.join("profiles");
         fs::create_dir_all(&profiles)?;
         fs::create_dir(profiles.join(name))
             .with_context(|| format!("Cannot create profile '{name}'"))
@@ -1781,6 +1790,20 @@ mod tests {
         fs::create_dir(dir.join(config::CONFIG_LOCK_FILENAME)).unwrap();
         assert!(create_profile("aaa").is_err());
         assert!(!dir.join("profiles/aaa").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn create_of_a_taken_name_leaves_the_config_alone() {
+        let temp = isolate_app_dir();
+        let dir = app_dir(&temp);
+        purge_owners::initialize(&dir).unwrap();
+        fs::create_dir_all(dir.join("profiles/main")).unwrap();
+        assert!(create_profile("main").is_err());
+        assert_eq!(
+            load_config().unwrap().unwrap_or_default().default_profile,
+            ""
+        );
     }
 
     #[test]
