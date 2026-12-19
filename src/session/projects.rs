@@ -89,6 +89,19 @@ pub struct Project {
     pub scope: ProjectScope,
 }
 
+impl From<Project> for aoe_daemon_client::ProjectResponse {
+    fn from(project: Project) -> Self {
+        Self {
+            name: project.name,
+            path: canonical_key(project.path),
+            scope: project.scope,
+            default_base_branch: project.default_base_branch,
+            pinned: project.pinned,
+            overrides: project.overrides,
+        }
+    }
+}
+
 fn default_scope() -> ProjectScope {
     ProjectScope::Global
 }
