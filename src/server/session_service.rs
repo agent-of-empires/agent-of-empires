@@ -1569,7 +1569,8 @@ impl SessionService {
                     let unattended = crate::plugin::registry().get(&plugin_id).is_some_and(|p| {
                         p.active()
                             && p.manifest.capabilities.iter().any(|c| {
-                                c.as_str() == crate::plugin::session_api::CAP_SESSION_UNATTENDED
+                                c.as_str()
+                                    == crate::server::plugin_session_api::CAP_SESSION_UNATTENDED
                             })
                     });
                     crate::plugin::automation_policy::plugin_turn_mode(
