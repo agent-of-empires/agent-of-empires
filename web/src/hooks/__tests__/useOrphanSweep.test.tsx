@@ -110,6 +110,31 @@ describe("useOrphanSweep", () => {
   });
 
   it.each([
+    ["fails", { error: true, incomplete: false }],
+    ["is incomplete", { error: false, incomplete: true }],
+  ])("skips the sweep when the newest list %s by the time the inventory arrives", async (_, newest) => {
+    const inventory = Promise.withResolvers<SessionsEnvelope | null>();
+    vi.mocked(fetchAllSessions).mockReturnValue(inventory.promise);
+    const { rerender } = renderHook(({ error, incomplete }) => useOrphanSweep(rows("a"), true, error, incomplete, 1), {
+      initialProps: { error: false, incomplete: false },
+    });
+    expect(fetchAllSessions).toHaveBeenCalledTimes(1);
+    // A session created after the inventory was read is in neither list.
+    rerender(newest);
+    await act(async () => inventory.resolve(snapshot("a", "t")));
+    for (const sweep of [
+      sweepOrphanDrafts,
+      sweepOrphanComments,
+      sweepOrphanPaneLayouts,
+      sweepOrphanDiffScopes,
+      sweepOrphanComposeDrafts,
+      sweepOrphanAcpState,
+    ]) {
+      expect(sweep).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
     ["cannot be read", null],
     ["is incomplete", { ...snapshot("a"), incomplete: true }],
   ])("skips the sweep when the inventory %s, and sweeps only once", async (_, inventory) => {

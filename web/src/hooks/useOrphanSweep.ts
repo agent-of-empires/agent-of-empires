@@ -18,6 +18,7 @@ import type { SessionResponse } from "../lib/types";
  * restore and miss the session in both. A failed read skips the sweep. The locally known ids are added after
  * that read, so a session created meanwhile is not swept. A failed first session list settles as loaded with no
  * sessions, so `error` holds the sweep back. So does `incomplete`: the list may omit sessions the Daemon couldn't read.
+ * Either one arising during that read skips the sweep, since a session newer than the read may be in neither.
  */
 export function useOrphanSweep(
   sessions: SessionResponse[],
@@ -27,10 +28,10 @@ export function useOrphanSweep(
   trashedCount: number,
 ) {
   const swept = useRef(false);
-  const latest = useRef(sessions);
+  const latest = useRef({ sessions, good: !error && !incomplete });
   useEffect(() => {
-    latest.current = sessions;
-  }, [sessions]);
+    latest.current = { sessions, good: !error && !incomplete };
+  }, [sessions, error, incomplete]);
   useEffect(() => {
     /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- one-shot when the first list settles */
     if (swept.current || !sessionsLoaded || error || incomplete) return;
@@ -43,7 +44,8 @@ export function useOrphanSweep(
         if (!all || all.incomplete) return;
         inventory.push(...all.sessions.map((s) => s.id));
       }
-      const ids = new Set([...latest.current.map((s) => s.id), ...inventory]);
+      if (!latest.current.good) return;
+      const ids = new Set([...latest.current.sessions.map((s) => s.id), ...inventory]);
       sweepOrphanDrafts(ids);
       sweepOrphanComments(ids);
       sweepOrphanPaneLayouts(ids);
