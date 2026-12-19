@@ -60,16 +60,9 @@ export type Action =
   | { kind: "prompt_send_rejected"; id: string }
   | { kind: "settle_inflight_prompt"; id: string }
   | { kind: "rollback_optimistic_prompt"; id: string }
-  /** The text of a refused send went back to the composer: its row stays as a Not sent carrier, hidden until a same-id server row lands. */
-  | {
-      kind: "unsent_prompt_restored";
-      id: string;
-      text: string;
-      attachments?: AcpAttachment[];
-      reason?: string;
-      /** Raised as the strip's error while the carrier is hidden; goes when its server row lands. */
-      message?: string;
-    }
+  /** The text of a refused send went back to the composer, so its row goes. `message` is the strip's error until the
+   *  Daemon labels the prompt's server row, if it stored one. */
+  | { kind: "unsent_prompt_restored"; id: string; message?: string }
   /** Carries the send and why it failed, so a row its view's cache lost meanwhile comes back labelled.
    *  `message` is raised as the strip's error when no label is left to say why (the server row landed). */
   | {
@@ -177,14 +170,30 @@ function settleInflightPrompt(state: AcpState, id: string): AcpState {
 // A dropped Not confirmed row's receipt message, unless a queue row explains the outcome.
 function receiptError(state: AcpState, o: ActivityRow): AcpState["interactionError"] {
   return o.unconfirmedMessage && !state.queuedPrompts.some((q) => q.id === o.id)
-    ? { message: o.unconfirmedMessage, target: undefined }
+    ? { message: o.unconfirmedMessage, promptId: o.id }
     : state.interactionError;
 }
 
+const isLabelled = (r: ActivityRow) => r.notSent === true || r.outcomeUnknown === true;
+
+/** Drops a strip error its prompt's server row now says as a label, and a dismissal whose row a retry replaced. */
+function settleLabels(state: AcpState): AcpState {
+  const { interactionError, dismissedLabelIds, activity } = state;
+  const id = interactionError?.promptId;
+  let next = state;
+  if (id && activity.some((r) => isLabelled(r) && (r.id === id || r.mergedPromptIds?.includes(id))))
+    next = { ...next, interactionError: null };
+  if (dismissedLabelIds.some((d) => activity.some((r) => r.id === d && !isLabelled(r))))
+    next = {
+      ...next,
+      dismissedLabelIds: dismissedLabelIds.filter((d) => !activity.some((r) => r.id === d && !isLabelled(r))),
+    };
+  return next;
+}
+
 /**
- * Drop overlay rows whose same-id server row has landed in `activity`. A Not sent row stays, since the render labels
- * that row; a hidden restored carrier becomes an ordinary stored one. A dropped Not confirmed row that carries a
- * receipt message raises it, unless a queue row explains the outcome.
+ * Drop overlay rows whose same-id server row has landed in `activity`: the Daemon labels that row itself. A dropped Not
+ * confirmed row that carries a receipt message raises it, unless a queue row explains the outcome.
  */
 function pruneOptimisticRows(state: AcpState): AcpState {
   if (state.optimisticRows.length === 0) return state;
@@ -194,14 +203,7 @@ function pruneOptimisticRows(state: AcpState): AcpState {
   const kept: ActivityRow[] = [];
   for (const o of state.optimisticRows) {
     if (!serverIds.has(o.id)) kept.push(o);
-    else if (o.notSent) {
-      if (o.restored) {
-        const { restored: _restored, restoredMessage, ...stored } = o;
-        kept.push(stored);
-        changed = true;
-        if (restoredMessage && interactionError?.message === restoredMessage) interactionError = null;
-      } else kept.push(o);
-    } else {
+    else {
       changed = true;
       interactionError = receiptError(state, o);
     }
@@ -220,7 +222,7 @@ function settleServerPrompts(state: AcpState, rows: readonly ActivityRow[]): Acp
 }
 
 function withServerRows(state: AcpState, activity: ActivityRow[]): AcpState {
-  return settleServerPrompts(pruneOptimisticRows({ ...state, activity }), activity);
+  return settleLabels(settleServerPrompts(pruneOptimisticRows({ ...state, activity }), activity));
 }
 
 function mapQueued(state: AcpState, id: string, update: (q: QueuedPrompt) => QueuedPrompt): AcpState {
@@ -329,7 +331,11 @@ export function reducer(state: AcpState, action: Action): AcpState {
     }
     case "reset":
       // A new history: a Not sent or Not confirmed row may be the only copy of its prompt, so it stays.
-      return { ...emptyAcpState(), optimisticRows: state.optimisticRows.filter((r) => r.notSent || r.unconfirmed) };
+      return {
+        ...emptyAcpState(),
+        optimisticRows: state.optimisticRows.filter((r) => r.notSent || r.unconfirmed),
+        dismissedLabelIds: state.dismissedLabelIds,
+      };
     case "drop_rows":
       return { ...state, activity: [], oldestSeq: 0 };
     case "transcript_snapshot":
@@ -471,6 +477,9 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return {
         ...state,
         optimisticRows: state.optimisticRows.filter((r) => r.id !== action.id || (!r.notSent && !r.unconfirmed)),
+        dismissedLabelIds: state.activity.some((r) => r.id === action.id && isLabelled(r))
+          ? state.dismissedLabelIds.concat(action.id)
+          : state.dismissedLabelIds,
       };
     case "mark_prompt_not_sent":
     case "mark_prompt_unconfirmed": {
@@ -487,31 +496,20 @@ export function reducer(state: AcpState, action: Action): AcpState {
         optimisticRows = optimisticRows.map((r) =>
           r.id === action.id ? { ...r, ...mark, ...(action.reason ? { sendFailure: action.reason } : {}) } : r,
         );
-      // Gone from the view's cache meanwhile. A landed server row needs no unconfirmed row; a refused one keeps its Not
-      // sent row, which labels the server row.
+      // Gone from the view's cache meanwhile. A landed server row needs none: the Daemon labels it.
       else if (
-        action.kind === "mark_prompt_not_sent" ||
         !state.activity.some(
           (r) => r.kind === "user_prompt" && (r.id === action.id || r.mergedPromptIds?.includes(action.id)),
         )
       )
         optimisticRows = optimisticRows.concat(labelledPrompt(state, action, mark));
-      else if (action.message) interactionError = { message: action.message, target: undefined };
-      return settleInflightPrompt({ ...state, optimisticRows, interactionError }, action.id);
+      else if (action.message) interactionError = { message: action.message, promptId: action.id };
+      return settleLabels(settleInflightPrompt({ ...state, optimisticRows, interactionError }, action.id));
     }
     case "unsent_prompt_restored": {
-      const marked = reducer(state, { ...action, kind: "mark_prompt_not_sent" });
-      if (state.activity.some((r) => r.kind === "user_prompt" && r.id === action.id)) return marked;
-      // ponytail: a carrier for a prompt with no server row yet lives in memory only (not stored) until its server row lands.
-      return {
-        ...marked,
-        interactionError: action.message ? { message: action.message, target: undefined } : marked.interactionError,
-        optimisticRows: marked.optimisticRows.map((r) => {
-          if (r.id !== action.id) return r;
-          const { attachments: _kept, ...carrier } = r;
-          return { ...carrier, restored: true, ...(action.message ? { restoredMessage: action.message } : {}) };
-        }),
-      };
+      const next = rollbackOptimisticPrompt(state, action.id);
+      if (!action.message) return next;
+      return settleLabels({ ...next, interactionError: { message: action.message, promptId: action.id } });
     }
     case "enqueue_prompt": {
       const alreadyQueued = state.queuedPrompts.some((q) => q.id === action.id);

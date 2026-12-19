@@ -13,6 +13,7 @@ import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
 import {
   type GroupReasoning,
+  OUTCOME_UNKNOWN,
   SUBAGENT_TASK_NAME,
   TODO_GROUP_NAME,
   TOOL_GROUP_NAME,
@@ -31,21 +32,36 @@ import { ToolCard } from "./ToolCards";
 // True while the parts render inside one shared bubble, so text drops its own.
 const SharedBubbleContext = createContext(false);
 
-/** Says politely when a message is marked Not sent or Not confirmed; rows already marked when it mounts (after a reload)
- *  are not news. The transcript stays outside it. */
-export function SendResultStatus({ rows }: { rows: readonly ActivityRow[] }) {
-  const [seen, setSeen] = useState(() => ({ rows, labels: labelsOf(rows) }));
+const NO_ROWS: readonly ActivityRow[] = [];
+
+const LABEL_NEWS = {
+  notSent: "Your message was not sent.",
+  unconfirmed: "Your message may not have been sent.",
+  outcomeUnknown: "The outcome of your message is unknown.",
+};
+
+/** Says politely when a message is marked; rows already marked when it mounts (after a reload) or when older history
+ *  loads are not news. The transcript stays outside it. */
+export function SendResultStatus({
+  rows,
+  serverRows = NO_ROWS,
+}: {
+  rows: readonly ActivityRow[];
+  serverRows?: readonly ActivityRow[];
+}) {
+  const [seen, setSeen] = useState(() => ({ rows, serverRows, labels: labelsOf(rows, serverRows) }));
   const [notice, setNotice] = useState({ text: "", count: 0 });
-  if (seen.rows !== rows) {
-    const labels = labelsOf(rows);
+  if (seen.rows !== rows || seen.serverRows !== serverRows) {
+    const labels = labelsOf(rows, serverRows);
     let next: string | null = null;
     for (const [id, label] of labels) {
-      if (seen.labels.get(id) === label) continue;
-      const reason = rows.find((r) => r.id === id)?.sendFailure;
-      next = label === "notSent" ? "Your message was not sent." : "Your message may not have been sent.";
+      const row = rows.find((r) => r.id === id);
+      if (label === null || seen.labels.get(id) === label || (!row && !seen.labels.has(id))) continue;
+      const reason = (row ?? serverRows.find((r) => r.id === id))?.sendFailure;
+      next = LABEL_NEWS[label];
       if (reason) next = `${next} ${reason}`;
     }
-    setSeen({ rows, labels });
+    setSeen({ rows, serverRows, labels });
     if (next !== null) setNotice({ text: next, count: notice.count + 1 });
   }
   // A new node per notice, so a repeated one is announced again; the region itself stays mounted.
@@ -56,11 +72,14 @@ export function SendResultStatus({ rows }: { rows: readonly ActivityRow[] }) {
   );
 }
 
-function labelsOf(rows: readonly ActivityRow[]): Map<string, string> {
+/** Each prompt's label, null for none. */
+function labelsOf(...lists: (readonly ActivityRow[])[]): Map<string, keyof typeof LABEL_NEWS | null> {
+  const prompts = lists.flat().filter((r) => r.kind === "user_prompt");
   return new Map(
-    rows.flatMap((r): [string, string][] =>
-      r.restored ? [] : r.notSent ? [[r.id, "notSent"]] : r.unconfirmed ? [[r.id, "unconfirmed"]] : [],
-    ),
+    prompts.map((r) => [
+      r.id,
+      r.notSent ? "notSent" : r.unconfirmed ? "unconfirmed" : r.outcomeUnknown ? "outcomeUnknown" : null,
+    ]),
   );
 }
 
@@ -78,6 +97,10 @@ export function UserMessage() {
   const unconfirmed = useAuiState(
     (s) => (s.message.metadata?.custom as { unconfirmed?: unknown } | undefined)?.unconfirmed,
   );
+  const outcomeUnknown = useAuiState(
+    (s) => (s.message.metadata?.custom as { outcomeUnknown?: unknown } | undefined)?.outcomeUnknown,
+  );
+  const labelled = notSent === true || unconfirmed === true || outcomeUnknown === true;
   const attachmentsNotKept = useAuiState(
     (s) => (s.message.metadata?.custom as { attachmentsNotKept?: unknown } | undefined)?.attachmentsNotKept,
   );
@@ -103,7 +126,7 @@ export function UserMessage() {
   return (
     <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
       <MessageTime />
-      {(notSent === true || unconfirmed === true) && (
+      {labelled && (
         // Reversed so the label stays flush right with Dismiss before it, and is read first. A label too wide to share
         // its line wraps Dismiss under it, still at the right.
         <div className="flex max-w-full flex-row-reverse flex-wrap items-baseline gap-x-2 gap-y-1 text-meta">
@@ -112,15 +135,24 @@ export function UserMessage() {
               Not sent
             </div>
           ) : (
-            <div data-testid="user-message-unconfirmed" className="min-w-0 text-status-warning-text text-right">
-              {UNCONFIRMED_SEND}
+            <div
+              data-testid={unconfirmed === true ? "user-message-unconfirmed" : "user-message-outcome-unknown"}
+              className="min-w-0 text-status-warning-text text-right"
+            >
+              {unconfirmed === true ? UNCONFIRMED_SEND : OUTCOME_UNKNOWN}
             </div>
           )}
           {dismissLabelled && (
             <button
               type="button"
               onClick={() => dismissLabelled(messageId)}
-              aria-label={notSent === true ? "Dismiss this unsent message" : "Dismiss this unconfirmed message"}
+              aria-label={
+                notSent === true
+                  ? "Dismiss this unsent message"
+                  : unconfirmed === true
+                    ? "Dismiss this unconfirmed message"
+                    : "Dismiss this unknown outcome"
+              }
               className={LABEL_DISMISS}
             >
               Dismiss
@@ -128,7 +160,7 @@ export function UserMessage() {
           )}
         </div>
       )}
-      {(notSent === true || unconfirmed === true) && typeof sendFailure === "string" && (
+      {labelled && typeof sendFailure === "string" && (
         <div
           data-testid="user-message-send-failure"
           title={sendFailure}

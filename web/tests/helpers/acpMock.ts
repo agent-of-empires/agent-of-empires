@@ -162,6 +162,12 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       const frame = JSON.stringify({ session_id: sessionId, seq: at, event });
       frameLog.push(frame);
       ws?.send(frame);
+      const failed = (event as { PromptHandoffFailed?: { row_id: string; failure: unknown } }).PromptHandoffFailed;
+      const prompt = failed && rowLog.find((r) => r.row.id === failed.row_id)?.row;
+      if (prompt) {
+        prompt.handoff_failure = failed.failure;
+        ws?.send(JSON.stringify({ kind: "transcript_delta", delta: { Patch: { id: prompt.id, row: prompt } } }));
+      }
       const row = foldEventToRow(event, at, nextGroup, openMessageGroup);
       if (row) {
         rowLog.push({ seq: at, row });

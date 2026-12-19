@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use clap::ValueEnum;
 
+use crate::acp::state::PromptHandoffOutcome;
 use crate::acp::transcript::{RetainedTranscript, TranscriptRow, TranscriptRowKind};
 
 /// Who produced a transcript entry.
@@ -145,6 +146,12 @@ fn user_text(row: &TranscriptRow) -> String {
         let label = attachment.name.as_deref().unwrap_or(&attachment.mime_type);
         text.push_str(&format!("[attachment: {label}]"));
     }
+    if let Some(failure) = &row.handoff_failure {
+        text.push_str(match failure.outcome {
+            PromptHandoffOutcome::Refused => " (not sent)",
+            PromptHandoffOutcome::Unknown => " (outcome unknown)",
+        });
+    }
     text
 }
 
@@ -272,6 +279,14 @@ mod tests {
             tool("t2", "Read", "{}"),
             done("t2", true),
             chunk("tail", Some("m3")),
+            prompt("again"),
+            Event::PromptHandoffFailed {
+                row_id: "user-seq-10".into(),
+                failure: crate::acp::state::PromptHandoffFailure {
+                    outcome: PromptHandoffOutcome::Refused,
+                    reason: "worker gone".into(),
+                },
+            },
         ]);
         assert_eq!(
             got,
@@ -282,6 +297,7 @@ mod tests {
                 e(Role::Tool, "Bash {\"command\":\"ls\"}"),
                 e(Role::Tool, "Read {} (failed)"),
                 e(Role::Agent, "tail"),
+                e(Role::User, "again (not sent)"),
             ]
         );
     }

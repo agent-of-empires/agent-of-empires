@@ -86,6 +86,7 @@ describe("UserMessage send labels", () => {
   it.each([
     ["notSent", "Dismiss this unsent message"],
     ["unconfirmed", "Dismiss this unconfirmed message"],
+    ["outcomeUnknown", "Dismiss this unknown outcome"],
   ] as const)("offers Dismiss on a %s message, for that message", (label, name) => {
     const dismiss = vi.fn();
     const rows: ActivityRow[] = [
@@ -105,6 +106,7 @@ describe("UserMessage send labels", () => {
   it.each([
     ["notSent", "Refused (400): <b>prompt too long</b>"],
     ["unconfirmed", "Error 500: boom"],
+    ["outcomeUnknown", "conversation reset outcome is unknown: reply lost"],
   ] as const)("says why under a %s label, as plain text", (label, why) => {
     const rows: ActivityRow[] = [
       { id: "p1", kind: "user_prompt", text: "Bump", at: "2026-10-06T00:00:00Z", [label]: true, sendFailure: why },
@@ -112,7 +114,13 @@ describe("UserMessage send labels", () => {
     render(<Harness messages={activityToThreadMessages(rows, false)} />);
     const reason = screen.getByTestId("user-message-send-failure");
     expect([reason.textContent, reason.children.length, reason.title]).toEqual([why, 0, why]);
-    const labelLine = screen.getByTestId(label === "notSent" ? "user-message-not-sent" : "user-message-unconfirmed");
+    const labelLine = screen.getByTestId(
+      {
+        notSent: "user-message-not-sent",
+        unconfirmed: "user-message-unconfirmed",
+        outcomeUnknown: "user-message-outcome-unknown",
+      }[label],
+    );
     expect(labelLine.compareDocumentPosition(reason) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
@@ -145,6 +153,15 @@ describe("SendResultStatus", () => {
     const view = render(<SendResultStatus rows={[sent("a")]} />);
     view.rerender(<SendResultStatus rows={[{ ...sent("a", "notSent"), sendFailure: "Refused (400): too long" }]} />);
     expect(screen.getByRole("status").textContent).toBe("Your message was not sent. Refused (400): too long");
+  });
+
+  it("announces a label the Daemon puts on a message already shown, not one in history that loads", () => {
+    const unknown: ActivityRow = { ...sent("a"), outcomeUnknown: true, sendFailure: "reply lost" };
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), sent("a")]} />);
+    expect(screen.getByRole("status").textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), unknown]} />);
+    expect(screen.getByRole("status").textContent).toBe("The outcome of your message is unknown. reply lost");
   });
 
   it("announces a second failure with the same label as a new message", () => {

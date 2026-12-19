@@ -1092,7 +1092,7 @@ describe("sendPrompt outcomes", () => {
     unmount();
   });
 
-  it("hides a restored unsent prompt's row, or keeps it labelled Not sent", async () => {
+  it("drops a restored unsent prompt's row, or keeps it labelled Not sent", async () => {
     calls = installAcpFakes(({ url }) =>
       url.includes("/acp/prompt") ? new Response("no", { status: 400 }) : undefined,
     );
@@ -1105,8 +1105,8 @@ describe("sendPrompt outcomes", () => {
       return outcome?.kind === "unsent" ? outcome.rowId! : "";
     };
     const dropped = await unsentRow("one");
-    act(() => result.current.restoreUnsentPrompt(dropped, "one"));
-    expect(result.current.state.optimisticRows.find((r) => r.id === dropped)).toMatchObject({ restored: true });
+    act(() => result.current.restoreUnsentPrompt(dropped));
+    expect(result.current.state.optimisticRows.some((r) => r.id === dropped)).toBe(false);
     const labelled = await unsentRow("two");
     act(() => result.current.markPromptNotSent(labelled, "two"));
     expect(result.current.state.optimisticRows.find((r) => r.id === labelled)).toMatchObject({
@@ -3380,12 +3380,12 @@ describe("retryRejectedPrompt (#5662)", () => {
     });
   });
 
-  it("says why in the strip and hides its row when the Daemon refuses the Retry", async () => {
+  it("says why in the strip and drops its row when the Daemon refuses the Retry", async () => {
     const png = () => blobResponse(new Uint8Array([112, 110, 103]));
     const result = await rejectedThenRetry("look at this", png, () => new Response("too long", { status: 400 }));
     expect(posts("/acp/prompt")).toHaveLength(1);
     expect(result.current.state.interactionError?.message).toBe("Could not send prompt (400). too long");
-    expect(result.current.state.optimisticRows).toMatchObject([{ notSent: true, restored: true }]);
+    expect(result.current.state.optimisticRows).toEqual([]);
     expect(result.current.state.rejectedPrompts).toHaveLength(1);
   });
 

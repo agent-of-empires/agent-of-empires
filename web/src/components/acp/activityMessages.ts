@@ -19,6 +19,8 @@ export const TODO_GROUP_NAME = "_aoe_todo_group";
 
 /** The label on a user row whose send got no answer: the Daemon may still run it, and a resend would be a new prompt. */
 export const UNCONFIRMED_SEND = "Not confirmed: it may still run. Check before sending it again.";
+/** On a stored prompt the Daemon handed over without learning what came of it. */
+export const OUTCOME_UNKNOWN = "Outcome unknown: the agent may have acted on it.";
 
 /** Fewer than three items (calls plus thoughts) in a row stay inline; three or more fold, given two calls. */
 const TOOL_GROUP_MIN_RUN = 3;
@@ -133,13 +135,14 @@ export function activityToThreadMessages(
       ];
       pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
         metadata:
-          row.originPlugin || row.originSession || row.notSent || row.unconfirmed
+          row.originPlugin || row.originSession || row.notSent || row.unconfirmed || row.outcomeUnknown
             ? {
                 custom: {
                   originPlugin: row.originPlugin,
                   originSession: row.originSession,
                   notSent: row.notSent,
                   unconfirmed: row.unconfirmed,
+                  outcomeUnknown: row.outcomeUnknown,
                   attachmentsNotKept: row.attachmentsNotKept,
                   sendFailure: row.sendFailure,
                 },

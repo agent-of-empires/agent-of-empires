@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use super::elicitations::{ElicitationAnswer, ElicitationKind};
 use super::state::{
-    notice_id, rate_limit_from_agent_text, DiffComment, DiffPreview, Event, ToolCall,
-    ToolOutputBlock, ARGS_CUT_MARKER,
+    notice_id, rate_limit_from_agent_text, DiffComment, DiffPreview, Event, PromptHandoffFailure,
+    ToolCall, ToolOutputBlock, ARGS_CUT_MARKER,
 };
 use crate::daemon::PromptAttachmentRef;
 
@@ -47,6 +47,9 @@ pub struct TranscriptRow {
     /// only sees this row (snapshot or replay) still settles their optimistic rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged_prompt_ids: Vec<String>,
+    /// Set on a `user_prompt` row the Daemon could not confirm handing to the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_failure: Option<PromptHandoffFailure>,
     /// Structured payload on a `user_diff_comments` row; `text` holds the markdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_comments: Option<DiffCommentsPayload>,
@@ -710,10 +713,7 @@ impl TranscriptModel {
                 if *synthesized {
                     Vec::new()
                 } else {
-                    let id = match prompt_id {
-                        Some(pid) if !pid.is_empty() => pid.clone(),
-                        _ => format!("user-seq-{seq}"),
-                    };
+                    let id = prompt_row_id(prompt_id.as_deref(), seq);
                     let mut row = self.grouped_row(id, TranscriptRowKind::UserPrompt, text.clone());
                     self.stamp(&mut row);
                     row.attachments = attachments.clone();
@@ -729,6 +729,15 @@ impl TranscriptModel {
                         }
                         None => vec![self.append(row)],
                     }
+                }
+            }
+            Event::PromptHandoffFailed { row_id, failure } => {
+                match self.rows.iter_mut().find(|r| r.id == *row_id) {
+                    Some(row) => {
+                        row.handoff_failure = Some(failure.clone());
+                        vec![patch(row)]
+                    }
+                    None => Vec::new(),
                 }
             }
             Event::UserDiffCommentsPrompt {
@@ -1363,6 +1372,7 @@ impl TranscriptRow {
             origin_plugin: None,
             origin_session: None,
             merged_prompt_ids: Vec::new(),
+            handoff_failure: None,
             diff_comments: None,
             elicitation_answers: Vec::new(),
             async_subagent: false,
@@ -1370,6 +1380,14 @@ impl TranscriptRow {
             unprompted_turn: None,
             imported: false,
         }
+    }
+}
+
+/// The row id of the prompt stored at `seq`.
+pub(crate) fn prompt_row_id(prompt_id: Option<&str>, seq: u64) -> String {
+    match prompt_id {
+        Some(id) if !id.is_empty() => id.to_owned(),
+        _ => format!("user-seq-{seq}"),
     }
 }
 
@@ -2524,6 +2542,24 @@ mod tests {
         let deltas = m.apply_event(9, &retry);
         assert!(matches!(deltas.as_slice(), [TranscriptDelta::Patch { id, .. }] if id == "q1"));
         assert_eq!(m.rows().len(), 1);
+
+        // A failed handoff labels its own prompt until a retry replaces the row.
+        let failed = |row_id: &str| Event::PromptHandoffFailed {
+            row_id: row_id.into(),
+            failure: PromptHandoffFailure {
+                outcome: crate::acp::state::PromptHandoffOutcome::Refused,
+                reason: "worker gone".into(),
+            },
+        };
+        assert!(m.apply_event(10, &failed("another page's")).is_empty());
+        let deltas = m.apply_event(11, &failed("q1"));
+        assert!(matches!(
+            deltas.as_slice(),
+            [TranscriptDelta::Patch { row, .. }]
+                if row.handoff_failure.as_ref().is_some_and(|f| f.reason == "worker gone")
+        ));
+        m.apply_event(12, &retry);
+        assert_eq!(m.rows()[0].handoff_failure, None);
 
         let m = fold([Event::UserDiffCommentsPrompt {
             intro: "look".into(),

@@ -527,9 +527,16 @@ export type AcpEvent =
   | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
   | { WorkflowRunFinished: { run_id: string } }
   | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
+  | { PromptHandoffFailed: { row_id: string; failure: PromptHandoffFailure } }
   | { AgentSwitched: { from: string; to: string; reason: string } }
   | { ConversationSummary: { text: string; summarized_until_seq: number } }
   | { TurnStarted: { generation: number; ordinal: number } };
+
+/** Why a stored prompt has no confirmed handoff to the agent: it never got it, or may have acted on it. */
+export interface PromptHandoffFailure {
+  outcome: "refused" | "unknown";
+  reason: string;
+}
 
 export interface PromptAttachmentRefWire {
   id: string;
@@ -650,6 +657,8 @@ export interface ReducedState {
 export interface InteractionError {
   message: string;
   target?: { kind: "approval" | "elicitation"; nonce: string };
+  /** The prompt it is about: a label on that prompt's server row replaces it. */
+  promptId?: string;
 }
 
 /**
@@ -820,6 +829,8 @@ export interface AcpState {
   sessionNotices: SessionNotice[];
   /** Ids dismissed in this tab. Local, so it never clears another client. */
   dismissedNoticeIds: string[];
+  /** Server prompt rows whose label was dismissed in this browser. */
+  dismissedLabelIds: string[];
 }
 
 /** Progress an agent reports for a `_meta.aoe` workflow run. */
@@ -1040,19 +1051,17 @@ export interface ActivityRow {
   originPlugin?: string;
   /** Session that sent a `user_prompt` row over MCP; unset when the user typed it. */
   originSession?: string;
-  /** A `user_prompt` row whose send failed while the composer held newer text: shown, never delivered. */
+  /** A `user_prompt` row the agent never got: on a server row the Daemon says so, else this browser's send failed. */
   notSent?: true;
-  /** On a Not sent row: its text was restored to the composer, so the row is shown and stored only once a same-id server row lands (which clears this flag). */
-  restored?: true;
-  /** On a restored carrier: the strip message it raised, cleared when its server row lands. Memory only, never stored. */
-  restoredMessage?: string;
+  /** A server `user_prompt` row the agent may have acted on, says the Daemon. */
+  outcomeUnknown?: true;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;
   /** On a Not confirmed row: the receipt's message, raised once as the strip's error if the server row lands first.
    *  Memory only, never stored. */
   unconfirmedMessage?: string;
-  /** On a Not sent or Not confirmed row: why, from the failed send (the Daemon's status and trimmed detail). */
+  /** On a labelled row: why, from the Daemon's record or the failed send (its status and trimmed detail). */
   sendFailure?: string;
   /** On an optimistic `user_prompt` row: the last server row when it was sent, null for an empty transcript, unset if
    *  no history had loaded. A labelled row shows right after it. */
@@ -1089,6 +1098,7 @@ export interface TranscriptRow {
   origin_plugin?: string;
   origin_session?: string;
   merged_prompt_ids?: string[];
+  handoff_failure?: PromptHandoffFailure;
   diff_comments?: {
     intro: string;
     outro: string;
@@ -1149,6 +1159,12 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
     ...(row.origin_plugin ? { originPlugin: row.origin_plugin } : {}),
     ...(row.origin_session ? { originSession: row.origin_session } : {}),
     ...(row.merged_prompt_ids && row.merged_prompt_ids.length > 0 ? { mergedPromptIds: row.merged_prompt_ids } : {}),
+    ...(row.handoff_failure
+      ? {
+          [row.handoff_failure.outcome === "refused" ? "notSent" : "outcomeUnknown"]: true,
+          sendFailure: row.handoff_failure.reason,
+        }
+      : {}),
     ...(row.diff_comments
       ? {
           diffComments: {
@@ -1364,6 +1380,7 @@ export function emptyAcpState(): AcpState {
     pendingConfigOption: null,
     sessionNotices: [],
     dismissedNoticeIds: [],
+    dismissedLabelIds: [],
   };
 }
 

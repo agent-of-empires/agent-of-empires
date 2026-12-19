@@ -588,29 +588,44 @@ describe("Not sent and Not confirmed rows", () => {
     expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-landed:p1")).toBeNull();
   });
 
-  it("keeps the newest 20 rows of a Session, stores no hidden restored carrier, and stores one whose server row landed", async () => {
+  it("keeps the newest 20 rows of a Session", async () => {
     const rows = Array.from({ length: 21 }, (_, i) =>
       labelled(`p${i}`, "notSent", { at: `2026-12-16T10:${String(10 + i).padStart(2, "0")}:00.000Z` }),
     );
-    const carrier = labelled("c1", "notSent", { restored: true, at: "2026-12-16T11:00:00.000Z" });
-    cacheSet("labelled-cap", withOptimistic([...rows, carrier]));
-    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-cap:c1")).toBeNull();
-    const { restored: _restored, ...landed } = carrier;
-    cacheSet("labelled-landed-carrier", withOptimistic([landed]));
-    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-landed-carrier:c1")).not.toBeNull();
-    writeEntry("labelled-landed-carrier", {
-      ...emptyAcpState(),
-      lastSeq: 9,
-      activity: [server("a1"), server("c1", "user_prompt")],
-    } as unknown as Record<string, unknown>);
+    cacheSet("labelled-cap", withOptimistic(rows));
     const reloaded = await reload();
-    expect(reloaded.loadPersistedState("labelled-landed-carrier")?.optimisticRows.map((r) => r.id)).toEqual(["c1"]);
     const kept = reloaded.loadPersistedState("labelled-cap")?.optimisticRows.map((r) => r.id);
     expect(kept).toEqual(rows.slice(1).map((r) => r.id));
   });
 
+  it("keeps a dismissed label away across a reload after another tab saved over the state, or once it is evicted", async () => {
+    const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), notSent: true }]);
+    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1" });
+    for (const other of [true, false]) {
+      cacheSet("dismissed", before);
+      cacheSet("dismissed", dismissed);
+      if (other) writeEntry("dismissed", before as unknown as Record<string, unknown>);
+      const reloaded = await reload();
+      expect(reloaded.loadPersistedState("dismissed")?.dismissedLabelIds).toEqual(["p1"]);
+      reloaded.clearAcpCache("dismissed");
+      expect(reloaded.loadPersistedState("dismissed")).toBeUndefined();
+      clearAcpCache("dismissed");
+    }
+    cacheSet("dismissed", dismissed);
+    cacheSet("dismissed", { ...dismissed, dismissedLabelIds: [] });
+    expect((await reload()).loadPersistedState("dismissed")?.dismissedLabelIds ?? []).toEqual([]);
+  });
+
   it("sweeps a gone Session's keys of each kind, alone or together, and keeps a listed one's", async () => {
-    const kinds = ["acp-state", "acp-scroll", "acp-pending", "acp-pending-done", "acp-unsent", "acp-queue-clear"];
+    const kinds = [
+      "acp-state",
+      "acp-scroll",
+      "acp-pending",
+      "acp-pending-done",
+      "acp-unsent",
+
+      "acp-queue-clear",
+    ];
     const key = (kind: string, id: string) => `aoe:${kind}:v1:${id}${kinds.indexOf(kind) < 2 ? "" : ":r1"}`;
     const kept = kinds.map((k) => key(k, "sweep:kept"));
     // One gone Session per kind, so a sweep that finds Sessions through only some kinds leaves the others.

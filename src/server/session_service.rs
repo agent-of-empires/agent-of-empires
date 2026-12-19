@@ -1705,14 +1705,29 @@ impl SessionService {
             }
         }
         use crate::acp::supervisor::SupervisorError;
-        if !receipt_ids.is_empty()
-            && !matches!(
-                outcome,
-                Err(SupervisorError::Acp(
-                    crate::acp::acp_client::AcpError::ResetOutcomeUnknown(_)
-                ))
-            )
-        {
+        let unknown = matches!(
+            outcome,
+            Err(SupervisorError::Acp(
+                crate::acp::acp_client::AcpError::ResetOutcomeUnknown(_)
+            ))
+        );
+        // After the stop above, which lands only while the prompt is the latest event.
+        if let (Err(error), Some(seq)) = (&outcome, published.seq) {
+            use crate::acp::state::{PromptHandoffFailure, PromptHandoffOutcome};
+            self.acp_supervisor.publish_prompt_handoff_failed(
+                id,
+                crate::acp::transcript::prompt_row_id(receipt_ids.first().map(String::as_str), seq),
+                PromptHandoffFailure {
+                    outcome: if unknown {
+                        PromptHandoffOutcome::Unknown
+                    } else {
+                        PromptHandoffOutcome::Refused
+                    },
+                    reason: error.to_string(),
+                },
+            );
+        }
+        if !receipt_ids.is_empty() && !unknown {
             self.pending_prompt_outcomes
                 .lock()
                 .expect("pending prompt outcomes mutex poisoned")
@@ -5242,6 +5257,23 @@ mod tests {
         row
     }
 
+    /// What the stored log says about handing over the prompt of transcript row `row_id`.
+    fn handoff_outcome(
+        service: &SessionService,
+        id: &str,
+        row_id: &str,
+    ) -> Option<crate::acp::state::PromptHandoffOutcome> {
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        for (seq, event) in service.acp_event_store.replay_from(id, 0) {
+            model.apply_event(seq, &event);
+        }
+        let row = model.rows().iter().find(|row| row.id == row_id);
+        row.expect("the prompt is stored")
+            .handoff_failure
+            .as_ref()
+            .map(|failure| failure.outcome)
+    }
+
     #[tokio::test]
     async fn queue_handoffs_recover_when_the_outcome_write_fails() {
         use std::time::Duration;
@@ -5321,6 +5353,11 @@ mod tests {
                 Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
             ));
 
+            assert_eq!(
+                handoff_outcome(&service, id, "first"),
+                (!confirmed_reset).then_some(crate::acp::state::PromptHandoffOutcome::Refused)
+            );
+
             drop(failure);
             service.retry_prompt_outcomes().await;
             let commands = if confirmed_reset {
@@ -5354,6 +5391,11 @@ mod tests {
             };
             assert_eq!(*commands.lock().unwrap(), expected);
             assert!(stored.load().unwrap()[0].queued_prompts.is_empty());
+            assert_eq!(
+                handoff_outcome(&service, id, "first"),
+                None,
+                "delivered since"
+            );
         }
     }
 
@@ -5393,6 +5435,10 @@ mod tests {
             service.prompt_admission(id, "reset").await,
             Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
         ));
+        assert_eq!(
+            handoff_outcome(&service, id, "reset"),
+            Some(crate::acp::state::PromptHandoffOutcome::Unknown)
+        );
         let listed = service.queued_prompt_views(id).await;
         assert!(matches!(listed.as_slice(), [reset, after]
             if reset.entry.id == "reset" && reset.held && !after.held));

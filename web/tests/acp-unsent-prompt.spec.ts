@@ -104,3 +104,41 @@ test("a send that may have reached the Daemon stays in the transcript, not confi
   await expect(page.getByTestId("user-message-not-sent")).toHaveCount(0);
   await expect(composer).toHaveValue("");
 });
+
+for (const [outcome, testId, label, dismiss] of [
+  ["refused", "user-message-not-sent", "Not sent", "Dismiss this unsent message"],
+  [
+    "unknown",
+    "user-message-outcome-unknown",
+    "Outcome unknown: the agent may have acted on it.",
+    "Dismiss this unknown outcome",
+  ],
+] as const) {
+  test(`a stored prompt the Daemon marks ${outcome} says so after a reload, and stays dismissed after one`, async ({
+    page,
+  }) => {
+    const mock = await mockAcpSession(page, {
+      title: `story-handoff-${outcome}`,
+      initialEvents: [{ AcpSessionAssigned: { acp_session_id: "acp-story" } }],
+      onPrompt: (body) => [
+        {
+          PromptHandoffFailed: { row_id: body.prompt_id, failure: { outcome, reason: "the worker went away" } },
+        },
+        stopped(),
+      ],
+    });
+    await openStructuredSession(page, mock);
+    await composerBox(page).fill("fix the flaky build");
+    await composerBox(page).press("Enter");
+    const transcript = page.getByTestId("acp-viewport");
+    await expect(page.getByTestId(testId)).toHaveText(label);
+    await page.reload();
+    await expect(page.getByTestId(testId)).toHaveText(label);
+    await expect(page.getByTestId("user-message-send-failure")).toHaveText("the worker went away");
+    await page.getByRole("button", { name: dismiss }).click();
+    await expect(page.getByTestId(testId)).toHaveCount(0);
+    await page.reload();
+    await expect(transcript.getByText("fix the flaky build")).toHaveCount(1);
+    await expect(page.getByTestId(testId)).toHaveCount(0);
+  });
+}

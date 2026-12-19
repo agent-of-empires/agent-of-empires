@@ -67,7 +67,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
 }));
 
 import { AcpRuntime } from "../AcpRuntime";
-import { withOptimisticRows } from "../optimisticRows";
+import { withOptimisticRows, withoutDismissedLabels } from "../optimisticRows";
 import type { ComposerField } from "../composerField";
 
 const row = (id: string, kind: ActivityRow["kind"], text: string): ActivityRow => ({
@@ -280,13 +280,7 @@ describe("AcpRuntime", () => {
       await flush();
       await click(view, "append");
       await release();
-      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith(
-        "row-1",
-        "go",
-        [staged],
-        "Refused (400): too long",
-        "Could not send prompt (400). too long",
-      );
+      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-1", "Could not send prompt (400). too long");
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(view)).toBe("staged.png");
@@ -368,13 +362,7 @@ describe("AcpRuntime", () => {
       await release();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(reopened)).toBe("staged.png");
-      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith(
-        "row-r",
-        "go",
-        [staged],
-        "Refused (400): too long",
-        "Could not send prompt (400). too long",
-      );
+      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-r", "Could not send prompt (400). too long");
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
     });
 
@@ -432,19 +420,16 @@ describe("withOptimisticRows", () => {
     ]);
   });
 
-  it("shows a refused message's landed server row once, labelled Not sent", () => {
-    const carrier = { ...sent("hi", "hi", "notSent"), sendFailure: "Refused (403)" };
-    const out = withOptimisticRows(history, history, [carrier]);
-    expect(out).toHaveLength(2);
-    expect(out[0]).toMatchObject({ id: "hi", notSent: true, sendFailure: "Refused (403)" });
-  });
-
-  it("never places a restored carrier as its own row, and labels its landed server row once", () => {
-    const carrier = { ...sent("hi", "hi", "notSent"), restored: true as const };
-    expect(withOptimisticRows([], [], [carrier])).toEqual([]);
-    const out = withOptimisticRows(history, history, [carrier]);
-    expect(out).toHaveLength(2);
-    expect(out[0]).toMatchObject({ id: "hi", notSent: true });
+  it("hides only a dismissed label of a server row", () => {
+    const rows = [
+      { ...row("a", "user_prompt", "a"), notSent: true as const },
+      { ...row("b", "user_prompt", "b"), outcomeUnknown: true as const },
+      { ...row("c", "user_prompt", "c"), notSent: true as const },
+    ];
+    const labels = (dismissed: string[]) =>
+      withoutDismissedLabels(rows, dismissed).map((r) => !!(r.notSent || r.outcomeUnknown));
+    expect(labels([])).toEqual([true, true, true]);
+    expect(labels(["a", "b"])).toEqual([false, false, true]);
   });
 
   it.each([

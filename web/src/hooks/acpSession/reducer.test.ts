@@ -242,77 +242,56 @@ describe("a labelled prompt whose row is gone", () => {
     run({ ...empty(), activity: [server({})] }, { kind: "user_prompt", id: "p1", text: "lost" }, ...actions);
   const refuse: Action = { kind: "mark_prompt_not_sent", id: "p1", text: "lost", reason: "403" };
   const land: Action = { kind: "transcript_append", row: row("p1", { text: "lost" }) };
-  const carriers = (s: AcpState) => s.optimisticRows.map((r) => [r.id, !!r.notSent]);
-  const restore: Action = { kind: "unsent_prompt_restored", id: "p1", text: "lost" };
+  const label = (outcome: "notSent" | "outcomeUnknown"): Action => ({
+    kind: "transcript_patch",
+    row: row("p1", { text: "lost", [outcome]: true, sendFailure: "worker gone" }),
+  });
+  const labels = (s: AcpState) =>
+    s.optimisticRows
+      .concat(s.activity)
+      .flatMap((r) => (r.notSent ? [[r.id, "notSent"]] : r.outcomeUnknown ? [[r.id, "outcomeUnknown"]] : []));
+  const restore: Action = { kind: "unsent_prompt_restored", id: "p1", message: "Refused" };
+  const unconfirmed: Action = { kind: "mark_prompt_unconfirmed", id: "p1", text: "lost", message: "Not confirmed" };
   it.each([
-    ["a refusal before the server row lands keeps its carrier after it", sent(refuse, land), [["p1", true]]],
-    ["a refusal after the server row landed adds a carrier", sent(land, refuse), [["p1", true]]],
-    [
-      "an unconfirmed send whose server row landed adds none",
-      run({ ...empty(), activity: [row("p1")] }, { kind: "mark_prompt_unconfirmed", id: "p1", text: "lost" }),
-      [],
-    ],
-    [
-      "an unconfirmed send whose row landed merged adds none",
-      run(
-        { ...empty(), activity: [row("m", { mergedPromptIds: ["p1"] })] },
-        {
-          kind: "mark_prompt_unconfirmed",
-          id: "p1",
-          text: "lost",
-        },
-      ),
-      [],
-    ],
-    [
-      "restoring the text keeps a carrier when the server row landed",
-      sent(land, { kind: "unsent_prompt_restored", id: "p1", text: "lost" }),
-      [["p1", true]],
-    ],
-    ["a reset keeps the carrier", sent(land, refuse, { kind: "reset" }), [["p1", true]]],
-  ])("%s", (_label, state, want) => {
-    expect(carriers(state)).toEqual(want);
+    ["a refusal before the server row lands", [refuse, land, label("notSent")], "notSent"],
+    ["a refusal after the server row landed", [land, refuse, label("notSent")], "notSent"],
+    ["a refusal after the Daemon's label", [land, label("notSent"), refuse], "notSent"],
+    ["text back in the composer", [land, label("notSent"), restore], "notSent"],
+    ["text back before the Daemon's label", [restore, land, label("notSent")], "notSent"],
+    ["no confirmation before the Daemon's label", [unconfirmed, land, label("outcomeUnknown")], "outcomeUnknown"],
+    ["no confirmation after the Daemon's label", [land, label("outcomeUnknown"), unconfirmed], "outcomeUnknown"],
+  ] as [string, Action[], string][])("%s leaves one label, the Daemon's, and no strip", (_label, actions, want) => {
+    const state = sent(...actions);
+    expect(labels(state)).toEqual([["p1", want]]);
+    expect(state.optimisticRows).toEqual([]);
+    expect(state.interactionError).toBeNull();
+  });
+
+  it("says in the strip why text went back to the composer, and drops its row", () => {
+    const state = sent(restore);
+    expect(state.optimisticRows).toEqual([]);
+    expect(state.interactionError?.message).toBe("Refused");
+    expect(sent(restore, land).interactionError?.message).toBe("Refused");
   });
 
   it.each([
-    ["its own id", land],
-    ["a merged id", { kind: "transcript_append", row: row("m1", { mergedPromptIds: ["p1"] }) } as Action],
-  ])("raises the receipt message of an unconfirmed row once its server row lands under %s", (_label, landing) => {
-    const next = sent({ kind: "mark_prompt_unconfirmed", id: "p1", text: "lost", message: "Not confirmed" }, landing);
-    expect(next.optimisticRows).toEqual([]);
-    expect(next.interactionError).toEqual({ message: "Not confirmed", target: undefined });
-  });
+    ["its own id", [], land],
+    ["its own id, already there", [land], null],
+    ["a merged id", [], { kind: "transcript_append", row: row("m1", { mergedPromptIds: ["p1"] }) }],
+  ] as [string, Action[], Action | null][])(
+    "raises an unconfirmed send's message once its server row lands under %s without a label",
+    (_label, before, landing) => {
+      const next = sent(...before, unconfirmed, ...(landing ? [landing] : []));
+      expect(next.optimisticRows).toEqual([]);
+      expect(next.interactionError?.message).toBe("Not confirmed");
+    },
+  );
 
-  it.each([
-    ["a later server row", sent(restore, land)],
-    ["a later server row and a reset", sent(restore, land, { kind: "reset" })],
-    ["a prepended server row", sent(restore, { kind: "prepend", rows: [row("p1")], oldestSeq: 1 })],
-  ])("a restored carrier loses its hidden flag on %s", (_label, state) => {
-    expect(state.optimisticRows).toHaveLength(1);
-    expect(state.optimisticRows[0].restored).toBeUndefined();
-    expect("restored" in state.optimisticRows[0]).toBe(false);
-  });
-
-  it.each([
-    ["is raised, then cleared when the row lands", []],
-    ["is not raised once the row landed", [land]],
-  ] as const)("a restored carrier's message %s", (_label, before) => {
-    const withMessage: Action = { ...restore, message: "Refused" };
-    const next = sent(...before, withMessage);
-    const raised = before.length === 0;
-    expect(next.interactionError).toEqual(raised ? { message: "Refused", target: undefined } : null);
-    expect(sent(...before, withMessage, land).interactionError).toBeNull();
-  });
-
-  it("drops the attachments of a hidden restored carrier", () => {
-    const image = { kind: "image" as const, mimeType: "image/png", dataB64: "REALBYTES", name: "a.png" };
-    const next = run(
-      { ...empty(), activity: [server({})] },
-      { kind: "user_prompt", id: "p1", text: "lost", attachments: [image] },
-      { ...restore, attachments: [image] },
-    );
-    expect(next.optimisticRows).toMatchObject([{ id: "p1", notSent: true, restored: true }]);
-    expect("attachments" in next.optimisticRows[0]).toBe(false);
+  it("remembers a dismissed server label through a reset, until a retry replaces the row", () => {
+    const dismissed = sent(land, label("notSent"), { kind: "dismiss_labelled_prompt", id: "p1" }, { kind: "reset" });
+    expect(dismissed.dismissedLabelIds).toEqual(["p1"]);
+    expect(run(dismissed, label("notSent")).dismissedLabelIds).toEqual(["p1"]);
+    expect(run(dismissed, land, label("notSent")).dismissedLabelIds).toEqual([]);
   });
 
   it("is added back after the last row, with its text", () => {
