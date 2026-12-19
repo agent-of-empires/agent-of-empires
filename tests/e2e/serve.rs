@@ -1995,6 +1995,121 @@ fn cli_serve_restart_replays_the_recorded_passphrase_gate() {
     assert_original_passphrase_login(&h, "e2e-cli-restart-gate");
 }
 
+/// Answer one CityHall bundle request and report its head.
+fn serve_one_bundle() -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind bundle");
+    let url = format!("http://{}/bundle", listener.local_addr().unwrap());
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept bundle request");
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+            head.push(byte[0]);
+        }
+        let body = "schema_version = 1\n";
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sent.send(String::from_utf8_lossy(&head).into_owned());
+    });
+    (url, received)
+}
+
+/// Neither a tmux server the Daemon starts nor one that was already running
+/// hands the Daemon's credentials to a pane, and the Daemon still uses them.
+#[test]
+#[parallel]
+fn serve_keeps_its_secrets_out_of_panes() {
+    require_tmux!();
+    const SECRETS: [(&str, &str); 4] = [
+        ("AOE_SERVE_PASSPHRASE", "e2e-made-up-passphrase"),
+        ("AOE_CITYHALL_BUNDLE_TOKEN", "e2e-made-up-bundle"),
+        ("AOE_DAEMON_TOKEN", "e2e-made-up-token"),
+        ("AOE_DAEMON_PASSPHRASE", "e2e-made-up-client"),
+    ];
+    for (foreground, server_first) in [(true, false), (false, true)] {
+        let case = format!("foreground {foreground}, server first {server_first}");
+        let mut h = TuiTestHarness::new("serve_secrets");
+        h.stop_daemon_on_drop();
+        for (name, value) in SECRETS {
+            h.set_env(name, value);
+        }
+        if server_first {
+            h.tmux_new_detached("older", "exec sleep 600");
+        }
+        let (bundle_url, bundle_request) = serve_one_bundle();
+        h.set_env("AOE_CITYHALL_BUNDLE_URL", &bundle_url);
+        let port = pick_free_port().to_string();
+        let mut args = vec!["serve", "--no-open", "--port", &port];
+        let mut daemon = None;
+        if foreground {
+            args.push("--foreground");
+            let child = h
+                .cli_command(&args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("start foreground daemon");
+            daemon = Some(child);
+        } else {
+            h.run_cli_ok(&args);
+        }
+        // The Daemon alone holds them from here on, so it is the only possible source.
+        for (name, _) in SECRETS {
+            h.remove_env(name);
+        }
+
+        let request = bundle_request
+            .recv_timeout(Duration::from_secs(30))
+            .expect("bundle request");
+        assert!(
+            request.contains("Bearer e2e-made-up-bundle"),
+            "{case}: the bundle request lost its token"
+        );
+        let (port, token) = wait_for_published_dashboard(&h);
+        assert!(
+            login_status_required(port, &token).unwrap(),
+            "{case}: the passphrase gate is off"
+        );
+
+        let project = h.project_path();
+        let id = h.add_session(&[project.to_str().unwrap(), "--title", "secrets"]);
+        h.run_cli_ok(&["session", "start", &id]);
+        let pane_env = h.home_path().join("pane-env");
+        let probed = h
+            .tmux()
+            .args(["new-session", "-d", "-s", "probe"])
+            .arg(format!(
+                "env > {0}.tmp && mv {0}.tmp {0}; exec sleep 600",
+                pane_env.display()
+            ))
+            .status()
+            .expect("open a pane");
+        assert!(probed.success(), "{case}");
+        let seen = wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+            std::fs::read_to_string(&pane_env).map_err(|error| error.to_string())
+        });
+        assert!(seen.contains("TMUX="), "{case}: not a pane environment");
+        for (name, _) in SECRETS {
+            assert!(
+                !seen
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{name}="))),
+                "{case}: a new pane sees {name}"
+            );
+        }
+
+        h.run_cli_ok(&["serve", "--stop"]);
+        if let Some(mut daemon) = daemon {
+            daemon.wait().expect("reap foreground daemon");
+        }
+    }
+}
+
 /// TCP requires login; native clients use kernel-authenticated Unix sockets.
 #[test]
 #[parallel]
