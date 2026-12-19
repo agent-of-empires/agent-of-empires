@@ -673,6 +673,7 @@ impl serde::Serialize for SessionsView {
             sidebar_view: &'a crate::session::config::SidebarView,
             group_order: GroupOrder<'a>,
             trashed_count: usize,
+            incomplete: bool,
         }
         let rows = &self.snapshot.value.contents.sessions;
         let contents = &self.snapshot.value.contents;
@@ -701,6 +702,7 @@ impl serde::Serialize for SessionsView {
             } else {
                 rows.iter().filter(|row| row.trashed_at.is_some()).count()
             },
+            incomplete: contents.health != crate::daemon::RuntimeHealth::Healthy,
         }
         .serialize(serializer)
     }

@@ -2404,6 +2404,9 @@ pub struct SessionsEnvelope {
     /// Trashed rows in the whole snapshot, whatever the scope filtered out.
     #[serde(default)]
     pub trashed_count: usize,
+    /// Some stored Sessions may be missing, because a read failed. A missing row is then not a deleted one.
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 /// The companion extension one active plugin offers a tool, as the Daemon answers it.
