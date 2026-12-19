@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 
+use super::sessions::cityhall_block_non_structured;
 use super::{read_only_block, AppState};
 use crate::server::session_service::{ScheduledPromptAction, ScheduledPromptError};
 
@@ -12,6 +13,9 @@ pub(crate) async fn scheduled_prompts_list(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Some(response) = cityhall_block_non_structured(&state, &id).await {
+        return response;
+    }
     match state.session_service.scheduled_prompts(&id).await {
         Some(prompts) => Json(prompts).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -23,6 +27,9 @@ pub(crate) async fn scheduled_prompts_update(
     Path(id): Path<String>,
     Json(action): Json<ScheduledPromptAction>,
 ) -> impl IntoResponse {
+    if let Some(response) = cityhall_block_non_structured(&state, &id).await {
+        return response;
+    }
     if let Some(response) = read_only_block(&state) {
         return response;
     }

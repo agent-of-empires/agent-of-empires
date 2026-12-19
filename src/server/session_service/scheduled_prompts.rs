@@ -399,6 +399,14 @@ mod tests {
         inst.id = "sess-scheduled-stale".to_string();
         inst.view = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
+        inst.source_profile = "default".into();
+        crate::session::Storage::new_unwatched(&inst.source_profile)
+            .unwrap()
+            .update(|instances, _| {
+                instances.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
         let id = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         let service = Arc::clone(&state.session_service);

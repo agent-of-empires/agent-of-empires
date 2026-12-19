@@ -809,6 +809,11 @@ mod tests {
             &["queue_clear", "queue_edit", "queue_enqueue", "queue_remove"],
         ),
         (
+            "scheduled_prompts.rs",
+            include_str!("scheduled_prompts.rs"),
+            &["scheduled_prompts_update"],
+        ),
+        (
             "acp/install.rs",
             include_str!("acp/install.rs"),
             &["install_agent"],
