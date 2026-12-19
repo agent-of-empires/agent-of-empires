@@ -1918,8 +1918,13 @@ export interface ServerAbout {
 
 export type RestartDaemonResult = { ok: true } | { ok: false; status: number; code: string | null };
 
-export function restartDaemon(_reportId: number): Promise<RestartDaemonResult> {
-  return Promise.resolve({ ok: false, status: 0, code: null });
+export async function restartDaemon(reportId: number): Promise<RestartDaemonResult> {
+  try {
+    const res = await fetch("/api/daemon/restart", jsonInit("POST", { report_id: reportId }));
+    return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };
+  } catch {
+    return { ok: false, status: 0, code: null };
+  }
 }
 
 export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {

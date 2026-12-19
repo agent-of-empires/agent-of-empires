@@ -1,23 +1,111 @@
-import type { ReplacedBinaryStatus } from "../lib/api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { fetchAbout, type ReplacedBinaryStatus, type ServerAbout } from "../lib/api";
+import { onServerDownChange } from "../lib/connectionState";
+import { currentWebBuildId, isWebUpdateAvailable } from "../lib/webBuildId";
 
-interface AboutWatch {
+// Re-check cadence floor. Visibility flips can arrive in bursts (iOS
+// fires several when a PWA resumes); one /api/about per window is plenty.
+const CHECK_THROTTLE_MS = 30_000;
+const POLL_MS = 60_000;
+const RESTART_POLL_MS = 2_000;
+
+export interface AboutWatch {
+  /** The Daemon's version once it serves a newer dashboard bundle than this page loaded, else null. */
   dashboardVersion: string | null;
-  replaced: {
-    status: ReplacedBinaryStatus;
-    daemonVersion: string;
-    restartable: boolean;
-  } | null;
+  replaced: { status: ReplacedBinaryStatus; daemonVersion: string; restartable: boolean } | null;
+  /** This page asked for a restart that has not ended yet. */
   restartRequested: boolean;
   restartAccepted(): void;
   refresh(): Promise<void>;
 }
 
 export function useAboutWatch(): AboutWatch {
-  return {
-    dashboardVersion: null,
-    replaced: null,
-    restartRequested: false,
-    restartAccepted: () => {},
-    refresh: () => Promise.resolve(),
-  };
+  const [updatedTo, setUpdatedTo] = useState<string | null>(null);
+  const [about, setAbout] = useState<ServerAbout | null>(null);
+  const [restartRequested, setRestartRequestedState] = useState(false);
+  const restartRequestedRef = useRef(false);
+  const lastCheckRef = useRef(0);
+  const newestReadRef = useRef(0);
+  const readRef = useRef<(force: boolean) => Promise<void>>(() => Promise.resolve());
+
+  const setRestartRequested = useCallback((value: boolean) => {
+    restartRequestedRef.current = value;
+    setRestartRequestedState(value);
+  }, []);
+
+  useEffect(() => {
+    const ownId = currentWebBuildId();
+    let cancelled = false;
+
+    const read = async (force: boolean) => {
+      const now = Date.now();
+      if (!force && now - lastCheckRef.current < CHECK_THROTTLE_MS) return;
+      lastCheckRef.current = now;
+      const id = ++newestReadRef.current;
+      const answer = await fetchAbout();
+      if (cancelled || id !== newestReadRef.current || !answer) return;
+      setAbout(answer);
+      if (restartRequestedRef.current && !answer.replaced_binary?.restarting) setRestartRequested(false);
+      // Vite dev server (no hashed entry): nothing to compare.
+      if (ownId && isWebUpdateAvailable(ownId, answer.web_build_id)) {
+        setUpdatedTo(answer.version);
+      }
+    };
+    readRef.current = read;
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void read(false);
+    };
+    const onOnline = () => void read(false);
+    // A failed dynamic import means the chunk this page wants no longer exists on the server: the bundle changed
+    // underneath us.
+    const onPreloadError = () => void read(true);
+
+    void read(true);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("vite:preloadError", onPreloadError);
+    // A restarted Daemon may serve a new bundle, and the reconnect can land inside the throttle window.
+    const offServerDown = onServerDownChange((down) => {
+      if (down) return;
+      if (restartRequestedRef.current) {
+        setRestartRequested(false);
+        setAbout(null);
+      }
+      void read(true);
+    });
+    const poll = window.setInterval(() => {
+      if (document.visibilityState === "visible") void read(true);
+    }, POLL_MS);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("vite:preloadError", onPreloadError);
+      offServerDown();
+      window.clearInterval(poll);
+    };
+  }, [setRestartRequested]);
+
+  const restarting = restartRequested || about?.replaced_binary?.restarting === true;
+  useEffect(() => {
+    if (!restarting) return;
+    const timer = window.setInterval(() => void readRef.current(true), RESTART_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [restarting]);
+
+  const restartAccepted = useCallback(() => {
+    setRestartRequested(true);
+    void readRef.current(true);
+  }, [setRestartRequested]);
+
+  const refresh = useCallback(() => readRef.current(true), []);
+
+  const replaced = useMemo(() => {
+    const status = about?.replaced_binary;
+    if (!about || !status) return null;
+    return { status, daemonVersion: about.version, restartable: !about.read_only && !about.cityhall_mode };
+  }, [about]);
+
+  return { dashboardVersion: updatedTo, replaced, restartRequested, restartAccepted, refresh };
 }

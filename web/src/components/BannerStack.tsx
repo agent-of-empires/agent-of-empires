@@ -1,6 +1,6 @@
 import { useLayoutEffect, type ReactNode } from "react";
 import { useConnectionBanner } from "../hooks/useConnectionBanner";
-import { useDashboardUpdate } from "../hooks/useDashboardUpdate";
+import { useAboutWatch } from "../hooks/useAboutWatch";
 import { useSandboxImage } from "../hooks/useSandboxImage";
 import { useUpdateBanner } from "../hooks/useUpdateBanner";
 import { DashboardUpdateBanner } from "./DashboardUpdateBanner";
@@ -30,7 +30,7 @@ export function BannerStack({
   askUsageCounts?: boolean;
 }) {
   const connection = useConnectionBanner();
-  const dashboardVersion = useDashboardUpdate();
+  const dashboardVersion = useAboutWatch().dashboardVersion;
   const update = useUpdateBanner();
   const sandbox = useSandboxImage();
   const sandboxImage = sandbox?.banner.view ?? null;

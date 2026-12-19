@@ -46,7 +46,15 @@ export function isLoginAttemptPath(path: string): boolean {
 
 /** GETs whose failure Home, /suggestions and the plugin views show inline; the sidebar group just hides. */
 // `/api/sessions` is the poll that raises the Daemon unreachable banner, so its own failure is that banner.
-const SELF_REPORTED = new Set(["/api/sessions", "/api/suggestions", "/api/plugins/discover"]);
+const SELF_REPORTED = new Set(["/api/sessions", "/api/suggestions", "/api/plugins/discover", "/api/about"]);
+
+// A restart that stops the Daemon fails its own request, and the banner shows a refusal.
+const SELF_REPORTED_POSTS = new Set(["/api/daemon/restart"]);
+
+function isSelfReported(method: string, path: string): boolean {
+  const bare = path.split("?")[0]!;
+  return (method === "GET" && SELF_REPORTED.has(bare)) || (method === "POST" && SELF_REPORTED_POSTS.has(bare));
+}
 
 const ACP_PROMPT_PATH = /^\/api\/sessions\/[^/]+\/acp\/prompt$/;
 
@@ -77,7 +85,7 @@ export function installFetchErrorToasts(): void {
     const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-    const toastFailures = isApi && !(method === "GET" && SELF_REPORTED.has(path.split("?")[0]!));
+    const toastFailures = isApi && !isSelfReported(method, path);
 
     // `init.headers` replaces a Request's own headers, as in fetch.
     const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
