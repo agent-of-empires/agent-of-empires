@@ -59,6 +59,7 @@ import { FocusModeNote } from "./components/FocusModeNote";
 import { FocusSessionGone } from "./components/FocusSessionGone";
 import { clearAcpCache } from "./hooks/useAcpSession";
 import { clearDraft } from "./lib/acpDrafts";
+import { clearMobileOptionBaseline } from "./components/acp/mobileComposerOptions";
 import { useOrphanSweep } from "./hooks/useOrphanSweep";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
 import { SessionActionProvider } from "./components/sidebar/SessionActionProvider";
@@ -1512,6 +1513,7 @@ function AppContent({
         clearAcpCache(id);
         clearDraft(id);
         clearStoredComments(id);
+        clearMobileOptionBaseline(id);
       },
       navigateHome: leaveActiveSession,
       notify: toastBus.handler,
@@ -1545,6 +1547,7 @@ function AppContent({
                 clearAcpCache(id);
                 clearDraft(id);
                 clearStoredComments(id);
+                clearMobileOptionBaseline(id);
               },
               navigateHome: leaveActiveSession,
               notify: null,

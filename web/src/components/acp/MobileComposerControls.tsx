@@ -451,7 +451,7 @@ export function MobileComposerControls({
           aria-label={`Mode: ${currentMode.name}`}
           onClick={(e) => open("mode", e.currentTarget)}
           className={[
-            "inline-flex min-h-11 max-w-[7rem] items-center gap-1 rounded-md border px-3 py-1 text-[11px] md:text-meta font-medium",
+            "inline-flex min-h-11 min-w-0 max-w-[7rem] items-center gap-1 rounded-md border px-2 py-1 text-[11px] md:text-meta font-medium",
             "transition-colors",
             modeTone(channel.activeId).chip,
           ].join(" ")}
@@ -468,7 +468,7 @@ export function MobileComposerControls({
           aria-expanded={sheet === "options"}
           aria-label={changed ? "Options, changed for this Session" : "Options"}
           onClick={(e) => open("options", e.currentTarget)}
-          className="inline-flex min-h-11 items-center gap-1 rounded-md border border-surface-700 bg-surface-800/60 px-3 py-1 text-[11px] md:text-meta font-medium text-text-secondary transition-colors hover:border-brand-600/60 hover:text-text-primary"
+          className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-md border border-surface-700 bg-surface-800/60 px-2 py-1 text-[11px] md:text-meta font-medium text-text-secondary transition-colors hover:border-brand-600/60 hover:text-text-primary"
         >
           <span>Options</span>
           {changed && (

@@ -7,8 +7,7 @@ import {
   isMobileOptionChanged,
   seedOptionsBaseline,
   sessionOptionBaseline,
-  storedMobileOptionBaselineSessionIds,
-  sweepMobileOptionBaselines,
+  clearMobileOptionBaseline,
 } from "./mobileComposerOptions";
 
 const option = (
@@ -104,23 +103,18 @@ describe("options baseline", () => {
     expect(hasChangedMobileOption(rows, next)).toBe(false);
   });
 
-  it("keeps a session baseline until the session is gone and the sweep runs", () => {
+  it("keeps a session baseline until permanent deletion clears it", () => {
     const rows = buildMobileOptionRows({ configOptions: [MODEL], provider: null, includeProvider: false });
     const secondRows = buildMobileOptionRows({
       configOptions: [{ ...MODEL, current_value: "sonnet" }],
       provider: null,
       includeProvider: false,
     });
-    const a = sessionOptionBaseline("sweep-a", rows);
-    const b = sessionOptionBaseline("sweep-b", rows);
-    expect(sessionOptionBaseline("sweep-a", secondRows)).toBe(a);
-    expect(storedMobileOptionBaselineSessionIds()).toEqual(expect.arrayContaining(["sweep-a", "sweep-b"]));
+    const first = sessionOptionBaseline("delete-a", rows);
+    expect(sessionOptionBaseline("delete-a", secondRows)).toBe(first);
 
-    sweepMobileOptionBaselines(new Set(["sweep-b"]));
-    expect(storedMobileOptionBaselineSessionIds()).toContain("sweep-b");
-    expect(storedMobileOptionBaselineSessionIds()).not.toContain("sweep-a");
-    expect(sessionOptionBaseline("sweep-a", secondRows)).not.toBe(a);
-    sweepMobileOptionBaselines(new Set());
-    expect(b.values).toEqual({ model: "opus" });
+    clearMobileOptionBaseline("delete-a");
+    expect(sessionOptionBaseline("delete-a", secondRows)).not.toBe(first);
+    clearMobileOptionBaseline("delete-a");
   });
 });

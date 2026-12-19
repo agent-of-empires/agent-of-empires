@@ -118,12 +118,7 @@ export function sessionOptionBaseline(sessionId: string, rows: readonly MobileOp
   return next;
 }
 
-export function storedMobileOptionBaselineSessionIds(): string[] {
-  return [...baselines.keys()];
-}
-
-export function sweepMobileOptionBaselines(live: ReadonlySet<string>): void {
-  for (const id of baselines.keys()) {
-    if (!live.has(id)) baselines.delete(id);
-  }
+/** Drops a Session's baseline only after the Daemon confirms permanent deletion. */
+export function clearMobileOptionBaseline(sessionId: string): void {
+  baselines.delete(sessionId);
 }
