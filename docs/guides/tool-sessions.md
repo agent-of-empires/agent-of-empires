@@ -2,7 +2,7 @@
 
 Tool sessions keep tools such as `lazygit`, `yazi`, `tig` and `gitui` running beside an agent session in its working directory. Each persistent tool has its own tmux session, preserving state across detaches.
 
-A hotkey previews the tool. `Enter` uses the default attach mode, including [live mode](live-mode.md); `Tab` opens a full tmux client. Leaving the preview does not stop it. Targeted Stop retires only that tool's verified original process cohort; see [Lifecycle and cleanup](#lifecycle-and-cleanup).
+A hotkey previews the tool. `Enter` opens it in [live mode](live-mode.md); `Tab` opens a full tmux client. Leaving the preview does not stop it. Targeted Stop retires only that tool's verified original process cohort; see [Lifecycle and cleanup](#lifecycle-and-cleanup).
 
 ## Configuring tools
 

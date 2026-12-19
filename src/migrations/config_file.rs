@@ -57,8 +57,11 @@ fn rewrite_inner(
         debug!("config {} does not exist, skipping", path.display());
         return Ok(());
     }
-    let content = fs::read_to_string(path)?;
-    let mut doc: toml::Table = match (content.parse(), strict) {
+    let content = fs::read(path)?;
+    let parsed = std::str::from_utf8(&content)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| Ok(text.parse::<toml::Table>()?));
+    let mut doc: toml::Table = match (parsed, strict) {
         (Ok(table), _) => table,
         (Err(e), Some(migration)) => {
             return Err(e).with_context(|| {

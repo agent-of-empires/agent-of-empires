@@ -1389,17 +1389,12 @@ impl HomeView {
 
         // Render dialogs on top
         if self.show_help {
-            let live_on_enter = self.help_live_on_enter().unwrap_or(matches!(
-                self.profile_default_attach_mode,
-                crate::session::AttachMode::LiveSend
-            ));
             HelpOverlay::render(
                 frame,
                 area,
                 theme,
                 self.sort_order,
                 self.strict_hotkeys,
-                live_on_enter,
                 &mut self.help_scroll,
             );
         }
@@ -4873,12 +4868,8 @@ impl HomeView {
                 }
             }
 
-            // On a session row Enter and Tab are complements: `default_attach_mode` routes
-            // Enter to live-send or tmux attach and Tab does the other, so both labels resolve
-            // here and can never advertise the same action. Acp rows ignore the setting and
-            // keep the plain "Attach" label. The Suggested row takes both keys into its pane,
-            // so it advertises only Enter and the hints never repeat a label. Mirrors
-            // `HelpOverlay`'s wording.
+            // Structured rows keep the plain "Attach" label. The Suggested row takes both
+            // keys into its pane, so it advertises only Enter. Mirrors `HelpOverlay`'s wording.
             let on_suggested = self.on_suggested_row();
             let (enter_action_text, tab_action_text) = match self.flat_items.get(self.cursor) {
                 Some(Item::Group {
@@ -4893,13 +4884,8 @@ impl HomeView {
                         .is_some_and(|inst| inst.is_structured())
                     {
                         (Some("Attach"), None)
-                    } else if matches!(
-                        self.default_attach_mode(id),
-                        Some(crate::session::AttachMode::LiveSend)
-                    ) {
-                        (Some("Live"), Some("Attach"))
                     } else {
-                        (Some("Attach"), Some("Live"))
+                        (Some("Live"), Some("Attach"))
                     }
                 }
                 Some(Item::Suggested { .. }) => (Some("Browse"), None),
@@ -4912,7 +4898,8 @@ impl HomeView {
                 .as_ref()
                 .filter(|taken| self.selected_session.as_deref() == Some(taken.session_id.as_str()))
                 .map(|taken| taken.taker);
-            let live_key = takeover.and_then(|taker| {
+            let mut taken_back = false;
+            if let Some(taker) = takeover {
                 groups.push((
                     0,
                     None,
@@ -4921,27 +4908,23 @@ impl HomeView {
                         Style::default().fg(theme.text).bold(),
                     )],
                 ));
-                // No key hint where neither key enters live mode; the row's hints stay.
-                let (click, key) = match self.live_key(self.selected_session.as_deref()?)? {
-                    live_send::LiveKey::Tab => (
-                        ktab,
-                        super::bindings::label(ActionId::ActivateAlt, strict).replace("Ctrl+", "^"),
-                    ),
-                    live_send::LiveKey::Enter => (kenter, enter_label.clone()),
-                };
-                click?;
-                groups.push((0, click, mk(&key, "take control")));
-                Some(click)
-            });
+                // No key hint on a structured row, which has no live mode; the row's hints stay.
+                taken_back = kenter.is_some()
+                    && self
+                        .selected_session
+                        .as_deref()
+                        .is_some_and(|id| !self.structured_view_selected(id));
+                if taken_back {
+                    groups.push((0, kenter, mk(&enter_label, "take control")));
+                }
+            }
             if let (Some(enter_action_text), Some(_)) = (enter_action_text, kenter) {
-                if live_key != Some(kenter) {
+                if !taken_back {
                     groups.push((0, kenter, mk(&enter_label, enter_action_text)));
                 }
             }
             if let (Some(tab_action_text), Some(_)) = (tab_action_text, ktab) {
-                if live_key != Some(ktab) {
-                    groups.push((2, ktab, mk(&tab_label, tab_action_text)));
-                }
+                groups.push((2, ktab, mk(&tab_label, tab_action_text)));
             }
 
             // The Suggested row is not a session: view, tool and group keys do not apply.

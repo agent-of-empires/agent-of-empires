@@ -30,7 +30,6 @@ fn read_only_daemon_refuses_live_send_and_native_attach() {
     h.stop_daemon_on_drop();
     h.append_config(
         r#"[session]
-default_attach_mode = "live_send"
 live_send_exit_chord = "C-q"
 strict_hotkeys = false"#,
     );
