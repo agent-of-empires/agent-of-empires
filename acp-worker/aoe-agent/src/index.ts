@@ -49,6 +49,13 @@ import {
   type TurnEvent,
 } from "./history.ts";
 import { serializeMutation, throwIfAborted } from "./fileQueue.ts";
+import { connectMcpServers, type McpSession } from "./mcp.ts";
+import {
+  findSkillInvocation,
+  skillCommands,
+  skillTurnPrompt,
+  systemPrompt,
+} from "./prompt.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -57,10 +64,12 @@ interface SessionState {
   messages: ModelMessage[];
   /** Skills found at session start, keyed by their frontmatter name. */
   skills: Map<string, SkillEntry>;
-  /** The skills catalog as a system prompt, or `null` when there are none. */
-  instructions: string | null;
+  /** The stable system prompt, including the skill catalog when present. */
+  instructions: string;
   /** The directories `Skill` searches, so `Read` can reach their files. */
   skillDirs: string[];
+  /** MCP clients and tools connected for this session. */
+  mcp: McpSession;
 }
 
 // ponytail: one Node process serves exactly one ACP connection, so a
@@ -86,7 +95,13 @@ async function handlePrompt(
     .map((c) => c.text)
     .join("\n");
 
-  const userMessage: StoredMessage = { role: "user", content: userText };
+  let userContent = userText;
+  const invocation = findSkillInvocation(userText, session.skills);
+  if (invocation) {
+    const body = readSkill(invocation.skill);
+    if (body !== null) userContent = skillTurnPrompt(invocation, body);
+  }
+  const userMessage: StoredMessage = { role: "user", content: userContent };
   session.messages.push(userMessage as unknown as ModelMessage);
 
   const tools = buildTools(params.sessionId, client, session, abortSignal);
@@ -116,9 +131,8 @@ async function handlePrompt(
     const stepBudget = maxSteps();
     const result = streamText({
       model,
-      // A system message is not a valid entry in `messages`, so the catalog
-      // goes here.
-      instructions: session.instructions ?? undefined,
+      // A system message is not a valid entry in `messages`, so it goes here.
+      instructions: session.instructions,
       messages: session.messages,
       tools,
       // Model steps allowed in one user turn, so the agent can compose
@@ -310,6 +324,7 @@ function buildTools(
 ) {
   const skills = session.skills;
   return {
+    ...session.mcp.tools,
     Read: tool({
       description:
         "Read a text file from the session's working directory or from a skill directory.",
@@ -487,35 +502,50 @@ function serialiseToolOutput(output: unknown): Record<string, unknown> {
   return { value: output };
 }
 
-function startSession(sessionId: string, messages: ModelMessage[]): void {
+async function startSession(
+  sessionId: string,
+  messages: ModelMessage[],
+  cwd: string,
+  mcpServers: readonly acp.McpServer[],
+): Promise<Map<string, SkillEntry>> {
   // Discovered once per session: a skill added mid-session is picked up by the
-  // next session, not by every prompt. The catalog lives in this one message so
-  // the tool descriptions stay free of it.
+  // next session, not by every prompt. The catalog lives in the system prompt
+  // so the tool descriptions stay free of it.
   const roots = skillRoots(process.env);
   const skills = discoverSkills(roots);
   const catalog = new Map<string, SkillEntry>();
   for (const skill of skills) {
     if (!catalog.has(skill.name)) catalog.set(skill.name, skill);
   }
+  const previous = sessions.get(sessionId);
+  if (previous) await previous.mcp.close().catch(() => undefined);
+  const mcp = await connectMcpServers(mcpServers, cwd);
   sessions.set(sessionId, {
     pendingPrompt: null,
     modelId: process.env.AOE_AGENT_MODEL ?? DEFAULT_MODEL,
     messages,
     skills: catalog,
-    instructions: catalog.size ? skillPreamble(catalog) : null,
+    instructions: systemPrompt(cwd, catalog),
     skillDirs: roots,
+    mcp,
   });
+  return catalog;
 }
 
-/** The catalog message, kept short: it is paid for on every request. */
-function skillPreamble(skills: Map<string, SkillEntry>): string {
-  const lines = [...skills.values()].map(
-    (skill) => `- ${skill.name}: ${skill.description}`,
-  );
-  return [
-    "Skills are available. When a task matches one, call the Skill tool with its name to read the full instructions.",
-    ...lines,
-  ].join("\n");
+async function announceSkills(
+  client: acp.AgentContext,
+  sessionId: string,
+  skills: Map<string, SkillEntry>,
+): Promise<void> {
+  await client
+    .notify("session/update", {
+      sessionId,
+      update: {
+        sessionUpdate: "available_commands_update",
+        availableCommands: skillCommands(skills),
+      },
+    })
+    .catch(() => undefined);
 }
 
 function randomHexId(): string {
@@ -539,10 +569,14 @@ function main() {
           image: false,
           audio: false,
         },
+        mcpCapabilities: {
+          http: true,
+          sse: true,
+        },
       },
     }))
     .onRequest("authenticate", () => ({}))
-    .onRequest("session/new", async () => {
+    .onRequest("session/new", async ({ params, client }) => {
       const sessionId = randomHexId();
       const artifactDir = process.env.AOE_ARTIFACT_DIR;
       // Best-effort: a non-writable artifact dir must not block the clear.
@@ -557,20 +591,29 @@ function main() {
           );
         }
       }
-      startSession(sessionId, []);
+      const skills = await startSession(
+        sessionId,
+        [],
+        params.cwd,
+        params.mcpServers ?? [],
+      );
+      await announceSkills(client, sessionId, skills);
       return { sessionId };
     })
-    .onRequest("session/load", async ({ params }) => {
+    .onRequest("session/load", async ({ params, client }) => {
       // AoE replays UI events itself; restore only this native model context.
       const artifactDir = process.env.AOE_ARTIFACT_DIR;
       if (!artifactDir) throw new Error("Session persistence is unavailable");
       const messages = await loadTranscript(artifactDir, params.sessionId);
-      startSession(
+      const skills = await startSession(
         params.sessionId,
         elideOldToolOutput(
           messages as unknown as StoredMessage[],
         ) as unknown as ModelMessage[],
+        params.cwd,
+        params.mcpServers ?? [],
       );
+      await announceSkills(client, params.sessionId, skills);
       return {};
     })
     .onRequest("session/set_mode", () => ({}))

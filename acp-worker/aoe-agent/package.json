@@ -19,6 +19,7 @@
     "@agentclientprotocol/sdk": "^2.4.0",
     "@ai-sdk/anthropic": "^4.0.109",
     "@ai-sdk/google": "^4.0.127",
+    "@ai-sdk/mcp": "2.0.119",
     "@ai-sdk/openai": "^4.0.124",
     "@ai-sdk/openai-compatible": "^3.0.95",
     "ai": "^7.0.182",

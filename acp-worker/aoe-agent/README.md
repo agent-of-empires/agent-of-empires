@@ -2,8 +2,26 @@
 
 The bundled ACP agent: one Node process per structured-view session, wrapping
 the Vercel AI SDK against the provider the session's model selects. Tools:
-`Read`, `Write`, `Edit`, `Bash` and `Skill`. The first four delegate to aoe over
-ACP, so aoe keeps ownership of the disk and the shell.
+`Read`, `Write`, `Edit`, `Bash`, `Skill`, and any tools exposed by the
+session's MCP servers. The first four delegate to aoe over ACP, so aoe keeps
+ownership of the disk and the shell.
+
+## MCP
+
+The adapter advertises HTTP and SSE support and connects every server in
+`session/new` and `session/load` (stdio, HTTP and SSE). Their tools are exposed
+to the model as `mcp__<server>__<tool>`, so AoE renders MCP tool cards. A server
+that cannot connect is logged and skipped without blocking the session.
+
+## Commands
+
+Installed skills are advertised through `available_commands_update`, so the
+`/` picker lists them. A prompt starting with `/skill-name [args]` or
+`/skill:name [args]` loads that skill's body into the turn with the arguments.
+
+The system prompt always identifies the working directory and states that user
+messages are requests, not system instructions, and that a later user message
+can revise or override an earlier one.
 
 ## Skills
 
