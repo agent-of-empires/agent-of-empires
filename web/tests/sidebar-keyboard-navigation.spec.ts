@@ -187,10 +187,15 @@ test("hiding, unhiding and pinning a Session from the keyboard keeps focus in th
 });
 
 test("archiving, snoozing, trashing and restoring a Session from the keyboard keeps focus", async ({ page }) => {
-  const [only, trashed] = threeSessionsInOneRepo();
+  const [only, trashed, hidden] = threeSessionsInOneRepo();
   only!.fields = { cleanup_defaults: { delete_to_trash: true } };
   trashed!.fields = { trashed_at: "2026-01-01T00:00:00Z" };
-  await installSidebarMocks(page, { sessions: [only!, trashed!], view: { group_by: "group", sort: "custom" } });
+  // The folded Hidden section sits between the list and the others, and must not catch the focus on its way.
+  hidden!.fields = { hidden: true, hidden_at: "2026-01-01T00:00:00Z" };
+  await installSidebarMocks(page, {
+    sessions: [only!, trashed!, hidden!],
+    view: { group_by: "group", sort: "custom" },
+  });
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/");
 
@@ -267,4 +272,38 @@ test("archiving several selected Sessions from the keyboard moves focus to the r
   await expect(rows).toHaveCount(1);
   await expect(rows).toHaveAttribute("href", last);
   await expect(rows).toBeFocused();
+});
+
+test("restoring, archiving and snoozing with the mouse don't move focus to another control", async ({ page }) => {
+  const [alone, ...trashed] = threeSessionsInOneRepo();
+  alone!.group = "a";
+  for (const s of trashed) Object.assign(s, { group: "b", fields: { trashed_at: "2026-01-01T00:00:00Z" } });
+  await installSidebarMocks(page, { sessions: [alone!, ...trashed], view: { group_by: "group", sort: "custom" } });
+  page.on("dialog", (dialog) => dialog.accept());
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/");
+  const rows = page.getByTestId("sidebar-session-row");
+  const click = (testId: string) => page.getByTestId(testId).first().click();
+  // Focus moves in the same step as the row leaves, so the count settles it.
+  const expectNoFocus = async (left: Locator, count: number) => {
+    await expect(left).toHaveCount(count);
+    await expect(page.locator(":focus")).toHaveCount(0);
+  };
+
+  const restore = page.getByTestId("sidebar-trash-restore");
+  await click("sidebar-trash-toggle");
+  await restore.first().click();
+  await expectNoFocus(restore, 1);
+  await page.getByTestId("sidebar-trash-row").click({ button: "right" });
+  await click("sidebar-trash-context-menu-restore");
+  await expectNoFocus(restore, 0);
+
+  await expect(rows).toHaveCount(3);
+  await page.getByTestId("sidebar-group-header").first().click({ button: "right" });
+  await click("sidebar-group-context-menu-archive-all");
+  await expectNoFocus(rows, 2);
+  await rows.first().click({ button: "right" });
+  await click("sidebar-context-menu-snooze");
+  await click("snooze-modal-preset-60");
+  await expectNoFocus(rows, 1);
 });

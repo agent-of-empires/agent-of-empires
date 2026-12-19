@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { WorkspaceSidebar } from "../WorkspaceSidebar";
@@ -110,6 +110,15 @@ describe("the Hidden section", () => {
   const setGroupHidden = (header: HTMLElement) => {
     fireEvent.contextMenu(header);
     fireEvent.click(screen.getByTestId("sidebar-group-context-menu-hide"));
+  };
+  /** Focus is shown, as after a key press; jsdom can't tell. The browser tests cover keyboard and mouse. */
+  const showFocus = () => {
+    const query = Element.prototype.querySelector;
+    const spy = vi.spyOn(Element.prototype, "querySelector");
+    spy.mockImplementation(function (this: Element, selector: string) {
+      return query.call(this, selector === ":focus-visible" ? ":focus" : selector);
+    });
+    onTestFinished(() => spy.mockRestore());
   };
   const hideRequests = () =>
     fetchSpy.mock.calls
@@ -260,6 +269,7 @@ describe("the Hidden section", () => {
   });
 
   it("moves focus to the Hidden toggle when the last visible Group is hidden from the keyboard", async () => {
+    showFocus();
     const live = [ws("last", { group_path: "work" })];
     const { rerender } = render(sidebar(live, sidebarProps(live)));
     const header = within(screen.getByTestId("sidebar-group-header")).getByRole("button", { expanded: true });
@@ -274,6 +284,7 @@ describe("the Hidden section", () => {
   });
 
   it("moves focus to Snoozed & archived, not Hidden, when Archive all takes the only visible Group", async () => {
+    showFocus();
     vi.stubGlobal("confirm", () => true);
     const hidden = ws("other", { group_path: "old", hidden: true, hidden_group: "old" });
     const over = { hiddenGroups: { default: ["old"] } };
@@ -305,6 +316,7 @@ describe("the Hidden section", () => {
   });
 
   it("moves focus to the restored header when the only Group, folded, is unhidden", async () => {
+    showFocus();
     const hidden = [ws("last", { group_path: "work", hidden: true, hidden_group: "work" })];
     const { rerender } = render(sidebar(hidden, sidebarProps(hidden, { hiddenGroups: { default: ["work"] } })));
     fireEvent.click(screen.getByTestId("sidebar-hidden-toggle"));

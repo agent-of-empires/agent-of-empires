@@ -75,13 +75,15 @@ export function onSidebarArrowKey(e: KeyboardEvent<HTMLElement>): void {
  * Once `item`, a Group header button or a session row, leaves the sidebar while it holds focus (as after Archive all
  * or Hide), move focus to the nearest one still there: the next ones first, then the previous ones nearest first. A
  * header looks only at Group headers, a row at its own list first. With none left, focus goes to a Group header or
- * live row that came back (Unhide), or to the toggle of `to`, the section that takes it.
+ * live row that came back (Unhide), or to the toggle of `to`, the section that takes it. Focus that came from a
+ * pointer isn't moved.
  */
 export function refocusNearbyWhenRemoved(item: HTMLElement, to?: Section, timeoutMs = 10_000): void {
   const sidebar = item.closest<HTMLElement>(SIDEBAR);
   if (!sidebar) return;
-  // The Snoozed & archived toggle is a header for the arrow keys, not a Group.
-  const items = navItems(sidebar).filter((el) => !item.closest(GROUP_HEADER) || el.closest(GROUP_HEADER));
+  // The arrow keys also stop at section toggles and suggestions, which are neither a Group nor a Session.
+  const kinds = item.closest(GROUP_HEADER) ? GROUP_HEADER : `${GROUP_HEADER}, ${SESSION_ROW}`;
+  const items = navItems(sidebar).filter((el) => el === item || el.closest(kinds));
   const rows = document.getElementById(item.getAttribute("aria-controls") ?? "");
   const list = item.closest(`[${ROWS}]`);
   // A parent can go with its last subgroup, so every candidate is kept and checked when it's time.
@@ -112,11 +114,12 @@ export function refocusWhenRemoved(
   // Focus leaving while the item is still mounted (a click elsewhere, even on nothing) means the user moved on.
   // Chrome also fires focusout as a focused node is removed, before it's detached, so the check waits a task: by
   // then a removed item is gone and a deserted one is still there.
-  let held = box.contains(document.activeElement);
-  const onFocusIn = () => (held = true);
+  const focusShown = () => box.querySelector(":focus-visible") !== null;
+  let held = focusShown();
+  const onFocusIn = () => (held = focusShown());
   const onFocusOut = () =>
     setTimeout(() => {
-      if (item.isConnected) held = box.contains(document.activeElement);
+      if (item.isConnected && !box.contains(document.activeElement)) held = false;
     }, 0);
   box.addEventListener("focusin", onFocusIn);
   box.addEventListener("focusout", onFocusOut);
