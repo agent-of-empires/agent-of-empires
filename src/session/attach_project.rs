@@ -1716,11 +1716,12 @@ pub struct Quiesced {
 pub(crate) fn quiesce_for_conversion(
     storage: &dyn super::SessionStore,
     instance: &super::Instance,
+    original_identity: Option<super::DirectoryIdentity>,
 ) -> Result<Quiesced> {
+    let path = Path::new(&instance.project_path);
+    verify_restore_target(path, path, original_identity)?;
     let mut quiesced = Quiesced {
-        original_identity: Some(
-            AnchoredDir::open_traversal(Path::new(&instance.project_path))?.directory_identity()?,
-        ),
+        original_identity,
         ..Quiesced::default()
     };
 
@@ -2480,6 +2481,10 @@ mod tests {
         std::fs::rename(&old, root.path().join("moved-by-user")).unwrap();
         std::fs::create_dir(&old).unwrap();
         assert!(verify_restore_target(&old, &old, Some(original_identity)).is_err());
+        let storage = super::super::Storage::new_unwatched(profile).unwrap();
+        let quiesce =
+            quiesce_for_conversion(&storage, &instance, Some(original_identity)).unwrap_err();
+        assert!(format!("{quiesce:#}").contains("could not verify the original checkout"));
         let error = prepared
             .undo
             .rejection(anyhow::anyhow!("store write refused"), true);

@@ -98,30 +98,39 @@ pub(crate) async fn attach_project(
     // workers or touching git; attach_planned repeats it under lifecycle exclusion.
     let plan_id = id.to_owned();
     let repo = repo_path.to_path_buf();
-    let (instance, plan, restarts) = run_blocking(state, &profile, id, move |storage| {
-        let instance = storage
-            .load()?
-            .into_iter()
-            .find(|row| row.id == plan_id)
-            .ok_or(crate::session::SessionGone)?;
-        let plan = crate::session::attach_project::plan(
-            &instance,
-            storage.storage().profile(),
-            &repo,
-            on_existing,
-        )?;
-        let restarts =
-            crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
-        Ok((instance, plan, restarts))
-    })
-    .await
-    .map_err(|error| {
-        if error.is::<crate::session::SessionGone>() {
-            AttachError::NotFound
-        } else {
-            AttachError::Rejected(error)
-        }
-    })?;
+    let (instance, plan, restarts, original_identity) =
+        run_blocking(state, &profile, id, move |storage| {
+            let instance = storage
+                .load()?
+                .into_iter()
+                .find(|row| row.id == plan_id)
+                .ok_or(crate::session::SessionGone)?;
+            let plan = crate::session::attach_project::plan(
+                &instance,
+                storage.storage().profile(),
+                &repo,
+                on_existing,
+            )?;
+            let restarts =
+                crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
+            let original_identity = if restarts {
+                Some(
+                    crate::session::AnchoredDir::open_traversal(Path::new(&instance.project_path))?
+                        .directory_identity()?,
+                )
+            } else {
+                None
+            };
+            Ok((instance, plan, restarts, original_identity))
+        })
+        .await
+        .map_err(|error| {
+            if error.is::<crate::session::SessionGone>() {
+                AttachError::NotFound
+            } else {
+                AttachError::Rejected(error)
+            }
+        })?;
     if restarts && was_running {
         state
             .acp_supervisor
@@ -148,7 +157,12 @@ pub(crate) async fn attach_project(
                     return Ok(None);
                 }
             }
-            crate::session::attach_project::quiesce_for_conversion(storage, &instance).map(Some)
+            crate::session::attach_project::quiesce_for_conversion(
+                storage,
+                &instance,
+                original_identity,
+            )
+            .map(Some)
         })
         .await
         .map_err(|error| {
@@ -167,6 +181,10 @@ pub(crate) async fn attach_project(
     let attach_id = id.to_owned();
     let original_path = PathBuf::from(&instance.project_path);
     let result = run_blocking(state, &profile, id, move |storage| {
+        if let Some(identity) = original_identity {
+            let path = Path::new(&instance.project_path);
+            crate::session::attach_project::verify_restore_target(path, path, Some(identity))?;
+        }
         crate::session::attach_project::attach_planned(
             storage,
             &attach_id,
