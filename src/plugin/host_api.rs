@@ -700,9 +700,6 @@ fn session_capture_set(
     match commit.outcome {
         crate::session::SidWrite::Applied => {
             let Some(existence) = existence else {
-                return Ok(json!({ "applied": true }));
-            };
-            let Some(existence) = existence else {
                 clear_absent(&storage, &session_id, captured, &expected)
                     .map_err(|error| DispatchError::internal(error.to_string()))?;
                 return Ok(json!({ "applied": true }));
