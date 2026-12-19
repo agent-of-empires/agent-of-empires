@@ -1,3 +1,3 @@
-export function isQuickTunnelHost(_hostname: string): boolean {
-  return false;
+export function isQuickTunnelHost(hostname: string): boolean {
+  return hostname.toLowerCase().endsWith(".trycloudflare.com");
 }

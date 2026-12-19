@@ -7,6 +7,7 @@ import { DashboardUpdateBanner } from "./DashboardUpdateBanner";
 import { DisconnectBanner } from "./DisconnectBanner";
 import { InstallBanner } from "./InstallBanner";
 import { PushHealthBanner } from "./PushHealthBanner";
+import { ReplacedBinaryBanner } from "./ReplacedBinaryBanner";
 import { SandboxImageBanner } from "./SandboxImageBanner";
 import { ServerSettingsBanner } from "./ServerSettingsBanner";
 import { UpdateBanner } from "./UpdateBanner";
@@ -14,11 +15,12 @@ import { UsageCountsBanner } from "./UsageCountsBanner";
 
 /**
  * The connection and update banners, one at a time, most urgent first: Disconnected, server settings
- * unavailable, Dashboard updated, the Reconnected flash, Update available, then the sandbox image. The push
- * banner may sit below that one, then the phone install banner, both except while Disconnected. The usage-counts
- * question comes last, only where `askUsageCounts` says the viewer may answer it. `onRetryServerSettings` is set
- * while /api/about has no answer. `onRetryConnection` is the Disconnected banner's Try again. The sandbox banner
- * comes from `SandboxImageProvider`, which also learns whether a higher banner is covering it.
+ * unavailable, Out of date, Dashboard updated, the Reconnected flash, Update available, then the sandbox image.
+ * The push banner may sit below that one, then the phone install banner, both except while Disconnected. The
+ * usage-counts question comes last, only where `askUsageCounts` says the viewer may answer it.
+ * `onRetryServerSettings` is set while /api/about has no answer. `onRetryConnection` is the Disconnected
+ * banner's Try again. The sandbox banner comes from `SandboxImageProvider`, which also learns whether a higher
+ * banner is covering it.
  */
 export function BannerStack({
   onRetryConnection,
@@ -30,14 +32,17 @@ export function BannerStack({
   askUsageCounts?: boolean;
 }) {
   const connection = useConnectionBanner();
-  const dashboardVersion = useAboutWatch().dashboardVersion;
+  const { dashboardVersion, replaced, restartRequested, restartAccepted, refresh } = useAboutWatch();
   const update = useUpdateBanner();
   const sandbox = useSandboxImage();
   const sandboxImage = sandbox?.banner.view ?? null;
 
   let top: ReactNode = null;
-  if (connection === "down") top = <DisconnectBanner state="down" onRetry={onRetryConnection} />;
+  if (connection === "down")
+    top = <DisconnectBanner state="down" onRetry={onRetryConnection} restarting={restartRequested} />;
   else if (onRetryServerSettings) top = <ServerSettingsBanner onRetry={onRetryServerSettings} />;
+  else if (replaced)
+    top = <ReplacedBinaryBanner replaced={replaced} onRestartAccepted={restartAccepted} onRefresh={refresh} />;
   else if (dashboardVersion !== null) top = <DashboardUpdateBanner version={dashboardVersion} />;
   else if (connection === "reconnected") top = <DisconnectBanner state="reconnected" />;
   else if (update) top = <UpdateBanner status={update.status} onDismiss={update.dismiss} />;
