@@ -75,7 +75,7 @@
         "web/src/components/settings/PluginUpdateConsentModal.tsx",
         "web/src/components/settings/agentIntegrationDetails.ts"
       ],
-      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible and a one-shot flag that takes the prompt. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous; acp.agent-profile covers how the served profile then drives the dashboard."
+      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible and a one-shot flag that takes the prompt. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. Each declared sandbox mount is listed with its source, destination and copied files. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous; acp.agent-profile covers how the served profile then drives the dashboard."
     },
     {
       "id": "settings.plugin-agent-consent-browser",
@@ -532,7 +532,7 @@
         "web/src/components/TerminalComposeSheet.tsx",
         "web/src/components/TerminalConnectionBanners.tsx"
       ],
-      "notes": "Deterministic real WebSocket and terminal consumers cover read-only agent, host and container observation, suppressed ensure/claim/resize/input/mouse/restart writes, late open and reconnect after revocation, retained callbacks and proxy refusal, no unsent replay, preserved compose drafts, accepted in-flight ensure results, and fresh writable takeover/paste. Real consumer cases revoke and restore policy while image decoding, dispatched upload responses and toolbar clipboard reads are pending; only fresh gesture admission permits later upload/paste, while dispatched upload receipts remain accepted. API tests also gate decoding before HTTP dispatch. Backend ownership heartbeat fences require the live read-only recheck; these unit cases do not claim physical tmux-lock coverage."
+      "notes": "Deterministic real WebSocket and terminal consumers cover read-only agent, host and container observation, suppressed ensure/claim/resize/input/mouse/restart writes, late open and reconnect after revocation, retained callbacks and proxy refusal, no unsent replay, preserved compose drafts, accepted in-flight ensure results, and fresh writable takeover/paste. Revocation or target change cancels pending takeover. Closing and closed sockets refuse input; a replacement socket never replays old input. Real consumer cases revoke and restore policy while image decoding, dispatched upload responses and toolbar clipboard reads are pending; only fresh gesture admission permits later upload/paste, while dispatched upload receipts remain accepted. API tests also gate decoding before HTTP dispatch. Backend ownership heartbeat fences require the live read-only recheck; these unit cases do not claim physical tmux-lock coverage."
     },
     {
       "id": "terminal.live-grid-transport",
@@ -797,12 +797,13 @@
       "components": [
         "web/src/components/LiveTerminalView.tsx",
         "web/src/components/LiveControlStrip.tsx",
+        "web/src/components/TerminalConnectionBanners.tsx",
         "web/src/components/live-terminal/useTerminalInput.ts",
         "web/src/hooks/useLiveTerminal.ts",
         "web/src/hooks/useCommandActions.ts",
         "web/src/lib/liveControl.ts"
       ],
-      "notes": "A view-only tab docks one strip above where you type (above the key bar on phones): \"Open in the TUI.\", \"Open in another Web dashboard window.\" or, without the Daemon's owner kind (#5543), \"Open in another window.\", then \"Take control to type.\"; Take control and the command palette's Take control send claim. × collapses it to a View only button, remembered per Session, surface and pane. A blocked key holds \"Not sent. Take control to type.\" for 2 s, restarted per key, and only then does a plain Tab from the terminal's input or App's keyboard proxy reach Take control; otherwise Tab stays terminal input. Take control from that escape gives focus back to the input or proxy it came from (a fine-pointer click falls back to the terminal's input; a touch tap moves nothing), and the claim follows the grid without the strip even when a fit was already queued at the click. A read-only Daemon shows a steady strip; disconnects keep the connection banner. A return from a hide of 5 s or more, long enough for the page to have been suspended, asks a socket the browser still reports OPEN for a frame and keeps it when it answers, so only a silent one is replaced; the replacement waits for a vacant claim instead of taking the pane the dead socket last reported, and its redial waits for the old socket's close so the size claim is released first. A Take control claim stays armed across a redial still waiting for its socket's close and across a replacement dial that fails before opening and across a plain Reconnect press, and a Session change drops it. A dial left CONNECTING is replaced without waiting, and a shorter tab switch leaves an OPEN socket alone. A network event that never hid the page probes the OPEN socket and keeps it when it answers. The live ping-pong cases take control through the strip; at 375px the owner's taller grid crops from the top so its input line stays visible."
+      "notes": "A view-only tab docks one strip above where you type (above the key bar on phones): \"Open in the TUI.\", \"Open in another Web dashboard window.\" or, without the Daemon's owner kind (#5543), \"Open in another window.\", then \"Take control to type.\"; Take control and the command palette's Take control send claim. × collapses it to a View only button, remembered per Session, surface and pane. A blocked key holds \"Not sent. Take control to type.\" for 2 s, restarted per key, and only then does a plain Tab from the terminal's input or App's keyboard proxy reach Take control; otherwise Tab stays terminal input. Take control from that escape gives focus back to the input or proxy it came from (a fine-pointer click falls back to the terminal's input; a touch tap moves nothing), and the claim follows the grid without the strip even when a fit was already queued at the click. A read-only Daemon shows a steady strip; disconnected typed keys report \"Not sent: terminal not connected.\" without waiting for the reconnect banner. A return from a hide of 5 s or more, long enough for the page to have been suspended, asks a socket the browser still reports OPEN for a frame and keeps it when it answers, so only a silent one is replaced; the replacement waits for a vacant claim instead of taking the pane the dead socket last reported, and its redial waits for the old socket's close so the size claim is released first. A Take control claim stays armed across a redial still waiting for its socket's close and across a replacement dial that fails before opening and across a plain Reconnect press, and a Session change drops it. A dial left CONNECTING is replaced without waiting, and a shorter tab switch leaves an OPEN socket alone. A network event that never hid the page probes the OPEN socket and keeps it when it answers. The live ping-pong cases take control through the strip; at 375px the owner's taller grid crops from the top so its input line stays visible."
     },
     {
       "id": "terminal.mobile-live-wheel-forward",
@@ -1368,6 +1369,29 @@
         "web/src/lib/generated/settingsLayout.ts"
       ],
       "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303. The fallback page in use stays when the remembered page changes (another window's pick), through a Profile switch, until a navigation. An empty /api/suggestions answer moves focus from Suggestions to the fallback page's button. #6997. The page hierarchy, aliases, default section placement, Sleep fields, and Trash fields come from the generated TypeScript projection of the Rust layout also read by the TUI, preventing cross-interface navigation drift."
+    },
+    {
+      "id": "suggestions.associated-record-links",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/SuggestionsView.test.tsx",
+        "src/components/__tests__/DashboardSuggestions.test.tsx",
+        "src/components/plugin/__tests__/PluginSlots.test.tsx"
+      ],
+      "components": [
+        "web/src/components/sidebar/rowModel.ts",
+        "web/src/components/sidebar/RowBadges.tsx",
+        "web/src/components/sidebar/SessionRowMenu.tsx",
+        "web/src/components/sidebar/SessionActions.tsx",
+        "web/src/lib/pluginUi.ts",
+        "web/src/components/plugin/PluginSlots.tsx",
+        "web/src/components/SuggestionRow.tsx",
+        "web/src/components/DashboardSuggestions.tsx",
+        "web/src/components/SuggestionsView.tsx"
+      ],
+      "notes": "A Session links its provider chip and row menu to a suggestion's associated record, and offers links carried by its row-badge and row-column status entries in the row menu. Web row status badges and columns render safe hrefs as links without activating the row. Suggestion rows link their source reference to the item's source_url. Non-http(s) or disallowed values render no link."
     },
     {
       "id": "suggestions.review-and-start",
@@ -2806,8 +2830,8 @@
       "id": "sidebar.drawer-swipe",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/hooks/useDrawerSwipe.test.ts", "tests/mobile-panes.spec.ts"],
-      "components": ["web/src/hooks/useDrawerSwipe.ts"],
+      "specs": ["src/hooks/useDrawerSwipe.test.ts", "tests/mobile-panes.spec.ts", "tests/settings-swipe.spec.ts"],
+      "components": ["web/src/hooks/useDrawerSwipe.ts", "web/src/components/settings/SettingsHeader.tsx"],
       "notes": "Active chat text selection blocks both drawer swipe directions, including selection beginning mid-gesture. Cancellation lasts through touchend; a fresh swipe works after selection clears. Browser coverage preserves a DOM selection in the mobile chat while both drawers stay closed."
     },
     {
@@ -5972,6 +5996,19 @@
       "notes": "A theme picked in one window repaints every other open window of the browser at once, including already-mounted syntax highlighting; a window refetches the theme when it becomes visible."
     },
     {
+      "id": "theme.browser-bar-color",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/lib/theme.test.ts", "tests/theme-switch.spec.ts"],
+      "components": [
+        "web/src/lib/theme.ts",
+        "web/src/components/ClockStrip.tsx",
+        "web/public/theme-bootstrap.js",
+        "web/public/sw.js"
+      ],
+      "notes": "theme-color follows the theme and the surface at the top of the page: a phone's landing page and drawer use the darker one, every other page, sign-in included, the page surface. The cached theme paints it before React and on the offline page. An installed iPhone app ignores theme-color (WebKit 325807)."
+    },
+    {
       "id": "story.settings-logging-level",
       "kind": "vitest",
       "risk": "medium",
@@ -7186,7 +7223,7 @@
         "web/src/components/settings/SettingsHeader.tsx",
         "web/src/lib/surfaces.ts"
       ],
-      "notes": "A Settings page other than Skills starts beside the nav with no panel around it, one column up to 760px at every width. Each section is a heading (14px from md up, the uppercase caption on a phone), an optional 13px line under it, then one card of rows (Layout's Diff rows too); a row with a one-line summary is about 60px with a mouse, and its hover tint runs to the card's edges. When most open rows of a section need a restart the heading carries one Needs restart, the rows that need it leave it off and are described by the heading's tag, and the rest say Applies now (Server defaults' plugin row); a section where fewer do keeps it per row, and folded rows keep their own. At 1440px and wider a titled section is two columns 920px wide, a 240px heading column and 640px rows with a 40px gap; untitled content (rows and standalone cards such as Default profile and This device) keeps 760px. #7044. Across 768px, focus on the Back that closes Settings moves to the other layout's Back both ways, and focus on nothing is left alone."
+      "notes": "A Settings page other than Skills starts beside the nav with no panel around it, one column up to 760px at every width. Each section is a heading (14px from md up, the uppercase caption on a phone), an optional 13px line under it, then one card of rows (Layout's Diff rows too); a row with a one-line summary is about 60px with a mouse, and its hover tint runs to the card's edges. When most open rows of a section need a restart the heading carries one Needs restart, the rows that need it leave it off and are described by the heading's tag, and the rest say Applies now (Server defaults' plugin row); a section where fewer do keeps it per row, and folded rows keep their own. At 1440px and wider a titled section is two columns 920px wide, a 240px heading column and 640px rows with a 40px gap; untitled content (rows and standalone cards such as Default profile and This device) keeps 760px. The custom pages follow the same rule: Security's one card has no caption repeating the title; Devices & passkeys, City Hall, Suggestions (Sources, each provider's Kinds and source settings) and each plugin's settings on Plugins are titled sections with their rows, states and buttons in one card; Suggestions' first three rows are one untitled card and its Advanced is the folded card the schema pages use, closed by default, holding the same rows. Across 768px, focus on the Back that closes Settings moves to the other layout's Back both ways, and focus on nothing is left alone. #7044, #7314."
     },
     {
       "id": "settings.row-key-reveal",

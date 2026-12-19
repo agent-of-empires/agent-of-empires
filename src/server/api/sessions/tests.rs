@@ -626,6 +626,71 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
 
 #[tokio::test]
 #[serial_test::serial]
+async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
+    use axum::body::to_bytes;
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    crate::session::config::update_config(|config| {
+        config.tools.insert(
+            "proof".into(),
+            crate::session::config::ToolSessionConfig {
+                command: "exec cat".into(),
+                ..Default::default()
+            },
+        );
+    })?;
+    let mut row = Instance::new("aux prepared pane", "/tmp");
+    row.source_profile = "default".into();
+    let id = row.id.clone();
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    for tool in [false, true] {
+        let response = if tool {
+            ensure_tool(
+                State(state.clone()),
+                Path(id.clone()),
+                Ok(Json(crate::daemon::EnsureToolBody {
+                    tool_name: "proof".into(),
+                    size: None,
+                    adoption: None,
+                })),
+            )
+            .await
+            .into_response()
+        } else {
+            ensure_terminal(
+                State(state.clone()),
+                Path(id.clone()),
+                axum::extract::Query(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
+                Ok(None),
+            )
+            .await
+            .into_response()
+        };
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 16_384).await?;
+        assert!(status.is_success(), "{tool}: {status} {body:?}");
+        let prepared: crate::daemon::TerminalTarget = serde_json::from_slice(&body)?;
+        let _owned = crate::tmux::test_helpers::TmuxTestSession::from_name(&prepared.tmux_session);
+        let receipt = prepared
+            .input_pane
+            .expect("auxiliary Ensure must return its proof");
+        let session = crate::tmux::Session::from_name(&prepared.tmux_session);
+        assert_eq!(
+            session.observe_input_pane(&receipt.identity.pane_id)?,
+            receipt
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn tool_ensure_refuses_restricted_or_degraded_runtime() {
     let _home = crate::session::test_support::isolate_app_dir();
     for (read_only, cityhall, degraded, status, code) in [
@@ -848,7 +913,9 @@ async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::R
         })?;
         *state.canonical_metadata.write().await =
             crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-        let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0).await?;
+        let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0)
+            .await?
+            .name;
         let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
         assert!(crate::tmux::session_exists(pane.name()));
         let tmux = which::which("tmux")?;
@@ -940,7 +1007,9 @@ async fn startup_reconcile_keeps_worktree_after_failed_trash_teardown() -> anyho
     })?;
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0).await?;
+    let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0)
+        .await?
+        .name;
     let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
     // Keep the pane's process alive so it counts as a live pane.
     assert!(crate::tmux::tmux_command()
@@ -1083,7 +1152,9 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
         *state.canonical_metadata.write().await =
             crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
         let pane = if crate::tmux::is_tmux_available() {
-            let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0).await?;
+            let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0)
+                .await?
+                .name;
             Some(crate::tmux::test_helpers::TmuxTestSession::from_name(name))
         } else {
             None
@@ -4364,6 +4435,42 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
     );
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn list_sessions_is_incomplete_while_a_stored_row_cannot_be_read() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let state = crate::server::test_support::build_test_app_state(vec![]);
+    let storage = Storage::new("main", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(Instance::new("readable", "/tmp/readable"));
+        Ok(())
+    })?;
+    let readable = std::fs::read(storage.sessions_path())?;
+    let mut damaged: Vec<serde_json::Value> = serde_json::from_slice(&readable)?;
+    damaged.push(serde_json::json!({"id": 5}));
+
+    for (stored, incomplete) in [(serde_json::to_vec(&damaged)?, true), (readable, false)] {
+        std::fs::write(storage.sessions_path(), stored)?;
+        let (loaded, metadata) = crate::server::reload::load_profiles_for_reload(&state.file_watch);
+        crate::server::reload::reload_state_instances_from_disk(
+            &state,
+            loaded,
+            vec![],
+            crate::server::state::StatusSource::DiskOnly,
+            0,
+            metadata,
+            Default::default(),
+        )
+        .await;
+        state.runtime.publish(&state).await?;
+        let view = list_sessions_envelope(&state, SessionFilter::default()).await?;
+        let envelope = serde_json::to_value(view)?;
+        assert_eq!(envelope["sessions"].as_array().map(Vec::len), Some(1));
+        assert_eq!(envelope["incomplete"], incomplete);
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn wait_until_left_starting_resolves_on_broadcast() {
     let mut inst = Instance::new("starting", "/tmp/wait-b");
@@ -6493,6 +6600,58 @@ mod open_file {
 }
 
 #[tokio::test]
+#[serial_test::serial]
+async fn queued_send_refuses_a_durable_command_edit_before_ensure() -> anyhow::Result<()> {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("queued send", "/tmp");
+    row.source_profile = "default".into();
+    row.command = "old-command".into();
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let (entered, release) =
+        lifecycle::launch_hook_gate::arm(&row.id, lifecycle::launch_hook_gate::Stage::BeforeLocks);
+    let id = row.id.clone();
+    let pending = tokio::spawn(async move {
+        Box::pin(send_message(
+            State(state),
+            Path(id),
+            Ok(Json(SendMessageRequest {
+                message: "do not deliver".into(),
+                revive: true,
+            })),
+        ))
+        .await
+        .into_response()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered).await??;
+    let storage = crate::session::Storage::new_unwatched("default")?;
+    storage.update(|rows, _| {
+        rows[0].command = "peer-command".into();
+        Ok(())
+    })?;
+    release
+        .send(())
+        .map_err(|_| anyhow::anyhow!("Ensure exited before release"))?;
+
+    let response = pending.await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    let error: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(error["error"], "lifecycle_superseded", "{error}");
+    let stored = storage.load()?;
+    assert_eq!(stored[0].command, "peer-command");
+    assert_eq!(stored[0].lifecycle_generation, row.lifecycle_generation);
+    assert!(stored[0].lifecycle_reservation.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn send_message_refreshes_instance_after_instance_lock() {
     let _home = crate::session::test_support::isolate_app_dir();
     let inst = make_test_instance();
@@ -6607,7 +6766,12 @@ async fn start_paths_refuse_archived_and_trashed_sessions() {
             let mut inst = make_test_instance();
             shelve(&mut inst);
             inst.status = Status::Stopped;
+            inst.source_profile = "default".into();
             let id = inst.id.clone();
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![inst.clone()],
+            );
             let state = crate::server::test_support::build_test_app_state(vec![inst]);
             let response = match which {
                 "start" => start_session(
@@ -6897,6 +7061,16 @@ async fn start_rechecks_the_stored_row() {
 #[tokio::test]
 #[serial_test::serial]
 async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
+    assert_send_delivers_captured_snippet(false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn fresh_send_uses_peer_launch_committed_before_admission() {
+    assert_send_delivers_captured_snippet(true).await;
+}
+
+async fn assert_send_delivers_captured_snippet(peer_committed: bool) {
     if crate::tmux::tmux_command().arg("-V").output().is_err() {
         crate::test_require::skip_or_fail("tmux not available");
         return;
@@ -6915,6 +7089,8 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
         .unwrap();
     let id = inst.id.clone();
     let pane = crate::tmux::Session::generate_name(&id, &inst.title);
+    let received = project.path().join("received");
+    let reader = "exec cat > received";
     let created = crate::tmux::tmux_command()
         .args([
             "new-session",
@@ -6923,7 +7099,7 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
             &pane,
             "-c",
             project.path().to_str().unwrap(),
-            "cat",
+            reader,
         ])
         .status();
     assert!(
@@ -6934,14 +7110,29 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
     let pane_id = crate::tmux::test_helpers::only_pane_id(&pane);
     crate::tmux::test_helpers::wait_for_pane_command(&pane_id, "cat");
     crate::tmux::refresh_session_cache();
+    let cached_generation = inst.lifecycle_generation;
     let state = crate::server::test_support::build_test_app_state(vec![inst]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    if peer_committed {
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                rows[0].lifecycle_generation += 1;
+                rows[0].command = "cat".into();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            state.instances.read().await[0].lifecycle_generation,
+            cached_generation
+        );
+    }
     let response = send_message(
         State(state),
         Path(id),
         Ok(Json(SendMessageRequest {
             message: "Captured snippet: prefix\x1b[200~code 雪\x1b[201~following text".to_string(),
-            revive: false,
+            revive: peer_committed,
         })),
     )
     .await
@@ -6956,21 +7147,19 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
         "{}",
         String::from_utf8_lossy(&response_body)
     );
-    let expected = "Captured snippet: prefixcode 雪following text";
+    let expected = "Captured snippet: prefixcode 雪following text\n";
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    let captured = loop {
-        let output = crate::tmux::tmux_command()
-            .args(["capture-pane", "-p", "-t", &pane])
-            .output()
-            .expect("tmux capture-pane");
-        let captured = String::from_utf8_lossy(&output.stdout).into_owned();
-        if captured.contains(expected) || std::time::Instant::now() >= deadline {
-            break captured;
+    loop {
+        let delivered = std::fs::read_to_string(&received).unwrap_or_default();
+        if delivered == expected {
+            break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    };
-    assert!(captured.contains(expected), "{captured:?}");
-    assert!(!captured.contains('\x1b'), "{captured:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reader received {delivered:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 /// #4116: web `/send` rechecks the stored row under the lifecycle lock, so a peer's archive or
 /// purge of a session with a live pane refuses the keystrokes, and an archive survives the send.

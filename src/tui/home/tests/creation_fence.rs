@@ -967,3 +967,38 @@ fn a_paste_over_the_setup_failed_dialog_goes_nowhere() {
         );
     }
 }
+
+/// Skipping the trust prompt, or a trust review that cannot be built, sends an explicit refusal.
+#[test]
+#[serial]
+fn a_skipped_or_unreviewable_repo_trust_sends_a_refusal() {
+    use crate::tui::session_feed::CommandFailure;
+    // (repo config body, whether the trust prompt opens and is skipped with `n`)
+    for (config, prompted) in [
+        ("[hooks]\non_create = [\"exit 3\"]\n", true),
+        ("[hooks", false),
+    ] {
+        let CreationTestEnv {
+            mut view,
+            project_dir,
+            _guard,
+            _temp,
+        } = setup_creation_test_env();
+        let mut fail = view.session_feed.creation_failure_driver_for_test();
+        view.session_feed
+            .publish_for_test(creation_snapshot(vec![], "test", 1));
+        view.apply_session_feed();
+        let dir = project_dir.join(".agent-of-empires");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), config).unwrap();
+
+        view.review_creation_trust(creation_data(&project_dir, "Trust", "test"), false);
+        assert_eq!(view.repo_trust_dialog.is_some(), prompted, "{config}");
+        if prompted {
+            view.handle_key(key(KeyCode::Char('n')), None);
+        }
+        let sent = fail(CommandFailure::Rejected("done".into()));
+        assert_eq!(sent.trust_hooks, Some(false), "{config}");
+        assert!(sent.trust_review.is_none(), "{config}");
+    }
+}

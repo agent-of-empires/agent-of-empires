@@ -198,7 +198,9 @@ any = [
     { line_regex = ['^\s*\x{276F}\s*(?:[^\s1-9]|$)'] },
     { line_regex = ['^\s*(?:\x{276F}\s*)?1\.'], min_lines = 2 },
   ] },
-  { region = "collapsed_recent", contains = ["running in bypass permissions mode", "yes, i accept"] },
+  { region = "collapsed_recent", contains = ["running in bypass permissions mode", "yes, i accept"], all = [
+    { region = "bottom_non_empty_lines(3)", regex = ['(?i)\benter\s+to\s+confirm\b'] },
+  ] },
 ]
 not = [{ region = "prompt_box_body", line_regex = ['^\x{276F}'] }]
 

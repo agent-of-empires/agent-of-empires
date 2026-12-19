@@ -21,7 +21,7 @@ pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
 pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
-pub(crate) use session::{submit_text, InputPane, SubmitText};
+pub(crate) use session::{InputPane, InputTargetChanged};
 pub use session::{
     PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
     VT_OWNER_TTL,
@@ -42,20 +42,6 @@ pub fn tmux_pipe_version_supported(version: &str) -> bool {
     #[cfg(unix)]
     {
         vt::parse_tmux_pipe_support(version) == Some(true)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = version;
-        false
-    }
-}
-
-#[doc(hidden)]
-#[cfg(feature = "e2e-tests")]
-pub fn tmux_pipe_input_version_supported(version: &str) -> bool {
-    #[cfg(unix)]
-    {
-        vt::parse_tmux_pipe_input_support(version) == Some(true)
     }
     #[cfg(not(unix))]
     {
@@ -521,6 +507,14 @@ impl TmuxCommandDeadline {
     }
 
     pub(crate) fn run(&self, cmd: &mut Command) -> std::io::Result<Output> {
+        self.run_with_stdin(cmd, Stdio::null())
+    }
+
+    pub(crate) fn run_with_stdin(
+        &self,
+        cmd: &mut Command,
+        stdin: Stdio,
+    ) -> std::io::Result<Output> {
         let remaining = self.remaining();
         if remaining.is_zero() {
             return Err(std::io::Error::new(
@@ -528,7 +522,7 @@ impl TmuxCommandDeadline {
                 "tmux operation deadline elapsed",
             ));
         }
-        run_tmux_command_with_timeout_inner(cmd, remaining)
+        run_tmux_command_with_timeout_inner(cmd.stdin(stdin), remaining)
     }
 }
 #[cfg(test)]
@@ -542,7 +536,6 @@ fn run_tmux_command_with_timeout_inner(
 ) -> std::io::Result<Output> {
     #[cfg(test)]
     TMUX_COMMAND_EXECUTIONS.with(|count| count.set(count.get() + 1));
-    cmd.stdin(Stdio::null());
     match crate::process::run_with_timeout(cmd, timeout)? {
         Some(output) => Ok(output),
         None => Err(std::io::Error::new(

@@ -42,7 +42,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -311,6 +311,38 @@ target = "extensions/session-id.js"
 - Each resolved config directory has its own record, because a profile can resolve `config_dir` differently. Declining the first offer is remembered for that directory, so the same install is not offered again there. Declining an update keeps the files AoE installed in that directory and remembers the declined version. A plugin version bump that ships the same files in the same directory needs no new answer.
 - Removing the plugin removes the files AoE recorded. The extension runs inside the Agent process and inherits that process's user and sandbox, as [ADR 0008](adr/0008-agent-integrations-are-plugins.md) describes.
 
+### Sandbox config mounts (API 55)
+
+`[[agent_integrations.sandbox_mounts]]` declares the agent config directories a sandbox seeds into its store. It requires `api_version >= 55`, a nonblank `command` and a host implementing it. Rows are honoured only when a reserved-namespace plugin takes over a bundled tool, and each row's `host_dir` and `container_dir` must equal a row of the bundled fallback. Omitting the table, or declaring it empty, inherits the fallback rows; a non-empty array replaces them. Credentials are not declarable: when any row lists a credential or home seed file name (such as `.credentials.json` or `.claude.json`, compared without regard to case) in `copy_files`, `copy_dirs` or `preserve_files`, the whole declaration is ignored and the fallback rows apply. The same holds when any row is not pinned to a fallback row. A path that is absolute, non-ASCII or has a `.` or `..` segment is a manifest error, not a fallback.
+
+```toml
+[agent_integrations.launch.container_env]
+CLAUDE_CONFIG_DIR = "/root/.claude"
+
+[[agent_integrations.sandbox_mounts]]
+host_dir = ".claude"
+container_dir = ".claude"
+config_dir_env_var = "CLAUDE_CONFIG_DIR"
+copy_files = ["settings.json", "CLAUDE.md"]
+preserve_files = ["settings.json"]
+follow_imports_in = ["CLAUDE.md"]
+native_state = ["projects/*/memory.md"]
+home_seed_files = [{ name = ".claude.json", seed = "claude_onboarding" }]
+```
+
+- `host_dir` is relative to the home directory and `container_dir` to `/root`; the latter is the row's unique key. Every path is relative, has no `.` or `..` segment, and is at most 256 bytes. At most 4 rows, and at most 32 entries per list.
+- `config_dir_env_var` is a `launch.container_env` key whose value is `/root/<container_dir>`.
+- `copy_files` refresh from the host each launch. `copy_dirs` seed only while individually absent in the store. `preserve_files` is a subset of `copy_files` that is not overwritten once present. `native_state` holds guarded globs relative to the mount, where `*` is the only wildcard. `host_process_markers` and `follow_imports_in` (files whose imports are followed, such as `CLAUDE.md`) are plain names. A `copy_files` entry must not equal or sit under a `copy_dirs` entry. Each `follow_imports_in` file must be in `copy_files` and not in `preserve_files`. Every directory and name in a row is ASCII, so no name can fold onto a credential file on a case-folding filesystem. `retains_native_resume = true` on any row keeps native resume for the agent.
+- `home_seed_files` names a host-owned seed, `claude_onboarding` (`.claude.json`) or `github_credential_gitconfig` (`.sandbox-gitconfig`). `name` must be that seed's file name; the plugin never supplies content.
+
+Current limits of a takeover's rows, which core does not yet apply:
+
+- `retains_native_resume` is ignored. The resume check reads only the bundled fallback's rows.
+- The first fill of a new store uses the fallback's copy lists. An explicit array replaces the lists for later refreshes, but cannot leave a fallback file out of a new store's first fill.
+- Imports named in `follow_imports_in` are followed from the sandbox store copy, so a file the sandbox wrote survives while the host file is absent, as for the bundled agents.
+
+The install and update consent prompt lists each row a launch applies: its source, its destination and the files copied.
+
 ### Report and reply files
 
 The provider writes `integration-<plugin id>.json` in the session's private hook directory, `/tmp/aoe-hooks-<effective uid>/<instance id>/`. A sandboxed session has only that one directory bind-mounted, at `/tmp/aoe-hooks/<instance id>`, and the launch sets `AOE_INTEGRATION_DIR` to that path so a provider inside the container writes where the host reads. AoE reads that report and writes `integration-<plugin id>.reply.json` in the same directory after the user responds.
@@ -360,7 +392,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `clipboard.read` | Reading the clipboard. |
 | `clipboard.write` | Writing the clipboard. |
 | `notifications` | Showing messages in the dashboard and the TUI with `ui.notify`, and sending them to the user's devices as [push notifications](#phone-notifications). |
-| `browser_open` | Opening a URL in the user's browser from a command `action`, the worker method [`ui.open_url`](#opening-a-url), or a page's [`openUrl`](#page-bridge) (on a host with schema 45 or newer). |
+| `browser_open` | Opening a URL in the user's browser from a command `action`, the worker method [`ui.open_url`](#opening-a-url), a page's [`openUrl`](#page-bridge) (on a host with schema 45 or newer), or a row status link from the TUI session menu or command palette. |
 | `composer.read` | Reading a click-scoped snapshot of the active ACP composer draft from a `composer-action`. |
 | `composer.write` | Publishing a host-validated draft edit from a `composer-action` UI-state payload. |
 | `acp.capabilities.read` | Discovering available agents and their advertised models/modes via `acp.capabilities.get` (`api_version >= 9`). |
@@ -569,7 +601,7 @@ Writing a per-project value sends `plugin.settings.changed` with the usual `{ re
 | `workspace_repos` | array | One `{ source_path, branch, worktree_path }` per repo checkout of a multi-repo workspace; empty otherwise. `branch` is the branch recorded at workspace creation and can be stale; read `worktree_path` for the live checkout. |
 | `worktree` | object | `{ branch, main_repo_path, managed_by_aoe }`; present only for worktree sessions. |
 | `error` | object | `{ kind, message, hint }`, why the session's agent failed to start; present only when `status` is `Error` and the daemon recorded the failure since it started. `kind` is a stable identifier such as `incompatible_agent_version`, `sandbox_login_required` or `startup_failed` (no diagnosed cause); `hint`, when present, says how to fix it, usually a command to run. |
-| `suggestion` | object | `{ provider_id, id, source_url? }` for a session started from a published suggestion, absent otherwise. `source_url` is the item's own source, stamped by the host when it claimed the link, so a provider can bind the thing the session is about (a pull request, an issue) instead of inferring it from the checkout's branch. |
+| `suggestion` | object | `{ provider_id, provider_name, id, profile?, source_url? }` for a session started from a published suggestion, absent otherwise. `provider_name` is the provider's manifest name, or its id when the provider is unavailable. `source_url` is the item's own source, stamped by the host when it claimed the link, so a provider can bind the thing the session is about (a pull request, an issue) instead of inferring it from the checkout's branch. |
 
 `trashed`, `unread`, `workspace_repos` (and its `worktree_path` entries), `worktree`, `suggestion` and `error` were added after the first release; they are additive RPC fields and do not change the manifest `api_version`. Treat a missing key as absent on an older host.
 
@@ -1234,7 +1266,7 @@ A worker with `browser_open` can call `ui.open_url` with `{ "url", "title"?, "se
 
 `status-bar`, `header-start`, `detail-badge` and `composer-status` also take an integer `order`, default 0, lowest first; ties keep plugin id then entry id order. In the terminal UI they render as text and tone in the status line, `header-start` first; icons, tooltips and links are web only. `composer-status` has no terminal rendering.
 
-`row-badge` items on terminal session rows render items with `text` or `tooltip`, using `tooltip` when `text` is absent. With no `items` list, the top-level `row-badge` uses `tooltip` as a fallback label for missing `text`. `row-column` renders text only; the TUI omits icons and links. The status strip is right-aligned. In the local session list, it appears before the activity age when enabled, and its bounded lane considers one item per plugin before considering a second item from any plugin. Items may be truncated or omitted when space runs out.
+`row-badge` items on terminal session rows render items with `text` or `tooltip`, using `tooltip` when `text` is absent. With no `items` list, the top-level `row-badge` uses `tooltip` as a fallback label for missing `text`. `row-column` takes `{ text, tone?, tooltip?, href?, sort_value?, filter_values? }`. In the web dashboard an `href` makes the text a link. A host that predates `href` on `row-column` refuses the whole push with `invalid_params`; send it again without `href` there. In the TUI, an active plugin with the `browser_open` capability offers links carried by its `row-badge` and `row-column` entries from the session row menu and command palette as **Open <label> in <provider>** (or **Open in <provider>** without a label). The status strip is right-aligned. In the local session list, it appears before the activity age when enabled, and its bounded lane considers one item per plugin before considering a second item from any plugin. Items may be truncated or omitted when space runs out.
 
 For a row badge or its individual items, set `presentation` to `"glyph"` when the TUI `text` is a glyph. The default is `"text"`; both values are accepted explicitly. A glyph uses one separator cell and text uses two. Tooltip fallback always uses text spacing. The `icon` field is web-only and does not determine terminal spacing. In remote home, the gap between the status strip and project path remains two cells.
 

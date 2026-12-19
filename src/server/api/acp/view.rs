@@ -1178,6 +1178,7 @@ fn claim_handoff_in(
             op: LifecycleOperation::Launch,
             generation,
             at: crate::time::Timestamp::now(),
+            owner: None,
         });
         row.terminal_handoff
             .as_mut()

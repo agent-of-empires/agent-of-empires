@@ -2969,8 +2969,13 @@ impl HomeView {
             .as_ref()
             .and_then(live_send::LiveSendWorker::pinned_identity)
             .filter(|_| live);
+        let receipt = self
+            .live_send_worker
+            .as_ref()
+            .and_then(live_send::LiveSendWorker::input_receipt)
+            .filter(|_| live && pinned.is_none());
         let retargeted = self.preview_capture_worker.as_mut().is_some_and(|worker| {
-            worker.set_target(desired.as_deref().unwrap_or_default(), pinned)
+            worker.set_bound_target(desired.as_deref().unwrap_or_default(), pinned, receipt)
         });
         if retargeted || self.preview_capture_target != desired {
             let terminal_mode = if matches!(&self.view_mode, ViewMode::Terminal) {
@@ -3079,7 +3084,7 @@ impl HomeView {
             worker.restore_latest(frame);
             return;
         }
-        if frozen && !(self.live_pinned_pane().is_some() && frame.content.is_empty()) {
+        if frozen && !(worker.is_bound_target() && frame.content.is_empty()) {
             // While frozen, a routine fresh frame would shift the held content out from
             // under the reader, so apply only when the held snapshot cannot cover the read
             // and this frame extends coverage, or was captured at the full budget and
@@ -3099,7 +3104,8 @@ impl HomeView {
         // into the cache without copying its content.
         let frame_budget = frame.budget;
         let content_is_empty = frame.content.is_empty();
-        let captured_lines = select(self).store_capture(
+        let cache = select(self);
+        let captured_lines = cache.store_capture(
             frame.content,
             id,
             frame.target,
@@ -3107,6 +3113,7 @@ impl HomeView {
             (width, height),
             frame.cursor,
         );
+        cache.input_receipt = frame.input_receipt;
 
         // An empty frame always applies: terminal / container panes forward empties so a
         // cleared shell drops its stale text, and there is no offset to clamp anyway.
@@ -3489,11 +3496,14 @@ impl HomeView {
     pub(super) fn active_preview_cursor(&self) -> Option<crate::tmux::PaneCursor> {
         let cache = self.active_preview_cache();
         let target = cache.capture_target.as_deref()?;
-        if self
-            .live_pinned_pane()
-            .or(self.preview_capture_target.as_deref())
-            != Some(target)
-        {
+        let bound = self.live_send_worker.as_ref().and_then(|worker| {
+            worker.pinned_pane().or_else(|| {
+                worker
+                    .input_receipt()
+                    .map(|receipt| receipt.identity.pane_id.as_str())
+            })
+        });
+        if bound.or(self.preview_capture_target.as_deref()) != Some(target) {
             return None;
         }
         let worker = self.preview_capture_worker.as_ref()?;

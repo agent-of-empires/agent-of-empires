@@ -738,12 +738,9 @@ mod tests {
             .unwrap()
             .success());
         assert_eq!(
-            pane_field(
-                pane,
-                "#{session_windows}|#{window_panes}|#{window_linked}|#{window_linked_sessions}"
-            ),
-            "1|1|1|1",
-            "window_linked detects sharing even when linked_sessions counts one session group"
+            pane_field(pane, "#{session_windows}|#{window_panes}"),
+            "1|1",
+            "only the shared window may cause the refusal"
         );
         let context = pane_field(pane, "#{session_id}");
         let alias_id = pane_field(&format!("={}:", alias_session.name()), "#{session_id}");
@@ -788,13 +785,19 @@ mod tests {
             .capture_revival_target()
             .unwrap()
             .expect("linked-window fixture must expose its actual original pane");
-        let error = instance
-            .kill_for_revival_locked(Some(&captured))
-            .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<LaunchIndeterminateCause>(),
-            Some(&LaunchIndeterminateCause::NonExclusivePane)
-        );
+        // Revival stops at its own probe, so ask the atomic removal separately.
+        for error in [
+            instance
+                .kill_for_revival_locked(Some(&captured))
+                .unwrap_err(),
+            crate::tmux::utils::remove_owned_pane(&captured.pane, false).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.downcast_ref::<LaunchIndeterminateCause>(),
+                Some(&LaunchIndeterminateCause::NonExclusivePane),
+                "{error:#}"
+            );
+        }
         assert!(owner_session.exists_live());
         assert!(alias_session.exists_live());
         assert_eq!(pane_field(pane, "#{pane_dead}"), "0");

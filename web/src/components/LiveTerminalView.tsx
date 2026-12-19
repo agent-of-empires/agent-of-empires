@@ -27,6 +27,7 @@ import { stripAnsi } from "../lib/ansi";
 import { usableAgentProfile } from "../lib/agentProfile";
 import { highlightsFreeTextOption } from "../lib/freeTextOption";
 import { cursorLineIndex } from "../lib/liveMouse";
+import { useConnectionBanner, useTerminalConnectionBanner } from "../hooks/useConnectionBanner";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
@@ -151,6 +152,22 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     safeRemoveItem(stripCollapseKey);
     setStripCollapsed(false);
   }, [stripCollapseKey]);
+  const [blockedHold, setBlockedHold] = useState<{ text: string; allowWhileOwner: boolean } | null>(null);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const holdNotice = useCallback((text: string, allowWhileOwner = false) => {
+    setBlockedHold({ text, allowWhileOwner });
+    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    holdTimerRef.current = setTimeout(() => {
+      holdTimerRef.current = null;
+      setBlockedHold(null);
+    }, BLOCKED_HOLD_MS);
+  }, []);
+  useEffect(
+    () => () => {
+      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    },
+    [],
+  );
   // Read-only live routes observe existing panes; their backend fences forbid creation, claims and resizing.
   const live = useLiveTerminal(
     !errorHeld && (readOnly || ensureState === "ready") ? session.id : null,
@@ -158,6 +175,11 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     wsPath,
     receiveAgentClipboard,
     clearPipeNoticeDismissal,
+    (reason) => {
+      if (reason === "unconfirmed") holdNotice("Terminal input was not confirmed.", true);
+      else if (reason === "not_owner") holdNotice("Not sent. Take control to type.");
+      else holdNotice("Not sent: terminal not connected.");
+    },
   );
   // The viewport hook supplies the iOS-regular-Safari bottom inset and the occlusion-based keyboardOpen used to
   // gate the pane's sizing latch (occlusion is what shrinks the container, whichever element is focused).
@@ -274,14 +296,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     if (claimingTimerRef.current) clearTimeout(claimingTimerRef.current);
     claimingTimerRef.current = setTimeout(() => setClaiming(false), CLAIMING_TIMEOUT_MS);
   }, [claimAfterResize, coarse]);
-  const [blockedHold, setBlockedHold] = useState<string | null>(null);
-  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-    },
-    [],
-  );
+  const banner = useTerminalConnectionBanner(live.state, live.maxRetries);
+  const daemonBanner = useConnectionBanner();
   const blockedReason = readOnly
     ? "Not sent: this Daemon is read-only."
     : notOwner
@@ -290,24 +306,23 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         ? "Not sent: still connecting."
         : "Not sent: terminal not connected.";
   const noteBlocked = useCallback(() => {
-    setBlockedHold(blockedReason);
-    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-    holdTimerRef.current = setTimeout(() => {
-      holdTimerRef.current = null;
-      setBlockedHold(null);
-    }, BLOCKED_HOLD_MS);
-  }, [blockedReason]);
+    if (banner === null && daemonBanner === null) holdNotice(blockedReason);
+  }, [banner, daemonBanner, blockedReason, holdNotice]);
   // Holding control drops the hold at once: no notice may resize a terminal this tab sizes.
   const holdShown =
-    blockedHold !== null && !claiming && (readOnly || notOwner || !live.state.connected) ? blockedHold : null;
+    blockedHold !== null &&
+    !claiming &&
+    banner === null &&
+    daemonBanner === null &&
+    (blockedHold.allowWhileOwner || readOnly || notOwner || !live.state.connected || !live.state.ownerKnown)
+      ? blockedHold.text
+      : null;
   const { sendData, sendPaste, submitPaste, sendKeysNow, manualReconnect, reconnectAndClaim } = live;
   // Automatic redials keep the dismissal; only a reconnect the user asked for brings the notice back.
   const reconnect = useCallback(() => {
     clearPipeNoticeDismissal();
     manualReconnect();
   }, [clearPipeNoticeDismissal, manualReconnect]);
-  // Explicit sends (toolbar, paste, compose) always report a drop; typed keys only when another window has
-  // control or the Daemon is read-only, not while the connection banner already says why.
   const sendDataOrReport = useCallback(
     (data: string) => {
       const ok = sendData(data);
@@ -323,14 +338,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       return ok;
     },
     [sendPaste, noteBlocked],
-  );
-  const sendTyped = useCallback(
-    (data: string) => {
-      const ok = sendData(data);
-      if (!ok && (notOwner || readOnly)) noteBlocked();
-      return ok;
-    },
-    [sendData, noteBlocked, notOwner, readOnly],
   );
   // While view only the terminal sends no keys, so during a hold Tab can reach Take control.
   const escapeTabToTakeControl = useCallback(() => {
@@ -395,14 +402,11 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
     (text: string) => {
-      if (!submitPaste(text)) {
-        noteBlocked();
-        return false;
-      }
+      if (!submitPaste(text)) return false;
       invalidateRetainedImeContext(inputRef.current);
       return true;
     },
-    [submitPaste, noteBlocked],
+    [submitPaste],
   );
   // Drop the hidden inputs' IME context on entering and leaving a password prompt, so none of it stays in the page.
   // Only the foreground terminal may reset App's proxy.
@@ -632,15 +636,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         }`}
       />
 
-      <TerminalConnectionBanners
-        connected={live.state.connected}
-        reconnecting={live.state.reconnecting}
-        retryCount={live.state.retryCount}
-        maxRetries={live.maxRetries}
-        onRetry={reconnect}
-        paneDead={live.state.paneDead}
-        onRestart={readOnly ? undefined : retryEnsure}
-      />
+      <TerminalConnectionBanners banner={banner} onRetry={reconnect} onRestart={readOnly ? undefined : retryEnsure} />
 
       {(ensureWarning || session.initial_prompt_error) && (
         <div className="absolute left-0 right-0 top-12 z-20 flex flex-col items-center gap-2 px-3 pointer-events-none">
@@ -687,7 +683,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           setCadence={live.setCadence}
           enterReading={live.enterReading}
           returnToLive={live.returnToLive}
-          sendData={sendTyped}
+          sendData={sendDataOrReport}
           sendPaste={sendPasteOrReport}
           uploadPastedImage={uploadPastedImage}
           captureWriteAdmission={captureWriteAdmission}

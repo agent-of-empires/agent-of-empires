@@ -313,6 +313,7 @@ async fn canonical_refused_restart_preserves_launch_fields_and_snooze() {
         op: LifecycleOperation::Launch,
         generation: 1,
         at: crate::time::Timestamp::now(),
+        owner: None,
     });
     seed_profile("test", std::slice::from_ref(&victim));
     let state = native_state(&["test"]).await;

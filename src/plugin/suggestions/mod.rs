@@ -67,6 +67,17 @@ pub(crate) fn providers() -> Vec<Provider> {
         .collect()
 }
 
+/// Display name of the provider with `id`, or the built-in agent provider's name.
+pub(crate) fn provider_name(id: &str) -> Option<String> {
+    if id == AGENT_PROVIDER_ID {
+        return Some(agent::provider().name);
+    }
+    crate::plugin::registry()
+        .active()
+        .find(|p| p.id() == id)
+        .map(|p| p.manifest.name.clone())
+}
+
 /// Identifies the manifest spec a publication was validated against. Reads show
 /// only items stamped with the provider's current spec, so a worker that
 /// publishes late under an older manifest never surfaces under a newer one.
