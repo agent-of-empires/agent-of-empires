@@ -1947,6 +1947,58 @@ fn rejected_native_preparation_refuses_attachment_without_resubmitting() {
     assert!(respond(Err("no automatic retry".into())).is_none());
 }
 
+#[test]
+#[serial]
+fn restored_shell_receipt_waits_for_a_draw_after_an_existing_dialog() {
+    use crate::{daemon::MutationReceipt, tui::session_feed::SessionCommandOutcome};
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    let SessionFeedResult::Snapshot(mut snapshot) = daemon_snapshot(&env.view, &id, "Stopped")
+    else {
+        unreachable!()
+    };
+    env.view
+        .session_feed
+        .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
+    env.view.apply_session_feed();
+    let mut respond = env.view.session_feed.request_driver_for_test();
+    let lease = env.view.session_feed.native_lease_for_test();
+    env.view
+        .session_feed
+        .move_restored_shell(id, "a".repeat(64), lease)
+        .unwrap();
+    let cursor = &mut std::sync::Arc::make_mut(&mut snapshot).cursor;
+    cursor.revision += 1;
+    let destination = "restored-shell-fixture";
+    assert!(respond(Ok(SessionCommandOutcome::RestoredShellMoved(
+        MutationReceipt {
+            cursor: cursor.clone(),
+            outcome: destination.into(),
+        }
+    )))
+    .is_some());
+    env.view.info_dialog = Some(InfoDialog::new(
+        "Existing dialog",
+        "This must remain visible",
+    ));
+    env.view
+        .session_feed
+        .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+    env.view.apply_session_feed_before_input();
+    assert_eq!(
+        env.view.info_dialog.as_ref().unwrap().title(),
+        "Existing dialog"
+    );
+    env.view.info_dialog = None;
+    env.view.apply_session_feed_before_input();
+    assert!(env.view.info_dialog.is_none());
+    assert!(env.view.apply_session_feed());
+    assert_eq!(
+        env.view.info_dialog.as_ref().unwrap().title(),
+        "Runtime change"
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn snooze_shows_only_after_the_canonical_snapshot_follows_the_receipt() {

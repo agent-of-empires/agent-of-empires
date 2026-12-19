@@ -28,12 +28,12 @@ the preview and input stay on that one pane, even in a split window.
 Agent clipboard writes are not forwarded until you leave pinned Live Send.
 
 If a tmux restore leaves an unowned shell using the session's managed name,
-AoE can offer **Move Aside**. Confirm to keep the shell running under the
-displayed tmux name, then start the agent separately. AoE does not send input,
-change the conversation, or move a shared or unverifiable shell. If the shell
-cannot be moved safely, inspect it in tmux before retrying. Move Aside requires
-tmux 3.5 or later. It is not offered for custom pane startup commands or when
-tmux would run a rename hook.
+AoE can offer **Move Aside**. Confirm to keep the shell running under the shown
+tmux name, then start the agent separately. If confirmation is interrupted,
+check that name in tmux before retrying. AoE does not send input or change the
+conversation. Move Aside requires tmux 3.5 or later and is unavailable for
+attached, shared, or unverifiable panes, custom pane startup commands, and
+sessions with rename hooks.
 
 Mouse input is forwarded when the pane on screen is a full-screen app that asked for it, so clicks, drags, and the wheel reach tools like lazygit and yazi, and an agent that tracks the pointer receives hover motion. Hold `Shift` to bypass forwarding and use AoE's own selection and copy.
 

@@ -1467,6 +1467,7 @@ impl App {
             needs_full_refresh |= self.poll_dashboard_stop();
             needs_full_refresh |= self.poll_daemon_restart();
             let had_native_error = self.home.info_dialog.is_some();
+            let had_native_confirmation = self.home.confirm_dialog.is_some();
             if let Some(ready) = self.home.take_native_attachment() {
                 use crate::tui::home::panes::PaneIntent;
                 match ready.intent {
@@ -1502,7 +1503,8 @@ impl App {
                 }
                 needs_full_refresh = true;
             }
-            needs_full_refresh |= !had_native_error && self.home.info_dialog.is_some();
+            needs_full_refresh |= (!had_native_error && self.home.info_dialog.is_some())
+                || (!had_native_confirmation && self.home.confirm_dialog.is_some());
             needs_full_refresh |= self.home.apply_structured_approval_results();
 
             needs_full_refresh |= self.home.apply_restart_results();

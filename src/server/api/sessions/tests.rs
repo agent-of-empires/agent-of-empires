@@ -2339,7 +2339,8 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
     let mut row = Instance::new("restored shell", home.path().to_str().unwrap());
     row.view = crate::session::View::Terminal;
     row.source_profile = "receipt".into();
-    row.command = "sleep 60".into();
+    row.tool = "omp".into();
+    row.command = "omp".into();
     row.status = Status::Running;
     let binding = qualified_parent_binding();
     row.agent_session_id = Some(binding.session_id.clone());
@@ -2375,6 +2376,14 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
         assert!(crate::tmux::utils::RestoredShell::observe(name)?.is_none());
         return Ok(());
     }
+    let mut configured = row.clone();
+    configured.command = "sh".into();
+    ensure::check_restored_shell(&configured, "receipt-epoch")?;
+    configured.command = "env omp".into();
+    ensure::check_restored_shell(&configured, "receipt-epoch")?;
+    configured.tool = "fixture-no-agent".into();
+    configured.command.clear();
+    ensure::check_restored_shell(&configured, "receipt-epoch")?;
     let (state, storage) = terminal_start_fixture(row).await?;
     let before = std::fs::read(storage.sessions_path())?;
     let ensure = || async {
@@ -2388,10 +2397,13 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
             response.headers()[crate::daemon::ERROR_CODE_HEADER],
             "restored_shell_collision"
         );
-        start_response_json(response).await["witness"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+        let body = start_response_json(response).await;
+        let witness = body["witness"].as_str().unwrap();
+        assert_eq!(
+            body["destination"].as_str(),
+            crate::tmux::utils::restored_shell_destination(witness).as_deref()
+        );
+        witness.to_owned()
     };
     let mut epoch = HeaderMap::new();
     epoch.insert(
@@ -2423,6 +2435,7 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
     wait_for_pane_shell(&pane);
     let identity = pane_field(&pane, "#{session_id}|#{pane_id}|#{pane_pid}");
     let current = ensure().await;
+    let destination = crate::tmux::utils::restored_shell_destination(&current).unwrap();
     assert_ne!(old, current);
     assert_eq!(
         move_shell(old).await.into_response().status(),
@@ -2447,7 +2460,7 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
     wait_for_group(false).await?;
     assert_eq!(crate::process::foreground_group_leader(pid)?, Some(pid));
     assert!(captured
-        .move_aside(name)
+        .move_aside(name, &destination)
         .unwrap_err()
         .is::<crate::tmux::InputTargetChanged>());
     assert_eq!(
@@ -2461,7 +2474,7 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
     let peer = TmuxTestSession::new("restore-sharing-peer");
     tmux(&["new-session", "-d", "-s", peer.name(), "-t", name])?;
     assert!(captured
-        .move_aside(name)
+        .move_aside(name, &destination)
         .unwrap_err()
         .is::<crate::tmux::InputTargetChanged>());
     assert_eq!(
@@ -2507,6 +2520,15 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
     );
     drop(lifecycle);
 
+    tmux(&["new-session", "-d", "-s", &destination])?;
+    wait_for_pane_shell(&only_pane_id(&destination));
+    assert_eq!(
+        move_shell(current.clone()).await.into_response().status(),
+        StatusCode::CONFLICT,
+        "an unrelated shell at the predicted destination is not a receipt"
+    );
+    tmux(&["kill-session", "-t", &destination])?;
+
     assert_eq!(pane_field(&pane, "#{session_name}"), name);
     assert_eq!(
         pane_field(&pane, "#{session_id}|#{pane_id}|#{pane_pid}"),
@@ -2521,7 +2543,15 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
     .await;
     let aside = start_response_json(response).await;
     let aside = aside.as_str().unwrap();
+    assert_eq!(aside, destination);
     let aside_guard = TmuxTestSession::from_name(aside.to_owned());
+    let retry = assert_response_status(
+        move_shell(current.clone()).await.into_response(),
+        StatusCode::OK,
+        "recover the committed rename without the first receipt",
+    )
+    .await;
+    assert_eq!(start_response_json(retry).await, aside);
     assert_eq!(pane_field(&pane, "#{session_name}"), aside);
     assert_eq!(
         pane_field(&pane, "#{session_id}|#{pane_id}|#{pane_pid}"),

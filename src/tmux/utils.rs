@@ -944,6 +944,7 @@ fn restored_shell_condition(name: &str) -> String {
             ("pane_start_command", String::new()),
             ("pane_dead", "0".into()),
             ("session_windows", "1".into()),
+            ("session_attached", "0".into()),
             ("window_panes", "1".into()),
             ("window_linked", "0".into()),
             ("window_linked_sessions", "1".into()),
@@ -955,6 +956,11 @@ fn restored_shell_condition(name: &str) -> String {
             ("session-renamed", String::new()),
         ],
     )
+}
+
+pub(crate) fn restored_shell_destination(witness: &str) -> Option<String> {
+    (witness.len() == 64 && witness.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| format!("restored-shell-{}", &witness[..32]))
 }
 
 impl RestoredShell {
@@ -1016,6 +1022,8 @@ impl RestoredShell {
             &instance.source_profile,
             &instance.title,
             instance.lifecycle_generation,
+            &instance.tool,
+            &instance.command,
             &self.observation,
             &self.birth,
             &self.command,
@@ -1029,7 +1037,7 @@ impl RestoredShell {
         Ok(witness)
     }
 
-    pub(crate) fn move_aside(&self, name: &str) -> Result<String> {
+    pub(crate) fn move_aside(&self, name: &str, aside: &str) -> Result<()> {
         let pane = &self.observation;
         let pid = pane.identity.pane_pid.expect("live shell");
         anyhow::ensure!(
@@ -1039,8 +1047,9 @@ impl RestoredShell {
                 && crate::process::shell_owns_foreground_alone(pid)?,
             crate::tmux::InputTargetChanged
         );
-        let aside = format!("restored-shell-{}", uuid::Uuid::new_v4().simple());
-        let target = crate::tmux::Session::tmux_command_string_literal(&pane.identity.session_id);
+        let quote = crate::tmux::Session::tmux_command_string_literal;
+        let target = quote(&pane.identity.session_id);
+        let aside = quote(aside);
         let effect = format!(
             "rename-session -t {target} {aside} ; display-message -t {target} -p aoe-shell-moved"
         );
@@ -1071,7 +1080,7 @@ impl RestoredShell {
         }
         anyhow::ensure!(output.status.success(), "shell move outcome not confirmed");
         match std::str::from_utf8(&output.stdout)?.trim() {
-            "aoe-shell-moved" => Ok(aside),
+            "aoe-shell-moved" => Ok(()),
             "" => Err(crate::tmux::InputTargetChanged.into()),
             _ => bail!("shell move outcome not confirmed"),
         }

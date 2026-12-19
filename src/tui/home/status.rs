@@ -1374,9 +1374,9 @@ impl HomeView {
                     });
                 }
                 SessionCommandOutcome::RestoredShellMoved(receipt) => {
-                    self.info_dialog = Some(InfoDialog::sized_to_fit(
-                        "Restored Shell Moved",
-                        &format!("The shell is still running in tmux session {}. Start the agent separately when ready.", receipt.outcome),
+                    self.record_runtime_message(format!(
+                        "Restored shell moved to tmux session {}. Start the agent separately when ready.",
+                        receipt.outcome
                     ));
                 }
                 SessionCommandOutcome::Restored(receipt) => match receipt.outcome {

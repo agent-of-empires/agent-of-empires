@@ -205,6 +205,7 @@ impl RestoredShellCollision {
                 "error": code.as_str(),
                 "message": self.to_string(),
                 "witness": self.0,
+                "destination": crate::tmux::utils::restored_shell_destination(&self.0),
             })),
         )
             .into_response()
@@ -214,7 +215,13 @@ impl RestoredShellCollision {
 fn restored_shell(
     row: &Instance,
 ) -> anyhow::Result<Option<(String, crate::tmux::utils::RestoredShell)>> {
-    if row.is_structured() || row.is_sandboxed() || row.terminal_handoff.is_some() {
+    if row.is_structured()
+        || row.is_sandboxed()
+        || row.terminal_handoff.is_some()
+        || !row.terminal_launch_resolves_command()
+        || row.expects_shell()
+        || !row.launches_agent_itself()
+    {
         return Ok(None);
     }
     let name = crate::tmux::Session::generate_name(&row.id, &row.title);
@@ -281,12 +288,23 @@ pub async fn move_restored_shell(
             None,
         )?;
         let _ownership = row.try_acquire_auxiliary_locks_in(&store)?;
+        let aside = crate::tmux::utils::restored_shell_destination(&witness)
+            .ok_or(crate::tmux::InputTargetChanged)?;
+        let epoch = worker_state.runtime.epoch();
+        if let Some(shell) = crate::tmux::utils::RestoredShell::observe(&aside)? {
+            anyhow::ensure!(
+                shell.witness(&row, epoch)? == witness,
+                crate::tmux::InputTargetChanged
+            );
+            return Ok(aside);
+        }
         let (name, shell) = restored_shell(&row)?.ok_or(crate::tmux::InputTargetChanged)?;
         anyhow::ensure!(
-            shell.witness(&row, worker_state.runtime.epoch())? == witness,
+            shell.witness(&row, epoch)? == witness,
             crate::tmux::InputTargetChanged
         );
-        shell.move_aside(&name)
+        shell.move_aside(&name, &aside)?;
+        Ok(aside)
     })
     .await
     .map_err(anyhow::Error::from)

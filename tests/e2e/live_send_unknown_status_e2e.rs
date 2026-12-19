@@ -131,7 +131,7 @@ default_tool = "omp""#,
     h.send_keys("Enter");
     h.wait_for_timeout("Move Restored Shell?", Duration::from_secs(10));
     h.send_keys("y");
-    h.wait_for_timeout("Restored Shell Moved", Duration::from_secs(10));
+    h.wait_for_timeout("Restored shell moved", Duration::from_secs(10));
     let aside = tmux(
         &h,
         &["display-message", "-p", "-t", &pane, "#{session_name}"],

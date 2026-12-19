@@ -414,6 +414,11 @@ impl HomeView {
             Ok(Err(crate::tui::session_feed::NativePreparationError::RestoredShell(witness)))
                 if pending.preparation.lease.is_valid() && self.confirm_dialog.is_none() =>
             {
+                let Some(destination) = crate::tmux::utils::restored_shell_destination(&witness)
+                else {
+                    return self
+                        .refuse_native_attachment(pending, "The shell destination is invalid.");
+                };
                 if let PaneIntent::Send { message, target } = pending.intent {
                     self.keep_unsent(&pending.id, target, &message, send::Dropped::Superseded);
                 }
@@ -425,7 +430,7 @@ impl HomeView {
                 self.confirm_dialog = Some(
                     ConfirmDialog::new(
                         "Move Restored Shell?",
-                        "Keep the shell running under a different tmux name. This does not start the agent or send input. Start the session separately afterward.",
+                        &format!("Keep the shell running as {destination}. If interrupted, inspect that tmux name. This does not start the agent or send input."),
                         "move_restored_shell",
                     )
                     .neutral()
