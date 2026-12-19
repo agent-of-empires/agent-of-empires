@@ -596,7 +596,8 @@ impl AgentAvailability {
 
 /// `Unavailable` only when no native agent or bundled fallback has `tool`, no installed
 /// plugin declares it (a disabled or unapproved one is held, not missing), the featured
-/// index names a provider, and that provider plugin is not installed. Callers rule out a configured custom agent first.
+/// index names a provider, and that provider plugin is not installed, loaded or skipped at
+/// load. Callers rule out a configured custom agent first.
 pub(crate) fn agent_availability(
     registry: &super::PluginRegistry,
     featured: &super::featured::FeaturedIndex,
@@ -613,7 +614,9 @@ pub(crate) fn agent_availability(
             .any(|entry| entry.tool == tool)
     });
     match featured.provider_of_agent(tool) {
-        Some((plugin_id, entry)) if !declared && registry.get(plugin_id).is_none() => {
+        Some((plugin_id, entry))
+            if !declared && registry.get(plugin_id).is_none() && !installed_on_disk(plugin_id) =>
+        {
             AgentAvailability::Unavailable {
                 plugin_id: plugin_id.to_owned(),
                 source: entry.source.clone(),
@@ -621,6 +624,11 @@ pub(crate) fn agent_availability(
         }
         _ => AgentAvailability::Available,
     }
+}
+
+/// A plugin directory the loader may have skipped (host_compat, reserved namespace, id collision).
+fn installed_on_disk(plugin_id: &str) -> bool {
+    super::plugins_dir().is_ok_and(|dir| dir.join(plugin_id).join("aoe-plugin.toml").is_file())
 }
 
 pub(crate) fn declared_agent<'a>(
@@ -4815,7 +4823,14 @@ api_version = 36
     }
 
     #[test]
+    #[serial_test::serial]
     fn only_a_missing_featured_provider_makes_an_agent_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+        ]);
         let featured = super::super::featured::FeaturedIndex::from_toml_str(
             "[plugins.\"acme.x\"]\nsource = \"gh:acme/x\"\nversions = {}\nprovides_agents = [\"xagent\", \"claude\"]\n",
         )
@@ -4848,6 +4863,12 @@ api_version = 36
             missing.install_hint().as_deref(),
             Some("aoe plugin install gh:acme/x")
         );
+        // Installed on disk but skipped at load: not missing.
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.x");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), "").unwrap();
+        let skipped = agent_availability(&test_registry(&[]), &featured, "xagent");
+        assert_eq!(skipped, AgentAvailability::Available);
     }
 
     /// One predicate gates takeover for the catalog, declaration lookup, the
