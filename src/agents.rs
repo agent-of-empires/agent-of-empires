@@ -1901,6 +1901,22 @@ pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
+/// The tool a session launches when its caller named none. A configured tool is kept even
+/// when it is not available, so the launch check reports it; with none configured the first
+/// available tool wins.
+pub(crate) fn resolve_default_tool(
+    configured: Option<String>,
+    available: &[String],
+) -> anyhow::Result<String> {
+    configured
+        .or_else(|| available.first().cloned())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "No agent is available. Install one, or set session.default_tool to a configured agent"
+            )
+        })
+}
+
 pub fn install_hint(name: &str) -> Option<&'static str> {
     get_agent(name).map(|a| a.install_hint)
 }
@@ -1914,6 +1930,20 @@ pub fn oneshot_capable_names() -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_tool_keeps_configured_else_first_available() {
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let cases = [
+            (Some("x"), list(&["a", "b"]), Some("x")),
+            (None, list(&["a", "b"]), Some("a")),
+            (None, list(&[]), None),
+        ];
+        for (configured, available, expected) in cases {
+            let got = resolve_default_tool(configured.map(String::from), &available);
+            assert_eq!(got.ok().as_deref(), expected);
+        }
+    }
+
     use super::*;
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.

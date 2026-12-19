@@ -176,7 +176,7 @@ pub(crate) fn resolve_offer_tool(
     explicit_tool: &str,
     inherited_tool: Option<&str>,
     config: &crate::session::Config,
-) -> String {
+) -> Result<String> {
     let bundled_tool = |name: &str| name.trim() == crate::acp::quickstart::BUNDLED_AGENT;
     let normalize_tool = |name: &str| {
         if bundled_tool(name) {
@@ -216,34 +216,33 @@ pub(crate) fn resolve_offer_tool(
         } else {
             explicit.to_owned()
         };
-        return resolved;
+        return Ok(resolved);
     }
     let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
-    let mut resolved = inherited_tool
-        .map(str::to_owned)
-        .or_else(|| {
-            config.session.default_tool.as_deref().and_then(|name| {
-                if config
-                    .session
-                    .custom_agents
-                    .get(name)
-                    .is_some_and(|command| !command.trim().is_empty())
-                    || available.available_list().iter().any(|tool| tool == name)
-                {
-                    Some(name.to_owned())
-                } else {
-                    normalize_tool(name).or_else(|| plugin_tool(name).ok())
-                }
-            })
+    let configured = inherited_tool.map(str::to_owned).or_else(|| {
+        config.session.default_tool.as_deref().map(|name| {
+            if config
+                .session
+                .custom_agents
+                .get(name)
+                .is_some_and(|command| !command.trim().is_empty())
+                || available.available_list().iter().any(|tool| tool == name)
+            {
+                name.to_owned()
+            } else {
+                normalize_tool(name)
+                    .or_else(|| plugin_tool(name).ok())
+                    .unwrap_or_else(|| name.to_owned())
+            }
         })
-        .or_else(|| available.available_list().first().cloned())
-        .unwrap_or_else(|| "claude".to_owned());
+    });
+    let mut resolved = crate::agents::resolve_default_tool(configured, available.available_list())?;
     if !config.session.custom_agents.contains_key(&resolved) {
         if let Some(name) = normalize_tool(&resolved) {
             resolved = name;
         }
     }
-    resolved
+    Ok(resolved)
 }
 
 /// Whether a session in `path` is sandboxed when its caller did not say: the project's own
@@ -499,24 +498,24 @@ fn resolve_host_creation(
         }
     } else {
         let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
-        body.tool = inherited_tool
-            .or_else(|| {
-                config.session.default_tool.as_deref().and_then(|name| {
-                    if config
-                        .session
-                        .custom_agents
-                        .get(name)
-                        .is_some_and(|command| !command.trim().is_empty())
-                        || available.available_list().iter().any(|tool| tool == name)
-                    {
-                        Some(name.to_owned())
-                    } else {
-                        normalize_tool(name).or_else(|| plugin_tool(name).ok())
-                    }
-                })
+        let configured = inherited_tool.or_else(|| {
+            config.session.default_tool.as_deref().map(|name| {
+                if config
+                    .session
+                    .custom_agents
+                    .get(name)
+                    .is_some_and(|command| !command.trim().is_empty())
+                    || available.available_list().iter().any(|tool| tool == name)
+                {
+                    name.to_owned()
+                } else {
+                    normalize_tool(name)
+                        .or_else(|| plugin_tool(name).ok())
+                        .unwrap_or_else(|| name.to_owned())
+                }
             })
-            .or_else(|| available.available_list().first().cloned())
-            .unwrap_or_else(|| "claude".to_owned());
+        });
+        body.tool = crate::agents::resolve_default_tool(configured, available.available_list())?;
         if !config.session.custom_agents.contains_key(&body.tool) {
             if let Some(name) = normalize_tool(&body.tool) {
                 body.tool = name;
