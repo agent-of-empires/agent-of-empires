@@ -254,6 +254,29 @@ describe("service worker notification click with focus-mode windows", () => {
     }
   });
 
+  it.each(["focus", "matchAll"])("opens a window when %s rejects", async (failing) => {
+    const { handlers, matchAll, openWindow } = loadSw();
+    const only = client("/");
+    if (failing === "focus") {
+      only.focus.mockRejectedValue(new Error("focus failed"));
+      matchAll.mockResolvedValue([only]);
+    } else {
+      matchAll.mockRejectedValue(new Error("matchAll failed"));
+    }
+    await click(handlers, "https://aoe.test/session/s1");
+    expect(openWindow).toHaveBeenCalledWith("https://aoe.test/session/s1");
+  });
+
+  it("resolves and logs when openWindow rejects", async () => {
+    const { handlers, matchAll, openWindow } = loadSw();
+    matchAll.mockResolvedValue([]);
+    openWindow.mockRejectedValue(new Error("blocked"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await click(handlers, "https://aoe.test/session/s1");
+    expect(error).toHaveBeenCalledWith("aoe sw: notificationclick failed to open", expect.any(Error));
+    error.mockRestore();
+  });
+
   it("opens the plugin page a notification links to, also when the app is open elsewhere", async () => {
     const { handlers, matchAll, openWindow, showNotification } = loadSw();
     const url = "https://aoe.test/plugins/acme.desks/desk?link=c-1";

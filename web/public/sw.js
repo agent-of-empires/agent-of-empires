@@ -286,25 +286,34 @@ self.addEventListener("notificationclick", (event) => {
   const target = (event.notification.data && event.notification.data.url) || "/";
   const targetSession = sessionOfUrl(target);
   event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (clientList) => {
-      const windows = clientList.filter((c) => "focus" in c);
-      const focusWindow = targetSession && windows.find((c) => focusSessionOf(c) === targetSession);
-      if (focusWindow) return focusWindow.focus();
-      for (const client of windows) {
-        if (!focusSessionOf(client)) {
-          if (client.url !== target && "navigate" in client) {
+    (async () => {
+      try {
+        const clientList = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+        const windows = clientList.filter((c) => "focus" in c);
+        const focusWindow = targetSession && windows.find((c) => focusSessionOf(c) === targetSession);
+        if (focusWindow) {
+          await focusWindow.focus();
+          return;
+        }
+        for (const client of windows) {
+          if (!focusSessionOf(client)) {
             try {
-              await client.navigate(target);
+              if (client.url !== target && "navigate" in client) await client.navigate(target);
+              await client.focus();
+              return;
             } catch {
               continue; // Not controlled by this worker, or still starting: try the next window.
             }
           }
-          return client.focus();
         }
+      } catch {
+        // Fall through to openWindow.
       }
-      if (self.clients.openWindow) {
-        return self.clients.openWindow(target);
+      try {
+        if (self.clients.openWindow) await self.clients.openWindow(target);
+      } catch (err) {
+        console.error("aoe sw: notificationclick failed to open", err);
       }
-    }),
+    })(),
   );
 });
