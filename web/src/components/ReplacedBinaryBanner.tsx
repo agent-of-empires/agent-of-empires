@@ -54,6 +54,7 @@ export function ReplacedBinaryBanner({
     else if (GATEWAY_STATUSES.includes(result.status)) {
       const about = await onRefresh();
       if (about?.replaced_binary?.restarting) onRestartAccepted();
+      else if (about) setRefusal("not-started");
     }
     setSending(false);
   };

@@ -153,12 +153,14 @@ describe("ReplacedBinaryBanner restart", () => {
     expect(bodies).toHaveLength(1);
   });
 
-  it("enters the restart state when the re-read after a 502 says the Daemon is restarting", async () => {
-    const refreshed = { replaced_binary: status({ restarting: true }) } as ServerAbout;
+  it.each([true, false])("after a 502, follows the re-read's restarting=%s", async (restarting) => {
+    const refreshed = { replaced_binary: status({ restarting }) } as ServerAbout;
     mockRestart(() => refusal(502));
-    const { onRestartAccepted } = mount({}, true, { refreshed });
+    const { onRestartAccepted, container } = mount({}, true, { refreshed });
     press(/^restart$/i);
-    await waitFor(() => expect(onRestartAccepted).toHaveBeenCalledOnce());
+    if (restarting) await waitFor(() => expect(onRestartAccepted).toHaveBeenCalledOnce());
+    else await waitFor(() => expect(container.textContent).toMatch(/The restart didn't start\./));
+    expect(onRestartAccepted).toHaveBeenCalledTimes(restarting ? 1 : 0);
   });
 
   it("keeps Restart disabled while a restart this page asked for runs", () => {

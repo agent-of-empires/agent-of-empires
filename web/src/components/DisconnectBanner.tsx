@@ -40,7 +40,10 @@ function DownBanner({ onRetry, restarting }: { onRetry: () => void; restarting: 
   useEffect(() => {
     if (!restarting) return;
     const timer = setTimeout(() => setStalled(true), RESTART_STALLED_MS);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      setStalled(false);
+    };
   }, [restarting]);
   const stuckInRestart = restarting && stalled;
 
