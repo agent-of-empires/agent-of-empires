@@ -39,6 +39,8 @@ pub(crate) enum OpenError {
 /// it, and the grant has to match the manifest whose command runs.
 fn plugins_on_disk() -> Result<(Config, PluginRegistry)> {
     let config = Config::load()?;
+    #[cfg(test)]
+    super::fetch::test_gate::reach(&super::plugins_dir()?, "terminal-config-read");
     let registry = PluginRegistry::load(&config);
     Ok((config, registry))
 }
@@ -203,29 +205,9 @@ fn try_stop_undeclared() -> Result<bool> {
     if running.is_empty() {
         return Ok(false);
     }
-    // The plugins read during an update don't tell whether the one it replaces still has its view.
-    let mut updating = super::install::plugins_being_updated()?;
-    let (config, registry) = plugins_on_disk()?;
-    updating.extend(super::install::plugins_being_updated()?);
-    let updating: Vec<String> = updating
-        .iter()
-        .filter(|id| config.plugins.get(*id).is_some_and(|p| p.enabled))
-        // `<id>.bak` can be an installed plugin of its own.
-        .filter(|id| registry.get(&format!("{id}.bak")).is_none())
-        .map(|id| plugin_prefix(&prefix, id))
-        .collect();
-    let declared: HashSet<String> = registry
-        .active()
-        .flat_map(|p| p.manifest.ui.iter().map(move |u| (p.id(), u)))
-        .filter(|(_, u)| u.slot == UiSlot::Page && !u.terminal.is_empty())
-        .map(|(id, u)| session_name(&prefix, id, &u.id))
-        .collect();
-    for name in running.into_iter().filter(|name| {
-        !declared.contains(*name)
-            && !name
-                .rsplit_once('_')
-                .is_some_and(|(plugin, _)| updating.iter().any(|id| id == plugin))
-    }) {
+    // Asked twice: an update that ends while the config and the plugins are read can make an active
+    // plugin look unapproved.
+    for name in undeclared(&prefix, &undeclared(&prefix, &running)?)? {
         match stop(name) {
             Ok(()) => {
                 tracing::info!(target: "plugin.host", session = name, "stopped plugin terminal view")
@@ -237,6 +219,37 @@ fn try_stop_undeclared() -> Result<bool> {
     }
     crate::tmux::refresh_session_cache();
     Ok(true)
+}
+
+/// The views among `running` whose page no active plugin declares.
+fn undeclared<'a>(prefix: &str, running: &[&'a str]) -> Result<Vec<&'a str>> {
+    // The plugins read during an update don't tell whether the one it replaces still has its view.
+    let mut updating = super::install::plugins_being_updated()?;
+    let (config, registry) = plugins_on_disk()?;
+    updating.extend(super::install::plugins_being_updated()?);
+    let updating: Vec<String> = updating
+        .iter()
+        .filter(|id| config.plugins.get(*id).is_some_and(|p| p.enabled))
+        // `<id>.bak` can be an installed plugin of its own.
+        .filter(|id| registry.get(&format!("{id}.bak")).is_none())
+        .map(|id| plugin_prefix(prefix, id))
+        .collect();
+    let declared: HashSet<String> = registry
+        .active()
+        .flat_map(|p| p.manifest.ui.iter().map(move |u| (p.id(), u)))
+        .filter(|(_, u)| u.slot == UiSlot::Page && !u.terminal.is_empty())
+        .map(|(id, u)| session_name(prefix, id, &u.id))
+        .collect();
+    Ok(running
+        .iter()
+        .copied()
+        .filter(|name| {
+            !declared.contains(*name)
+                && !name
+                    .rsplit_once('_')
+                    .is_some_and(|(plugin, _)| updating.iter().any(|id| id == plugin))
+        })
+        .collect())
 }
 
 #[cfg(all(test, unix))]
@@ -404,5 +417,24 @@ mod tests {
         ] {
             assert_eq!(probe_pane(session.name()), expected, "{}", session.name());
         }
+
+        // An update that ends between cleanup's reads of the config and of the plugins.
+        install_as(ID, &["v"], true, true);
+        let updated = view(ID);
+        let plugins = crate::plugin::plugins_dir().unwrap();
+        let mut gate = crate::plugin::fetch::test_gate::install(&plugins, "terminal-config-read");
+        let cleanup = std::thread::spawn(stop_undeclared);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while gate.entered.try_recv().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cleanup never read the config"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        install_as(ID, &["new"], true, true);
+        gate.release();
+        cleanup.join().unwrap();
+        assert_eq!(probe_pane(updated.name()), PaneProbe::Alive);
     }
 }
