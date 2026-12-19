@@ -10,6 +10,7 @@ import {
   type SidebarGroup,
   type SidebarWorkspaceView,
 } from "../../lib/sidebarGroups";
+import { useSidebarCompact } from "../../lib/sidebarCompact";
 import { workspaceIsPinned, workspaceIsSunk } from "../../lib/sidebarSort";
 import { isSyntheticGroup, SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { dragEnded, dragStarted, typedClosestCenter, useReleaseDragOnUnmount, type DragClickGuard } from "./dnd";
@@ -167,16 +168,24 @@ function SidebarDnd({ drag, children }: { drag: DragOptions; children: ReactNode
 /** One header's live rows, each its own drag handle. */
 function SortableRows({ ctx, group, drag }: { ctx: ListContext; group: SidebarGroup; drag: DragOptions }) {
   const live = liveViews(group);
+  // The compact rail is 88px wide: a narrow step keeps the glyph of a deep child inside it.
+  const step = useSidebarCompact() ? 4 : 18;
   return (
     <SortableContext items={live.map((v) => v.key)} strategy={verticalListSortingStrategy}>
       {live.map((v) => (
-        <SortableSessionRow
+        <div
           key={v.key}
-          {...ctx.rowProps(v)}
-          onCreateSession={ctx.onCreateSession}
-          // Pinned rows float to the top of their group, so dragging them is meaningless.
-          dragDisabled={drag.rowsDisabled || workspaceIsPinned(v.workspace)}
-        />
+          data-depth={v.depth}
+          className={v.depth ? "border-l border-surface-700" : undefined}
+          style={v.depth ? { marginLeft: `${Math.min(v.depth, 4) * step}px` } : undefined}
+        >
+          <SortableSessionRow
+            {...ctx.rowProps(v)}
+            onCreateSession={ctx.onCreateSession}
+            // Pinned rows float to the top of their group, so dragging them is meaningless.
+            dragDisabled={drag.rowsDisabled || workspaceIsPinned(v.workspace)}
+          />
+        </div>
       ))}
     </SortableContext>
   );
