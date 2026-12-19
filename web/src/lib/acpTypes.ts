@@ -1066,10 +1066,14 @@ export interface ActivityRow {
   asyncSubagent?: boolean;
   /** A `message` row that opens a new agent message, so its text starts a new paragraph. */
   messageStart?: boolean;
+  /** On rows of a Turn no prompt opened: the seq that opened it. */
+  unpromptedTurn?: number;
+  /** From a conversation an import or a fork replayed: `at` is when it was loaded, not sent. */
+  imported?: boolean;
   at: string; // ISO-8601
 }
 
-export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "unknown";
+export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "history" | "unknown";
 
 /** Wire mirror of the Rust `TranscriptRow` (src/acp/transcript.rs). */
 export interface TranscriptRow {
@@ -1094,6 +1098,8 @@ export interface TranscriptRow {
   elicitation_answers?: ElicitationAnswer[];
   async_subagent?: boolean;
   message_start?: boolean;
+  unprompted_turn?: number;
+  imported?: boolean;
 }
 
 export type TranscriptDelta =
@@ -1158,6 +1164,8 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
       : {}),
     ...(row.async_subagent ? { asyncSubagent: true } : {}),
     ...(row.message_start ? { messageStart: true } : {}),
+    ...(row.unprompted_turn !== undefined ? { unpromptedTurn: row.unprompted_turn } : {}),
+    ...(row.imported ? { imported: true } : {}),
   };
 }
 

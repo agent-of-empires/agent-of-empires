@@ -575,6 +575,16 @@ pub struct AcpConfig {
         summary = "Start long lines wrapped. Each block still has its own switch."
     )]
     pub wrap_tool_output: bool,
+    /// Show a timestamp above each prompt and agent turn: the local time, with
+    /// the date when it isn't today. The dashboard shows the full date and time
+    /// on hover. Imported history shows none, since only its load time is known.
+    #[serde(default)]
+    #[setting(
+        label = "Show message times",
+        widget = "toggle",
+        summary = "Timestamps on each message. Hover one in the dashboard for the full date and time."
+    )]
+    pub show_message_times: bool,
     /// Show a dismissable reminder in the structured view once the agent's
     /// context window passes `compaction_reminder_percent`, suggesting
     /// `/compact`. Off by default: the composer's usage chip already
@@ -819,6 +829,7 @@ impl Default for AcpConfig {
             node_path: String::new(),
             show_tool_durations: true,
             wrap_tool_output: false,
+            show_message_times: false,
             compaction_reminder: false,
             compaction_reminder_percent: default_compaction_reminder_percent(),
             notice_display: NoticeDisplay::default(),

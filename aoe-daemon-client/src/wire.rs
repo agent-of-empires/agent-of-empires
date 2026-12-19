@@ -1736,6 +1736,8 @@ pub enum PromptOrigin {
     Plugin,
     /// AoE itself: a wake-up, continuation or other daemon-generated turn.
     Aoe,
+    /// A past prompt the agent replayed while its conversation was imported or forked.
+    History,
     /// Missing, forged or pre-origin data. Also catches values a newer daemon wrote.
     #[default]
     #[serde(other)]
