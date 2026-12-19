@@ -13,7 +13,9 @@ mod kimi;
 mod kiro;
 mod status_file;
 mod targets;
+mod toml_hooks;
 mod trust;
+mod vibe;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -72,6 +74,7 @@ pub use trust::{
     trust_codex_project, trust_gemini_project, trust_host_project, write_declared_trust,
     write_declared_trust_in_place,
 };
+pub use vibe::{install_vibe_hooks_with_events, uninstall_vibe_hooks};
 
 /// Where the agent's settings live, which decides the base directory baked into
 /// commands and how the session id is extracted.

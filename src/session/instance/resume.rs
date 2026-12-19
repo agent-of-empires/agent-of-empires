@@ -2258,7 +2258,7 @@ mod tests {
             ("qwen", false, false),
             ("kiro", false, false),
             ("copilot", true, false),
-            ("vibe", true, false),
+            ("vibe", true, true),
             ("claude", true, true),
             ("opencode", true, false),
         ];
