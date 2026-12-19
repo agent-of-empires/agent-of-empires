@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tempfile::TempDir;
 
-/// Writes `text` to `path` with its mtime `age_secs` in the past, or in the future when negative.
+/// Writes `text` to `path` with its mtime `age_secs` in the past, or in the future when negative,
+/// and runs the config memo's clock past the write's ctime.
 pub(crate) fn write_aged(path: &Path, text: &str, age_secs: i64) {
+    crate::session::config::stamp::run_clock_past_racy_window();
     crate::session::atomic_write(path, text.as_bytes()).unwrap();
     let offset = std::time::Duration::from_secs(age_secs.unsigned_abs());
     let now = std::time::SystemTime::now();

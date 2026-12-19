@@ -18,6 +18,7 @@ enum ConfigStamp {
     Readable {
         dev: u64,
         ino: u64,
+        len: u64,
         mtime: i64,
         mtime_nsec: i64,
         ctime: i64,
@@ -26,25 +27,51 @@ enum ConfigStamp {
     },
 }
 
-/// Whether every readable file is old enough that a same-length rewrite cannot
-/// hide inside the filesystem's timestamp tick, so a stamp match proves the
-/// content did not change.
+/// Whether every readable file was last written or changed long enough ago
+/// that a rewrite cannot hide inside the filesystem's timestamp tick, so a
+/// stamp match proves the content did not change.
 fn settled(stamps: &[ConfigStamp], load_started: SystemTime) -> bool {
+    let at = |secs: i64, nsec: i64| {
+        UNIX_EPOCH
+            + Duration::new(
+                u64::try_from(secs).unwrap_or(0),
+                u32::try_from(nsec).unwrap_or(0),
+            )
+    };
     stamps.iter().all(|stamp| match *stamp {
         ConfigStamp::Readable {
-            mtime, mtime_nsec, ..
+            mtime,
+            mtime_nsec,
+            ctime,
+            ctime_nsec,
+            ..
         } => {
-            let mtime = UNIX_EPOCH
-                + Duration::new(
-                    u64::try_from(mtime).unwrap_or(0),
-                    u32::try_from(mtime_nsec).unwrap_or(0),
-                );
+            let newest = at(mtime, mtime_nsec).max(at(ctime, ctime_nsec));
             load_started
-                .duration_since(mtime)
+                .duration_since(newest)
                 .is_ok_and(|age| age > RACY_WINDOW)
         }
         ConfigStamp::Absent | ConfigStamp::Unreadable => true,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLOCK_AHEAD: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// Tests cannot age a file's ctime, so they run the memo's clock past the
+/// racy window instead.
+#[cfg(test)]
+pub(crate) fn run_clock_past_racy_window() {
+    CLOCK_AHEAD.with(|ahead| ahead.set(RACY_WINDOW + Duration::from_secs(1)));
+}
+
+fn now() -> SystemTime {
+    let now = SystemTime::now();
+    #[cfg(test)]
+    let now = now + CLOCK_AHEAD.with(std::cell::Cell::get);
+    now
 }
 
 /// Values loaded from config files, reused while none of the files changed.
@@ -70,7 +97,7 @@ impl<K: PartialEq, V, const N: usize> StampMemo<K, V, N> {
         paths: [&Path; N],
         load: impl FnOnce() -> Result<V, E>,
     ) -> Result<Arc<V>, E> {
-        let started = SystemTime::now();
+        let started = now();
         let stamps = paths.map(stamp);
         let hit = self
             .entries()
@@ -111,6 +138,7 @@ fn stamp(path: &Path) -> ConfigStamp {
         Ok(meta) => ConfigStamp::Readable {
             dev: meta.dev(),
             ino: meta.ino(),
+            len: meta.len(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
             ctime: meta.ctime(),
@@ -144,5 +172,27 @@ mod tests {
         assert_eq!(loads.get(), MAX_ENTRIES + 1, "the newest entry is kept");
         get(0);
         assert_eq!(loads.get(), MAX_ENTRIES + 2, "older entries were dropped");
+    }
+
+    #[test]
+    fn a_file_whose_ctime_is_fresh_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "a").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(60)))
+            .unwrap();
+        let memo = StampMemo::<(), (), 1>::new();
+        let loads = std::cell::Cell::new(0);
+        for _ in 0..2 {
+            memo.get_or_load((), [path.as_path()], || {
+                loads.set(loads.get() + 1);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        }
+        assert_eq!(loads.get(), 2);
     }
 }
