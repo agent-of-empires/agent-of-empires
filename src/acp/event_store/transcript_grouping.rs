@@ -17,6 +17,11 @@ const LOOKUP_SQL: &str = "SELECT transcript_grouping FROM acp_events
 const NEWEST_SEQ_SQL: &str = "SELECT MAX(seq) FROM acp_events
      WHERE session_id = ?1 AND discriminant = ?2 AND seq < ?3";
 
+const UNPROMPTED_TURN_BOUNDARIES: [&str; 3] =
+    ["Stopped", "UserPromptSent", "UserDiffCommentsPrompt"];
+
+const EVENT_AT_SQL: &str = "SELECT event_json FROM acp_events WHERE session_id = ?1 AND seq = ?2";
+
 const NEWEST_CAPABILITIES_SQL: &str = "SELECT event_json FROM acp_events
      WHERE session_id = ?1 AND discriminant = 'PromptCapabilities' AND seq < ?2
      ORDER BY seq DESC LIMIT 1";
@@ -371,6 +376,46 @@ impl EventStore {
     ) -> Option<TranscriptGrouping> {
         newest_before(&self.reader(), session_id, lowest).unwrap_or_else(|e| {
             warn!(target: "acp.event_store", session = %session_id, "read transcript grouping: {e}");
+            None
+        })
+    }
+
+    /// The seq that opened the Turn running at `before` when no prompt did, for a
+    /// page folded without a stored state: the newest `Stopped` or resumed prompt
+    /// with no visible prompt after it.
+    pub fn unprompted_turn_before(&self, session_id: &str, before: u64) -> Option<u64> {
+        let read = || -> Result<Option<u64>> {
+            let conn = self.reader();
+            let mut newest: Option<(i64, &str)> = None;
+            for discriminant in UNPROMPTED_TURN_BOUNDARIES {
+                if let Some(seq) = newest_seq(&conn, session_id, discriminant, before)? {
+                    if newest.is_none_or(|(newest_seq, _)| seq > newest_seq) {
+                        newest = Some((seq, discriminant));
+                    }
+                }
+            }
+            let Some((seq, discriminant)) = newest else {
+                return Ok(None);
+            };
+            let opens = match discriminant {
+                "Stopped" => true,
+                "UserPromptSent" => {
+                    let raw: String =
+                        conn.query_row(EVENT_AT_SQL, params![session_id, seq], |row| row.get(0))?;
+                    matches!(
+                        serde_json::from_str(&raw)?,
+                        Event::UserPromptSent {
+                            synthesized: true,
+                            ..
+                        }
+                    )
+                }
+                _ => false,
+            };
+            Ok(opens.then_some(seq as u64))
+        };
+        read().unwrap_or_else(|e| {
+            warn!(target: "acp.event_store", session = %session_id, "read unprompted turn: {e}");
             None
         })
     }

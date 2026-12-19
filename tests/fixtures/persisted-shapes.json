@@ -87,6 +87,7 @@
         "rate_limit_prefer_first_account": "boolean",
         "replay_events": "number",
         "restrict_agents": "boolean",
+        "show_message_times": "boolean",
         "show_tool_durations": "boolean",
         "silent_orphan_grace_secs": "number",
         "structured_view": "string",

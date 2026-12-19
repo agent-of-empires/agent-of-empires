@@ -3682,6 +3682,19 @@
       "notes": "A prompt a plugin sent through sessions.message.send carries a \"Sent by plugin\" label instead of passing for the user's own; the server stamps the sender on the row, and Send now on a queued row names it so the daemon keeps that sender. A prompt another session sent over MCP carries a \"Sent by session\" label with the first 8 characters of the sender id."
     },
     {
+      "id": "acp.message-times",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": [
+        "src/lib/messageTime.test.ts",
+        "src/hooks/useLocalDay.test.ts",
+        "src/components/acp/ThreadMessages.test.tsx",
+        "tests/live/acp-message-times.spec.ts"
+      ],
+      "components": ["web/src/components/acp/MessageTime.tsx", "web/src/components/acp/ThreadMessages.tsx"],
+      "notes": "With Show message times on, each prompt and agent reply shows its local send time, with the date when it isn't today, and the full date and time on hover. Rows keep the time their event was recorded across a reload and a daemon restart."
+    },
+    {
       "id": "acp.agent-message-boundaries",
       "kind": "vitest",
       "risk": "medium",

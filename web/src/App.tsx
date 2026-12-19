@@ -3016,6 +3016,7 @@ function AppContent({
       compactionReminderPercent: serverAbout?.acp_compaction_reminder_percent ?? 75,
       noticeDisplay: serverAbout?.acp_notice_display ?? "persistent",
       noticeTimeoutSecs: serverAbout?.acp_notice_timeout_secs ?? 10,
+      showMessageTimes: serverAbout?.acp_show_message_times ?? false,
     }),
     [
       serverAbout?.acp_show_tool_durations,
@@ -3025,6 +3026,7 @@ function AppContent({
       serverAbout?.acp_compaction_reminder_percent,
       serverAbout?.acp_notice_display,
       serverAbout?.acp_notice_timeout_secs,
+      serverAbout?.acp_show_message_times,
     ],
   );
 

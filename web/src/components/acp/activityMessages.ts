@@ -56,6 +56,7 @@ export function activityToThreadMessages(
   showClearedTurns = false,
   todosEnabled = true,
   profile: AgentProfile = DEFAULT_AGENT_PROFILE,
+  splitUnpromptedTurns = false,
 ): ThreadMessageLike[] {
   // Turns before the last /clear are forgotten by the model, so they fold by default.
   const start = showClearedTurns ? -1 : lastClearIndex(rows);
@@ -65,6 +66,7 @@ export function activityToThreadMessages(
   const messages: (ThreadMessageLike | AssistantBuilder)[] = [];
   let currentAssistant: AssistantBuilder | null = null;
   const builderByToolId = new Map<string, AssistantBuilder>();
+  let unpromptedTurn: number | undefined;
   const flushAssistant = () => {
     if (!currentAssistant) return;
     messages.push(currentAssistant);
@@ -150,6 +152,11 @@ export function activityToThreadMessages(
       continue;
     }
 
+    // With message times on, a Turn no prompt opened starts its own message, so it gets its own time.
+    if (splitUnpromptedTurns && row.unpromptedTurn !== undefined && row.unpromptedTurn !== unpromptedTurn) {
+      unpromptedTurn = row.unpromptedTurn;
+      flushAssistant();
+    }
     if (row.kind === "tool_start" && row.tool) {
       const parentId = row.tool.parent_tool_call_id;
       const parentBuilder = parentId ? builderByToolId.get(parentId) : undefined;

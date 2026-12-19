@@ -1113,6 +1113,7 @@ async fn append_transcript(
     let crate::acp::event_store::TurnAppend::Appended {
         first_seq,
         last_seq,
+        recorded_at,
     } = appended
     else {
         return Ok(TranscriptAppendResponse {
@@ -1134,6 +1135,7 @@ async fn append_transcript(
                 event: std::sync::Arc::new(event),
                 worker_generation: None,
                 sidebar_status: None,
+                recorded_at: Some(recorded_at),
             });
     }
     Ok(TranscriptAppendResponse {

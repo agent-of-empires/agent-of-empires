@@ -477,6 +477,8 @@ fn page_model(
         model.observe_prior(seq, &prior);
     }
     model.observe_run(&run);
+    // Last, since the marker observed above may be older than the Turn's boundary.
+    model.set_unprompted_turn(store.unprompted_turn_before(session_id, *lowest));
     model
 }
 
@@ -533,20 +535,31 @@ pub async fn acp_replay(
         };
         (snapshot, None)
     };
-    let ReplaySnapshot { page, floor } = snapshot;
+    let ReplaySnapshot { mut page, floor } = snapshot;
+    let recorded = std::mem::take(&mut page.recorded_at);
     let (highest_seq, lowest_seq, next_cursor, has_more) = (
         page.highest_seq,
         page.lowest_seq,
         page.last_scanned_seq,
         page.has_more,
     );
-    let (frames, rows) = if q.view.as_deref() == Some("rows") {
+    let (frames, rows, recorded_at) = if q.view.as_deref() == Some("rows") {
         let mut model = page_model(&state.acp_event_store, &id, &page.events);
         for (seq, event) in &page.events {
-            model.apply_event(*seq, event);
+            model.apply_recorded_event(*seq, event, recorded.get(seq).copied());
         }
-        (Vec::new(), Some(model.rows().to_vec()))
+        (Vec::new(), Some(model.rows().to_vec()), Default::default())
     } else {
+        // Only the retained reader folds frames, so only it gets their times, and
+        // only the frames sent: a scan also reads rows past the page and rows it can't decode.
+        let times = match history_identity {
+            Some(_) => page
+                .events
+                .iter()
+                .filter_map(|(seq, _)| Some((*seq, *recorded.get(seq)?)))
+                .collect(),
+            None => Default::default(),
+        };
         let frames = page
             .events
             .into_iter()
@@ -556,9 +569,10 @@ pub async fn acp_replay(
                 event: Arc::new(event),
                 worker_generation: None,
                 sidebar_status: None,
+                recorded_at: None,
             })
             .collect();
-        (frames, None)
+        (frames, None, times)
     };
     let lost = !backward && crate::acp::event_store::cursor_evicted(q.since, floor);
     Json(ReplayResponse {
@@ -568,6 +582,7 @@ pub async fn acp_replay(
         lowest_seq,
         next_cursor,
         has_more,
+        recorded_at,
         rows,
         history_identity,
     })
@@ -1130,8 +1145,8 @@ done
                 .find(|r| r.id == row.id)
                 .unwrap_or_else(|| panic!("{context}: the fold has no row {}", row.id));
             assert_eq!(
-                (&row.group_id, row.message_start),
-                (&want.group_id, want.message_start),
+                (&row.group_id, row.message_start, row.unprompted_turn),
+                (&want.group_id, want.message_start, want.unprompted_turn),
                 "{context}: {}",
                 row.id
             );

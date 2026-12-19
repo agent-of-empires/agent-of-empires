@@ -77,8 +77,8 @@ indexmap = { version = "2", features = ["serde"] }
 thiserror = "2.0"
 anyhow = "1.0"
 
-# Resolves the IANA zone a usage-limit message names; the bundled database keeps it host-independent.
-jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# Resolves named zones from the bundled database, and the host's own zone for message times.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 
 # UUID generation
 uuid = { version = "1.23", features = ["v4", "serde"] }
