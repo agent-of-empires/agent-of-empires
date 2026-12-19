@@ -1,6 +1,7 @@
 import { test, expect } from "./helpers/mockedTest";
 import { mockStructuredSessionApis, openStructuredViewFor } from "./helpers/structuredSessionMocks";
 import { devices, type Page } from "@playwright/test";
+import { composer, toastGapAboveComposer } from "./helpers/acp";
 
 // #2011: on iOS regular Safari the layout viewport does not shrink when the
 // soft keyboard opens, so the composer footer stayed pinned behind it. The fix
@@ -76,5 +77,24 @@ test.describe("Structured-view composer keyboard reservation (#2011)", () => {
     await expect.poll(async () => (await reservation()).padding).toBeGreaterThanOrEqual(250);
     await simulateKeyboardOpen(page, 300, { innerHeightShrinks: true });
     await expect.poll(reservation).toEqual({ connected: true, padding: 0 });
+  });
+
+  test("an error toast sits above the composer, and stays above it when the keyboard lifts it (#7098)", async ({
+    page,
+  }) => {
+    await setup(page);
+    await page.route("**/api/sessions/*/acp/prompt", (r) => r.fulfill({ status: 500, body: "the worker went away" }));
+    await openStructuredSession(page);
+    await composer(page).fill("fix the flaky build");
+    // On a phone Enter adds a line; the button sends.
+    await page.getByRole("button", { name: "Send message" }).click();
+    await expect(page.getByTestId("toast-list")).toContainText("Server error 500");
+    await expect.poll(() => toastGapAboveComposer(page)).toBeGreaterThanOrEqual(0);
+    // iOS Safari, typing again: the root reserves the keyboard's height, which moves the composer up without
+    // resizing it.
+    await composer(page).focus();
+    await simulateKeyboardOpen(page, 300);
+    await expect.poll(() => rootPaddingBottom(page)).toBeGreaterThanOrEqual(250);
+    await expect.poll(() => toastGapAboveComposer(page)).toBeGreaterThanOrEqual(0);
   });
 });

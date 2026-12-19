@@ -203,6 +203,13 @@ export function composer(page: Page): Locator {
   return page.getByRole("textbox", { name: /Send a message|Queue a follow-up/i });
 }
 
+/** Pixels between the toast list's bottom and the composer's top: negative when a toast covers the composer. */
+export async function toastGapAboveComposer(page: Page): Promise<number> {
+  const toasts = (await page.getByTestId("toast-list").boundingBox())!;
+  const box = (await page.locator("[data-session-composer]").filter({ visible: true }).boundingBox())!;
+  return box.y - (toasts.y + toasts.height);
+}
+
 export function idleComposer(page: Page): Locator {
   return page.getByRole("textbox", { name: /Send a message/i });
 }

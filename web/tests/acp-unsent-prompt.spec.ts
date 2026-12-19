@@ -6,7 +6,7 @@
 import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
-import { composer as composerBox } from "./helpers/acp";
+import { composer as composerBox, toastGapAboveComposer } from "./helpers/acp";
 import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMock";
 
 // The first send waits for `fail`, then is answered with `status`; later sends go to the mock, which answers them.
@@ -85,6 +85,23 @@ test("a Not sent message says why, keeps its place as later messages land, survi
   await page.reload();
   await expect(transcript.getByText("docs updated")).toBeVisible();
   await expect(transcript.getByText("fix the flaky build")).toHaveCount(0);
+});
+
+test("a failed send's error toast sits above the composer, clear of its send button (#7098)", async ({ page }) => {
+  const { composer, sent, fail } = await openSession(page, "story-toast-clear", 500);
+  await composer.fill("fix the flaky build");
+  await composer.press("Enter");
+  await sent;
+  fail();
+  await expect(page.getByTestId("toast-list")).toContainText("Server error 500");
+  await expect.poll(() => toastGapAboveComposer(page)).toBeGreaterThanOrEqual(0);
+  const send = page.getByRole("button", { name: "Send message" });
+  const b = (await send.boundingBox())!;
+  const hit = await page.evaluate(
+    ([x, y]) => document.elementFromPoint(x, y)?.closest("button")?.getAttribute("aria-label"),
+    [b.x + b.width / 2, b.y + b.height / 2],
+  );
+  expect(hit).toBe("Send message");
 });
 
 test("a send that may have reached the Daemon stays in the transcript, not confirmed with why, and nothing goes back", async ({

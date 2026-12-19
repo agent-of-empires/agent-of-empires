@@ -1657,6 +1657,14 @@
       "notes": "The dismiss test asserts the contrast-safe token classes: text-subtle dismiss, text-primary body, no hover opacity on Re-enable."
     },
     {
+      "id": "notifications.toast-placement",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/acp-unsent-prompt.spec.ts", "tests/acp-composer-keyboard.spec.ts"],
+      "components": ["web/src/components/Toasts.tsx", "web/src/hooks/useToastClearance.ts"],
+      "notes": "Toasts sit in the bottom right corner, above a Session's composer while one is on screen, so an error toast never covers the send button or the phone toolbar, including after the iOS keyboard lifts the composer."
+    },
+    {
       "id": "notifications.toast-lifetime",
       "kind": "vitest",
       "risk": "medium",
