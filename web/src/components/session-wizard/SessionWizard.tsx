@@ -127,7 +127,7 @@ function prefillSetsHiddenRow(prefill: WizardPrefill | undefined): boolean {
 
 // Validated against the loaded agents list, since another install may have written it.
 function loadLastUsedTool(): string {
-  return safeGetItem(LAST_USED_TOOL_KEY) || "claude";
+  return safeGetItem(LAST_USED_TOOL_KEY) || "";
 }
 
 export interface WizardPrefill {

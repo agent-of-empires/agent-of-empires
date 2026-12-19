@@ -179,7 +179,7 @@ export const initialData: WizardData = {
   attachExisting: false,
   baseBranch: "",
   group: "",
-  tool: "claude",
+  tool: "",
   profile: "",
   yoloMode: false,
   mcpAccess: "inherit",
@@ -363,9 +363,14 @@ function listFor(state: WizardState, profile: string): AgentInfo[] | null {
   return state.agentsStatus === "ready" && state.agentsFor === profile ? state.agents : null;
 }
 
-/** `tool` when the list offers it. An unloaded list offers nothing yet, so it keeps the name. */
+/** The agent a session runs when none is chosen: the Daemon's default, else the first one that can run. */
+export function launchableDefault(agents: AgentInfo[]): string | undefined {
+  return (agents.find((a) => a.default && !a.unavailable) ?? agents.find((a) => !a.unavailable))?.name;
+}
+
+/** `tool` when the list offers it and its plugin is installed. An unloaded list offers nothing yet, so it keeps the name. */
 function offeredTool(listed: AgentInfo[] | null, tool: string | undefined): string | undefined {
-  return tool && (!listed || listed.some((a) => a.name === tool)) ? tool : undefined;
+  return tool && (!listed || listed.some((a) => a.name === tool && !a.unavailable)) ? tool : undefined;
 }
 
 /** The agent list for `profile`: one loaded for another profile reads as still loading. One loaded
@@ -382,20 +387,21 @@ export function agentsView(
 }
 
 /** The one rule for the Agent a form holds: its Profile's loaded list offers it. One the list doesn't offer gives way
- *  to the project's, then the Profile's default, then the form's own, then the remembered one, then the first listed.
+ *  to the project's, then the Profile's default, then the form's own, then the remembered one, then launchableDefault.
  *  The form's own and the remembered one stay as they are, since another Profile may offer them. */
 function withOfferedAgent(state: WizardState): WizardState {
   const { data } = state;
   const listed = listFor(state, profileKey(state));
   // Another Agent can't resume an import, so it keeps its own and the Daemon refuses it by name.
-  if (!listed?.length || data.importAcpSessionId) return state;
+  const fallback = listed && launchableDefault(listed);
+  if (!fallback || data.importAcpSessionId) return state;
   const projectToolOverride = offeredTool(listed, data.projectToolOverride);
   const profileToolDefault = offeredTool(listed, data.profileToolDefault) ?? "";
   if (offeredTool(listed, data.tool))
     return projectToolOverride === data.projectToolOverride && profileToolDefault === data.profileToolDefault
       ? state
       : { ...state, data: { ...data, projectToolOverride, profileToolDefault } };
-  const own = offeredTool(listed, data.baseTool) ?? offeredTool(listed, data.rememberedTool) ?? listed[0]!.name;
+  const own = offeredTool(listed, data.baseTool) ?? offeredTool(listed, data.rememberedTool) ?? fallback;
   const tool = projectToolOverride ?? (profileToolDefault || own);
   return {
     ...state,

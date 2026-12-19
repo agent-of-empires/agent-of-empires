@@ -499,6 +499,22 @@ describe("SessionWizard rows", () => {
     expect(payload()).toMatchObject({ view: "terminal" });
   });
 
+  it("preselects the agent the Daemon marks as default and shows a missing plugin's agent as unselectable", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([
+      agent("first"),
+      agent("daemon-pick", { default: true }),
+      agent("featured", {
+        installed: false,
+        unavailable: { plugin_id: "acme.featured", install_hint: "aoe plugin install acme.featured" },
+      }),
+    ]);
+    renderWizard({ path: "/tmp/proj" });
+    expect(await screen.findByText("Install the acme.featured plugin")).toBeTruthy();
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload()).toMatchObject({ tool: "daemon-pick" });
+  });
+
   describe("profile", () => {
     const PROFILES = [
       { name: "default", is_default: true, description: "Stock setup" },
