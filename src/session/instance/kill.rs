@@ -980,6 +980,7 @@ mod tests {
                 })
                 .unwrap();
             let name = crate::tmux::Session::generate_name(&cached.id, &cached.title);
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
             let created = crate::tmux::tmux_command()
                 .args(["new-session", "-d", "-s", &name, "sleep 60"])
                 .output()
@@ -1083,15 +1084,7 @@ mod tests {
                 })
                 .unwrap();
             let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-            struct Pane(String);
-            impl Drop for Pane {
-                fn drop(&mut self) {
-                    let _ = crate::tmux::tmux_command()
-                        .args(["kill-session", "-t", &self.0])
-                        .output();
-                }
-            }
-            let _pane = Pane(name.clone());
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
             assert!(crate::tmux::tmux_command()
                 .args(["new-session", "-d", "-s", &name, "sleep 60"])
                 .status()
