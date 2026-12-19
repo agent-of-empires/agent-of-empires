@@ -457,7 +457,8 @@ impl AgentIntegrationContribution {
     }
 
     /// Whether the declared hooks and trust files are one path, or one lies below the
-    /// other, in a sandbox or at their default host paths. Neither can be a directory.
+    /// other: in a sandbox, or on the host for a [`AgentTrustLocation::Home`] trust file,
+    /// which no variable moves away from the default hooks path. Neither can be a directory.
     pub fn hooks_and_trust_overlap(&self) -> bool {
         let overlap = |a: &str, b: &str| {
             let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
@@ -466,7 +467,8 @@ impl AgentIntegrationContribution {
         let (Some(hooks), Some(trust)) = (&self.hooks, &self.trust) else {
             return false;
         };
-        overlap(&hooks.settings_rel_path, &trust.file)
+        (trust.location == AgentTrustLocation::Home
+            && overlap(&hooks.settings_rel_path, &trust.file))
             || self
                 .container_hooks_file()
                 .zip(self.container_trust_file())

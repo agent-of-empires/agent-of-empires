@@ -1594,6 +1594,11 @@ fn home_trust_files_and_list_appends_need_api_59() {
             }
         }
     }
+
+    // Only the default paths meet here: one variable moves both files into one directory.
+    let relocated =
+        format!("{HOOKS}{TRUST}").replace(".example/settings.json", ".example.json/settings.json");
+    parse(28, &agent(&relocated));
 }
 
 #[test]
