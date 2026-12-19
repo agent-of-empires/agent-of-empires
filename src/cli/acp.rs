@@ -489,6 +489,7 @@ fn fix_plan<'a>(
                     "{}: install {}@{} manually, built from {}. aoe does not install it yet.",
                     row.id, a.upstream_package, a.upstream_pin, a.package_dir
                 ),
+                (None, _) if everything => continue,
                 (None, Some(hint)) => format!("{}: {hint}", row.id),
                 (None, None) => format!("aoe cannot install {}", row.id),
             });
@@ -1599,15 +1600,17 @@ mod tests {
         let mut unavailable = base.clone();
         unavailable.unavailable = Some("cannot launch".into());
         let cases = [
-            ("bundled", &base, "claude-code", 0, 1, 0),
-            ("registry fallback name", &base, "claude", 0, 1, 0),
-            ("plugin adapter not on PATH", &plugin, "acme", 0, 0, 1),
-            ("no adapter, command missing", &bare, "bare", 0, 0, 1),
-            ("unavailable", &unavailable, "claude-code", 1, 1, 0),
+            ("bundled", &base, vec!["claude-code"], 0, 1, 0),
+            ("registry fallback name", &base, vec!["claude"], 0, 1, 0),
+            ("plugin adapter not on PATH", &plugin, vec!["acme"], 0, 0, 1),
+            ("named, no adapter, missing", &bare, vec!["bare"], 0, 0, 1),
+            ("all rows, no adapter, missing", &bare, vec![], 0, 1, 0),
+            ("unavailable", &unavailable, vec!["claude-code"], 1, 1, 0),
         ];
-        for (label, row, name, problems, installs, hints) in cases {
+        for (label, row, names, problems, installs, hints) in cases {
             let resolve = |n: &str| reg.resolved(n).or(Some(row).filter(|r| r.answers_to(n)));
-            let plan = fix_plan(&[row], resolve, &[name.to_string()], false).unwrap();
+            let requested: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let plan = fix_plan(&[row], resolve, &requested, false).unwrap();
             assert_eq!(row_problems(row).len(), problems, "{label}");
             assert_eq!(
                 (plan.install.len(), plan.hints.len()),
