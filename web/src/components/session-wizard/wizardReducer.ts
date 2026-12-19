@@ -28,7 +28,8 @@ export interface WizardData {
   profileToolDefault: string;
   /** The selected saved project's agent; outranks `profileToolDefault`. */
   projectToolOverride: string | undefined;
-  /** The form's own Agent, for a Profile and project that name none: the manual pick, else the one it opened with. */
+  /** The form's own Agent, for a Profile and project that name none: the manual pick, else the one it opened with,
+   *  else the first loaded list's `launchableDefault`. */
   baseTool: string;
   /** The last launched Agent as the form opened, for a Profile that doesn't offer `baseTool`. */
   rememberedTool: string;
