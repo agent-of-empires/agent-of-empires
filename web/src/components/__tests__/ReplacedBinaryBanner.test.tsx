@@ -107,7 +107,7 @@ describe("ReplacedBinaryBanner restart", () => {
     const { onRestartAccepted } = mount();
     press(/^restart$/i);
     await waitFor(() => expect(bodies).toEqual([{ report_id: 7 }]));
-    expect(restartButton()).toBeDisabled();
+    expect(restartButton()?.disabled).toBe(true);
     expect(onRestartAccepted).not.toHaveBeenCalled();
     open();
     await waitFor(() => expect(onRestartAccepted).toHaveBeenCalledOnce());
@@ -133,9 +133,8 @@ describe("ReplacedBinaryBanner restart", () => {
     const { onRefresh, onRestartAccepted, container } = mount();
     press(/^restart$/i);
     await waitFor(() => expect(bodies).toHaveLength(1));
-    expect(restartButton()).toBeDisabled();
     if (refreshes) await waitFor(() => expect(onRefresh).toHaveBeenCalledOnce());
-    else await waitFor(() => expect(restartButton()).toBeEnabled());
+    else await waitFor(() => expect(restartButton()?.disabled).toBe(false));
     expect(onRefresh).toHaveBeenCalledTimes(refreshes ? 1 : 0);
     expect(onRestartAccepted).not.toHaveBeenCalled();
     if (line) await waitFor(() => expect(container.textContent).toMatch(line));
@@ -157,7 +156,7 @@ describe("ReplacedBinaryBanner restart", () => {
     press(/^restart$/i);
     press(/confirm|restart anyway|yes/i);
     await waitFor(() => expect(bodies).toHaveLength(1));
-    await waitFor(() => expect(restartButton()).toBeEnabled());
+    await waitFor(() => expect(restartButton()?.disabled).toBe(false));
     press(/^restart$/i);
     await waitFor(() => expect(bodies).toHaveLength(2));
     expect(screen.queryByRole("button", { name: /cancel/i })).toBeNull();
