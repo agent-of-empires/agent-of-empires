@@ -559,7 +559,11 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
             ),
             Ok(plan) => {
                 for hint in &plan.hints {
-                    println!("{hint}");
+                    if json {
+                        eprintln!("{hint}");
+                    } else {
+                        println!("{hint}");
+                    }
                 }
                 match crate::session::get_app_dir() {
                     Err(e) => println!(
