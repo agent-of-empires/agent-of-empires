@@ -2766,7 +2766,7 @@ provider_versions = [">=1.0.0"]
         use crate::session::Status;
         let temp = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let owner = |plugin: &str, command: &str| {
+        let declaration = |plugin: &str, command: &str| {
             Some(crate::session::LaunchDeclaration {
                 plugin: plugin.into(),
                 command: command.into(),
@@ -2774,42 +2774,38 @@ provider_versions = [">=1.0.0"]
         };
         for tool in ["claude", "omp"] {
             let next = format!("{tool}-next");
-            for (case, launch_declaration, enabled, pane_rules, want) in [
+            // (case, recorded declaration, plugin enabled, pane rules declared)
+            for (case, recorded, enabled, pane_rules) in [
                 (
                     "matching owner",
-                    owner("aoe.takeover", &next),
+                    declaration("aoe.takeover", &next),
                     true,
                     true,
-                    Status::Running,
                 ),
-                ("no owner", None, true, true, Status::Idle),
+                ("no owner", None, true, true),
                 (
                     "plugin disabled",
-                    owner("aoe.takeover", &next),
+                    declaration("aoe.takeover", &next),
                     false,
                     true,
-                    Status::Idle,
                 ),
                 (
                     "command changed",
-                    owner("aoe.takeover", "other"),
+                    declaration("aoe.takeover", "other"),
                     true,
                     true,
-                    Status::Idle,
                 ),
                 (
                     "another plugin",
-                    owner("aoe.other", &next),
+                    declaration("aoe.other", &next),
                     true,
                     true,
-                    Status::Idle,
                 ),
                 (
                     "no pane rules",
-                    owner("aoe.takeover", &next),
+                    declaration("aoe.takeover", &next),
                     true,
                     false,
-                    Status::Idle,
                 ),
             ] {
                 let _registry = super::super::install_test_registry(takeover_plugin(
@@ -2820,16 +2816,18 @@ provider_versions = [">=1.0.0"]
                 ));
                 let mut instance = Instance::new(case, "/tmp");
                 instance.tool = tool.into();
-                instance.launch_declaration = launch_declaration;
-                let status = crate::tmux::detect_status_from_content_for(
-                    &instance,
-                    "",
-                    "plugin-says-busy",
-                    tool,
-                );
+                instance.launch_declaration = recorded;
+                let want = if case == "matching owner" {
+                    Status::Running
+                } else {
+                    Status::Idle
+                };
+                let screen = "plugin-says-busy";
+                let status =
+                    crate::tmux::detect_status_from_content_for(&instance, "", screen, tool);
                 assert_eq!(status, want, "{tool}: {case}");
                 assert_eq!(
-                    crate::tmux::detect_status_from_content_in("", "plugin-says-busy", tool),
+                    crate::tmux::detect_status_from_content_in("", screen, tool),
                     Status::Idle,
                     "{tool}: a tool name alone never lets a declaration outrank core"
                 );
