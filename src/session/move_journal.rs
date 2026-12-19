@@ -28,9 +28,10 @@ pub(crate) struct MoveJournalEntry {
     pub(crate) group_move_source_path: String,
     pub(crate) group_move_target_path: String,
     pub(crate) group_move_subtree: bool,
-    /// Hidden groups the move adds to the target.
+    /// Hidden groups the move adds to the target, each with its mark: a later hide of the same
+    /// path has another one.
     #[serde(default)]
-    pub(crate) target_hidden_groups: Vec<String>,
+    pub(crate) target_hidden_groups: Vec<(String, crate::time::Timestamp)>,
     pub(crate) created_at_epoch_ms: u64,
 }
 

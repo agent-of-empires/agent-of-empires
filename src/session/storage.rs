@@ -2006,15 +2006,20 @@ fn apply_group_move(
             .iter()
             .any(|group| group.path.starts_with(&source_prefix));
         if !source_still_uses_path && !has_explicit_descendant {
-            source_groups.retain(|group| group.path != plan.source_path);
+            source_groups
+                .retain(|group| group.path != plan.source_path || group.hidden_at.is_some());
         }
     }
 
     // Preserve insertion order so unchanged group JSON is not rewritten.
     *source_groups =
         super::GroupTree::new_with_groups(source_instances, source_groups).get_all_groups();
-    *target_groups =
-        super::GroupTree::new_with_groups(target_instances, target_groups).get_all_groups();
+    let mut target = super::GroupTree::new_with_groups(target_instances, target_groups);
+    if plan.move_subtree && target.group_exists(&plan.target_path) {
+        // An empty group has no row to bring its parents.
+        target.create_group(&plan.target_path);
+    }
+    *target_groups = target.get_all_groups();
 }
 
 #[derive(Clone, Copy)]
@@ -2974,15 +2979,15 @@ impl Storage {
         };
 
         // Groups first: partial commits leave orphan groups, not missing targets. A group the
-        // rows are leaving stays until they are written, so it still hides them until then.
+        // rows are leaving keeps its place and its hide until they are written.
         let mut staged = groups.clone();
         if instances_changed {
-            staged.extend(
-                groups_before
-                    .iter()
-                    .filter(|old| groups.iter().all(|group| group.path != old.path))
-                    .cloned(),
-            );
+            for old in &groups_before {
+                match staged.iter_mut().find(|group| group.path == old.path) {
+                    Some(group) => group.hidden_at = group.hidden_at.or(old.hidden_at),
+                    None => staged.push(old.clone()),
+                }
+            }
         }
         if groups_changed {
             write_groups(&staged)?;
@@ -3003,9 +3008,9 @@ impl Storage {
             }
             self.file_watch.notify_local_change(&self.sessions_path);
         }
-        if staged.len() > groups.len() {
+        if staged != groups {
             if let Err(error) = write_groups(&groups) {
-                tracing::warn!(target: "session.store", %error, "emptied groups could not be removed");
+                tracing::warn!(target: "session.store", %error, "groups kept for the sessions write could not be cleaned up");
                 groups = staged;
             }
         }
@@ -3307,10 +3312,8 @@ impl Storage {
             group_move_subtree: plan.profile.group_move.move_subtree,
             target_hidden_groups: target_groups
                 .iter()
-                .filter(|group| {
-                    group.hidden_at.is_some() && !target_paths_before.contains(&group.path)
-                })
-                .map(|group| group.path.clone())
+                .filter(|group| !target_paths_before.contains(&group.path))
+                .filter_map(|group| Some((group.path.clone(), group.hidden_at?)))
                 .collect(),
             created_at_epoch_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4300,11 +4303,10 @@ where
                     .all(|group| group.path != plan.source_path);
             if !landed && !entry.target_hidden_groups.is_empty() {
                 target_storage.update_under_lock(ReadPolicy::Recover, |_, groups| {
-                    for group in groups
-                        .iter_mut()
-                        .filter(|group| entry.target_hidden_groups.contains(&group.path))
-                    {
-                        group.hidden_at = None;
+                    for (path, mark) in &entry.target_hidden_groups {
+                        for group in groups.iter_mut().filter(|group| group.path == *path) {
+                            group.hidden_at = group.hidden_at.filter(|at| at != mark);
+                        }
                     }
                     Ok(())
                 })?;
@@ -4621,7 +4623,8 @@ fn reconcile_groups_after_repair(
     groups.retain(|group| {
         !attributable(&group.path)
             || has_member(&group.path)
-            || (!plan.move_subtree && has_explicit_descendant(&group.path))
+            || (!plan.move_subtree
+                && (group.hidden_at.is_some() || has_explicit_descendant(&group.path)))
     });
     for winner in winners {
         if winner.group_path.is_empty() {
@@ -6416,13 +6419,19 @@ mod tests {
         // three the target copy is already durable when the process dies,
         // so the journal arbitrates: target wins, source copy removed,
         // sidecars consistent, journal consumed, backups left behind.
-        for point in [
-            "profile-move-target",
-            "profile-move-source-groups",
-            "profile-move-source-sessions",
+        // A hidden source group stays, empty, and keeps its hide.
+        for (point, hidden) in [
+            ("profile-move-target", false),
+            ("profile-move-target", true),
+            ("profile-move-source-groups", false),
+            ("profile-move-source-sessions", false),
         ] {
             let (_temp, _guard, source, target, _before, _after) =
-                setup_recovery_env(point.replace('-', "_").as_str())?;
+                setup_recovery_env(&format!("{}_{hidden}", point.replace('-', "_")))?;
+            source.update(|_, groups| {
+                groups[0].hidden_at = hidden.then(crate::time::Timestamp::now);
+                Ok(())
+            })?;
             let plan = GroupMovePlan::single("work", "moved");
             run_crashing_move(&source, &target, &plan, point);
 
@@ -6463,9 +6472,10 @@ mod tests {
                 "{point}: winning sidecar keeps the moved group"
             );
             let source_groups = source.load_with_groups()?.1;
-            assert!(
-                !source_groups.iter().any(|group| group.path == "work"),
-                "{point}: losing attributable group entry pruned"
+            assert_eq!(
+                source_groups.iter().any(|group| group.path == "work"),
+                hidden,
+                "{point}: losing attributable group entry pruned unless hidden"
             );
             assert_eq!(journal_entry_count(&source), 0, "{point}: journal consumed");
             let backup_count = count_recovery_backups(source.sessions_path());
@@ -6528,11 +6538,18 @@ mod tests {
         Ok(())
     }
 
-    /// A group move cut short before its rows landed leaves no hidden group at the target.
+    /// A group move cut short before its rows landed leaves no hidden group at the target, and
+    /// recovery keeps a hide made there since.
     #[test]
     #[serial]
     fn profile_move_recovery_unhides_the_group_it_left_at_the_target() -> Result<()> {
-        let (_temp, _guard, source, target, _before, _after) = setup_recovery_env("hidden")?;
+        recover_hidden_target(false)?;
+        recover_hidden_target(true)
+    }
+
+    fn recover_hidden_target(hidden_since: bool) -> Result<()> {
+        let (_temp, _guard, source, target, _before, _after) =
+            setup_recovery_env(&format!("hidden_{hidden_since}"))?;
         source.update(|_, groups| {
             groups[0].hidden_at = Some(crate::time::Timestamp::now());
             Ok(())
@@ -6548,18 +6565,25 @@ mod tests {
             hidden(&target, "moved")?,
             "the crash leaves the copied mark"
         );
+        if hidden_since {
+            target.update(|_, groups| {
+                groups[0].hidden_at = Some(crate::time::Timestamp::now());
+                Ok(())
+            })?;
+        }
 
         let view = [(source.profile(), &source), (target.profile(), &target)];
         assert!(reconcile_loaded(&[&source, &target], &view).repaired);
 
-        assert!(!hidden(&target, "moved")?);
+        assert_eq!(hidden(&target, "moved")?, hidden_since);
         assert!(hidden(&source, "work")?);
         assert_eq!(source.load()?[0].group_path, "work");
         assert_eq!(journal_entry_count(&source), 0);
         Ok(())
     }
 
-    /// Moving one session must not hide those already at the same path in the target profile.
+    /// Moving one session must not hide those already at the same path in the target profile,
+    /// and its old group stays hidden there when it was the last.
     #[test]
     fn only_a_whole_group_move_carries_its_hide() {
         for (plan, carried) in [
@@ -6570,17 +6594,36 @@ mod tests {
             group.hidden_at = Some(crate::time::Timestamp::now());
             let mut row = Instance::new("already there", "/tmp/there");
             row.group_path = "work".into();
-            let (rows, mut target) = ([row], Vec::new());
-            apply_group_move(&plan, &[], &mut vec![group], &rows, &mut target);
+            let (rows, mut source, mut target) = ([row], vec![group], Vec::new());
+            apply_group_move(&plan, &[], &mut source, &rows, &mut target);
             let tree = GroupTree::new_with_groups(&rows, &target);
             assert_eq!(tree.hides_group("work"), carried, "{plan:?}");
+            let stays = source.iter().any(|group| group.hidden_at.is_some());
+            assert_eq!(stays, !carried, "{plan:?}");
         }
     }
 
-    /// A hidden group's rows stay hidden when its rename fails or stops between the two files.
+    #[test]
+    fn an_empty_group_moved_under_a_missing_parent_brings_it() {
+        let (mut source, mut target) = (vec![Group::new("work", "work")], Vec::new());
+        let plan = GroupMovePlan::subtree("work", "team/work");
+        apply_group_move(&plan, &[], &mut source, &[], &mut target);
+        let mut paths: Vec<&str> = target.iter().map(|group| group.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["team", "team/work"]);
+    }
+
+    /// A hidden group's rows stay hidden when its rename fails or stops between the two files,
+    /// and the rename can then be done again.
     #[test]
     #[serial]
     fn an_interrupted_group_rename_keeps_its_rows_hidden() -> Result<()> {
+        interrupt_rename_to("new", 1)?;
+        // Its old path stays as the parent of the new one.
+        interrupt_rename_to("old/nested", 2)
+    }
+
+    fn interrupt_rename_to(to: &str, group_count: usize) -> Result<()> {
         let temp = tempdir()?;
         let storage = Storage::new_for_test_path("rename", temp.path().join("sessions.json"));
         storage.update(|rows, groups| {
@@ -6595,8 +6638,10 @@ mod tests {
         let rename = || {
             storage.update(|rows, groups| {
                 let mut tree = GroupTree::new_with_groups(rows, groups);
-                tree.rename_group("old", "new");
-                rows[0].group_path = "new".into();
+                tree.drop_unfinished_rename("old", to, rows);
+                assert!(!tree.group_exists(to));
+                tree.rename_group("old", to);
+                rows[0].group_path = to.into();
                 *groups = tree.get_all_groups();
                 Ok(())
             })
@@ -6624,7 +6669,10 @@ mod tests {
 
         rename()?;
         let (path, hidden, groups) = stored()?;
-        assert_eq!((path.as_str(), hidden, groups.len()), ("new", true, 1));
+        assert_eq!(
+            (path.as_str(), hidden, groups.len()),
+            (to, true, group_count)
+        );
         Ok(())
     }
 

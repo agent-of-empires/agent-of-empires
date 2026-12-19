@@ -438,6 +438,20 @@ impl GroupTree {
         out
     }
 
+    /// Remove the copy that a rename of the hidden `source` left at `target` when it stopped
+    /// before its rows followed: it holds none and carries the same mark.
+    pub(crate) fn drop_unfinished_rename(&mut self, source: &str, target: &str, rows: &[Instance]) {
+        let mark = self.group_hidden_at(target);
+        let holds = |row: &Instance| path_and_ancestors(&row.group_path).any(|p| p == target);
+        if source != target
+            && mark.is_some()
+            && mark == self.group_hidden_at(source)
+            && !rows.iter().any(holds)
+        {
+            self.delete_group(target);
+        }
+    }
+
     /// Rename a group and all its descendants to a new path.
     /// If the target path already exists, the old group is merged into it.
     pub fn rename_group(&mut self, old_path: &str, new_path: &str) {

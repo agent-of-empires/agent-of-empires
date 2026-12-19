@@ -15024,6 +15024,8 @@ async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result
         (false, true, true),
         (false, false, true),
         (true, true, true),
+        (true, true, true),
+        (true, false, true),
         (true, false, true),
         (false, true, false),
         (true, true, false),
