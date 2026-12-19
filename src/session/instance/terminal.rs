@@ -146,15 +146,18 @@ impl Instance {
     pub(crate) fn try_acquire_auxiliary_locks_in(
         &mut self,
         store: &dyn crate::session::SessionStore,
-    ) -> Result<(crate::session::StorageFlock, crate::session::StorageFlock)> {
-        let title = crate::session::storage::try_acquire_session_title_lock(&self.id)?
-            .ok_or(LifecycleReservationError::Superseded)?;
-        let lifecycle = store
+    ) -> Result<Option<(crate::session::StorageFlock, crate::session::StorageFlock)>> {
+        let Some(title) = crate::session::storage::try_acquire_session_title_lock(&self.id)? else {
+            return Ok(None);
+        };
+        let Some(lifecycle) = store
             .storage()
             .try_acquire_instance_lifecycle_lock(&self.id)?
-            .ok_or(LifecycleReservationError::Superseded)?;
+        else {
+            return Ok(None);
+        };
         self.recheck_auxiliary_row(store)?;
-        Ok((title, lifecycle))
+        Ok(Some((title, lifecycle)))
     }
 
     fn recheck_auxiliary_row(&mut self, store: &dyn crate::session::SessionStore) -> Result<()> {

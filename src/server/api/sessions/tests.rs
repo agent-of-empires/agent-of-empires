@@ -2542,6 +2542,12 @@ mod restored_shell_recovery {
             fixture.target.name()
         );
 
+        fixture.state.instances.write().await[0].agent_pane = crate::session::PaneObservation {
+            state: crate::session::PanePresence::Alive,
+            tmux_session: Some(fixture.target.name().into()),
+            legacy_tool: None,
+        };
+        let old_projection = fixture.state.runtime.publish(&fixture.state).await?;
         for _ in 0..2 {
             let response = assert_response_status(
                 fixture.request_move(&witness, true).await,
@@ -2549,6 +2555,16 @@ mod restored_shell_recovery {
                 "move or recover its receipt",
             )
             .await;
+            let revision: u64 = response.headers()[crate::daemon::RUNTIME_REVISION_HEADER]
+                .to_str()?
+                .parse()?;
+            let projection = fixture.state.runtime.snapshot(&fixture.state).await?;
+            assert!(revision > old_projection.value.cursor.revision);
+            assert_eq!(revision, projection.value.cursor.revision);
+            assert_eq!(
+                projection.value.contents.sessions[0].agent_pane.state,
+                crate::session::PanePresence::Absent
+            );
             assert_eq!(start_response_json(response).await, destination);
             assert_eq!(pane_field(&fixture.pane, "#{session_name}"), destination);
             assert_eq!(fixture.identity(), identity);
@@ -2606,6 +2622,21 @@ mod restored_shell_recovery {
             Ok(())
         })?;
 
+        let peer_store = Storage::new("other-receipt", fixture.state.file_watch.clone())?;
+        peer_store.update(|rows, _| {
+            rows.push(fixture.row.clone());
+            Ok(())
+        })?;
+        let ambiguous = fixture.refuse_move(&current).await;
+        assert_eq!(
+            ambiguous.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "stale_target"
+        );
+        peer_store.update(|rows, _| {
+            rows.clear();
+            Ok(())
+        })?;
+
         let lock = fixture.state.instance_lock(&fixture.row.id).await;
         let guard = lock.lock().await;
         let refusal = fixture.refuse_move(&current).await;
@@ -2615,11 +2646,18 @@ mod restored_shell_recovery {
         );
         drop(guard);
 
+        let title = crate::session::acquire_session_title_lock(&fixture.row.id)?;
         let lifecycle = fixture
             .storage
             .acquire_instance_lifecycle_lock(&fixture.row.id)?;
-        fixture.refuse_move(&current).await;
-        drop(lifecycle);
+        for held in [title, lifecycle] {
+            let refusal = fixture.refuse_move(&current).await;
+            assert_eq!(
+                refusal.headers()[crate::daemon::ERROR_CODE_HEADER],
+                "lifecycle_locked"
+            );
+            drop(held);
+        }
         assert_eq!(fixture.identity(), replacement);
         assert_eq!(
             pane_field(&fixture.pane, "#{session_name}"),

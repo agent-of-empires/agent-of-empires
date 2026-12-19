@@ -233,10 +233,14 @@ fn restored_shell(
 fn unique_shell_row_identity(state: &AppState, row: &Instance) -> anyhow::Result<bool> {
     let short = crate::util::truncate_id(&row.id, 8);
     let loaded = crate::server::reload::load_all_profiles(&state.file_watch)?;
-    Ok(!loaded
+    let mut matches = loaded
         .instances
         .iter()
-        .any(|peer| peer.id != row.id && crate::util::truncate_id(&peer.id, 8) == short))
+        .filter(|peer| crate::util::truncate_id(&peer.id, 8) == short);
+    Ok(matches
+        .next()
+        .is_some_and(|peer| peer.id == row.id && peer.source_profile == row.source_profile)
+        && matches.next().is_none())
 }
 
 pub(super) fn check_restored_shell(row: &Instance, state: &AppState) -> anyhow::Result<()> {
@@ -251,6 +255,10 @@ pub(super) fn check_restored_shell(row: &Instance, state: &AppState) -> anyhow::
     }
     Ok(())
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("The shell may have moved but its updated projection is not available")]
+struct RestoredShellPublicationPending;
 
 pub async fn move_restored_shell(
     State(state): State<Arc<AppState>>,
@@ -299,7 +307,9 @@ pub async fn move_restored_shell(
             &row.source_profile,
             None,
         )?;
-        let _ownership = row.try_acquire_auxiliary_locks_in(&store)?;
+        let _ownership = row
+            .try_acquire_auxiliary_locks_in(&store)?
+            .ok_or(super::lifecycle::LifecycleTargetError::Busy)?;
         anyhow::ensure!(
             unique_shell_row_identity(&worker_state, &row)?,
             crate::tmux::InputTargetChanged
@@ -312,14 +322,17 @@ pub async fn move_restored_shell(
                 shell.witness(&row, epoch)? == witness,
                 crate::tmux::InputTargetChanged
             );
-            return Ok(aside);
+        } else {
+            let (name, shell) = restored_shell(&row)?.ok_or(crate::tmux::InputTargetChanged)?;
+            anyhow::ensure!(
+                shell.witness(&row, epoch)? == witness,
+                crate::tmux::InputTargetChanged
+            );
+            shell.move_aside(&name, &aside)?;
         }
-        let (name, shell) = restored_shell(&row)?.ok_or(crate::tmux::InputTargetChanged)?;
-        anyhow::ensure!(
-            shell.witness(&row, epoch)? == witness,
-            crate::tmux::InputTargetChanged
-        );
-        shell.move_aside(&name, &aside)?;
+        store
+            .refresh_pane_observations(&row)
+            .map_err(|error| error.context(RestoredShellPublicationPending))?;
         Ok(aside)
     })
     .await
@@ -328,13 +341,17 @@ pub async fn move_restored_shell(
     drop(guard);
     drop(namespace);
     match result {
-        Ok(name) => match state.runtime.snapshot(&state).await {
+        Ok(name) => match state.runtime.publish(&state).await {
             Ok(snapshot) => {
                 crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(name))
             }
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
         Err(error) => {
+            if error.is::<RestoredShellPublicationPending>() {
+                tracing::warn!(target: "http.api.sessions", %error, "restored shell receipt unavailable");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             if let Some(response) = lifecycle_rejection(&state, &error) {
                 return response;
             }
