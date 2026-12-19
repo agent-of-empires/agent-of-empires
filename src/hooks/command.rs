@@ -244,6 +244,7 @@ pub(crate) fn identity_field_name(field: HookIdentityField) -> &'static str {
         HookIdentityField::SessionId => "session-id",
         HookIdentityField::ConversationIdOrSessionId => "conversation-id-or-session-id",
         HookIdentityField::HermesForegroundSessionId => "hermes-foreground-session-id",
+        HookIdentityField::RootConversationId => "root-conversation-id",
     }
 }
 
@@ -313,6 +314,9 @@ fn hook_command_session_id_sandbox(
         }
         HookIdentityField::HermesForegroundSessionId => {
             r#"if (.extra.platform=="cli" or .extra.platform=="tui") and (.session_id|type)=="string" and (.session_id|test("^[0-9]{8}_[0-9]{6}_[0-9a-f]+$")) then .session_id else empty end"#
+        }
+        HookIdentityField::RootConversationId => {
+            r#"if (.rootConversationId|type)=="string" then .rootConversationId else empty end"#
         }
     };
     format!(
@@ -384,12 +388,10 @@ mod tests {
             .stderr(Stdio::piped());
         configure(&mut command);
         let mut child = command.spawn().expect("spawn shell");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        // A hook that exits before reading stdin closes the pipe; agents ignore that too.
+        if let Err(e) = child.stdin.take().unwrap().write_all(stdin.as_bytes()) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "hook must exit 0: {output:?}");
         output
@@ -1323,6 +1325,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A named-groups agent reads hook stdout as JSON, also from a command that exits early.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn named_group_commands_print_an_empty_json_object() {
+        use crate::hooks::test_support::{named_group_events, read_json, BaseGuard};
+        let (_guard, base, tmp) = BaseGuard::ready();
+        let path = tmp.path().join("hooks.json");
+        crate::hooks::install_named_group_hooks(
+            &path,
+            named_group_events(),
+            HookInstallTarget::Host,
+        )
+        .unwrap();
+        let group = &read_json(&path)["aoe"];
+        let commands = [
+            &group["PreInvocation"][0]["command"],
+            &group["PreInvocation"][1]["command"],
+            &group["PreToolUse"][0]["hooks"][0]["command"],
+        ];
+        let input = r#"{"conversationId":"c1","rootConversationId":"c1"}"#;
+        // No instance id is the first early exit; the identity command also exits without AOE_HOOK_BIN.
+        for id in ["pane", ""] {
+            for command in commands {
+                let command = command.as_str().unwrap();
+                let output = run_hook("sh", command, id, input, |command| {
+                    command.env_remove("AOE_HOOK_BIN");
+                });
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    "{}",
+                    "{id:?}: {command}"
+                );
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(base.join("pane/status")).unwrap(),
+            "running"
+        );
     }
 
     /// The container exports `AOE_AGENT_BIN` too, and an install from a release without the guard

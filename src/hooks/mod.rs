@@ -46,7 +46,8 @@ pub(crate) const SESSION_SOURCE_ENV: &str = "AOE_SESSION_SOURCE";
 pub use hermes::{install_hermes_hooks_with_events, uninstall_hermes_hooks, HERMES_ALLOWLIST_FILE};
 pub use json_settings::{
     install_cursor_hooks_with_events, install_declared_hooks, install_hooks,
-    uninstall_cursor_hooks, uninstall_hooks,
+    install_named_group_hooks, uninstall_cursor_hooks, uninstall_hooks,
+    uninstall_named_group_hooks,
 };
 pub use kimi::{install_kimi_hooks_with_events, uninstall_kimi_hooks};
 pub use kiro::KIRO_DEFAULT_AGENT_NOTE;
@@ -81,14 +82,16 @@ pub enum HookInstallTarget {
     Sandbox,
 }
 
-/// Installs JSON settings hooks, strictly for a plugin-declared file.
+/// Installs JSON settings or named-group hooks, strictly for a plugin-declared file.
 pub(crate) fn install_json_hooks(
     hook_cfg: &crate::agents::AgentHookConfig<'_>,
     settings_path: &Path,
     events: &[crate::agents::ResolvedHookEvent],
     target: HookInstallTarget,
 ) -> anyhow::Result<()> {
-    if hook_cfg.strict {
+    if hook_cfg.format == crate::agents::HookFormat::JsonNamedGroups {
+        install_named_group_hooks(settings_path, events, target)
+    } else if hook_cfg.strict {
         install_declared_hooks(settings_path, events, target)
     } else {
         install_hooks(settings_path, events, target)
@@ -145,6 +148,7 @@ pub fn uninstall_all_hooks() {
             HookTargetKind::JsonSettings | HookTargetKind::CodexJson => {
                 uninstall_hooks(&target.path)
             }
+            HookTargetKind::JsonNamedGroups => uninstall_named_group_hooks(&target.path),
             HookTargetKind::CodexToml => uninstall_codex_hooks(&target.path),
             HookTargetKind::Sidecar(sidecar) => (sidecar.uninstall)(&target.path),
         };
