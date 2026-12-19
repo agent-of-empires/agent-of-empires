@@ -696,6 +696,7 @@ The response is an object, not a bare array:
   "repository_order": ["/path/to/repo"],
   "sidebar_view": { "group_by": "project", "sort": "custom" },
   "group_order": { "default": ["work", "work/api"] },
+  "hidden_groups": { "default": ["old"] },
   "trashed_count": 0,
   "incomplete": false
 }
@@ -720,6 +721,9 @@ The response is an object, not a bare array:
   Custom order of its Group headers (its `groups.json` order). Siblings keep
   their relative order in the list; `POST /api/reorder` moves one a slot, after
   arranging its siblings as an optional `siblings` list gives them.
+- `hidden_groups`: each profile's hidden Groups with no hidden Group above them,
+  those without sessions included; a profile with none is absent. A row's
+  `hidden_group` names one of them.
 
 `PUT /api/workspace-ordering` takes `{"order": [...], "repositories": [...]}`;
 an omitted list keeps its value and an empty one clears it. An optional
@@ -777,8 +781,6 @@ capability gates, card aliases, the daemon-evaluated `fullscreen` setting).
 `agent_profile.v` is its shape version; a client must ignore a profile with a
 `v` it does not know. The top-level `clear_aliases` and `compact_aliases` are
 removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`).
-`claude_fullscreen` is deprecated in favor of `agent_profile.fullscreen` and is
-removed in the next minor release.
 
 Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
 when unset). A client that reads the session's prompt footer resolves the tool's
@@ -1279,6 +1281,46 @@ The dismissal holds only while the registry still serves that digest: a newer
 one shows again.
 It is refused in read-only mode (`403 read_only`) and CityHall mode
 (`403 cityhall_mode`), but not by `sandbox.allow_image_pull`. A failed save answers `500 save_failed`.
+
+## POST /api/daemon/restart
+
+Restart the Daemon through the newer aoe binary that a refused CLI reported. The
+Daemon runs `<reported binary> serve --restart` detached from itself and answers
+without waiting for it. The body is `{"report_id": <u64>}`, the `report_id` of
+the report the Client showed.
+
+The request needs an elevated session or a local peer. It is refused in
+read-only and CityHall mode.
+
+Each refusal carries its code in `AoE-Error-Code` and the body's `error`.
+
+- `202` with `{}`: the restart was started.
+- `409` with `report_changed`: another binary was reported, or the reported file
+  changed on disk, since the Client read `report_id`. Show the new report before
+  asking again. A changed file also clears the report.
+- `409` with `daemon_restart_unavailable`: no replaced binary was reported, a
+  restart is already running, the Daemon was not started by aoe, or the
+  reported binary is gone. A gone binary also clears the report.
+- `500` with `daemon_restart_failed`: the restart could not be spawned. The
+  report is kept.
+
+A restart that refuses before stopping the Daemon leaves it running with the
+report kept and `restart_failure` set.
+
+`GET /api/about` carries `replaced_binary` once a CLI reported a newer binary,
+and `null` before. It has:
+
+- `report_id`, which changes when a different binary is reported or the reported
+  file is rebuilt in place. Ids do not repeat across Daemon restarts.
+- `exe`, the reported binary's path, left out on a read-only Daemon.
+- The reported `app_version`, `build_version` and `schema_version`, and the
+  Daemon's `daemon_build_version` and `daemon_schema_version`.
+- `restarting`, true while a restart runs.
+- `restart_failure`, the exit status of the last restart that refused, or
+  `null`. The log file has its reason unless `[logging].output` is `"stdout"`.
+- `can_restart`, which is false on a read-only Daemon, on one aoe did not start,
+  while a restart runs, and once the reported binary is gone or changed on disk.
+  A Client offers the restart only when `can_restart` is true.
 
 ## POST /api/sessions/{id}/restart
 

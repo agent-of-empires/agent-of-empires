@@ -279,7 +279,6 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
             ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
             agent_profile: CLAUDE_PROFILE,
             ...opts.sessionFields,
-            claude_fullscreen: false,
           },
         ],
         workspace_ordering: [],

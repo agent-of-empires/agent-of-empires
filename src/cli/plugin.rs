@@ -850,12 +850,15 @@ mod tests {
             server.abort();
             let _ = server.await;
             let error = result.unwrap_err();
-            assert!(matches!(
-                error.downcast_ref::<HttpError>(),
-                Some(HttpError::Daemon(
-                    crate::daemon::DaemonClientError::AuthenticatedDecode
-                ))
-            ));
+            assert!(
+                matches!(
+                    error.downcast_ref::<HttpError>(),
+                    Some(HttpError::Daemon(
+                        crate::daemon::DaemonClientError::AuthenticatedDecode
+                    ))
+                ),
+                "{error:?}"
+            );
             assert_eq!(applies.load(Ordering::SeqCst), 0);
         }
 

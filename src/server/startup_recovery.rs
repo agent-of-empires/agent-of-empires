@@ -482,6 +482,7 @@ mod migrated_tui_ownership_tests {
                     group_move_source_path: "work".to_string(),
                     group_move_target_path: "moved".to_string(),
                     group_move_subtree: false,
+                    target_hidden_groups: Vec::new(),
                     created_at_epoch_ms: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)

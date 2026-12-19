@@ -100,6 +100,12 @@ export interface SessionResponse {
   archived_at?: string | null;
   /** Ignored because another session manages it; distinct from archive and trash. */
   ignored_at?: string | null;
+  /** When the Session itself was hidden. */
+  hidden_at?: string | null;
+  /** Listed in the Hidden section, by `hidden_at` or by `hidden_group`. Placement only. */
+  hidden?: boolean;
+  /** The topmost hidden Group above the Session, which hides it with the Group. */
+  hidden_group?: string | null;
   /** Null once the snooze expires, so any non-null value is an active snooze. */
   snoozed_until?: string | null;
   trashed_at?: string | null;
@@ -160,8 +166,6 @@ export interface SessionResponse {
   acp_can_fork?: boolean;
   /** `acp.structured_view = off` for this session: a terminal session cannot switch to structured. */
   structured_view_off?: boolean;
-  /** @deprecated Read `agent_profile.fullscreen`. */
-  claude_fullscreen: boolean;
   workspace_repos: WorkspaceRepoSummary[];
   /** Non-fatal notes: on create, rename, trash and restore responses. */
   warnings?: string[];

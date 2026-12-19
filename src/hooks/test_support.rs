@@ -115,6 +115,24 @@ pub(crate) fn agent_events(
     }
 }
 
+/// A named-groups declaration: a turn event with an identity hook, and a tool event.
+pub(crate) fn named_group_events() -> Vec<crate::agents::ResolvedHookEvent> {
+    let event =
+        |name: &str, matcher: Option<&str>, identity_field| crate::agents::ResolvedHookEvent {
+            name: name.to_string(),
+            matcher: matcher.map(str::to_string),
+            status: Some(crate::agents::HookStatus::Running),
+            identity_field,
+            waiting_tools: Vec::new(),
+            publisher: Some("agy".to_string()),
+        };
+    let root = Some(crate::agents::HookIdentityField::RootConversationId);
+    vec![
+        event("PreInvocation", None, root),
+        event("PreToolUse", Some("*"), None),
+    ]
+}
+
 pub(crate) fn read_json(path: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }

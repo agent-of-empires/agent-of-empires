@@ -63,6 +63,10 @@ Add a repository without recreating the session:
 aoe session add-project <session> frontend
 ```
 
+With a local Daemon, an existing path in the current directory takes precedence over a registered project name. If both are named `frontend`, pass the registered repository's absolute path to select it. With a remote Daemon, use a registered name or an absolute path on its host. The Daemon resolves registered names in the session's profile.
+
+If the command reports an unconfirmed outcome, inspect `aoe session show --json <session>` on the same Daemon and profile before trying again.
+
 Web and TUI: choose **Add project** on the session's context menu, or use the command palette. The result is the same workspace shape as `--project`, reported in `aoe list --json` as `workspace_repos`.
 
 What that means for the session depends on the shape it started in:
@@ -76,6 +80,10 @@ What that means for the session depends on the shape it started in:
 That last row is why AoE never touches your own checkout: it creates a worktree rather than adopting the directory you work in. Uncommitted work there would be left behind, so attaching to an in-place session with a dirty checkout is refused. Commit or stash first.
 
 The session's branch name is a suggestion: if the added repo lacks that branch, AoE creates it from that repo's own base. If it already exists the attach is refused, since a same-named branch elsewhere can hold unrelated commits; pass `--attach-existing-branch` (or tick the box in the web modal) to check it out as-is, and AoE then leaves that branch alone when the session is deleted.
+
+AoE creates new branches only after the checkouts are ready. If a later step fails, AoE keeps any branch it has already published because another checkout may have started using it. Inspect the branch before opting to reuse it.
+
+Attachment needs a filesystem that can move a directory without replacing another directory. If a mount does not support this operation, place the workspace and any worktree being moved on a filesystem that does. The source Git repository may stay on its original mount.
 
 Unless the session is already a workspace, its directory moves, so it is stopped for the move and restarted. A known conversation bound to the old directory blocks the move; other sessions may attempt to resume their stored ID, but continuity is not guaranteed. Attaching is refused mid-turn. Everything that can refuse the attach is checked before stopping; if conversion later fails, AoE attempts to restore the worker.
 

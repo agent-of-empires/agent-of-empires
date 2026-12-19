@@ -392,12 +392,14 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("PATCH", "/api/sessions/{id}/diff-base"),
     ("POST", "/api/sessions/{id}/diff-base"),
     ("PATCH", "/api/sessions/{id}/group"),
+    ("PATCH", "/api/sessions/{id}/hidden"),
     ("PATCH", "/api/sessions/{id}/ignored"),
     ("POST", "/api/sessions/{id}/reclaim-ownership"),
     ("PATCH", "/api/groups"),
     ("POST", "/api/groups"),
     ("DELETE", "/api/groups"),
     ("PATCH", "/api/groups/collapse"),
+    ("PATCH", "/api/groups/hide"),
     ("POST", "/api/reorder"),
     ("PATCH", "/api/sessions/{id}/notifications"),
     ("PATCH", "/api/sessions/{id}/pin"),
@@ -497,6 +499,8 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/files/move"),
     // Git / project / profile management.
     ("POST", "/api/cityhall/apply"),
+    ("POST", "/api/daemon/replaced-binary"),
+    ("POST", "/api/daemon/restart"),
     ("POST", "/api/projects"),
     // Attaching a repo to a session takes an arbitrary host path, so it is denied for the
     // same reason `POST /api/projects` is.
@@ -1863,6 +1867,8 @@ mod tests {
         ("PATCH", "/api/app-state/web-ui-state", Elevation::NotElevated, "{}"),
         ("POST", "/api/cityhall/apply", Elevation::Elevated, "{}"),
         ("POST", "/api/client-log", Elevation::NotElevated, "{}"),
+        ("POST", "/api/daemon/replaced-binary", Elevation::NotElevated, "{}"),
+        ("POST", "/api/daemon/restart", Elevation::Elevated, "{}"),
         ("PATCH", "/api/default-profile", Elevation::Elevated, "{}"),
         ("POST", "/api/hooks/approve", Elevation::Elevated, "{}"),
         ("DELETE", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
@@ -1881,6 +1887,7 @@ mod tests {
         ("PATCH", "/api/groups", Elevation::NotElevated, "{}"),
         ("POST", "/api/groups", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/groups/collapse", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/groups/hide", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/log-level", Elevation::NotElevated, "{}"),
         ("POST", "/api/login", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/elevate", Elevation::NotElevated, "{}"),
@@ -1982,6 +1989,7 @@ mod tests {
         ("DELETE", "/api/sessions/{id}/files", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/files/move", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/group", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/hidden", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/ignored", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/mcp-access", Elevation::Elevated, "{}"),
         (

@@ -1122,14 +1122,50 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
         "key = \"x\"\n",
         "oneshot_gate = \"x\"\n",
         "fullscreen_probe = \"x\"\n",
-        "clear_aliases = [\"/clear\"]\n",
-        "compact_aliases = [\"/compact\"]\n",
-        "clear_requires_driven_reset = true\n",
-        "yolo_mode_id = \"bypass\"\n",
+        "native_config_agent = \"x\"\n",
     ] {
         let body = PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}"));
         let err = PluginManifest::from_toml_str(&manifest(32, &body)).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{extra}: {err}");
+    }
+}
+
+#[test]
+fn agent_profile_execution_fields_need_api_57_acp_and_slash_tokens() {
+    const EXECUTION: &str = "[agent_integrations.profile]\nclear_aliases = [\"/reset\"]\n\
+        compact_aliases = [\"/squash\"]\nclear_requires_driven_reset = true\n\
+        yolo_mode_id = \"bypass\"\nlegacy_mode_fallback = false\n";
+    let body = acp_body(&format!("{EXECUTION}{ACP}"));
+    let profile = parse(57, &body).agent_integrations[0]
+        .profile
+        .clone()
+        .unwrap();
+    assert_eq!(profile.clear_aliases, ["/reset"]);
+    assert_eq!(profile.yolo_mode_id.as_deref(), Some("bypass"));
+    assert_eq!(profile.legacy_mode_fallback, Some(false));
+    let errors = invalid(56, &body);
+    let want = "profile execution fields require api_version >= 57";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    let errors = invalid(57, &agent(EXECUTION));
+    let want = "profile execution fields require acp";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    for (fields, want) in [
+        ("clear_aliases = [\"reset\"]", "clear_aliases"),
+        ("clear_aliases = [\"/re set\"]", "clear_aliases"),
+        ("compact_aliases = [\"/\"]", "compact_aliases"),
+        (
+            "clear_aliases = [\"/x\"]\ncompact_aliases = [\"/x\"]",
+            "overlap",
+        ),
+        ("yolo_mode_id = \"by pass\"", "yolo_mode_id"),
+    ] {
+        let body = acp_body(&format!("[agent_integrations.profile]\n{fields}\n{ACP}"));
+        let errors = invalid(57, &body);
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{fields}: {errors:?}"
+        );
     }
 }
 
@@ -1465,6 +1501,107 @@ fn hooks_declarations_are_validated() {
 }
 
 #[test]
+fn named_group_hooks_need_api_58_and_refuse_waiting_tools() {
+    let named = HOOKS
+        .replace("json_settings", "json_named_groups")
+        .replace("waiting_tools = [\"AskUserQuestion\"]\n", "");
+    // A json_settings declaration, so only the identity field needs API 58.
+    let root = HOOKS.replace(
+        "status = \"waiting\"",
+        "status = \"waiting\"\nidentity_field = \"root_conversation_id\"",
+    );
+    let invocation = HOOKS.replace("\"PreToolUse\"", "\"PreInvocation\"");
+    for body in [&named, &root, &invocation] {
+        let errors = invalid(57, &agent(body)).join("\n");
+        assert!(
+            errors.contains("require api_version >= 58"),
+            "{body}: {errors}"
+        );
+        parse(58, &agent(body));
+    }
+    let waiting = invalid(
+        58,
+        &agent(&HOOKS.replace("json_settings", "json_named_groups")),
+    );
+    assert!(
+        waiting
+            .iter()
+            .any(|error| error.contains("waiting_tools is not supported")),
+        "{waiting:?}"
+    );
+}
+
+#[test]
+fn home_trust_files_and_list_appends_need_api_59() {
+    let home = TRUST
+        .replace("config_dir_or_home", "home")
+        .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", "")
+        .replace(".example.json", ".example/cli/settings.json");
+    let append = TRUST
+        .replace("/projects/{path}/trusted", "/trustedWorkspaces/-")
+        .replace("value = true", "value = \"{path}\"");
+    for body in [&home, &append] {
+        let errors = invalid(58, &agent(body)).join("\n");
+        assert!(
+            errors.contains("require api_version >= 59"),
+            "{body}: {errors}"
+        );
+        parse(59, &agent(body));
+    }
+    for (body, want) in [
+        (
+            TRUST.replace("config_dir_or_home", "home"),
+            "not supported with location",
+        ),
+        (home.replace(".example/cli", "../cli"), "trust.file"),
+        (
+            append.replace("value = \"{path}\"", "value = true"),
+            "trust.value must be",
+        ),
+        (
+            append.replace("/trustedWorkspaces/-", "/-"),
+            "trust.pointer",
+        ),
+    ] {
+        let errors = invalid(59, &agent(&body)).join("\n");
+        assert!(errors.contains(want), "{want}: {errors}");
+    }
+
+    // In either direction, with the hooks file moved by its variable (so only the host
+    // paths meet) or not (so the sandbox paths meet too).
+    for variable in ["config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", ""] {
+        for (hooks, trust, ok) in [
+            ("a/hooks.json", "a/hooks.json/trust.json", false),
+            ("a/b.json/hooks.json", "a/b.json", false),
+            ("a/hooks.json", "a/hooks.json", false),
+            ("a/hooks.json", "a/hooks.json.d/trust.json", true),
+            ("a/hooks.json", "a/trust.json", true),
+        ] {
+            let hooks_table = HOOKS
+                .replace(".example/settings.json", hooks)
+                .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", variable);
+            let trust_table = home.replace(".example/cli/settings.json", trust);
+            let body = agent(&format!("{hooks_table}{trust_table}"));
+            match PluginManifest::from_toml_str(&manifest(59, &body)) {
+                Ok(_) => assert!(ok, "{hooks} and {trust} overlap"),
+                Err(error) => {
+                    assert!(!ok, "{hooks} and {trust}: {error}");
+                    assert!(
+                        error.to_string().contains("or one below the other"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Only the default paths meet here: one variable moves both files into one directory.
+    let relocated =
+        format!("{HOOKS}{TRUST}").replace(".example/settings.json", ".example.json/settings.json");
+    parse(28, &agent(&relocated));
+}
+
+#[test]
 fn trust_declarations_are_validated() {
     let with = |from: &str, to: &str| agent(&TRUST.replace(from, to));
     let pointers = [
@@ -1551,14 +1688,14 @@ fn declaration_bounds_each_reject() {
     let cases: Vec<(String, &str)> = vec![
         (
             home_relative(".example.json/settings.json"),
-            "must not be, or contain, the sandbox path",
+            "or one below the other",
         ),
         (
             agent(&format!(
                 "{HOOKS}{}",
                 TRUST.replace(".example.json", "settings.json")
             )),
-            "must not be, or contain, the sandbox path",
+            "or one below the other",
         ),
         (
             hooks_with(".example/settings.json", &long_path),

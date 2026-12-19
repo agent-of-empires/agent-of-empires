@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{is_resumable, query_store, resolve_per_profile, AppState};
+use crate::acp::supervisor::Observed;
 use crate::session::Instance;
 
 /// The idle threshold is hours, so the batched activity query runs coarsely.
@@ -230,6 +231,17 @@ async fn persist_dormant(state: &AppState, profile: &str, id: &str, dormant: boo
     .is_ok_and(|r| r.is_ok())
 }
 
+/// When the session's runner started, as a wait armed before it died with the previous
+/// process. 0, which keeps every wait, when no record tells. The record has whole seconds;
+/// rounding down can keep a wait of the previous process, never drop one of this process.
+fn process_start_ms(id: &str) -> i64 {
+    crate::process::worker_registry::load(id)
+        .ok()
+        .flatten()
+        .and_then(|record| i64::try_from(record.started_at).ok())
+        .map_or(0, |secs| secs.saturating_mul(1000))
+}
+
 /// Shuts down idle workers and marks them dormant so the resume pass skips
 /// them. Dormancy is persisted before shutdown so a persist failure leaves the
 /// worker alive rather than orphaned.
@@ -256,11 +268,15 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         if idle_secs == 0 {
             continue;
         }
-        // Only a running epoch; the lease and admission count pin the stop to the
-        // worker and activity observed here.
+        // Only a running epoch; the lease, admission count and seq pin the stop to the
+        // worker and activity observed here. A session that is publishing is not idle.
         if let Some(lease) = state.acp_supervisor.running_lease(&id) {
             let admissions = lease.admissions();
-            live.push((id, profile, idle_secs, lease, admissions));
+            let Some(seq) = state.acp_supervisor.settled_seq(&id) else {
+                continue;
+            };
+            let seen = (admissions, seq);
+            live.push((id, profile, idle_secs, lease, seen));
         }
     }
     if live.is_empty() {
@@ -278,7 +294,7 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         }
     };
     let now_ms = crate::time::Timestamp::now().as_millis();
-    for (id, profile, idle_secs, lease, admissions) in live {
+    for (id, profile, idle_secs, lease, (admissions, latest_seq)) in live {
         // A resume is activity: its prompt is recorded only after the worker is ready.
         let last_ms = latest.get(&id).map(|&ms| ms.max(lease.idle_baseline_ms()));
         if !should_auto_stop(now_ms, last_ms, idle_secs, false) {
@@ -286,17 +302,19 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         }
         // Re-check mid-turn: work may have started since the snapshot. A failed probe counts
         // as busy so live work is never stopped.
-        let holds_live_work = super::query_flushed(
+        let holds_worker = super::query_flushed(
             &state.acp_supervisor,
             &state.acp_event_store,
             &id,
             "idle-reap live work",
-            |s, id| s.holds_live_work(id),
+            |s, id| {
+                Some(s.holds_live_work(id)? || s.awaits_background_wake(id, process_start_ms(id))?)
+            },
         )
         .await
         .flatten()
         .unwrap_or(true);
-        if !should_auto_stop(now_ms, last_ms, idle_secs, holds_live_work)
+        if !should_auto_stop(now_ms, last_ms, idle_secs, holds_worker)
             || !set_dormant_in_memory(state, &id, true).await
         {
             continue;
@@ -306,9 +324,14 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
             tracing::warn!(target: "acp.supervisor", session = %id, "idle-reap persist failed; leaving worker alive");
             continue;
         }
+        let observed = Observed {
+            lease: &lease,
+            admissions,
+            latest_seq: Some(latest_seq),
+        };
         match state
             .acp_supervisor
-            .shutdown_idle(&id, Some((&lease, admissions)))
+            .shutdown_idle(&id, Some(observed))
             .await
         {
             Ok(()) | Err(crate::acp::supervisor::SupervisorError::UnknownSession(_)) => {
@@ -486,6 +509,11 @@ mod tests {
             assert_eq!(sup.worker_state(id).await == before, !reaped, "{worker:?}");
         }
 
+        let seen = |lease, admissions| Observed {
+            lease,
+            admissions,
+            latest_seq: None,
+        };
         // An epoch replaced after the reaper observed it is not stopped.
         let id = "respawned-session";
         let (_home, state, _project) = super::super::test_fixtures::test_state(id);
@@ -494,7 +522,7 @@ mod tests {
         let observed = sup.running_lease(id).unwrap();
         sup.test_respawn_worker(id).await;
         assert!(matches!(
-            sup.shutdown_idle(id, Some((&observed, observed.admissions())))
+            sup.shutdown_idle(id, Some(seen(&observed, observed.admissions())))
                 .await,
             Err(crate::acp::supervisor::SupervisorError::Superseded(_))
         ));
@@ -509,10 +537,91 @@ mod tests {
         let admissions = observed.admissions();
         sup.publish_user_prompt(id, "hello".into()).await;
         assert!(matches!(
-            sup.shutdown_idle(id, Some((&observed, admissions))).await,
+            sup.shutdown_idle(id, Some(seen(&observed, admissions)))
+                .await,
             Err(crate::acp::supervisor::SupervisorError::Superseded(_))
         ));
         assert_eq!(sup.worker_state(id).await, Running);
+    }
+
+    /// The worker looks idle to every probe, but arms a monitor before the stop is claimed. While
+    /// the arm is `publishing`, it has its seq and is not queued yet.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_wait_armed_during_the_check_voids_the_idle_stop() {
+        for publishing in [false, true] {
+            let id = "arming-session";
+            let (_home, state, _project) = super::super::test_fixtures::test_state(id);
+            let app_dir = crate::session::get_app_dir().unwrap();
+            std::fs::write(
+                app_dir.join("config.toml"),
+                "[acp]\nauto_stop_idle_secs = 60\n",
+            )
+            .unwrap();
+            let stale_ms = Timestamp::now().as_millis() - 3_600_000;
+            let done = crate::acp::state::test_support::stopped("end_turn");
+            state
+                .acp_event_store
+                .record_at(id, 1, &done, stale_ms)
+                .unwrap();
+            let sup = &state.acp_supervisor;
+            sup.observe_stored_seq(id, 1);
+            sup.test_insert_worker(id).await;
+            sup.running_lease(id)
+                .unwrap()
+                .test_backdate_idle_baseline(stale_ms);
+            let armed = Event::MonitorArmed {
+                description: None,
+                timeout_ms: None,
+                tool_call_id: None,
+            };
+
+            if publishing {
+                let (hold, held) = std::sync::mpsc::channel();
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let publisher = std::thread::spawn({
+                    let state = Arc::clone(&state);
+                    move || {
+                        state.acp_supervisor.append_block(id, 1, |seq| {
+                            hold.send(()).unwrap();
+                            // Bounded, as a stop waits for this publish.
+                            let _ = released.recv_timeout(Duration::from_secs(10));
+                            let stored = state.acp_event_store.record_at(id, seq, &armed, stale_ms);
+                            (stored.unwrap(), true)
+                        })
+                    }
+                });
+                held.recv().unwrap();
+                reap_idle_workers(&state).await;
+                drop(release);
+                publisher.join().unwrap();
+            } else {
+                // The reaper's first write to the rows comes after its probes, so a reader parks
+                // it there.
+                let rows = state.instances.read().await;
+                let reaper = tokio::spawn({
+                    let state = Arc::clone(&state);
+                    async move { reap_idle_workers(&state).await }
+                });
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while state.instances.try_read().is_ok() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the reaper decides to stop the worker");
+                assert!(sup.publish_if_seq(id, &armed, 1));
+                drop(rows);
+                reaper.await.unwrap();
+            }
+
+            assert_eq!(
+                sup.worker_state(id).await,
+                crate::daemon::AcpWorkerState::Running,
+                "publishing: {publishing}"
+            );
+            assert!(!state.instances.read().await[0].is_idle_dormant());
+        }
     }
 
     /// One log: a child running past the root's `Stopped` keeps the row busy and
@@ -600,6 +709,163 @@ mod tests {
             sup.worker_state(id).await,
             crate::daemon::AcpWorkerState::Running
         );
+    }
+
+    /// Ten minutes into a wait the worker is past its idle limit, and only the wait holds it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_armed_monitor_or_pending_wakeup_holds_the_worker() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        use crate::process::worker_registry;
+        const MIN: i64 = 60_000;
+        const UNREADABLE: &str = "a failed lookup counts as waiting";
+        const UPDATED: &str = "a monitor armed before the update its runner outlived";
+        let monitor = |timeout_min: i64| Event::MonitorArmed {
+            description: Some("watch the job".into()),
+            timeout_ms: Some((timeout_min * MIN) as u64),
+            tool_call_id: None,
+        };
+        let wakeup = |in_min: i64| Event::WakeupScheduled {
+            at: Timestamp::now() + crate::time::Duration::minutes(in_min),
+            reason: None,
+            tool_call_id: None,
+        };
+        let arm = Event::MonitorArmed {
+            description: None,
+            timeout_ms: Some(0),
+            tool_call_id: None,
+        };
+        let start = Event::BackgroundTaskStarted {
+            task_id: "t".into(),
+            tool_call_id: None,
+            description: None,
+            workflow: None,
+            started_at: None,
+        };
+        let unlimited = Event::MonitorArmed {
+            description: None,
+            timeout_ms: None,
+            tool_call_id: None,
+        };
+        let finished = |status| Event::BackgroundTaskFinished {
+            task_id: "t".into(),
+            status,
+            exit_code: None,
+            ended_at: None,
+        };
+        let completed = Some(crate::acp::state::BackgroundTaskStatus::Completed);
+        let end = || stopped("end_turn");
+        let reply = Event::AgentMessageChunk {
+            text: "done".into(),
+            message_id: None,
+        };
+        // (case, events after the first prompt, process age in minutes, reaped)
+        let cases = [
+            ("no wait", vec![end()], 60, true),
+            ("monitor armed", vec![monitor(30), end()], 60, false),
+            ("monitor timed out", vec![monitor(1), end()], 60, true),
+            (UNREADABLE, vec![monitor(1), end()], 60, false),
+            (
+                "a monitor with no known end",
+                vec![unlimited.clone(), end()],
+                60,
+                false,
+            ),
+            (
+                "armed in the second the runner registered",
+                vec![unlimited.clone(), end()],
+                10,
+                false,
+            ),
+            (UPDATED, vec![unlimited, end()], 60, false),
+            (
+                "a failed one-minute wakeup after a pending one",
+                vec![wakeup(20), wakeup(-9), end()],
+                60,
+                false,
+            ),
+            (
+                "the same agent restarted after the arm",
+                vec![monitor(30), end()],
+                5,
+                true,
+            ),
+            ("wakeup pending", vec![wakeup(20), end()], 60, false),
+            (
+                "background command still running",
+                vec![arm.clone(), start.clone(), end()],
+                60,
+                false,
+            ),
+            (
+                "background command answered with text",
+                vec![
+                    arm.clone(),
+                    start.clone(),
+                    end(),
+                    finished(completed),
+                    reply,
+                    stopped("agent_idle"),
+                ],
+                60,
+                true,
+            ),
+            (
+                "background command nothing saw end",
+                vec![arm, start, finished(None), end()],
+                60,
+                false,
+            ),
+        ];
+        for (name, events, process_age, reaped) in cases {
+            let id = "watching-session";
+            let (_home, state, _project) = super::super::test_fixtures::test_state(id);
+            let app_dir = crate::session::get_app_dir().unwrap();
+            std::fs::write(
+                app_dir.join("config.toml"),
+                "[acp]\nauto_stop_idle_secs = 60\n",
+            )
+            .unwrap();
+            let store = &state.acp_event_store;
+            let now_ms = Timestamp::now().as_millis();
+            let stale_ms = now_ms - 10 * MIN;
+            for (seq, event) in (1..).zip(std::iter::once(prompt("watch it")).chain(events)) {
+                store.record_at(id, seq, &event, stale_ms).unwrap();
+            }
+            if name == UNREADABLE {
+                store.test_fail_wait_reads();
+            }
+            if name == UPDATED {
+                store.test_rebuild_waits();
+            }
+            let sup = &state.acp_supervisor;
+            sup.test_insert_worker(id).await;
+            sup.running_lease(id)
+                .unwrap()
+                .test_backdate_idle_baseline(stale_ms);
+            // The record of a runner that is gone, so the stop signals no process.
+            let mut gone = std::process::Command::new("true").spawn().unwrap();
+            gone.wait().unwrap();
+            let mut record = worker_registry::WorkerRecord::new(
+                id.into(),
+                gone.id(),
+                app_dir.join("none.sock"),
+                "claude".into(),
+                "claude".into(),
+                app_dir.clone(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+            );
+            record.started_at = ((now_ms - process_age * MIN) / 1000) as u64;
+            worker_registry::save(&record).unwrap();
+
+            reap_idle_workers(&state).await;
+            let running = sup.worker_state(id).await == crate::daemon::AcpWorkerState::Running;
+            assert_eq!(!running, reaped, "{name}");
+        }
     }
 
     /// Case 0 replays the real occurrence: an agent-initiated turn after the

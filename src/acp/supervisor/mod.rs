@@ -34,7 +34,7 @@ use super::state::{AcpSessionId, Event};
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
 use crate::session::SandboxInfo;
 use teardown::OrphanStops;
-pub(crate) use teardown::{RetirementResources, RetirementTarget};
+pub(crate) use teardown::{Observed, RetirementResources, RetirementTarget};
 
 pub(crate) use agents::{
     apply_agent_command_override, command_override_for_spawn, Classified, SessionAgent,
@@ -251,6 +251,10 @@ struct WorkerHandle {
     lease: Lease,
     native_session_id: Option<String>,
     container: Option<String>,
+    /// The agent and execution resolved at spawn and restored from the runner record on
+    /// attach, so a plugin change cannot make prompts disagree with the running adapter.
+    /// `None` only for test fixtures, which resolve live.
+    pinned: Option<Classified>,
 }
 
 impl From<WorkerStart> for AcpWorkerStart {
@@ -863,6 +867,12 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// progress, so it is safe under other locks.
     pub(crate) fn latest_seq(&self, session_id: &str) -> u64 {
         latest_seq_in(&self.next_seqs, session_id)
+    }
+
+    /// `latest_seq`, or `None` while a publish holds the counter: its event may not be queued yet,
+    /// so a flush would miss it.
+    pub(crate) fn settled_seq(&self, session_id: &str) -> Option<u64> {
+        try_lock_recover(&session_seq(&self.next_seqs, session_id).next).map(|last| *last)
     }
 
     /// Exclude sequence allocation while committing a decision based on the log.

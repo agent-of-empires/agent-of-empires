@@ -84,8 +84,8 @@ afterEach(async () => {
   store.saves = 0;
   toastBus.handler = null;
   window.localStorage.clear();
-  const { listAttachmentSessionIds, deleteAttachments } = await import("../../../lib/attachmentStore");
-  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachments(id)));
+  const { listAttachmentSessionIds, deleteAttachmentsUpTo } = await import("../../../lib/attachmentStore");
+  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachmentsUpTo(id, [Infinity, ""])));
 });
 
 describe("AcpRuntime", () => {

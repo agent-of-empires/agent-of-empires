@@ -14,6 +14,8 @@ describe("agentIntegrationDetails", () => {
         mcp_title_separator: ": ",
         memory_path_regex: "memory/[a-z]+$",
         free_text_options: { selected: ">", labels: ["No, and tell me", 'Say "stop"'] },
+        clear_aliases: ["/reset"],
+        yolo_mode_id: "bypass",
       },
     });
     expect(after).toEqual([
@@ -23,6 +25,7 @@ describe("agentIntegrationDetails", () => {
       'profile mcp title separator: ": "',
       "profile memory path regex (runs in the browser): memory/[a-z]+$",
       'profile free-text options (highlighted by ">"): "No, and tell me", "Say \\"stop\\""',
+      "profile execution (applies only to a featured or core plugin): clear aliases /reset; YOLO mode id bypass",
       "native replies: no",
     ]);
     expect(before).toEqual(["native replies: no"]);

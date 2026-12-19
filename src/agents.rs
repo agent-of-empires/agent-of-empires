@@ -289,6 +289,8 @@ pub enum HookIdentityField {
     /// Delegated subagents (`platform: subagent`) and side tasks (`bg_`, `preview_` ids) fire
     /// the same hooks from the same process with their own ids.
     HermesForegroundSessionId,
+    /// `rootConversationId`: a subagent's hooks name the top-level conversation with it.
+    RootConversationId,
 }
 
 /// Tool names borrowed from a built-in table or from a plugin declaration.
@@ -344,6 +346,8 @@ pub struct SidecarHookEvent {
 pub enum HookFormat {
     JsonSettings,
     CodexJson,
+    /// Plugin-declared only: see `json_settings::install_named_group_hooks`.
+    JsonNamedGroups,
 }
 
 #[derive(Debug)]
