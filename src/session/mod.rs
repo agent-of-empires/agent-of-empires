@@ -884,12 +884,26 @@ impl ProfileCatalogueTransaction {
         "Profile '{}' has a pending terminal handoff; finish or explicitly recover it before renaming or deleting the profile", profile);
         Ok(())
     }
+    /// The Profile an unset default resolves to now. Create and rename store it, so a new name
+    /// that sorts first cannot take the default over (#7238).
+    fn unset_default_to_keep(&self) -> Result<Option<String>> {
+        if !Config::load()?.default_profile.is_empty() {
+            return Ok(None);
+        }
+        Ok(list_profiles()?.into_iter().next())
+    }
+
     pub(crate) fn create(&self, name: &str) -> Result<()> {
         validate_new_profile_name(name)?;
+        let keep = self.unset_default_to_keep()?;
         let profiles = self.root.join("profiles");
         fs::create_dir_all(&profiles)?;
         fs::create_dir(profiles.join(name))
-            .with_context(|| format!("Cannot create profile '{name}'"))
+            .with_context(|| format!("Cannot create profile '{name}'"))?;
+        match keep {
+            Some(keep) => update_config(|config| config.default_profile = keep),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn delete(&self, name: &str, replacement_default: Option<&str>) -> Result<String> {
@@ -946,7 +960,7 @@ impl ProfileCatalogueTransaction {
             );
             self.ensure_no_terminal_handoff(old_name)?;
             purge_owners::ensure_profile_has_no_pending_purges(&self.root, old_name)?;
-            Config::load()?;
+            let keep = self.unset_default_to_keep()?;
             let launches = crate::daemon::serve_launch::LaunchProfileUpdates::prepare(
                 &self.lifecycle,
                 old_name,
@@ -957,6 +971,9 @@ impl ProfileCatalogueTransaction {
             directory_moved = true;
             crate::migrations::profile_gone(&self.root, old_name);
             update_config(|config| {
+                if let Some(keep) = keep.filter(|_| config.default_profile.is_empty()) {
+                    config.default_profile = keep;
+                }
                 if config.default_profile == old_name {
                     new_name.clone_into(&mut config.default_profile);
                 }
@@ -1722,6 +1739,34 @@ mod tests {
         let err = delete_profile("real").expect_err("deleting the last profile must fail");
         assert!(err.to_string().contains("at least one profile must exist"));
         assert!(profiles.join("real").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn create_or_rename_never_moves_the_default() {
+        // (configured default, change, default after it)
+        for (configured, change, expected) in [
+            ("", ("aaa", None), "main"),
+            ("", ("work", Some("aaa")), "main"),
+            ("", ("main", Some("zz")), "zz"),
+            ("work", ("aaa", None), "work"),
+        ] {
+            let temp = isolate_app_dir();
+            let dir = app_dir(&temp);
+            purge_owners::initialize(&dir).unwrap();
+            for name in ["main", "work"] {
+                fs::create_dir_all(dir.join("profiles").join(name)).unwrap();
+            }
+            if !configured.is_empty() {
+                set_default_profile(configured).unwrap();
+            }
+            match change {
+                (name, None) => create_profile(name).unwrap(),
+                (old, Some(new)) => rename_profile(old, new).unwrap(),
+            }
+            assert_eq!(config::resolve_default_profile(), expected, "{change:?}");
+            assert_eq!(load_config().unwrap().unwrap().default_profile, expected);
+        }
     }
 
     #[test]
