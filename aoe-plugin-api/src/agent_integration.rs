@@ -249,7 +249,7 @@ pub struct AgentProfileDeclaration {
     pub mobile_monitor_only: bool,
     pub free_text_options: Option<AgentFreeTextOptionsDeclaration>,
     /// Slash commands that reset the conversation. This field and the four after it require
-    /// API 56 and `acp`, and apply only while a core or featured plugin's ACP agent runs the
+    /// API 57 and `acp`, and apply only while a core or featured plugin's ACP agent runs the
     /// session; an empty list or `None` keeps the core value.
     pub clear_aliases: Vec<String>,
     /// Slash commands that compact the conversation.
