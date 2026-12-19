@@ -1082,6 +1082,12 @@ impl Instance {
             visible.map_or(tmux::InputLine::Unknown, |rows| self.input_line_of(rows))
         };
         let status = self.detect_pane_now(profile, session, Some((&capture, lines)), Some(pane));
+        let status = match (status, plan.as_ref()) {
+            (Some((Some(Status::Idle), _)), Some(plan)) => plan
+                .owned_prompt_rule(&tmux::utils::strip_ansi(&capture))
+                .map_or(status, |rule| Some((Some(Status::Idle), rule))),
+            _ => status,
+        };
         // Only the visible screen, as a marker check reads it: text in the scrollback is no box
         // and no dialog.
         let screen = visible.map(tmux::utils::strip_ansi);

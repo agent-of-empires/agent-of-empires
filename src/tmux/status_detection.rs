@@ -167,6 +167,18 @@ impl<'a> DetectionPlan<'a> {
             .chain(self.owned.then_some(LEGACY_RUNNING_HOOK_MAX_AGE))
     }
 
+    /// For an owned plan, the rule core's detector reads idle from `clean`: the prompt box
+    /// stays core's evidence, which a declaration cannot supply (ADR 0008).
+    pub fn owned_prompt_rule(&self, clean: &str) -> Option<&'static str> {
+        let core = self
+            .mode_detector
+            .detect(clean, &Observation::new("", None, true));
+        (self.owned
+            && core.status == Some(Status::Idle)
+            && core.rule != Detection::idle_by_default().rule)
+            .then_some(core.rule)
+    }
+
     pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
         self.detector
             .map(|detector| detector.observation_key(observation))
