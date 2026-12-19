@@ -5,6 +5,7 @@ import { act, renderHook } from "@testing-library/react";
 
 import { useAboutWatch } from "../useAboutWatch";
 import * as api from "../../lib/api";
+import { setServerDown } from "../../lib/connectionState";
 import type { ReplacedBinaryStatus, ServerAbout } from "../../lib/api";
 
 function reportWith(overrides: Partial<ReplacedBinaryStatus> = {}): ReplacedBinaryStatus {
@@ -83,5 +84,53 @@ describe("useAboutWatch re-reads", () => {
     expect(fetchAbout).toHaveBeenCalledTimes(1);
     await advance(1);
     expect(fetchAbout).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("useAboutWatch restart state", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    setServerDown(false);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("holds restartRequested past a read started before the accept, and clears it on reconnect", async () => {
+    let answerEarly!: (about: ServerAbout) => void;
+    const early = new Promise<ServerAbout>((resolve) => (answerEarly = resolve));
+    vi.spyOn(api, "fetchAbout")
+      .mockReturnValueOnce(early)
+      .mockResolvedValue(aboutWith(reportWith({ restarting: true })));
+    const { result } = renderHook(() => useAboutWatch());
+    act(() => result.current.restartAccepted());
+    expect(result.current.restartRequested).toBe(true);
+    await advance(0);
+    expect(result.current.replaced?.status.restarting).toBe(true);
+
+    answerEarly(aboutWith(null));
+    await advance(0);
+    expect(result.current.restartRequested).toBe(true);
+    expect(result.current.replaced?.status.restarting).toBe(true);
+
+    act(() => setServerDown(true));
+    expect(result.current.restartRequested).toBe(true);
+    act(() => setServerDown(false));
+    expect(result.current.restartRequested).toBe(false);
+  });
+
+  it.each<[string, ServerAbout]>([
+    ["no report", aboutWith(null)],
+    ["a report no longer restarting", aboutWith(reportWith({ restarting: false }))],
+  ])("clears restartRequested on an answer to a read after the accept with %s", async (_name, answer) => {
+    vi.spyOn(api, "fetchAbout").mockResolvedValueOnce(aboutWith(reportWith())).mockResolvedValue(answer);
+    const { result } = renderHook(() => useAboutWatch());
+    await advance(0);
+    act(() => result.current.restartAccepted());
+    expect(result.current.restartRequested).toBe(true);
+    await advance(0);
+    expect(result.current.restartRequested).toBe(false);
   });
 });

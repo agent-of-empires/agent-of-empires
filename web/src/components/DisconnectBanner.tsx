@@ -6,7 +6,7 @@ import { BUTTON_INLINE } from "../lib/surfaces";
 type DisconnectBannerProps =
   | { state: Extract<ConnectionBannerState, "reconnected"> }
   /** `onRetry` is Try again: retry now instead of waiting for the next poll. */
-  | { state: Extract<ConnectionBannerState, "down">; onRetry: () => void };
+  | { state: Extract<ConnectionBannerState, "down">; onRetry: () => void; restarting?: boolean };
 
 /** Full-width banner shown when the Daemon is unreachable. */
 export function DisconnectBanner(props: DisconnectBannerProps) {

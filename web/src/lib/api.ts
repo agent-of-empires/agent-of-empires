@@ -1916,6 +1916,12 @@ export interface ServerAbout {
   replaced_binary?: ReplacedBinaryStatus | null;
 }
 
+export type RestartDaemonResult = { ok: true } | { ok: false; status: number; code: string | null };
+
+export function restartDaemon(_reportId: number): Promise<RestartDaemonResult> {
+  return Promise.resolve({ ok: false, status: 0, code: null });
+}
+
 export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {
   return fetchJson<ServerAbout>("/api/about", { signal });
 }

@@ -24,18 +24,38 @@ let forced: {
   dashboard: boolean;
   update: boolean;
   sandbox: boolean;
+  replaced?: boolean;
+  restartRequested?: boolean;
 };
 vi.mock("../../hooks/useConnectionBanner", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../../hooks/useConnectionBanner")>();
   return { ...mod, useConnectionBanner: () => forced.connection };
 });
-vi.mock("../../hooks/useDashboardUpdate", async (importOriginal) => {
-  const mod = await importOriginal<typeof import("../../hooks/useDashboardUpdate")>();
-  return {
-    ...mod,
-    useDashboardUpdate: () => (forced.dashboard ? "1.22.3" : null),
-  };
-});
+vi.mock("../../hooks/useAboutWatch", () => ({
+  useAboutWatch: () => ({
+    dashboardVersion: forced.dashboard ? "1.22.3" : null,
+    replaced: forced.replaced
+      ? {
+          status: {
+            report_id: 7,
+            app_version: "1.23.0",
+            build_version: "1.23.0-new",
+            schema_version: 3,
+            daemon_build_version: "1.22.1-old",
+            daemon_schema_version: 3,
+            can_restart: true,
+            restarting: false,
+            restart_failure: null,
+          },
+          daemonVersion: "1.22.1",
+          restartable: true,
+        }
+      : null,
+    restartRequested: forced.restartRequested ?? false,
+    restartAccepted: () => {},
+    refresh: () => Promise.resolve(),
+  }),
+}));
 vi.mock("../../hooks/useUpdateBanner", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../../hooks/useUpdateBanner")>();
   return {
@@ -85,7 +105,9 @@ function status(): UpdateStatus {
 
 const NAMES: [RegExp, string][] = [
   [/Daemon unreachable/, "disconnected"],
+  [/Restarting the Daemon/, "restarting"],
   [/server's settings/, "server settings"],
+  [/Out of date/i, "out of date"],
   [/Dashboard updated/, "dashboard updated"],
   [/Reconnected/, "reconnected"],
   [/Sandbox image/, "sandbox image"],
@@ -127,6 +149,25 @@ describe("BannerStack", () => {
       pushHealth = pushUnhealthy ? "revoked" : "healthy";
       const { container, unmount } = render(<BannerStack />);
       expect(shown(container), JSON.stringify({ connection, dashboard, update, sandbox, pushUnhealthy })).toEqual(want);
+      unmount();
+    }
+  });
+
+  it("shows Out of date below Disconnected and server settings and above the rest, and Restarting while a restart runs", () => {
+    const cases: [Partial<NonNullable<typeof forced>>, boolean, string[]][] = [
+      [{ connection: null, update: true, sandbox: true }, false, ["out of date"]],
+      [{ connection: null, dashboard: true, update: true }, false, ["out of date"]],
+      [{ connection: "reconnected", update: true }, false, ["out of date"]],
+      [{ connection: null }, true, ["server settings"]],
+      [{ connection: "down" }, false, ["disconnected"]],
+      [{ connection: "down", restartRequested: true }, false, ["restarting"]],
+    ];
+    for (const [overrides, serverSettings, want] of cases) {
+      forced = { connection: null, dashboard: false, update: false, sandbox: false, replaced: true, ...overrides };
+      const { container, unmount } = render(
+        <BannerStack onRetryServerSettings={serverSettings ? () => {} : undefined} />,
+      );
+      expect(shown(container), JSON.stringify({ overrides, serverSettings })).toEqual(want);
       unmount();
     }
   });
