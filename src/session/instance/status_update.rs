@@ -1037,7 +1037,11 @@ impl Instance {
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
         let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
-        let plan = tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)?;
+        let Some(plan) =
+            tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)
+        else {
+            return status;
+        };
         let (frame, lines) = match fresh.as_deref() {
             Some(fresh) => (fresh, plan.capture_policy().scope.lines()),
             None => capture,
