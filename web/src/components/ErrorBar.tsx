@@ -9,6 +9,9 @@ import { BUTTON_GHOST_SM, BUTTON_INLINE, MENU, ROWS } from "../lib/surfaces";
 
 const LINE_MS = 10_000;
 
+/** What is left of the newest error's time. Kept outside the line, which a dialog remounts. */
+let remaining: { error: AppError | null; ms: number } = { error: null, ms: 0 };
+
 // The fixed line over a dialog: opaque, at the page's top edge, where it covers the least of the dialog.
 const LIFTED =
   "fixed inset-x-0 top-[calc(var(--vv-offset-top,0px)+env(safe-area-inset-top))] z-[95] bg-surface-850 shadow-xl max-md:inset-x-3 max-md:mt-2 max-md:overflow-hidden max-md:rounded-xl max-md:border max-md:border-surface-700/60";
@@ -124,17 +127,27 @@ function Line({ lifted = false }: { lifted?: boolean }) {
   const held = hover || focus || open;
   // Runs only while this is on screen, so an error from behind a connection bar or a hidden tab gets its full time.
   useEffect(() => {
+    if (remaining.error !== newest) remaining = { error: newest, ms: LINE_MS };
     if (held) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const restart = () => {
+    let since = 0;
+    const pause = () => {
+      if (timer === undefined) return;
       clearTimeout(timer);
-      if (!document.hidden) timer = setTimeout(shrinkErrors, LINE_MS);
+      timer = undefined;
+      remaining.ms -= performance.now() - since;
     };
-    restart();
-    document.addEventListener("visibilitychange", restart);
+    const resume = () => {
+      pause();
+      if (document.hidden) return;
+      since = performance.now();
+      timer = setTimeout(shrinkErrors, remaining.ms);
+    };
+    resume();
+    document.addEventListener("visibilitychange", resume);
     return () => {
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", restart);
+      pause();
+      document.removeEventListener("visibilitychange", resume);
     };
   }, [held, newest]);
 

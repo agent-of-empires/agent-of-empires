@@ -438,6 +438,7 @@ export default function App() {
   }, [refreshAppSettings]);
 
   const handleTokenSuccess = () => {
+    clearErrors();
     setTokenExpired(false);
     // Re-check login status now that token auth works
     loginStatus().then(({ required, authenticated }) => {
