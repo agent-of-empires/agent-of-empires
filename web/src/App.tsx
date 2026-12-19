@@ -3222,6 +3222,7 @@ function AppContent({
       onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
       onRetryConnection={retryConnection}
       askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}
+      covered={drawerPushed}
     />
   );
   const pluginPageTitle = pluginPageMatch ? (openPluginPage?.title ?? pluginPageMatch.params.pageId ?? "") : null;
@@ -3442,11 +3443,11 @@ function AppContent({
                     </div>
                   )}
                   {phoneDrawer && (
-                    // In the card's flow under the floating header, whose menus open over it. While it shows, the
-                    // views below it start right under it instead of clearing the header themselves.
+                    // In the card's flow under the floating header, whose menus open over it and which it follows when
+                    // iOS pans. While it shows, the views below it start right under it instead of clearing the header.
                     <div
                       data-phone-banner
-                      className={`md:hidden shrink-0 mx-3 mb-2 ${phoneHome ? "" : "mt-[var(--phone-header-h)]"} ${PHONE_BANNER_CARD}`}
+                      className={`md:hidden relative top-[var(--vv-offset-top,0px)] z-20 shrink-0 mx-3 mb-2 ${phoneHome ? "" : "mt-[var(--phone-header-h)]"} ${PHONE_BANNER_CARD}`}
                     >
                       {bannerStack}
                     </div>

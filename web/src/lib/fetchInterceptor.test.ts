@@ -332,6 +332,8 @@ describe("installFetchErrorToasts", () => {
       false,
       "Server error 500 from /api/suggestions/start",
     ],
+    // Its caller says "Failed to stop session".
+    ["a session action", json(500, {}), "/api/sessions/abc/stop", { method: "POST" }, false, null],
     [
       "worker_not_ready on /acp/prompt",
       new Response("worker_not_ready", { status: 503 }),
@@ -346,7 +348,7 @@ describe("installFetchErrorToasts", () => {
       "/api/sessions/abc/acp/prompt",
       { method: "POST" },
       false,
-      "Server error 503 from /api/sessions/abc/acp/prompt",
+      "Could not send your message (server error 503)",
     ],
     [
       "worker_not_ready off the prompt route",

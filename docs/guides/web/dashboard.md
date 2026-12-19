@@ -27,6 +27,10 @@ Each sidebar row carries an animated braille glyph encoding the session's state:
 
 An Error row's tooltip shows the first line of the error AoE recorded for the session, or says that none was recorded. Opening a Terminal view session in Error doesn't restart it. It shows that error in full, with **Copy error** and **Restart**, so on a phone you tap the row to read it.
 
+### Errors
+
+When something fails, a red line under the top bar says so for about 10 seconds. After that a red number stays in the top bar, beside the **⋯** menu. Click the line or the number to see every error with its time and how often it happened; **×** closes one and **Clear all** closes them all. Reloading the page clears them too.
+
 ## Editing project files
 
 Editing is off by default. Enable **Settings > Layout > Edit project text files** in the browser, then open an existing file in **Files** and select **Edit**.

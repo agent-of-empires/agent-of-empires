@@ -1683,7 +1683,20 @@
       "risk": "medium",
       "specs": ["src/components/__tests__/Toasts.test.tsx"],
       "components": ["web/src/components/Toasts.tsx"],
-      "notes": "A timed toast (plain, session or link) lasts 6 s but pauses while hovered or focused, including focus moving between its own controls. It resumes once both are released and stays at least 2 s more. Action toasts never time out. An info action toast (such as Undo) stays when its action returns false, and its caller can dismiss it."
+      "notes": "A timed toast (plain, session or link) lasts 6 s but pauses while hovered or focused, including focus moving between its own controls. It resumes once both are released and stays at least 2 s more. An info action toast (such as Undo) stays when its action returns false, and its caller can dismiss it."
+    },
+    {
+      "id": "notifications.error-bar",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/error-bar.spec.ts", "src/components/__tests__/BannerStack.test.tsx", "src/lib/errorLog.test.ts"],
+      "components": [
+        "web/src/components/ErrorBar.tsx",
+        "web/src/lib/errorLog.ts",
+        "web/src/components/BannerStack.tsx",
+        "web/src/components/TopBar.tsx"
+      ],
+      "notes": "Every error goes to one line under the header for 10 visible seconds, then to a number and a list. The browser spec covers reaching it over an open dialog; an iPhone's real keyboard is not covered."
     },
     {
       "id": "notifications.status-sounds",
@@ -1710,7 +1723,7 @@
       "risk": "medium",
       "specs": ["src/components/__tests__/Toasts.test.tsx"],
       "components": ["web/src/components/Toasts.tsx"],
-      "notes": "A toast that opens a session (in-app push) or a validated URL (plugin ui.open_url) renders its message as a native button before Dismiss in tab order, labeled \"Open link\" or \"Open session\" when the message is blank: activating it opens the target once and dismisses the toast, a click elsewhere on the toast still opens it, and Dismiss closes it without navigating. Plain toasts keep a non-interactive message; status and alert roles are unchanged."
+      "notes": "A toast that opens a session (in-app push) or a validated URL (plugin ui.open_url) renders its message as a native button before Dismiss in tab order, labeled \"Open link\" or \"Open session\" when the message is blank: activating it opens the target once and dismisses the toast, a click elsewhere on the toast still opens it, and Dismiss closes it without navigating. Plain toasts keep a non-interactive message."
     },
     {
       "id": "notifications.linked-toasts-keyboard",

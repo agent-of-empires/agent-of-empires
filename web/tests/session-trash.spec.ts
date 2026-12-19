@@ -201,7 +201,7 @@ test.describe("Empty Trash", () => {
     await expect(trashToggle(page)).toHaveCount(0, { timeout: 10_000 });
   });
 
-  test("a partial failure keeps the failed workspace in Trash and toasts one summary (#3167)", async ({ page }) => {
+  test("a partial failure keeps the failed workspace in Trash and reports one summary (#3167)", async ({ page }) => {
     const handle = await installTrashMocks(
       page,
       [
@@ -216,8 +216,8 @@ test.describe("Empty Trash", () => {
     const dialog = await confirmEmptyTrash(page);
     await dialog.locator('[data-testid="empty-trash-confirm"]').click();
 
-    // Every workspace is still attempted; one summary toast reports the failure.
-    await expect(page.getByRole("alert")).toContainText("Some trashed sessions could not be deleted", {
+    // Every workspace is still attempted; one summary reports the failure.
+    await expect(page.getByTestId("error-line")).toContainText("Some trashed sessions could not be deleted", {
       timeout: 10_000,
     });
     await expect.poll(() => [...handle.deletedIds], { timeout: 10_000 }).toEqual(["sess-a"]);
