@@ -131,7 +131,7 @@ describe("ReplacedBinaryBanner restart", () => {
       "409 daemon_restart_unavailable",
       () => refusal(409, "daemon_restart_unavailable"),
       true,
-      /^(?![\s\S]*Daemon changed)[\s\S]*didn't start/,
+      /The restart didn't start\. Check the banner/,
     ],
     ["500", () => refusal(500, "daemon_restart_failed"), false, /(couldn't|could not) start/i],
     ["network error", () => HttpResponse.error(), true, null],
