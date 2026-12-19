@@ -626,6 +626,38 @@ pub(crate) fn agent_availability(
     }
 }
 
+/// Why an installed plugin that declares `tool` does not offer it: it is
+/// disabled, or awaits approval of its capabilities.
+pub(crate) fn inactive_provider_message(
+    registry: &super::PluginRegistry,
+    tool: &str,
+) -> Option<String> {
+    registry.all().iter().find_map(|plugin| {
+        if !plugin
+            .manifest
+            .agent_integrations
+            .iter()
+            .any(|entry| entry.tool == tool)
+        {
+            return None;
+        }
+        let id = plugin.id();
+        if !plugin.enabled {
+            Some(format!(
+                "Agent '{tool}' comes from plugin {id}, which is disabled. \
+                 Enable it with: aoe plugin enable {id}"
+            ))
+        } else if plugin.needs_reapproval() {
+            Some(format!(
+                "Agent '{tool}' comes from plugin {id}, which awaits approval. \
+                 Approve it with: aoe plugin update {id}"
+            ))
+        } else {
+            None
+        }
+    })
+}
+
 /// A plugin directory the loader may have skipped (host_compat, reserved namespace, id collision).
 fn installed_on_disk(plugin_id: &str) -> bool {
     super::plugins_dir().is_ok_and(|dir| dir.join(plugin_id).join("aoe-plugin.toml").is_file())

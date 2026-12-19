@@ -315,6 +315,7 @@ fn resolve_host_creation(
     // cannot refuse the request. Forks keep their source's agent and the profile's sandbox default.
     let needs_project_agent = body.tool.trim().is_empty() && options.command.is_none();
     let needs_project_sandbox = !(body.sandbox || options.no_sandbox);
+    let mut default_source = "session.default_tool".to_owned();
     if !body.scratch && inherited_tool.is_none() && (needs_project_agent || needs_project_sandbox) {
         if let Some(project) = crate::session::projects::find_by_canonical_path_strict(
             profile,
@@ -322,6 +323,7 @@ fn resolve_host_creation(
         )? {
             if let Some(tool) = project.overrides.default_tool {
                 config.session.default_tool = Some(tool);
+                default_source = format!("The default_tool of project '{}'", project.name);
             }
             if let Some(enabled) = project.overrides.sandbox_enabled {
                 config.sandbox.enabled_by_default = enabled;
@@ -445,13 +447,24 @@ fn resolve_host_creation(
         super::create::missing_plugin_message(&plugin_registry, name)
             .map(|message| anyhow::Error::new(AgentUnavailable(message)))
     };
-    let unresolved_tool = |name: &str| {
-        if config.session.custom_agents.contains_key(name) {
-            anyhow::anyhow!("custom agent '{name}' has an empty command")
+    // `from_default` names the configured default the name came from, and the fix.
+    let unresolved_tool = |name: &str, from_default: bool| {
+        let fix = if from_default {
+            format!("\n{default_source} names it: change it, or pass -t <tool>.")
         } else {
-            missing_plugin(name).unwrap_or_else(|| {
-                anyhow::Error::msg(unknown_tool(&format!("Unknown tool: {name}")))
-            })
+            String::new()
+        };
+        if config.session.custom_agents.contains_key(name) {
+            anyhow::anyhow!("custom agent '{name}' has an empty command{fix}")
+        } else if let Some(message) = super::create::missing_plugin_message(&plugin_registry, name)
+        {
+            anyhow::Error::new(AgentUnavailable(format!("{message}{fix}")))
+        } else if let Some(message) =
+            crate::plugin::agent_integration::inactive_provider_message(&plugin_registry, name)
+        {
+            anyhow::Error::msg(format!("{message}{fix}"))
+        } else {
+            anyhow::Error::msg(unknown_tool(&format!("Unknown tool: {name}{fix}")))
         }
     };
     let plugin_owned = |name: &str| {
@@ -530,7 +543,7 @@ fn resolve_host_creation(
             body.tool = match plugin_tool(name) {
                 Ok(tool) => tool,
                 Err(Some(held)) => bail!(held),
-                Err(None) => return Err(unresolved_tool(name)),
+                Err(None) => return Err(unresolved_tool(name, false)),
             };
         }
     } else {
@@ -552,7 +565,7 @@ fn resolve_host_creation(
                         Some(tool) => Ok(tool),
                         None => plugin_tool(name).map_err(|held| match held {
                             Some(held) => anyhow::Error::msg(held),
-                            None => unresolved_tool(name),
+                            None => unresolved_tool(name, true),
                         }),
                     }
                 })
