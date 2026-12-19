@@ -263,8 +263,23 @@ describe("service worker notification click with focus-mode windows", () => {
     } else {
       matchAll.mockRejectedValue(new Error("matchAll failed"));
     }
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     await click(handlers, "https://aoe.test/session/s1");
     expect(openWindow).toHaveBeenCalledWith("https://aoe.test/session/s1");
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("notificationclick"), expect.any(Error));
+    error.mockRestore();
+  });
+
+  it("focuses the window navigate resolves with, not the stale one", async () => {
+    const { handlers, matchAll, openWindow } = loadSw();
+    const old = client("/");
+    const navigated = client("/session/s1");
+    old.navigate.mockResolvedValue(navigated);
+    old.focus.mockRejectedValue(new Error("stale"));
+    matchAll.mockResolvedValue([old]);
+    await click(handlers, "https://aoe.test/session/s1");
+    expect(navigated.focus).toHaveBeenCalled();
+    expect(openWindow).not.toHaveBeenCalled();
   });
 
   it("resolves and logs when openWindow rejects", async () => {

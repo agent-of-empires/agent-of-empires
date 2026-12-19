@@ -298,16 +298,18 @@ self.addEventListener("notificationclick", (event) => {
         for (const client of windows) {
           if (!focusSessionOf(client)) {
             try {
-              if (client.url !== target && "navigate" in client) await client.navigate(target);
-              await client.focus();
+              // navigate() resolves with the window's new WindowClient; focus that one, not the stale object.
+              const navigated = client.url !== target && "navigate" in client ? await client.navigate(target) : null;
+              await (navigated || client).focus();
               return;
-            } catch {
+            } catch (err) {
+              console.error("aoe sw: notificationclick window failed", err);
               continue; // Not controlled by this worker, or still starting: try the next window.
             }
           }
         }
-      } catch {
-        // Fall through to openWindow.
+      } catch (err) {
+        console.error("aoe sw: notificationclick matchAll or focus failed", err);
       }
       try {
         if (self.clients.openWindow) await self.clients.openWindow(target);
