@@ -118,7 +118,10 @@ function Commands({ label, commands, testId }: { label: string; commands: string
     <ModalSection label={label} warn testId={testId}>
       <ul className="space-y-0.5">
         {commands.map((command, i) => (
-          <li key={i} className="font-mono text-[11px] md:text-meta text-text-secondary whitespace-pre-wrap break-words">
+          <li
+            key={i}
+            className="font-mono text-[11px] md:text-meta text-text-secondary whitespace-pre-wrap break-words"
+          >
             $ {command}
           </li>
         ))}
