@@ -283,7 +283,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               (() => {
                 const header = buttonRef.current;
                 props.onArchiveAll?.();
-                if (header) refocusNearbyWhenRemoved(header);
+                if (header) refocusNearbyWhenRemoved(header, "sunk");
               })
             }
             // Hide and Unhide move the header between the list and the Hidden section.
@@ -292,7 +292,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               (() => {
                 const header = buttonRef.current;
                 props.onToggleHidden?.();
-                if (header) refocusNearbyWhenRemoved(header);
+                if (header) refocusNearbyWhenRemoved(header, "hidden");
               })
             }
             archivableCount={archivableCount}
