@@ -16,7 +16,12 @@ export interface AboutWatch {
   /** This page asked for a restart that has not ended yet. */
   restartRequested: boolean;
   restartAccepted(): void;
-  refresh(): Promise<void>;
+  /** Re-reads About now; resolves with the answer it applied, or null when it failed or a newer read won. */
+  refresh(): Promise<ServerAbout | null>;
+}
+
+function readIfVisible(read: (force: boolean) => Promise<ServerAbout | null>) {
+  if (document.visibilityState === "visible") void read(true);
 }
 
 export function useAboutWatch(): AboutWatch {
@@ -26,7 +31,7 @@ export function useAboutWatch(): AboutWatch {
   const restartRequestedRef = useRef(false);
   const lastCheckRef = useRef(0);
   const newestReadRef = useRef(0);
-  const readRef = useRef<(force: boolean) => Promise<void>>(() => Promise.resolve());
+  const readRef = useRef<(force: boolean) => Promise<ServerAbout | null>>(() => Promise.resolve(null));
 
   const setRestartRequested = useCallback((value: boolean) => {
     restartRequestedRef.current = value;
@@ -39,17 +44,18 @@ export function useAboutWatch(): AboutWatch {
 
     const read = async (force: boolean) => {
       const now = Date.now();
-      if (!force && now - lastCheckRef.current < CHECK_THROTTLE_MS) return;
+      if (!force && now - lastCheckRef.current < CHECK_THROTTLE_MS) return null;
       lastCheckRef.current = now;
       const id = ++newestReadRef.current;
       const answer = await fetchAbout();
-      if (cancelled || id !== newestReadRef.current || !answer) return;
+      if (cancelled || id !== newestReadRef.current || !answer) return null;
       setAbout(answer);
       if (restartRequestedRef.current && !answer.replaced_binary?.restarting) setRestartRequested(false);
       // Vite dev server (no hashed entry): nothing to compare.
       if (ownId && isWebUpdateAvailable(ownId, answer.web_build_id)) {
         setUpdatedTo(answer.version);
       }
+      return answer;
     };
     readRef.current = read;
 
@@ -74,9 +80,7 @@ export function useAboutWatch(): AboutWatch {
       }
       void read(true);
     });
-    const poll = window.setInterval(() => {
-      if (document.visibilityState === "visible") void read(true);
-    }, POLL_MS);
+    const poll = window.setInterval(() => readIfVisible(read), POLL_MS);
     return () => {
       cancelled = true;
       document.removeEventListener("visibilitychange", onVisibility);
@@ -90,7 +94,7 @@ export function useAboutWatch(): AboutWatch {
   const restarting = restartRequested || about?.replaced_binary?.restarting === true;
   useEffect(() => {
     if (!restarting) return;
-    const timer = window.setInterval(() => void readRef.current(true), RESTART_POLL_MS);
+    const timer = window.setInterval(() => readIfVisible(readRef.current), RESTART_POLL_MS);
     return () => window.clearInterval(timer);
   }, [restarting]);
 

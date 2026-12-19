@@ -53,7 +53,7 @@ vi.mock("../../hooks/useAboutWatch", () => ({
       : null,
     restartRequested: forced.restartRequested ?? false,
     restartAccepted: () => {},
-    refresh: () => Promise.resolve(),
+    refresh: () => Promise.resolve(null),
   }),
 }));
 vi.mock("../../hooks/useUpdateBanner", async (importOriginal) => {

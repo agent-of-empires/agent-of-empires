@@ -42,7 +42,15 @@ export function BannerStack({
     top = <DisconnectBanner state="down" onRetry={onRetryConnection} restarting={restartRequested} />;
   else if (onRetryServerSettings) top = <ServerSettingsBanner onRetry={onRetryServerSettings} />;
   else if (replaced)
-    top = <ReplacedBinaryBanner replaced={replaced} onRestartAccepted={restartAccepted} onRefresh={refresh} />;
+    top = (
+      <ReplacedBinaryBanner
+        key={replaced.status.report_id}
+        replaced={replaced}
+        restartRequested={restartRequested}
+        onRestartAccepted={restartAccepted}
+        onRefresh={refresh}
+      />
+    );
   else if (dashboardVersion !== null) top = <DashboardUpdateBanner version={dashboardVersion} />;
   else if (connection === "reconnected") top = <DisconnectBanner state="reconnected" />;
   else if (update) top = <UpdateBanner status={update.status} onDismiss={update.dismiss} />;

@@ -71,10 +71,19 @@ describe("useAboutWatch re-reads", () => {
     expect(result.current.replaced?.status.report_id).toBe(7);
   });
 
-  it("reads every 2 s while the Daemon is restarting, and is not restartable when read-only", async () => {
-    const fetchAbout = vi
-      .spyOn(api, "fetchAbout")
-      .mockResolvedValue(aboutWith(reportWith({ restarting: true }), { read_only: true }));
+  it("does not poll while the tab is hidden", async () => {
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const fetchAbout = vi.spyOn(api, "fetchAbout").mockResolvedValue(aboutWith(reportWith({ restarting: true })));
+    renderHook(() => useAboutWatch());
+    await advance(60_000);
+    expect(fetchAbout).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, Partial<ServerAbout>]>([
+    ["read-only", { read_only: true }],
+    ["CityHall", { cityhall_mode: true }],
+  ])("reads every 2 s while the Daemon is restarting, and is not restartable when %s", async (_name, mode) => {
+    const fetchAbout = vi.spyOn(api, "fetchAbout").mockResolvedValue(aboutWith(reportWith({ restarting: true }), mode));
     const { result } = renderHook(() => useAboutWatch());
     await advance(0);
     expect(fetchAbout).toHaveBeenCalledTimes(1);
@@ -119,6 +128,20 @@ describe("useAboutWatch restart state", () => {
     expect(result.current.restartRequested).toBe(true);
     act(() => setServerDown(false));
     expect(result.current.restartRequested).toBe(false);
+    expect(result.current.replaced).toBeNull();
+  });
+
+  it("reads every 2 s after the accept, before the Daemon reports restarting", async () => {
+    const fetchAbout = vi
+      .spyOn(api, "fetchAbout")
+      .mockResolvedValueOnce(aboutWith(reportWith()))
+      .mockReturnValue(new Promise(() => {}));
+    const { result } = renderHook(() => useAboutWatch());
+    await advance(0);
+    act(() => result.current.restartAccepted());
+    expect(fetchAbout).toHaveBeenCalledTimes(2);
+    await advance(2_000);
+    expect(fetchAbout).toHaveBeenCalledTimes(3);
   });
 
   it.each<[string, ServerAbout]>([

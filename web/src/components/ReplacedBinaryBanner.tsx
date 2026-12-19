@@ -1,12 +1,18 @@
 import { useState } from "react";
-import { restartDaemon, type ReplacedBinaryStatus } from "../lib/api";
+import { restartDaemon, type ReplacedBinaryStatus, type ServerAbout } from "../lib/api";
 import { isQuickTunnelHost } from "../lib/quickTunnel";
 import { BUTTON_INLINE } from "../lib/surfaces";
-import { CopyCommand } from "./UpdateBanner";
+import { CopyCommand, RESTART_COMMAND } from "./UpdateBanner";
 
-type Refusal = "not-started" | "failed" | null;
+type Refusal = "daemon-changed" | "not-started" | "failed" | null;
 
 const GATEWAY_STATUSES = [0, 502, 503, 504];
+
+const REFUSAL_TEXT: Record<NonNullable<Refusal>, string> = {
+  "daemon-changed": "The restart didn't start because the Daemon changed. Check the banner and try again.",
+  "not-started": "The restart didn't start. Check the banner and try again.",
+  failed: "The restart couldn't start. Try again.",
+};
 
 function versions(status: ReplacedBinaryStatus, daemonVersion: string): string {
   if (status.app_version !== daemonVersion) return `v${daemonVersion} → v${status.app_version}`;
@@ -16,6 +22,7 @@ function versions(status: ReplacedBinaryStatus, daemonVersion: string): string {
 /** Offers the Daemon restart that moves a Daemon still running an older aoe binary onto the one that replaced it. */
 export function ReplacedBinaryBanner({
   replaced,
+  restartRequested,
   onRestartAccepted,
   onRefresh,
 }: {
@@ -24,8 +31,9 @@ export function ReplacedBinaryBanner({
     daemonVersion: string;
     restartable: boolean;
   };
+  restartRequested: boolean;
   onRestartAccepted: () => void;
-  onRefresh: () => Promise<void>;
+  onRefresh: () => Promise<ServerAbout | null>;
 }) {
   const { status, daemonVersion, restartable } = replaced;
   const [sending, setSending] = useState(false);
@@ -40,10 +48,13 @@ export function ReplacedBinaryBanner({
     const result = await restartDaemon(status.report_id);
     if (result.ok) onRestartAccepted();
     else if (result.status === 409) {
-      setRefusal("not-started");
+      setRefusal(result.code === "report_changed" ? "daemon-changed" : "not-started");
       void onRefresh();
     } else if (result.status === 500) setRefusal("failed");
-    else if (GATEWAY_STATUSES.includes(result.status)) void onRefresh();
+    else if (GATEWAY_STATUSES.includes(result.status)) {
+      const about = await onRefresh();
+      if (about?.replaced_binary?.restarting) onRestartAccepted();
+    }
     setSending(false);
   };
 
@@ -87,13 +98,9 @@ export function ReplacedBinaryBanner({
               <span>on the machine running AoE.</span>
             </div>
           )}
-          {refusal && (
+          {refusal && !status.restarting && (
             <div data-banner-line className={lineClass}>
-              <span>
-                {refusal === "not-started"
-                  ? "The restart didn't start because the Daemon changed. Check the banner and try again."
-                  : "The restart couldn't start. Try again."}
-              </span>
+              <span>{REFUSAL_TEXT[refusal]}</span>
             </div>
           )}
           {status.restarting ? (
@@ -115,7 +122,12 @@ export function ReplacedBinaryBanner({
                   </button>
                 </>
               ) : (
-                <button type="button" disabled={sending} onClick={onRestart} className={BUTTON_INLINE}>
+                <button
+                  type="button"
+                  disabled={sending || restartRequested}
+                  onClick={onRestart}
+                  className={BUTTON_INLINE}
+                >
                   Restart
                 </button>
               )}
@@ -123,7 +135,7 @@ export function ReplacedBinaryBanner({
           ) : (
             <div data-banner-line className={lineClass}>
               <span>On the machine running AoE, restart it with the new binary:</span>
-              <CopyCommand command="aoe serve --restart" />
+              <CopyCommand command={RESTART_COMMAND} />
               <span>or through its service manager.</span>
             </div>
           )}

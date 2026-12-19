@@ -42,7 +42,6 @@ function DownBanner({ onRetry, restarting }: { onRetry: () => void; restarting: 
     const timer = setTimeout(() => setStalled(true), RESTART_STALLED_MS);
     return () => clearTimeout(timer);
   }, [restarting]);
-  const waitingForRestart = restarting && !stalled;
   const stuckInRestart = restarting && stalled;
 
   return (
@@ -51,9 +50,7 @@ function DownBanner({ onRetry, restarting }: { onRetry: () => void; restarting: 
       className="bg-status-error/10 border-b border-status-error/30 px-4 py-2 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[13px] md:text-body text-status-error animate-fade-in"
     >
       <span className="w-1.5 h-1.5 rounded-full bg-status-error animate-pulse shrink-0" />
-      {waitingForRestart ? (
-        <span>Restarting the Daemon… The dashboard reconnects in a few seconds.</span>
-      ) : stuckInRestart ? (
+      {stuckInRestart ? (
         <span>
           The Daemon hasn't come back yet. Run <code className="font-mono">aoe logs</code> on the machine running AoE
           {isQuickTunnelHost(window.location.hostname) && (
@@ -63,18 +60,18 @@ function DownBanner({ onRetry, restarting }: { onRetry: () => void; restarting: 
           )}
           .
         </span>
+      ) : restarting ? (
+        <span>Restarting the Daemon… The dashboard reconnects in a few seconds.</span>
       ) : (
         <span>{online ? "Daemon unreachable. Reconnecting…" : "Offline. Reconnecting…"}</span>
       )}
-      {stuckInRestart ? (
-        <button type="button" onClick={() => window.location.reload()} className={`${BUTTON_INLINE} ml-1 -my-1`}>
-          Reload
-        </button>
-      ) : (
-        <button type="button" onClick={onRetry} className={`${BUTTON_INLINE} ml-1 -my-1`}>
-          Try again
-        </button>
-      )}
+      <button
+        type="button"
+        onClick={stuckInRestart ? () => window.location.reload() : onRetry}
+        className={`${BUTTON_INLINE} ml-1 -my-1`}
+      >
+        {stuckInRestart ? "Reload" : "Try again"}
+      </button>
     </div>
   );
 }

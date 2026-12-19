@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 
-import type { ReplacedBinaryStatus } from "../../lib/api";
+import type { ReplacedBinaryStatus, ServerAbout } from "../../lib/api";
 import { ReplacedBinaryBanner } from "../ReplacedBinaryBanner";
 import { isQuickTunnelHost } from "../../lib/quickTunnel";
 
@@ -33,17 +33,28 @@ function status(overrides: Partial<ReplacedBinaryStatus> = {}): ReplacedBinarySt
   };
 }
 
-function mount(overrides: Partial<ReplacedBinaryStatus> = {}, restartable = true, daemonVersion = "1.22.1") {
+function mount(
+  overrides: Partial<ReplacedBinaryStatus> = {},
+  restartable = true,
+  { restartRequested = false, refreshed = null as ServerAbout | null } = {},
+) {
   const onRestartAccepted = vi.fn();
-  const onRefresh = vi.fn().mockResolvedValue(undefined);
-  const view = render(
+  const onRefresh = vi.fn().mockResolvedValue(refreshed);
+  const banner = (statusOverrides: Partial<ReplacedBinaryStatus>) => (
     <ReplacedBinaryBanner
-      replaced={{ status: status(overrides), daemonVersion, restartable }}
+      replaced={{ status: status(statusOverrides), daemonVersion: "1.22.1", restartable }}
+      restartRequested={restartRequested}
       onRestartAccepted={onRestartAccepted}
       onRefresh={onRefresh}
-    />,
+    />
   );
-  return { ...view, onRestartAccepted, onRefresh };
+  const view = render(banner(overrides));
+  return {
+    ...view,
+    onRestartAccepted,
+    onRefresh,
+    rerenderWith: (next: Partial<ReplacedBinaryStatus>) => view.rerender(banner(next)),
+  };
 }
 
 function mockRestart(answer: () => Response | Promise<Response> = () => new HttpResponse(null, { status: 202 })) {
@@ -115,12 +126,12 @@ describe("ReplacedBinaryBanner restart", () => {
   });
 
   it.each<[string, () => Response, boolean, RegExp | null]>([
-    ["409 report_changed", () => refusal(409, "report_changed"), true, /(didn't|did not) start/i],
+    ["409 report_changed", () => refusal(409, "report_changed"), true, /didn't start because the Daemon changed/],
     [
       "409 daemon_restart_unavailable",
       () => refusal(409, "daemon_restart_unavailable"),
       true,
-      /(didn't|did not) start/i,
+      /^(?![\s\S]*Daemon changed)[\s\S]*didn't start/,
     ],
     ["500", () => refusal(500, "daemon_restart_failed"), false, /(couldn't|could not) start/i],
     ["network error", () => HttpResponse.error(), true, null],
@@ -140,6 +151,28 @@ describe("ReplacedBinaryBanner restart", () => {
     if (line) await waitFor(() => expect(container.textContent).toMatch(line));
     else expect(container.textContent).not.toMatch(/(didn't|did not|couldn't|could not) start/i);
     expect(bodies).toHaveLength(1);
+  });
+
+  it("enters the restart state when the re-read after a 502 says the Daemon is restarting", async () => {
+    const refreshed = { replaced_binary: status({ restarting: true }) } as ServerAbout;
+    mockRestart(() => refusal(502));
+    const { onRestartAccepted } = mount({}, true, { refreshed });
+    press(/^restart$/i);
+    await waitFor(() => expect(onRestartAccepted).toHaveBeenCalledOnce());
+  });
+
+  it("keeps Restart disabled while a restart this page asked for runs", () => {
+    mount({}, true, { restartRequested: true });
+    expect(restartButton()?.disabled).toBe(true);
+  });
+
+  it("hides a refusal once the Daemon reports restarting", async () => {
+    mockRestart(() => refusal(409, "daemon_restart_unavailable"));
+    const { container, rerenderWith } = mount();
+    press(/^restart$/i);
+    await waitFor(() => expect(container.textContent).toMatch(/didn't start/));
+    rerenderWith({ restarting: true });
+    expect(container.textContent).not.toMatch(/didn't start/);
   });
 
   it("asks first on a quick tunnel, sends nothing on Cancel, and asks once per report across an elevation prompt", async () => {
