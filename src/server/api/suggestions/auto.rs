@@ -86,8 +86,11 @@ pub(super) fn eligible(
     .any(|view| {
         crate::acp::runs_always_yolo(tool, view, &session.agent_acp_cmd, &session.agent_detect_as)
     });
-    if prefill["yolo"].as_bool().unwrap_or(false) || always_yolo {
+    if prefill["yolo"].as_bool().unwrap_or(false) {
         return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
+    }
+    if always_yolo {
+        return Err("its agent always runs in YOLO mode, which needs your approval".into());
     }
     if prefill["extra_projects"]
         .as_array()
