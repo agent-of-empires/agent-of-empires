@@ -119,13 +119,15 @@ describe("text drafts", () => {
 
 describe("sweepOrphanDrafts", () => {
   it("removes text and attachment drafts for inactive sessions only", async () => {
+    // The clock is fixed from the first save, so a slow setup can't move a record past the sweep's cutoff.
     const t = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(t);
     setDraft("s-keep", "alive");
     await setDraftAttachments("s-keep", [img("keep")]);
     setDraft("s-orphan", "gone");
     await setDraftAttachments("s-orphan", [img("gone")]);
     // Another tab saves "s-late" after the sweep found no marker for it: its newer record must stay.
-    const clock = vi.spyOn(Date, "now").mockReturnValue(t + 2000);
+    clock.mockReturnValue(t + 2000);
     await setDraftAttachments("s-late", [img("late")]);
     localStorage.removeItem("acp:draft-attachments-v2:s-late");
     clock.mockReturnValue(t + 1000);
