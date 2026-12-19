@@ -483,6 +483,8 @@ pub struct TerminalHandoffLaunch {
     /// Negative evidence only; never substitutes for the launch's birth receipt.
     #[serde(default)]
     pub birth_inventory: Option<crate::tmux::utils::PaneBirthInventory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) launch_declaration: Option<LaunchDeclaration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

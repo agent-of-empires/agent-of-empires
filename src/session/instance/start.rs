@@ -689,6 +689,7 @@ impl Instance {
         if launch.prior.matches(self) || launch.launched.matches(self) {
             self.adopt_conversation_state(launch.launched.clone());
             self.capture_started_at = launch.capture_started_at;
+            self.launch_declaration = launch.launch_declaration;
             self.finalize_launch_with_store(
                 session.name(),
                 storage,
@@ -704,6 +705,7 @@ impl Instance {
                 LifecycleReservationError::Superseded
             );
             self.capture_started_at = launch.capture_started_at;
+            self.launch_declaration = launch.launch_declaration;
             self.maybe_start_poller_since_in(CaptureStorage::Scoped(storage))?;
         }
         if self.lifecycle_reservation_is_owned(LifecycleOperation::Launch, key.generation) {
@@ -945,6 +947,7 @@ impl Instance {
                         || prepared.require_conversation_publication,
                     receipt: None,
                     birth_inventory: Some(birth_inventory),
+                    launch_declaration: self.launch_declaration.clone(),
                 })
             } else {
                 None

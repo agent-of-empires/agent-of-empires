@@ -101,6 +101,7 @@ pub(crate) fn instance() -> Value {
             "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
             "omp_capture_metadata": omp,
             "confirm_desired_conversation": true,
+            "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
             "receipt": {"identity": pane, "server": server},
             "birth_inventory": {
                 "socket": "/tmux",

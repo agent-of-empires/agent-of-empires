@@ -1214,6 +1214,10 @@
           },
           "confirm_desired_conversation": "boolean",
           "generation": "number",
+          "launch_declaration": {
+            "command": "string",
+            "plugin": "string"
+          },
           "launched": {
             "active": {
               "binding": {
