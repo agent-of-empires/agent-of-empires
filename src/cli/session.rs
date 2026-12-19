@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use crate::daemon::{
     ApiErrorCode, DaemonClient, DaemonClientError, RestartSessionBody, RestoreOutcome,
     RuntimeHealth, RuntimeInfo, SessionMutation, SessionResponse, UpdateArchiveBody,
-    UpdateSnoozeBody, RUNTIME_PROTOCOL_VERSION,
+    UpdateHiddenBody, UpdateSnoozeBody, RUNTIME_PROTOCOL_VERSION,
 };
 use crate::session::rename_transaction::{
     apply_worktree_edit, ensure_unique, rekey_tmux, rekey_warning, worktree_edit_gate,
@@ -93,6 +93,14 @@ pub enum SessionCommands {
 
     /// Unpin a session
     Unpin(SessionIdArgs),
+
+    /// Hide a session: move it to the Hidden section of the session list. It keeps
+    /// running, notifying and taking sends, and using it does not unhide it. Hiding
+    /// clears the pin; pinning clears the session's own hide, not its group's.
+    Hide(SessionIdArgs),
+
+    /// Unhide a session. One in a hidden group stays hidden until the group is unhidden.
+    Unhide(SessionIdArgs),
 
     /// Archive a session: move it to the Archived section and tear down its
     /// tmux sessions. Worktree, branch, container preserved. `--no-kill`
@@ -417,6 +425,8 @@ pub async fn run(profile: &str, command: SessionCommands) -> Result<()> {
         SessionCommands::Unsnooze(args) => unsnooze_session(profile, args).await,
         SessionCommands::Pin(args) => set_pin(profile, args, true).await,
         SessionCommands::Unpin(args) => set_pin(profile, args, false).await,
+        SessionCommands::Hide(args) => set_hidden(profile, &args.identifier, true).await,
+        SessionCommands::Unhide(args) => set_hidden(profile, &args.identifier, false).await,
         SessionCommands::Archive(args) => archive_session(profile, args).await,
         SessionCommands::Unarchive(args) => unarchive_session(profile, args).await,
         SessionCommands::Restore(args) => restore_session(profile, args).await,
@@ -516,6 +526,18 @@ async fn set_archived(
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
         .map_err(refusal)?;
+    println!("{verb}: {}", super::terminal_text(&row.title));
+    Ok(())
+}
+
+async fn set_hidden(profile: &str, identifier: &str, hidden: bool) -> Result<()> {
+    let mutation = SessionMutation::Hidden(UpdateHiddenBody { hidden });
+    let (daemon, info, row) = daemon_row(Some(profile), pick_by_identifier(identifier)).await?;
+    daemon
+        .mutate_session(&row.id, &mutation, &info.epoch)
+        .await
+        .map_err(refusal)?;
+    let verb = if hidden { "Hidden" } else { "Unhidden" };
     println!("{verb}: {}", super::terminal_text(&row.title));
     Ok(())
 }

@@ -46,6 +46,8 @@ pub enum ContextMenuAction {
     RestoreAll,
     /// Collapse or expand the section the menu was opened on.
     ToggleSectionCollapse,
+    /// Hide or unhide the session or group, or unhide the group hiding the session (`'w'`).
+    ToggleHidden,
     /// Restore a trashed session.
     Restore,
     RetryTrash,
@@ -83,6 +85,13 @@ pub struct SessionMenuTarget {
     pub epoch: Option<String>,
 }
 
+/// The change the hide row names, kept from when the menu opened: another Client can move
+/// the session to a different group before the row is picked.
+pub enum HideTarget {
+    Session { id: String, hidden: bool },
+    Group(crate::daemon::HideGroupBody),
+}
+
 pub struct ContextMenuDialog {
     items: Vec<(ContextMenuAction, String)>,
     /// The highlighted item. Opens at `Some(0)` so Enter submits the first
@@ -100,6 +109,7 @@ pub struct ContextMenuDialog {
     source_links: Vec<ContextSourceLink>,
     /// First visible item, adjusted on render to keep the highlight visible.
     scroll: usize,
+    hide_target: Option<HideTarget>,
 }
 
 /// The menu item at `(col, row)`, or `None` on any border, past the visible
@@ -176,6 +186,27 @@ impl ContextMenuDialog {
             items.push((ContextMenuAction::SwitchView, label));
         }
         Self::new(anchor, items)
+    }
+
+    /// Adds the hide row: before Add project on a session's menu, last on a group's.
+    pub fn with_hide(mut self, target: HideTarget) -> Self {
+        let at = self
+            .items
+            .iter()
+            .position(|(action, _)| *action == ContextMenuAction::AddProject);
+        let label = match (&target, at) {
+            (HideTarget::Session { hidden: true, .. }, _) => "Hide",
+            (HideTarget::Session { hidden: false, .. }, _) => "Unhide",
+            (HideTarget::Group(body), _) if body.hidden => "Hide Group",
+            (HideTarget::Group(_), Some(_)) => "Unhide group",
+            (HideTarget::Group(_), None) => "Unhide Group",
+        };
+        self.items.insert(
+            at.unwrap_or(self.items.len()),
+            (ContextMenuAction::ToggleHidden, label.to_string()),
+        );
+        self.hide_target = Some(target);
+        self
     }
 
     /// Adds the row that steps the session's own `mcp.access` layer, labelled with the level
@@ -292,6 +323,10 @@ impl ContextMenuDialog {
             .map(|link| (link.url.as_str(), link.plugin_id.as_deref()))
     }
 
+    pub fn into_hide_target(self) -> Option<HideTarget> {
+        self.hide_target
+    }
+
     pub fn is_read_only_session_menu(&self) -> bool {
         self.items.iter().all(|(action, _)| {
             matches!(
@@ -349,6 +384,15 @@ impl ContextMenuDialog {
         )
     }
 
+    /// Menu for the Hidden section header.
+    pub fn for_hidden_section(anchor: (u16, u16), collapsed: bool) -> Self {
+        let collapse_label = if collapsed { "Expand" } else { "Collapse" };
+        Self::new(
+            anchor,
+            vec![(ContextMenuAction::ToggleSectionCollapse, collapse_label)],
+        )
+    }
+
     /// Menu for the Archived section header. Archiving is reversible, so there
     /// is no destructive "empty" action.
     pub fn for_archived_section(anchor: (u16, u16), collapsed: bool) -> Self {
@@ -388,6 +432,7 @@ impl ContextMenuDialog {
             reach_target: None,
             source_links: Vec::new(),
             scroll: 0,
+            hide_target: None,
         }
     }
 
@@ -503,6 +548,7 @@ impl ContextMenuDialog {
                         }
                     }
                     'h' | 'H' => Some(ContextMenuAction::ToggleSnooze),
+                    'w' | 'W' => Some(ContextMenuAction::ToggleHidden),
                     'u' | 'U' => Some(ContextMenuAction::ToggleUnread),
                     // `n` opens a new session from whichever new-session entry
                     // the current menu carries: the session/group/project menu

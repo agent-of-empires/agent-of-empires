@@ -50,7 +50,7 @@ pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove
 pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
 pub use client_log::post_client_log;
 pub use git::{is_git_repo, list_branches, list_worktrees};
-pub use groups::{collapse_group, create_group, delete_group, move_group, reorder};
+pub use groups::{collapse_group, create_group, delete_group, hide_group, move_group, reorder};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
 pub use mcp::{
@@ -97,10 +97,10 @@ pub use sessions::{
     session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
     set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
     stop_terminal_session, summarize_session, touch_session_access, trash_session,
-    update_session_archive, update_session_diff_base, update_session_group, update_session_ignored,
-    update_session_mcp_access, update_session_notifications, update_session_pin,
-    update_session_snooze, update_session_unread, update_sidebar_view, update_workspace_ordering,
-    OutputQuery, SendMessageRequest,
+    update_session_archive, update_session_diff_base, update_session_group, update_session_hidden,
+    update_session_ignored, update_session_mcp_access, update_session_notifications,
+    update_session_pin, update_session_snooze, update_session_unread, update_sidebar_view,
+    update_workspace_ordering, OutputQuery, SendMessageRequest,
 };
 pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
@@ -588,6 +588,7 @@ mod tests {
                 "touch_session_access",
                 "trash_session",
                 "update_session_archive",
+                "update_session_hidden",
                 "update_session_ignored",
                 "update_session_pin",
                 "update_session_snooze",
@@ -806,6 +807,7 @@ mod tests {
             &[
                 "collapse_group",
                 "create_group",
+                "hide_group",
                 "delete_group",
                 "move_group",
                 "reorder",
@@ -2079,6 +2081,7 @@ mod tests {
             (Method::POST, "/api/sessions/creation-trust"),
             (Method::POST, "/api/sessions/missing/creation/cancel"),
             (Method::PATCH, "/api/sessions/missing/ignored"),
+            (Method::PATCH, "/api/sessions/missing/hidden"),
             (Method::PATCH, "/api/sessions/missing/access"),
             (Method::POST, "/api/sessions/missing/purge/abandon"),
             (Method::POST, "/api/sessions/missing/restart"),
@@ -2094,6 +2097,7 @@ mod tests {
             (Method::PATCH, "/api/groups"),
             (Method::DELETE, "/api/groups"),
             (Method::PATCH, "/api/groups/collapse"),
+            (Method::PATCH, "/api/groups/hide"),
             (Method::POST, "/api/reorder"),
             (Method::DELETE, "/api/workspaces"),
             (Method::POST, "/api/plugins/missing/enabled"),

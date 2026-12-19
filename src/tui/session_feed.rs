@@ -656,6 +656,13 @@ async fn run_namespace(
                     outcome: O::Committed,
                 })
         }
+        N::HideGroup(body) => client
+            .hide_group(&body, epoch)
+            .await
+            .map(|cursor| MutationReceipt {
+                cursor,
+                outcome: O::Committed,
+            }),
         N::MoveGroup(body) => client
             .move_group(&body, epoch)
             .await
