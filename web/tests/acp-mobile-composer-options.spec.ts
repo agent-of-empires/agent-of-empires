@@ -124,8 +124,11 @@ test("the phone footer keeps mode and options in compact chips on one row", asyn
   const optionsBox = (await optionsChip.boundingBox())!;
   const sendBox = (await page.getByRole("button", { name: "Send message" }).boundingBox())!;
   expect(footerBox.height).toBeLessThan(60);
+  expect(modeBox.height).toBeGreaterThanOrEqual(44);
+  expect(optionsBox.height).toBeGreaterThanOrEqual(44);
   expect(Math.abs(modeBox.y - optionsBox.y)).toBeLessThan(6);
-  expect(Math.abs(modeBox.y - sendBox.y)).toBeLessThan(12);
+  expect(modeBox.y + modeBox.height).toBeGreaterThan(sendBox.y);
+  expect(sendBox.y + sendBox.height).toBeGreaterThan(modeBox.y);
   expect(await footer.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
 });
 
@@ -174,6 +177,7 @@ test("the Run options sheet groups model, effort, toggles and provider, and mark
   await expect(sheet.getByTestId("mobile-options-plan-line")).toContainText("Signed in with Claude Max");
   await expect(sheet.getByTestId("mobile-options-plan-line")).toContainText("50%");
   await expect(sheet.getByTestId("mobile-options-defaults")).toContainText("Defaults for new Sessions");
+  expect((await sheet.getByTestId("mobile-options-defaults").boundingBox())!.height).toBeGreaterThanOrEqual(44);
   await expect(sheet.locator("select, input, textarea")).toHaveCount(0);
 
   await sheet.getByTestId("mobile-option-row-model").tap();
@@ -235,4 +239,52 @@ test("an auth-only phone keeps sign-in and usage in the footer with no Options c
   await expect(page.getByTestId("composer-usage")).toContainText("50%");
   await page.getByRole("button", { name: "Not logged in" }).tap();
   await expect(page.getByRole("dialog", { name: /isn't signed in/ })).toBeVisible();
+});
+
+test("the sign-in panel stays inside the viewport over a one-row Options sheet", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    title: "phone-one-row-sign-in",
+    sessionFields: { acp_agent: "codex" },
+    about: { read_only: true },
+    initialEvents: [
+      configOptionsUpdated([MODEL]),
+      { AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } },
+    ],
+  });
+  await openStructuredSession(page, mock);
+  await page.getByTestId("composer-options-chip").tap();
+  const sheet = page.getByRole("dialog", { name: "Run options" });
+  await expect(sheet.getByTestId("mobile-option-row-model")).toBeVisible();
+  await sheet.getByRole("button", { name: "Not logged in" }).tap();
+  const panel = page.getByTestId("sign-in-popover");
+  await expect(panel.getByRole("heading", { name: /isn't signed in/ })).toBeVisible();
+  await expect(panel.getByTestId("sign-in-command")).toHaveText("codex login");
+  const viewport = page.viewportSize()!;
+  for (const locator of [
+    panel,
+    panel.getByRole("heading"),
+    panel.getByTestId("sign-in-command"),
+    panel.getByRole("button", { name: "Copy command" }),
+  ]) {
+    const box = (await locator.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(0);
+    expect(box.y + box.height).toBeLessThanOrEqual(viewport.height);
+  }
+});
+
+test("a touch-only tablet keeps the desktop controls", async ({ browser }) => {
+  const context = await browser.newContext({ ...iPhone13, viewport: { width: 820, height: 1180 } });
+  const page = await context.newPage();
+  try {
+    const mock = await mockAcpSession(page, {
+      title: "touch-tablet",
+      initialEvents: [configOptionsUpdated([MODE, MODEL, EFFORT, FAST])],
+    });
+    await openStructuredSession(page, mock);
+    await waitForComposerConnected(page);
+    await expect(page.getByTestId("config-option-model")).toBeVisible();
+    await expect(page.getByTestId("composer-options-chip")).toHaveCount(0);
+  } finally {
+    await context.close();
+  }
 });

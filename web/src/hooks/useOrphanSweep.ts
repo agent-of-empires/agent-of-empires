@@ -6,6 +6,10 @@ import { storedLayoutSessionIds, sweepOrphanPaneLayouts } from "../lib/paneLayou
 import { storedDiffScopeSessionIds, sweepOrphanDiffScopes } from "../lib/diffScope";
 import { storedComposeDraftSessionIds, sweepOrphanComposeDrafts } from "../lib/terminalComposeDrafts";
 import { storedAcpSessionIds, sweepOrphanAcpState } from "./acpSession/stateCache";
+import {
+  storedMobileOptionBaselineSessionIds,
+  sweepMobileOptionBaselines,
+} from "../components/acp/mobileComposerOptions";
 import type { SessionResponse } from "../lib/types";
 
 const storedSessionIds = () =>
@@ -16,6 +20,7 @@ const storedSessionIds = () =>
     ...storedDiffScopeSessionIds(),
     ...storedComposeDraftSessionIds(),
     ...storedAcpSessionIds(),
+    ...storedMobileOptionBaselineSessionIds(),
   ]);
 
 let storedBeforeList: ReadonlySet<string> | null = null;
@@ -73,6 +78,7 @@ export function useOrphanSweep(
       sweepOrphanDiffScopes(ids);
       sweepOrphanComposeDrafts(ids);
       sweepOrphanAcpState(ids);
+      sweepMobileOptionBaselines(ids);
     })();
     /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
   }, [sessionsLoaded, error, incomplete, sessions, trashedCount]);

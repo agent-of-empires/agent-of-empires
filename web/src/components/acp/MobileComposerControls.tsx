@@ -18,7 +18,7 @@ import {
   buildMobileOptionRows,
   hasChangedMobileOption,
   isMobileOptionChanged,
-  seedOptionsBaseline,
+  sessionOptionBaseline,
   type MobileChoiceRow,
   type MobileOptionRow,
   type MobileOptionsBaseline,
@@ -40,16 +40,6 @@ interface Props {
   sessionUsage: AcpState["sessionUsage"];
   authStatus: AcpState["authStatus"];
   signIn?: SignInContext;
-}
-
-const baselines = new Map<string, MobileOptionsBaseline>();
-
-/** Seeds the Session's first reported values on first sight; later renders read the same baseline. */
-function baselineFor(sessionId: string, rows: readonly MobileOptionRow[]): MobileOptionsBaseline {
-  const existing = baselines.get(sessionId) ?? { values: {} };
-  const next = seedOptionsBaseline(existing, rows);
-  if (next !== existing) baselines.set(sessionId, next);
-  return next;
 }
 
 function ComposerSheet({
@@ -322,6 +312,7 @@ function RunOptionsSheet({
                   </div>
                   {row.isModel && modelDefault && (
                     <ModelDefaultItem
+                      key={`${modelDefault.sessionId}\0${modelDefault.agent}`}
                       target={modelDefault}
                       option={
                         {
@@ -349,7 +340,12 @@ function RunOptionsSheet({
         >
           {authStatus &&
             (authStatus.kind === "none" ? (
-              <SignInButton label={authStatus.label} explanation={explanation!} signIn={signIn} />
+              <SignInButton
+                label={authStatus.label}
+                explanation={explanation!}
+                signIn={signIn}
+                panelPlacement="fixed"
+              />
             ) : (
               <span
                 role="img"
@@ -378,7 +374,7 @@ function RunOptionsSheet({
               onClose();
               modelDefault.open();
             }}
-            className="text-left text-meta text-brand-400 hover:text-brand-300"
+            className="inline-flex min-h-11 w-full items-center text-left text-meta text-brand-400 hover:text-brand-300"
           >
             Defaults for new Sessions: Settings › New Sessions
           </button>
@@ -424,7 +420,7 @@ export function MobileComposerControls({
       }),
     [configOptions, provider, onSetProvider, providerLockedReason],
   );
-  const baseline = baselineFor(sessionId, rows);
+  const baseline = sessionOptionBaseline(sessionId, rows);
   const changed = hasChangedMobileOption(rows, baseline);
   const showOptions = rows.length > 0;
   const [sheet, setSheet] = useState<"mode" | "options" | null>(null);
@@ -455,7 +451,7 @@ export function MobileComposerControls({
           aria-label={`Mode: ${currentMode.name}`}
           onClick={(e) => open("mode", e.currentTarget)}
           className={[
-            "inline-flex max-w-[7rem] items-center gap-1 rounded-md border px-2 py-1 text-[11px] md:text-meta font-medium",
+            "inline-flex min-h-11 max-w-[7rem] items-center gap-1 rounded-md border px-3 py-1 text-[11px] md:text-meta font-medium",
             "transition-colors",
             modeTone(channel.activeId).chip,
           ].join(" ")}
@@ -472,7 +468,7 @@ export function MobileComposerControls({
           aria-expanded={sheet === "options"}
           aria-label={changed ? "Options, changed for this Session" : "Options"}
           onClick={(e) => open("options", e.currentTarget)}
-          className="inline-flex items-center gap-1 rounded-md border border-surface-700 bg-surface-800/60 px-2 py-1 text-[11px] md:text-meta font-medium text-text-secondary transition-colors hover:border-brand-600/60 hover:text-text-primary"
+          className="inline-flex min-h-11 items-center gap-1 rounded-md border border-surface-700 bg-surface-800/60 px-3 py-1 text-[11px] md:text-meta font-medium text-text-secondary transition-colors hover:border-brand-600/60 hover:text-text-primary"
         >
           <span>Options</span>
           {changed && (

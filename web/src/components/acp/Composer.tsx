@@ -8,6 +8,7 @@ import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useSyncExterna
 import { AtSign, Mic, Paperclip, Pencil, Slash } from "lucide-react";
 
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
+import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
@@ -138,6 +139,8 @@ export function Composer(props: Props) {
   const { fileAdapter, slashAdapter } = useTriggerAdapters(sessionId, props.availableCommands);
   const skillIndex = useSkillIndex();
   const isMobile = useIsMobileInput();
+  const isWideViewport = useIsWideViewport();
+  const phoneLayout = isMobile && !isWideViewport;
   const { keyboardOpen } = useMobileKeyboard();
   // Regular iOS Safari already lifts the composer by keyboardHeight; only the PWA needs this.
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
@@ -174,7 +177,7 @@ export function Composer(props: Props) {
   const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
   const phoneOptionsSheet =
-    isMobile &&
+    phoneLayout &&
     buildMobileOptionRows({
       configOptions: props.configOptions,
       provider: provider.current,
@@ -472,13 +475,13 @@ export function Composer(props: Props) {
                 <ToolbarButton
                   icon={<AtSign className="h-3.5 w-3.5" />}
                   label="Add file context (@)"
-                  hint={isMobile ? undefined : "@"}
+                  hint={phoneLayout ? undefined : "@"}
                   onClick={() => insertAtCaret(taRef, "@")}
                 />
                 <ToolbarButton
                   icon={<Slash className="h-3.5 w-3.5" />}
                   label="Slash command (/)"
-                  hint={isMobile ? undefined : "/"}
+                  hint={phoneLayout ? undefined : "/"}
                   onClick={() => insertAtCaret(taRef, "/")}
                 />
                 <ToolbarButton
@@ -514,7 +517,7 @@ export function Composer(props: Props) {
                   />
                 )}
                 <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />
-                {isMobile ? (
+                {phoneLayout ? (
                   <>
                     <MobileComposerControls
                       sessionId={sessionId}

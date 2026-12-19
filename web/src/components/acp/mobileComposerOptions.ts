@@ -107,3 +107,23 @@ export function isMobileOptionChanged(row: MobileOptionRow, baseline: MobileOpti
 export function hasChangedMobileOption(rows: readonly MobileOptionRow[], baseline: MobileOptionsBaseline): boolean {
   return rows.some((row) => isMobileOptionChanged(row, baseline));
 }
+
+const baselines = new Map<string, MobileOptionsBaseline>();
+
+/** Seeds the Session's first reported values on first sight; later renders read the same baseline. */
+export function sessionOptionBaseline(sessionId: string, rows: readonly MobileOptionRow[]): MobileOptionsBaseline {
+  const existing = baselines.get(sessionId) ?? { values: {} };
+  const next = seedOptionsBaseline(existing, rows);
+  if (next !== existing) baselines.set(sessionId, next);
+  return next;
+}
+
+export function storedMobileOptionBaselineSessionIds(): string[] {
+  return [...baselines.keys()];
+}
+
+export function sweepMobileOptionBaselines(live: ReadonlySet<string>): void {
+  for (const id of baselines.keys()) {
+    if (!live.has(id)) baselines.delete(id);
+  }
+}
