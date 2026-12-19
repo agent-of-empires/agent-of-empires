@@ -1482,6 +1482,7 @@ impl App {
                             target,
                             ready.lease,
                             ready.recovery.map(|target| target.identity),
+                            ready.input_pane,
                         ) {
                             Ok(()) => self.draw(terminal)?,
                             Err(()) => self.draw(terminal)?,

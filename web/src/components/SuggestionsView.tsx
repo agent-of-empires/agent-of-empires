@@ -459,6 +459,10 @@ export function SuggestionsView({
                             key={key}
                             title={item.title}
                             inlineRef={snapshot.prefs.show_source_ref ? shortRef(item.source_ref) : ""}
+                            sourceUrl={item.source_url}
+                            providerName={
+                              snapshot.providers.find((p) => p.id === item.provider_id)?.name ?? item.provider_id
+                            }
                             reason={item.reason}
                             author={item.author}
                             session={liveSession(item.started_session, sessions)}

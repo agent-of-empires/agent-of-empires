@@ -36,7 +36,7 @@ import {
 import type { NavigateOptions, To } from "react-router-dom";
 import { useLocation, useMatch, useNavigate, useNavigationType, useSearchParams } from "react-router-dom";
 import { SettingsRedirect } from "./components/settings/SettingsRedirect";
-import { settingsSubPageOf } from "./components/settings/settingsSubPage";
+import { SETTINGS_BACK_EVENT, settingsSubPageOf } from "./components/settings/settingsSubPage";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { linkPeerAccess, linkPeerTitle } from "./lib/aoeTools";
 import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
@@ -343,6 +343,7 @@ import { DialogLoading } from "./components/DialogLoading";
 import type { NewSessionLike } from "./components/acp/ContainerGoneCard";
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
+import { ClockStrip } from "./components/ClockStrip";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
 import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, resetTokenExpired } from "./lib/fetchInterceptor";
@@ -622,6 +623,7 @@ function AppContent({
     error,
     loaded: sessionsLoaded,
     trashedCount,
+    incomplete: sessionsIncomplete,
     trashLoaded,
     trashError,
     loadTrash,
@@ -705,7 +707,7 @@ function AppContent({
     loadTrash,
   });
 
-  useOrphanSweep(sessions, sessionsLoaded, error, trashedCount);
+  useOrphanSweep(sessions, sessionsLoaded, error, sessionsIncomplete, trashedCount);
 
   const pluginUiEntries = usePluginUiEntries();
   const pluginPages = usePluginPages();
@@ -2003,6 +2005,10 @@ function AppContent({
     (action: DrawerSwipeAction) => {
       // On a phone page a right swipe opens the session drawer and a left swipe the header's ⋯.
       const phonePage = !focusMode && !fullPageView;
+      if (action === "settings-back") {
+        window.dispatchEvent(new Event(SETTINGS_BACK_EVENT));
+        return;
+      }
       if (action === "open-sidebar" || action === "close-sidebar") {
         if (phonePage) setSidebarOpen(action === "open-sidebar");
       } else if (action === "open-panels") {
@@ -2068,6 +2074,7 @@ function AppContent({
       panelsOpen: pickerOpen,
       // A left swipe opens the header's ⋯, which holds More panes and the rest.
       panelsAvailable: phoneDrawerTracking,
+      settingsOpen: showSettings,
     },
     handleDrawerSwipe,
     // Only a phone's session drawer, which the page card covers, follows the finger.
@@ -3215,14 +3222,7 @@ function AppContent({
               }
             >
               {phoneDrawer && (
-                // Under the clock, which an installed app draws beneath: the page colour, never content. Fixed and opaque,
-                // so iOS 26 tints the status bar from it rather than blurring; under sheets and dialogs, and following the
-                // visible viewport while the keyboard pans the page.
-                <div
-                  className={`md:hidden fixed inset-x-0 top-[var(--vv-offset-top,0px)] z-30 h-[env(safe-area-inset-top)] transition-colors duration-[400ms] [mask-image:linear-gradient(to_bottom,#000_calc(100%-0.375rem),transparent)] ${
-                    drawerPushed || (phoneHome && !sidebarPluginPage) ? "bg-surface-950" : "bg-surface-900"
-                  }`}
-                />
+                <ClockStrip surface={drawerPushed || (phoneHome && !sidebarPluginPage) ? "950" : "900"} />
               )}
               {!phoneDrawer && (
                 // A phone's Settings and header plugin pages head themselves. A sidebar page uses the session header.

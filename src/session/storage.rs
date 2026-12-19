@@ -1395,12 +1395,24 @@ pub(crate) struct SessionCommitApplied;
 pub(crate) enum LifecycleRelease {
     Reservation(super::LifecycleOperation),
     IndeterminateLaunch(super::LaunchFinalizationPending),
+    RefusedLaunch(super::Status),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Refused launch is pending durable reservation release")]
+pub(crate) struct RefusedLaunchRelease {
+    pub(crate) generation: u64,
+    pub(crate) status: super::Status,
 }
 
 impl LifecycleRelease {
+    pub(crate) fn retries(&self) -> bool {
+        !matches!(self, Self::Reservation(_))
+    }
+
     pub(crate) fn probe_birth(&self) -> Result<bool> {
         match self {
-            Self::Reservation(_) => Ok(false),
+            Self::Reservation(_) | Self::RefusedLaunch(_) => Ok(false),
             Self::IndeterminateLaunch(pending) => pending.probe_birth(),
         }
     }
@@ -1411,6 +1423,9 @@ impl LifecycleRelease {
                 row.release_lifecycle_reservation_if_owned(*operation, generation);
             }
             Self::IndeterminateLaunch(pending) => pending.apply(row, birth_proven),
+            Self::RefusedLaunch(status) => {
+                row.finish_lifecycle_status(super::LifecycleOperation::Launch, generation, *status);
+            }
         }
     }
 }
@@ -1509,7 +1524,7 @@ pub(crate) trait SessionStore: Send + Sync {
         if let Err(error) = std::thread::Builder::new()
             .name("aoe-lifecycle-reservation-release".into())
             .spawn(move || {
-                let retry = matches!(release, LifecycleRelease::IndeterminateLaunch(_));
+                let retry = release.retries();
                 let mut lifecycle = lifecycle;
                 if let Err(error) = retry_deferred_lifecycle_release(
                     retry,

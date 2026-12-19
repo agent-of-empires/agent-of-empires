@@ -21,7 +21,7 @@ pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
 pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
-pub(crate) use session::{submit_text, InputPane, SubmitText};
+pub(crate) use session::{InputPane, InputTargetChanged};
 pub use session::{
     PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
     VT_OWNER_TTL,
@@ -42,20 +42,6 @@ pub fn tmux_pipe_version_supported(version: &str) -> bool {
     #[cfg(unix)]
     {
         vt::parse_tmux_pipe_support(version) == Some(true)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = version;
-        false
-    }
-}
-
-#[doc(hidden)]
-#[cfg(feature = "e2e-tests")]
-pub fn tmux_pipe_input_version_supported(version: &str) -> bool {
-    #[cfg(unix)]
-    {
-        vt::parse_tmux_pipe_input_support(version) == Some(true)
     }
     #[cfg(not(unix))]
     {
@@ -521,6 +507,14 @@ impl TmuxCommandDeadline {
     }
 
     pub(crate) fn run(&self, cmd: &mut Command) -> std::io::Result<Output> {
+        self.run_with_stdin(cmd, Stdio::null())
+    }
+
+    pub(crate) fn run_with_stdin(
+        &self,
+        cmd: &mut Command,
+        stdin: Stdio,
+    ) -> std::io::Result<Output> {
         let remaining = self.remaining();
         if remaining.is_zero() {
             return Err(std::io::Error::new(
@@ -528,7 +522,7 @@ impl TmuxCommandDeadline {
                 "tmux operation deadline elapsed",
             ));
         }
-        run_tmux_command_with_timeout_inner(cmd, remaining)
+        run_tmux_command_with_timeout_inner(cmd.stdin(stdin), remaining)
     }
 }
 #[cfg(test)]
@@ -542,7 +536,6 @@ fn run_tmux_command_with_timeout_inner(
 ) -> std::io::Result<Output> {
     #[cfg(test)]
     TMUX_COMMAND_EXECUTIONS.with(|count| count.set(count.get() + 1));
-    cmd.stdin(Stdio::null());
     match crate::process::run_with_timeout(cmd, timeout)? {
         Some(output) => Ok(output),
         None => Err(std::io::Error::new(
@@ -1532,6 +1525,31 @@ fn stop_aoe_sessions<'a>(
         .count()
 }
 
+const PANE_METADATA_FORMAT: &str = concat!(
+    "#{session_name}|#{session_id}|#{pane_id}|#{@aoe_kind}|#{pane_index}|#{window_index}|#{pane_dead}|#{window_width}|#{window_height}",
+    "|#{pane_current_command}",
+    "|#{pane_start_command}|#{pane_pid}\x1f#{window_activity}\x1f#{@aoe_tool_owner}\x1f#{pane_title}"
+);
+
+/// Read pane zero of the first window without querying unrelated sessions.
+pub(crate) fn agent_pane_metadata_by_name(
+    name: &str,
+    deadline: &TmuxCommandDeadline,
+) -> anyhow::Result<Option<PaneMetadata>> {
+    let output = deadline.run(tmux_query_command().args([
+        "list-panes",
+        "-s",
+        "-t",
+        &format!("={name}:"),
+        "-F",
+        PANE_METADATA_FORMAT,
+    ]))?;
+    anyhow::ensure!(output.status.success(), "agent pane inspection failed");
+    Ok(parse_pane_metadata(std::str::from_utf8(&output.stdout)?)
+        .remove(name)
+        .filter(|pane| pane.first_window))
+}
+
 /// Fetch the first pane of each aoe session.
 ///
 /// An empty map proves absence. A missing server or a successful empty session
@@ -1546,11 +1564,7 @@ pub(crate) fn batch_pane_metadata_before(
     deadline: &TmuxCommandDeadline,
 ) -> anyhow::Result<HashMap<String, PaneMetadata>> {
     let start = Instant::now();
-    let format = concat!(
-        "#{session_name}|#{session_id}|#{pane_id}|#{@aoe_kind}|#{pane_index}|#{window_index}|#{pane_dead}|#{window_width}|#{window_height}",
-        "|#{pane_current_command}",
-        "|#{pane_start_command}|#{pane_pid}\x1f#{window_activity}\x1f#{@aoe_tool_owner}\x1f#{pane_title}"
-    );
+    let format = PANE_METADATA_FORMAT;
     let mut command = tmux_query_command();
     command.args(["list-panes", "-a", "-F", format]);
     let output = deadline.run(&mut command);

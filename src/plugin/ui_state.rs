@@ -137,6 +137,8 @@ struct RowColumnPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tooltip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    href: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sort_value: Option<SortValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     filter_values: Vec<String>,
@@ -291,6 +293,14 @@ pub struct Notification {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiEntry {
     pub plugin_id: String,
+    /// Set by the daemon response; the plugin's manifest name, or its id when
+    /// the plugin is unavailable.
+    #[serde(default, skip_serializing)]
+    pub plugin_name: Option<String>,
+    /// Set by the daemon response: the publisher is active and granted
+    /// `browser_open`, so clients may offer its row links.
+    #[serde(default, skip_serializing)]
+    pub links_openable: bool,
     pub slot: UiSlot,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -583,6 +593,8 @@ impl UiStore {
             .iter()
             .map(|(k, payload)| UiEntry {
                 plugin_id: k.plugin_id.clone(),
+                plugin_name: None,
+                links_openable: false,
                 slot: k.slot,
                 id: k.id.clone(),
                 session_id: k.session_id.clone(),
@@ -801,6 +813,8 @@ mod tests {
     fn entry(session_id: &str, payload: Value) -> UiEntry {
         UiEntry {
             plugin_id: "acme.gh".into(),
+            plugin_name: None,
+            links_openable: false,
             slot: UiSlot::DetailBadge,
             id: "pr".into(),
             session_id: Some(session_id.into()),
@@ -1047,6 +1061,13 @@ mod tests {
                     {"icon": "git-pull-request-arrow", "tone": "success", "href": "https://x/pr/1", "tooltip": "PR #1"},
                     {"icon": "git-pull-request-draft", "tone": "warn"}
                 ]}),
+                true,
+            ),
+            (
+                "row column accepts an href",
+                UiSlot::RowColumn,
+                Some("s1"),
+                json!({"text": "In Progress", "href": "https://linear.app/issue/1"}),
                 true,
             ),
             (

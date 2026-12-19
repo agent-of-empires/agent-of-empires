@@ -833,6 +833,7 @@ fn indeterminate_launch_never_reflects_private_probe_diagnostics() {
             revision: 3,
         },
         code: ApiErrorCode::LaunchIndeterminate,
+        message: None,
     };
     let committed = committed.to_string();
     assert!(committed.contains("committed"));
@@ -1036,7 +1037,7 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
             }
             if committed {
                 assert!(
-                    matches!(error, DaemonClientError::Committed { cursor, code }
+                    matches!(error, DaemonClientError::Committed { cursor, code, message: None }
                     if cursor.revision == 3 && code == ApiErrorCode::ManagedResumeRefused(expected))
                 );
             } else {

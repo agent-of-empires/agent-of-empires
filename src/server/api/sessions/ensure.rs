@@ -135,13 +135,14 @@ pub async fn ensure_tool(
                 &state,
                 instance,
                 crate::session::AuxiliaryTarget::Tool { tool_name },
+                tool.session_name().to_owned(),
             )
             .await
-            .map(|cursor| (tool, created, cursor, identity))
+            .map(|(cursor, receipt)| (tool, created, cursor, identity, receipt))
         }
         Err(error) => Err(error),
     };
-    let (tool, created, cursor, (lifecycle_generation, profile)) = match result {
+    let (tool, created, cursor, (lifecycle_generation, profile), receipt) = match result {
         Ok(tool) => tool,
         Err(error) => {
             if let Some(response) = lifecycle_rejection(&state, &error) {
@@ -185,6 +186,7 @@ pub async fn ensure_tool(
             agent_process_confirmed: false,
             agent_pane_id: None,
             agent_pane_identity: None,
+            input_pane: Some(receipt),
         }),
     )
 }
@@ -335,7 +337,7 @@ pub(super) async fn agent_target_response(
         );
         anyhow::ensure!(!instance.is_structured(), AgentTargetUnavailable);
         native.configuration(Some(&instance.source_profile))?;
-        let (name, agent_process_confirmed, agent_pane_id, agent_pane_identity) =
+        let (name, agent_process_confirmed, agent_pane_id, agent_pane_identity, input_pane) =
             agent_pane_in(&instance, true, |name, pane, confirmed| {
                 let eligible = already_running && confirmed;
                 let identity = if eligible && pane.pane_pid.is_some() {
@@ -354,11 +356,16 @@ pub(super) async fn agent_target_response(
                 } else {
                     None
                 };
+                let input_pane = crate::tmux::Session::from_name(name)
+                    .observe_input_pane(&pane.pane_id)
+                    .ok()
+                    .filter(|receipt| receipt.identity.pane_pid == pane.pane_pid);
                 (
                     name.to_owned(),
                     confirmed,
                     eligible.then(|| pane.pane_id.clone()),
                     identity,
+                    input_pane,
                 )
             })?
             .ok_or(AgentTargetUnavailable)?;
@@ -384,6 +391,7 @@ pub(super) async fn agent_target_response(
                 agent_process_confirmed,
                 agent_pane_id,
                 agent_pane_identity,
+                input_pane,
             },
             ownership,
         ))
@@ -526,6 +534,7 @@ pub async fn ensure_terminal(
             index,
             body.size.map(|size| (size.cols.get(), size.rows.get())),
             &native,
+            None,
         )?;
         Ok((terminal, created, instance))
     })
@@ -544,13 +553,14 @@ pub async fn ensure_terminal(
                 &state,
                 instance,
                 crate::session::AuxiliaryTarget::Host { index },
+                terminal.name().to_owned(),
             )
             .await
-            .map(|cursor| (terminal, created, cursor, identity))
+            .map(|(cursor, receipt)| (terminal, created, cursor, identity, receipt))
         }
         Err(error) => Err(error),
     };
-    let (terminal, created, cursor, (lifecycle_generation, profile)) = match result {
+    let (terminal, created, cursor, (lifecycle_generation, profile), receipt) = match result {
         Ok(result) => result,
         Err(error) => {
             if let Some(response) = lifecycle_rejection(&state, &error) {
@@ -583,6 +593,7 @@ pub async fn ensure_terminal(
                 agent_process_confirmed: false,
                 agent_pane_id: None,
                 agent_pane_identity: None,
+                input_pane: Some(receipt),
             }),
         ),
     )
@@ -626,7 +637,9 @@ pub async fn ensure_container_terminal(
     let size = body.size.map(|size| (size.cols.get(), size.rows.get()));
     drop(guard);
     drop(namespace);
-    match crate::server::pane::ensure_native_container_terminal(&state, &id, q.index, size).await {
+    match crate::server::pane::ensure_native_container_terminal(&state, &id, q.index, size, None)
+        .await
+    {
         Ok((target, cursor)) => {
             let status = if matches!(&target.status, crate::daemon::TerminalTargetStatus::Created) {
                 StatusCode::CREATED

@@ -502,7 +502,7 @@ impl NativeSessionStore {
     pub(crate) fn retire_trash_reservation(&self, id: &str, generation: u64) -> Result<()> {
         self.settle_lifecycle_reservation(id, None, |row| {
             row.retire_trash_reservation_if_owned(generation, crate::time::Timestamp::now());
-            Ok(())
+            Ok(false)
         })
     }
 
@@ -510,7 +510,7 @@ impl NativeSessionStore {
         &self,
         id: &str,
         lifecycle: Option<crate::session::StorageFlock>,
-        settle: impl FnOnce(&mut Instance) -> Result<()>,
+        settle: impl FnOnce(&mut Instance) -> Result<bool>,
     ) -> Result<()> {
         // Cleanup must not depend on canonical adoption health.
         crate::migrations::ensure_schema_supported()?;
@@ -530,8 +530,8 @@ impl NativeSessionStore {
             transition.update_with_snapshot(&self.storage, |rows, _| {
                 if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
                     let previous = row.status;
-                    settle(row)?;
-                    status_changed = row.status != previous;
+                    let replay_status = settle(row)?;
+                    status_changed = replay_status || row.status != previous;
                 }
                 Ok(())
             })
@@ -595,7 +595,19 @@ impl SessionStore for NativeSessionStore {
         let birth_proven = release.probe_birth()?;
         self.settle_lifecycle_reservation(id, lifecycle, |row| {
             release.apply(row, generation, birth_proven);
-            Ok(())
+            let crate::session::LifecycleRelease::RefusedLaunch(status) = release else {
+                return Ok(false);
+            };
+            // A write can replace sessions.json before reporting a durability failure.
+            Ok(row.lifecycle_generation == generation
+                && row.lifecycle_reservation.is_none()
+                && row.status == status
+                && self.state.instances.blocking_read().iter().any(|current| {
+                    current.id == id
+                        && current.source_profile == self.storage.profile()
+                        && current.lifecycle_generation == generation
+                        && current.status == crate::session::Status::Starting
+                }))
         })
     }
 
@@ -616,10 +628,7 @@ impl SessionStore for NativeSessionStore {
         work.spawn("lifecycle reservation release", async move {
             let mut namespace = namespace;
             let source = Arc::new((self, id));
-            let retry = matches!(
-                release,
-                crate::session::LifecycleRelease::IndeterminateLaunch(_)
-            );
+            let retry = release.retries();
             settle_deferred_release(retry, &shutdown, || {
                 let source = Arc::clone(&source);
                 let namespace = namespace.take();
@@ -1009,6 +1018,56 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(attempts, if retry { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn refused_launch_release_republishes_an_already_committed_status() {
+        use crate::session::{LifecycleRelease, Status};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        for newer in [false, true] {
+            let mut row = Instance::new("refused launch", "/tmp");
+            row.source_profile = "default".into();
+            row.status = Status::Starting;
+            row.lifecycle_generation = 7;
+
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![row.clone()],
+            );
+            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let id = row.id.clone();
+            let worker_state = state.clone();
+            tokio::task::spawn_blocking(move || {
+                let storage = Storage::new_unwatched("default").unwrap();
+                // The refusal has replaced sessions.json but has not reached publication.
+                row.status = if newer { Status::Idle } else { Status::Stopped };
+                row.lifecycle_generation += u64::from(newer);
+                storage.update(|rows, _| {
+                    *rows = vec![row];
+                    Ok(())
+                })?;
+                let native = NativeSessionStore::open(worker_state, "default", None)?;
+                native.release_lifecycle_reservation(
+                    &id,
+                    LifecycleRelease::RefusedLaunch(Status::Stopped),
+                    7,
+                    None,
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+            let current = state.instances.read().await;
+            assert_eq!(
+                current[0].status,
+                if newer { Status::Idle } else { Status::Stopped }
+            );
+            assert_eq!(current[0].lifecycle_generation, 7 + u64::from(newer));
         }
     }
 

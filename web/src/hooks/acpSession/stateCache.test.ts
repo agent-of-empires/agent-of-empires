@@ -27,10 +27,10 @@ import {
   loadPersistedState,
   persistQueueClearPause,
   persistState,
-  sweepOrphanLabelledRows,
   useBackgroundAgents,
 } from "./stateCache";
 import { reducer } from "./reducer";
+import { saveScrollState } from "../../lib/acpScrollState";
 
 const key = (id: string) => STORAGE_KEY_PREFIX + id;
 const CURRENT = key("sess-current");
@@ -599,12 +599,25 @@ describe("Not sent and Not confirmed rows", () => {
     expect(kept).toEqual(rows.slice(1).map((r) => r.id));
   });
 
-  it("sweeps the rows of a Session that's gone and keeps those of a listed one", () => {
-    cacheSet("labelled-kept", withOptimistic([labelled("p1", "notSent")]));
-    cacheSet("labelled-deleted", withOptimistic([labelled("p2", "unconfirmed")]));
-    sweepOrphanLabelledRows(new Set(["labelled-kept"]));
-    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-kept:p1")).not.toBeNull();
-    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-deleted:p2")).toBeNull();
+  it("sweeps a gone Session's keys of each kind, alone or together, and keeps a listed or newer one's", async () => {
+    const kinds = ["acp-state", "acp-scroll", "acp-pending", "acp-pending-done", "acp-unsent", "acp-queue-clear"];
+    const key = (kind: string, id: string) => `aoe:${kind}:v1:${id}${kinds.indexOf(kind) < 2 ? "" : ":r1"}`;
+    const kept = kinds.map((k) => key(k, "sweep:kept"));
+    // One gone Session per kind, so a sweep that finds Sessions through only some kinds leaves the others.
+    const gone = [...kinds.map((k) => key(k, "sweep:all")), ...kinds.map((k) => key(k, `sweep:only-${k}`))];
+    for (const k of [...kept, ...gone]) localStorage.setItem(k, "{}");
+    // Sessions another tab created after this page loaded, so possibly after the list: each saved a key since.
+    const newer = [
+      key("acp-state", "sweep:newer"),
+      key("acp-pending", "sweep:newer"),
+      key("acp-scroll", "sweep:scrolled"),
+    ];
+    localStorage.setItem(newer[0], "{}");
+    localStorage.setItem(newer[1], JSON.stringify({ savedAt: Date.now() }));
+    saveScrollState("sweep:scrolled", { stuck: true, top: 0 });
+    (await reload()).sweepOrphanAcpState(new Set(["sweep:kept"]));
+    expect([...kept, ...newer].filter((k) => localStorage.getItem(k) === null)).toEqual([]);
+    expect(gone.filter((k) => localStorage.getItem(k) !== null)).toEqual([]);
   });
 
   it("doesn't write a row past the cap again on later saves", () => {

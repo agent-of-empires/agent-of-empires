@@ -9,7 +9,7 @@ vi.mock("../../components/diff/comments/storage", () => ({ sweepOrphanComments: 
 vi.mock("../../lib/paneLayout", () => ({ sweepOrphanPaneLayouts: vi.fn() }));
 vi.mock("../../lib/diffScope", () => ({ sweepOrphanDiffScopes: vi.fn() }));
 vi.mock("../../lib/terminalComposeDrafts", () => ({ sweepOrphanComposeDrafts: vi.fn() }));
-vi.mock("../acpSession/stateCache", () => ({ sweepOrphanLabelledRows: vi.fn() }));
+vi.mock("../acpSession/stateCache", () => ({ sweepOrphanAcpState: vi.fn() }));
 
 import { fetchAllSessions, type SessionsEnvelope } from "../../lib/api";
 import { sweepOrphanDrafts } from "../../lib/acpDrafts";
@@ -17,7 +17,7 @@ import { sweepOrphanComments } from "../../components/diff/comments/storage";
 import { sweepOrphanPaneLayouts } from "../../lib/paneLayout";
 import { sweepOrphanDiffScopes } from "../../lib/diffScope";
 import { sweepOrphanComposeDrafts } from "../../lib/terminalComposeDrafts";
-import { sweepOrphanLabelledRows } from "../acpSession/stateCache";
+import { sweepOrphanAcpState } from "../acpSession/stateCache";
 import type { SessionResponse } from "../../lib/types";
 import { useOrphanSweep } from "../useOrphanSweep";
 
@@ -33,14 +33,14 @@ beforeEach(() => vi.clearAllMocks());
 
 describe("useOrphanSweep", () => {
   it("sweeps with the live ids alone when the trash is empty", () => {
-    renderHook(() => useOrphanSweep(rows("a", "b"), true, false, 0));
+    renderHook(() => useOrphanSweep(rows("a", "b"), true, false, false, 0));
     expect(swept()).toEqual(["a", "b"]);
     for (const sweep of [
       sweepOrphanComments,
       sweepOrphanPaneLayouts,
       sweepOrphanDiffScopes,
       sweepOrphanComposeDrafts,
-      sweepOrphanLabelledRows,
+      sweepOrphanAcpState,
     ]) {
       expect(sweep).toHaveBeenCalledWith(new Set(["a", "b"]));
     }
@@ -48,27 +48,31 @@ describe("useOrphanSweep", () => {
   });
 
   it("waits for the first list", () => {
-    renderHook(() => useOrphanSweep([], false, false, 0));
+    renderHook(() => useOrphanSweep([], false, false, false, 0));
     expect(sweepOrphanDrafts).not.toHaveBeenCalled();
   });
 
-  it("does not sweep after a failed first read, then sweeps once with the first good list", () => {
-    // A failed read settles as loaded with no sessions and must not wipe state.
-    const { rerender } = renderHook(({ error, sessions }) => useOrphanSweep(sessions, true, error, 0), {
-      initialProps: { error: true, sessions: [] as SessionResponse[] },
-    });
+  // A failed read settles as loaded with no sessions, and an incomplete one omits some: neither may wipe state.
+  it.each([
+    { read: "failed", error: true, incomplete: false, sessions: [] as SessionResponse[] },
+    { read: "incomplete", error: false, incomplete: true, sessions: rows("a") },
+  ])("does not sweep while the first read is $read, then sweeps once with the first good list", (first) => {
+    const { rerender } = renderHook(
+      ({ error, incomplete, sessions }) => useOrphanSweep(sessions, true, error, incomplete, 0),
+      { initialProps: first },
+    );
     for (const sweep of [
       sweepOrphanDrafts,
       sweepOrphanComments,
       sweepOrphanPaneLayouts,
       sweepOrphanDiffScopes,
       sweepOrphanComposeDrafts,
-      sweepOrphanLabelledRows,
+      sweepOrphanAcpState,
     ]) {
       expect(sweep).not.toHaveBeenCalled();
     }
 
-    rerender({ error: false, sessions: rows("a", "b") });
+    rerender({ ...first, error: false, incomplete: false, sessions: rows("a", "b") });
     expect(sweepOrphanDrafts).toHaveBeenCalledTimes(1);
     expect(swept()).toEqual(["a", "b"]);
     for (const sweep of [
@@ -76,7 +80,7 @@ describe("useOrphanSweep", () => {
       sweepOrphanPaneLayouts,
       sweepOrphanDiffScopes,
       sweepOrphanComposeDrafts,
-      sweepOrphanLabelledRows,
+      sweepOrphanAcpState,
     ]) {
       expect(sweep).toHaveBeenCalledTimes(1);
     }
@@ -85,7 +89,7 @@ describe("useOrphanSweep", () => {
   it("takes the whole inventory from one snapshot, plus sessions created while it was in flight", async () => {
     let resolve: (value: SessionsEnvelope | null) => void = () => {};
     vi.mocked(fetchAllSessions).mockReturnValue(new Promise((r) => (resolve = r)));
-    const { rerender } = renderHook(({ sessions }) => useOrphanSweep(sessions, true, false, 1), {
+    const { rerender } = renderHook(({ sessions }) => useOrphanSweep(sessions, true, false, false, 1), {
       initialProps: { sessions: rows("a") },
     });
     expect(sweepOrphanDrafts).not.toHaveBeenCalled();
@@ -101,13 +105,41 @@ describe("useOrphanSweep", () => {
     expect(sweepOrphanPaneLayouts).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
     expect(sweepOrphanDiffScopes).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
     expect(sweepOrphanComposeDrafts).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
-    expect(sweepOrphanLabelledRows).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
+    expect(sweepOrphanAcpState).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
     expect(fetchAllSessions).toHaveBeenCalledTimes(1);
   });
 
-  it("skips the sweep when the inventory cannot be read, and sweeps only once", async () => {
-    vi.mocked(fetchAllSessions).mockResolvedValue(null);
-    const { rerender } = renderHook(({ sessions }) => useOrphanSweep(sessions, true, false, 1), {
+  it.each([
+    ["fails", { error: true, incomplete: false }],
+    ["is incomplete", { error: false, incomplete: true }],
+  ])("skips the sweep when the newest list %s by the time the inventory arrives", async (_, newest) => {
+    const inventory = Promise.withResolvers<SessionsEnvelope | null>();
+    vi.mocked(fetchAllSessions).mockReturnValue(inventory.promise);
+    const { rerender } = renderHook(({ error, incomplete }) => useOrphanSweep(rows("a"), true, error, incomplete, 1), {
+      initialProps: { error: false, incomplete: false },
+    });
+    expect(fetchAllSessions).toHaveBeenCalledTimes(1);
+    // A session created after the inventory was read is in neither list.
+    rerender(newest);
+    await act(async () => inventory.resolve(snapshot("a", "t")));
+    for (const sweep of [
+      sweepOrphanDrafts,
+      sweepOrphanComments,
+      sweepOrphanPaneLayouts,
+      sweepOrphanDiffScopes,
+      sweepOrphanComposeDrafts,
+      sweepOrphanAcpState,
+    ]) {
+      expect(sweep).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    ["cannot be read", null],
+    ["is incomplete", { ...snapshot("a"), incomplete: true }],
+  ])("skips the sweep when the inventory %s, and sweeps only once", async (_, inventory) => {
+    vi.mocked(fetchAllSessions).mockResolvedValue(inventory);
+    const { rerender } = renderHook(({ sessions }) => useOrphanSweep(sessions, true, false, false, 1), {
       initialProps: { sessions: rows("a") },
     });
     await act(async () => {});
@@ -119,7 +151,7 @@ describe("useOrphanSweep", () => {
       sweepOrphanPaneLayouts,
       sweepOrphanDiffScopes,
       sweepOrphanComposeDrafts,
-      sweepOrphanLabelledRows,
+      sweepOrphanAcpState,
     ]) {
       expect(sweep).not.toHaveBeenCalled();
     }

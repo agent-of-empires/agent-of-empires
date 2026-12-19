@@ -3116,6 +3116,17 @@ fn parse_psi_some_avg10(psi: &str) -> Option<f32> {
     None
 }
 
+/// Names the PID namespace, and refuses a `/proc` that describes another one.
+pub(super) fn pid_namespace() -> anyhow::Result<String> {
+    let listed = fs::read_link("/proc/self")?;
+    anyhow::ensure!(
+        listed.to_str() == Some(std::process::id().to_string().as_str()),
+        "/proc belongs to another PID namespace"
+    );
+    let namespace = fs::read_link("/proc/self/ns/pid")?;
+    Ok(namespace.to_string_lossy().into_owned())
+}
+
 /// Per-boot identity from `/proc/sys/kernel/random/boot_id`: constant for the
 /// boot's lifetime and immune to clock changes (the property the ledger needs).
 pub(super) fn boot_id() -> Option<String> {
