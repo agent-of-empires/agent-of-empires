@@ -4449,6 +4449,111 @@ sandbox = "unsupported"
     }
 
     #[test]
+    fn declared_preassigned_capture_mints_and_resumes_unless_reported_absent() {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.pre"
+name = "Pre"
+version = "1.0.0"
+api_version = 56
+[[agent_integrations]]
+tool = "pre-agent"
+command = "pre-agent"
+[agent_integrations.launch.resume]
+kind = "flag_pair"
+existing = "--resume"
+new_session = "--session-id"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "preassigned"
+sandbox = "unsupported"
+"#,
+        )
+        .unwrap();
+        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
+            crate::plugin::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            },
+        ]));
+        let declared = crate::plugin::agent_integration::declared_agent(
+            registry,
+            "pre-agent",
+            std::iter::empty(),
+        )
+        .unwrap();
+        let binding = ExecutionBinding {
+            agent: "pre-agent".into(),
+            stores: Vec::new(),
+            configuration: Vec::new(),
+            cwd: PathBuf::from("/tmp/x"),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+            exported_default_store: None,
+        };
+        let execution = NativeExecution {
+            agent: NativeAgent::Declared(declared),
+            binding: binding.clone(),
+            routing: Vec::new(),
+            case_insensitive_routing: &[],
+            omp: None,
+            inputs: NativeLaunchInputs {
+                launch_id: "launch".into(),
+                environment: Default::default(),
+                raw_environment: Vec::new(),
+                cwd: PathBuf::from("/tmp/x"),
+                profile: "default".into(),
+                container: None,
+                docker_env: None,
+                pane_env: Vec::new(),
+                identity_extension: None,
+            },
+            program: PathBuf::from("pre-agent"),
+            capture: None,
+            pi_transcript_path: None,
+            namespace_arguments: Vec::new(),
+            target_session_id: None,
+            resolved_target_session_id: None,
+            pi_pinnable: false,
+            opencode_preassign: false,
+            opencode_schema: None,
+            store_override: None,
+        };
+        let mut inst = Instance::new("pre", "/tmp/x");
+        inst.tool = "pre-agent".into();
+        let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);
+        assert!(!resumes);
+        assert!(crate::session::capture::is_valid_session_id(
+            &fresh.expect("a fresh preassigned launch mints an id")
+        ));
+        for (existence, resumes) in [
+            (ConversationExistence::Unknown, true),
+            (ConversationExistence::Present, true),
+            (ConversationExistence::Absent, false),
+        ] {
+            inst.agent_session_id = Some("stored-id".into());
+            inst.agent_session_binding = Some(ConversationBinding {
+                session_id: "stored-id".into(),
+                execution: Some(binding.clone()),
+                provenance: ConversationProvenance::Observed,
+                existence,
+                ..Default::default()
+            });
+            assert_eq!(
+                inst.acquire_session_id_with(Some(&execution), &|_| None),
+                (Some("stored-id".into()), resumes),
+                "{existence:?}"
+            );
+        }
+    }
+
+    #[test]
     fn declared_binding_answers_to_its_own_declaration() {
         let binding = |agent: &str, stores: &[&str]| ExecutionBinding {
             agent: agent.into(),

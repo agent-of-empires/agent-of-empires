@@ -250,6 +250,11 @@ impl Instance {
                 );
                 return (Some(stored), false);
             }
+            if self.reported_absent(&stored, execution) {
+                tracing::info!(target: "session.store", sid = %stored, tool = %self.tool,
+                    "worker reported the stored conversation absent; launching it as new");
+                return (Some(stored), false);
+            }
             return (Some(stored), true);
         }
 
@@ -290,8 +295,52 @@ impl Instance {
             crate::agents::SessionCaptureBackend::Claude => Some(generate_session_uuid()),
             crate::agents::SessionCaptureBackend::OpenCode
             | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
+            _ if self.has_preassigned_context(execution) => Some(generate_session_uuid()),
             _ => None,
         }
+    }
+
+    /// Whether the capture context this launch runs in is a declared `preassigned` one.
+    pub(super) fn has_preassigned_context(
+        &self,
+        execution: Option<&super::execution::NativeExecution>,
+    ) -> bool {
+        let context = match execution {
+            Some(execution) => execution.agent.capture_spec().map(|capture| {
+                if execution.inputs.container.is_some() {
+                    capture.sandbox
+                } else {
+                    capture.host
+                }
+            }),
+            None => self.resolved_session_support().map(|(_, context)| context),
+        };
+        context == Some(crate::agents::SessionCaptureContext::Preassigned)
+    }
+
+    /// A worker reported the stored conversation missing from this execution's store.
+    /// Like the Claude probe, a container's store counts only when it is a host directory.
+    fn reported_absent(
+        &self,
+        stored: &str,
+        execution: Option<&super::execution::NativeExecution>,
+    ) -> bool {
+        self.has_preassigned_context(execution)
+            && execution.map_or_else(
+                || !self.is_sandboxed(),
+                |execution| {
+                    execution.inputs.container.is_none() || execution.binding.filesystem == "host"
+                },
+            )
+            && self.agent_session_binding.as_ref().is_some_and(|binding| {
+                binding.session_id == stored
+                    && binding.existence == crate::session::ConversationExistence::Absent
+                    && execution.is_none_or(|execution| {
+                        binding.execution.as_ref().is_some_and(|bound| {
+                            Self::execution_identity_matches(bound, &execution.binding)
+                        })
+                    })
+            })
     }
 
     /// Preassignment requires a directly mirrorable host OpenCode launch.
