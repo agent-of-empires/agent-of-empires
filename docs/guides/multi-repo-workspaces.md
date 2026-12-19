@@ -85,7 +85,7 @@ AoE creates new branches only after the checkouts are ready. If a later step fai
 
 On filesystems without exclusive rename, AoE places both checkouts inside a uniquely named private workspace. Moving an existing primary checkout preserves its files without duplicating them. The original checkout and workspace must be on the same filesystem. If exclusive rename is unavailable and the filesystem cannot provide an owner-only directory, AoE refuses before stopping the agent. This can affect some WSL2 and CIFS configurations.
 
-If the session record cannot be updated after a portable move, AoE keeps the checkout at its recovery path instead of risking an overwrite at its old path. An unconfirmed result does not mean the operation can be safely retried. Inspect the session and check the Daemon log for the recovery path. Do not remove the primary recovery checkout if it contains work you need.
+If the store confirms that a portable attachment did not commit, AoE attempts to restore the checkout without replacing anything at the original path. If that rollback cannot be verified, the local CLI and the Daemon log give the recovery paths. An unconfirmed store outcome is not rolled back. Inspect the session and the Daemon log before retrying an unconfirmed attach. Do not remove a recovery checkout that contains work you need.
 
 To discard an unused checkout left by a failed attachment, inspect the reported path, unlock it if AoE locked it (`git -C <main-repo> worktree unlock <checkout>`), then remove it with `git -C <main-repo> worktree remove <checkout>` without force. If the branch was already published, inspect it before opting to reuse it.
 

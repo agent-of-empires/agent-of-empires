@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::session::attach_project::{
-    AttachMetadataUnconfirmed, AttachOutcome, AttachRefusedWithRetainedPaths, AttachReplanRefused,
-    AttachRollbackIncomplete, AttachRolledBack, ExistingBranch,
+    AttachMetadataUnconfirmed, AttachOutcome, AttachPrimaryRecoveryRequired,
+    AttachRefusedWithRetainedPaths, AttachReplanRefused, AttachRollbackIncomplete,
+    AttachRolledBack, ExistingBranch,
 };
 
 use super::AppState;
@@ -200,6 +201,9 @@ pub(crate) async fn attach_project(
         Err(error) => {
             if error.is::<AttachMetadataUnconfirmed>() {
                 return Err(unconfirmed(id, &error));
+            }
+            if strict && error.is::<AttachPrimaryRecoveryRequired>() {
+                return Err(AttachError::Rejected(error));
             }
             // Only restore a rejected/precommit conversion. A durable write
             // whose canonical adoption failed must not be 'undone' on disk.

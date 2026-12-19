@@ -1197,10 +1197,25 @@ pub async fn attach_session_project(
                     api_error(StatusCode::CONFLICT, "turn_in_flight", error.to_string())
                 }
                 AttachError::Rejected(cause)
+                    if cause.is::<crate::session::attach_project::AttachRollbackIncomplete>() =>
+                {
+                    if strict {
+                        if let Some(recovery) = cause.downcast_ref::<
+                            crate::session::attach_project::AttachPrimaryRecoveryRequired,
+                        >() {
+                            return attach_project_diagnostic(
+                                &id,
+                                ApiErrorCode::AttachProjectRefused,
+                                local,
+                                format!("{recovery}\n{cause:#}"),
+                            );
+                        }
+                    }
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
+                AttachError::Rejected(cause)
                     if cause.is::<crate::session::NativeStoreUnavailable>()
-                        || cause.is::<crate::session::SessionCommitApplied>()
-                        || cause
-                            .is::<crate::session::attach_project::AttachRollbackIncomplete>() =>
+                        || cause.is::<crate::session::SessionCommitApplied>() =>
                 {
                     StatusCode::SERVICE_UNAVAILABLE.into_response()
                 }
