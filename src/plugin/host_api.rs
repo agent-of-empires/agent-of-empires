@@ -637,8 +637,8 @@ fn session_meta_set(
 /// another row owns, honours capture excludes and the launch pin.
 ///
 /// The id is stored unscoped, since the report names no execution. A
-/// `conversation` report also names its `launch_id`, so a late one for an
-/// earlier launch is refused. See `docs/plugin-api.md` for the worker contract.
+/// `conversation` report also names its `launch_id`, so the `conversation` part
+/// of a late one for an earlier launch is refused. See `docs/plugin-api.md` for the worker contract.
 fn session_capture_set(
     state: &HostApiState,
     ctx: &PluginRpcContext,
@@ -758,7 +758,8 @@ fn record_existence(
             return Ok(false);
         };
         let bound = binding.execution.as_ref();
-        if launch != active.as_ref().map(|active| active.launch_id.as_str())
+        if launch.is_none()
+            || launch != active.as_ref().map(|active| active.launch_id.as_str())
             || bound != active.as_ref().map(|active| &active.binding)
             || (existence == crate::session::ConversationExistence::Absent
                 && bound.is_none_or(|bound| bound.filesystem != "host"))
@@ -2547,6 +2548,25 @@ method = "{tool}.session_id"
         let refused = json!({ "applied": true, "conversation_applied": false });
         assert_eq!(stale(json!("earlier-launch")), refused);
         assert_eq!(stale(Value::Null), refused, "a report without a launch id");
+        let idle = seed_row(tmp.path(), "capture-helper", &|inst| {
+            inst.agent_session_id = Some("sid-d".into());
+            inst.agent_session_binding = Some(crate::session::ConversationBinding {
+                session_id: "sid-d".into(),
+                provenance: crate::session::ConversationProvenance::Preallocated,
+                ..Default::default()
+            });
+        });
+        let no_launch = dispatch(
+            &state,
+            &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
+            "session.capture.set",
+            &json!({ "session_id": idle, "agent_session_id": "sid-d", "conversation": "present" }),
+        );
+        assert_eq!(no_launch.unwrap(), refused, "no active launch to scope it");
+        assert_eq!(
+            row(&idle).agent_session_binding.unwrap().provenance,
+            crate::session::ConversationProvenance::Preallocated
+        );
         assert_eq!(
             row(&matching).agent_session_binding.unwrap().existence,
             crate::session::ConversationExistence::Absent
