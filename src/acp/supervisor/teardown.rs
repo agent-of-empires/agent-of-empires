@@ -19,7 +19,8 @@ use crate::acp::state::{BackgroundAgentStatus, Event};
 use crate::process::worker_registry;
 
 /// A worker as seen before the probes that decide to stop it: the stop is void once its epoch
-/// ended, it admitted a prompt, or, with `latest_seq`, its session published anything.
+/// ended, it admitted a prompt, or, with `latest_seq`, its session published anything or its
+/// drain took an event.
 #[derive(Clone, Copy)]
 pub(crate) struct Observed<'a> {
     pub(crate) lease: &'a Lease,
@@ -61,6 +62,9 @@ pub(crate) struct RetirementResources {
     pub(super) detaching: std::sync::atomic::AtomicBool,
     pub(super) detach: tokio_util::sync::CancellationToken,
     pub(super) drain_event: tokio::sync::Mutex<()>,
+    /// Set from before the drain takes an event until it waits for the next: what it took may
+    /// have no seq yet.
+    pub(super) drain_busy: std::sync::atomic::AtomicBool,
     pub(crate) assigned_seq: std::sync::atomic::AtomicU64,
     clients: std::sync::Mutex<[Option<Arc<RetiringClient>>; 2]>,
     drain: std::sync::Mutex<Option<RetiringDrain>>,
@@ -74,6 +78,7 @@ impl Default for RetirementResources {
             detaching: std::sync::atomic::AtomicBool::new(false),
             detach: tokio_util::sync::CancellationToken::new(),
             drain_event: tokio::sync::Mutex::new(()),
+            drain_busy: std::sync::atomic::AtomicBool::new(false),
             assigned_seq: std::sync::atomic::AtomicU64::new(0),
             clients: std::sync::Mutex::new([None, None]),
             drain: std::sync::Mutex::new(None),
@@ -1026,13 +1031,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         let mut workers = self.workers.lock().await;
         let decision = {
             let mut lifecycle = lock_recover(&self.lifecycle);
-            // Worker events take their seq under this lock, so none lands past the check.
+            // Worker events take their seq under this lock, so one the drain took either moved
+            // the counter or still keeps it busy.
             if observed.is_some_and(|observed| {
                 lifecycle.running(session_id).is_none_or(|(lease, _)| {
                     &lease != observed.lease || lease.admissions() != observed.admissions
-                }) || observed
-                    .latest_seq
-                    .is_some_and(|seq| self.latest_seq(session_id) != seq)
+                }) || observed.latest_seq.is_some_and(|seq| {
+                    self.latest_seq(session_id) != seq
+                        || observed
+                            .lease
+                            .retirement()
+                            .drain_busy
+                            .load(std::sync::atomic::Ordering::Acquire)
+                })
             }) {
                 return Err(SupervisorError::Superseded(session_id.into()));
             }
