@@ -1311,6 +1311,9 @@ impl Instance {
             {
                 self.agent_session_binding = None;
             }
+            if let Some(binding) = self.agent_session_binding.as_mut() {
+                binding.existence = crate::session::ConversationExistence::Unknown;
+            }
         }
     }
 

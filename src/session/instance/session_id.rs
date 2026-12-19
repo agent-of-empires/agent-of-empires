@@ -300,7 +300,7 @@ impl Instance {
         }
     }
 
-    /// Whether the capture context this launch runs in is a declared `preassigned` one.
+    /// Whether the capture context this launch runs in is a `preassigned` one.
     pub(super) fn has_preassigned_context(
         &self,
         execution: Option<&super::execution::NativeExecution>,
@@ -325,20 +325,16 @@ impl Instance {
         stored: &str,
         execution: Option<&super::execution::NativeExecution>,
     ) -> bool {
-        self.has_preassigned_context(execution)
-            && execution.map_or_else(
-                || !self.is_sandboxed(),
-                |execution| {
-                    execution.inputs.container.is_none() || execution.binding.filesystem == "host"
-                },
-            )
+        let Some(execution) = execution else {
+            return false;
+        };
+        self.has_preassigned_context(Some(execution))
+            && (execution.inputs.container.is_none() || execution.binding.filesystem == "host")
             && self.agent_session_binding.as_ref().is_some_and(|binding| {
                 binding.session_id == stored
                     && binding.existence == crate::session::ConversationExistence::Absent
-                    && execution.is_none_or(|execution| {
-                        binding.execution.as_ref().is_some_and(|bound| {
-                            Self::execution_identity_matches(bound, &execution.binding)
-                        })
+                    && binding.execution.as_ref().is_some_and(|bound| {
+                        Self::execution_identity_matches(bound, &execution.binding)
                     })
             })
     }
