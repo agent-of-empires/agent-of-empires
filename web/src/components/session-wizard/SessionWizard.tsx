@@ -244,7 +244,7 @@ const AGENTS_UNAVAILABLE_ERROR = "Couldn't load the agent list, so Yolo mode can
 const profileMissingError = (profile: string) =>
   `The profile "${profile}" no longer exists. Choose another profile to launch.`;
 
-/** One Launch, with the Profile served when its request was built, which only a request that names none depends on. */
+/** One Launch. A form on Server default also keeps the Profile served when its request was built. */
 interface LaunchAttempt {
   servedProfile: string | undefined;
 }
@@ -619,6 +619,8 @@ export function SessionWizard({
   const servedCheckRef = useLatestRef(servedProfileCheck);
   // The attempt the form waits on; one that is cancelled, or replaced by a later Launch, is no longer it.
   const attemptRef = useRef<LaunchAttempt | null>(null);
+  // The Profile of the launch the failure box is about.
+  const [failedOn, setFailedOn] = useState<string>();
   const startAttempt = (servedProfile: string | undefined) => (attemptRef.current = { servedProfile });
   // Shown until the next Launch; the new Profile's values would clear a form error as they load.
   const [launchDropped, setLaunchDropped] = useState(false);
@@ -1062,7 +1064,7 @@ export function SessionWizard({
   if (servedProfile && confirmingFor !== servedProfile) {
     setConfirmingFor(servedProfile);
     const confirming = globConfirm ?? extensionOffer ?? hooksTrust;
-    if (confirming && !confirming.body.profile) {
+    if (confirming?.attempt.servedProfile) {
       closeConfirmations();
       setLaunchDropped(true);
     }
@@ -1078,12 +1080,12 @@ export function SessionWizard({
     return true;
   };
 
-  /** Whether a launch must stop before its first send: it is cancelled, or it names no Profile and the Daemon may
-   *  serve another than it was built for, which is dropped here. Checked after each wait, before the form changes; a
-   *  retry of a sent request keeps going. `answered` is the Profile the Daemon itself just named. */
-  const dropStaleRequest = (body: CreateSessionRequest, attempt: LaunchAttempt, answered?: string): boolean => {
+  /** Whether a launch must stop before its first send: it is cancelled, or it is on Server default and the
+   *  Daemon may serve another Profile than it was built for, which is dropped here. Checked after each wait, before
+   *  the form changes; a retry of a sent request keeps going. `answered` is the Profile the Daemon itself just named. */
+  const dropStaleRequest = (attempt: LaunchAttempt, answered?: string): boolean => {
     if (isCancelled(attempt)) return true;
-    if (body.profile) return false;
+    if (!attempt.servedProfile) return false;
     // A change the app hasn't noticed yet, so it must ask, or the next Launch would stop here too.
     const unnoticed = !!answered && answered !== servedRef.current;
     if (!unnoticed && !servedCheckRef.current && servedRef.current === attempt.servedProfile) return false;
@@ -1114,7 +1116,7 @@ export function SessionWizard({
     if (!review.review.hooks_need_trust && !review.review.mcp_need_trust) {
       return { ...body, trust_hooks: undefined, trust_review: undefined };
     }
-    if (dropStaleRequest(body, attempt)) return null;
+    if (dropStaleRequest(attempt)) return null;
     setHooksTrust({
       info: {
         onCreate: review.review.merged_hooks.on_create ?? [],
@@ -1142,7 +1144,7 @@ export function SessionWizard({
     resume?: PendingCreate,
     sent?: WizardData,
   ) => {
-    if (!resume && dropStaleRequest(body, attempt)) return;
+    if (!resume && dropStaleRequest(attempt)) return;
     // The last snapshot outlives the request: a failed hook's output tail comes from it.
     setProgress(null);
     lastProgressRef.current = null;
@@ -1187,7 +1189,7 @@ export function SessionWizard({
       };
       if (expired()) return giveUp();
       const daemon = resume || !key ? null : await fetchCreateOrigin();
-      if (!resume && dropStaleRequest(body, attempt, daemon?.profile)) return settle();
+      if (!resume && dropStaleRequest(attempt, daemon?.profile)) return settle();
       const pending: PendingCreate | null = key
         ? {
             body: { ...body, idempotency_key: key },
@@ -1250,7 +1252,7 @@ export function SessionWizard({
         if (failure && onReopenFailure && sent) {
           const restored = {
             // Named, so the values launched on one Profile don't go to another served since.
-            data: { ...sent, profile: sent.profile || attempt.servedProfile || "" },
+            data: { ...sent, profile: body.profile ?? "" },
             failure,
             progress: lastProgressRef.current,
             suggestion: body.suggestion,
@@ -1285,6 +1287,7 @@ export function SessionWizard({
         body = reviewed;
         continue;
       } else if (result.failure) {
+        setFailedOn(body.profile);
         dispatch({ type: "SUBMIT_FAILED", failure: result.failure });
       } else {
         dispatch({ type: "SUBMIT_ERROR", error: result.error || "Unknown error" });
@@ -1301,7 +1304,7 @@ export function SessionWizard({
   const resumedRef = useRef<{ body: CreateSessionRequest; tool: string; servedProfile?: string } | null>(null);
   // The Daemon refuses a resumed create from another run, so its answer is about the Profile served now.
   const resumeCreate = (pending: PendingCreate) =>
-    runCreate(pending.body, pending.tool, startAttempt(servedRef.current), pending);
+    runCreate(pending.body, pending.tool, startAttempt(pending.body.profile ? undefined : servedRef.current), pending);
   const handleSubmit = async (
     overrides: Partial<WizardData> = {},
     runtimeUp = false,
@@ -1315,7 +1318,7 @@ export function SessionWizard({
       return;
     }
     sentSkipOnCreateRef.current = skipOnCreate;
-    const attempt = startAttempt(servedProfile);
+    const attempt = startAttempt(state.data.profile ? undefined : servedProfile);
     const chosen = { ...state.data, ...overrides };
     const agent = agents.find((a) => a.name === chosen.tool);
     // The bundled agent has no terminal UI, so it launches Structured whatever the stored choice.
@@ -1347,6 +1350,8 @@ export function SessionWizard({
         pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage),
         issueText,
       }),
+      // Always named: the Daemon that takes the request may serve another Profile than the form shows.
+      profile: d.profile || servedProfile,
       suggestion: prefill?.suggestion ?? restore?.suggestion,
       idempotency_key: newRandomId(),
     };
@@ -1354,8 +1359,8 @@ export function SessionWizard({
     sentDataRef.current = { ...state.data, ...overrides };
     // A failed preview counts as nothing to confirm, so it never blocks creation.
     if (d.sandboxEnabled && !d.scratch && d.path) {
-      const preview = await fetchVolumeIgnoresPreview(d.path, d.profile || undefined);
-      if (dropStaleRequest(body, attempt)) return;
+      const preview = await fetchVolumeIgnoresPreview(d.path, body.profile);
+      if (dropStaleRequest(attempt)) return;
       if (preview && !preview.acknowledged && preview.globs.length > 0) {
         setGlobConfirm({ globs: preview.globs, body, attempt, sent: d });
         return;
@@ -1379,7 +1384,7 @@ export function SessionWizard({
       path: body.path,
       sandbox: !!body.sandbox,
     });
-    if (dropStaleRequest(body, attempt)) return false;
+    if (dropStaleRequest(attempt)) return false;
     if (answer.ok && answer.offer) {
       setExtensionOfferNotice(null);
       setExtensionOffer({ offer: answer.offer, body, attempt, sent });
@@ -1456,7 +1461,7 @@ export function SessionWizard({
     const pending = globConfirm;
     if (!pending) return;
     if (dontShowAgain) await markVolumeIgnoresGlobsAcknowledged();
-    if (dropStaleRequest(pending.body, pending.attempt)) return;
+    if (dropStaleRequest(pending.attempt)) return;
     setGlobConfirm(null);
     if (await promptExtensionOffer(pending.body, pending.attempt, pending.sent)) {
       await runCreate(pending.body, pending.body.tool, pending.attempt, undefined, pending.sent);
@@ -1467,7 +1472,7 @@ export function SessionWizard({
   const handleExtensionOfferDecision = async (install: boolean): Promise<boolean | void> => {
     const pending = extensionOffer;
     if (!pending || extensionDecisionPendingRef.current === pending.attempt) return false;
-    if (dropStaleRequest(pending.body, pending.attempt)) return false;
+    if (dropStaleRequest(pending.attempt)) return false;
     extensionDecisionPendingRef.current = pending.attempt;
     try {
       setExtensionOfferNotice(null);
@@ -1522,6 +1527,16 @@ export function SessionWizard({
   };
 
   const handleFailureAction = async (action: FailureAction) => {
+    // Allow and launch on an adopted create resends that create, on its own Profile.
+    const relaunches =
+      action !== "change_image" && action !== "choose_project" && !(action === "allow_hooks" && resumedRef.current);
+    const moved = !state.data.profile && failedOn && servedProfile && failedOn !== servedProfile;
+    if (
+      relaunches &&
+      moved &&
+      !window.confirm(`This launch failed on profile "${failedOn}". Launch on "${servedProfile}" instead?`)
+    )
+      return;
     switch (action) {
       case "retry_runtime": {
         // The wizard's runtime check is from when it opened; ask again before resending.

@@ -121,6 +121,7 @@ it("a Daemon change during the first /api/about read asks again, and the old ans
   const before = held.splice(0);
   await act(async () => noteDaemonChanged());
   await answer(before, "Alpha");
+  expect(screen.queryAllByRole("button", { name: /^New session/i })).toHaveLength(0);
   await answer(held, "Beta");
   fireEvent.click((await screen.findAllByRole("button", { name: /^New session/i }))[0]!);
   expect(await screen.findByText("Server default (Beta)")).toBeTruthy();

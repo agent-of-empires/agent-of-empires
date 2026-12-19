@@ -817,7 +817,7 @@ describe("SessionWizard served-profile authority", () => {
     }
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
-    expect(payload().profile).toBeUndefined();
+    expect(payload().profile).toBe("Alpha");
     expect(payload().yolo_mode).toBe(false);
     expect(vi.mocked(fetchSettings).mock.calls.some(([profile]) => profile === "Main")).toBe(false);
     expect(vi.mocked(fetchProjects).mock.calls.some(([context]) => context.profile === "Main")).toBe(false);
@@ -888,7 +888,7 @@ describe("SessionWizard served-profile authority", () => {
     await waitFor(() => expect(screen.getByText("Profile").closest("button")!.textContent).toContain(shown));
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
-    expect(payload().profile).toBe(chosen || undefined);
+    expect(payload().profile).toBe(chosen || "Beta");
     expect(payload().yolo_mode).toBe(!chosen);
   });
 
@@ -1012,7 +1012,7 @@ describe("SessionWizard served-profile authority", () => {
     await act(async () => late.resolve(settings("Alpha") as never));
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
-    expect(payload()).toMatchObject({ profile: undefined, yolo_mode: true });
+    expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: true });
   });
 
   describe("a Server default pick", () => {
@@ -1092,7 +1092,7 @@ describe("SessionWizard served-profile authority", () => {
       await chooseProfile("");
       await launch();
       await waitFor(() => expect(createSession).toHaveBeenCalled());
-      expect(payload()).toMatchObject({ profile: undefined, yolo_mode: false, tool: "claude" });
+      expect(payload()).toMatchObject({ profile: "Alpha", yolo_mode: false, tool: "claude" });
     });
   });
 
@@ -1191,7 +1191,7 @@ describe("SessionWizard served-profile authority", () => {
         "pick without its Project lookup changes nothing",
         {},
         async (f) => ((f.reads.noProjects = true), f.pick("Beta")),
-        { profile: undefined, yolo_mode: false },
+        { profile: "Alpha", yolo_mode: false },
       ],
       [
         "pick superseded by another pick",
@@ -1204,7 +1204,7 @@ describe("SessionWizard served-profile authority", () => {
         "pick superseded by Server default while no Profile is served",
         {},
         async (f) => (await f.serve(), await f.pick("Beta"), await f.pick(""), await f.serve("Alpha"), f.settle()),
-        { profile: undefined, yolo_mode: false },
+        { profile: "Alpha", yolo_mode: false },
         { late: "Beta" },
       ],
       [
@@ -1256,19 +1256,19 @@ describe("SessionWizard served-profile authority", () => {
         "Server default with none served keeps an edit made meanwhile",
         {},
         async (f) => (await f.pick("Main"), await f.serve(), await f.pick(""), f.toggle(YOLO), f.serve("Alpha")),
-        { profile: undefined, yolo_mode: true },
+        { profile: "Alpha", yolo_mode: true },
       ],
       [
         "Server default with none served resets a reopened form",
         { prefill: undefined, restore },
         async (f) => (await f.pick("Beta"), await f.serve(), await f.pick(""), f.serve("Alpha")),
-        { profile: undefined, yolo_mode: false },
+        { profile: "Alpha", yolo_mode: false },
       ],
       [
         "failed Server default on a reopened form, then another Profile served",
         { prefill: undefined, restore },
         async (f) => (await f.pick("Beta"), f.reads.failing.add("Alpha"), await f.pick(""), f.serve("Main")),
-        { profile: undefined, yolo_mode: false },
+        { profile: "Main", yolo_mode: false },
       ],
       // The served Profile changes
       [
@@ -1644,6 +1644,37 @@ describe("SessionWizard served-profile authority", () => {
       await screen.findByText(stale);
       expect(createSession).not.toHaveBeenCalled();
       expect(onRetryServedProfile).toHaveBeenCalledOnce();
+    });
+
+    // The Daemon can change after the lookup answered, or the lookup can fail; the name decides where it goes.
+    it.each<[string, () => void]>([
+      ["the lookup answers", () => {}],
+      ["the lookup fails", () => void vi.mocked(fetchCreateOrigin).mockResolvedValueOnce({ bootId: null })],
+    ])("names its Profile when %s", async (_, pause) => {
+      await launched(pause);
+      await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+      expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: true });
+      for (const read of [fetchVolumeIgnoresPreview, fetchAgentExtensionOffer])
+        expect(JSON.stringify(vi.mocked(read).mock.calls[0])).toContain("Beta");
+    });
+
+    it("asks before a failed one is launched again on another Profile", async () => {
+      const refused = { code: "create_failed", stage: "preparing", message: "boom", reference: null };
+      const answer = Promise.withResolvers<unknown>();
+      const serve = await launched(() => void createSession.mockReturnValueOnce(answer.promise));
+      await serve("Alpha");
+      // The refusal arrives once the form already shows the other Profile.
+      await act(async () => answer.resolve({ ok: false, error: "boom", failure: refused }));
+      const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
+      onTestFinished(() => confirm.mockRestore());
+      const again = await screen.findByTestId("create-failure-try_again");
+      fireEvent.click(again);
+      await flush();
+      expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/"Beta".*"Alpha"/));
+      expect(createSession).toHaveBeenCalledOnce();
+      fireEvent.click(again);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(2));
+      expect(payload(1)).toMatchObject({ profile: "Alpha", yolo_mode: false });
     });
 
     it.each<[string, (late: Promise<never>) => void, unknown]>([
@@ -2189,7 +2220,7 @@ describe("SessionWizard create failures", () => {
 
   it("a form reopened after another Profile is served sends to the one it was launched on", async () => {
     const { restore } = await backgroundFailure(failure("create_failed", "preparing", "boom"));
-    expect(payload().profile).toBeUndefined();
+    expect(payload().profile).toBe("default");
     render(
       <SessionWizard
         onOpenSettingsTab={onOpenSettingsTab}
