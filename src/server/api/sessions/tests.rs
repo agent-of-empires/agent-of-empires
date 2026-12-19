@@ -9551,6 +9551,10 @@ async fn create_refuses_an_agent_whose_featured_plugin_is_missing() {
         ("", serde_json::json!({ "command": "zzmissing" })),
         ("", serde_json::json!({ "command": "/opt/zzmissing --arg" })),
         ("", serde_json::json!({ "command": "X=1 zzmissing --arg" })),
+        (
+            "",
+            serde_json::json!({ "command": "X='a b' /opt/zzmissing --arg" }),
+        ),
     ] {
         let (status, body) = post_create(
             &state,

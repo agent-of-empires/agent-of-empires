@@ -395,11 +395,11 @@ fn resolve_declared<'a>(
 /// The basename of the executable `command` runs, past any `NAME=value` words.
 pub(crate) fn command_executable(command: &str) -> Option<String> {
     let words = shell_words::split(command).ok()?;
-    let prefix = aoe_plugin_api::agent_integration::launch_prefix(command);
-    let executable = prefix
-        .as_ref()
-        .and_then(|(words, _)| words.last().copied())
-        .or_else(|| words.first().map(String::as_str))?;
+    let executable = words.iter().find(|word| {
+        !word
+            .split_once('=')
+            .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
+    })?;
     Some(
         std::path::Path::new(executable)
             .file_name()?
