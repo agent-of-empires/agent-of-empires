@@ -657,6 +657,9 @@ impl AgentCaptureBackend {
 #[serde(rename_all = "snake_case")]
 pub enum AgentCaptureContext {
     PaneScoped,
+    /// Requires API 56 and `resume = flag_pair`: the host mints the id and puts it
+    /// on the launch line through `new_session`. Only `omp` and `extension_sidecar`
+    /// may declare it.
     Preassigned,
     ManagedExclusiveStore,
     Unsupported,

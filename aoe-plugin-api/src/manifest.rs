@@ -2051,10 +2051,16 @@ fn validate_agent_declaration(
             check(
                 launch.capture.as_ref().is_some_and(|capture| {
                     capture.backend.captures_pane()
-                        && (capture.host == AgentCaptureContext::PaneScoped
-                            || capture.sandbox == AgentCaptureContext::PaneScoped)
+                        && [capture.host, capture.sandbox].iter().any(|context| {
+                            matches!(
+                                context,
+                                AgentCaptureContext::PaneScoped | AgentCaptureContext::Preassigned
+                            )
+                        })
                 }),
-                format!("agent_integrations[{i}].launch.resume requires pane-scoped capture"),
+                format!(
+                    "agent_integrations[{i}].launch.resume requires pane-scoped or preassigned capture"
+                ),
             );
         }
         if let Some(capture) = &launch.capture {
@@ -2064,16 +2070,29 @@ fn validate_agent_declaration(
             );
             check(
                 capture.backend.captures_pane()
-                    && matches!(
-                        capture.host,
-                        AgentCaptureContext::PaneScoped | AgentCaptureContext::Unsupported
-                    )
-                    && matches!(
-                        capture.sandbox,
-                        AgentCaptureContext::PaneScoped | AgentCaptureContext::Unsupported
-                    ),
+                    && [capture.host, capture.sandbox].iter().all(|context| {
+                        matches!(
+                            context,
+                            AgentCaptureContext::PaneScoped
+                                | AgentCaptureContext::Preassigned
+                                | AgentCaptureContext::Unsupported
+                        )
+                    }),
                 format!("agent_integrations[{i}].launch.capture combination is not supported"),
             );
+            if [capture.host, capture.sandbox]
+                .contains(&crate::agent_integration::AgentCaptureContext::Preassigned)
+            {
+                check(
+                    matches!(
+                        &launch.resume,
+                        Some(AgentResumeDeclaration::FlagPair { .. })
+                    ),
+                    format!(
+                        "agent_integrations[{i}].launch.capture = \"preassigned\" requires resume kind = \"flag_pair\""
+                    ),
+                );
+            }
         }
     }
     if integration.detection.is_some() {
@@ -2628,6 +2647,20 @@ impl PluginManifest {
                         }),
                 format!(
                     "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 34"
+                ),
+            );
+            check(
+                self.api_version >= 56
+                    || integration
+                        .launch
+                        .as_ref()
+                        .and_then(|launch| launch.capture.as_ref())
+                        .is_none_or(|capture| {
+                            ![capture.host, capture.sandbox]
+                                .contains(&crate::agent_integration::AgentCaptureContext::Preassigned)
+                        }),
+                format!(
+                    "agent_integrations[{i}].launch.capture = \"preassigned\" requires api_version >= 56"
                 ),
             );
             let pane_rules = integration

@@ -92,14 +92,14 @@ deny = [{ kind = "literal", value = "n" }]
                 "[agent_integrations.launch.capture]\nbackend = \"omp\"\nhost = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n",
                 "",
             ),
-            "resume requires pane-scoped capture",
+            "resume requires pane-scoped or preassigned capture",
         ),
         (
             valid.replace(
                 "host = \"pane_scoped\"\nsandbox = \"pane_scoped\"",
                 "host = \"unsupported\"\nsandbox = \"unsupported\"",
             ),
-            "resume requires pane-scoped capture",
+            "resume requires pane-scoped or preassigned capture",
         ),
         (
             valid.replace("backend = \"omp\"", "backend = \"codex\""),
@@ -123,6 +123,36 @@ deny = [{ kind = "literal", value = "n" }]
             "{expected}: {errors:?}"
         );
     }
+}
+
+#[test]
+fn preassigned_capture_needs_api_56_and_a_flag_pair_resume() {
+    let body = |resume: &str| {
+        format!(
+            r#"
+[[agent_integrations]]
+tool = "example"
+command = "example"
+[agent_integrations.launch.resume]
+{resume}
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "preassigned"
+sandbox = "unsupported"
+"#
+        )
+    };
+    let pair =
+        body("kind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"");
+    parse(56, &pair);
+    let below = invalid(55, &pair);
+    assert!(below
+        .iter()
+        .any(|e| e.contains("requires api_version >= 56")));
+    let flag = invalid(56, &body("kind = \"flag\"\nflag = \"--resume\""));
+    assert!(flag
+        .iter()
+        .any(|e| e.contains("requires resume kind = \"flag_pair\"")));
 }
 
 #[test]
