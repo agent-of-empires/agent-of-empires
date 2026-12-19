@@ -67,22 +67,17 @@ pub fn remove_hidden_env(session_name: &str, key: &str) -> anyhow::Result<()> {
 }
 
 /// Remove `keys` from the environment a running server gives to new panes.
-/// Best-effort: failures are logged, never returned.
-pub(crate) fn unset_global_env(keys: &[&str]) {
+/// Without tmux or a server there is nothing to remove.
+pub(crate) fn unset_global_env(keys: &[&str]) -> anyhow::Result<()> {
     let args = chain_segments(keys, |_, key| strings(["set-environment", "-g", "-u", key]));
-    let output =
-        crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args(args));
-    let failure = match output {
+    match crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args(args)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
         Ok(out) if out.status.success() || crate::tmux::tmux_no_server_running(&out.stderr) => {
-            return
+            Ok(())
         }
-        Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        Err(e) => e.to_string(),
-    };
-    tracing::warn!(target: "tmux.command",
-        "could not remove {} from the tmux server environment: {failure}",
-        keys.join(", ")
-    );
+        Ok(out) => bail!("{}", String::from_utf8_lossy(&out.stderr).trim()),
+    }
 }
 
 /// Join per-entry argv segments with `;` into one tmux invocation.
@@ -341,9 +336,12 @@ mod tests {
         for key in [keys[0], keys[2]] {
             tmux(&["set-environment", "-g", key, "made-up"]);
         }
-        unset_global_env(&keys);
+        unset_global_env(&keys).unwrap();
         let left = tmux(&["show-environment", "-g"]);
         assert!(!left.contains("AOE_TEST_GLOBAL_"), "{left}");
+        assert!(unset_global_env(&["no=name"]).is_err(), "a refusal is told");
+        let _path = crate::session::test_support::EnvGuard::set(&[("PATH", "/nonexistent")]);
+        unset_global_env(&keys).expect("no tmux holds nothing");
     }
 
     #[test]

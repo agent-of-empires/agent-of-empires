@@ -286,7 +286,7 @@ enum LaunchMode {
 }
 
 impl ServeArgs {
-    /// In the process that will host the Daemon, unset [`SECRET_ENV`] so agents
+    /// In the process that will host the Daemon, unset `SECRET_ENV` so agents
     /// do not inherit it, keeping the two values the Daemon itself uses. A
     /// launching parent keeps its environment for the child to inherit.
     ///
@@ -1425,8 +1425,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     let _serve_lock = serve_lock;
 
     let _lifetime = transaction.lifetime()?;
-    // A server that outlived an older Daemon still hands these to new panes.
-    tokio::task::spawn_blocking(|| crate::tmux::env::unset_global_env(&SECRET_ENV)).await?;
+    clear_tmux_secrets().await;
     apply_cityhall_bundle(args.bundle_token.take()).await?;
 
     tracing::info!(
@@ -1497,6 +1496,23 @@ const SECRET_ENV: [&str; 4] = [
     "AOE_DAEMON_TOKEN",
     "AOE_DAEMON_PASSPHRASE",
 ];
+
+/// A tmux server that outlived an older Daemon still hands [`SECRET_ENV`] to new panes.
+async fn clear_tmux_secrets() {
+    let error =
+        match tokio::task::spawn_blocking(|| crate::tmux::env::unset_global_env(&SECRET_ENV)).await
+        {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error,
+            Err(error) => error.into(),
+        };
+    eprintln!(
+        "Warning: could not remove {} from the running tmux server ({error}). If it holds them, \
+         new sessions can read them until that server restarts.",
+        SECRET_ENV.join(", ")
+    );
+}
+
 /// The bundle is small and the workspace cannot serve until it lands, so a short
 /// ceiling is better than a slow start behind an unresponsive CityHall.
 const BUNDLE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -2048,6 +2064,8 @@ async fn start_daemon(
     }
 
     if announce {
+        // The Daemon's own notice went to its log.
+        clear_tmux_secrets().await;
         println!("aoe is running in the background (PID {pid}).");
         let urls = read_serve_urls();
         let remote = args.remote || args.tailnet;

@@ -267,7 +267,7 @@ native clients on the owner-verified Unix API retain the local-owner exemption.
 - **Step-up elevation**: writes that can plant code for, or widen, the next session spawn require passphrase confirmation valid for 15 minutes. This covers the `sandbox` and `worktree` sections plus `acp.restrict_agents`, `skills.auto_propagate`, `session.smart_rename_model`, and `session.inherit_host_environment`. The gate is per field; ordinary preference writes need no elevation. Passkey sign-in does not satisfy step-up.
 - **Local-only fields**: the agent-command surface and status-hook shell commands map names to arbitrary host commands, so the server rejects any PATCH touching them; they are editable only in the TUI on the host.
 
-The Daemon takes `AOE_SERVE_PASSPHRASE`, `AOE_CITYHALL_BUNDLE_TOKEN`, `AOE_DAEMON_TOKEN` and `AOE_DAEMON_PASSPHRASE` out of its own environment and out of a running tmux server's at startup, so new sessions do not inherit them. Panes that were already open keep them until you restart the session, and agents running as your user can still read `serve.passphrase` and `serve.token`.
+The Daemon takes `AOE_SERVE_PASSPHRASE`, `AOE_CITYHALL_BUNDLE_TOKEN`, `AOE_DAEMON_TOKEN` and `AOE_DAEMON_PASSPHRASE` out of its own environment and out of a running tmux server's at startup, so new sessions do not inherit them; if tmux refuses, `aoe serve` prints a warning. Panes that were already open keep them until you restart the session, and agents running as your user can still read `serve.passphrase` and `serve.token`.
 
 The server also sets `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer` (the last prevents token leaks via Referer).
 

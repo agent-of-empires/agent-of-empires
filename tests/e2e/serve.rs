@@ -2031,7 +2031,8 @@ fn serve_keeps_its_secrets_out_of_panes() {
         ("AOE_DAEMON_TOKEN", "e2e-made-up-token"),
         ("AOE_DAEMON_PASSPHRASE", "e2e-made-up-client"),
     ];
-    for (foreground, server_first) in [(true, false), (false, true)] {
+    // A background launch clears an older server itself too, so that case is foreground.
+    for (foreground, server_first) in [(false, false), (true, true)] {
         let case = format!("foreground {foreground}, server first {server_first}");
         let mut h = TuiTestHarness::new("serve_secrets");
         h.stop_daemon_on_drop();
@@ -2108,6 +2109,36 @@ fn serve_keeps_its_secrets_out_of_panes() {
             daemon.wait().expect("reap foreground daemon");
         }
     }
+}
+
+/// The launching command tells when tmux keeps the credentials, and the Daemon still starts.
+#[test]
+#[parallel]
+fn serve_tells_when_tmux_keeps_its_secrets() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("serve_secrets_kept");
+    h.stop_daemon_on_drop();
+    let tmux = which::which("tmux").expect("resolve tmux before installing the shim");
+    let shim = h.install_path_command("tmux").join("tmux");
+    std::fs::write(
+        shim,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *'set-environment -g -u'*) echo refused >&2; exit 1;; esac\nexec '{}' \"$@\"\n",
+            tmux.display()
+        ),
+    )
+    .expect("write tmux shim");
+    h.set_env("AOE_SERVE_PASSPHRASE", "e2e-made-up-passphrase");
+    let port = pick_free_port().to_string();
+    let output = h.run_cli(&["serve", "--no-open", "--port", &port]);
+    let told = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{told}");
+    assert!(
+        told.contains("could not remove AOE_SERVE_PASSPHRASE") && told.contains("(refused)"),
+        "{told}"
+    );
+    assert!(!told.contains("e2e-made-up-passphrase"));
+    h.run_cli_ok(&["serve", "--stop"]);
 }
 
 /// TCP requires login; native clients use kernel-authenticated Unix sockets.
