@@ -145,7 +145,7 @@ import { reportFeatureUse, type FeatureUse } from "./lib/featureUse";
 import { autoResumeSettingsHref } from "./lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "./lib/agentModelDefault";
 import { getClientCapabilities } from "./lib/clientCapabilities";
-import { onServerDownChange } from "./lib/connectionState";
+import { onDaemonChanged } from "./lib/connectionState";
 import { createAboutRequests } from "./lib/aboutRequests";
 import { ABOUT_RETRY_DELAYS_MS, fetchAboutOnce, fetchAboutRetrying } from "./lib/serverAbout";
 import { normalizeProjectPathKey } from "./lib/registeredProjects";
@@ -1379,15 +1379,21 @@ function AppContent({
   // the tips auto-pop gates on an explicit loaded flag instead.
   const [serverAboutLoaded, setServerAboutLoaded] = useState(false);
   const [servedProfileReady, setServedProfileReady] = useState(false);
+  // After a Daemon change the kept served Profile is unconfirmed until /api/about answers.
+  const [servedProfileCheck, setServedProfileCheck] = useState<"checking" | "failed" | null>(null);
   const [aboutRequests] = useState(() =>
     createAboutRequests(() => fetchAboutOnce(fetchAbout), {
       start: () => setServedProfileReady(false),
       answer: (about) => {
         setServerAbout(about);
         setServedProfileReady(true);
+        setServedProfileCheck(null);
         settleSettingsIntrosReadOnly(about.read_only);
       },
-      settled: () => setServerAboutLoaded(true),
+      settled: () => {
+        setServerAboutLoaded(true);
+        setServedProfileCheck((check) => (check === "checking" ? "failed" : check));
+      },
     }),
   );
   const refreshServerAbout = aboutRequests.refresh;
@@ -1408,42 +1414,44 @@ function AppContent({
   const firstSessionPending = useFirstSessionOpen(opensFirstSession, openFirstSession, setup.refresh);
   const recoverServerAbout = aboutRequests.recover;
 
-  // Kick off the initial server-about fetch on mount. The effect body only
-  // calls fetchAbout, which doesn't setState synchronously, so
-  // set-state-in-effect is not triggered.
+  // Read /api/about on mount, and again whenever the Daemon changes: a restarted one may serve another Profile,
+  // which an implicit New Session would use. A change during the first read starts its tries over; a later one keeps
+  // the last answer meanwhile, so an open form keeps its place when the Profile is the same.
   useEffect(() => {
     let active = true;
-    const generation = aboutRequests.begin();
-    void fetchAboutRetrying(fetchAbout, ABOUT_RETRY_DELAYS_MS, () => !active || !aboutRequests.isCurrent(generation))
-      .then((about) => {
-        if (!active || !aboutRequests.isCurrent(generation)) return;
-        if (about) {
+    let started = false;
+    const start = () => {
+      const generation = aboutRequests.begin();
+      const stopped = () => !active || !aboutRequests.isCurrent(generation);
+      void fetchAboutRetrying(fetchAbout, ABOUT_RETRY_DELAYS_MS, stopped)
+        .then((about) => {
+          if (!about || stopped()) return;
           setServerAbout(about);
           setServedProfileReady(true);
           // Settings intro choices made before this answer was in wait to learn where they go.
           settleSettingsIntrosReadOnly(about.read_only);
-        }
-        // Read-only servers can't persist an opt-in choice, so skip the ping.
-        if (about && !about.read_only) reportTelemetrySeen("web");
-      })
-      // `serverAboutLoaded` gates the shell render, so it must flip once the tries
-      // run out too, not only on success. Otherwise the shell would hang on its
-      // placeholder; it then renders read-only with a Retry notice.
-      .finally(() => {
-        if (active && aboutRequests.isCurrent(generation)) setServerAboutLoaded(true);
-      });
+          // Read-only servers can't persist an opt-in choice, so skip the ping.
+          if (!about.read_only) reportTelemetrySeen("web");
+        })
+        // The shell waits for this, so it also flips once the tries run out: it then renders read-only with a
+        // Retry notice.
+        .finally(() => {
+          if (stopped()) return;
+          started = true;
+          setServerAboutLoaded(true);
+        });
+    };
+    start();
+    const offDaemonChanged = onDaemonChanged(() => {
+      if (!started) return start();
+      setServedProfileCheck("checking");
+      void aboutRequests.revalidate();
+    });
     return () => {
       active = false;
+      offDaemonChanged();
     };
   }, [aboutRequests]);
-
-  // A failed /api/about leaves write actions hidden, so ask again once the server answers.
-  useEffect(() => {
-    if (!serverAboutLoaded || serverAbout) return;
-    return onServerDownChange((down) => {
-      if (!down) void recoverServerAbout();
-    });
-  }, [serverAboutLoaded, serverAbout, recoverServerAbout]);
 
   // Telemetry: report that the acp web UI was opened, folded into the
   // daemon's next opt-in snapshot under the `usage_seen` map's `acp` key.
@@ -3384,6 +3392,7 @@ function AppContent({
                   restore={wizardRestore ?? undefined}
                   onReopenFailure={reopenFailure}
                   servedProfile={servedProfileReady ? serverAbout?.profile : undefined}
+                  servedProfileCheck={servedProfileCheck ?? undefined}
                   onRetryServedProfile={refreshServerAbout}
                   onClose={() => {
                     setShowSessionWizard(false);

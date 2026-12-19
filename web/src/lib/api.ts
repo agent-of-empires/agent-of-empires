@@ -1870,9 +1870,10 @@ export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {
   return fetchJson<ServerAbout>("/api/about", { signal });
 }
 
-/** The current daemon run's id, read fresh right before a create's first send. */
-export async function fetchCreateBootId(): Promise<string | null> {
-  return (await fetchAbout())?.create_boot_id ?? null;
+/** The current daemon run and the Profile it serves, read fresh right before a create's first send. */
+export async function fetchCreateOrigin(): Promise<{ bootId: string | null; profile?: string }> {
+  const about = await fetchAbout();
+  return { bootId: about?.create_boot_id ?? null, profile: about?.profile };
 }
 
 export interface TelemetryStatus {

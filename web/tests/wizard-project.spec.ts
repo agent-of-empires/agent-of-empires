@@ -230,6 +230,6 @@ test.describe("import session", () => {
     await expect.poll(() => created[0]?.import_acp_session_id).toBe("pi-1");
     expect(created[0]).toMatchObject({ tool: "pi", path: "/home/user/pi-project", sandbox: false });
     expect(importedProfiles).toEqual(["work", "work"]);
-    expect(created[0]?.profile).toBeUndefined();
+    expect(created[0]?.profile).toBe("work");
   });
 });
