@@ -633,7 +633,7 @@ pub async fn list_agents(
             crate::acp::quickstart::bundled_ready_cached,
         ));
         if let Ok(name) =
-            crate::agents::resolve_default_tool(config.session.default_tool.clone(), &available)
+            crate::agents::resolve_default_tool(config.session.default_tool.clone(), available)
         {
             if let Some(agent) = agents.iter_mut().find(|agent| agent.name == name) {
                 agent.default = true;
