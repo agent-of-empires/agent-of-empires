@@ -202,8 +202,8 @@ static MANIFESTS: LazyLock<HashMap<&'static str, Detector>> = LazyLock::new(|| {
     map
 });
 
-/// A built-in manifest outranks a plugin's declared rules, so a fallback the
-/// host still ships keeps reading as it always did.
+/// A built-in manifest outranks a plugin's declared rules, unless the Session's launch owner
+/// says otherwise: see [`detector_preferring_declared`].
 pub(super) fn detector(agent: &str) -> Option<&'static Detector> {
     MANIFESTS.get(agent).or_else(|| declared::detector(agent))
 }
