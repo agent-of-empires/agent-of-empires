@@ -37,7 +37,7 @@ pub use utils::{attach_return_hint, first_pane_id, tmux_prefix_display};
 pub(crate) use session_kind::{append_session_kind_args, SessionKind};
 
 #[doc(hidden)]
-#[cfg(feature = "e2e-tests")]
+#[cfg(debug_assertions)]
 pub fn tmux_pipe_version_supported(version: &str) -> bool {
     #[cfg(unix)]
     {
