@@ -620,6 +620,49 @@ fn disconnected_runtime_hides_session_content_until_a_fresh_snapshot() {
 
 #[test]
 #[serial]
+fn active_profile_disappearance_requires_reselection() {
+    for rename in [true, false] {
+        let (_temp, _guard) = test_home();
+        seed_profile("keep", &[]);
+        seed_profile("work", &[]);
+        crate::session::set_default_profile("keep").unwrap();
+        let mut view = test_view(Some("work"));
+        let new_session = key(KeyCode::Char('n'));
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
+        let path = crate::session::get_profile_dir_path("work").unwrap();
+        if rename {
+            std::fs::rename(
+                path,
+                crate::session::get_profile_dir_path("renamed").unwrap(),
+            )
+            .unwrap();
+        } else {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        let snapshot = fixture_snapshot(Vec::new(), "keep", "test", 1);
+        let cursor = snapshot.cursor.clone();
+        view.session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot)));
+        view.apply_session_feed();
+        assert!(view.session_feed.receipt_applied(&cursor));
+
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+
+        view.handle_key(key(KeyCode::Down), None);
+        view.handle_key(key(KeyCode::Enter), None);
+        assert_eq!(view.active_profile_display(), Some("keep"));
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_some());
+    }
+}
+
+#[test]
+#[serial]
 fn canonical_pin_reorder_keeps_cursor_on_selected_session() {
     let mut env = create_test_env_with_sessions(2);
     env.view.sort_order = crate::session::config::SortOrder::Name;

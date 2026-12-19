@@ -2325,6 +2325,9 @@ impl HomeView {
             // The creation already continues once the sent answer is saved.
             DialogResult::Submit(_) if self.pending_extension_decision.is_some() => None,
             DialogResult::Submit(data) => {
+                if self.refuse_missing_creation_profile(&data.profile) {
+                    return None;
+                }
                 // Check if the tool uses hooks and user hasn't acknowledged yet
                 let tool_name = if data.tool.is_empty() {
                     "claude".to_string()
@@ -3265,6 +3268,13 @@ impl HomeView {
                         } else {
                             Some(name)
                         };
+                        if profile
+                            .as_deref()
+                            .is_some_and(|name| self.session_feed.applied_profile_missing(name))
+                        {
+                            self.show_profile_picker();
+                            return None;
+                        }
                         if let Err(e) = self.switch_profile(profile) {
                             tracing::error!(target: "tui.input", "Failed to switch profile: {}", e);
                         }
@@ -4010,6 +4020,9 @@ impl HomeView {
     }
 
     fn open_new_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -6272,6 +6285,9 @@ impl HomeView {
     /// info dialog while a session is being created, the no-agents dialog when no tool is
     /// available, otherwise the full dialog. Shared by `'n'` and the empty-sidebar click.
     pub(super) fn open_new_session_dialog(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         self.open_new_session_dialog_with(self.dialog_tools());
     }
 
