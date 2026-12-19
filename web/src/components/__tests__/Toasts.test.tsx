@@ -42,6 +42,18 @@ afterEach(() => {
 });
 
 describe("ToastProvider", () => {
+  it("keeps an info toast past its usual time only when asked to", () => {
+    renderProvider();
+    act(() => {
+      toastBus.handler?.info("Saved");
+      toastBus.handler?.info("Add the app again", true);
+    });
+    act(() => void vi.advanceTimersByTime(60_000));
+    expect(screen.getAllByRole("status").map((toast) => toast.textContent)).toEqual([
+      expect.stringContaining("Add the app again"),
+    ]);
+  });
+
   it("keeps an action toast usable when its action returns false", () => {
     renderProvider();
     const reopen = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);

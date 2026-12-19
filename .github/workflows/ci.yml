@@ -63,7 +63,7 @@ jobs:
           python3 scripts/check-core-references.py --self-test
           python3 scripts/check-core-references.py
       # Self-tests for scripts other workflows rely on.
-      - run: node --test .github/scripts/cancel-obsolete-queue-runs.test.cjs .github/scripts/macos-gate.test.cjs .github/scripts/macos-runner.test.cjs .github/scripts/change-gate.test.cjs .github/scripts/self-merge-guard.test.cjs .github/scripts/removed-tests.test.cjs
+      - run: node --test .github/scripts/cancel-obsolete-queue-runs.test.cjs .github/scripts/macos-gate.test.cjs .github/scripts/macos-runner.test.cjs .github/scripts/macos-turn.test.cjs .github/scripts/change-gate.test.cjs .github/scripts/self-merge-guard.test.cjs .github/scripts/removed-tests.test.cjs
       - run: scripts/verify-shared-target.sh --self-test
       - run: python3 .github/scripts/select-internal-pr.py --self-test
       - run: python3 .github/scripts/check-dependabot-pr.py --self-test
@@ -174,6 +174,8 @@ jobs:
           mkdir -p target/ci-web-dist
           printf '<!doctype html><title>aoe clippy placeholder</title>\n' > target/ci-web-dist/index.html
           AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy -p agent-of-empires -p aoe-daemon-client -p aoe-featured-pins --all-features --all-targets -- -D warnings
+          # `test = false` keeps e2e out of --all-targets.
+          AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy -p agent-of-empires -p aoe-daemon-client -p aoe-featured-pins --all-features --test e2e -- -D warnings
       # `serve` is a deprecated alias that only turns on `web` (#3619). A
       # `cfg(feature = "serve")` would therefore compile out under
       # `--features web` while still working under the alias: a silent split.

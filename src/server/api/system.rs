@@ -2453,6 +2453,9 @@ pub struct ServerAbout {
     /// Resolved `acp.wrap_tool_output`: the initial line-wrap state of tool
     /// output blocks in the web UI.
     pub acp_wrap_tool_output: bool,
+    /// Resolved `acp.show_message_times`: whether the Structured view shows
+    /// when each message was sent.
+    pub acp_show_message_times: bool,
     /// Resolved value of `acp.replay_events` from the active
     /// profile's config. Per-session retention cap on the acp
     /// event log; 0 means unlimited. The web client mirrors this on
@@ -2502,6 +2505,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
     let acp_cfg = crate::session::config::profile_config::resolve_config_or_warn(&profile).acp;
     let acp_show_tool_durations = acp_cfg.show_tool_durations;
     let acp_wrap_tool_output = acp_cfg.wrap_tool_output;
+    let acp_show_message_times = acp_cfg.show_message_times;
     let acp_replay_events = acp_cfg.replay_events;
     let acp_compaction_reminder = acp_cfg.compaction_reminder;
     let acp_compaction_reminder_percent = acp_cfg.compaction_reminder_percent;
@@ -2526,6 +2530,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         profile,
         acp_show_tool_durations,
         acp_wrap_tool_output,
+        acp_show_message_times,
         acp_replay_events,
         acp_compaction_reminder,
         acp_compaction_reminder_percent,

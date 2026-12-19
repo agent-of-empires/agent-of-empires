@@ -3,6 +3,12 @@
 //! Profile configs allow per-profile overrides of global settings.
 //! Fields set to None inherit from the global config.
 
+use super::stamp::StampMemo;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +65,8 @@ pub fn load_profile_config(profile: &str) -> Result<ProfileConfig> {
 }
 
 fn load_profile_config_via(profile: &str, read: super::ReadFile) -> Result<ProfileConfig> {
+    #[cfg(test)]
+    PROFILE_PARSES.with(|n| n.set(n.get() + 1));
     let path = crate::session::get_profile_dir_path(profile)?.join("config.toml");
     let result = (|| {
         let Some(content) = super::read_optional_config(&path, read)? else {
@@ -216,25 +224,76 @@ pub fn apply_cityhall_overrides(config: &mut Config) {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static PROFILE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     pub(crate) static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+static CALLS: AtomicU64 = AtomicU64::new(0);
+static PARSES: AtomicU64 = AtomicU64::new(0);
+const LOG_INTERVAL_MS: u64 = 10_000;
+
+fn count_call() {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static NEXT_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    #[cfg(test)]
+    RESOLVES.with(|n| n.set(n.get() + 1));
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let next = NEXT_LOG_MS.load(Ordering::Relaxed);
+    if now >= next
+        && NEXT_LOG_MS
+            .compare_exchange(
+                next,
+                now.saturating_add(LOG_INTERVAL_MS),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        tracing::debug!(
+            target: "session.config",
+            calls,
+            parses = PARSES.load(Ordering::Relaxed),
+            "config resolves"
+        );
+    }
+}
+
+/// Global, state and profile config merged, parsed again only when one of the files changes.
+pub(crate) fn resolved_config(profile: &str) -> Result<Arc<Config>> {
+    static MEMO: StampMemo<(PathBuf, String), Config, 3> = StampMemo::new();
+    let path = super::config_path()?;
+    let state = super::state_path()?;
+    let profile_path = crate::session::get_profile_dir_path(profile)?.join("config.toml");
+    let key = (path.clone(), profile.to_string());
+    MEMO.get_or_load(key, [&path, &state, &profile_path], || {
+        PARSES.fetch_add(1, Ordering::Relaxed);
+        let mut config = merge_configs(Config::load()?, &load_profile_config(profile)?);
+        apply_cityhall_overrides(&mut config);
+        Ok(config)
+    })
 }
 
 /// Load effective config for a profile (global + profile overrides merged)
 pub fn resolve_config(profile: &str) -> Result<Config> {
-    resolve_config_via(profile, &super::read_file)
+    count_call();
+    let config = resolved_config(profile)?;
+    // Status polls never load config, so a resolve is where `status_rules` edits take effect.
+    crate::tmux::status_rules::install_from_config(profile, &config);
+    Ok(Config::clone(&config))
 }
 
 fn resolve_config_via(profile: &str, read: super::ReadFile) -> Result<Config> {
-    #[cfg(test)]
-    RESOLVES.with(|n| n.set(n.get() + 1));
+    count_call();
+    PARSES.fetch_add(1, Ordering::Relaxed);
     let global = Config::load_via(read)?;
     let profile_config = load_profile_config_via(profile, read)?;
     let mut config = merge_configs(global, &profile_config);
     apply_cityhall_overrides(&mut config);
-    // (Re)install the declarative status-rule registry from the effective
-    // config. The status poll hot path never loads config, so this resolve,
-    // which every polling surface passes through at startup, is where
-    // `[[agents.<name>.status_rules]]` edits become visible.
     crate::tmux::status_rules::install_from_config(profile, &config);
     Ok(config)
 }
@@ -256,31 +315,27 @@ pub fn mcp_access_for(profile: &str) -> Option<super::McpAccess> {
 /// propagating the error. A broken profile file falls back to the global
 /// config; only a broken global config falls back to defaults.
 pub fn resolve_config_or_warn(profile: &str) -> Config {
-    resolve_config_or_warn_via(profile, &super::read_file)
+    resolve_config(profile)
+        .unwrap_or_else(|error| fallback_config(profile, &error, &super::read_file))
 }
 
 pub(crate) fn resolve_config_or_warn_via(profile: &str, read: super::ReadFile) -> Config {
-    match resolve_config_via(profile, read) {
-        Ok(config) => config,
-        Err(e) => {
-            tracing::warn!(target: "session.profile",
-                "Failed to load config for profile '{}', using defaults: {e}",
-                profile
-            );
-            let mut fallback = match Config::load_via(read) {
-                Ok(global) => merge_configs(global, &ProfileConfig::default()),
-                Err(_) => Config::default(),
-            };
-            apply_cityhall_overrides(&mut fallback);
-            // Keep the status-rule registry consistent with the config the
-            // caller proceeds with: a failed resolve must not leave this
-            // profile's rules from an earlier successful resolve installed.
-            // Only this profile's entries are cleared; other profiles' rules
-            // are untouched.
-            crate::tmux::status_rules::install_from_config(profile, &fallback);
-            fallback
-        }
-    }
+    resolve_config_via(profile, read).unwrap_or_else(|error| fallback_config(profile, &error, read))
+}
+
+fn fallback_config(profile: &str, error: &anyhow::Error, read: super::ReadFile) -> Config {
+    tracing::warn!(target: "session.profile",
+        "Failed to load config for profile '{}', using defaults: {error}",
+        profile
+    );
+    let mut fallback = match Config::load_via(read) {
+        Ok(global) => merge_configs(global, &ProfileConfig::default()),
+        Err(_) => Config::default(),
+    };
+    apply_cityhall_overrides(&mut fallback);
+    // A failed resolve must not leave this profile's earlier rules installed.
+    crate::tmux::status_rules::install_from_config(profile, &fallback);
+    fallback
 }
 
 /// Merge profile overrides, keeping schema-declared global-only fields, and the
@@ -682,5 +737,110 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_config_memoizes_each_file_and_never_caches_errors() {
+        use crate::session::config::{config_path, read_file, state_path, LOAD_PARSES};
+        use crate::session::test_support::{isolate_app_dir, write_aged};
+        type Read = fn(&Config) -> String;
+        let files: [(&str, [&str; 2], Read); 3] = [
+            ("default_profile = \"{}\"\n", ["one", "two"], |c| {
+                c.default_profile.clone()
+            }),
+            ("last_seen_version = \"{}\"\n", ["one", "two"], |c| {
+                c.app_state.last_seen_version.clone().unwrap_or_default()
+            }),
+            (
+                "[session]\nsnooze_duration_minutes = {}\n",
+                ["7", "8"],
+                |c| c.session.snooze_duration_minutes.to_string(),
+            ),
+        ];
+        let parses = || {
+            [
+                LOAD_PARSES.with(|n| n.get()),
+                PROFILE_PARSES.with(|n| n.get()),
+            ]
+        };
+        let since = |before: [usize; 2]| [parses()[0] - before[0], parses()[1] - before[1]];
+        let json = |config: Config| serde_json::to_value(config).unwrap();
+        for (index, (template, [one, two], read)) in files.into_iter().enumerate() {
+            let _home = isolate_app_dir();
+            let paths =
+                [config_path(), state_path(), get_profile_config_path("p")].map(Result::unwrap);
+            write_aged(&paths[0], "default_profile = \"base\"\n", 60);
+            write_aged(&paths[1], "last_seen_version = \"base\"\n", 60);
+            write_aged(&paths[2], "[session]\nsnooze_duration_minutes = 3\n", 60);
+            let (target, case) = (&paths[index], paths[index].display().to_string());
+            let render = |value: &str| template.replace("{}", value);
+            let resolved = || read(&resolve_config("p").unwrap());
+
+            write_aged(target, &render(one), 61);
+            let before = parses();
+            assert_eq!(
+                [resolved(), read(&resolve_config_or_warn("p"))],
+                [one, one],
+                "{case}"
+            );
+            assert_eq!(since(before), [1, 1], "{case}: each file parses once");
+
+            std::fs::write(target, render(two)).unwrap();
+            let before = parses();
+            assert_eq!(resolved(), two, "{case}: in-place edit right after a read");
+            assert_eq!(
+                since(before)[0],
+                usize::from(index < 2),
+                "{case}: global reparses"
+            );
+
+            write_aged(target, "broken = [\n", 62);
+            assert!(
+                resolve_config("p").is_err() && resolve_config("p").is_err(),
+                "{case}"
+            );
+            let fallback = json(resolve_config_or_warn_via("p", &read_file));
+            assert_eq!(json(resolve_config_or_warn("p")), fallback, "{case}");
+            write_aged(target, &render(one), 63);
+            assert_eq!(resolved(), one, "{case}: fix seen");
+
+            write_aged(target, &render(two), -60);
+            let before = parses();
+            assert_eq!([resolved(), resolved()], [two, two], "{case}");
+            assert_eq!(
+                since(before)[1],
+                2,
+                "{case}: an unsettled file parses every call"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_config_reinstalls_profile_status_rules_on_a_memo_hit() {
+        use crate::session::config::FileRead;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("p");
+        let rules = "[[agents.claude.status_rules]]\nstatus = \"waiting\"\ncontains = \"needle\"\n";
+        let path = get_profile_config_path("p").unwrap();
+        crate::session::test_support::write_aged(&path, rules, 60);
+        let waits = || {
+            crate::tmux::status_rules::detect("p", "claude", "needle")
+                == Some(crate::session::Status::Waiting)
+        };
+        let unreadable = |_: &std::path::Path| FileRead {
+            dir: None,
+            content: Err((std::io::ErrorKind::PermissionDenied, true)),
+        };
+
+        resolve_config("p").unwrap();
+        assert!(waits(), "rules installed");
+        resolve_config_or_warn_via("p", &unreadable);
+        assert!(!waits(), "fallback clears the profile's rules");
+        let parses = PROFILE_PARSES.with(|n| n.get());
+        resolve_config("p").unwrap();
+        assert_eq!(PROFILE_PARSES.with(|n| n.get()), parses, "a memo hit");
+        assert!(waits(), "the hit reinstalls the rules");
     }
 }

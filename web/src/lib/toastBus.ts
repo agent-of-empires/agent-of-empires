@@ -3,7 +3,8 @@ export type ToastKind = "error" | "info";
 export interface ToastApi {
   push: (message: string, kind?: ToastKind) => void;
   error: (message: string) => void;
-  info: (message: string) => void;
+  /** `stay` keeps it until dismissed. */
+  info: (message: string, stay?: boolean) => void;
   /** A click-to-open toast: tapping it opens `href` in a new tab. Used for a
    *  worker `ui.open_url`, which cannot `window.open` from an async push without
    *  the popup blocker, so the open waits for the user's click. */
@@ -28,6 +29,11 @@ export function reportError(message: string): void {
 
 export function reportInfo(message: string): void {
   toastBus.handler?.info(message);
+}
+
+/** An info toast that stays until dismissed. */
+export function reportStayingInfo(message: string): void {
+  toastBus.handler?.info(message, true);
 }
 
 export function reportOpenLink(message: string, href: string, kind?: ToastKind): void {

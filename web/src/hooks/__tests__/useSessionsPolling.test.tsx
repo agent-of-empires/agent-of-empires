@@ -182,6 +182,53 @@ describe("useSessions polling", () => {
     expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(false);
   });
 
+  it("retries an unreachable read whose deadline expired while the page was hidden", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce(envelope(["fresh"], 3n))
+      .mockImplementation(() => new Promise(() => {}));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await settle(DEADLINE + 1);
+    expect(isServerDown()).toBe(true);
+
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(isServerDown()).toBe(false);
+  });
+
+  it("retries a hanging read on pageshow after pagehide without a visibilitychange", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue(envelope(["fresh"], 3n));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    await settle(RESUME_HIDDEN_MIN_MS);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
+  });
+
   it("a returning network drops a hanging read and reads now, before any banner shows", async () => {
     vi.mocked(fetchSessions)
       .mockResolvedValueOnce(envelope(["initial"], 1n))

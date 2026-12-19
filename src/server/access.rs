@@ -494,6 +494,9 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/container-terminal"),
     // Files pane editor.
     ("PUT", "/api/sessions/{id}/file"),
+    ("POST", "/api/sessions/{id}/files"),
+    ("DELETE", "/api/sessions/{id}/files"),
+    ("POST", "/api/sessions/{id}/files/move"),
     // Git / project / profile management.
     ("POST", "/api/cityhall/apply"),
     ("POST", "/api/projects"),
@@ -1978,6 +1981,9 @@ mod tests {
         ("POST", "/api/sessions/{id}/diff-base", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/ensure", Elevation::NotElevated, "{}"),
         ("PUT", "/api/sessions/{id}/file", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/files", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/sessions/{id}/files", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/files/move", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/group", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/hidden", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/ignored", Elevation::NotElevated, "{}"),

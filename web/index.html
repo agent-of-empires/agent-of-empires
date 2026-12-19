@@ -11,10 +11,10 @@
     <link rel="manifest" href="/manifest.json" />
     <meta name="theme-color" content="#1f1f1f" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <!-- Opaque, not black-translucent: iOS blurs whatever runs under a translucent status bar, which smeared the
-         header in the installed app. iOS reads this only when the app is added to the Home Screen, so a change
-         reaches an installed app only once it is re-added (see src/lib/staleIosInstall.ts). -->
-    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+    <!-- `default` takes the strip behind the clock from the page (#top-edge below); `black` keeps it black, and
+         `black-translucent` blurs the header under it. iOS reads this only when the app is added to the Home Screen, so
+         a change reaches an installed app only once it is re-added (see src/lib/staleIosInstall.ts). -->
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <link rel="icon" type="image/png" href="/icon-192.png" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="preload" href="/fonts/Geist-Regular.woff2" as="font" type="font/woff2" crossorigin />
@@ -31,6 +31,7 @@
     <script src="/theme-bootstrap.js"></script>
   </head>
   <body>
+    <div id="top-edge" aria-hidden="true"></div>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
