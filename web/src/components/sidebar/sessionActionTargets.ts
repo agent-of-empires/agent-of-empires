@@ -6,6 +6,7 @@ export type SessionAction =
   | "stop"
   | "start"
   | "ignore"
+  | "hide"
   | "reclaimOwnership"
   | "recreateContainer"
   | "fork"
@@ -54,6 +55,8 @@ const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) =>
   // is no longer ignored.
   ignore: (s) => !s.trashed_at && !s.archived_at && (s.parent_session_id != null || s.ignored_at != null),
   reclaimOwnership: (s) => !s.trashed_at && (s.parent_session_id != null || s.ignored_at != null),
+  // Archive and trash outrank Hidden, so their rows unarchive or restore first.
+  hide: (s, archived) => !s.trashed_at && !archived,
   // Archived and trashed sessions must be unarchived or restored before they start (#4116).
   start: (s, archived) => s.status === "Stopped" && !archived && !s.trashed_at,
   recreateContainer: canRecreateContainer,
@@ -88,6 +91,7 @@ export function resolveActionTargets(sessions: SessionResponse[], optimistic: Ro
     stop: targets("stop"),
     start: targets("start"),
     ignore: targets("ignore"),
+    hide: targets("hide"),
     reclaimOwnership: targets("reclaimOwnership"),
     recreateContainer: targets("recreateContainer"),
     fork: targets("fork"),

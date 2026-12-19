@@ -231,6 +231,8 @@ export interface SessionsEnvelope {
   sidebar_view?: SidebarView;
   /** Each profile's Group paths in the Custom order of its Group headers. */
   group_order?: Record<string, string[]>;
+  /** Each profile's hidden Groups with no hidden Group above them, those without Sessions included. */
+  hidden_groups?: Record<string, string[]>;
   /** Trashed rows in the whole snapshot; the list itself omits them. */
   trashed_count?: number;
   cursor: RuntimeCursor;
@@ -3757,6 +3759,28 @@ export async function setSessionIgnored(id: string, ignored: boolean): Promise<S
     return await sessionUpdate(id, "ignored", jsonInit("PATCH", { ignored }));
   } catch {
     return null;
+  }
+}
+
+/** Hide or unhide a Session in the Hidden section. Placement only: it still runs, notifies and takes sends. */
+export async function setSessionHidden(id: string, hidden: boolean): Promise<SessionResponse | null> {
+  try {
+    return await sessionUpdate(id, "hidden", jsonInit("PATCH", { hidden }));
+  } catch {
+    return null;
+  }
+}
+
+/** Hides or unhides the Group `path` in `profile`, with every Session under it. */
+export async function setGroupHidden(profile: string, path: string, hidden: boolean): Promise<boolean> {
+  try {
+    const res = await fetch("/api/groups/hide", {
+      ...jsonInit("PATCH", { group: { profile, path }, hidden }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    return res.ok;
+  } catch {
+    return false;
   }
 }
 

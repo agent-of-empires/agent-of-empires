@@ -8,6 +8,7 @@ import {
   CircleStop,
   Container,
   ExternalLink,
+  EyeClosed,
   EyeOff,
   FolderPen,
   FolderPlus,
@@ -122,6 +123,7 @@ export interface SingleRowActions {
   openSnooze: () => void;
   unsnooze: () => void;
   ignore: (sessionId: string) => void;
+  hide: (sessionId: string) => void;
   reclaimOwnership: (sessionId: string) => void;
   unread: () => void;
   remove: () => void;
@@ -133,6 +135,14 @@ const NOTIFY_OPTIONS: { preset: NotifyPreset; label: string; hint?: string }[] =
   { preset: "default", label: "Default" },
   { preset: "all", label: "All", hint: "Notifies when waiting, idle, or on error" },
 ];
+
+/** Hide's second line: why a Session hidden by its Group offers Unhide group, or what Hide keeps. */
+function hiddenDetail(targets: SessionResponse[]): string | undefined {
+  const only = targets.length === 1 ? targets[0]! : null;
+  if (only?.hidden_at != null) return undefined;
+  if (only?.hidden_group != null) return `Hidden with group ${only.hidden_group}`;
+  return "Moves it to Hidden; it still notifies";
+}
 
 /** Icon-over-label button for the quick triage row. */
 function QuickAction({
@@ -354,6 +364,17 @@ export function SingleRowMenuItems({
         testId: "sidebar-context-menu-recreate-container",
         glyph: icon(Container),
         indent: true,
+      }),
+    ],
+    [
+      item("hide", {
+        label: "Hide",
+        singleLabel: (s) => (s.hidden_at != null ? "Unhide" : s.hidden_group != null ? "Unhide group" : "Hide"),
+        targetDetail: (s) =>
+          s.hidden_at != null ? "hidden" : s.hidden_group != null ? `hidden with ${s.hidden_group}` : "shown",
+        detail: hiddenDetail(t.hide),
+        testId: "sidebar-context-menu-hide",
+        glyph: icon(EyeClosed),
       }),
     ],
     [

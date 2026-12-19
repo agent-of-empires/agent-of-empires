@@ -50,6 +50,7 @@ export interface SessionActionHandlers {
   onSnooze: (ws: Workspace, minutes: number | null) => void;
   onUnreadToggle: (ws: Workspace, markUnread: boolean) => void;
   onIgnoreToggle: (sessionId: string, ignored: boolean) => void;
+  onHideToggle: (session: SessionResponse) => void;
   onReclaimOwnership: (sessionId: string) => void;
   canToggleMcp?: boolean;
 }
@@ -312,6 +313,7 @@ function buildRowActions(
       if (!session) return;
       props.onIgnoreToggle(sessionId, session.ignored_at == null);
     },
+    hide: afterTarget("hide", (s) => props.onHideToggle(s)),
     reclaimOwnership: afterTarget("reclaimOwnership", (s) => props.onReclaimOwnership(s.id)),
     openSnooze: after(() => setModal("snooze")),
     unsnooze: after(() => {

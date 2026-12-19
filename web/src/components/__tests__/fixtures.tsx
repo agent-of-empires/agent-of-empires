@@ -193,6 +193,7 @@ function Row({
         onSnooze={triage.snooze}
         onUnreadToggle={triage.unreadToggle}
         onIgnoreToggle={triage.ignoreToggle}
+        onHideToggle={triage.hideToggle}
         onReclaimOwnership={triage.reclaimOwnership}
         bulkApi={bulkApi}
         canToggleMcp={canToggleMcp}
@@ -259,6 +260,7 @@ export function sidebarProps(workspaces: Workspace[], over: Partial<SidebarProps
       isCollapsed: () => false,
     }),
     nestedGroups: [],
+    hiddenGroups: {},
     onToggleRepo: noop,
     onToggleSubgroup: noop,
     onMoveWorkspace: noop,

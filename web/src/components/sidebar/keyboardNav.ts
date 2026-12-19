@@ -9,6 +9,8 @@ const SIDEBAR = '[role="navigation"][aria-label="Sessions sidebar"]';
 const GROUP_HEADER = '[data-testid="sidebar-group-header"]';
 const SESSION_ROW = '[data-testid="sidebar-session-row"]';
 const SUNK_SECTION = '[data-testid="sidebar-sunk-section"]';
+const HIDDEN_SECTION = '[data-testid="sidebar-hidden-section"]';
+const HIDDEN_TOGGLE = '[data-testid="sidebar-hidden-toggle"]';
 
 /** A valid HTML id for the element wrapping `key`'s rows; group keys are paths and may hold spaces. */
 export function rowsId(key: string): string {
@@ -69,8 +71,8 @@ export function onSidebarArrowKey(e: KeyboardEvent<HTMLElement>): void {
 /**
  * Once `header` leaves the sidebar (its Group emptied, as after Archive all), move focus to the nearest
  * Group header still there: the next ones first, then the previous ones nearest first. With no header left
- * (a lone Ungrouped is headerless), focus goes to the first live session row. Nothing moves if focus left
- * the header before then.
+ * (a lone Ungrouped is headerless), focus goes to the first live session row, or without one to the Hidden
+ * section's toggle. Nothing moves if focus left the header before then.
  */
 export function refocusNearbyWhenRemoved(header: HTMLElement, timeoutMs = 10_000): void {
   const sidebar = header.closest<HTMLElement>(SIDEBAR);
@@ -102,7 +104,8 @@ export function refocusNearbyWhenRemoved(header: HTMLElement, timeoutMs = 10_000
     if (left || (active && active !== document.body)) return;
     const target =
       candidates.find((el) => el.isConnected) ??
-      navItems(sidebar).find((el) => el.matches(SESSION_ROW) && !el.closest(SUNK_SECTION));
+      navItems(sidebar).find((el) => el.matches(SESSION_ROW) && !el.closest(`${SUNK_SECTION}, ${HIDDEN_SECTION}`)) ??
+      sidebar.querySelector<HTMLElement>(HIDDEN_TOGGLE);
     target?.focus();
   });
   observer.observe(sidebar, { childList: true, subtree: true });

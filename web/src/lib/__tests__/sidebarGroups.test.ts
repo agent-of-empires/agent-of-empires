@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  archivableWorkspaces,
+  archivableSessions,
   buildNestedSidebarGroups,
   buildSessionGroups,
   UNGROUPED_GROUP_ID,
@@ -109,6 +109,24 @@ describe("buildSessionGroups", () => {
     expect(feature!.workspaces[0]!.workspace.sessions.map((s) => s.id)).toEqual(["a"]);
     expect(fix!.workspaces[0]!.workspace.sessions.map((s) => s.id)).toEqual(["b"]);
   });
+
+  it("gives visible Sessions, those hidden alone and each hidden Group's a row of their own", () => {
+    const hidden = { group_path: "a/b", hidden: true };
+    const [group] = build([
+      workspace("w1", [
+        session({ id: "alone", ...hidden, hidden_at: "2025-01-02T00:00:00Z" }),
+        session({ id: "under-a", ...hidden, hidden_group: "a" }),
+        session({ id: "shown", group_path: "a/b" }),
+        session({ id: "under-b", ...hidden, hidden_group: "a/b" }),
+        // Archive outranks Hidden.
+        session({ id: "gone", ...hidden, ...archived }),
+        session({ id: "under-a-too", ...hidden, hidden_group: "a" }),
+      ]),
+    ]);
+    const rows = group!.workspaces.map((v) => v.workspace.sessions.map((s) => s.id));
+    expect(rows).toEqual([["alone"], ["under-a", "under-a-too"], ["shown", "gone"], ["under-b"]]);
+    expect(new Set(group!.workspaces.map((v) => v.key)).size).toBe(4);
+  });
 });
 
 describe("buildNestedSidebarGroups", () => {
@@ -142,25 +160,24 @@ describe("buildNestedSidebarGroups", () => {
   });
 });
 
-describe("archivableWorkspaces", () => {
+describe("archivableSessions", () => {
   it.each<[string, Workspace[], string[]]>([
-    ["skips archived primaries", [ws("w-live", "feature"), ws("w-archived", "feature", archived)], ["w-live"]],
+    ["skips archived Sessions", [ws("live", "feature"), ws("gone", "feature", archived)], ["live-s"]],
+    ["includes snoozed ones", [ws("w-snoozed", "feature", { snoozed_until: "2999-01-01T00:00:00Z" })], ["w-snoozed-s"]],
     [
-      "includes snoozed members",
-      [ws("w-snoozed", "feature", { snoozed_until: "2999-01-01T00:00:00Z" })],
-      ["w-snoozed"],
-    ],
-    [
-      "keys off the primary session",
+      "takes every live Session of a shared worktree, whichever comes first",
       [
         workspace("w1", [
-          session({ id: "a", group_path: "feature" }),
-          session({ id: "b", group_path: "feature", ...archived }),
+          session({ id: "a", group_path: "feature", ...archived }),
+          session({ id: "b", group_path: "feature" }),
+          session({ id: "c", group_path: "feature" }),
         ]),
       ],
-      ["w1"],
+      ["b", "c"],
     ],
   ])("%s", (_name, workspaces, expected) => {
-    expect(archivableWorkspaces(build(workspaces)[0]!).map((w) => w.id)).toEqual(expected);
+    expect(archivableSessions(build(workspaces)[0]!).map((w) => w.sessions.map((s) => s.id))).toEqual(
+      expected.map((id) => [id]),
+    );
   });
 });

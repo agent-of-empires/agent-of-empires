@@ -1,6 +1,6 @@
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace, WorkspaceStatus } from "./types";
 import { isSessionActive } from "./session";
-import { compareNames, descending, headerTimeMs, workspaceIsSunk, type HeaderTimeSort } from "./sidebarSort";
+import { compareNames, descending, headerTimeMs, workspaceIsListed, type HeaderTimeSort } from "./sidebarSort";
 import { MULTI_REPO_GROUP_ID, SCRATCH_GROUP_ID } from "../hooks/useRepoGroups";
 
 // Bucket for sessions with no `group_path`; also a localStorage collapse key.
@@ -11,7 +11,8 @@ export interface SidebarGroupCapabilities {
   create: "repo" | "generic";
 }
 
-// Under Groups `sessions` is a per-group slice, so use `workspace.id` for actions and `key` only for render/DnD identity.
+// `sessions` is a slice: one Group's Sessions, all visible or all hidden by the same mark or Group. Use `workspace.id`
+// for actions and `key` only for render/DnD identity.
 export interface SidebarWorkspaceView {
   key: string;
   workspace: Workspace;
@@ -75,7 +76,7 @@ function normalizeGroupPath(path: string | null | undefined): string {
   return trimmed.replace(/^\/+|\/+$/g, "");
 }
 
-function groupDisplayName(path: string): string {
+export function groupDisplayName(path: string): string {
   if (path === "") return "Ungrouped";
   // Flat rendering shows the full path, since sibling groups can share a leaf name.
   return path.split("/").join(" / ");
@@ -136,7 +137,13 @@ function sliceWorkspace(ws: Workspace, sessions: SessionResponse[], idleDecayWin
   return out;
 }
 
-// Split workspaces by per-session `group_path`; a workspace spanning groups appears once per group.
+/** What lists a Session in the Hidden section: the hidden Group above it or, as "", its own mark. Null when it lists
+ *  elsewhere; Archive and Trash outrank Hidden. */
+function hiddenUnder(s: SessionResponse): string | null {
+  return s.hidden && s.archived_at == null && s.trashed_at == null ? (s.hidden_group ?? "") : null;
+}
+
+// Split workspaces by per-session `group_path` and hiding mark; a workspace spanning several appears once for each.
 export function buildSessionGroups(
   workspaces: Workspace[],
   opts: {
@@ -157,20 +164,18 @@ export function buildSessionGroups(
   const order: string[] = [];
 
   for (const ws of workspaces) {
-    const sessionsByGroup = new Map<string, SessionResponse[]>();
+    const slices = new Map<string, { gp: string; sessions: SessionResponse[] }>();
     for (const session of ws.sessions) {
       const gp = opts.ungrouped ? "" : normalizeGroupPath(session.group_path);
-      const existing = sessionsByGroup.get(gp);
-      if (existing) existing.push(session);
-      else sessionsByGroup.set(gp, [session]);
+      const hidden = hiddenUnder(session);
+      const key = hidden === null ? `${gp}::${ws.id}` : `${gp}::${ws.id}::hidden::${hidden}`;
+      const existing = slices.get(key);
+      if (existing) existing.sessions.push(session);
+      else slices.set(key, { gp, sessions: [session] });
     }
 
-    for (const [gp, sessions] of sessionsByGroup) {
-      const sliced = sliceWorkspace(ws, sessions, opts.idleDecayWindowMs);
-      const view: SidebarWorkspaceView = {
-        key: `${gp}::${ws.id}`,
-        workspace: sliced,
-      };
+    for (const [key, { gp, sessions }] of slices) {
+      const view: SidebarWorkspaceView = { key, workspace: sliceWorkspace(ws, sessions, opts.idleDecayWindowMs) };
       const bucket = byGroup.get(gp);
       if (bucket) {
         bucket.push(view);
@@ -219,7 +224,7 @@ export function buildSessionGroups(
 }
 
 export function sidebarGroupHasLiveWorkspace(group: SidebarGroup): boolean {
-  return group.workspaces.some((v) => !workspaceIsSunk(v.workspace));
+  return group.workspaces.some((v) => workspaceIsListed(v.workspace));
 }
 
 // A pinned-but-empty project still renders its header.
@@ -227,14 +232,14 @@ export function sidebarGroupShouldRender(group: SidebarGroup): boolean {
   return group.pinnedEmpty || sidebarGroupHasLiveWorkspace(group);
 }
 
-// Workspaces whose primary session (`sessions[0]`, the triage target) is not archived.
-export function archivableWorkspaces(group: SidebarGroup): Workspace[] {
-  return group.workspaces
-    .map((v) => v.workspace)
-    .filter((ws) => {
-      const primary = ws.sessions[0];
-      return primary != null && primary.archived_at == null;
-    });
+/** What "Archive all" archives: each Session in the group's rows that is not archived or trashed yet, as a workspace
+ *  of its own, since triage acts on a workspace's first Session. */
+export function archivableSessions(group: SidebarGroup): Workspace[] {
+  return group.workspaces.flatMap(({ workspace }) =>
+    workspace.sessions
+      .filter((s) => s.archived_at == null && s.trashed_at == null)
+      .map((session) => ({ ...workspace, sessions: [session] })),
+  );
 }
 
 // A Repository header with its workspaces split into the user's Groups. Ungrouped rows, and a Group named after its
