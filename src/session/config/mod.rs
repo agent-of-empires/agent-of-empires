@@ -4813,21 +4813,28 @@ pub(crate) fn config_stamp(path: &Path) -> ConfigStamp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RevisionStamp {
+    File(ConfigStamp),
+    StateLoadable(bool),
+}
+
 static CONFIG_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static CONFIG_REVISION_STAMPS: Mutex<Option<Vec<(PathBuf, ConfigStamp)>>> = Mutex::new(None);
+static CONFIG_REVISION_STAMPS: Mutex<Option<Vec<(PathBuf, RevisionStamp)>>> = Mutex::new(None);
+static STATE_LOAD_STAMP: Mutex<Option<(ConfigStamp, bool)>> = Mutex::new(None);
 
 /// Changes whenever the effective configuration changes: the global config or any profile's
 /// override. Clients re-read values derived from the effective configuration, such as pane
-/// transcript ownership, when this moves. `state.toml` is bookkeeping, not effective
-/// configuration, so writes to it do not move this revision.
+/// transcript ownership, when this moves. `state.toml` moves it only when the file becomes
+/// loadable or unloadable, since a malformed state file fails the whole config load.
 pub fn config_revision() -> u64 {
     use std::sync::atomic::Ordering;
-    let Some(stamps) = config_revision_stamps() else {
-        return CONFIG_REVISION.load(Ordering::SeqCst);
-    };
     let mut seen = CONFIG_REVISION_STAMPS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    let Some(stamps) = config_revision_stamps() else {
+        return CONFIG_REVISION.load(Ordering::SeqCst);
+    };
     if seen.as_ref() == Some(&stamps) {
         return CONFIG_REVISION.load(Ordering::SeqCst);
     }
@@ -4835,7 +4842,7 @@ pub fn config_revision() -> u64 {
     CONFIG_REVISION.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-fn config_revision_stamps() -> Option<Vec<(PathBuf, ConfigStamp)>> {
+fn config_revision_stamps() -> Option<Vec<(PathBuf, RevisionStamp)>> {
     let app_dir = super::get_app_dir_path().ok()?;
     let profiles = app_dir.join("profiles");
     let mut paths = vec![app_dir.join("config.toml")];
@@ -4846,15 +4853,30 @@ fn config_revision_stamps() -> Option<Vec<(PathBuf, ConfigStamp)>> {
                 .map(|name| profiles.join(name).join("config.toml")),
         );
     }
-    Some(
-        paths
-            .into_iter()
-            .map(|path| {
-                let stamp = config_stamp(&path);
-                (path, stamp)
-            })
-            .collect(),
-    )
+    let mut stamps: Vec<(PathBuf, RevisionStamp)> = paths
+        .into_iter()
+        .map(|path| {
+            let stamp = config_stamp(&path);
+            (path, RevisionStamp::File(stamp))
+        })
+        .collect();
+    let state = state_path().ok()?;
+    let state_stamp = config_stamp(&state);
+    let loadable = {
+        let mut cached = STATE_LOAD_STAMP
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match *cached {
+            Some((cached_stamp, loadable)) if cached_stamp == state_stamp => loadable,
+            _ => {
+                let loadable = AppStateConfig::load().is_ok();
+                *cached = Some((state_stamp, loadable));
+                loadable
+            }
+        }
+    };
+    stamps.push((state, RevisionStamp::StateLoadable(loadable)));
+    Some(stamps)
 }
 
 impl AppStateConfig {
@@ -6463,6 +6485,24 @@ mod tests {
             .parse()
             .unwrap();
         assert!(!raw["mcp"].as_table().unwrap().contains_key("toggles"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn config_revision_moves_when_state_loadability_changes() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let path = state_path().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        super::super::atomic_write(&path, b"last_seen_version = \"1\"\n").unwrap();
+        let start = config_revision();
+        super::super::atomic_write(&path, b"[broken\n").unwrap();
+        assert!(config_revision() > start);
+        let corrupt = config_revision();
+        super::super::atomic_write(&path, b"last_seen_version = \"2\"\n").unwrap();
+        assert!(config_revision() > corrupt);
+        let repaired = config_revision();
+        super::super::atomic_write(&path, b"last_seen_version = \"3\"\n").unwrap();
+        assert_eq!(config_revision(), repaired);
     }
 
     #[test]
