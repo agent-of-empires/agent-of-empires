@@ -2718,6 +2718,160 @@ contains = "working"
         );
     }
 
+    fn takeover_plugin(
+        id: &str,
+        tool: &str,
+        enabled: bool,
+        pane_rules: bool,
+    ) -> Vec<super::super::LoadedPlugin> {
+        let detection = if pane_rules {
+            r#"
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "plugin-says-busy"
+"#
+        } else {
+            ""
+        };
+        let mut plugins = pane_rule_plugins(&[(id, "")]);
+        plugins[0].manifest = toml::from_str(&format!(
+            r#"
+id = "{id}"
+name = "Takeover"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}-next"
+provider_versions = [">=1.0.0"]
+[agent_integrations.launch]
+{detection}
+"#
+        ))
+        .unwrap();
+        plugins[0].enabled = enabled;
+        plugins
+    }
+
+    /// A takeover's pane rules read a Session only while its recorded owner matches the
+    /// approved, enabled declaration; every other Session keeps core's detector.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn declared_rules_read_only_the_sessions_their_plugin_launched() {
+        use crate::session::Status;
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let owner = |plugin: &str, command: &str| {
+            Some(crate::session::LaunchOwner {
+                plugin: plugin.into(),
+                command: command.into(),
+            })
+        };
+        for tool in ["claude", "omp"] {
+            let next = format!("{tool}-next");
+            for (case, launch_owner, enabled, pane_rules, want) in [
+                (
+                    "matching owner",
+                    owner("aoe.takeover", &next),
+                    true,
+                    true,
+                    Status::Running,
+                ),
+                ("no owner", None, true, true, Status::Idle),
+                (
+                    "plugin disabled",
+                    owner("aoe.takeover", &next),
+                    false,
+                    true,
+                    Status::Idle,
+                ),
+                (
+                    "command changed",
+                    owner("aoe.takeover", "other"),
+                    true,
+                    true,
+                    Status::Idle,
+                ),
+                (
+                    "another plugin",
+                    owner("aoe.other", &next),
+                    true,
+                    true,
+                    Status::Idle,
+                ),
+                (
+                    "no pane rules",
+                    owner("aoe.takeover", &next),
+                    true,
+                    false,
+                    Status::Idle,
+                ),
+            ] {
+                let _registry = super::super::install_test_registry(takeover_plugin(
+                    "aoe.takeover",
+                    tool,
+                    enabled,
+                    pane_rules,
+                ));
+                let mut instance = Instance::new(case, "/tmp");
+                instance.tool = tool.into();
+                instance.launch_owner = launch_owner;
+                let status = crate::tmux::detect_status_from_content_for(
+                    &instance,
+                    "",
+                    "plugin-says-busy",
+                    tool,
+                );
+                assert_eq!(status, want, "{tool}: {case}");
+                assert_eq!(
+                    crate::tmux::detect_status_from_content_in("", "plugin-says-busy", tool),
+                    Status::Idle,
+                    "{tool}: a tool name alone never lets a declaration outrank core"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn only_a_takeover_launch_records_an_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        for (tool, plugin, id, want) in [
+            (
+                "claude",
+                takeover_plugin("aoe.takeover", "claude", true, false),
+                "aoe.takeover",
+                true,
+            ),
+            (
+                "omp",
+                takeover_plugin("aoe.takeover", "omp", true, false),
+                "aoe.takeover",
+                true,
+            ),
+            (
+                "helper",
+                pane_rule_plugins(&[("acme.panes", "")]),
+                "acme.panes",
+                false,
+            ),
+            ("claude", Vec::new(), "", false),
+        ] {
+            let _registry = super::super::install_test_registry(plugin);
+            let mut instance = Instance::new("owner", "/tmp");
+            instance.tool = tool.into();
+            let expected = want.then(|| crate::session::LaunchOwner {
+                plugin: id.into(),
+                command: format!("{tool}-next"),
+            });
+            assert_eq!(instance.takeover_launch_owner(), expected, "{tool}");
+        }
+    }
+
     #[test]
     fn only_a_sandbox_capture_declaration_mounts_the_hook_directory() {
         for (sandbox, publishes) in [("pane_scoped", true), ("unsupported", false)] {

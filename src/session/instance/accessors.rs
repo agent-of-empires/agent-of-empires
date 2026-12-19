@@ -447,7 +447,7 @@ impl Instance {
 
     /// The owner a launch records: the declaration that took over a bundled fallback's tool.
     /// A declaration for any other tool is not a takeover and records none.
-    pub(super) fn takeover_launch_owner(&self) -> Option<LaunchOwner> {
+    pub(crate) fn takeover_launch_owner(&self) -> Option<LaunchOwner> {
         if !crate::plugin::bundled_agents::contains(&self.tool) {
             return None;
         }
