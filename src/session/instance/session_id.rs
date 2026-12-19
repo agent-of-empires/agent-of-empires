@@ -294,22 +294,20 @@ impl Instance {
         }
     }
 
-    /// Whether the capture context this launch runs in is a `preassigned` one.
+    /// Whether the prepared execution runs in a `preassigned` capture context.
     fn has_preassigned_context(
         &self,
         execution: Option<&super::execution::NativeExecution>,
     ) -> bool {
-        let context = match execution {
-            Some(execution) => execution.agent.capture_spec().map(|capture| {
+        execution.and_then(|execution| {
+            execution.agent.capture_spec().map(|capture| {
                 if execution.inputs.container.is_some() {
                     capture.sandbox
                 } else {
                     capture.host
                 }
-            }),
-            None => self.resolved_session_support().map(|(_, context)| context),
-        };
-        context == Some(crate::agents::SessionCaptureContext::Preassigned)
+            })
+        }) == Some(crate::agents::SessionCaptureContext::Preassigned)
     }
 
     /// Preassignment requires a directly mirrorable host OpenCode launch.
