@@ -4262,6 +4262,9 @@ impl HomeView {
     /// path and group like "new from selection". Refuses with an info dialog when the
     /// agent can't fork or nothing is captured yet.
     pub(super) fn open_fork_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",

@@ -664,6 +664,30 @@ fn active_profile_disappearance_requires_reselection() {
         assert!(view.new_dialog.is_some());
         view.handle_key(key(KeyCode::Esc), None);
 
+        view.open_fork_from_selection();
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
+        view.suggestions_focused = true;
+        view.start_suggestion(crate::tui::suggestions::Start {
+            provider: "Issues".into(),
+            source_ref: "#1".into(),
+            reason: "Review requested".into(),
+            source_text: None,
+            path: None,
+            extra_paths: Vec::new(),
+            title: "Prepared suggestion".into(),
+            initial_prompt: "Review this".into(),
+            tool: None,
+            preset: Default::default(),
+            suggestion: None,
+        });
+        assert!(!view.suggestions_focused);
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
         view.handle_key(new_session, None);
         assert!(view.new_dialog.is_none());
         assert!(view.profile_picker_dialog.is_some());
