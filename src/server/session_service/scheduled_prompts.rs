@@ -3,8 +3,9 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use super::{
-    PendingDrainGuard, SendTurnRequest, SessionCaller, SessionService, Undo,
-    MAX_QUEUED_PROMPTS_PER_SESSION, MAX_QUEUED_TEXT_BYTES,
+    evict_oldest_settled, prompt_receipt, prompt_receipt_key, PendingDrainGuard, PromptReceipt,
+    SendTurnRequest, SessionCaller, SessionService, Undo, MAX_QUEUED_PROMPTS_PER_SESSION,
+    MAX_QUEUED_TEXT_BYTES,
 };
 use crate::session::{Instance, ScheduledPrompt};
 use crate::time::Timestamp;
@@ -81,9 +82,9 @@ impl SessionService {
             .prompt_submission_for_session(id)
             .await
             .ok_or(ScheduledPromptError::NotFound)?;
-        self.persist_scheduled_prompts(id, |prompts| {
-            apply_action(prompts, action)?;
-            Ok(prompts.clone())
+        self.persist_scheduled_prompts(id, |inst| {
+            apply_action(inst, action)?;
+            Ok(inst.scheduled_prompts.clone())
         })
         .await
     }
@@ -91,7 +92,7 @@ impl SessionService {
     async fn persist_scheduled_prompts<T: Send + 'static>(
         self: &Arc<Self>,
         id: &str,
-        update: impl FnOnce(&mut Vec<ScheduledPrompt>) -> Result<T, ScheduledPromptError>,
+        update: impl FnOnce(&mut Instance) -> Result<T, ScheduledPromptError>,
     ) -> Result<T, ScheduledPromptError> {
         let (result, persisted) = self
             .mutate_instance_persisted_with(id, false, |inst| {
@@ -99,8 +100,12 @@ impl SessionService {
                     return (Err(ScheduledPromptError::NotFound), None);
                 }
                 let previous = inst.scheduled_prompts.clone();
-                let result = update(&mut inst.scheduled_prompts);
-                let undo: Undo = Box::new(move |inst| inst.scheduled_prompts = previous);
+                let receipts = inst.prompt_receipts.clone();
+                let result = update(inst);
+                let undo: Undo = Box::new(move |inst| {
+                    inst.scheduled_prompts = previous;
+                    inst.prompt_receipts = receipts;
+                });
                 (result, Some(undo))
             })
             .await
@@ -170,8 +175,8 @@ impl SessionService {
         // delivery stays visible for manual review instead of replaying automatically.
         let claim_id = prompt.id.clone();
         if self
-            .persist_scheduled_prompts(id, |prompts| {
-                let entry = find_prompt(prompts, &claim_id)?;
+            .persist_scheduled_prompts(id, |inst| {
+                let entry = find_prompt(&mut inst.scheduled_prompts, &claim_id)?;
                 entry.delivery_started = true;
                 Ok(())
             })
@@ -202,15 +207,14 @@ impl SessionService {
 
         let result = match delivery {
             Ok(_) => {
-                self.persist_scheduled_prompts(id, |prompts| {
-                    prompts.retain(|entry| entry.id != prompt.id);
-                    Ok(())
+                self.persist_scheduled_prompts(id, |inst| {
+                    retire_prompt(inst, &prompt.id, PromptReceipt::Delivered)
                 })
                 .await
             }
             Err(error) if !error.published() => {
-                self.persist_scheduled_prompts(id, |prompts| {
-                    find_prompt(prompts, &prompt.id)?.delivery_started = false;
+                self.persist_scheduled_prompts(id, |inst| {
+                    find_prompt(&mut inst.scheduled_prompts, &prompt.id)?.delivery_started = false;
                     Ok(())
                 })
                 .await
@@ -255,10 +259,33 @@ fn validate_text(text: &str) -> Result<(), ScheduledPromptError> {
     Ok(())
 }
 
+fn scheduled_receipt_key(id: &str) -> String {
+    // A dispatch outcome can replace or remove the receipt keyed by the prompt ID.
+    format!("scheduled:{}", prompt_receipt_key(id))
+}
+
+fn retire_prompt(
+    inst: &mut Instance,
+    id: &str,
+    receipt: PromptReceipt,
+) -> Result<(), ScheduledPromptError> {
+    let index = inst
+        .scheduled_prompts
+        .iter()
+        .position(|entry| entry.id == id)
+        .ok_or(ScheduledPromptError::NotFound)?;
+    inst.scheduled_prompts.remove(index);
+    let receipts = inst.prompt_receipts.get_or_insert_with(Default::default);
+    receipts.insert(scheduled_receipt_key(id), receipt);
+    evict_oldest_settled(receipts);
+    Ok(())
+}
+
 fn apply_action(
-    prompts: &mut Vec<ScheduledPrompt>,
+    inst: &mut Instance,
     action: ScheduledPromptAction,
 ) -> Result<(), ScheduledPromptError> {
+    let prompts = &mut inst.scheduled_prompts;
     match action {
         ScheduledPromptAction::Create { id, text, due_at } => {
             validate_text(&text)?;
@@ -277,10 +304,18 @@ fn apply_action(
                     Err(ScheduledPromptError::Conflict)
                 };
             }
-            if prompts.len() >= MAX_QUEUED_PROMPTS_PER_SESSION {
+            if inst
+                .prompt_receipts
+                .as_ref()
+                .is_some_and(|receipts| receipts.contains_key(&scheduled_receipt_key(&id)))
+                || prompt_receipt(inst, &id) == Some(PromptReceipt::Delivered)
+            {
+                return Ok(());
+            }
+            if inst.scheduled_prompts.len() >= MAX_QUEUED_PROMPTS_PER_SESSION {
                 return Err(ScheduledPromptError::Full);
             }
-            prompts.push(ScheduledPrompt {
+            inst.scheduled_prompts.push(ScheduledPrompt {
                 id,
                 text,
                 due_at,
@@ -301,13 +336,7 @@ fn apply_action(
             entry.due_at = Some(Timestamp::now());
             entry.delivery_started = false;
         }
-        ScheduledPromptAction::Cancel { id } => {
-            let index = prompts
-                .iter()
-                .position(|entry| entry.id == id)
-                .ok_or(ScheduledPromptError::NotFound)?;
-            prompts.remove(index);
-        }
+        ScheduledPromptAction::Cancel { id } => retire_prompt(inst, &id, PromptReceipt::Cleared)?,
     }
     Ok(())
 }
@@ -328,29 +357,35 @@ mod tests {
             text: format!("prompt {id}"),
             due_at,
         };
-        let mut prompts = Vec::new();
-        apply_action(&mut prompts, create(1, None)).unwrap();
+        let mut inst = Instance::new("scheduled", "/tmp");
+        apply_action(&mut inst, create(1, None)).unwrap();
         apply_action(
-            &mut prompts,
+            &mut inst,
             create(2, Some(now + crate::time::Duration::minutes(5))),
         )
         .unwrap();
-        apply_action(&mut prompts, create(3, Some(now))).unwrap();
-        prompts[2].delivery_started = true;
-        assert!(next_due(&prompts, now).is_none());
+        apply_action(&mut inst, create(3, Some(now))).unwrap();
+        inst.scheduled_prompts[2].delivery_started = true;
+        assert!(next_due(&inst.scheduled_prompts, now).is_none());
 
-        let id = prompts[0].id.clone();
-        apply_action(
-            &mut prompts,
-            ScheduledPromptAction::SendNow { id: id.clone() },
-        )
-        .unwrap();
-        assert_eq!(next_due(&prompts, Timestamp::now()).unwrap().id, id);
-        apply_action(&mut prompts, ScheduledPromptAction::Cancel { id }).unwrap();
+        let id = inst.scheduled_prompts[0].id.clone();
+        apply_action(&mut inst, ScheduledPromptAction::SendNow { id: id.clone() }).unwrap();
         assert_eq!(
-            next_due(&prompts, now + crate::time::Duration::minutes(6))
+            next_due(&inst.scheduled_prompts, Timestamp::now())
                 .unwrap()
-                .text,
+                .id,
+            id
+        );
+        apply_action(&mut inst, ScheduledPromptAction::Cancel { id }).unwrap();
+        apply_action(&mut inst, create(1, None)).unwrap();
+        assert_eq!(inst.scheduled_prompts.len(), 2);
+        assert_eq!(
+            next_due(
+                &inst.scheduled_prompts,
+                now + crate::time::Duration::minutes(6)
+            )
+            .unwrap()
+            .text,
             "prompt 2"
         );
     }
@@ -379,13 +414,14 @@ mod tests {
             (false, edit(), Ok(())),
         ];
         for (started, action, expected) in cases {
-            let mut prompts = vec![prompt(started)];
-            let before = prompts.clone();
-            assert_eq!(apply_action(&mut prompts, action), expected);
+            let mut inst = Instance::new("scheduled", "/tmp");
+            inst.scheduled_prompts.push(prompt(started));
+            let before = inst.scheduled_prompts.clone();
+            assert_eq!(apply_action(&mut inst, action), expected);
             if expected.is_err() {
-                assert_eq!(prompts, before);
+                assert_eq!(inst.scheduled_prompts, before);
             } else {
-                assert!(!prompts[0].delivery_started);
+                assert!(!inst.scheduled_prompts[0].delivery_started);
             }
         }
     }

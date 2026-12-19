@@ -4,14 +4,21 @@
 import { ComposerPrimitive } from "@assistant-ui/react";
 import { BUTTON_INLINE, MENU } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useSyncExternalStore } from "react";
 import { AtSign, Mic, Paperclip, Pencil, Slash } from "lucide-react";
 
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
-import { clearDraft } from "../../lib/acpDrafts";
+import {
+  clearDraft,
+  clearScheduleAttempt,
+  getDraft,
+  getScheduleAttempt,
+  saveScheduleAttempt,
+  useScheduleAttempt,
+} from "../../lib/acpDrafts";
 import { newRandomId } from "../../lib/randomId";
 import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
@@ -41,7 +48,7 @@ import {
 import { savesRecalled } from "./recallNav";
 import type { SignInContext } from "./SignInPopover";
 import { SendLaterMenu } from "./ScheduledPrompts";
-import { scheduleAttemptFor, type ScheduleAttempt, type useScheduledPrompts } from "./useScheduledPrompts";
+import { scheduleAttemptFor, type useScheduledPrompts } from "./useScheduledPrompts";
 import {
   acceptForCaps,
   composerWrapperLayout,
@@ -176,24 +183,28 @@ export function Composer(props: Props) {
   const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
   const scheduled = props.scheduled;
-  const [scheduleAttempt, setScheduleAttempt] = useState<ScheduleAttempt>();
+  const scheduleAttempt = useScheduleAttempt(sessionId);
+  const scheduleLifetime = useRef<AbortSignal | null>(null);
+  useEffect(() => {
+    const lifetime = new AbortController();
+    scheduleLifetime.current = lifetime.signal;
+    return () => lifetime.abort();
+  }, [sessionId]);
   const saveForLater = async (dueAt: string | null) => {
     const text = client.getState().text;
     if (!scheduled || !text.trim() || props.pendingAttachments.length > 0) return false;
-    const attempt = scheduleAttemptFor(scheduleAttempt, { text, dueAt, sessionId }, newRandomId);
-    setScheduleAttempt(attempt);
+    const lifetime = scheduleLifetime.current;
+    const attempt = scheduleAttemptFor(getScheduleAttempt(sessionId), { text, dueAt, sessionId }, newRandomId);
+    if (!saveScheduleAttempt(attempt)) return false;
     const result = await scheduled.update({ action: "create", id: attempt.id, text, due_at: attempt.dueAt });
-    if (result !== "saved") {
-      // Only an unknown outcome needs the same request again.
-      if (result === "refused") setScheduleAttempt(undefined);
-      return false;
-    }
-    setScheduleAttempt(undefined);
-    if (client.getState().text === text) {
+    // A replacement Composer may already have restored this draft. Let it resolve
+    // the attempt with the same ID instead of clearing text from the old mount.
+    if (lifetime?.aborted || result === "unknown" || !clearScheduleAttempt(attempt)) return result === "saved";
+    if (result === "saved" && client.getState().text === text && getDraft(sessionId) === text) {
       loadText("");
       clearDraft(sessionId);
     }
-    return true;
+    return result === "saved";
   };
 
   const submitComposer = useCallback(() => {

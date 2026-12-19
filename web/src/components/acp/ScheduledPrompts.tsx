@@ -225,7 +225,7 @@ export function ScheduledPromptRows({
       {prompts.length > 0 && (
         <ul
           aria-label="Held and scheduled messages"
-          className="mb-2 divide-y divide-surface-700 rounded-lg border border-surface-700 bg-surface-850"
+          className="mb-2 max-h-[min(12rem,25dvh)] overflow-y-auto divide-y divide-surface-700 rounded-lg border border-surface-700 bg-surface-850"
         >
           {prompts.map((prompt) => {
             const date = prompt.due_at ? new Date(prompt.due_at) : null;

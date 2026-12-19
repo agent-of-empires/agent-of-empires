@@ -60,12 +60,13 @@ test("an overdue message respects a durable Stop and sends after an explicit sta
   expect((await fetch(acp, { method: "DELETE" })).status).toBe(204);
   const id = randomUUID();
   const text = "Overdue follow-up";
-  const saved = await postAcp(serve.baseUrl, sessionId, "/scheduled-prompts", {
+  const create = {
     action: "create",
     id,
     text,
     due_at: new Date(0).toISOString(),
-  });
+  };
+  const saved = await postAcp(serve.baseUrl, sessionId, "/scheduled-prompts", create);
   expect(saved.ok).toBe(true);
   // A Retry send for a row whose delivery never started is a stale click.
   const retry = await postAcp(serve.baseUrl, sessionId, "/scheduled-prompts", { action: "retry_send", id });
@@ -81,4 +82,11 @@ test("an overdue message respects a durable Stop and sends after an explicit sta
   expect(start.ok).toBe(true);
   await expect.poll(() => replayJson(serve.baseUrl, sessionId), { timeout: 15_000 }).toContain(text);
   await expect.poll(async () => (await fetch(`${acp}/scheduled-prompts`)).json()).toEqual([]);
+
+  await serve.restart();
+  const replayedSave = await postAcp(serve.baseUrl, sessionId, "/scheduled-prompts", create);
+  expect(replayedSave.ok).toBe(true);
+  expect(await replayedSave.json()).toEqual([]);
+  const frames = (await replayFrames(serve.baseUrl, sessionId)) as { event?: { UserPromptSent?: { text?: string } } }[];
+  expect(frames.filter((frame) => frame.event?.UserPromptSent?.text === text)).toHaveLength(1);
 });

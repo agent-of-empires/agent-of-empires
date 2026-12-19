@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { ScheduleAttempt } from "../../lib/acpDrafts";
 
 interface ScheduledPrompt {
   id: string;
@@ -86,13 +87,6 @@ export function useScheduledPrompts(sessionId: string, active: boolean) {
     error,
     update,
   };
-}
-
-export interface ScheduleAttempt {
-  id: string;
-  text: string;
-  dueAt: string | null;
-  sessionId: string;
 }
 
 /**
