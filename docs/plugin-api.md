@@ -165,7 +165,7 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 
 `[agent_integrations.profile]` declares how the web dashboard and TUI render the agent's structured view, with the field names of the host's built-in agent profile. It requires `api_version >= 35` and the entry's `command`. Every field is optional.
 
-- Execution (API 53, needs `acp` in the same entry): `clear_aliases` and `compact_aliases`, `clear_requires_driven_reset`, `yolo_mode_id`, `legacy_mode_fallback`. See [Execution fields](#execution-fields-api-53).
+- Execution (API 56, needs `acp` in the same entry): `clear_aliases` and `compact_aliases`, `clear_requires_driven_reset`, `yolo_mode_id`, `legacy_mode_fallback`. See [Execution fields](#execution-fields-api-56).
 - Capabilities: `supports_exit_plan_mode`, `supports_wakeup_tools`, `emits_heartbeat_keepalives`, `supports_subagents`, `todos`, `skills`, `mobile_monitor_only`.
 - Names: `parent_meta_namespaces`, `subagent_tool_names`, `mcp_prefixes`.
 - Tool cards: `card_aliases` with `execute`, `read`, `edit`, `delete`, `search`, `fetch`, `think`; `special_titles` with `skill_names`, `schedule_names`, `harness_names`, `workflow_names`.
@@ -184,7 +184,7 @@ The presentation fields only change the payload the web dashboard and TUI receiv
 
 Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, one-shot capture patterns, native config agent, MCP handling and fullscreen probe are daemon-only and not declarable.
 
-#### Execution fields (API 53)
+#### Execution fields (API 56)
 
 The daemon executes a session's prompts with these fields, and the client profile carries the same values:
 

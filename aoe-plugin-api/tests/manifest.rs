@@ -1136,17 +1136,17 @@ fn agent_profile_execution_fields_need_api_53_acp_and_slash_tokens() {
         compact_aliases = [\"/squash\"]\nclear_requires_driven_reset = true\n\
         yolo_mode_id = \"bypass\"\nlegacy_mode_fallback = false\n";
     let body = acp_body(&format!("{EXECUTION}{ACP}"));
-    let profile = parse(53, &body).agent_integrations[0]
+    let profile = parse(56, &body).agent_integrations[0]
         .profile
         .clone()
         .unwrap();
     assert_eq!(profile.clear_aliases, ["/reset"]);
     assert_eq!(profile.yolo_mode_id.as_deref(), Some("bypass"));
     assert_eq!(profile.legacy_mode_fallback, Some(false));
-    let errors = invalid(52, &body);
-    let want = "profile execution fields require api_version >= 53";
+    let errors = invalid(55, &body);
+    let want = "profile execution fields require api_version >= 56";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
-    let errors = invalid(53, &agent(EXECUTION));
+    let errors = invalid(56, &agent(EXECUTION));
     let want = "profile execution fields require acp";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
 
@@ -1161,7 +1161,7 @@ fn agent_profile_execution_fields_need_api_53_acp_and_slash_tokens() {
         ("yolo_mode_id = \"by pass\"", "yolo_mode_id"),
     ] {
         let body = acp_body(&format!("[agent_integrations.profile]\n{fields}\n{ACP}"));
-        let errors = invalid(53, &body);
+        let errors = invalid(56, &body);
         assert!(
             errors.iter().any(|e| e.contains(want)),
             "{fields}: {errors:?}"
