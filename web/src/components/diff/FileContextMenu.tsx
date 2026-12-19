@@ -3,7 +3,7 @@ import { useClampedMenuPosition } from "../../lib/menuPosition";
 import { writeClipboard } from "../../lib/clipboard";
 import { openInNewTab } from "../../lib/openInNewTab";
 import { toastBus } from "../../lib/toastBus";
-import { ContextMenu, MenuItem } from "../ContextMenu";
+import { ContextMenu, MenuItem, MenuSeparator } from "../ContextMenu";
 
 export interface PathMenuState {
   x: number;
@@ -11,6 +11,8 @@ export interface PathMenuState {
   path: string;
   /** Where Open file reads the file's current bytes; a directory row has none and only copies its path. */
   open?: { url: string; disabled?: boolean };
+  /** Row actions listed after the path ones, such as the Files tree's create, rename and delete. */
+  actions?: { label: string; run: () => void; danger?: boolean }[];
 }
 
 interface Props {
@@ -63,7 +65,7 @@ export function FileContextMenu({ menu, onClose }: Props) {
 
   if (!menu || !pos) return null;
 
-  const { path, open } = menu;
+  const { path, open, actions } = menu;
   const copy = () => {
     void writeClipboard(path).then((ok) => {
       if (ok) toastBus.handler?.info(`Copied ${path}`);
@@ -88,6 +90,20 @@ export function FileContextMenu({ menu, onClose }: Props) {
       <MenuItem role="menuitem" onClick={copy}>
         Copy relative path
       </MenuItem>
+      {actions && actions.length > 0 && <MenuSeparator />}
+      {actions?.map(({ label, run, danger }) => (
+        <MenuItem
+          key={label}
+          role="menuitem"
+          danger={danger}
+          onClick={() => {
+            onClose();
+            run();
+          }}
+        >
+          {label}
+        </MenuItem>
+      ))}
     </ContextMenu>
   );
 }

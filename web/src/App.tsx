@@ -303,7 +303,8 @@ import { visibleToFullIndex, type DropTarget } from "./components/paneDnd";
 import type { AgentFocus } from "./components/acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./components/acp/startupWait";
 import { DiffPane } from "./components/DiffPane";
-import { FilesPane } from "./components/FilesPane";
+import { FilesPane, type FileTreeProps } from "./components/FilesPane";
+import { isWithin } from "./components/files/useFileTree";
 import { FileContentViewer } from "./components/diff/FileContentViewer";
 import { MainViewTabs } from "./components/MainViewTabs";
 import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/OverflowMenu";
@@ -781,10 +782,9 @@ function AppContent({
      *  file may have no diff against the base (full-file fallback, #1810), so
      *  it must not be auto-cleared for being absent from the diff list. */
     cited?: boolean;
-    /** An absolute path OUTSIDE the session's repo roots that the agent
-     *  touched this session (a cited `/tmp/plan.md`, `~/.claude/x.md`). Read
-     *  via the provenance-confined `/file` endpoint and rendered by
-     *  FileContentViewer instead of the git-diff viewer. See #3088. */
+    /** Read via the provenance-confined `/file` endpoint and rendered by
+     *  FileContentViewer instead of the git-diff viewer: a Files tree path, or
+     *  an absolute path outside the repo roots the agent touched (#3088). */
     external?: boolean;
   } | null>(null);
   const selectedFilePath = selectedFile?.path ?? null;
@@ -1897,16 +1897,77 @@ function AppContent({
     else handlePickView(rightPanelView === "diff" ? "agent" : "diff");
   }, [isMdUp, toggleKind, handlePickView, rightPanelView]);
 
-  const handleSelectFile = useCallback(
-    (path: string, repoName?: string, line?: number) => {
+  const openInMain = useCallback(
+    (file: NonNullable<typeof selectedFile>) => {
       if (!confirmFileEditPanes([null])) return;
-      setSelectedFile({ path, repoName, line });
+      setSelectedFile(file);
       // The file opens in the main area: a sheet over it closes and a maximized dock makes room.
       setRightMaximized(false);
       if (rightDockSheet) setDockCollapsed("right", true);
     },
     [rightDockSheet, setDockCollapsed],
   );
+
+  const handleSelectFile = useCallback(
+    (path: string, repoName?: string, line?: number) => openInMain({ path, repoName, line }),
+    [openInMain],
+  );
+
+  // Tree paths are relative to the session root, like a Diff path without a workspace repo.
+  const rootRelativeFile = selectedFile?.repoName ? null : selectedFile;
+  // A tree request that settles after a Session switch must not touch the new Session's file.
+  const treeSessionId = activeSessionId;
+  const treeSessionActive = useCallback(
+    () => activeSessionIdRef.current === treeSessionId,
+    [activeSessionIdRef, treeSessionId],
+  );
+
+  // The `/file` viewer resolves tree paths against the session root.
+  const handleOpenProjectFile = useCallback(
+    (path: string) => {
+      if (treeSessionActive()) openInMain({ path, cited: true, external: true });
+    },
+    [openInMain, treeSessionActive],
+  );
+
+  // Asked before the request, so declining keeps both the draft and the file.
+  const handleTreeBeforeChange = useCallback(
+    (path: string) => !rootRelativeFile || !isWithin(path, rootRelativeFile.path) || confirmFileEditPanes([null]),
+    [rootRelativeFile],
+  );
+
+  const handleTreeEntryMoved = useCallback(
+    (from: string, to: string) => {
+      if (!treeSessionActive()) return;
+      // One moved copy per file keeps the Agent tab's identity check with the selection.
+      const moved = new Map<object, NonNullable<typeof selectedFile>>();
+      const follow = (file: typeof selectedFile) => {
+        if (!file || file.repoName || !isWithin(from, file.path)) return file;
+        if (!moved.has(file)) moved.set(file, { ...file, path: to + file.path.slice(from.length) });
+        return moved.get(file)!;
+      };
+      setSelectedFile(follow);
+      setAgentTabFor(follow);
+    },
+    [treeSessionActive],
+  );
+
+  const handleTreeEntryDeleted = useCallback(
+    (path: string) => {
+      if (treeSessionActive())
+        setSelectedFile((file) => (file && !file.repoName && isWithin(path, file.path) ? null : file));
+    },
+    [treeSessionActive],
+  );
+
+  const fileTreeProps: FileTreeProps = {
+    readOnly: caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at,
+    selectedPath: rootRelativeFile?.path,
+    onOpenFile: handleOpenProjectFile,
+    onBeforeChange: handleTreeBeforeChange,
+    onEntryMoved: handleTreeEntryMoved,
+    onEntryDeleted: handleTreeEntryDeleted,
+  };
 
   // Open a local file reference cited in an acp transcript (Codex
   // `path:line` markdown links). Resolve the absolute path back to a
@@ -2505,16 +2566,8 @@ function AppContent({
         );
       }
       if (id === "files") {
-        // Remount on session switch so the selected file (and any in-flight
-        // read) resets instead of requesting the old path from the new
-        // session. See #3088 review.
-        return (
-          <FilesPane
-            key={activeSessionId ?? "none"}
-            sessionId={activeSessionId}
-            structured={activeSession?.view === "structured"}
-          />
-        );
+        // Remount on session switch so the tree resets instead of showing the old session's folders.
+        return <FilesPane key={activeSessionId ?? "none"} sessionId={activeSessionId} {...fileTreeProps} />;
       }
       if (id === "diff") {
         return (
@@ -2982,6 +3035,7 @@ function AppContent({
           onSelectFile={handleSelectFile}
           onOpenFileRef={handleOpenFileRef}
           onCloseFile={handleCloseFile}
+          fileTree={fileTreeProps}
           onDiffRefresh={refreshDiffFiles}
           commentsEnabled={commentsEnabled}
           commentSendEnabled={commentSendEnabled}

@@ -9,8 +9,8 @@ export function PanelsSettings() {
   return (
     <div className={`${CARD} py-3`}>
       <CheckboxRow
-        title="Edit project text files"
-        description="Allow editing existing UTF-8 text files in the Files pane. Saves refuse changes made on disk since opening."
+        title="Edit project files"
+        description="Allow editing UTF-8 text files, and creating, renaming, moving and deleting files in the Files pane. Saves refuse changes made on disk since opening."
         checked={settings.fileEditing}
         onChange={(v) => update({ fileEditing: v })}
       />
