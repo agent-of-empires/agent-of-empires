@@ -4226,12 +4226,9 @@ fn pane_accepts_automatic_input(
     if markers.is_empty() {
         // No marker says the box is drawn, but a status rule can still show the
         // agent parked on a question for a person: never type into that.
-        if let Some((Some(crate::session::Status::Waiting), _)) = instance.detect_pane_now(
-            &instance.source_profile,
-            tmux,
-            Some((&capture, 0)),
-            Some(pane),
-        ) {
+        if let Some((Some(crate::session::Status::Waiting), _)) =
+            instance.detect_pane_for_input(&instance.source_profile, tmux, (&capture, 0), pane)
+        {
             return Err(TerminalPromptBlocker::AgentWaiting.into());
         }
         // No marker says the box is drawn, so the caller's own wait stood in for it.

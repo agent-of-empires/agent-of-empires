@@ -1006,6 +1006,28 @@ impl Instance {
         Some((detection.status, detection.rule))
     }
 
+    /// [`Self::detect_pane_now`] for a check before typing into `pane`. An owned Session's
+    /// declared rules can miss a dialog or prompt box that core's manifest reads, so those win
+    /// when the declared read is idle. The displayed status stays on the plain read.
+    pub(crate) fn detect_pane_for_input(
+        &self,
+        profile: &str,
+        session: &tmux::Session,
+        capture: (&str, usize),
+        pane: &str,
+    ) -> Option<(Option<Status>, &'static str)> {
+        let status = self.detect_pane_now(profile, session, Some(capture), Some(pane));
+        if !matches!(status, Some((Some(Status::Idle), _))) {
+            return status;
+        }
+        let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
+        let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
+        let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
+        let plan = tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)?;
+        plan.owned_input_read(&tmux::utils::strip_ansi(capture.0))
+            .map_or(status, |(read, rule)| Some((Some(read), rule)))
+    }
+
     /// Whether the agent's own screen reads as idle by its manifest's rules, with no pane title
     /// or hook file (a predecessor launch can leave either behind) and not by the idle default.
     /// `None` when no manifest rule can read idle from the screen, or configured rules replace
@@ -1081,13 +1103,7 @@ impl Instance {
         } else {
             visible.map_or(tmux::InputLine::Unknown, |rows| self.input_line_of(rows))
         };
-        let status = self.detect_pane_now(profile, session, Some((&capture, lines)), Some(pane));
-        let status = match (status, plan.as_ref()) {
-            (Some((Some(Status::Idle), _)), Some(plan)) => plan
-                .owned_prompt_rule(&tmux::utils::strip_ansi(&capture))
-                .map_or(status, |rule| Some((Some(Status::Idle), rule))),
-            _ => status,
-        };
+        let status = self.detect_pane_for_input(profile, session, (&capture, lines), pane);
         // Only the visible screen, as a marker check reads it: text in the scrollback is no box
         // and no dialog.
         let screen = visible.map(tmux::utils::strip_ansi);
@@ -1603,6 +1619,19 @@ contains = "working"
             let read = plan.detect(screen, &tmux::Observation::new("", observed, true));
             assert_eq!(read.status, Some(expected), "{screen}");
         }
+
+        // An input check also sees a dialog the declared rules miss, as core's manifest reads it.
+        let dialog = "Do you want to proceed?\n  \u{276f} 1. Yes\n    2. No\n\n  Esc to cancel";
+        assert_eq!(
+            plan.detect(dialog, &tmux::Observation::new("", None, true))
+                .status,
+            Some(Status::Idle)
+        );
+        assert_eq!(
+            plan.owned_input_read(dialog).map(|read| read.0),
+            Some(Status::Waiting)
+        );
+        assert_eq!(plan.owned_input_read("quiet"), None);
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 
