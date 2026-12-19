@@ -1547,7 +1547,7 @@ impl SessionService {
             return Err(SendTurnError::RevivalRefused);
         }
         let mut receiver = None;
-        let execution = match classified_as {
+        let classified = match classified_as {
             // A turn cut for one agent must not reach a worker a resume started as another.
             Some(cut) => {
                 let (client, receiving, epoch, pinned) = self
@@ -1589,21 +1589,14 @@ impl SessionService {
                     return Err(SendTurnError::AgentChanged);
                 }
                 receiver = Some((client, receiving, epoch));
-                Some(cut.execution)
+                Some(cut)
             }
-            None => self
-                .agent_profile(id, Some(text))
-                .await
-                .map(|classified| classified.execution),
+            None => self.agent_profile(id, Some(text)).await,
         };
-        let execution = match execution {
-            Some(execution) => execution,
-            None => self.acp_supervisor.execution_for_session(id, text).await,
-        };
-        // A plugin's message never drives a reset: it reaches the agent as text.
-        let execution = match caller.message_origin() {
-            Some(_) => execution.without_driven_reset(),
-            None => execution,
+        let execution = match (classified, caller.message_origin()) {
+            (Some(classified), Some(_)) => self.plugin_message_execution(id, classified).await,
+            (Some(classified), None) => classified.execution,
+            (None, _) => self.acp_supervisor.execution_for_session(id, text).await,
         };
         let reset_yolo_mode_id = execution.yolo_mode_id.clone();
         let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
@@ -3666,6 +3659,29 @@ impl SessionService {
     }
 
     /// `pinned` under the session's configuration, as [`Self::agent_profile`] reads a pin.
+    /// A plugin's message resets only with an alias core itself drives for the agent; a
+    /// declared alias reaches the agent as text.
+    async fn plugin_message_execution(
+        &self,
+        id: &str,
+        classified: crate::acp::supervisor::Classified,
+    ) -> crate::acp::agent_profiles::Execution {
+        let config = {
+            let instances = self.instances.read().await;
+            instances.iter().find(|i| i.id == id).map(|inst| {
+                (
+                    inst.source_profile.clone(),
+                    std::path::PathBuf::from(&inst.project_path),
+                )
+            })
+        };
+        let Some((profile, project_path)) = config else {
+            let core = &crate::acp::agent_profiles::resolve(&classified.agent).execution;
+            return classified.execution.resets_only_as(core);
+        };
+        classified.for_plugin_message(&profile, &project_path).await
+    }
+
     async fn live_pin(
         &self,
         id: &str,
@@ -5519,7 +5535,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         declare_custom_reset("/new");
         // (session, queued rows, sending plugin, worker commands, rows left queued)
-        let cases: [(&str, &[&str], Option<&str>, &[&str], &[&str]); 3] = [
+        let cases: [(&str, &[&str], Option<&str>, &[&str], &[&str]); 4] = [
             (
                 "text-first",
                 &["first", "/new", "after"],
@@ -5534,8 +5550,21 @@ mod tests {
                 &["reset_session"],
                 &["after"],
             ),
-            // A plugin's message never drives a host reset.
-            ("plugin-sent", &["/new"], Some("cron"), &["prompt"], &[]),
+            // A plugin's message resets with core's `/clear` but not with a declared `/reset`.
+            (
+                "plugin-core",
+                &["/clear"],
+                Some("cron"),
+                &["reset_session"],
+                &[],
+            ),
+            (
+                "plugin-declared",
+                &["/reset"],
+                Some("cron"),
+                &["prompt"],
+                &[],
+            ),
         ];
         for (id, queued, plugin, commands, left) in cases {
             let service = persisted_queue_service(structured_idle_row(id, "claude"));
@@ -5543,7 +5572,18 @@ mod tests {
                 .acp_supervisor
                 .test_insert_worker_cmd_recording(id)
                 .await;
-            let _live = save_agent_record(id, "bridge", true);
+            let agent = if plugin.is_some() { "claude" } else { "bridge" };
+            let _live = save_agent_record(id, agent, true);
+            if plugin.is_some() {
+                let mut declared = crate::acp::agent_profiles::resolve("claude")
+                    .execution
+                    .clone();
+                declared.clear_aliases.push("/reset".into());
+                service
+                    .acp_supervisor
+                    .test_pin(id, "claude", declared)
+                    .await;
+            }
             for (n, text) in queued.iter().enumerate() {
                 service
                     .enqueue_prompt(

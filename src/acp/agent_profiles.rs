@@ -75,10 +75,10 @@ impl Execution {
         self.is_clear_command(text) || self.is_compact_command(text)
     }
 
-    /// This execution with no clear alias that drives a reset, so no prompt it classifies does.
-    pub(crate) fn without_driven_reset(mut self) -> Self {
+    /// This execution where a clear alias drives a reset only when `core` drives it too.
+    pub(crate) fn resets_only_as(mut self, core: &Self) -> Self {
         if self.clear_requires_driven_reset {
-            self.clear_aliases.clear();
+            self.clear_aliases.retain(|alias| core.drives_reset(alias));
         }
         self
     }

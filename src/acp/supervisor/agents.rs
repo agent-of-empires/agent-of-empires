@@ -154,6 +154,25 @@ impl Classified {
         .await
         .unwrap_or(fallback)
     }
+
+    /// The execution for a plugin's message: only an alias core drives for the agent resets.
+    pub(crate) async fn for_plugin_message(
+        self,
+        profile: &str,
+        project_path: &Path,
+    ) -> crate::acp::agent_profiles::Execution {
+        let fallback = self
+            .execution
+            .clone()
+            .resets_only_as(&crate::acp::agent_profiles::resolve(&self.agent).execution);
+        with_resolved_config(profile, project_path, move |cfg| {
+            let core = &crate::acp::agent_profiles::resolve_with_config(&self.agent, &cfg.session)
+                .execution;
+            self.execution.resets_only_as(core)
+        })
+        .await
+        .unwrap_or(fallback)
+    }
 }
 
 impl SessionAgent {
