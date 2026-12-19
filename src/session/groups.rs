@@ -153,12 +153,8 @@ impl GroupTree {
         tree
     }
 
+    /// Adds `path` and any missing parent; a group without its parent is on no row.
     fn ensure_group_exists(&mut self, path: &str) {
-        if self.groups_by_path.contains_key(path) {
-            return;
-        }
-
-        // Create all parent groups
         let parts: Vec<&str> = path.split('/').collect();
         let mut current_path = String::new();
 
@@ -442,6 +438,20 @@ impl GroupTree {
         out
     }
 
+    /// Remove the copy that a rename of the hidden `source` left at `target` when it stopped
+    /// before its rows followed: it holds none and carries the same mark.
+    pub(crate) fn drop_unfinished_rename(&mut self, source: &str, target: &str, rows: &[Instance]) {
+        let mark = self.group_hidden_at(target);
+        let holds = |row: &Instance| path_and_ancestors(&row.group_path).any(|p| p == target);
+        if source != target
+            && mark.is_some()
+            && mark == self.group_hidden_at(source)
+            && !rows.iter().any(holds)
+        {
+            self.delete_group(target);
+        }
+    }
+
     /// Rename a group and all its descendants to a new path.
     /// If the target path already exists, the old group is merged into it.
     pub fn rename_group(&mut self, old_path: &str, new_path: &str) {
@@ -489,7 +499,6 @@ impl GroupTree {
             }
         }
 
-        // Ensure all parent groups of new_path exist
         self.ensure_group_exists(new_path);
 
         self.rebuild_tree();
@@ -1104,6 +1113,10 @@ mod tests {
 
         tree.rename_group("projects", "existing");
         assert!(!tree.group_exists("projects") && tree.group_exists("existing"));
+
+        tree.rename_group("existing", "team/apps");
+        assert_eq!(tree.roots.len(), 1, "a missing parent is made");
+        assert_eq!(tree.roots[0].children[0].path, "team/apps");
     }
 
     #[test]

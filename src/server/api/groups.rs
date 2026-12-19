@@ -71,6 +71,11 @@ fn check_siblings_structured(rows: &[Instance], parent: &str) -> Result<()> {
         .try_for_each(check_structured)
 }
 
+/// Ends an update that would change nothing, before it writes.
+#[derive(Debug, thiserror::Error)]
+#[error("nothing to change")]
+struct AlreadyDone;
+
 fn check_row(row: &Instance, cityhall: bool) -> Result<()> {
     if cityhall {
         check_structured(row)?;
@@ -270,6 +275,7 @@ pub async fn move_group(
                         "Source group no longer exists",
                     ));
                 }
+                tree.drop_unfinished_rename(&body.source.path, &body.target.path, rows);
                 if body.source.path != body.target.path && tree.group_exists(&body.target.path) {
                     return Err(reject(StatusCode::CONFLICT, "Target group already exists"));
                 }
@@ -387,7 +393,7 @@ async fn commit_group_metadata(
     let worker_state = state.clone();
     let committed = tokio::task::spawn_blocking(move || -> Result<()> {
         let store = NativeSessionStore::open(worker_state.clone(), &group.profile, None)?;
-        (&store as &dyn SessionStore).update(|rows, groups| {
+        let updated = (&store as &dyn SessionStore).update(|rows, groups| {
             if worker_state.cityhall_mode
                 && rows
                     .iter()
@@ -435,12 +441,16 @@ async fn commit_group_metadata(
                     if !tree.group_exists(&group.path) {
                         return Err(reject(StatusCode::NOT_FOUND, "Group no longer exists"));
                     }
+                    if tree.group_hidden_at(&group.path).is_some() == hidden {
+                        return Err(AlreadyDone.into());
+                    }
                     tree.set_hidden(&group.path, hidden);
                 }
             }
             *groups = tree.get_all_groups();
             Ok(())
-        })
+        });
+        updated.or_else(|error| error.downcast::<AlreadyDone>().map(|AlreadyDone| ()))
     })
     .await;
     drop(instance_guards);
