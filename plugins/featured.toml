@@ -36,9 +36,12 @@
 #   source = "gh:agent-of-empires/example"
 #   versions = { "1.0" = "sha256:<hex>", "1.1" = "sha256:<hex>" }
 #   suggestions = true  # optional; see below
+#   provides_agents = ["example"]  # optional; see below
 #
 # `suggestions = true` flags the plugin in discover results. Set it by hand when
 # the pinned release's manifest declares `[suggestions]`.
+# `provides_agents` lists the agent ids the plugin provides; an id may appear
+# under one plugin only.
 
 [plugins."agent-of-empires.github"]
 source = "gh:agent-of-empires/plugin-github"
