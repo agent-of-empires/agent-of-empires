@@ -275,6 +275,25 @@ impl EventStore {
         )
     }
 
+    /// The failed handoffs after `seq`, and the prompts sent again after failing, in order.
+    pub fn handoffs_after(&self, session_id: &str, seq: u64) -> Vec<Event> {
+        let what = "handoffs_after";
+        let sql = format!(
+            "SELECT event_json, seq FROM acp_events
+             WHERE session_id = ?1 AND discriminant = 'PromptHandoffFailed' AND seq > {seq}
+             UNION ALL
+             SELECT event_json, seq FROM acp_events
+             WHERE session_id = ?1 AND discriminant = 'UserPromptSent' AND seq > {seq}
+               AND json_extract(event_json, '$.UserPromptSent.prompt_id') IN (
+                   SELECT json_extract(event_json, '$.PromptHandoffFailed.row_id') FROM acp_events
+                   WHERE session_id = ?1 AND discriminant = 'PromptHandoffFailed')
+             ORDER BY seq"
+        );
+        let events = query_strings(&self.reader(), &sql, what, session_id);
+        let decode = |json: &String| decode_logged(json, session_id, what);
+        events.iter().filter_map(decode).collect()
+    }
+
     /// Text of the session's first `UserPromptSent`.
     pub fn first_user_prompt(&self, session_id: &str) -> Option<String> {
         let json: String = logged(

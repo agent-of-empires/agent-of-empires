@@ -616,6 +616,18 @@ describe("Not sent and Not confirmed rows", () => {
     expect((await reload()).loadPersistedState("dismissed")?.dismissedLabelIds ?? []).toEqual([]);
   });
 
+  it("keeps a dismissal when another tab drops its Not sent row later", async () => {
+    const landed = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), notSent: true }]);
+    cacheSet("two-tabs", withOptimistic([labelled("p1", "notSent")]));
+    const otherTab = await reload();
+    expect(otherTab.loadPersistedState("two-tabs")?.optimisticRows).toHaveLength(1);
+    cacheSet("two-tabs", landed);
+    cacheSet("two-tabs", reducer(landed, { kind: "dismiss_labelled_prompt", id: "p1" }));
+    otherTab.cacheSet("two-tabs", landed);
+    expect((await reload()).loadPersistedState("two-tabs")?.dismissedLabelIds).toEqual(["p1"]);
+    otherTab.clearAcpCache();
+  });
+
   it("sweeps a gone Session's keys of each kind, alone or together, and keeps a listed one's", async () => {
     const kinds = [
       "acp-state",

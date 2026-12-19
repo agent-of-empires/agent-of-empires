@@ -513,6 +513,19 @@ impl TranscriptModel {
         }
     }
 
+    /// Settle a page's prompt by an event past the page: a failed handoff labels it, a retry
+    /// under the same id clears that.
+    pub(crate) fn observe_later_handoff(&mut self, event: &Event) {
+        let (id, failure) = match event {
+            Event::PromptHandoffFailed { row_id, failure } => (Some(row_id), Some(failure)),
+            Event::UserPromptSent { prompt_id, .. } => (prompt_id.as_ref(), None),
+            _ => return,
+        };
+        if let Some(row) = self.rows.iter_mut().find(|r| Some(&r.id) == id) {
+            row.handoff_failure = failure.cloned();
+        }
+    }
+
     /// Mark that the client holds none of the rows below this model's.
     pub(crate) fn hold_no_prior_rows(&mut self) {
         self.prior_rows_unseen = true;

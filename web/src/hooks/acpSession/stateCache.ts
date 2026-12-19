@@ -330,7 +330,10 @@ interface LabelledEntry {
   row: ActivityRow;
 }
 
+// A dismissed server label has its entry under the same key, without a row, so it is cleared with them.
 const labelledPrefix = (sessionId: string) => `${UNSENT_KEY_PREFIX}${sessionId}:`;
+const isDismissal = (key: string) =>
+  parseEntry<{ savedAt: number; dismissed?: true }>(window.localStorage.getItem(key))?.dismissed === true;
 const LABELLED_ROWS_CAP = 20;
 // Per session, the label this tab has stored for each row, so it removes only entries it wrote or read.
 const storedLabels = new Map<string, Map<string, string>>();
@@ -379,7 +382,8 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
     for (const [id, label] of stored ?? []) {
       if (live.has(id)) continue;
       try {
-        window.localStorage.removeItem(labelledPrefix(sessionId) + id);
+        const key = labelledPrefix(sessionId) + id;
+        if (!isDismissal(key)) window.localStorage.removeItem(key);
       } catch {
         labels.set(id, label);
       }
@@ -410,7 +414,6 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
   storedLabels.set(sessionId, labels);
 }
 
-// A dismissed server label is an entry without a row, so another tab saving an older state can't bring it back.
 const storedDismissals = new Map<string, readonly string[]>();
 
 const storeDismissal = (key: string) => safeSetItem(key, JSON.stringify({ savedAt: Date.now(), dismissed: true }));
@@ -426,9 +429,7 @@ function syncDismissedLabels(sessionId: string, ids: readonly string[]): void {
 
 /** Reading renews the entries, so they expire only with a Session nobody opens. */
 function readDismissedLabels(sessionId: string): string[] {
-  const keys = keysWithPrefix(labelledPrefix(sessionId)).filter(
-    (k) => parseEntry<{ savedAt: number; dismissed?: true }>(window.localStorage.getItem(k))?.dismissed,
-  );
+  const keys = keysWithPrefix(labelledPrefix(sessionId)).filter(isDismissal);
   keys.forEach(storeDismissal);
   const ids = keys.map((k) => k.slice(labelledPrefix(sessionId).length));
   storedDismissals.set(sessionId, ids);

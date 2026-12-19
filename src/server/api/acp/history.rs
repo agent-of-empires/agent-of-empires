@@ -549,6 +549,11 @@ pub async fn acp_replay(
         for (seq, event) in &page.events {
             model.apply_recorded_event(*seq, event, recorded.get(seq).copied());
         }
+        if let Some((last, _)) = page.events.last().filter(|(seq, _)| *seq < highest_seq) {
+            for event in state.acp_event_store.handoffs_after(&id, *last) {
+                model.observe_later_handoff(&event);
+            }
+        }
         (Vec::new(), Some(model.rows().to_vec()), Default::default())
     } else {
         // Only the retained reader folds frames, so only it gets their times, and
@@ -1189,6 +1194,51 @@ done
                 "rows read at {} from the end of the run, {}: 50 chunks vs 5000",
                 short.0, short.1
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rows_page_labels_its_prompts_as_the_whole_log_does() {
+        use crate::acp::state::{PromptHandoffFailure, PromptHandoffOutcome};
+        let sent = |id: &str| {
+            let mut event = prompt(id);
+            if let Event::UserPromptSent { prompt_id, .. } = &mut event {
+                *prompt_id = Some(id.into());
+            }
+            event
+        };
+        let failed = |id: &str| Event::PromptHandoffFailed {
+            row_id: id.into(),
+            failure: PromptHandoffFailure {
+                outcome: PromptHandoffOutcome::Refused,
+                reason: "worker gone".into(),
+            },
+        };
+        let log = numbered(vec![
+            sent("retried"),
+            failed("retried"),
+            sent("retried"),
+            sent("lost"),
+            agent_message("x", None),
+            failed("lost"),
+            sent("delivered"),
+        ]);
+        let fold = folded(&log);
+        let labelled = |rows: &[TranscriptRow]| {
+            let labelled = rows.iter().filter(|r| r.handoff_failure.is_some());
+            labelled.map(|r| r.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(labelled(fold.rows()), ["lost"]);
+        let (state, id) = state_with_log(&log);
+        for limit in 1..=3 {
+            for seq in 0..log.len() as u64 {
+                for cursor in [Cursor::Since(seq), Cursor::Before(seq + 2)] {
+                    let rows = rows_page(&state, &id, cursor, Some(limit)).await;
+                    let has_lost = rows.iter().any(|r| r.id == "lost");
+                    let want: &[&str] = if has_lost { &["lost"] } else { &[] };
+                    assert_eq!(labelled(&rows), want, "{cursor:?} limit {limit}");
+                }
+            }
         }
     }
 
