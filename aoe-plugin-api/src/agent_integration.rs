@@ -335,6 +335,8 @@ pub struct AgentHookEventDeclaration {
 pub enum AgentTrustLocation {
     /// The agent's config directory, else the home directory.
     ConfigDirOrHome,
+    /// The home directory, where `file` may name folders.
+    Home,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,16 +354,17 @@ pub enum AgentTrustValue {
     String(String),
 }
 
-/// One leaf written into a JSON file, such as `/projects/{path}/hasTrustDialogAccepted`.
+/// One leaf written into a JSON file, such as `/projects/{path}/hasTrustDialogAccepted`, or the
+/// project path appended to a list, such as `/trustedWorkspaces/-`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTrustDeclaration {
-    /// A single file name inside the location.
+    /// A single file name inside the location; with [`AgentTrustLocation::Home`], a relative path.
     pub file: String,
     pub location: AgentTrustLocation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir_env_var: Option<String>,
-    /// Absolute pointer with exactly one `{path}` segment that receives the project path as one key.
+    /// See [`TrustPointer`].
     pub pointer: String,
     pub value: AgentTrustValue,
     pub sandbox: AgentTrustSandbox,
@@ -419,13 +422,40 @@ impl AgentIntegrationContribution {
             self.container_config_dir(trust.config_dir_env_var.as_deref(), "/root".to_string());
         Some(format!("{dir}/{}", trust.file))
     }
+
+    /// Whether the declared hooks and trust files are one path, or one lies below the
+    /// other, in a sandbox or at their default host paths. Neither can be a directory.
+    pub fn hooks_and_trust_overlap(&self) -> bool {
+        let overlap = |a: &str, b: &str| {
+            let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
+            a.starts_with(b) || b.starts_with(a)
+        };
+        let (Some(hooks), Some(trust)) = (&self.hooks, &self.trust) else {
+            return false;
+        };
+        overlap(&hooks.settings_rel_path, &trust.file)
+            || self
+                .container_hooks_file()
+                .zip(self.container_trust_file())
+                .is_some_and(|(hooks, trust)| overlap(&hooks, &trust))
+    }
 }
 
-/// The pointer's segments, or `None` unless it is a valid trust pointer.
-pub fn parse_trust_pointer(pointer: &str) -> Option<Vec<&str>> {
+/// Where a trust pointer puts the project path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustPointer<'a> {
+    /// The segments down to the leaf. The one `{path}` segment receives the project path as a key.
+    Leaf(Vec<&'a str>),
+    /// The segments of a list the project path is appended to, from a pointer ending in `/-`,
+    /// JSON Pointer's end of a list.
+    Append(Vec<&'a str>),
+}
+
+/// The pointer's shape, or `None` unless it is a valid trust pointer.
+pub fn parse_trust_pointer(pointer: &str) -> Option<TrustPointer<'_>> {
     let rest = pointer.strip_prefix('/')?;
     let segments: Vec<&str> = rest.split('/').collect();
-    let valid = segments.len() <= AGENT_TRUST_POINTER_SEGMENTS_MAX
+    let well_formed = segments.len() <= AGENT_TRUST_POINTER_SEGMENTS_MAX
         && segments.iter().all(|segment| {
             !segment.is_empty()
                 && segment.len() <= AGENT_HOOK_STRING_MAX
@@ -435,13 +465,19 @@ pub fn parse_trust_pointer(pointer: &str) -> Option<Vec<&str>> {
         })
         && segments
             .iter()
-            .filter(|segment| **segment == "{path}")
-            .count()
-            == 1
-        && segments
-            .iter()
             .all(|segment| segment.parse::<usize>().is_err());
-    valid.then_some(segments)
+    if !well_formed {
+        return None;
+    }
+    let paths = segments
+        .iter()
+        .filter(|segment| **segment == "{path}")
+        .count();
+    match (paths, segments.split_last()) {
+        (1, _) => Some(TrustPointer::Leaf(segments)),
+        (0, Some((&"-", list))) if !list.is_empty() => Some(TrustPointer::Append(list.to_vec())),
+        _ => None,
+    }
 }
 
 /// Session-id capture owned by the plugin worker.

@@ -1377,24 +1377,45 @@ fn validate_agent_trust(
     integration: &crate::agent_integration::AgentIntegrationContribution,
     check: &mut impl FnMut(bool, String),
 ) {
-    use crate::agent_integration::{parse_trust_pointer, AgentTrustValue};
+    use crate::agent_integration::{
+        parse_trust_pointer, AgentTrustLocation, AgentTrustValue, TrustPointer,
+    };
+    let home = trust.location == AgentTrustLocation::Home;
     check(
         declaration_rel_path_ok(&trust.file)
-            && !trust.file.contains('/')
+            && (home || !trust.file.contains('/'))
             && trust.file.ends_with(".json"),
-        format!("agent_integrations[{i}].trust.file must be a single `.json` file name"),
+        format!(
+            "agent_integrations[{i}].trust.file must be a single `.json` file name, or with \
+             location = \"home\" a relative `.json` path without `..`"
+        ),
+    );
+    check(
+        !home || trust.config_dir_env_var.is_none(),
+        format!(
+            "agent_integrations[{i}].trust.config_dir_env_var is not supported with location = \"home\""
+        ),
     );
     if let Some(var) = &trust.config_dir_env_var {
         validate_config_dir_var(i, "trust", var, integration, check);
     }
+    let pointer = parse_trust_pointer(&trust.pointer);
     check(
-        parse_trust_pointer(&trust.pointer).is_some(),
+        pointer.is_some(),
         format!(
             "agent_integrations[{i}].trust.pointer must be an absolute pointer such as \
-             \"/projects/{{path}}/trusted\" with exactly one `{{path}}` segment and no empty \
-             or numeric segments"
+             \"/projects/{{path}}/trusted\" with exactly one `{{path}}` segment, or one ending \
+             in `/-` that appends to a list, and no empty or numeric segments"
         ),
     );
+    if matches!(pointer, Some(TrustPointer::Append(_))) {
+        check(
+            trust.value == AgentTrustValue::String("{path}".to_string()),
+            format!(
+                "agent_integrations[{i}].trust.value must be \"{{path}}\" with a pointer ending in `/-`"
+            ),
+        );
+    }
     if let AgentTrustValue::String(value) = &trust.value {
         check(
             declaration_text_ok(value),
@@ -1725,18 +1746,13 @@ fn validate_agent_declaration(
     if let Some(extension) = &integration.extension {
         validate_agent_extension(i, extension, integration, check);
     }
-    if integration.hooks.is_some() && integration.trust.is_some() {
-        check(
-            integration
-                .container_hooks_file()
-                .zip(integration.container_trust_file())
-                .is_none_or(|(hooks, trust)| !std::path::Path::new(&hooks).starts_with(trust)),
-            format!(
-                "agent_integrations[{i}].trust.file must not be, or contain, the sandbox path of \
-                 hooks.settings_rel_path"
-            ),
-        );
-    }
+    check(
+        !integration.hooks_and_trust_overlap(),
+        format!(
+            "agent_integrations[{i}].trust.file and hooks.settings_rel_path must not be the same \
+             path, or one below the other"
+        ),
+    );
     if let Some(launch) = &integration.launch {
         for (j, alias) in launch.aliases.iter().enumerate() {
             check(!alias.is_empty() && alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') && alias != &integration.tool && !launch.aliases[..j].contains(alias), format!("agent_integrations[{i}].launch.aliases[{j}] must be a unique lowercase agent id"));
@@ -2501,6 +2517,23 @@ impl PluginManifest {
                     format!(
                         "agent_integrations[{i}].hooks: json_named_groups, PreInvocation, \
                          PostInvocation and root_conversation_id require api_version >= 55"
+                    ),
+                );
+            }
+            if let Some(trust) = &integration.trust {
+                use crate::agent_integration::{
+                    parse_trust_pointer, AgentTrustLocation, TrustPointer,
+                };
+                let needs_56 = trust.location == AgentTrustLocation::Home
+                    || matches!(
+                        parse_trust_pointer(&trust.pointer),
+                        Some(TrustPointer::Append(_))
+                    );
+                check(
+                    self.api_version >= 56 || !needs_56,
+                    format!(
+                        "agent_integrations[{i}].trust: location = \"home\" and a pointer ending \
+                         in `/-` require api_version >= 56"
                     ),
                 );
             }

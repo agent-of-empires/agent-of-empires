@@ -1019,13 +1019,22 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                 )
             })
             .unwrap_or_default();
+        let write = match aoe_plugin_api::agent_integration::parse_trust_pointer(&trust.pointer) {
+            Some(aoe_plugin_api::agent_integration::TrustPointer::Append(list)) => format!(
+                "appends the project path to /{} in",
+                display_command(&list.join("/"))
+            ),
+            _ => format!(
+                "writes {} = {} into",
+                display_command(&trust.pointer),
+                match &trust.value {
+                    AgentTrustValue::Bool(value) => value.to_string(),
+                    AgentTrustValue::String(value) => format!("{:?}", display_command(value)),
+                }
+            ),
+        };
         lines.push(format!(
-            "  trust: writes {} = {} into ~/{}{} (sandbox: {:?}); kept on uninstall",
-            display_command(&trust.pointer),
-            match &trust.value {
-                AgentTrustValue::Bool(value) => value.to_string(),
-                AgentTrustValue::String(value) => format!("{:?}", display_command(value)),
-            },
+            "  trust: {write} ~/{}{} (sandbox: {:?}); kept on uninstall",
             display_command(&trust.file),
             relocated,
             trust.sandbox
