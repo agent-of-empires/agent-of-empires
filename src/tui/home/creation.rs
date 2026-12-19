@@ -5,8 +5,8 @@ use super::*;
 use crate::tui::dialogs::{CreateHookFailedAction, DialogResult};
 
 impl HomeView {
-    /// `tool`, or the tool the daemon resolves when the dialog chose none. Empty when no
-    /// agent is available; the daemon refuses that creation.
+    /// `tool`, or the profile's first available tool when the dialog chose none (it ignores
+    /// `session.default_tool`). Empty when no agent is available; the daemon refuses that creation.
     pub(super) fn tool_or_default(&self, tool: &str, profile: &str) -> String {
         let available = self.available_tools.for_profile(profile);
         crate::agents::resolve_default_tool(

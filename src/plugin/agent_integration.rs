@@ -595,8 +595,8 @@ impl AgentAvailability {
 }
 
 /// `Unavailable` only when no native agent or bundled fallback has `tool`, no installed
-/// plugin declares it (a disabled or unapproved one is held, not missing), and the featured
-/// index names a provider. Callers rule out a configured custom agent first.
+/// plugin declares it (a disabled or unapproved one is held, not missing), the featured
+/// index names a provider, and that provider plugin is not installed. Callers rule out a configured custom agent first.
 pub(crate) fn agent_availability(
     registry: &super::PluginRegistry,
     featured: &super::featured::FeaturedIndex,
@@ -613,10 +613,12 @@ pub(crate) fn agent_availability(
             .any(|entry| entry.tool == tool)
     });
     match featured.provider_of_agent(tool) {
-        Some((plugin_id, entry)) if !declared => AgentAvailability::Unavailable {
-            plugin_id: plugin_id.to_owned(),
-            source: entry.source.clone(),
-        },
+        Some((plugin_id, entry)) if !declared && registry.get(plugin_id).is_none() => {
+            AgentAvailability::Unavailable {
+                plugin_id: plugin_id.to_owned(),
+                source: entry.source.clone(),
+            }
+        }
         _ => AgentAvailability::Available,
     }
 }
@@ -4827,6 +4829,15 @@ api_version = 36
             // Installed but disabled: held, not missing.
             ("xagent", vec![(declaration, false)], false),
             ("unlisted", vec![], false),
+            // The provider is installed but does not declare the agent: not missing.
+            (
+                "xagent",
+                vec![(
+                    bundled_manifest("acme.x", 28, "other", "launch command"),
+                    false,
+                )],
+                false,
+            ),
         ];
         for (tool, plugins, unavailable) in cases {
             let got = agent_availability(&test_registry(&plugins), &featured, tool);
