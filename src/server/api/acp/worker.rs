@@ -1035,48 +1035,6 @@ async fn check_switch_target(
     Ok(from_agent)
 }
 
-/// Refuse a yolo switch to a target whose cached mode option lacks the stored mode: the
-/// spawn would skip the mode and run the target's default. A target with no cached mode
-/// option is unknown, so it passes.
-async fn check_switch_keeps_mode(
-    instance: &crate::session::Instance,
-    target: &str,
-) -> Result<(), Response> {
-    let Some(mode) = instance
-        .acp_mode_id
-        .as_deref()
-        .filter(|_| instance.yolo_mode)
-    else {
-        return Ok(());
-    };
-    let catalog = tokio::task::spawn_blocking(crate::acp::option_catalog::load)
-        .await
-        .unwrap_or_default();
-    // Matches the mode dispatcher's comparison.
-    let normalize = |id: &str| id.replace('_', "").to_lowercase();
-    let mut mode_options = catalog
-        .agents
-        .get(target)
-        .into_iter()
-        .flat_map(|entry| &entry.options)
-        .filter(|opt| opt.category == crate::acp::state::ConfigOptionCategory::Mode)
-        .peekable();
-    if mode_options.peek().is_none()
-        || mode_options.any(|opt| {
-            opt.options
-                .iter()
-                .any(|choice| normalize(&choice.value) == normalize(mode))
-        })
-    {
-        return Ok(());
-    }
-    Err((
-        StatusCode::CONFLICT,
-        format!("{target} does not offer this session's mode {mode}"),
-    )
-        .into_response())
-}
-
 async fn complete_agent_switch(
     state: &Arc<AppState>,
     store: Arc<crate::server::session_store::NativeSessionStore>,
@@ -1180,9 +1138,6 @@ pub async fn switch_acp_agent(
         Ok(agent) => agent,
         Err(resp) => return resp,
     };
-    if let Err(resp) = check_switch_keeps_mode(&instance, &target).await {
-        return resp;
-    }
     let instance =
         match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
             Ok(instance) => instance,
@@ -1251,7 +1206,7 @@ pub async fn switch_acp_agent(
 
     // A new backend starts a fresh session. Effort and mode vocabularies are
     // adapter-specific, so the old picks are dropped too. A yolo session keeps
-    // its mode (checked above): clearing it would fall back to the bypass mode.
+    // its mode: clearing it would fall back to the new agent's bypass mode.
     let request = SpawnRequest {
         account: crate::server::acp_reconciler::launch_account(&switched),
         launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
@@ -3082,41 +3037,6 @@ mod tests {
             let live = memory.iter().find(|i| i.id == id).expect("instance");
             assert_eq!(live.agent_model.as_deref(), expected);
             assert_eq!(live.agent_name.as_deref(), Some("codex"));
-        }
-    }
-
-    /// A yolo switch is refused, before anything moves, when the target's cached
-    /// mode option lacks the stored mode.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_yolo_switch_needs_a_target_that_offers_its_mode() {
-        use serde_json::{from_value, json};
-        let _tmp = crate::session::test_support::isolate_app_dir();
-        let mode = from_value(json!({
-            "id": "mode", "name": "Mode", "category": "mode", "current_value": "",
-            "options": [{"value": "read-only", "name": "r"}, {"value": "full-access", "name": "f"}],
-        }));
-        crate::acp::option_catalog::record("codex", &[mode.unwrap()], String::new()).unwrap();
-        // (stored mode, refused)
-        for (stored, refused) in [("plan", true), ("full-access", false)] {
-            let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-mode");
-            inst.view = crate::session::View::Structured;
-            inst.agent_name = Some("claude".into());
-            inst.yolo_mode = true;
-            inst.acp_mode_id = Some(stored.into());
-            let check = check_switch_keeps_mode(&inst, "codex").await;
-            assert_eq!(check.is_err(), refused, "{stored}");
-            if refused {
-                let id = inst.id.clone();
-                let req = Ok(Json(from_value(json!({"target": "codex"})).unwrap()));
-                let resp = switch_acp_agent(State(seeded_state(inst).await), Path(id), req).await;
-                assert_eq!(resp.into_response().status(), StatusCode::CONFLICT);
-                let rows =
-                    crate::server::test_support::load_instances_from_disk_for_test("default");
-                let row = &rows[0];
-                let kept = (row.agent_name.as_deref(), row.acp_mode_id.as_deref());
-                assert_eq!(kept, (Some("claude"), Some("plan")));
-            }
         }
     }
 
