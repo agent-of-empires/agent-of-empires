@@ -1863,8 +1863,15 @@ mod tests {
             Some(owner)
         };
         assert!(!held(launch, Some(dead.clone())), "dead");
+        // Both processes can start in the same clock tick, so the birth is set too.
         assert!(
-            !held(launch, with(|owner| owner.pid = std::process::id())),
+            !held(
+                launch,
+                with(|owner| {
+                    owner.pid = std::process::id();
+                    owner.birth.start_id = "other".into();
+                })
+            ),
             "reused PID"
         );
         assert!(held(launch, None), "no owner");
