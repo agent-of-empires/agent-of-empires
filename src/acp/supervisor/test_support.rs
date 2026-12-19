@@ -7,10 +7,12 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 
 use super::{
-    lock_recover, BroadcastSink, ChannelSink, Launcher, Persisted, ResumeKind, ResumeReservation,
-    ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
+    lock_recover, BroadcastSink, Launcher, ResumeKind, SpawnRequest, Supervisor, WorkerHandle,
+    WorkerKind,
 };
-use crate::acp::acp_client::{AcpClient, AcpError, SpawnConfig, TurnTracker};
+use super::{ChannelSink, Persisted, ResumeReservation, ResumeReservationOutcome, SupervisorError};
+use crate::acp::acp_client::SpawnConfig;
+use crate::acp::acp_client::{AcpClient, AcpError, TurnTracker};
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::approvals::Nonce;
 use crate::acp::event_store::EventStore;
