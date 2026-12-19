@@ -754,15 +754,19 @@ mod tests {
             "tmux answered early"
         );
 
-        let pid: u32 = std::fs::read_to_string(&started)
-            .ok()
-            .and_then(|pid| pid.trim().parse().ok())
-            .expect("tmux was slow: its server had not reached the config after 2 s");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let pid: u32 = loop {
+            let marker = std::fs::read_to_string(&started).unwrap_or_default();
+            if let Ok(pid) = marker.trim().parse() {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "tmux never reached its config");
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let birth = crate::process::process_birth_identity(pid)
             .unwrap()
             .expect("the server died with its client");
         std::fs::write(&go, "").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
         while !loaded.exists() {
             assert!(
                 crate::process::process_birth_is_live(pid, &birth).unwrap() || loaded.exists(),
