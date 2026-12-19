@@ -1591,11 +1591,11 @@ impl SessionService {
             }
             (_, mode) => mode,
         };
-        // A plugin-delivered turn must run under the session's persisted explicit mode.
-        if matches!(
-            caller,
-            SessionCaller::Plugin { .. } | SessionCaller::PluginMessage { .. }
-        ) {
+        // A plugin-delivered turn must run under the session's persisted explicit mode. A queued
+        // row the plugin did not send (`Plugin` without `reclassify_plugin_turn`) is the user's.
+        if matches!(caller, SessionCaller::PluginMessage { .. })
+            || (matches!(caller, SessionCaller::Plugin { .. }) && reclassify_plugin_turn)
+        {
             if let Some(mode_id) = &acp_mode_id {
                 if let Err(e) = self.acp_supervisor.set_mode_confirmed(id, mode_id).await {
                     return Err(SendTurnError::ModeApplication(e));
@@ -8394,49 +8394,47 @@ blocked_markers = ["reached the concurrent session limit"]
         );
     }
 
-    /// A session-sent row drained on a plugin-created session keeps the creator's caller (mode
-    /// reassertion) while the sender is still recorded.
+    /// On a plugin-created session, only a row a plugin queued is held to the stored mode; a
+    /// row without `origin_plugin` (the user's, or a session's) is delivered as an ordinary
+    /// prompt. The sender is recorded either way.
     #[tokio::test]
     #[serial_test::serial]
-    async fn draining_a_session_row_keeps_the_creator_caller() {
+    async fn only_a_plugin_queued_row_reasserts_the_stored_mode() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let id = "session-sender-plugin-drain";
-        let mut row = structured_idle_row(id, "claude");
-        row.created_by_plugin = Some("cron".into());
-        row.acp_mode_id = Some("plan".into());
-        let service = persisted_queue_service(row);
-        let cmds = service
-            .acp_supervisor
-            .test_insert_worker_cmd_recording(id)
-            .await;
-        let _live = save_agent_record(id, "claude", true);
-        service
-            .enqueue_prompt(
-                id,
-                "a".into(),
-                "queued".into(),
-                vec![],
-                None,
-                QueueSender {
-                    plugin: None,
-                    session: Some("peer-1".into()),
-                    origin: crate::daemon::PromptOrigin::Mcp,
-                },
-            )
-            .await
-            .unwrap();
-        service.drain_queued_prompts_once(id).await;
-        assert!(cmds.lock().unwrap().contains(&"set_mode"));
-        let sender = service
-            .acp_event_store
-            .replay_from(id, 0)
+        for (n, (plugin, reasserts)) in [(None, false), (Some("cron"), true)]
             .into_iter()
-            .find_map(|(_, e)| match e {
-                crate::acp::Event::UserPromptSent { origin_session, .. } => Some(origin_session),
-                _ => None,
+            .enumerate()
+        {
+            let id = &format!("session-sender-plugin-drain-{n}");
+            let mut row = structured_idle_row(id, "claude");
+            row.created_by_plugin = Some("cron".into());
+            row.acp_mode_id = Some("plan".into());
+            let service = persisted_queue_service(row);
+            let cmds = service
+                .acp_supervisor
+                .test_insert_worker_cmd_recording(id)
+                .await;
+            let _live = save_agent_record(id, "claude", true);
+            let sender = QueueSender {
+                plugin: plugin.map(str::to_string),
+                session: Some("peer-1".into()),
+                origin: crate::daemon::PromptOrigin::Mcp,
+            };
+            let queued =
+                service.enqueue_prompt(id, "a".into(), "queued".into(), vec![], None, sender);
+            queued.await.unwrap();
+            service.drain_queued_prompts_once(id).await;
+            assert_eq!(
+                cmds.lock().unwrap().contains(&"set_mode"),
+                reasserts,
+                "{plugin:?}"
+            );
+            let delivered = service.acp_event_store.replay_from(id, 0).into_iter().any(|(_, e)| {
+                matches!(e, crate::acp::Event::UserPromptSent { origin_session: Some(s), .. } if s == "peer-1")
             });
-        assert_eq!(sender, Some(Some("peer-1".to_string())));
-        crate::process::worker_registry::delete(id).ok();
+            assert!(delivered, "{plugin:?}");
+            crate::process::worker_registry::delete(id).ok();
+        }
     }
 
     #[test]
