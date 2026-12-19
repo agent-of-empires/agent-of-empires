@@ -1047,9 +1047,16 @@ impl Instance {
         } else {
             tmux::utils::pane_height_at(pane).map(|height| visible_rows(frame, height))
         };
+        let Some(rows) = visible else {
+            // No visible rows to hand core: an owned Session's dialog check cannot run.
+            return if plan.is_owned() {
+                Some((None, CAPTURE_FAILED_RULE))
+            } else {
+                status
+            };
+        };
         let idle = matches!(status, Some((Some(Status::Idle), _)));
-        visible
-            .and_then(|rows| plan.owned_input_read(&tmux::utils::strip_ansi(rows), idle))
+        plan.owned_input_read(&tmux::utils::strip_ansi(rows), idle)
             .map_or(status, |(read, rule)| Some((Some(read), rule)))
     }
 

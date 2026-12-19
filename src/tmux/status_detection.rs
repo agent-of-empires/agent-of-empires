@@ -167,6 +167,10 @@ impl<'a> DetectionPlan<'a> {
             .chain(self.owned.then_some(LEGACY_RUNNING_HOOK_MAX_AGE))
     }
 
+    pub fn is_owned(&self) -> bool {
+        self.owned
+    }
+
     /// For an owned plan, what core's detector reads from the `visible` rows for an input check:
     /// a dialog it reads as waiting whatever the declared status, or, when the declared read is
     /// `idle`, its prompt-box rule (ADR 0008).
