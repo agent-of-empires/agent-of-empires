@@ -50,11 +50,9 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
     let stopped = false;
-    let openedAt = 0;
 
     const connect = () => {
       timer = undefined;
-      openedAt = 0;
       const protocol = window.location.protocol === "https:" ? "wss" : "ws";
       const socket = new WebSocket(
         `${protocol}://${window.location.host}/api/sessions/status/ws`,
@@ -63,7 +61,6 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       ws = socket;
       socket.onopen = () => {
         if (!stopped && ws === socket) {
-          openedAt = Date.now();
           setOutage(() => null);
         }
       };
@@ -109,7 +106,6 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       socket.onclose = () => {
         if (stopped || ws !== socket) return;
         ws = null;
-        openedAt = 0;
         markClosed();
         timer = setTimeout(connect, retryDelayMs(++attempt));
       };
@@ -141,15 +137,14 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     const hide = () => {
       if (hiddenAt === 0) hiddenAt = Date.now();
     };
-    // A socket the browser still reports open can be dead after a suspend, so a suspend-length resume
-    // redials it. A replacement that completed its handshake while hidden is already fresh.
+    // A socket the browser still reports open can be dead after a suspend, even one that opened while
+    // hidden, so every suspend-length resume redials.
     const resume = () => {
       if (document.visibilityState !== "visible") return;
       if (hiddenAt === 0) return;
       const hiddenStarted = hiddenAt;
       hiddenAt = 0;
       if (!hiddenLongEnough(hiddenStarted)) return;
-      if (openedAt > hiddenStarted) return;
       redial();
     };
     const onVisibility = () => {

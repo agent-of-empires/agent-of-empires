@@ -171,28 +171,6 @@ describe("useSessionStatusStream", () => {
     expect(FakeSocket.all).toHaveLength(3);
   });
 
-  it("keeps a stream that opened while hidden through the resume", () => {
-    mount();
-    const first = FakeSocket.all[0]!;
-    act(() => first.onopen?.());
-
-    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
-    act(() => document.dispatchEvent(new Event("visibilitychange")));
-    act(() => void vi.advanceTimersByTime(5_000));
-    act(() => first.onclose?.());
-    act(() => void vi.advanceTimersByTime(200));
-    const replacement = FakeSocket.all[1]!;
-    act(() => replacement.onopen?.());
-
-    // This replacement completed its handshake while hidden; returning must not replace it again.
-    act(() => void vi.advanceTimersByTime(1_000));
-    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
-    act(() => document.dispatchEvent(new Event("visibilitychange")));
-
-    expect(replacement.close).not.toHaveBeenCalled();
-    expect(FakeSocket.all).toHaveLength(2);
-  });
-
   it("redials on pageshow after a pagehide without a visibilitychange", () => {
     mount();
     const first = FakeSocket.all[0]!;
