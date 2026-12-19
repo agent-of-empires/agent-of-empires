@@ -464,10 +464,14 @@ impl Instance {
         let Some(owner) = &self.launch_declaration else {
             return false;
         };
-        self.declared_agent().is_some_and(|declared| {
-            declared.plugin_id() == owner.plugin
-                && declared.contribution().command.as_deref() == Some(owner.command.as_str())
-        })
+        let Ok(config) = crate::plugin::agent_integration::effective_config(self) else {
+            return false;
+        };
+        self.declared_agent_in(&config.session)
+            .is_some_and(|declared| {
+                declared.plugin_id() == owner.plugin
+                    && declared.contribution().command.as_deref() == Some(owner.command.as_str())
+            })
     }
 
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.

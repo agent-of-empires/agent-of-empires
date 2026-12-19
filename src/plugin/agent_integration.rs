@@ -1921,7 +1921,9 @@ fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
 /// The repo layer is deliberately absent. Repo `custom_agents` merges to empty,
 /// so it cannot change ownership, while reading it opens a git repository per
 /// call and would let a malformed repo file fail a proven decision closed.
-fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session::Config>, ()> {
+pub(crate) fn effective_config(
+    instance: &Instance,
+) -> Result<std::sync::Arc<crate::session::Config>, ()> {
     config_for_profile(&instance.effective_profile())
 }
 
