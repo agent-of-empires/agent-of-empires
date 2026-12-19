@@ -457,23 +457,42 @@ fn fix_plan<'a>(
     resolve: impl Fn(&str) -> Option<&'a ResolvedAcpAgent>,
     requested: &[String],
     all: bool,
-) -> Result<FixPlan, Vec<String>> {
+) -> Result<FixPlan, String> {
     use crate::acp::adapters;
     let everything = all || requested.is_empty();
-    let resolve =
-        |n: &str| resolve(n).or_else(|| rows.iter().copied().find(|r| r.spec.command == n));
+    let find = |n: &str| resolve(n).or_else(|| rows.iter().copied().find(|r| r.spec.command == n));
     let unknown: Vec<String> = requested
         .iter()
-        .filter(|n| !adapters::is_bundled(n) && resolve(n).is_none())
+        .filter(|n| !adapters::is_bundled(n) && find(n).is_none())
         .cloned()
         .collect();
     if !unknown.is_empty() {
-        return Err(unknown);
+        return Err(format!(
+            "Unknown adapter(s): {}. Use an agent id ({}) or one of: {}.",
+            unknown.join(", "),
+            rows.iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            adapters::BUNDLED_ADAPTERS
+                .iter()
+                .map(|a| a.binary)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for n in requested.iter().filter(|n| adapters::is_bundled(n)) {
+        if let Some(row) = resolve(n).filter(|r| !adapters::is_bundled(&r.spec.command)) {
+            return Err(format!(
+                "`{n}` is a bundled adapter and also names agent {}, which runs `{}`. Use the agent id or run without ambiguity.",
+                row.id, row.spec.command
+            ));
+        }
     }
     let mut selected: Vec<&ResolvedAcpAgent> = if everything {
         rows.to_vec()
     } else {
-        requested.iter().filter_map(|n| resolve(n)).collect()
+        requested.iter().filter_map(|n| find(n)).collect()
     };
     let mut ids = std::collections::HashSet::new();
     selected.retain(|r| ids.insert(r.id.as_str()));
@@ -555,19 +574,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     if fix {
         match fix_plan(&rows, |n| registry.resolved(n), &adapter, all_adapters) {
-            Err(unknown) => anyhow::bail!(
-                "Unknown adapter(s): {}. Use an agent id ({}) or one of: {}.",
-                unknown.join(", "),
-                rows.iter()
-                    .map(|r| r.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                crate::acp::adapters::BUNDLED_ADAPTERS
-                    .iter()
-                    .map(|a| a.binary)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            Err(message) => anyhow::bail!(message),
             Ok(plan) => {
                 for hint in &plan.hints {
                     if json {
@@ -1651,6 +1658,11 @@ mod tests {
         let mut foreign = plugin.clone();
         foreign.spec.command = "pi-acp".into();
         assert!(bundled_owner(&foreign).is_none() && bundled_owner(&base).is_some());
+        let mut clash = bare.clone();
+        clash.id = "claude-agent-acp".into();
+        let resolve = |n: &str| Some(&clash).filter(|r| r.answers_to(n));
+        let ambiguous = fix_plan(&[&clash], resolve, &["claude-agent-acp".into()], false);
+        assert!(ambiguous.unwrap_err().contains("acme-acp-aoe-test-absent"));
         assert_eq!(row_problems(&unavailable), ["cannot launch"]);
     }
 }
