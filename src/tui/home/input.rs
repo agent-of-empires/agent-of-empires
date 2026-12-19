@@ -6854,9 +6854,11 @@ impl HomeView {
                 } else {
                     self.start_live_send()
                 };
-                // Nothing to enter on the live row, or on one being created or deleted: the
-                // keys must not stay with a Session left behind.
-                if enter.is_none() {
+                // The keys must not stay with a Session left behind, not even while the clicked
+                // one prepares. A repeated click joins that preparation, so keep it.
+                if enter.is_some() {
+                    self.exit_live_send_if_active();
+                } else {
                     self.leave_live();
                 }
                 enter

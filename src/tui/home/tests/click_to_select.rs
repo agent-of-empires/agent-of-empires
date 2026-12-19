@@ -358,6 +358,7 @@ fn a_press_leaves_live_mode_only_away_from_the_preview() {
 fn a_second_click_joins_the_live_entry_still_being_prepared() {
     use crate::tui::home::live_send::LiveSendTarget;
     let mut env = create_test_env_with_sessions(1);
+    setup_inner(&mut env);
     let _driver = env.view.session_feed.engagement_native_driver_for_test();
     let id = env.view.selected_session.clone().unwrap();
     for _ in 0..2 {
@@ -366,6 +367,10 @@ fn a_second_click_joins_the_live_entry_still_being_prepared() {
             .unwrap();
         assert!(env.view.pending_native_attachment.is_some());
     }
+    // One too slow for a double-click asks again, without dropping what is under way.
+    let action = env.view.handle_click(5, 1);
+    assert_eq!(action, Some(Action::EnterLiveSend(id)));
+    assert!(env.view.pending_native_attachment.is_some());
 }
 
 /// A cold Session takes a moment to go live. A press away in between must win.
@@ -552,6 +557,10 @@ fn click_on_other_session_while_live_switches_target() {
         action,
         Some(crate::tui::app::Action::EnterLiveSend(id_b)),
         "clicking a different session row while live must switch the live target"
+    );
+    assert!(
+        env.view.live_send.is_none(),
+        "keys typed before the new session is ready must not reach the old one"
     );
 }
 
