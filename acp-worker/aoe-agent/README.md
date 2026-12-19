@@ -11,9 +11,12 @@ keeps ownership of the disk and the shell.
 The adapter advertises HTTP and SSE MCP support and connects the stdio, HTTP
 and SSE servers passed to `session/new` and `session/load`. Each server has a
 bounded connect timeout; a failure is logged to stderr and skipped. Its tools
-are exposed as `mcp__<server>__<tool>`. An MCP header or env value starting
-with `!` runs the rest through `/bin/sh -c` in the session directory; empty or
-failed output omits the entry.
+are exposed as `mcp__<server>__<tool>`: characters outside `[a-zA-Z0-9_-]`
+become `_`, collisions get a numeric suffix, and keys are capped at 64
+characters. An MCP header or env value starting with `!` runs the rest through
+`/bin/sh -c` in the session directory; empty or failed output omits the entry.
+Stdio servers and these helpers inherit only the default safe environment
+variables plus configured env values.
 
 ## Skills
 

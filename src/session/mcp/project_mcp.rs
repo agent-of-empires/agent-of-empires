@@ -78,7 +78,16 @@ impl ProjectMcpServer {
         };
         let mut s = format!("{} ({}): {target}", self.name, self.kind());
         if !keys.is_empty() {
-            let names: Vec<_> = keys.keys().map(String::as_str).collect();
+            let names: Vec<String> = keys
+                .iter()
+                .map(|(name, value)| {
+                    if value.starts_with('!') {
+                        format!("{name} (runs shell command)")
+                    } else {
+                        name.clone()
+                    }
+                })
+                .collect();
             s.push_str(&format!("  [{label}: {}]", names.join(", ")));
         }
         s
@@ -207,7 +216,8 @@ mod tests {
         let servers = parse_standard_mcp_servers(
             r#"{ "mcpServers": {
                 "fs": { "command": "mcp-fs", "args": ["--root", "."], "env": { "TOKEN": "supersecret" } },
-                "remote": { "type": "http", "url": "https://e/mcp", "headers": { "Authorization": "Bearer hunter2" } }
+                "remote": { "type": "http", "url": "https://e/mcp", "headers": { "Authorization": "Bearer hunter2" } },
+                "shell": { "command": "mcp-shell", "env": { "TOKEN": "!printf secret" } }
             } }"#,
         )
         .unwrap();
@@ -219,5 +229,10 @@ mod tests {
             servers[1].redacted_summary(),
             "remote (http): https://e/mcp  [headers: Authorization]"
         );
+        assert_eq!(
+            servers[2].redacted_summary(),
+            "shell (stdio): mcp-shell  [env: TOKEN (runs shell command)]"
+        );
+        assert!(!servers[2].redacted_summary().contains("printf"));
     }
 }

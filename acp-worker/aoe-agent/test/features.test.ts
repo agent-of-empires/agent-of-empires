@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MAX_STEPS_ENV } from "../src/stepBudget.ts";
 
 const agentEntry = new URL("../src/index.ts", import.meta.url).pathname;
 const echoServer = new URL(
@@ -154,17 +155,21 @@ function startWorker(
   env: Record<string, string>,
   children: ChildProcessWithoutNullStreams[],
 ): Worker {
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    AOE_AGENT_MODEL: "claude-test",
+    ANTHROPIC_API_KEY: "isolated-test",
+    ANTHROPIC_BASE_URL: provider.url,
+  };
+  // Inherited settings must not change the test's own environment.
+  delete childEnv.AOE_ARTIFACT_DIR;
+  delete childEnv[MAX_STEPS_ENV];
+  Object.assign(childEnv, env);
   const child = spawn(
     process.execPath,
     ["--experimental-strip-types", agentEntry],
     {
-      env: {
-        ...process.env,
-        AOE_AGENT_MODEL: "claude-test",
-        ANTHROPIC_API_KEY: "isolated-test",
-        ANTHROPIC_BASE_URL: provider.url,
-        ...env,
-      },
+      env: childEnv,
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
     },

@@ -84,6 +84,13 @@ async function closeAllMcp(): Promise<void> {
   await Promise.allSettled(closers.map((close) => close()));
 }
 
+async function retireSessionMcp(session: SessionState): Promise<void> {
+  mcpClosers.delete(session.closeMcp);
+  await session.closeMcp();
+  session.mcpTools = {};
+  session.closeMcp = async () => undefined;
+}
+
 async function handlePrompt(
   params: acp.PromptRequest,
   client: acp.AgentContext,
@@ -532,11 +539,16 @@ async function startSession(
   for (const skill of skills) {
     if (!catalog.has(skill.name)) catalog.set(skill.name, skill);
   }
+  // A new conversation or a reload replaces the worker's active integration.
+  // Retire other sessions' MCP clients without dropping their state, so a late
+  // prompt on an older session still works after a /clear.
+  for (const [id, existing] of sessions) {
+    if (id !== sessionId) await retireSessionMcp(existing);
+  }
   const previous = sessions.get(sessionId);
   if (previous) {
     sessions.delete(sessionId);
-    mcpClosers.delete(previous.closeMcp);
-    await previous.closeMcp();
+    await retireSessionMcp(previous);
   }
   const mcp = await connectMcpServers(mcpServers, cwd);
   const state: SessionState = {
@@ -553,6 +565,11 @@ async function startSession(
     mcpTools: mcp.tools,
     closeMcp: mcp.close,
   };
+  const raced = sessions.get(sessionId);
+  if (raced) {
+    sessions.delete(sessionId);
+    await retireSessionMcp(raced);
+  }
   sessions.set(sessionId, state);
   mcpClosers.add(mcp.close);
   return state;

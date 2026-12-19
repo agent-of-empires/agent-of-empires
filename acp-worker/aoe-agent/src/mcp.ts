@@ -11,7 +11,10 @@ import type * as acp from "@agentclientprotocol/sdk";
 import { jsonSchema, tool, type ToolSet } from "ai";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import {
+  StdioClientTransport,
+  getDefaultEnvironment,
+} from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 
@@ -27,10 +30,32 @@ export interface McpInstruction {
 }
 
 export interface McpConnection {
-  /** Every server's tools keyed by `mcp__<server>__<tool>`. */
+  /** Every server's tools keyed by a provider-safe `mcp__<server>__<tool>`. */
   tools: ToolSet;
   instructions: McpInstruction[];
   close: () => Promise<void>;
+}
+
+const MAX_TOOL_KEY_LENGTH = 64;
+
+/**
+ * A provider-safe unique tool key: only `[a-zA-Z0-9_-]`, at most 64 chars.
+ * A collision gets a deterministic numeric suffix.
+ */
+export function toolKey(
+  server: string,
+  tool: string,
+  taken: Record<string, unknown>,
+): string {
+  const base = `mcp__${server}__${tool}`
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .slice(0, MAX_TOOL_KEY_LENGTH);
+  let key = base;
+  for (let i = 2; Object.hasOwn(taken, key); i += 1) {
+    const suffix = `_${i}`;
+    key = `${base.slice(0, MAX_TOOL_KEY_LENGTH - suffix.length)}${suffix}`;
+  }
+  return key;
 }
 
 async function runShellValue(
@@ -52,14 +77,25 @@ async function runShellValue(
     try {
       child = spawn("/bin/sh", ["-c", command], {
         cwd,
+        env: getDefaultEnvironment(),
         stdio: ["ignore", "pipe", "ignore"],
+        // Own process group so a timeout can kill descendants too.
+        detached: true,
       });
     } catch {
       resolve(null);
       return;
     }
     timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
       finish(null);
     }, timeoutMs);
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -115,12 +151,8 @@ async function createTransport(
   timeoutMs: number,
 ): Promise<Transport> {
   if ("command" in server) {
-    const env: Record<string, string> = {};
-    for (const [name, value] of Object.entries(process.env)) {
-      if (value !== undefined) env[name] = value;
-    }
-    const resolved = await resolveEntries(server.env ?? [], cwd, timeoutMs);
-    Object.assign(env, resolved);
+    // Pass only server env; StdioClientTransport adds safe defaults.
+    const env = await resolveEntries(server.env ?? [], cwd, timeoutMs);
     return new StdioClientTransport({
       command: server.command,
       args: server.args ?? [],
@@ -163,6 +195,10 @@ async function withTimeout<T>(
 export function formatToolResult(result: unknown): string {
   if (result && typeof result === "object") {
     const record = result as Record<string, unknown>;
+    const structured =
+      record.structuredContent !== undefined
+        ? JSON.stringify(record.structuredContent)
+        : null;
     if (Array.isArray(record.content)) {
       const parts = record.content.map((item) => {
         if (!item || typeof item !== "object") return String(item);
@@ -187,11 +223,11 @@ export function formatToolResult(result: unknown): string {
         return JSON.stringify(block);
       });
       const text = parts.filter((part) => part.length > 0).join("\n");
-      if (text.length > 0) return text;
+      if (text.length > 0) {
+        return structured !== null ? `${text}\n${structured}` : text;
+      }
     }
-    if (record.structuredContent !== undefined) {
-      return JSON.stringify(record.structuredContent);
-    }
+    if (structured !== null) return structured;
   }
   if (typeof result === "string") return result;
   return JSON.stringify(result ?? null);
@@ -212,11 +248,15 @@ function buildMcpTool(
         ? inputSchema
         : { type: "object", properties: {} }) as Parameters<typeof jsonSchema>[0],
     ),
-    execute: async (input) => {
-      const result = await client.callTool({
-        name,
-        arguments: (input ?? {}) as Record<string, unknown>,
-      });
+    execute: async (input, options) => {
+      const result = await client.callTool(
+        {
+          name,
+          arguments: (input ?? {}) as Record<string, unknown>,
+        },
+        undefined,
+        { signal: options.abortSignal },
+      );
       const text = formatToolResult(result);
       if (
         result &&
@@ -230,12 +270,18 @@ function buildMcpTool(
   });
 }
 
+interface McpToolEntry {
+  serverName: string;
+  toolName: string;
+  tool: ToolSet[string];
+}
+
 async function connectServer(
   server: acp.McpServer,
   cwd: string,
   timeoutMs: number,
 ): Promise<{
-  tools: ToolSet;
+  tools: McpToolEntry[];
   instructions: McpInstruction | null;
   close: () => Promise<void>;
 } | null> {
@@ -253,7 +299,7 @@ async function connectServer(
       (async () => {
         transport = await createTransport(server, cwd, timeoutMs);
         await client.connect(transport);
-        const built: ToolSet = {};
+        const built: McpToolEntry[] = [];
         let cursor: string | undefined;
         do {
           const listed = await client.listTools(
@@ -262,13 +308,17 @@ async function connectServer(
           for (const entry of listed.tools) {
             const schema = (entry.inputSchema ??
               { type: "object", properties: {} }) as Record<string, unknown>;
-            built[`mcp__${server.name}__${entry.name}`] = buildMcpTool(
-              client,
-              server.name,
-              entry.name,
-              entry.description,
-              schema,
-            );
+            built.push({
+              serverName: server.name,
+              toolName: entry.name,
+              tool: buildMcpTool(
+                client,
+                server.name,
+                entry.name,
+                entry.description,
+                schema,
+              ),
+            });
           }
           const next = (listed as { nextCursor?: unknown }).nextCursor;
           cursor = typeof next === "string" && next.length > 0 ? next : undefined;
@@ -311,7 +361,9 @@ export async function connectMcpServers(
   const closers: Array<() => Promise<void>> = [];
   for (const result of results) {
     if (!result) continue;
-    Object.assign(tools, result.tools);
+    for (const entry of result.tools) {
+      tools[toolKey(entry.serverName, entry.toolName, tools)] = entry.tool;
+    }
     if (result.instructions) instructions.push(result.instructions);
     closers.push(result.close);
   }
