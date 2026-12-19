@@ -133,16 +133,17 @@ fn tmux_socket() -> Option<TmuxSocket> {
     static SOCKET: OnceLock<Option<TmuxSocket>> = OnceLock::new();
     SOCKET
         .get_or_init(|| {
-            let env = std::env::var_os(TMUX_SOCKET_ENV);
+            let mut env = std::env::var_os(TMUX_SOCKET_ENV);
             // Per-process so concurrent test binaries never share a server.
-            #[cfg(test)]
-            let env = env.filter(|v| !v.is_empty()).or_else(|| {
-                Some(
-                    std::env::temp_dir()
-                        .join(format!("aoe-unit-test-tmux-{}.sock", std::process::id()))
-                        .into_os_string(),
-                )
-            });
+            if crate::test_mode::on() {
+                env = env.filter(|v| !v.is_empty()).or_else(|| {
+                    Some(
+                        std::env::temp_dir()
+                            .join(format!("aoe-unit-test-tmux-{}.sock", std::process::id()))
+                            .into_os_string(),
+                    )
+                });
+            }
             resolve_socket(env, BUILD_KIND, debug_app_dir, configured_socket_name)
         })
         .clone()
@@ -185,7 +186,7 @@ fn resolve_socket(
 /// The app directory a debug build isolates its tmux socket in. `None` for
 /// release and unit-test builds, or when the directory cannot be resolved.
 fn debug_app_dir() -> Option<PathBuf> {
-    if BUILD_KIND == BuildKind::Release || cfg!(test) {
+    if BUILD_KIND == BuildKind::Release || crate::test_mode::on() {
         return None;
     }
     match crate::session::get_app_dir() {

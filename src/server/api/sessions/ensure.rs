@@ -224,15 +224,31 @@ fn restored_shell(
     {
         return Ok(None);
     }
-    let name = crate::tmux::Session::generate_name(&row.id, &row.title);
+    let Some(name) = crate::tmux::unique_agent_session_name(&row.id)? else {
+        return Ok(None);
+    };
     Ok(crate::tmux::utils::RestoredShell::observe(&name)?.map(|shell| (name, shell)))
 }
 
-pub(super) fn check_restored_shell(row: &Instance, epoch: &str) -> anyhow::Result<()> {
+fn check_shell_row_identity(state: &AppState, row: &Instance) -> anyhow::Result<()> {
+    let short = crate::util::truncate_id(&row.id, 8);
+    let loaded = crate::server::reload::load_all_profiles(&state.file_watch)?;
+    anyhow::ensure!(
+        !loaded
+            .instances
+            .iter()
+            .any(|peer| { peer.id != row.id && crate::util::truncate_id(&peer.id, 8) == short }),
+        crate::session::LaunchIndeterminateCause::OwnershipUnproven
+    );
+    Ok(())
+}
+
+pub(super) fn check_restored_shell(row: &Instance, state: &AppState) -> anyhow::Result<()> {
     if let Some((_, shell)) = restored_shell(row)
         .map_err(|_| crate::session::LaunchIndeterminateCause::ObservationFailed)?
     {
-        return Err(RestoredShellCollision(shell.witness(row, epoch)?).into());
+        check_shell_row_identity(state, row)?;
+        return Err(RestoredShellCollision(shell.witness(row, state.runtime.epoch())?).into());
     }
     Ok(())
 }
@@ -264,11 +280,8 @@ pub async fn move_restored_shell(
     }
     let lock = state.instance_lock(&id).await;
     let Ok(guard) = lock.try_lock() else {
-        return lifecycle_rejection(
-            &state,
-            &crate::session::LifecycleReservationError::Superseded.into(),
-        )
-        .expect("known lifecycle rejection");
+        return lifecycle_rejection(&state, &super::lifecycle::LifecycleTargetError::Busy.into())
+            .expect("known lifecycle rejection");
     };
     let Some(mut row) = state
         .instances
@@ -288,6 +301,7 @@ pub async fn move_restored_shell(
             None,
         )?;
         let _ownership = row.try_acquire_auxiliary_locks_in(&store)?;
+        check_shell_row_identity(&worker_state, &row)?;
         let aside = crate::tmux::utils::restored_shell_destination(&witness)
             .ok_or(crate::tmux::InputTargetChanged)?;
         let epoch = worker_state.runtime.epoch();
@@ -353,7 +367,7 @@ pub async fn ensure_session(
 }
 
 pub(crate) fn ready_agent_session(instance: &Instance) -> anyhow::Result<Option<String>> {
-    agent_pane_in(instance, true, |name, _, _| name.to_owned())
+    agent_pane_in(instance, None, true, |name, _, _| name.to_owned())
 }
 
 /// Like [`ready_agent_session`] but never trusts a hook status file: an agent
@@ -362,7 +376,7 @@ pub(crate) fn ready_agent_session(instance: &Instance) -> anyhow::Result<Option<
 pub(crate) fn ready_agent_session_for_automatic_input(
     instance: &Instance,
 ) -> anyhow::Result<Option<String>> {
-    agent_pane_in(instance, false, |name, _, _| name.to_owned())
+    agent_pane_in(instance, None, false, |name, _, _| name.to_owned())
 }
 
 /// [`ready_agent_session_for_automatic_input`], as the `#{pane_id}` the check
@@ -370,11 +384,20 @@ pub(crate) fn ready_agent_session_for_automatic_input(
 pub(crate) fn ready_agent_pane_for_automatic_input(
     instance: &Instance,
 ) -> anyhow::Result<Option<String>> {
-    agent_pane_in(instance, false, |_, pane, _| pane.pane_id.clone())
+    agent_pane_in(instance, None, false, |_, pane, _| pane.pane_id.clone())
+}
+
+pub(super) fn captured_agent_ready(
+    instance: &Instance,
+    pane: &crate::daemon::LegacyToolObservation,
+    trust_hook_status: bool,
+) -> anyhow::Result<bool> {
+    Ok(agent_pane_in(instance, Some(pane), trust_hook_status, |_, _, _| ())?.is_some())
 }
 
 fn agent_pane_in<T>(
     instance: &Instance,
+    expected: Option<&crate::daemon::LegacyToolObservation>,
     trust_hook_status: bool,
     ready: impl FnOnce(&str, &crate::tmux::PaneMetadata, bool) -> T,
 ) -> anyhow::Result<Option<T>> {
@@ -382,13 +405,23 @@ fn agent_pane_in<T>(
         instance.terminal_handoff.is_none(),
         crate::session::LaunchIndeterminateCause::OwnershipUnproven
     );
-    let panes = crate::tmux::batch_pane_metadata()?;
-    let Some((name, pane)) =
-        crate::tmux::agent_pane_metadata_in(&panes, &instance.id, &instance.title)?
-    else {
+    let Some(name) = crate::tmux::unique_agent_session_name(&instance.id)? else {
         return Ok(None);
     };
-    if !instance.pane_is_ready(pane, trust_hook_status)? {
+    let deadline = crate::tmux::TmuxCommandDeadline::new();
+    let Some(pane) = crate::tmux::agent_pane_metadata_by_name(&name, &deadline)? else {
+        return Ok(None);
+    };
+    if crate::tmux::SessionKind::of(&name, pane.session_kind.as_deref())
+        != Some(crate::tmux::SessionKind::Agent)
+        || expected.is_some_and(|target| {
+            pane.session_id != target.identity.session_id
+                || pane.pane_id != target.identity.pane_id
+                || pane.pane_pid != target.identity.pane_pid
+                || pane.server.as_deref() != Some(target.server.as_ref())
+        })
+        || !instance.pane_is_ready(&pane, trust_hook_status)?
+    {
         return Ok(None);
     }
     let agent_process_confirmed = !instance.expects_shell()
@@ -398,7 +431,7 @@ fn agent_pane_in<T>(
                 pane.pane_start_command_is_protected,
             )
         });
-    Ok(Some(ready(name, pane, agent_process_confirmed)))
+    Ok(Some(ready(&name, &pane, agent_process_confirmed)))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -481,7 +514,7 @@ pub(super) async fn agent_target_response(
         anyhow::ensure!(!instance.is_structured(), AgentTargetUnavailable);
         native.configuration(Some(&instance.source_profile))?;
         let (name, agent_process_confirmed, agent_pane_id, agent_pane_identity, input_pane) =
-            agent_pane_in(&instance, true, |name, pane, confirmed| {
+            agent_pane_in(&instance, None, true, |name, pane, confirmed| {
                 let eligible = already_running && confirmed;
                 let identity = if eligible && pane.pane_pid.is_some() {
                     crate::tmux::Session::from_name(name)

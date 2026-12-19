@@ -45,7 +45,8 @@ use ratatui::prelude::Rect;
 use tui_input::Input;
 
 use crate::session::{
-    append_archived_section, append_archived_section_by_project, append_trash_section,
+    append_archived_section, append_archived_section_by_project, append_hidden_section,
+    append_trash_section,
     config::{load_config, update_app_state, update_config, GroupByMode, SortOrder},
     flatten_tree, flatten_tree_all_profiles, resolve_config_or_warn, DefaultTerminalMode, Group,
     GroupTree, Instance, Item, Storage,
@@ -716,6 +717,7 @@ pub struct HomeView {
     pub(super) split_capture_worker: Option<live_send::LiveCaptureWorker>,
     pub(super) split_capture_target: Option<String>,
     pub(super) archived_section_collapsed: bool,
+    pub(super) hidden_section_collapsed: bool,
 
     /// Stopped sessions inside groups are left out of the sidebar, for this run only.
     pub(super) hide_stopped_in_groups: bool,

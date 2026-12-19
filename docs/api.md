@@ -696,6 +696,7 @@ The response is an object, not a bare array:
   "repository_order": ["/path/to/repo"],
   "sidebar_view": { "group_by": "project", "sort": "custom" },
   "group_order": { "default": ["work", "work/api"] },
+  "hidden_groups": { "default": ["old"] },
   "trashed_count": 0,
   "incomplete": false
 }
@@ -720,6 +721,9 @@ The response is an object, not a bare array:
   Custom order of its Group headers (its `groups.json` order). Siblings keep
   their relative order in the list; `POST /api/reorder` moves one a slot, after
   arranging its siblings as an optional `siblings` list gives them.
+- `hidden_groups`: each profile's hidden Groups with no hidden Group above them,
+  those without sessions included; a profile with none is absent. A row's
+  `hidden_group` names one of them.
 
 `PUT /api/workspace-ordering` takes `{"order": [...], "repositories": [...]}`;
 an omitted list keeps its value and an empty one clears it. An optional
@@ -1538,6 +1542,22 @@ mutation or input fallback until explicit reconnection supplies a fresh
 snapshot. Retained state serves reconciliation fences, not stale display.
 An independent native tmux client attached before connection loss remains
 attached; stopping the Daemon does not revoke that client's tmux access.
+
+### Move aside a restored shell
+
+Start and Ensure Agent return `409` with `aoe-error-code: restored_shell_collision`
+when an eligible unowned tmux shell blocks the managed session name. The JSON
+body contains `error`, `message`, `witness`, and `destination`. This response
+does not include mutation receipt headers.
+
+To authorize the rename, send `POST /api/sessions/{id}/move-restored-shell`
+with the current `aoe-runtime-epoch` header and the witness as a JSON string.
+The Daemon rechecks the shell and row before changing the tmux name. Success
+returns the destination as a JSON string with the runtime receipt headers.
+If the response is lost, inspect the advertised destination before retrying.
+A repeat can confirm the move only while the same witnessed shell is verifiable.
+Moving the shell does not send input, launch an agent, or change its conversation.
+Start the agent separately.
 
 ## Native mutation completion
 

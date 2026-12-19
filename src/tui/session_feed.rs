@@ -203,12 +203,14 @@ enum CommandReply {
 }
 
 impl CommandReply {
-    fn cursor(&self) -> &RuntimeCursor {
-        match self {
+    fn cursor(&self) -> Result<&RuntimeCursor, &'static str> {
+        Ok(match self {
             Self::Mutation(cursor) => cursor,
             Self::Terminal(receipt) => &receipt.cursor,
             Self::RestoredShellMoved(receipt) => &receipt.cursor,
-            Self::RestoredShellCollision(_) => unreachable!("a collision has no mutation receipt"),
+            Self::RestoredShellCollision(_) => {
+                return Err("The restored shell collision has no mutation receipt")
+            }
             Self::Restart(receipt) => &receipt.cursor,
             Self::Created(receipt) => &receipt.cursor,
             Self::Trash(receipt) => &receipt.cursor,
@@ -220,7 +222,7 @@ impl CommandReply {
             Self::AttachProject(receipt) => &receipt.cursor,
             Self::Namespace(receipt) => &receipt.cursor,
             Self::CommittedFailure { cursor, .. } => cursor,
-        }
+        })
     }
 }
 
@@ -685,6 +687,13 @@ async fn run_namespace(
                     outcome: O::Committed,
                 })
         }
+        N::HideGroup(body) => client
+            .hide_group(&body, epoch)
+            .await
+            .map(|cursor| MutationReceipt {
+                cursor,
+                outcome: O::Committed,
+            }),
         N::MoveGroup(body) => client
             .move_group(&body, epoch)
             .await
@@ -1564,10 +1573,13 @@ impl SessionFeed {
         let failure = match slot.as_mut()? {
             PendingWrite::Sent(receiver) => match receiver.try_recv() {
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return None,
-                Ok(Ok(reply)) => {
-                    *slot = Some(PendingWrite::Committed(reply.cursor().clone()));
-                    return self.poll_write(slot);
-                }
+                Ok(Ok(reply)) => match reply.cursor() {
+                    Ok(cursor) => {
+                        *slot = Some(PendingWrite::Committed(cursor.clone()));
+                        return self.poll_write(slot);
+                    }
+                    Err(error) => ViewWriteFailure::Refused(error.into()),
+                },
                 Ok(Err(
                     CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
                 )) => ViewWriteFailure::Refused(message),
@@ -2343,7 +2355,13 @@ impl SessionFeed {
                 return false;
             }
             if let (Some(reply), Some(snapshot)) = (&pending.reply, snapshot) {
-                let cursor = reply.cursor();
+                let cursor = match reply.cursor() {
+                    Ok(cursor) => cursor,
+                    Err(error) => {
+                        pending.fail(id, CommandFailure::Rejected(error.into()), &mut errors);
+                        return false;
+                    }
+                };
                 if cursor.epoch == snapshot.cursor.epoch
                     && cursor.revision <= snapshot.cursor.revision
                 {
@@ -2465,7 +2483,9 @@ impl SessionFeed {
                     }
                     if let Some(reply) = pending.reply.take() {
                         if let Some(result) = pending.diff_save.take() {
-                            let _ = result.send(Ok(reply.cursor().clone()));
+                            let _ = result.send(reply.cursor().cloned().map_err(|error| {
+                                CommandFailure::Rejected(error.into())
+                            }));
                         }
                         let outcome = match reply {
                             CommandReply::Trash(receipt) => Some(SessionCommandOutcome::Trashed(receipt)),

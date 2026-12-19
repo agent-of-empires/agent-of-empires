@@ -42,6 +42,78 @@ fn pane_identity(h: &TuiTestHarness, session: &str) -> String {
     String::from_utf8(output.stdout).expect("agent pane identity")
 }
 
+const RESTORED_SHELL_TITLE: &str = "Restored Shell Fixture";
+
+fn restored_shell_tmux(h: &TuiTestHarness, args: &[&str]) -> String {
+    let output = h.tmux().args(args).output().expect("tmux command");
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn restore_shell_fixture(h: &mut TuiTestHarness) -> (String, String, String, std::path::PathBuf) {
+    use self::restored_shell_tmux as tmux;
+    h.stop_daemon_on_drop();
+    let bin = h.install_path_command("omp");
+    install_path_preserving_test_shell(h, &bin);
+    write_executable(
+        &bin.join("omp"),
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> \"$HOME/launches\"\nexec cat\n",
+    );
+    h.append_config(
+        r#"[session]
+default_attach_mode = "live_send"
+default_tool = "omp""#,
+    );
+    let project = h.project_path();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        RESTORED_SHELL_TITLE,
+        "--launch",
+    ]);
+    let name = agent_of_empires::tmux::Session::generate_name(&id, RESTORED_SHELL_TITLE);
+    let target = format!("={name}:");
+    assert_eq!(
+        tmux(
+            h,
+            &["display-message", "-p", "-t", &target, "#{pane_index}"]
+        ),
+        "0"
+    );
+    let launch_log = h.home_path().join("launches");
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        fs::read_to_string(&launch_log).map_err(|error| error.to_string())
+    });
+    tmux(h, &["set-option", "-s", "exit-empty", "off"]);
+    tmux(h, &["set-window-option", "-g", "pane-base-index", "1"]);
+    tmux(h, &["kill-session", "-t", &target]);
+    tmux(h, &["new-session", "-d", "-s", &name]);
+    let pane = tmux(h, &["display-message", "-p", "-t", &target, "#{pane_id}"]);
+    tmux(
+        h,
+        &[
+            "send-keys",
+            "-t",
+            &pane,
+            "-l",
+            "printf '\\n%s %s %s\\n' Synthetic restored shell",
+        ],
+    );
+    tmux(h, &["send-keys", "-t", &pane, "Enter"]);
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        tmux(h, &["capture-pane", "-p", "-t", &pane])
+            .lines()
+            .any(|line| line.trim() == "Synthetic restored shell")
+            .then_some(())
+            .ok_or_else(|| "restored shell did not print its marker".to_owned())
+    });
+    assert_eq!(
+        tmux(h, &["display-message", "-p", "-t", &pane, "#{pane_index}"]),
+        "1"
+    );
+    (id, target, pane, launch_log)
+}
+
 #[test]
 #[parallel]
 fn restored_tmux_shell_moves_aside_only_after_confirmation() {
@@ -57,71 +129,12 @@ fn restored_tmux_shell_moves_aside_only_after_confirmation() {
         return;
     }
 
-    const TITLE: &str = "Restored Shell Fixture";
     let mut h = TuiTestHarness::new_in_tmp("restored_tmux_shell");
-    h.stop_daemon_on_drop();
-    let bin = h.install_path_command("omp");
-    install_path_preserving_test_shell(&mut h, &bin);
-    write_executable(
-        &bin.join("omp"),
-        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> \"$HOME/launches\"\nexec cat\n",
-    );
-    h.append_config(
-        r#"[session]
-default_attach_mode = "live_send"
-default_tool = "omp""#,
-    );
-    let project = h.project_path();
-    let id = h.add_session(&[project.to_str().unwrap(), "-t", TITLE, "--launch"]);
-    let name = agent_of_empires::tmux::Session::generate_name(&id, TITLE);
-    let target = format!("={name}:");
-    fn tmux(h: &TuiTestHarness, args: &[&str]) -> String {
-        let output = h.tmux().args(args).output().expect("tmux command");
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
-    }
-    assert_eq!(
-        tmux(
-            &h,
-            &["display-message", "-p", "-t", &target, "#{pane_index}"]
-        ),
-        "0"
-    );
-    let launch_log = h.home_path().join("launches");
-    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
-        fs::read_to_string(&launch_log).map_err(|error| error.to_string())
-    });
-    tmux(&h, &["set-option", "-s", "exit-empty", "off"]);
-    tmux(&h, &["set-window-option", "-g", "pane-base-index", "1"]);
-    tmux(&h, &["kill-session", "-t", &target]);
-    tmux(&h, &["new-session", "-d", "-s", &name]);
-    let pane = tmux(&h, &["display-message", "-p", "-t", &target, "#{pane_id}"]);
+    let (id, target, pane, launch_log) = restore_shell_fixture(&mut h);
     let identity = pane_identity(&h, &pane);
-    tmux(
-        &h,
-        &[
-            "send-keys",
-            "-t",
-            &pane,
-            "-l",
-            "printf '\\n%s %s %s\\n' Synthetic restored shell",
-        ],
-    );
-    tmux(&h, &["send-keys", "-t", &pane, "Enter"]);
-    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
-        tmux(&h, &["capture-pane", "-p", "-t", &pane])
-            .lines()
-            .any(|line| line.trim() == "Synthetic restored shell")
-            .then_some(())
-            .ok_or_else(|| "restored shell did not print its marker".to_owned())
-    });
-    assert_eq!(
-        tmux(&h, &["display-message", "-p", "-t", &pane, "#{pane_index}"]),
-        "1"
-    );
     h.spawn_tui();
     h.wait_for_runtime_ready();
-    h.wait_for_timeout(TITLE, Duration::from_secs(10));
+    h.wait_for_timeout(RESTORED_SHELL_TITLE, Duration::from_secs(10));
     h.send_keys("Enter");
     h.wait_for_timeout("Move Restored Shell?", Duration::from_secs(10));
     h.send_keys("Escape");
@@ -132,7 +145,7 @@ default_tool = "omp""#,
     h.wait_for_timeout("Move Restored Shell?", Duration::from_secs(10));
     h.send_keys("y");
     h.wait_for_timeout("Restored shell moved", Duration::from_secs(10));
-    let aside = tmux(
+    let aside = restored_shell_tmux(
         &h,
         &["display-message", "-p", "-t", &pane, "#{session_name}"],
     );
@@ -144,7 +157,7 @@ default_tool = "omp""#,
     assert_eq!(fs::read_to_string(&launch_log).unwrap().lines().count(), 1);
     h.run_cli_ok(&["session", "start", &id]);
     assert_eq!(
-        tmux(
+        restored_shell_tmux(
             &h,
             &["display-message", "-p", "-t", &target, "#{pane_index}"]
         ),

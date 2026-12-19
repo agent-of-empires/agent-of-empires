@@ -706,6 +706,13 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_at: Option<Timestamp>,
 
+    /// Hide marker: the session is listed in the folded Hidden section and
+    /// otherwise behaves as before, so it runs, notifies and takes every
+    /// send. Only `hide`, `unhide` and pin change it, not use. Additive: no
+    /// migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_at: Option<Timestamp>,
+
     /// Snooze marker, a "temporary archive." When `snoozed_until` is in the
     /// future, the session sorts to tier 99 alongside archived rows and
     /// renders italic+dim with a `z ` prefix plus a remaining-time readout
@@ -744,8 +751,8 @@ pub struct Instance {
 
     /// Pin marker: every Client lifts a pinned row to the top of its header under
     /// every sort. Mutually exclusive with the sink states (`archived_at`,
-    /// `ignored_at`, `snoozed_until`) via `pin()` and the inverse clear in
-    /// `archive()`, `ignore()` and `snooze()`. Not cleared by
+    /// `ignored_at`, `snoozed_until`) and `hidden_at` via `pin()` and the inverse clear
+    /// in `archive()`, `ignore()`, `snooze()` and `hide()`. Not cleared by
     /// `touch_last_accessed`: it is an explicit surfacing signal, not a sink.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at: Option<Timestamp>,

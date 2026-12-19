@@ -739,7 +739,10 @@ impl Instance {
     }
 
     /// The boolean marks a ready pane that needs no launch.
-    pub(crate) fn capture_terminal_start_target(&self) -> Result<(Option<RevivalTarget>, bool)> {
+    pub(crate) fn capture_terminal_start_target(
+        &self,
+        trust_hook_status: bool,
+    ) -> Result<(Option<RevivalTarget>, bool)> {
         use crate::tmux::utils::PaneProbe;
 
         anyhow::ensure!(
@@ -757,7 +760,7 @@ impl Instance {
             anyhow::ensure!(
                 metadata.pane_pid.is_some()
                     && metadata.pane_current_command.is_some()
-                    && self.pane_is_ready(&metadata, true)?,
+                    && self.pane_is_ready(&metadata, trust_hook_status)?,
                 LaunchIndeterminateCause::StabilizationExpired
             );
             return Ok((None, true));

@@ -400,6 +400,10 @@ impl HomeView {
                 .as_ref()
                 .and_then(|c| c.app_state.archived_section_collapsed)
                 .unwrap_or(true),
+            hidden_section_collapsed: user_config
+                .as_ref()
+                .and_then(|c| c.app_state.hidden_section_collapsed)
+                .unwrap_or(true),
             trashed_section_collapsed: true,
             suggestions_focused: false,
             prompt_failures_announced: std::collections::HashSet::new(),

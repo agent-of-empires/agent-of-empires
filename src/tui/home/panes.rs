@@ -419,8 +419,11 @@ impl HomeView {
                     return self
                         .refuse_native_attachment(pending, "The shell destination is invalid.");
                 };
-                if let PaneIntent::Send { message, target } = pending.intent {
-                    self.keep_unsent(&pending.id, target, &message, send::Dropped::Superseded);
+                if matches!(&pending.intent, PaneIntent::Send { .. }) {
+                    return self.refuse_native_attachment(
+                        pending,
+                        "A restored shell occupies the agent's tmux session. Close the composer and open Live Send to move the shell aside.",
+                    );
                 }
                 self.pending_restored_shell = Some(PendingRestoredShell {
                     id: pending.id,
