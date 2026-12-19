@@ -301,8 +301,10 @@ impl GitWorktree {
         tracing::info!(target: "git.worktree",
             "worktree create: start branch={} path={}", branch, path.display());
 
-        if path.exists() {
-            return Err(GitError::WorktreeAlreadyExists(path.to_path_buf()));
+        match path.symlink_metadata() {
+            Ok(_) => return Err(GitError::WorktreeAlreadyExists(path.to_path_buf())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
 
         // A stale entry at exactly this path may be one aoe locked, and prune
@@ -318,8 +320,7 @@ impl GitWorktree {
             let base = self.fetch_base(&mut warnings, base_branch, requested);
             tracing::info!(target: "git.worktree", "worktree create: fetch step done in {:?}", t.elapsed());
             let t = Instant::now();
-            self.create_branch_from_base(branch, base)?;
-            created.branch_created = true;
+            created.branch_created = Some(self.create_branch_from_base(branch, base)?);
             tracing::info!(target: "git.worktree", "worktree create: branch resolve done in {:?}", t.elapsed());
         } else {
             self.fetch_with_warning(&mut warnings, FETCH_REMOTE, branch, requested);
@@ -329,8 +330,18 @@ impl GitWorktree {
             tracing::info!(target: "git.worktree", "worktree create: branch resolve done in {:?}", t.elapsed());
         }
 
-        self.add_worktree(branch, path, &mut warnings)?;
+        let confirmed = match self.add_worktree(branch, path, &mut warnings) {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                created.checkout_uncertain = !matches!(
+                    path.symlink_metadata(),
+                    Err(probe) if probe.kind() == std::io::ErrorKind::NotFound
+                );
+                return Err(error);
+            }
+        };
         created.checkout_created = true;
+        created.checkout_uncertain = !confirmed;
 
         // Relative, so the checkout resolves when mounted elsewhere.
         let t = Instant::now();
@@ -403,7 +414,7 @@ impl GitWorktree {
         &self,
         branch: &str,
         (base, base_remote, explicit): (String, Option<String>, bool),
-    ) -> Result<()> {
+    ) -> Result<git2::Oid> {
         let repo = open_repo_at(&self.repo_path)?;
         let branch_tip = |name: &str, kind| {
             repo.find_branch(name, kind)
@@ -440,7 +451,7 @@ impl GitWorktree {
                 })?,
         };
         repo.branch(branch, &repo.find_commit(commit_oid)?, false)?;
-        Ok(())
+        Ok(commit_oid)
     }
 
     /// An existing branch must be local or on some remote.
@@ -471,7 +482,7 @@ impl GitWorktree {
     /// `git worktree add`. Repo hooks never run: a sandbox could have written
     /// them. A failure after the checkout exists leaves a usable worktree, so
     /// it becomes a warning.
-    fn add_worktree(&self, branch: &str, path: &Path, warnings: &mut Vec<String>) -> Result<()> {
+    fn add_worktree(&self, branch: &str, path: &Path, warnings: &mut Vec<String>) -> Result<bool> {
         let t = Instant::now();
         let output = {
             let repo = repo_lock(&self.repo_path);
@@ -520,7 +531,7 @@ impl GitWorktree {
                 if stats.capped { ", walk capped" } else { "" }
             );
         }
-        Ok(())
+        Ok(output.status.success())
     }
 
     fn initialize_submodules(&self, worktree_path: &Path) -> Result<String> {
@@ -568,6 +579,7 @@ impl GitWorktree {
         } else {
             stderr
         };
+        let message = sanitize_remote_credentials(&message);
         let lower = message.to_ascii_lowercase();
         if lower.contains("transport 'file' not allowed")
             || lower.contains("transport \"file\" not allowed")

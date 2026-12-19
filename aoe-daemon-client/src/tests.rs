@@ -173,6 +173,14 @@ fn error_body_policy_exposes_hook_failures_only_to_local_owner() {
     assert!(!unix.should_read_error_body(None));
     assert!(!bearer.should_read_error_body(Some(ApiErrorCode::CreateHookFailed)));
     assert!(anonymous.should_read_error_body(None));
+    for code in [
+        ApiErrorCode::AttachProjectRefused,
+        ApiErrorCode::AttachBranchExists,
+    ] {
+        assert!(unix.should_read_error_body(Some(code)));
+        assert!(!bearer.should_read_error_body(Some(code)));
+        assert!(!anonymous.should_read_error_body(Some(code)));
+    }
 }
 #[test]
 fn mutation_receipt_requires_an_unambiguous_current_cursor() {
@@ -431,7 +439,14 @@ fn pin_wire_rejects_partial_and_mixed_selectors() {
 async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    for operation in ["ensure", "start", "restart", "container-terminal", "tools"] {
+    for operation in [
+        "ensure",
+        "start",
+        "restart",
+        "container-terminal",
+        "tools",
+        "attach-project",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("api.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -448,10 +463,16 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
             }
             arrived.send(()).unwrap();
             released.await.unwrap();
-            let body = if operation == "restart" {
-                r#"{"outcome":{"lifecycle_generation":2,"profile":"work","target":null}}"#
-            } else {
-                r#"{"tmux_session":"ready","status":"alive","lifecycle_generation":2,"profile":"work"}"#
+            let body = match operation {
+                "restart" => {
+                    r#"{"outcome":{"lifecycle_generation":2,"profile":"work","target":null}}"#
+                }
+                "attach-project" => {
+                    r#"{"outcome":{"attached":{"name":"frontend","branch":"feature","branch_created":true,"worktree_path":"/workspace/frontend","moved_to":"/workspace"},"warnings":["fetch warning"],"worker":{"status":"restarted"}}}"#
+                }
+                _ => {
+                    r#"{"tmux_session":"ready","status":"alive","lifecycle_generation":2,"profile":"work"}"#
+                }
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{}: epoch-1\r\n{}: 17\r\n\r\n{body}",
@@ -476,6 +497,30 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
                     .restart_session("session", &RestartSessionBody::default(), "epoch-1")
                     .await
                     .map(|receipt| receipt.cursor),
+                "attach-project" => {
+                    let receipt = client
+                        .attach_session_project(
+                            "session",
+                            &AttachProjectBody {
+                                project: "frontend".into(),
+                                attach_existing_branch: false,
+                                expected_profile: Some("work".into()),
+                            },
+                            "epoch-1",
+                        )
+                        .await?;
+                    assert_eq!(
+                        receipt.outcome.attached.worktree_path,
+                        "/workspace/frontend"
+                    );
+                    assert_eq!(receipt.outcome.attached.branch, "feature");
+                    assert_eq!(receipt.outcome.warnings, ["fetch warning"]);
+                    assert!(matches!(
+                        receipt.outcome.worker,
+                        AttachedWorkerOutcome::Restarted
+                    ));
+                    Ok(receipt.cursor)
+                }
                 "container-terminal" => client
                     .ensure_container_terminal("session", 0, &body, "epoch-1")
                     .await

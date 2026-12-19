@@ -746,6 +746,7 @@ async fn run_command_writer(
                 request: SessionRequest::EnsureAgent { .. }
                     | SessionRequest::StartAgent { .. }
                     | SessionRequest::EnsureAuxiliary { .. }
+                    | SessionRequest::AttachProject(_)
                     | SessionRequest::Mutation(
                         SessionMutation::Start(_) | SessionMutation::Restart(_)
                     ),
@@ -3873,6 +3874,101 @@ mod tests {
         drop(requests);
         writer.await.unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rename_of_another_session_completes_while_attachment_waits() -> anyhow::Result<()> {
+        use tokio::{
+            sync::oneshot,
+            time::{timeout, Duration},
+        };
+        let (entered, attach_seen) = oneshot::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_attach = release.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/sessions/attaching/projects",
+                axum::routing::post(move || {
+                    let release = release_attach.clone();
+                    let entered = entered.lock().unwrap().take().unwrap();
+                    async move {
+                        let _ = entered.send(());
+                        release.notified().await;
+                        axum::http::StatusCode::BAD_REQUEST
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/other",
+                axum::routing::patch(|| async {
+                    (
+                        [
+                            (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
+                            (crate::daemon::RUNTIME_REVISION_HEADER, "2"),
+                        ],
+                        axum::Json(serde_json::json!({"outcome": {"warnings": []}})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client =
+            crate::daemon::DaemonClient::new(&format!("http://{}", listener.local_addr()?), None)?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (requests, receiver) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+        let writer = tokio::spawn(run_command_writer(
+            client,
+            "test".into(),
+            Arc::new(AtomicU64::new(1)),
+            receiver,
+            None,
+        ));
+        let send = |id: &str, request| {
+            let (result, reply) = oneshot::channel();
+            assert!(requests
+                .try_send(SessionCommand {
+                    request: CommandRequest::Session {
+                        id: id.into(),
+                        request
+                    },
+                    lease: 1,
+                    native: None,
+                    result,
+                })
+                .is_ok());
+            reply
+        };
+        let mut attach = send(
+            "attaching",
+            SessionRequest::AttachProject(crate::daemon::AttachProjectBody {
+                project: "frontend".into(),
+                attach_existing_branch: false,
+                expected_profile: None,
+            }),
+        );
+        let deadline = Duration::from_secs(3);
+        timeout(deadline, attach_seen).await??;
+        let rename = send(
+            "other",
+            SessionRequest::Rename(crate::daemon::RenameSessionBody {
+                title: Some("New title".into()),
+                group: None,
+                profile: None,
+                rename_branch: false,
+            }),
+        );
+        let renamed = timeout(deadline, rename).await;
+        let attach_pending = matches!(attach.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        release.notify_one();
+        let attach_refused = timeout(deadline, attach).await??;
+        drop(requests);
+        writer.await?;
+        server.abort();
+        assert!(
+            matches!(renamed??, Ok(CommandReply::Rename(receipt)) if receipt.cursor.revision == 2)
+        );
+        assert!(attach_pending && attach_refused.is_err());
+        Ok(())
     }
 
     #[tokio::test]

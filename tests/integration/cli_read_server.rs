@@ -490,6 +490,122 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
     Ok(())
 }
 
+#[tokio::test]
+#[serial_test::parallel]
+async fn add_project_remote_requires_the_fence_and_never_replays_a_lost_receipt(
+) -> anyhow::Result<()> {
+    use agent_of_empires::daemon::{
+        RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
+    };
+    use axum::{
+        body::{Body, Bytes},
+        http::StatusCode,
+        response::Response,
+        routing::{get, post},
+        Json,
+    };
+    use serde_json::{json, Value};
+
+    let home = tempfile::tempdir()?;
+    std::fs::create_dir(home.path().join("frontend"))?;
+    let xdg = home.path().join(".config");
+    for (supports_attach, forbidden, expected) in [
+        (false, false, "upgrade the Daemon"),
+        (true, false, "outcome unconfirmed"),
+        (true, true, "Daemon policy refused project attachment"),
+    ] {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = captured.clone();
+        let server = axum::Router::new()
+            .route("/api/sessions", get(|| async { StatusCode::OK }))
+            .route("/api/runtime", get(move || async move {
+                let mut info = json!({
+                    "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
+                    "app_version": env!("CARGO_PKG_VERSION"), "cli_set_worktree_name": true,
+                    "namespace": "fixture", "local_owner": false, "profiles": ["default", "work"],
+                    "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
+                    "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                });
+                if supports_attach {
+                    info["cli_attach_project"] = true.into();
+                }
+                ([(RUNTIME_EPOCH_HEADER, "epoch"), (RUNTIME_REVISION_HEADER, "1")], Json(info))
+            }))
+            .route("/api/runtime/snapshot", get(|| async {
+                Json(json!({
+                    "cursor": {"epoch": "epoch", "revision": 1}, "health": {"state": "healthy"},
+                    "capabilities": {"mutations": true, "native_interaction": false},
+                    "default_profile": "default",
+                    "profiles": [{"name": "default", "groups": [], "projects": []}, {"name": "work", "groups": [], "projects": []}],
+                    "workspace_ordering": [], "global_projects": [],
+                    "sessions": [{"id": "decoy", "title": "Shared", "profile": "default"}, {"id": "selected", "title": "Shared", "profile": "work"}],
+                }))
+            }))
+            .route("/api/sessions/{id}/projects", post(move |axum::extract::Path(id): axum::extract::Path<String>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                requests.lock().unwrap().push((id, headers[RUNTIME_EPOCH_HEADER].clone(), body));
+                if forbidden {
+                    return Response::builder().status(StatusCode::FORBIDDEN)
+                        .header(agent_of_empires::daemon::ERROR_CODE_HEADER, "access_policy_denied")
+                        .body(Body::from(r#"{"message":"private-daemon-path"}"#)).unwrap();
+                }
+                Response::builder().header(RUNTIME_EPOCH_HEADER, "epoch").header(RUNTIME_REVISION_HEADER, "2")
+                    .body(Body::from_stream(futures_util::stream::once(async {
+                        Err::<Bytes, _>(std::io::Error::other("lost response"))
+                    }))).unwrap()
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(async move { axum::serve(listener, server).await });
+        let path = home.path().to_owned();
+        let xdg = xdg.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            run_cli(
+                &path,
+                &xdg,
+                address,
+                &[
+                    "--no-autostart",
+                    "--profile",
+                    "work",
+                    "session",
+                    "add-project",
+                    "Shared",
+                    "frontend",
+                    "--attach-existing-branch",
+                ],
+            )
+        })
+        .await?;
+        task.abort();
+        assert_ne!(result.exit, 0);
+        assert!(result.stderr.contains(expected), "{}", result.stderr);
+        if supports_attach && !forbidden {
+            assert!(result.stderr.contains("aoe session show --json selected"));
+        }
+        let progress = "Attaching 'frontend' to 'Shared'; this can take several minutes.";
+        assert_eq!(
+            result.stderr.matches(progress).count(),
+            usize::from(supports_attach)
+        );
+        if supports_attach {
+            assert!(result.stderr.find(progress).unwrap() < result.stderr.find(expected).unwrap());
+        }
+        assert!(result.stdout.is_empty(), "{}", result.stdout);
+        assert!(!result.stderr.contains("private-daemon-path"));
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), usize::from(supports_attach));
+        if let Some((id, epoch, body)) = requests.first() {
+            assert_eq!(id, "selected");
+            assert_eq!(epoch, "epoch");
+            assert_eq!(
+                body,
+                &json!({"project": "frontend", "expected_profile": "work", "attach_existing_branch": true})
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
@@ -652,7 +768,8 @@ async fn set_base_remote_neither_depends_on_local_schema_nor_login_cache() -> an
 }
 
 #[test]
-fn set_base_no_autostart_leaves_pending_local_migration_untouched() -> anyhow::Result<()> {
+fn daemon_session_writes_without_autostart_leave_pending_local_migration_untouched(
+) -> anyhow::Result<()> {
     use agent_of_empires::session::APP_DIR_NAME_XDG;
 
     let home = tempfile::tempdir()?;
@@ -664,20 +781,26 @@ fn set_base_no_autostart_leaves_pending_local_migration_untouched() -> anyhow::R
     let sessions = br#"[{"id":"s1","title":"old","favorited_at":null}]"#;
     let file = profile.join("sessions.json");
     std::fs::write(&file, sessions)?;
-    let output = Command::new(env!("CARGO_BIN_EXE_aoe"))
-        .current_dir(home.path())
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", xdg)
-        .env("XDG_DATA_HOME", home.path().join(".local/share"))
-        .env("DO_NOT_TRACK", "1")
-        .env_remove("AOE_DAEMON_URL")
-        .env_remove("AGENT_OF_EMPIRES_PROFILE")
-        .args(["--no-autostart", "session", "set-base", "s1", "--clear"])
-        .output()?;
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon"));
-    assert_eq!(std::fs::read_to_string(app.join(".schema_version"))?, "69");
-    assert_eq!(std::fs::read(file)?, sessions);
+    for args in [
+        ["set-base", "s1", "--clear"],
+        ["add-project", "s1", "frontend"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_aoe"))
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("XDG_DATA_HOME", home.path().join(".local/share"))
+            .env("DO_NOT_TRACK", "1")
+            .env_remove("AOE_DAEMON_URL")
+            .env_remove("AGENT_OF_EMPIRES_PROFILE")
+            .args(["--no-autostart", "session"])
+            .args(args)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("daemon"));
+        assert_eq!(std::fs::read_to_string(app.join(".schema_version"))?, "69");
+        assert_eq!(std::fs::read(&file)?, sessions);
+    }
     Ok(())
 }

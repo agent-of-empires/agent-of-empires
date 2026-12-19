@@ -3002,7 +3002,7 @@ mod tests {
             }
         });
         let _settings = ProbeSettings::install(Some(0), None);
-        let warnings = crate::session::attach_project::resume_after_conversion(
+        let (_, failure) = crate::session::attach_project::resume_after_conversion(
             &storage,
             &instance.id,
             crate::session::attach_project::Quiesced {
@@ -3011,10 +3011,10 @@ mod tests {
             },
         );
         assert!(
-            warnings.iter().any(
-                |warning| warning.contains(LaunchIndeterminateCause::CommandTimedOut.message())
+            failure.as_ref().is_some_and(
+                |message| message.contains(LaunchIndeterminateCause::CommandTimedOut.message())
             ),
-            "conversion must report uncertain readiness: {warnings:?}"
+            "conversion must report uncertain readiness: {failure:?}"
         );
         let row = storage.load().unwrap().remove(0);
         assert_eq!(row.title, "peer title");
