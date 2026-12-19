@@ -511,6 +511,7 @@ async fn sweep_criterion(
                 review_fingerprint: None,
             })),
             auto,
+            None,
         )
         .await;
         let status = response.status();

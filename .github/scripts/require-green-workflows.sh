@@ -48,7 +48,7 @@ judge() {
   case "$state" in
     success) return 0 ;;
     cancelled)
-      echo "::error::$wf was cancelled on $SHA ($url). Push-group concurrency cancels a run when a newer push lands; run 'gh workflow run $wf --ref <tag or branch at $SHA>' (the workflow file at that ref needs the workflow_dispatch trigger), then rerun this job. For a nightly, main has usually moved past $SHA and no ref names it, so the next nightly is the recovery."
+      echo "::error::$wf was cancelled on $SHA ($url). Run 'gh workflow run $wf --ref <tag or branch at $SHA>' (the workflow file at that ref needs the workflow_dispatch trigger), then rerun this job. For a nightly, main has usually moved past $SHA and no ref names it, so the next nightly is the recovery."
       return 1
       ;;
     running | missing) return 2 ;;

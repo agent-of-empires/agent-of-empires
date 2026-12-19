@@ -18,9 +18,21 @@ export type AgentLifecycleInfo =
       replacement: string | null;
     };
 
+/** Published suggestion that started a Session, with its provider's display name. */
+export interface SessionSuggestion {
+  provider_id: string;
+  /** The provider's manifest name; `provider_id` when the provider is gone. */
+  provider_name?: string;
+  id: string;
+  profile?: string | null;
+  source_url?: string | null;
+}
+
 export interface SessionResponse {
   id: string;
   idempotency_key?: string | null;
+  /** Suggestion this Session was started from, when any. */
+  suggestion?: SessionSuggestion | null;
   parent_session_id?: string | null;
   title: string;
   project_path: string;

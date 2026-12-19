@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Archive, Hourglass, Moon, Pencil, Sparkles, WrenchOff } from "lucide-react";
+import { Archive, ExternalLink, Hourglass, Moon, Pencil, Sparkles, WrenchOff } from "lucide-react";
 import type { ContextResumeAvailability, SessionResponse, SubagentSummary, Workspace } from "../../lib/types";
 import { useHasDraftForSessions } from "../../lib/acpDrafts";
 import { useQueuedCounts } from "../../hooks/useAcpQueueCount";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { sessionRecordLinks } from "../../lib/pluginUi";
+import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { summarizeRateLimits } from "../../lib/rateLimitSummary";
 import { computeSessionRowTag, useSessionRowTagMode } from "../../lib/sessionRowTag";
 import { FoldChevron } from "../icons";
@@ -122,6 +124,11 @@ function QueuedChip({ sessions, counts, total }: { sessions: SessionResponse[]; 
 /** Badges after the row label; hidden in the compact rail. */
 export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; model: RowModel }) {
   const { firstSession: first, effectiveArchived, effectiveSnoozedUntil } = model;
+  const pluginEntries = usePluginUiEntries();
+  const sourceLink =
+    model.sourceLink && !sessionRecordLinks(pluginEntries, first?.id).some((link) => link.url === model.sourceLink?.url)
+      ? model.sourceLink
+      : null;
   const rowTag = computeSessionRowTag(workspace, useSessionRowTagMode(), model.label);
   const baseBranch = first?.base_branch ?? null;
   const sessionIds = useMemo(() => workspace.sessions.map((s) => s.id), [workspace.sessions]);
@@ -145,6 +152,21 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
         >
           [{rowTag.content}]
         </span>
+      )}
+      {sourceLink && (
+        <a
+          href={sourceLink.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          data-testid="sidebar-session-source-link"
+          title={`Open in ${sourceLink.provider}`}
+          aria-label={`Open in ${sourceLink.provider}`}
+          onClick={(e) => e.stopPropagation()}
+          className={`${CHIP} gap-0.5 border-sky-700/40 bg-sky-950/30 font-medium text-sky-300 hover:bg-sky-900/50 max-md:hidden`}
+        >
+          <ExternalLink aria-hidden="true" className="h-3 w-3" />
+          <span className="hidden sm:inline">{sourceLink.provider}</span>
+        </a>
       )}
       {hasDraft && (
         <span title="Unsent draft" aria-label="Unsent draft" className="inline-flex shrink-0">

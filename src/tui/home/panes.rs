@@ -391,6 +391,7 @@ impl HomeView {
                     id: pending.id,
                     tmux_name: ready.tmux_name,
                     recovery: ready.recovery,
+                    input_pane: ready.input_pane,
                     lease: pending.preparation.lease,
                     intent: pending.intent,
                 });

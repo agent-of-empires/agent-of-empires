@@ -1675,7 +1675,7 @@ pub(crate) fn prime_processes(
     }
 }
 
-pub use aoe_daemon_client::ProcessBirthIdentity;
+pub use aoe_daemon_client::{ProcessBirthIdentity, ReservationOwner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ProcessBirthFingerprint {
@@ -1845,7 +1845,23 @@ pub(crate) struct RunnerProcessGuard {
     members: parking_lot::Mutex<RunnerMembers>,
     #[cfg(target_os = "linux")]
     group_anchor: Option<platform::ProcessHandle>,
+    /// Descendants captured by the first supervisor stop signal; `None` until then.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    stop: parking_lot::Mutex<Option<StopState>>,
 }
+
+/// Descendants held across the TERM and KILL calls of one supervisor teardown.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct StopState {
+    descendants: Vec<Descendant>,
+    reservation: Option<HandleReservation<'static>>,
+    term_sent: bool,
+    killed_at: Option<Instant>,
+}
+
+/// How long a captured descendant may outlive SIGKILL before teardown gives up on it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const DESCENDANT_KILL_GRACE: Duration = Duration::from_secs(5);
 
 /// Upper bound on handles kept for escaped descendants.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1884,6 +1900,14 @@ impl<'a> HandleReservation<'a> {
             Some(held + granted)
         });
         Self { granted, pool }
+    }
+
+    /// Gives everything above `keep` back to the pool.
+    fn shrink_to(&mut self, keep: usize) {
+        let excess = self.granted.saturating_sub(keep);
+        self.pool
+            .fetch_sub(excess, std::sync::atomic::Ordering::SeqCst);
+        self.granted -= excess;
     }
 }
 
@@ -1968,6 +1992,7 @@ impl RunnerProcessGuard {
                 members: parking_lot::Mutex::new(RunnerMembers::default()),
                 #[cfg(target_os = "linux")]
                 group_anchor,
+                stop: parking_lot::Mutex::new(None),
             };
             if !obsolete {
                 #[cfg(target_os = "linux")]
@@ -2099,6 +2124,116 @@ impl RunnerProcessGuard {
         runner_group_executing(self.pid)
     }
 
+    /// Whether the runner or a descendant captured by `signal_stop` still executes.
+    pub(crate) fn stop_executing(&self) -> anyhow::Result<bool> {
+        if self.executing()? {
+            return Ok(true);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(state) = self.stop.lock().as_mut() {
+            let up = state
+                .descendants
+                .iter()
+                .any(|descendant| !descendant.handle.physically_exited().unwrap_or(false));
+            if up {
+                if state
+                    .killed_at
+                    .is_none_or(|at| at.elapsed() < DESCENDANT_KILL_GRACE)
+                {
+                    return Ok(true);
+                }
+                let pids: Vec<u32> = state
+                    .descendants
+                    .iter()
+                    .filter(|d| !d.handle.physically_exited().unwrap_or(false))
+                    .map(|d| d.pid)
+                    .collect();
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = self.pid,
+                    descendants = ?pids,
+                    "captured descendant outlived SIGKILL"
+                );
+            }
+            // Keep the `Some` so a retry does not rescan.
+            state.descendants.clear();
+            state.reservation = None;
+        }
+        Ok(false)
+    }
+
+    /// Snapshots the runner's descendants once; later calls and `signal_stop` reuse it.
+    pub(crate) fn capture_stop(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut stop = self.stop.lock();
+            if stop.is_some() {
+                return;
+            }
+            let mut reservation = HandleReservation::take(
+                &RESERVED_HANDLES,
+                MAX_DESCENDANT_HANDLES,
+                platform::descriptor_budget(),
+            );
+            let (descendants, unproven) =
+                discovery_or_incomplete(self.pid, self.capture_descendants(reservation.granted));
+            if unproven {
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = self.pid,
+                    "some descendants could not be captured; a setsid child may survive"
+                );
+            }
+            reservation.shrink_to(descendants.len());
+            *stop = Some(StopState {
+                reservation: (!descendants.is_empty()).then_some(reservation),
+                descendants,
+                term_sent: false,
+                killed_at: None,
+            });
+        }
+    }
+
+    /// Signals the runner group and the descendants captured before the first signal, so a
+    /// `setsid` child dies with its runner. The group error is returned after both paths ran.
+    pub(crate) fn signal_stop(&self, signal: i32) -> anyhow::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.capture_stop();
+            let mut stop = self.stop.lock();
+            let state = stop.as_mut().expect("initialized above");
+            let result = self.signal_reporting(signal);
+            let delivered = result.as_deref().unwrap_or(&[]);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for descendant in &state.descendants {
+                // A second TERM can cut short a shutdown the first one started.
+                if signal == libc::SIGTERM
+                    && (state.term_sent || self.signal_covers(descendant.pid, delivered))
+                {
+                    continue;
+                }
+                if let Err(error) = descendant.handle.signal_owned(signal, deadline) {
+                    tracing::warn!(
+                        target: "process.reap",
+                        pid = descendant.pid,
+                        signal,
+                        %error,
+                        "could not signal captured descendant"
+                    );
+                }
+            }
+            if signal == libc::SIGKILL && state.killed_at.is_none() {
+                state.killed_at = Some(Instant::now());
+            }
+            if signal == libc::SIGTERM {
+                state.term_sent = true;
+            }
+            result.map(|_| ())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        self.signal(signal)
+    }
+
     pub(crate) fn signal(&self, signal: i32) -> anyhow::Result<()> {
         self.signal_reporting(signal).map(|_| ())
     }
@@ -2147,6 +2282,17 @@ impl RunnerProcessGuard {
     /// it. Best effort: a process forked after this snapshot is missed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn capture_descendants(&self, budget: usize) -> anyhow::Result<(Vec<Descendant>, bool)> {
+        self.capture_descendants_excluding(std::process::id(), budget)
+    }
+
+    /// Never captures `excluded_pid` or its subtree: the Daemon can be forked under an agent
+    /// by `aoe acp tail`, and stopping that Session must not signal it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn capture_descendants_excluding(
+        &self,
+        excluded_pid: u32,
+        budget: usize,
+    ) -> anyhow::Result<(Vec<Descendant>, bool)> {
         let attested = !self.obsolete
             && self.fingerprint.is_some()
             && runner_birth_identity(self.pid)?
@@ -2166,8 +2312,17 @@ impl RunnerProcessGuard {
         };
         // An incomplete table still yields candidates; each passes the identity checks below.
         unproven |= !complete;
+        let mut excluded = std::collections::HashSet::from([excluded_pid]);
         for pid in tree {
-            if pid == self.pid {
+            if pid == self.pid || excluded.contains(&pid) {
+                continue;
+            }
+            if platform::process_parent(pid)
+                .ok()
+                .flatten()
+                .is_some_and(|parent| excluded.contains(&parent))
+            {
+                excluded.insert(pid);
                 continue;
             }
             if handles.len() >= budget || Instant::now() >= deadline {
@@ -2381,6 +2536,46 @@ pub(crate) fn process_birth_identity(pid: u32) -> anyhow::Result<Option<ProcessB
     {
         let _ = pid;
         anyhow::bail!("process birth identity unsupported on this platform")
+    }
+}
+
+fn pid_namespace() -> anyhow::Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::pid_namespace().map(Some)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(None)
+    }
+}
+
+pub(crate) fn reservation_owner(pid: u32) -> anyhow::Result<ReservationOwner> {
+    Ok(ReservationOwner {
+        pid,
+        birth: process_birth_identity(pid)?
+            .ok_or_else(|| anyhow::anyhow!("process {pid} is gone"))?,
+        pid_namespace: pid_namespace()?,
+    })
+}
+
+/// True only on proof: an owner in another boot or PID namespace, or one that
+/// cannot be probed, counts as running.
+pub(crate) fn reservation_owner_is_gone(owner: &ReservationOwner) -> bool {
+    if boot_id().as_ref() != Some(&owner.birth.boot_id)
+        || !pid_namespace().is_ok_and(|namespace| namespace == owner.pid_namespace)
+    {
+        return false;
+    }
+    if !matches!(process_birth_is_live(owner.pid, &owner.birth), Ok(false)) {
+        return false;
+    }
+    match process_birth_identity(owner.pid) {
+        // `hidepid` also hides a running process of another user.
+        Ok(None) => !worker::is_pid_alive(owner.pid),
+        // The PID was reused, or the owner exited and is not yet reaped.
+        Ok(Some(_)) => true,
+        Err(_) => false,
     }
 }
 
@@ -3309,6 +3504,56 @@ mod tests {
     fn a_failed_descendant_discovery_is_an_incomplete_census() {
         let (handles, unproven) = discovery_or_incomplete(1, Err(anyhow::anyhow!("probe failed")));
         assert!(handles.is_empty() && unproven);
+    }
+
+    /// Kills the listed pids on drop so a failed assertion leaks nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct KillPids(Vec<u32>);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for KillPids {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn capture_skips_the_excluded_pid_and_its_subtree() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        // Runner children: `a` (stands in for the Daemon) with its own child `gc`, and `b`.
+        let mut runner = Command::new("sh")
+            .arg("-c")
+            .arg(r#"sh -c "$1" sh & echo "a $!"; sleep 600 & echo "b $!"; wait"#)
+            .arg("sh")
+            .arg(r#"sleep 600 & echo "gc $!"; wait"#)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut cleanup = KillPids(vec![runner.id()]);
+        let mut lines = BufReader::new(runner.stdout.take().unwrap()).lines();
+        let mut pids = HashMap::new();
+        while pids.len() < 3 {
+            let line = lines.next().unwrap().unwrap();
+            let (name, pid) = line.split_once(' ').unwrap();
+            let pid: u32 = pid.parse().unwrap();
+            cleanup.0.push(pid);
+            pids.insert(name.to_string(), pid);
+        }
+        let birth = runner_birth_identity(runner.id()).unwrap().unwrap();
+        let guard =
+            RunnerProcessGuard::capture(runner.id(), Some(process_birth_fingerprint(&birth)))
+                .unwrap();
+        let (captured, _) = guard.capture_descendants_excluding(pids["a"], 16).unwrap();
+        let captured: Vec<u32> = captured.iter().map(|d| d.pid).collect();
+        assert!(captured.contains(&pids["b"]), "{captured:?}");
+        assert!(!captured.contains(&pids["a"]), "{captured:?}");
+        assert!(!captured.contains(&pids["gc"]), "{captured:?}");
+        let _ = runner.kill();
+        let _ = runner.wait();
     }
 
     #[test]

@@ -94,14 +94,21 @@ describe("SettingsView navigation", () => {
     expect(heading()).toBe("Notifications");
   });
 
-  it("a hand-written row hit opens its page and scrolls to and highlights the row", async () => {
+  it.each([
+    ["layout", "tree file", "diff-tree"],
+    ["devices", "sign out", "connected-devices"],
+  ])("a hand-written row hit opens %s and scrolls to and highlights the row", async (tab, query, id) => {
     const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-    const { onSelectTab } = renderView("layout");
+    const { onSelectTab } = renderView(tab);
     // The box is disabled until the schema loads.
-    fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "tree file" } });
-    fireEvent.click(await screen.findByTestId("settings-search-hit-row-diff-tree"));
-    expect(onSelectTab).toHaveBeenCalledWith("layout");
-    const row = document.querySelector('[data-settings-anchor="diff-tree"]')!;
+    fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: query } });
+    fireEvent.click(await screen.findByTestId(`settings-search-hit-row-${id}`));
+    expect(onSelectTab).toHaveBeenCalledWith(tab);
+    const row = await waitFor(() => {
+      const el = document.querySelector(`[data-settings-anchor="${id}"]`);
+      expect(el).not.toBeNull();
+      return el!;
+    });
     await waitFor(() => expect(scroll.mock.contexts).toContain(row));
     expect(row.classList.contains("animate-settings-highlight")).toBe(true);
     scroll.mockRestore();

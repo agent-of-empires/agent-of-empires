@@ -4,6 +4,25 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tempfile::TempDir;
 
+/// Writes `text` to `path` with its mtime `age_secs` in the past, or in the future when negative,
+/// and runs the config memo's clock past the write's ctime.
+pub(crate) fn write_aged(path: &Path, text: &str, age_secs: i64) {
+    crate::session::config::stamp::run_clock_past_racy_window();
+    crate::session::atomic_write(path, text.as_bytes()).unwrap();
+    let offset = std::time::Duration::from_secs(age_secs.unsigned_abs());
+    let now = std::time::SystemTime::now();
+    let mtime = if age_secs >= 0 {
+        now - offset
+    } else {
+        now + offset
+    };
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(mtime))
+        .expect("set mtime");
+}
+
 pub(crate) fn lock_reporting_contention<'a, T>(
     lock: &'a std::sync::Mutex<T>,
     contended: impl FnOnce(),
@@ -75,6 +94,16 @@ impl EnvGuard {
         // SAFETY (staged for Rust 2024 edition migration): same
         // invariant as [`restore_or_remove`] below.
         std::env::set_var(key, value.as_ref());
+        self
+    }
+
+    pub(crate) fn and_unset(mut self, keys: &[&'static str]) -> Self {
+        for key in keys {
+            self.snapshot(key);
+            // SAFETY (staged for Rust 2024 edition migration): same
+            // invariant as [`restore_or_remove`] below.
+            std::env::remove_var(key);
+        }
         self
     }
 
@@ -445,6 +474,18 @@ pub(crate) fn unset_claude_auth_routes() -> EnvGuard {
     EnvGuard::unset(crate::session::sandbox_login::claude::OTHER_AUTH_ROUTES)
 }
 
+/// Variables that move an agent's config dir away from HOME. The guards that isolate HOME unset them, or a
+/// test writes the developer's real agent settings (#7365).
+pub(crate) const AGENT_CONFIG_DIR_VARS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "CURSOR_CONFIG_DIR",
+    "GEMINI_CONFIG_DIR",
+    "QWEN_CONFIG_DIR",
+    "OPENCODE_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+];
+
 pub(crate) fn isolate_app_dir() -> AppDirGuard {
     // Private Unix sockets must fit Darwin's sockaddr_un even when TMPDIR is long.
     let temp_home = TempDir::new_in("/tmp").expect("create tempdir for AppDirGuard");
@@ -492,7 +533,7 @@ fn install_env_vars(path: PathBuf, temp: Option<TempDir>) -> AppDirGuard {
         pairs.push(("XDG_DATA_HOME", path.join(".local/share")));
     }
     AppDirGuard {
-        _env: EnvGuard::set(&pairs),
+        _env: EnvGuard::set(&pairs).and_unset(AGENT_CONFIG_DIR_VARS),
         path,
         _temp: temp,
     }
@@ -505,6 +546,7 @@ pub(crate) fn isolate_home(temp: &Path) -> HomeGuard {
         ("HOME", temp.to_path_buf()),
         ("XDG_CONFIG_HOME", temp.join(".config")),
     ])
+    .and_unset(AGENT_CONFIG_DIR_VARS)
 }
 
 /// A project directory of the test's own under `temp`, for a test whose code reads project files (`.env`, the
@@ -940,6 +982,35 @@ pub(crate) fn assert_matches_snapshot(path: &Path, actual: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolating_home_also_drops_the_parents_agent_config_dirs() {
+        let canary = TempDir::new().unwrap();
+        let _parent = EnvGuard::set(&[
+            ("CLAUDE_CONFIG_DIR", canary.path()),
+            ("CODEX_HOME", canary.path()),
+        ]);
+        let home = TempDir::new().unwrap();
+        let guards: [fn(&Path) -> Box<dyn std::any::Any>; 2] = [
+            |home| Box::new(isolate_home(home)),
+            |home| Box::new(isolate_app_dir_at(home)),
+        ];
+        for guard in guards {
+            let isolated = guard(home.path());
+            for var in AGENT_CONFIG_DIR_VARS {
+                assert_eq!(
+                    crate::hooks::resolve_config_dir_override(var, &[]),
+                    None,
+                    "{var}"
+                );
+            }
+            drop(isolated);
+            assert_eq!(
+                std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
+                Some(canary.path().as_os_str())
+            );
+        }
+    }
 
     #[test]
     fn env_lock_orders_readers_and_path_derivation() {

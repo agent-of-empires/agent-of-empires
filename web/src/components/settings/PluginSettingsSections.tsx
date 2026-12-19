@@ -1,11 +1,10 @@
 import { useMemo, type ComponentProps } from "react";
-import { CAPTION } from "../../lib/surfaces";
 
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import { SchemaSection } from "./SchemaSection";
 
 type FocusRequest = ComponentProps<typeof SchemaSection>["focusRequest"];
-import { SectionHeader } from "./suggestionsShared";
+import { SettingsGroup } from "./SettingsGroup";
 
 const PLUGIN_PREFIX = "plugin:";
 /** Plugin settings with this key prefix also show in Settings > Suggestions. */
@@ -53,13 +52,11 @@ export function PluginSettingsSections({ schema, settings, onSaveField, focusReq
 
   return (
     <div className="space-y-6">
-      <h4 className={CAPTION}>Plugin settings</h4>
       {sections.map((section) => {
         const id = section.slice(PLUGIN_PREFIX.length);
         const values = pluginValues(schema, settings, id);
         return (
-          <div key={section} className="space-y-3">
-            <h5 className="text-xs md:text-meta font-mono text-text-secondary">{id}</h5>
+          <SettingsGroup key={section} title={`${id} settings`}>
             <SchemaSection
               section={section}
               schema={schema}
@@ -67,7 +64,7 @@ export function PluginSettingsSections({ schema, settings, onSaveField, focusReq
               onSaveField={onSaveField}
               focusRequest={focusRequest}
             />
-          </div>
+          </SettingsGroup>
         );
       })}
     </div>
@@ -92,14 +89,13 @@ export function PluginSuggestionSettings({
   );
   if (fields.length === 0) return null;
   return (
-    <section aria-label={title}>
-      <SectionHeader>{title}</SectionHeader>
+    <SettingsGroup title={title} label={title}>
       <SchemaSection
         section={section}
         schema={fields}
         values={pluginValues(schema, settings, pluginId)}
         onSaveField={onSaveField}
       />
-    </section>
+    </SettingsGroup>
   );
 }
