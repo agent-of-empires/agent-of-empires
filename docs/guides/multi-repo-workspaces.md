@@ -85,6 +85,10 @@ AoE creates new branches only after the checkouts are ready. If a later step fai
 
 On filesystems without exclusive rename, AoE assigns unique directory names to newly created workspaces and checkouts. An existing primary worktree stays at its original path and remains part of the session. Find it in the session details, the dashboard Files pane, or the terminal agent's `AOE_EXTERNAL_WORKTREES` environment variable (a JSON array of paths). If attachment fails before the session is updated, AoE reports any new paths it kept in place rather than risking a move or deletion of concurrent changes.
 
+The portable layout requires a filesystem that can create owner-only directories. Mounts that report broader directory permissions, including some WSL2 and CIFS mounts, are refused. A terminal agent does not automatically add the external checkout to its project scope: use the path in the session details to add it in the agent, if supported.
+
+If a failed attachment leaves a registered checkout behind, inspect the reported path before retrying. To discard an unused checkout, unlock it if AoE locked it (`git -C <main-repo> worktree unlock <checkout>`), then remove it with `git -C <main-repo> worktree remove <checkout>`. Do not force removal if the checkout contains work you need. If the branch was already published, inspect it before opting to reuse it.
+
 Do not purge a session with an external checkout using an older AoE version that does not support this layout. Upgrade before purging.
 
 Unless the session is already a workspace, its directory moves, so it is stopped for the move and restarted. A known conversation bound to the old directory blocks the move; other sessions may attempt to resume their stored ID, but continuity is not guaranteed. Attaching is refused mid-turn. Everything that can refuse the attach is checked before stopping; if conversion later fails, AoE attempts to restore the worker.
