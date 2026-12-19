@@ -6839,10 +6839,6 @@ impl HomeView {
             }
             Item::Session { id, .. } => {
                 self.system_health_open = false;
-                let on_live_row = self
-                    .live_send
-                    .as_ref()
-                    .is_some_and(|state| state.session_id == id);
                 if self.cursor != abs_idx {
                     self.cursor = abs_idx;
                     self.update_selected();
@@ -6853,12 +6849,17 @@ impl HomeView {
                     .is_some_and(|inst| inst.is_archived() || inst.is_trashed());
                 // A structured row opens its native view only from the keyboard or a
                 // double-click.
-                if on_live_row || shelved || self.structured_view_selected(&id) {
-                    self.leave_live();
+                let enter = if shelved || self.structured_view_selected(&id) {
                     None
                 } else {
                     self.start_live_send()
+                };
+                // Nothing to enter on the live row, or on one being created or deleted: the
+                // keys must not stay with a Session left behind.
+                if enter.is_none() {
+                    self.leave_live();
                 }
+                enter
             }
         }
     }

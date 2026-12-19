@@ -555,16 +555,20 @@ fn click_on_other_session_while_live_switches_target() {
     );
 }
 
-/// Creating and structured (ACP) sessions can't host live mode, so a single click only
-/// selects the row; a Creating row is not attachable by double-click either.
+/// Creating, deleting and structured (ACP) sessions can't host live mode, so a single click
+/// only selects the row and ends live mode on another; the first two are not attachable by
+/// double-click either.
 #[test]
 #[serial]
 fn click_on_session_that_cannot_go_live_only_selects() {
     use std::time::{Duration, Instant};
 
-    let cases: [(&str, fn(&mut Instance)); 2] = [
+    let cases: [(&str, fn(&mut Instance)); 3] = [
         ("creating", |inst| {
             inst.status = crate::session::Status::Creating
+        }),
+        ("deleting", |inst| {
+            inst.status = crate::session::Status::Deleting
         }),
         ("structured", |inst| {
             inst.view = crate::session::View::Structured
@@ -580,6 +584,8 @@ fn click_on_session_that_cannot_go_live_only_selects() {
             _ => panic!("flat_items[2] should be a session"),
         };
         env.view.mutate_instance(&target_id, mutate);
+        let previous = env.view.selected_session.clone().unwrap();
+        env.view.live_send = Some(live_send_state(&previous, "previous", "aoe_test_previous"));
 
         let t0 = Instant::now();
         assert!(
@@ -587,11 +593,15 @@ fn click_on_session_that_cannot_go_live_only_selects() {
             "{label}: click is a selection only"
         );
         assert_eq!(env.view.cursor, 2, "{label}");
-        if label == "creating" {
+        assert!(
+            env.view.live_send.is_none(),
+            "{label}: keys would go to the previous row"
+        );
+        if label != "structured" {
             let t1 = t0 + Duration::from_millis(150);
             assert!(
                 env.view.handle_click_at(t1, 5, 3).is_none(),
-                "Creating sessions are not attachable; double-click should noop"
+                "{label}: not attachable, so a double-click does nothing"
             );
         }
     }

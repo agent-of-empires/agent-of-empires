@@ -4,7 +4,8 @@
 
 use super::config_file;
 use super::setting_notices::{is_registered, register};
-use crate::session::config::SettingNotice;
+use crate::session::acquire_storage_flock;
+use crate::session::config::{SettingNotice, CONFIG_LOCK_FILENAME};
 use anyhow::Result;
 use std::path::Path;
 use tracing::info;
@@ -21,11 +22,16 @@ pub fn run() -> Result<()> {
 }
 
 pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
+    let _lock = acquire_storage_flock(app_dir, CONFIG_LOCK_FILENAME)?;
     let state = app_dir.join("state.toml");
     if is_registered(&state, SettingNotice::SESSION_OPENING) {
         register(&state, notice("default_attach_mode = \"tmux\"".into()))?;
     }
     for path in config_file::all_configs(app_dir)? {
+        // `rewrite` fails on a file that is not UTF-8, and these keys are not worth that.
+        if std::fs::read(&path).is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err()) {
+            continue;
+        }
         let mut registered = Ok(());
         config_file::rewrite(&path, |doc| {
             let Some(session) = doc.get_mut("session").and_then(|s| s.as_table_mut()) else {
@@ -134,6 +140,29 @@ mod tests {
             }
             assert_eq!(notice.as_deref(), from, "{global}{work}{state}");
         }
+    }
+
+    #[test]
+    fn keeps_a_settings_save_already_under_way() {
+        let app = tempfile::tempdir().unwrap();
+        let (dir, config) = (app.path(), app.path().join("config.toml"));
+        std::fs::write(&config, "[session]\nclick_action = \"live_send\"\n").unwrap();
+        let save = acquire_storage_flock(dir, CONFIG_LOCK_FILENAME).unwrap();
+        let (done, migrated) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || done.send(run_in(dir)));
+            let early = migrated.recv_timeout(std::time::Duration::from_millis(300));
+            assert!(early.is_err(), "migrated during the save");
+            std::fs::write(
+                &config,
+                "[session]\nclick_action = \"live_send\"\nyolo_mode_default = true\n",
+            )
+            .unwrap();
+            drop(save);
+            migrated.recv().unwrap().unwrap();
+        });
+        let saved = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(saved, "[session]\nyolo_mode_default = true\n");
     }
 
     #[test]

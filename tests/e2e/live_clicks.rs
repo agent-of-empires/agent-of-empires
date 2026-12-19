@@ -31,6 +31,11 @@ fn clicks_enter_move_keep_and_leave_live_mode() {
         &bin.join("fake-agent"),
         "#!/bin/sh\necho agent-ready\nexec cat\n",
     );
+    // The drag below copies, and must not reach the real clipboard.
+    for command in ["wl-copy", "xclip", "xsel", "pbcopy"] {
+        let bin = h.install_path_command(command);
+        write_executable(&bin.join(command), "#!/bin/sh\ncat > /dev/null\n");
+    }
     let project = h.project_path();
     for title in ["Alpha", "Beta"] {
         h.add_session(&[project.to_str().unwrap(), "-t", title]);
