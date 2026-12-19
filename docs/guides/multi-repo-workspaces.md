@@ -83,6 +83,8 @@ The session's branch name is a suggestion: if the added repo lacks that branch, 
 
 AoE creates new branches only after the checkouts are ready. If a later step fails, AoE keeps any branch it has already published because another checkout may have started using it. Inspect the branch before opting to reuse it.
 
+Attachment needs a filesystem that can move a directory without replacing another directory. If a mount does not support this operation, place the workspace and any worktree being moved on a filesystem that does. The source Git repository may stay on its original mount.
+
 Unless the session is already a workspace, its directory moves, so it is stopped for the move and restarted. A known conversation bound to the old directory blocks the move; other sessions may attempt to resume their stored ID, but continuity is not guaranteed. Attaching is refused mid-turn. Everything that can refuse the attach is checked before stopping; if conversion later fails, AoE attempts to restore the worker.
 
 Scratch sessions cannot accept attached repositories; they have no repository of their own.

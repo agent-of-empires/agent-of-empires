@@ -588,6 +588,18 @@ impl AttachPlan {
     pub fn workspace_dir(&self) -> &Path {
         &self.workspace_dir
     }
+
+    pub(crate) fn check_placement_filesystems(&self) -> Result<()> {
+        let workspace = existing_directory(&self.workspace_dir)?;
+        check_directory_placement(&workspace)?;
+        if let Conversion::MoveIn { from, .. } = &self.conversion {
+            let from_parent = CheckoutSlot::new(from)?.parent;
+            if from_parent.path() != workspace.path() {
+                check_directory_placement(&from_parent)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Do the filesystem work for a validated plan, without persisting anything.
@@ -609,7 +621,8 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
 
     let mut undo = Undo {
         workspace_dir: prepare_workspace_directory(&workspace_dir)
-            .with_context(|| format!("could not create the workspace {}", workspace_dir.display()))?
+            .with_context(|| format!("could not create the workspace {}", workspace_dir.display()))
+            .map_err(|error| rollback_error(error, Vec::new(), true))?
             .map(|original| (workspace_dir.clone(), original)),
         ..Undo::default()
     };
@@ -746,6 +759,49 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
             workspace_info,
         },
         undo,
+    })
+}
+
+fn existing_directory(path: &Path) -> Result<AnchoredDir> {
+    for ancestor in path.ancestors() {
+        match ancestor.metadata() {
+            Ok(_) => return AnchoredDir::open_traversal(ancestor),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not inspect {}", ancestor.display()))
+            }
+        }
+    }
+    bail!(
+        "could not find an existing parent directory for {}",
+        path.display()
+    );
+}
+
+fn check_directory_placement(parent: &AnchoredDir) -> Result<()> {
+    let probe = CheckoutStaging::new(parent)?;
+    std::fs::create_dir(probe.path())?;
+    let destination = CheckoutSlot {
+        parent: probe.slot.parent.child(Path::new(""))?,
+        leaf: "renamed".into(),
+    };
+    let result = probe.slot.move_to(&destination);
+    let slot = if result.is_ok() {
+        &destination
+    } else {
+        &probe.slot
+    };
+    slot.parent.remove_empty_dir(&slot.leaf)?;
+    result.map_err(|error| {
+        if error.downcast_ref::<std::io::Error>().is_some_and(crate::process::exchange_unsupported) {
+            error.context(format!(
+                "{} does not support moving directories without replacing another checkout. Use a workspace and worktree on a filesystem that supports exclusive rename",
+                parent.path().display()
+            ))
+        } else {
+            error.context(format!("could not verify safe directory placement in {}", parent.path().display()))
+        }
     })
 }
 
@@ -920,6 +976,7 @@ fn confirm_checkout_at(path: &Path, original: &AnchoredDir) -> Result<()> {
 #[cfg(test)]
 thread_local! {
     static BEFORE_CHECKOUT_CLAIM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static CHECKOUT_RENAME_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 const STAGED_CHECKOUT: &str = "checkout";
@@ -938,6 +995,10 @@ impl CheckoutSlot {
     }
 
     fn move_to(&self, destination: &Self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(errno) = CHECKOUT_RENAME_ERROR.take() {
+            return Err(std::io::Error::from_raw_os_error(errno).into());
+        }
         self.parent
             .rename_child_exclusive(&self.leaf, &destination.parent, &destination.leaf)
     }
@@ -2118,6 +2179,41 @@ mod tests {
             std::fs::read_to_string(session_wt.join("wip.txt")).unwrap(),
             "in progress"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn attachment_reports_unsupported_placement_without_publishing_a_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("not-created/workspace");
+        let parent = existing_directory(&target).unwrap();
+        CHECKOUT_RENAME_ERROR.set(Some(libc::EINVAL));
+        let error = check_directory_placement(&parent).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("does not support moving directories"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        let profile = "attach-unsupported-placement";
+        let _home = isolated_profile(root.path(), profile);
+        let primary = root.path().join("primary");
+        let incoming = root.path().join("incoming");
+        init_repo(&primary);
+        init_repo(&incoming);
+        let instance = Instance::new("Feature", primary.to_str().unwrap());
+        let planned = plan(&instance, profile, &incoming, ExistingBranch::Refuse).unwrap();
+        let target = planned.workspace_dir().to_owned();
+        CHECKOUT_RENAME_ERROR.set(Some(libc::EINVAL));
+        let Err(error) = execute(&instance, planned) else {
+            panic!("workspace publication must refuse when exclusive rename is unavailable");
+        };
+        assert!(error.is::<AttachRolledBack>(), "{error:#}");
+        assert!(!target.exists());
+        assert!(!GitWorktree::new(incoming)
+            .unwrap()
+            .branch_exists("feature")
+            .unwrap());
     }
 
     #[test]
