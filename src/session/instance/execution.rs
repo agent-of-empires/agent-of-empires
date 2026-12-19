@@ -3519,6 +3519,27 @@ impl Instance {
     }
 }
 
+/// Equal bindings, tolerating what a worker's `present` or `absent` report changes:
+/// `existence`, and the confirmation of a preallocated id.
+fn binding_survives_report(
+    expected: Option<&ConversationBinding>,
+    stored: Option<&ConversationBinding>,
+) -> bool {
+    match (expected, stored) {
+        (None, None) => true,
+        (Some(expected), Some(stored)) => {
+            expected.session_id == stored.session_id
+                && expected.execution == stored.execution
+                && expected.transcript_path == stored.transcript_path
+                && (expected.provenance == stored.provenance
+                    || (expected.provenance == ConversationProvenance::Preallocated
+                        && stored.provenance == ConversationProvenance::Observed
+                        && stored.existence == ConversationExistence::Present))
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationState {
     pub tool: String,
@@ -3574,7 +3595,10 @@ impl ConversationState {
     fn matches_context(&self, instance: &Instance) -> bool {
         self.tool == instance.tool
             && self.session_id == instance.agent_session_id
-            && self.binding == instance.agent_session_binding
+            && binding_survives_report(
+                self.binding.as_ref(),
+                instance.agent_session_binding.as_ref(),
+            )
             && self.resume_binding == instance.resume_binding
             && self.active == instance.active_execution
             && self.pi_session_path == instance.pi_session_path
@@ -4551,6 +4575,30 @@ sandbox = "unsupported"
                 "{existence:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_worker_report_does_not_break_the_launch_fence() {
+        let mut inst = Instance::new("pre", "/tmp/x");
+        inst.agent_session_id = Some("sid".into());
+        inst.agent_session_binding = Some(ConversationBinding {
+            session_id: "sid".into(),
+            provenance: ConversationProvenance::Preallocated,
+            ..Default::default()
+        });
+        let fenced = inst.conversation_state();
+        let edit = |inst: &mut Instance, f: &dyn Fn(&mut ConversationBinding)| {
+            f(inst.agent_session_binding.as_mut().unwrap());
+        };
+        edit(&mut inst, &|b| b.existence = ConversationExistence::Absent);
+        assert!(fenced.matches_context(&inst));
+        edit(&mut inst, &|b| {
+            b.existence = ConversationExistence::Present;
+            b.provenance = ConversationProvenance::Observed;
+        });
+        assert!(fenced.matches_context(&inst));
+        edit(&mut inst, &|b| b.session_id = "other".into());
+        assert!(!fenced.matches_context(&inst));
     }
 
     #[test]
