@@ -2420,7 +2420,20 @@ mod restored_shell_recovery {
             pane_field(&self.pane, "#{session_id}|#{pane_id}|#{pane_pid}")
         }
 
-        async fn witness(&self) -> String {
+        async fn witness(&self) -> anyhow::Result<String> {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while crate::tmux::utils::RestoredShell::observe(self.target.name())?.is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                anyhow::Ok(())
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "shell not ready for observation: {:?}",
+                    tmux(&["capture-pane", "-pt", &self.pane])
+                )
+            })??;
             let response = ensure_session(
                 State(self.state.clone()),
                 Path(self.row.id.clone()),
@@ -2434,17 +2447,15 @@ mod restored_shell_recovery {
                 "ensure with restored shell",
             )
             .await;
-            assert_eq!(
-                response.headers()[crate::daemon::ERROR_CODE_HEADER],
-                "restored_shell_collision"
-            );
+            let code = response.headers()[crate::daemon::ERROR_CODE_HEADER].clone();
             let body = start_response_json(response).await;
+            assert_eq!(code, "restored_shell_collision", "{body}");
             let witness = body["witness"].as_str().unwrap();
             assert_eq!(
                 body["destination"].as_str(),
                 crate::tmux::utils::restored_shell_destination(witness).as_deref()
             );
-            witness.into()
+            Ok(witness.into())
         }
 
         async fn request_move(&self, witness: &str, with_epoch: bool) -> axum::response::Response {
@@ -2517,7 +2528,7 @@ mod restored_shell_recovery {
         };
         let identity = fixture.identity();
         let before = std::fs::read(fixture.storage.sessions_path())?;
-        let witness = fixture.witness().await;
+        let witness = fixture.witness().await?;
         let destination = crate::tmux::utils::restored_shell_destination(&witness).unwrap();
 
         tmux(&["new-session", "-d", "-s", &destination])?;
@@ -2556,7 +2567,7 @@ mod restored_shell_recovery {
         let Some(fixture) = Fixture::new().await? else {
             return Ok(());
         };
-        let witness = fixture.witness().await;
+        let witness = fixture.witness().await?;
         let refusal = fixture.request_move(&witness, false).await;
         assert_eq!(
             refusal.headers()[crate::daemon::ERROR_CODE_HEADER],
@@ -2568,7 +2579,7 @@ mod restored_shell_recovery {
         wait_for_pane_shell(&fixture.pane);
         let replacement = fixture.identity();
         assert_ne!(replacement, original);
-        let current = fixture.witness().await;
+        let current = fixture.witness().await?;
         fixture.refuse_move(&witness).await;
 
         // A second row with the same tmux suffix makes the witness ambiguous.
@@ -2623,12 +2634,13 @@ mod restored_shell_recovery {
         let Some(fixture) = Fixture::new().await? else {
             return Ok(());
         };
-        let witness = fixture.witness().await;
+        let witness = fixture.witness().await?;
         let destination = crate::tmux::utils::restored_shell_destination(&witness).unwrap();
         let name = fixture.target.name();
         let captured = crate::tmux::utils::RestoredShell::observe(name)?.expect("exclusive shell");
         let pid = pane_field(&fixture.pane, "#{pane_pid}").parse::<u32>()?;
 
+        let identity = fixture.identity();
         let child = fixture.background_child().await?;
         assert_eq!(
             nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(child)))?.as_raw(),
@@ -2657,7 +2669,19 @@ mod restored_shell_recovery {
             .unwrap_err()
             .is::<crate::tmux::InputTargetChanged>());
         fixture.refuse_move(&witness).await;
-        assert_eq!(pane_field(&fixture.pane, "#{session_name}"), name);
+        assert_eq!(
+            tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                &format!("={name}:"),
+                "#{session_id}|#{pane_id}|#{pane_pid}"
+            ])?,
+            identity
+        );
+        assert!(!tmux(&["list-sessions", "-F", "#{session_name}"])?
+            .lines()
+            .any(|name| name == destination));
         Ok(())
     }
 
@@ -2667,7 +2691,7 @@ mod restored_shell_recovery {
         let Some(fixture) = Fixture::new().await? else {
             return Ok(());
         };
-        let witness = fixture.witness().await;
+        let witness = fixture.witness().await?;
         let mut configured = fixture.row.clone();
         for command in ["sh", "env omp", ""] {
             configured.command = command.into();

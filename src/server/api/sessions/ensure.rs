@@ -230,24 +230,23 @@ fn restored_shell(
     Ok(crate::tmux::utils::RestoredShell::observe(&name)?.map(|shell| (name, shell)))
 }
 
-fn check_shell_row_identity(state: &AppState, row: &Instance) -> anyhow::Result<()> {
+fn unique_shell_row_identity(state: &AppState, row: &Instance) -> anyhow::Result<bool> {
     let short = crate::util::truncate_id(&row.id, 8);
     let loaded = crate::server::reload::load_all_profiles(&state.file_watch)?;
-    anyhow::ensure!(
-        !loaded
-            .instances
-            .iter()
-            .any(|peer| { peer.id != row.id && crate::util::truncate_id(&peer.id, 8) == short }),
-        crate::session::LaunchIndeterminateCause::OwnershipUnproven
-    );
-    Ok(())
+    Ok(!loaded
+        .instances
+        .iter()
+        .any(|peer| peer.id != row.id && crate::util::truncate_id(&peer.id, 8) == short))
 }
 
 pub(super) fn check_restored_shell(row: &Instance, state: &AppState) -> anyhow::Result<()> {
     if let Some((_, shell)) = restored_shell(row)
         .map_err(|_| crate::session::LaunchIndeterminateCause::ObservationFailed)?
     {
-        check_shell_row_identity(state, row)?;
+        anyhow::ensure!(
+            unique_shell_row_identity(state, row)?,
+            crate::session::LaunchIndeterminateCause::OwnershipUnproven
+        );
         return Err(RestoredShellCollision(shell.witness(row, state.runtime.epoch())?).into());
     }
     Ok(())
@@ -301,7 +300,10 @@ pub async fn move_restored_shell(
             None,
         )?;
         let _ownership = row.try_acquire_auxiliary_locks_in(&store)?;
-        check_shell_row_identity(&worker_state, &row)?;
+        anyhow::ensure!(
+            unique_shell_row_identity(&worker_state, &row)?,
+            crate::tmux::InputTargetChanged
+        );
         let aside = crate::tmux::utils::restored_shell_destination(&witness)
             .ok_or(crate::tmux::InputTargetChanged)?;
         let epoch = worker_state.runtime.epoch();
@@ -409,7 +411,13 @@ fn agent_pane_in<T>(
         return Ok(None);
     };
     let deadline = crate::tmux::TmuxCommandDeadline::new();
-    let Some(pane) = crate::tmux::agent_pane_metadata_by_name(&name, &deadline)? else {
+    let pane = match expected {
+        Some(target) => {
+            crate::tmux::agent_pane_metadata_on_server(&name, &target.server, &deadline)?
+        }
+        None => crate::tmux::agent_pane_metadata_by_name(&name, &deadline)?,
+    };
+    let Some(pane) = pane else {
         return Ok(None);
     };
     if crate::tmux::SessionKind::of(&name, pane.session_kind.as_deref())
@@ -418,7 +426,6 @@ fn agent_pane_in<T>(
             pane.session_id != target.identity.session_id
                 || pane.pane_id != target.identity.pane_id
                 || pane.pane_pid != target.identity.pane_pid
-                || pane.server.as_deref() != Some(target.server.as_ref())
         })
         || !instance.pane_is_ready(&pane, trust_hook_status)?
     {
@@ -991,16 +998,25 @@ mod tests {
             .status()?
             .success());
         wait_for_pane_command(&pane_id, "cat");
-        let (ready_id, confirmed) = agent_pane_in(&instance, true, |_, pane, confirmed| {
+        let (ready_id, confirmed) = agent_pane_in(&instance, None, true, |_, pane, confirmed| {
             (pane.pane_id.clone(), confirmed)
         })?
         .expect("foreground process readiness");
         assert_eq!(ready_id, pane_id);
         assert!(confirmed);
+        let target = instance.capture_revival_target()?.expect("live agent pane");
+        assert!(captured_agent_ready(
+            &instance,
+            target.observation(),
+            false
+        )?);
+        let mut stale = target.observation().clone();
+        stale.identity.pane_id.push('0');
+        assert!(!captured_agent_ready(&instance, &stale, false)?);
 
         instance.command = "sh".into();
         assert_eq!(
-            agent_pane_in(&instance, true, |_, _, confirmed| confirmed)?,
+            agent_pane_in(&instance, None, true, |_, _, confirmed| confirmed)?,
             Some(false)
         );
         Ok(())

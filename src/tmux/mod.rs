@@ -1555,16 +1555,54 @@ pub(crate) fn agent_pane_metadata_by_name(
     name: &str,
     deadline: &TmuxCommandDeadline,
 ) -> anyhow::Result<Option<PaneMetadata>> {
-    let output = deadline.run(tmux_query_command().args([
+    read_agent_pane_metadata(name, None, deadline)
+}
+
+pub(crate) fn agent_pane_metadata_on_server(
+    name: &str,
+    server: &crate::session::TmuxServerIdentity,
+    deadline: &TmuxCommandDeadline,
+) -> anyhow::Result<Option<PaneMetadata>> {
+    read_agent_pane_metadata(name, Some(server), deadline)
+}
+
+fn read_agent_pane_metadata(
+    name: &str,
+    server: Option<&crate::session::TmuxServerIdentity>,
+    deadline: &TmuxCommandDeadline,
+) -> anyhow::Result<Option<PaneMetadata>> {
+    let target = format!("={name}:");
+    let mut command = match server {
+        Some(server) => {
+            let mut command = tmux_query_command_for_socket(&server.socket);
+            command.args(["display-message", "-p", "-t", &target, "#{pid}", ";"]);
+            command
+        }
+        None => tmux_query_command(),
+    };
+    command.args([
         "list-panes",
         "-s",
         "-t",
-        &format!("={name}:"),
+        &target,
         "-F",
         PANE_METADATA_FORMAT,
-    ]))?;
+    ]);
+    let output = deadline.run(&mut command)?;
     anyhow::ensure!(output.status.success(), "agent pane inspection failed");
-    Ok(parse_pane_metadata(std::str::from_utf8(&output.stdout)?)
+    let mut rows = std::str::from_utf8(&output.stdout)?;
+    if let Some(server) = server {
+        let Some((pid, panes)) = rows.split_once('\n') else {
+            return Ok(None);
+        };
+        if pid.trim().parse::<u32>().ok() != Some(server.pid)
+            || !crate::process::process_birth_is_live(server.pid, &server.birth)?
+        {
+            return Ok(None);
+        }
+        rows = panes;
+    }
+    Ok(parse_pane_metadata(rows)
         .remove(name)
         .filter(|pane| pane.first_window))
 }
