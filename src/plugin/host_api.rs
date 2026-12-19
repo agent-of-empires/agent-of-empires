@@ -636,9 +636,9 @@ fn session_meta_set(
 /// keeps the write on the capture path the pollers use, which refuses a sid
 /// another row owns, honours capture excludes and the launch pin.
 ///
-/// The report names no execution and no launch, so the id is stored unscoped
-/// and a late report for an earlier launch is applied to whatever the row holds
-/// now. See `docs/plugin-api.md` for the contract this places on a worker.
+/// The id is stored unscoped, since the report names no execution. A
+/// `conversation` report also names its `launch_id`, so a late one for an
+/// earlier launch is refused. See `docs/plugin-api.md` for the worker contract.
 fn session_capture_set(
     state: &HostApiState,
     ctx: &PluginRpcContext,
@@ -702,8 +702,16 @@ fn session_capture_set(
             let Some(existence) = existence else {
                 return Ok(json!({ "applied": true }));
             };
-            let recorded = record_existence(&storage, &session_id, captured, &expected, existence)
-                .map_err(|error| DispatchError::internal(error.to_string()))?;
+            let launch = params.get("launch_id").and_then(Value::as_str);
+            let recorded = record_existence(
+                &storage,
+                &session_id,
+                captured,
+                &expected,
+                existence,
+                launch,
+            )
+            .map_err(|error| DispatchError::internal(error.to_string()))?;
             Ok(json!({ "applied": true, "conversation_applied": recorded }))
         }
         crate::session::SidWrite::PinnedForeign => {
@@ -720,7 +728,8 @@ fn session_capture_set(
 /// Records a worker's existence report on the binding of the row's current launch.
 ///
 /// Refused when the row no longer holds `captured` or the launch the report was
-/// checked against, or its binding is for another execution. An `Absent` report
+/// checked against, `launch` is not the active launch, or its binding is for
+/// another execution. An `Absent` report
 /// also needs a host-filesystem store: a container's own store is not one the
 /// worker can see, so a missing conversation there proves nothing.
 fn record_existence(
@@ -729,6 +738,7 @@ fn record_existence(
     captured: &str,
     expected: &crate::session::ConversationState,
     existence: crate::session::ConversationExistence,
+    launch: Option<&str>,
 ) -> anyhow::Result<bool> {
     storage.update(|instances, _groups| {
         let Some(instance) = instances.iter_mut().find(|i| i.id == session_id) else {
@@ -746,7 +756,8 @@ fn record_existence(
             return Ok(false);
         };
         let bound = binding.execution.as_ref();
-        if bound != active.as_ref().map(|active| &active.binding)
+        if launch != active.as_ref().map(|active| active.launch_id.as_str())
+            || bound != active.as_ref().map(|active| &active.binding)
             || (existence == crate::session::ConversationExistence::Absent
                 && bound.is_none_or(|bound| bound.filesystem != "host"))
         {
@@ -2479,7 +2490,7 @@ method = "{tool}.session_id"
                 &state,
                 &ctx_for(plugin, &[CAP_SESSION_WRITE]),
                 "session.capture.set",
-                &json!({ "session_id": id, "agent_session_id": sid, "conversation": conversation }),
+                &json!({ "session_id": id, "agent_session_id": sid, "conversation": conversation, "launch_id": "launch" }),
             )
         };
 
@@ -2497,6 +2508,22 @@ method = "{tool}.session_id"
             "a binding for another execution is not the launch's conversation"
         );
         assert!(report("acme.old", &old_api, "sid-c", "absent").is_err());
+        let stale = |launch: Value| {
+            dispatch(
+                &state,
+                &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
+                "session.capture.set",
+                &json!({ "session_id": matching, "agent_session_id": "sid-a", "conversation": "present", "launch_id": launch }),
+            )
+            .unwrap()
+        };
+        let refused = json!({ "applied": true, "conversation_applied": false });
+        assert_eq!(stale(json!("earlier-launch")), refused);
+        assert_eq!(stale(Value::Null), refused, "a report without a launch id");
+        assert_eq!(
+            row(&matching).agent_session_binding.unwrap().existence,
+            crate::session::ConversationExistence::Absent
+        );
     }
 
     #[test]
