@@ -89,6 +89,8 @@ pub struct DetectionPlan<'a> {
     detector: Option<&'static Detector>,
     /// Reads the mode line even when configured rules decide the status.
     mode_detector: &'static Detector,
+    /// A declaration's pane rules read the status, and the mode line stays core's.
+    owned: bool,
 }
 
 impl<'a> DetectionPlan<'a> {
@@ -103,6 +105,7 @@ impl<'a> DetectionPlan<'a> {
             rules_tool,
             detector: (!super::status_rules::has_rules(profile, rules_tool)).then_some(detector),
             mode_detector: detector,
+            owned: false,
         })
     }
 
@@ -119,6 +122,7 @@ impl<'a> DetectionPlan<'a> {
         if plan.detector.is_some() {
             if let Some(owner) = declared_owner(instance, agent) {
                 plan.detector = super::detect::detector_preferring_declared(agent, Some(owner));
+                plan.owned = true;
             }
         }
         Some(plan)
@@ -180,8 +184,22 @@ impl<'a> DetectionPlan<'a> {
                 mode: self.mode_detector.mode_label(clean),
                 ..Detection::idle_by_default()
             },
-            |detector| detector.detect(clean, observation),
+            |detector| {
+                let detection = detector.detect(clean, observation);
+                if self.owned {
+                    return Detection {
+                        mode: self.mode_detector.mode_label(clean),
+                        ..detection
+                    };
+                }
+                detection
+            },
         )
+    }
+
+    /// The mode line core reads, whichever detector decides the status.
+    pub fn mode_label<'c>(&self, clean: &'c str) -> Option<&'c str> {
+        self.mode_detector.mode_label(clean)
     }
 }
 

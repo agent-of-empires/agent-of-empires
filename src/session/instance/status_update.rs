@@ -690,8 +690,11 @@ impl Instance {
         // A declared manifest carries no hook rule, so a plugin that writes a hook
         // file (or owns this Session's launch) keeps that signal on the branch below,
         // where the pane is the fallback.
-        let hook_outranks_declared = hook.is_some()
-            && (!tmux::detect::has_manifest(hook_tool) || self.declared_detection_wins());
+        let owned_hook = hook.is_some()
+            && tmux::detect::has_manifest(hook_tool)
+            && self.declared_detection_wins();
+        let hook_outranks_declared =
+            owned_hook || (hook.is_some() && !tmux::detect::has_manifest(hook_tool));
         if tmux::detector_applies(&self.source_profile, hook_tool) && !hook_outranks_declared {
             // Owned: both identities borrow `self`, which the manifest path
             // mutates.
@@ -730,6 +733,9 @@ impl Instance {
                 } else {
                     self.last_error.clear();
                     self.last_error_evidence = None;
+                }
+                if owned_hook {
+                    return self.owned_mode_evidence(&session, metadata, (hook_tool, &pane_tool));
                 }
                 return ModeEvidence::Unread;
             }
@@ -810,6 +816,30 @@ impl Instance {
             self.last_error_evidence = None;
         }
         ModeEvidence::Unread
+    }
+
+    /// The mode of an owned Session whose hook decided the status, read from the pane by core's
+    /// `[mode]` rule.
+    fn owned_mode_evidence(
+        &self,
+        session: &tmux::Session,
+        metadata: Option<&tmux::PaneMetadata>,
+        (agent, rules_tool): (&str, &str),
+    ) -> ModeEvidence {
+        let Some(plan) =
+            tmux::DetectionPlan::for_instance(self, &self.source_profile, rules_tool, agent)
+        else {
+            return ModeEvidence::Kept { pane: None };
+        };
+        let lines = plan.capture_policy().scope.lines();
+        let Some(content) = try_capture_for_status(session, metadata, lines) else {
+            return ModeEvidence::Kept { pane: None };
+        };
+        let label = plan
+            .mode_label(&tmux::utils::strip_ansi(&content))
+            .map(str::to_owned);
+        let pane = self.mode_pane(label.is_some(), metadata, session, false, None);
+        ModeEvidence::Read { label, pane }
     }
 
     /// Whether the pane is sitting on a bare shell rather than the agent it was launched with: the
