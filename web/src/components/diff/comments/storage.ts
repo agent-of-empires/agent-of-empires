@@ -65,7 +65,6 @@ export function clearStoredComments(sessionId: string): void {
   safeRemoveItem(storageKey(sessionId));
 }
 
-// Drops keys for sessions deleted elsewhere (another tab or device).
 /** The Sessions with diff comments stored in this browser. */
 export function storedCommentSessionIds(): string[] {
   const ids: string[] = [];
@@ -80,6 +79,7 @@ export function storedCommentSessionIds(): string[] {
   return ids;
 }
 
+// Drops keys for sessions deleted elsewhere (another tab or device).
 export function sweepOrphanComments(activeSessionIds: ReadonlySet<string>): void {
   if (typeof window === "undefined") return;
   const toRemove: string[] = [];

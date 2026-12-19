@@ -155,7 +155,6 @@ function sessionOf(key: string): string {
     .join(":");
 }
 
-/** Removes the drafts of Sessions not in `activeSessionIds`. */
 /** The Sessions with a Compose draft stored in this browser. */
 export function storedComposeDraftSessionIds(): string[] {
   const ids: string[] = [];
@@ -170,6 +169,7 @@ export function storedComposeDraftSessionIds(): string[] {
   return ids;
 }
 
+/** Removes the drafts of Sessions not in `activeSessionIds`. */
 export function sweepOrphanComposeDrafts(activeSessionIds: ReadonlySet<string>): void {
   const stale: string[] = [];
   try {

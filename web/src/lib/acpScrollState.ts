@@ -21,7 +21,8 @@ export function restoredScrollTop(
 
 export function saveScrollState(sessionId: string, state: AcpScrollState): void {
   if (!sessionId) return;
-  safeSetItem(SCROLL_KEY_PREFIX + sessionId, JSON.stringify(state));
+  // `savedAt` keeps an older dashboard's sweep, open in another tab, from taking this Session for gone.
+  safeSetItem(SCROLL_KEY_PREFIX + sessionId, JSON.stringify({ ...state, savedAt: Date.now() }));
 }
 
 export function loadScrollState(sessionId: string): AcpScrollState | null {
