@@ -112,7 +112,6 @@ pub(crate) async fn attach_project(
         )?;
         let restarts =
             crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
-        plan.check_placement_filesystems()?;
         Ok((instance, plan, restarts))
     })
     .await
