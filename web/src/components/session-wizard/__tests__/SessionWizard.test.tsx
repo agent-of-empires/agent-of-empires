@@ -509,7 +509,10 @@ describe("SessionWizard rows", () => {
       }),
     ]);
     renderWizard({ path: "/tmp/proj" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("daemon-pick"));
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
     expect(await screen.findByText("Install the acme.featured plugin")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Back", exact: true }));
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ tool: "daemon-pick" });
@@ -522,7 +525,7 @@ describe("SessionWizard rows", () => {
       agent("featured", { installed: false, unavailable: { plugin_id: "acme.featured", install_hint: "x" } }),
     ]);
     renderWizard({ path: "/tmp/proj" });
-    await screen.findByText("Install the acme.featured plugin");
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("first"));
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ tool: "first" });
