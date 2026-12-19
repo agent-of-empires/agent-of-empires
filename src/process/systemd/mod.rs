@@ -446,7 +446,7 @@ fn log_probe_failure(limits: &Limits, failure: &ProbeFailure) {
     }
 }
 
-/// `None` outside Linux, under `cfg(test)`, when disabled, or when the probe
+/// `None` outside Linux, in test mode, when disabled, or when the probe
 /// fails. Blocks for up to `PROBE_ATTEMPTS` probes of 5 s each.
 /// Checks test mode on every call, since `test_mode::enable()` may follow the cached probe.
 fn capability() -> Option<&'static Capability> {
