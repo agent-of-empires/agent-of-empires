@@ -207,6 +207,19 @@ describe("reconnect (#1130)", () => {
     expect(sockets.length).toBe(before + 1);
   });
 
+  it("redials on pageshow after a pagehide without a visibilitychange", async () => {
+    await openSession("sess-resume-pagehide");
+    const first = lastSocket();
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+      vi.advanceTimersByTime(RESUME_HIDDEN_MIN_MS);
+      window.dispatchEvent(new Event("pageshow"));
+    });
+    await flushAsync();
+    expect(first.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(sockets).toHaveLength(2);
+  });
+
   it("keeps an OPEN socket through a short hide", async () => {
     await openSession("sess-resume-short");
     const first = lastSocket();

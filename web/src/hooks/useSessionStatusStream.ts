@@ -60,9 +60,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       );
       ws = socket;
       socket.onopen = () => {
-        if (!stopped && ws === socket) {
-          setOutage(() => null);
-        }
+        if (!stopped && ws === socket) setOutage(() => null);
       };
       socket.onmessage = (e) => {
         if (stopped || ws !== socket) return;
