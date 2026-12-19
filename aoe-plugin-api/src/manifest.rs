@@ -2662,9 +2662,9 @@ impl PluginManifest {
                     ),
                 );
                 check(
-                    self.api_version >= 54 || acp.profile.initial_mode.is_none(),
+                    self.api_version >= 57 || acp.profile.initial_mode.is_none(),
                     format!(
-                        "agent_integrations[{i}].acp.profile.initial_mode requires api_version >= 54"
+                        "agent_integrations[{i}].acp.profile.initial_mode requires api_version >= 57"
                     ),
                 );
                 validate_acp_declaration(i, acp, &mut check);
