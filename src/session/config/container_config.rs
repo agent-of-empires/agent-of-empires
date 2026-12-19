@@ -3097,11 +3097,15 @@ fn stage_declared_sandbox(
             let config_dir = stage.join("config");
             std::fs::create_dir_all(&config_dir)?;
             let settings_file = config_dir.join(leaf);
-            crate::hooks::install_declared_hooks(
-                &settings_file,
-                &events,
-                crate::hooks::HookInstallTarget::Sandbox,
-            )?;
+            let target = crate::hooks::HookInstallTarget::Sandbox;
+            match hooks.format {
+                aoe_plugin_api::agent_integration::AgentHookFormat::JsonSettings => {
+                    crate::hooks::install_declared_hooks(&settings_file, &events, target)
+                }
+                aoe_plugin_api::agent_integration::AgentHookFormat::JsonNamedGroups => {
+                    crate::hooks::install_named_group_hooks(&settings_file, &events, target)
+                }
+            }?;
             if settings_file.is_file() {
                 let container_dir =
                     declared_container_dir(entry, hooks.config_dir_env_var.as_deref(), rel_dir)
@@ -3774,6 +3778,14 @@ pub(crate) fn build_container_config(
                             crate::hooks::HookInstallTarget::Sandbox,
                         )
                         .map(|()| true),
+                        crate::agents::HookFormat::JsonNamedGroups => {
+                            crate::hooks::install_named_group_hooks(
+                                &settings_file,
+                                &events,
+                                crate::hooks::HookInstallTarget::Sandbox,
+                            )
+                            .map(|()| true)
+                        }
                     };
                     match result {
                         Ok(installed) => {

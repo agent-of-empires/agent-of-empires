@@ -58,7 +58,7 @@ pub(crate) fn generic_host_config_path_for(
         crate::agents::HookFormat::CodexJson => {
             crate::hooks::codex_hooks_json_path_in(home, host_environment)
         }
-        crate::agents::HookFormat::JsonSettings => {
+        crate::agents::HookFormat::JsonSettings | crate::agents::HookFormat::JsonNamedGroups => {
             crate::hooks::agent_settings_path_in(home, hook_cfg, host_environment)
         }
     }
@@ -836,7 +836,8 @@ impl Instance {
                     }
                 }
             }
-            crate::agents::HookFormat::JsonSettings => {
+            crate::agents::HookFormat::JsonSettings
+            | crate::agents::HookFormat::JsonNamedGroups => {
                 // An install replaces every AoE entry in the file, so a plugin
                 // must not share a built-in agent's file and strip its hooks.
                 if hook_cfg.strict
@@ -1351,7 +1352,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let _home_guard = crate::session::test_support::isolate_home(tmp.path());
         let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let _env = EnvGuard::unset(&["EXAMPLE_CONFIG_DIR"]);
+        let _env = EnvGuard::unset(&["EXAMPLE_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
         let manifest = |settings: &str, trust_file: &str| {
             format!(
                 "id = \"acme.declared-launch\"\nname = \"Declared launch\"\nversion = \"1.0.0\"\n\
@@ -1413,6 +1414,23 @@ mod tests {
         std::fs::write(&settings, "{not json").unwrap();
         launch(&mut inst);
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{not json");
+
+        // A named-group declaration gets AoE's `aoe` group through the same launch.
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-launch",
+            &manifest(".example/hooks.json", ".example.json")
+                .replace("api_version = 28", "api_version = 55")
+                .replace("json_settings", "json_named_groups"),
+        );
+        launch(&mut inst);
+        let named: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".example/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let stop = named["aoe"]["Stop"][0]["command"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(stop.contains("aoe-hooks"), "{named}");
 
         // Another agent's settings file is never taken over.
         crate::session::test_support::install_agent_plugin(

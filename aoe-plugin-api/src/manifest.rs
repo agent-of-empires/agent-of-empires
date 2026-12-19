@@ -1362,6 +1362,12 @@ fn validate_agent_hooks(
                 && event.waiting_tools.iter().all(|tool| declaration_word_ok(tool) && tool.len() <= 128),
             format!("agent_integrations[{i}].hooks.events[{j}].waiting_tools must be at most 32 plain tool names"),
         );
+        // The tool gate matches `tool_name`, which a named-groups agent does not send.
+        check(
+            hooks.format != crate::agent_integration::AgentHookFormat::JsonNamedGroups
+                || event.waiting_tools.is_empty(),
+            format!("agent_integrations[{i}].hooks.events[{j}].waiting_tools is not supported with json_named_groups"),
+        );
     }
 }
 
@@ -2480,6 +2486,22 @@ impl PluginManifest {
                 check(
                     self.api_version >= 28 || !declared,
                     format!("agent_integrations[{i}].{table} requires api_version >= 28"),
+                );
+            }
+            if let Some(hooks) = &integration.hooks {
+                use crate::agent_integration::{AgentHookFormat, AgentHookIdentityField};
+                let needs_55 = hooks.format == AgentHookFormat::JsonNamedGroups
+                    || hooks.events.iter().any(|event| {
+                        matches!(event.event.as_str(), "PreInvocation" | "PostInvocation")
+                            || event.identity_field
+                                == Some(AgentHookIdentityField::RootConversationId)
+                    });
+                check(
+                    self.api_version >= 55 || !needs_55,
+                    format!(
+                        "agent_integrations[{i}].hooks: json_named_groups, PreInvocation, \
+                         PostInvocation and root_conversation_id require api_version >= 55"
+                    ),
                 );
             }
             if let Some(delay) = integration

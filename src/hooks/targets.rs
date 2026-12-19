@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::codex::{codex_group_aoe_flags, CODEX_HOOK_EVENT_NAMES};
 use super::command::{is_aoe_hook_command, json_command_is_aoe};
 use super::config_io::resolved;
+use super::json_settings::named_group_has_aoe_entry;
 use super::{agent_settings_path_in, codex_hooks_json_path_in};
 use crate::agents::{HookFormat, SidecarFormat};
 
@@ -15,6 +16,8 @@ use crate::agents::{HookFormat, SidecarFormat};
 pub(crate) enum HookTargetKind {
     /// `hooks.<event>[].hooks[].command` JSON (Claude, Gemini, Qwen, ...).
     JsonSettings,
+    /// A plugin-declared file holding AoE's hooks in its top-level `aoe` group.
+    JsonNamedGroups,
     /// Legacy Codex `config.toml`; only the v018 cleanup migration builds it.
     CodexToml,
     /// Codex `hooks.json`, located through `CODEX_HOME`.
@@ -268,19 +271,32 @@ fn push_relocated_target(
         return;
     };
     let path = root.join(file);
-    if targets
-        .iter()
-        .any(|target| matches!(target.kind, HookTargetKind::JsonSettings) && target.path == path)
-    {
+    let kind = hook_file_kind(hook_cfg.format);
+    if is_listed(targets, kind, &path) {
         return;
     }
     let events = crate::agents::resolved_hook_events(agent, config).unwrap_or_default();
     targets.push(HookTarget {
         agent_name: agent.name.to_string(),
-        kind: HookTargetKind::JsonSettings,
+        kind,
         path,
         events,
     });
+}
+
+fn hook_file_kind(format: HookFormat) -> HookTargetKind {
+    match format {
+        HookFormat::JsonSettings => HookTargetKind::JsonSettings,
+        HookFormat::CodexJson => HookTargetKind::CodexJson,
+        HookFormat::JsonNamedGroups => HookTargetKind::JsonNamedGroups,
+    }
+}
+
+/// One target per file and layout: two layouts sharing a file each need their own cleanup.
+fn is_listed(targets: &[HookTarget], kind: HookTargetKind, path: &Path) -> bool {
+    targets.iter().any(|target| {
+        target.path == path && std::mem::discriminant(&target.kind) == std::mem::discriminant(&kind)
+    })
 }
 
 fn push_hook_config_targets(
@@ -294,13 +310,12 @@ fn push_hook_config_targets(
         return;
     };
     let resolve = |env: &[String]| match hook_cfg.format {
-        HookFormat::JsonSettings => agent_settings_path_in(home, hook_cfg, env),
+        HookFormat::JsonSettings | HookFormat::JsonNamedGroups => {
+            agent_settings_path_in(home, hook_cfg, env)
+        }
         HookFormat::CodexJson => codex_hooks_json_path_in(home, env),
     };
-    let kind = match hook_cfg.format {
-        HookFormat::JsonSettings => HookTargetKind::JsonSettings,
-        HookFormat::CodexJson => HookTargetKind::CodexJson,
-    };
+    let kind = hook_file_kind(hook_cfg.format);
     let mut paths: Vec<PathBuf> = Vec::new();
     for path in std::iter::once(resolve(&[])).chain(env_lists.iter().map(|env| resolve(env))) {
         if !paths.contains(&path) {
@@ -308,13 +323,7 @@ fn push_hook_config_targets(
         }
     }
     for path in paths {
-        if out.iter().any(|target| {
-            target.path == path
-                && matches!(
-                    target.kind,
-                    HookTargetKind::JsonSettings | HookTargetKind::CodexJson
-                )
-        }) {
+        if is_listed(out, kind, &path) {
             continue;
         }
         out.push(HookTarget {
@@ -353,6 +362,7 @@ pub(crate) fn has_aoe_marker(target: &HookTarget) -> bool {
                     .and_then(Value::as_array)
                     .is_some_and(|hooks| hooks.iter().any(json_command_is_aoe))
             }),
+        HookTargetKind::JsonNamedGroups => named_group_has_aoe_entry(&content),
         HookTargetKind::CodexToml => codex_config_has_aoe_marker(&content),
         HookTargetKind::Sidecar(sidecar) => match sidecar.format {
             SidecarFormat::KimiToml => toml::from_str::<toml::Value>(&content).is_ok_and(|value| {
@@ -544,10 +554,30 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(iter_hook_targets()
-            .into_iter()
-            .any(|target| target.agent_name == "example-helper"
-                && target.path == relocated.join("settings.json")));
+        let relocated_kind = || {
+            iter_hook_targets()
+                .into_iter()
+                .find(|target| {
+                    target.agent_name == "example-helper"
+                        && target.path == relocated.join("settings.json")
+                })
+                .map(|target| target.kind)
+        };
+        assert!(matches!(
+            relocated_kind(),
+            Some(HookTargetKind::JsonSettings)
+        ));
+        // There a named-group declaration keeps its layout, so uninstall finds its hooks.
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-hooks",
+            &manifest
+                .replace("api_version = 28", "api_version = 55")
+                .replace("json_settings", "json_named_groups"),
+        );
+        assert!(matches!(
+            relocated_kind(),
+            Some(HookTargetKind::JsonNamedGroups)
+        ));
     }
 
     #[cfg(unix)]
