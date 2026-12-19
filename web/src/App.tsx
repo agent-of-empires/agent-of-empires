@@ -346,6 +346,7 @@ import type { NewSessionLike } from "./components/acp/ContainerGoneCard";
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
 import { ClockStrip } from "./components/ClockStrip";
+import { clearErrors } from "./lib/errorLog";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
 import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, resetTokenExpired } from "./lib/fetchInterceptor";
@@ -449,6 +450,8 @@ export default function App() {
   };
 
   const handleLoginSuccess = () => {
+    // A request still under way at sign-out, or an expired login, can have left errors of whoever was here before.
+    clearErrors();
     setLoginAuthenticated(true);
     // First point at which settings are readable on a login-walled server.
     void refreshAppSettings();
@@ -459,6 +462,7 @@ export default function App() {
   const handleLogout = async () => {
     await logout();
     clearAcpCache();
+    clearErrors();
     setLoginAuthenticated(false);
   };
 

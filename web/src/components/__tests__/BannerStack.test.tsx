@@ -135,7 +135,7 @@ describe("BannerStack", () => {
       [null, false, false, true, true, ["sandbox image", "push"]],
       ["down", true, true, true, true, ["disconnected"]],
       ["reconnected", false, true, false, true, ["reconnected", "push"]],
-      ["reconnected", true, true, false, false, ["dashboard updated"]],
+      ["reconnected", true, true, false, false, ["reconnected"]],
       [null, true, true, true, true, ["dashboard updated", "push"]],
     ];
     for (const [connection, dashboard, update, sandbox, pushUnhealthy, want] of cases) {
@@ -170,14 +170,33 @@ describe("BannerStack", () => {
     render(page());
     act(() => {
       addError("Network error contacting /api/projects. Check your connection.");
+      addError("Network error in the nightly build", { label: "Open", run: () => {} });
       addError("Failed to stop session");
       addError("Failed to stop session");
       setServerDown(true);
     });
     fireEvent.click(screen.getByRole("button", { name: "Failed to stop session" }));
     const rows = screen.getAllByRole("listitem").map((row) => row.textContent);
-    expect(rows).toEqual([expect.stringMatching(/^Failed to stop session.*×2$/)]);
+    expect(rows).toEqual([
+      expect.stringMatching(/^Failed to stop session.*×2$/),
+      expect.stringMatching(/^Network error in the nightly build/),
+    ]);
     act(() => setServerDown(false));
+  });
+
+  it("moves the open list under the line once it replaces the number", () => {
+    forced = { connection: "down", dashboard: false, update: false, sandbox: false };
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { bottom: this.closest("[data-testid=error-line]") ? 88 : 40 } as DOMRect;
+    });
+    const { rerender } = render(page());
+    act(() => addError("Failed to stop session"));
+    fireEvent.click(screen.getByTestId("error-count"));
+    expect(screen.getByTestId("error-list").style.top).toBe("50px");
+    forced = { ...forced, connection: null };
+    rerender(page());
+    expect(screen.getByTestId("error-list").style.top).toBe("98px");
+    vi.restoreAllMocks();
   });
 
   it("hands focus on as the line, the number and the list go, and reads each error out once", async () => {

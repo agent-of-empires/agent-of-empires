@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type FocusEvent, type Mou
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronUp, CircleAlert, X } from "lucide-react";
 import { useConnectionBanner } from "../hooks/useConnectionBanner";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import { canTakeFocusBack } from "../lib/editingFocus";
 import { clearErrors, dismissError, setErrorsOpen, shrinkErrors, useErrorLog, type AppError } from "../lib/errorLog";
 import { BUTTON_GHOST_SM, BUTTON_INLINE, MENU, ROWS } from "../lib/surfaces";
@@ -13,6 +14,14 @@ const LIFTED =
   "fixed inset-x-0 top-[calc(var(--vv-offset-top,0px)+env(safe-area-inset-top))] z-[95] bg-surface-850 shadow-xl max-md:inset-x-3 max-md:mt-2 max-md:overflow-hidden max-md:rounded-xl max-md:border max-md:border-surface-700/60";
 
 const countLabel = (n: number) => `${n} ${n === 1 ? "error" : "errors"}`;
+
+/** What opens the list: the line, else the number on screen, since a phone's own page header hides the app's. */
+function errorAnchor(): HTMLElement | undefined {
+  const anchors = Array.from(document.querySelectorAll<HTMLElement>("[data-error-anchor]"));
+  return (
+    anchors.find((el) => el.closest("[data-testid=error-line]")) ?? anchors.find((el) => el.checkVisibility?.() ?? true)
+  );
+}
 
 /** Where focus was before it entered the line, the list or the number. */
 let focusBefore: Element | null = null;
@@ -29,7 +38,7 @@ function useFocusHandoff<T extends HTMLElement>() {
       if (!el?.contains(document.activeElement)) return;
       queueMicrotask(() => {
         if (document.activeElement !== document.body) return;
-        const next = document.querySelector<HTMLElement>("[data-error-anchor]");
+        const next = errorAnchor();
         if (next) {
           const before = focusBefore;
           next.focus();
@@ -215,11 +224,18 @@ export function ErrorList() {
 
 function List({ errors }: { errors: readonly AppError[] }) {
   const ref = useFocusHandoff<HTMLDivElement>();
-  // Again for each new error, which can put the line back above an open list.
+  // Every render: a new error or the connection coming back swaps the number for the line.
   useLayoutEffect(() => {
-    const anchor = document.querySelector("[data-error-anchor]");
-    if (anchor) ref.current!.style.top = `${anchor.getBoundingClientRect().bottom + 10}px`;
-  }, [ref, errors]);
+    const place = () => {
+      const anchor = errorAnchor();
+      if (anchor) ref.current!.style.top = `${anchor.getBoundingClientRect().bottom + 10}px`;
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  });
+  // Modal to the keyboard, so a dialog under it does not take Tab back.
+  useFocusTrap(() => ref.current);
   useLayoutEffect(() => {
     ref.current?.focus({ preventScroll: true });
     const onDown = (e: PointerEvent) => {
@@ -243,6 +259,7 @@ function List({ errors }: { errors: readonly AppError[] }) {
     <div
       ref={ref}
       role="dialog"
+      aria-modal="true"
       aria-label="Errors"
       tabIndex={-1}
       data-error-ui

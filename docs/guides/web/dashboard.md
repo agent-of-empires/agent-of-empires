@@ -29,7 +29,7 @@ An Error row's tooltip shows the first line of the error AoE recorded for the se
 
 ### Errors
 
-When something fails, a red line under the top bar says so for about 10 seconds. After that a red number stays in the top bar, beside the **⋯** menu. Click the line or the number to see every error with its time and how often it happened; **×** closes one and **Clear all** closes them all. Reloading the page clears them too.
+When something fails, a red line under the top bar says so for about 10 seconds. After that a red number stays in the top bar, beside the **⋯** menu. Click the line or the number to see every error with its time and how often it happened; **×** closes one and **Clear all** closes them all. Reloading the page or signing out clears them too. The list keeps the newest 50, plus older ones that still offer a button such as **Reopen**. When the connection drops, the network errors from just before it are removed, since the **Disconnected** bar says the same.
 
 ## Editing project files
 

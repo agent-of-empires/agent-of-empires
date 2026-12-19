@@ -146,8 +146,9 @@ content. It is denser and quieter than the marketing site.
 - Errors are never toasts. `reportError` puts one red line in the banners' slot
   under the header for 10 visible seconds, over a dialog if one is open; then
   only a red number is left in the header, which opens the list. The slot holds
-  one bar at a time: connection, error, then the quieter banners. Toasts are for
-  information only.
+  one main bar: connection, error, then server settings and updates. The
+  notification, install and usage-count banners may sit below it, but not while
+  disconnected or under an error. Toasts are for information only.
 - Follow the conventions of Claude Code desktop, VS Code and Conductor rather
   than inventing controls. The header toggles regions, not individual panes:
   a terminal icon, then the review panel's split button (panel icon toggles it,
