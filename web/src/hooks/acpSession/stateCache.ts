@@ -410,29 +410,28 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
   storedLabels.set(sessionId, labels);
 }
 
-/** Removes the stored state, scroll position, queued prompts, delivery marks, labelled rows and Clear pauses of
- *  Sessions not in `sessionIds`, such as one deleted from another browser or the CLI. A Session this page holds in
- *  memory, or with a key saved since this page loaded, is left alone: it may be newer than the list of ids. */
-export function sweepOrphanAcpState(sessionIds: ReadonlySet<string>): void {
-  const pageStart = performance.timeOrigin;
-  // Whether each possibly gone Session has a key saved since this page loaded. Only those Sessions' entries are parsed.
-  const fresh = new Map<string, boolean>();
-  const note = (sessionId: string, key: string) => {
-    if (sessionIds.has(sessionId) || stateCache.has(sessionId) || pendingPersist.has(sessionId)) return;
-    if (fresh.get(sessionId)) return;
-    const savedAt = parseEntry(window.localStorage.getItem(key))?.savedAt ?? 0;
-    fresh.set(sessionId, savedAt >= pageStart);
-  };
+/** The Sessions with Structured view state stored in this browser. */
+export function storedAcpSessionIds(): string[] {
+  const ids: string[] = [];
   try {
     for (const prefix of [STORAGE_KEY_PREFIX, SCROLL_KEY_PREFIX])
-      for (const key of keysWithPrefix(prefix)) note(key.slice(prefix.length), key);
+      for (const key of keysWithPrefix(prefix)) ids.push(key.slice(prefix.length));
     for (const prefix of [PENDING_KEY_PREFIX, PENDING_DONE_KEY_PREFIX, UNSENT_KEY_PREFIX, QUEUE_CLEAR_PAUSE_KEY_PREFIX])
       // Row ids hold no colon; a Session id may.
-      for (const key of keysWithPrefix(prefix)) note(key.slice(prefix.length, key.lastIndexOf(":")), key);
+      for (const key of keysWithPrefix(prefix)) ids.push(key.slice(prefix.length, key.lastIndexOf(":")));
   } catch {
-    return;
+    // Storage unavailable.
   }
-  for (const [sessionId, isFresh] of fresh) if (!isFresh) clearAcpCache(sessionId);
+  return ids;
+}
+
+/** Removes the stored state, scroll position, queued prompts, delivery marks, labelled rows and Clear pauses of
+ *  Sessions not in `sessionIds`, such as one deleted from another browser or the CLI. A Session this page holds in
+ *  memory is left alone: it may be newer than the list of ids. */
+export function sweepOrphanAcpState(sessionIds: ReadonlySet<string>): void {
+  for (const sessionId of new Set(storedAcpSessionIds()))
+    if (!sessionIds.has(sessionId) && !stateCache.has(sessionId) && !pendingPersist.has(sessionId))
+      clearAcpCache(sessionId);
 }
 
 /** The state with its stored labelled rows back in the transcript, dropping any whose server row has landed. */

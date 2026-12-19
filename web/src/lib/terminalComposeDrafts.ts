@@ -156,6 +156,20 @@ function sessionOf(key: string): string {
 }
 
 /** Removes the drafts of Sessions not in `activeSessionIds`. */
+/** The Sessions with a Compose draft stored in this browser. */
+export function storedComposeDraftSessionIds(): string[] {
+  const ids: string[] = [];
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      if (key?.startsWith(PREFIX) || key?.startsWith(OLD_PREFIX)) ids.push(sessionOf(key));
+    }
+  } catch {
+    // Storage unavailable.
+  }
+  return ids;
+}
+
 export function sweepOrphanComposeDrafts(activeSessionIds: ReadonlySet<string>): void {
   const stale: string[] = [];
   try {

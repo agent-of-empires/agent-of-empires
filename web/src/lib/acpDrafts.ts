@@ -297,6 +297,20 @@ export function hasDraftAttachments(sessionId: string): boolean {
 }
 
 // Remove drafts for sessions not in the active set (deleted in another tab or device).
+/** The Sessions with a draft or draft attachments stored in this browser. */
+export function storedDraftSessionIds(): string[] {
+  const ids: string[] = [];
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const sid = sessionIdFromKey(window.localStorage.key(i) ?? "");
+      if (sid !== null) ids.push(sid);
+    }
+  } catch {
+    // Storage unavailable.
+  }
+  return ids;
+}
+
 export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>): void {
   if (typeof window === "undefined") return;
   const toRemove: string[] = [];

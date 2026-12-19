@@ -1,17 +1,36 @@
 import { useEffect, useRef } from "react";
 import { fetchAllSessions } from "../lib/api";
-import { sweepOrphanDrafts } from "../lib/acpDrafts";
-import { sweepOrphanComments } from "../components/diff/comments/storage";
-import { sweepOrphanPaneLayouts } from "../lib/paneLayout";
-import { sweepOrphanDiffScopes } from "../lib/diffScope";
-import { sweepOrphanComposeDrafts } from "../lib/terminalComposeDrafts";
-import { sweepOrphanAcpState } from "./acpSession/stateCache";
+import { storedDraftSessionIds, sweepOrphanDrafts } from "../lib/acpDrafts";
+import { storedCommentSessionIds, sweepOrphanComments } from "../components/diff/comments/storage";
+import { storedLayoutSessionIds, sweepOrphanPaneLayouts } from "../lib/paneLayout";
+import { storedDiffScopeSessionIds, sweepOrphanDiffScopes } from "../lib/diffScope";
+import { storedComposeDraftSessionIds, sweepOrphanComposeDrafts } from "../lib/terminalComposeDrafts";
+import { storedAcpSessionIds, sweepOrphanAcpState } from "./acpSession/stateCache";
 import type { SessionResponse } from "../lib/types";
+
+const storedSessionIds = () =>
+  new Set([
+    ...storedDraftSessionIds(),
+    ...storedCommentSessionIds(),
+    ...storedLayoutSessionIds(),
+    ...storedDiffScopeSessionIds(),
+    ...storedComposeDraftSessionIds(),
+    ...storedAcpSessionIds(),
+  ]);
+
+let storedBeforeList: ReadonlySet<string> | null = null;
+
+/** Records which Sessions this browser holds state for. Call it before the first session list is requested: the sweep
+ *  removes only those, so a Session another tab creates after the list was built keeps its state. */
+export function recordStoredSessions(): void {
+  storedBeforeList = storedSessionIds();
+}
 
 /**
  * Once the first list settles, drops Structured view and Compose drafts, Structured view state (transcript cache,
  * scroll position, queued prompts, Not sent and Not confirmed rows), diff comments (#1358, #1842) and pane layouts of
- * sessions deleted elsewhere, and empty keys written before the empty-removal fix.
+ * sessions deleted elsewhere, and empty keys written before the empty-removal fix. Only Sessions recorded by
+ * `recordStoredSessions` are candidates.
  *
  * The list omits the trash, but a trashed session still owns its drafts, comments and layout. When the trash is not
  * empty the ids therefore come from one complete `state=all` snapshot: two scoped reads could straddle a
@@ -45,7 +64,9 @@ export function useOrphanSweep(
         inventory.push(...all.sessions.map((s) => s.id));
       }
       if (!latest.current.good) return;
-      const ids = new Set([...latest.current.sessions.map((s) => s.id), ...inventory]);
+      const listed = [...latest.current.sessions.map((s) => s.id), ...inventory];
+      // Kept: listed, or first stored after the record (all of them if it was never taken).
+      const ids = new Set([...listed, ...[...storedSessionIds()].filter((id) => !storedBeforeList?.has(id))]);
       sweepOrphanDrafts(ids);
       sweepOrphanComments(ids);
       sweepOrphanPaneLayouts(ids);

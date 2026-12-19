@@ -30,7 +30,6 @@ import {
   useBackgroundAgents,
 } from "./stateCache";
 import { reducer } from "./reducer";
-import { saveScrollState } from "../../lib/acpScrollState";
 
 const key = (id: string) => STORAGE_KEY_PREFIX + id;
 const CURRENT = key("sess-current");
@@ -599,24 +598,15 @@ describe("Not sent and Not confirmed rows", () => {
     expect(kept).toEqual(rows.slice(1).map((r) => r.id));
   });
 
-  it("sweeps a gone Session's keys of each kind, alone or together, and keeps a listed or newer one's", async () => {
+  it("sweeps a gone Session's keys of each kind, alone or together, and keeps a listed one's", async () => {
     const kinds = ["acp-state", "acp-scroll", "acp-pending", "acp-pending-done", "acp-unsent", "acp-queue-clear"];
     const key = (kind: string, id: string) => `aoe:${kind}:v1:${id}${kinds.indexOf(kind) < 2 ? "" : ":r1"}`;
     const kept = kinds.map((k) => key(k, "sweep:kept"));
     // One gone Session per kind, so a sweep that finds Sessions through only some kinds leaves the others.
     const gone = [...kinds.map((k) => key(k, "sweep:all")), ...kinds.map((k) => key(k, `sweep:only-${k}`))];
     for (const k of [...kept, ...gone]) localStorage.setItem(k, "{}");
-    // Sessions another tab created after this page loaded, so possibly after the list: each saved a key since.
-    const newer = [
-      key("acp-state", "sweep:newer"),
-      key("acp-pending", "sweep:newer"),
-      key("acp-scroll", "sweep:scrolled"),
-    ];
-    localStorage.setItem(newer[0], "{}");
-    localStorage.setItem(newer[1], JSON.stringify({ savedAt: Date.now() }));
-    saveScrollState("sweep:scrolled", { stuck: true, top: 0 });
     (await reload()).sweepOrphanAcpState(new Set(["sweep:kept"]));
-    expect([...kept, ...newer].filter((k) => localStorage.getItem(k) === null)).toEqual([]);
+    expect(kept.filter((k) => localStorage.getItem(k) === null)).toEqual([]);
     expect(gone.filter((k) => localStorage.getItem(k) !== null)).toEqual([]);
   });
 

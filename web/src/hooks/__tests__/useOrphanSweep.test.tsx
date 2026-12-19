@@ -4,22 +4,28 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../lib/api", () => ({ fetchAllSessions: vi.fn() }));
-vi.mock("../../lib/acpDrafts", () => ({ sweepOrphanDrafts: vi.fn() }));
-vi.mock("../../components/diff/comments/storage", () => ({ sweepOrphanComments: vi.fn() }));
-vi.mock("../../lib/paneLayout", () => ({ sweepOrphanPaneLayouts: vi.fn() }));
-vi.mock("../../lib/diffScope", () => ({ sweepOrphanDiffScopes: vi.fn() }));
-vi.mock("../../lib/terminalComposeDrafts", () => ({ sweepOrphanComposeDrafts: vi.fn() }));
-vi.mock("../acpSession/stateCache", () => ({ sweepOrphanAcpState: vi.fn() }));
+vi.mock("../../lib/acpDrafts", () => ({ sweepOrphanDrafts: vi.fn(), storedDraftSessionIds: vi.fn(() => []) }));
+vi.mock("../../components/diff/comments/storage", () => ({
+  sweepOrphanComments: vi.fn(),
+  storedCommentSessionIds: vi.fn(() => []),
+}));
+vi.mock("../../lib/paneLayout", () => ({ sweepOrphanPaneLayouts: vi.fn(), storedLayoutSessionIds: vi.fn(() => []) }));
+vi.mock("../../lib/diffScope", () => ({ sweepOrphanDiffScopes: vi.fn(), storedDiffScopeSessionIds: vi.fn(() => []) }));
+vi.mock("../../lib/terminalComposeDrafts", () => ({
+  sweepOrphanComposeDrafts: vi.fn(),
+  storedComposeDraftSessionIds: vi.fn(() => []),
+}));
+vi.mock("../acpSession/stateCache", () => ({ sweepOrphanAcpState: vi.fn(), storedAcpSessionIds: vi.fn(() => []) }));
 
 import { fetchAllSessions, type SessionsEnvelope } from "../../lib/api";
-import { sweepOrphanDrafts } from "../../lib/acpDrafts";
+import { storedDraftSessionIds, sweepOrphanDrafts } from "../../lib/acpDrafts";
 import { sweepOrphanComments } from "../../components/diff/comments/storage";
 import { sweepOrphanPaneLayouts } from "../../lib/paneLayout";
 import { sweepOrphanDiffScopes } from "../../lib/diffScope";
 import { sweepOrphanComposeDrafts } from "../../lib/terminalComposeDrafts";
 import { sweepOrphanAcpState } from "../acpSession/stateCache";
 import type { SessionResponse } from "../../lib/types";
-import { useOrphanSweep } from "../useOrphanSweep";
+import { recordStoredSessions, useOrphanSweep } from "../useOrphanSweep";
 
 const rows = (...ids: string[]) => ids.map((id) => ({ id }) as SessionResponse);
 const snapshot = (...ids: string[]): SessionsEnvelope => ({
@@ -156,5 +162,20 @@ describe("useOrphanSweep", () => {
       expect(sweep).not.toHaveBeenCalled();
     }
     expect(fetchAllSessions).toHaveBeenCalledTimes(1);
+  });
+
+  // Last: the record is module state.
+  it("removes only Sessions stored before the record, and nothing stored if there was none", () => {
+    vi.mocked(storedDraftSessionIds).mockReturnValue(["gone", "new"]);
+    renderHook(() => useOrphanSweep(rows("a"), true, false, false, 0));
+    expect(swept()).toEqual(["a", "gone", "new"]);
+
+    vi.mocked(sweepOrphanDrafts).mockClear();
+    vi.mocked(storedDraftSessionIds).mockReturnValueOnce(["gone"]);
+    recordStoredSessions();
+    // "new" was first stored by another tab after the record, so it may be newer than the list.
+    renderHook(() => useOrphanSweep(rows("a"), true, false, false, 0));
+    expect(swept()).toEqual(["a", "new"]);
+    vi.mocked(storedDraftSessionIds).mockReturnValue([]);
   });
 });
