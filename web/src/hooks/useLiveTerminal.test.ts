@@ -284,6 +284,31 @@ describe("reconnect", () => {
     }
   });
 
+  it("a pagehide-only resume consumes the hide so a later short hide leaves the socket alone", () => {
+    vi.useFakeTimers();
+    try {
+      const { ws } = mount();
+      act(() => window.dispatchEvent(new Event("pagehide")));
+      act(() => vi.advanceTimersByTime(5_000));
+      act(() => window.dispatchEvent(new Event("pageshow")));
+      expect(ws.json().filter(({ type }) => type === "resync")).toHaveLength(1);
+      ws.deliver(frame(2, "a\nb\nc\n"));
+      // Leave the pagehide resume's dial grace before testing a separate short hide.
+      act(() => vi.advanceTimersByTime(2_001));
+
+      hide();
+      act(() => vi.advanceTimersByTime(1_000));
+      show();
+      expect(ws.json().filter(({ type }) => type === "resync")).toHaveLength(1);
+      act(() => vi.advanceTimersByTime(3_001));
+      expect(FakeWS.sockets).toHaveLength(1);
+      expect(ws.readyState).toBe(FakeWS.OPEN);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it("never closes a healthy OPEN socket on a network event, only probes it", () => {
     vi.useFakeTimers();
     try {

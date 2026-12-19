@@ -1005,6 +1005,7 @@ pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &
         }),
         worker_generation: Some(lease.epoch()),
         sidebar_status: Some(projected),
+        recorded_at: None,
     };
     persist_assigned_observation(state, &frame, acp_session_id, true).await;
 }
@@ -2771,6 +2772,7 @@ mod tests {
                     }),
                     worker_generation: Some(generation),
                     sidebar_status: Some(Status::Idle),
+                    recorded_at: None,
                 })
                 .expect("listener is subscribed");
             let timeout = std::time::Duration::from_secs(5);
@@ -2867,6 +2869,7 @@ mod tests {
                 event: Arc::new(stopped),
                 worker_generation: None,
                 sidebar_status: None,
+                recorded_at: None,
             })
             .expect("listener is subscribed");
 
@@ -2931,6 +2934,7 @@ mod tests {
                 )),
                 worker_generation: None,
                 sidebar_status: None,
+                recorded_at: None,
             })
             .expect("listener is subscribed");
 
@@ -2984,6 +2988,7 @@ mod tests {
                 event: Arc::new(event),
                 worker_generation: None,
                 sidebar_status,
+                recorded_at: None,
             };
             let retired = Event::Stopped {
                 reason: "user_stopped".into(),
@@ -4110,6 +4115,7 @@ mod tests {
                         event: Arc::new(event),
                         worker_generation: tagged.then_some(epoch),
                         sidebar_status: None,
+                        recorded_at: None,
                     })
                     .expect("listener is subscribed");
                 let timeout = std::time::Duration::from_secs(5);
@@ -4341,6 +4347,7 @@ mod tests {
                     event: Arc::new(event),
                     worker_generation: Some(epoch),
                     sidebar_status: None,
+                    recorded_at: None,
                 })
                 .unwrap();
             let timeout = std::time::Duration::from_secs(5);
@@ -4701,6 +4708,7 @@ mod tests {
             }),
             worker_generation: None,
             sidebar_status: None,
+            recorded_at: None,
         };
         let out = test_support::capture_log(|| log_frame(&frame));
         assert!(out.contains("approval requested"), "{out}");

@@ -218,8 +218,8 @@ fn gc_stale_boot_ledgers(dir: &Path, keep: Option<&std::ffi::OsStr>) {
 
 /// Warm up the tmux server so that the first concurrent `new-session` from recovery workers does
 /// not race the server's cold start.
-pub fn warm_tmux_server() {
-    if let Err(error) = crate::tmux::tmux_command().arg("start-server").status() {
+pub(crate) fn warm_tmux_server(deadline: &crate::tmux::TmuxCommandDeadline) {
+    if let Err(error) = deadline.run(crate::tmux::tmux_command().arg("start-server")) {
         tracing::debug!(target: "session.startup_recovery", %error, "tmux start-server failed");
     }
 }
@@ -661,5 +661,79 @@ mod tests {
             try_acquire_recovery_lock_at(&path).unwrap().is_some(),
             "re-acquisition after drop should succeed"
         );
+    }
+
+    fn tmux_shim(dir: &Path, script: &str) -> crate::session::test_support::EnvGuard {
+        let mut path = std::ffi::OsString::from(dir);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let shim = dir.join("tmux");
+        std::fs::write(&shim, format!("#!/bin/sh\nexec {script}\n")).unwrap();
+        std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        crate::session::test_support::EnvGuard::set(&[("PATH", &path)])
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn warming_gives_up_on_a_tmux_that_never_answers() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _path = tmux_shim(temp.path(), "sleep 30");
+        let start = Instant::now();
+        warm_tmux_server(&crate::tmux::TmuxCommandDeadline::until(
+            start + Duration::from_millis(300),
+        ));
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_millis(300),
+            "the shim answered: {waited:?}"
+        );
+        assert!(waited < Duration::from_secs(15), "{waited:?}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_server_still_starting_at_the_deadline_survives() {
+        crate::tmux::test_helpers::require_tmux!();
+        let tmux = which::which("tmux").unwrap();
+        let temp = tempfile::TempDir::new().unwrap();
+        let [conf, socket, go] = ["conf", "socket", "go"].map(|name| temp.path().join(name));
+        let wait = format!(
+            "while [ -d {} ] && [ ! -e {} ]; do sleep 0.05; done",
+            temp.path().display(),
+            go.display()
+        );
+        std::fs::write(
+            &conf,
+            format!("run-shell '{wait}'\nnew-session -d 'sleep 60'\n"),
+        )
+        .unwrap();
+        let (tmux, socket) = (tmux.display(), socket.display());
+        let _path = tmux_shim(
+            temp.path(),
+            &format!(
+                "'{tmux}' -S '{socket}' -f '{}' start-server",
+                conf.display()
+            ),
+        );
+        let start = Instant::now();
+        warm_tmux_server(&crate::tmux::TmuxCommandDeadline::until(
+            start + Duration::from_secs(2),
+        ));
+        assert!(start.elapsed() >= Duration::from_secs(2), "still starting");
+
+        std::fs::write(&go, "").unwrap();
+        let ask = |command: &str| {
+            let mut tmux = std::process::Command::new(tmux.to_string());
+            tmux.args(["-S", &socket.to_string(), command])
+                .output()
+                .unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ask("list-sessions").stdout.is_empty() {
+            assert!(Instant::now() < deadline, "the server died with its client");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ask("kill-server");
     }
 }

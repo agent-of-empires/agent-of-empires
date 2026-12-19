@@ -102,6 +102,10 @@ When adding macOS-specific code or tests outside its covered paths, extend the s
 `ci-macos` and re-run the `macOS gate` job. The first merge-queue entry skips
 macOS when its PR already passed it on the same head, label or not.
 
+On pushes to `main` one commit at a time runs macOS and only the newest waits;
+the commits in between show it as skipped
+([macos-turn.cjs](.github/scripts/macos-turn.cjs)).
+
 On pull requests the `Change gate` job in tests.yml skips jobs a change cannot
 affect ([change-gate.cjs](.github/scripts/change-gate.cjs)). A rename counts
 under both its old and new path. Markdown, `docs/`
