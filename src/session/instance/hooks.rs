@@ -1425,7 +1425,7 @@ mod tests {
         crate::session::test_support::install_agent_plugin(
             "acme.declared-launch",
             &manifest(".example/hooks.json", ".example.json")
-                .replace("api_version = 28", "api_version = 55")
+                .replace("api_version = 28", "api_version = 58")
                 .replace("json_settings", "json_named_groups"),
         );
         launch(&mut inst);

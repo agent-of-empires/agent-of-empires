@@ -1501,26 +1501,26 @@ fn hooks_declarations_are_validated() {
 }
 
 #[test]
-fn named_group_hooks_need_api_55_and_refuse_waiting_tools() {
+fn named_group_hooks_need_api_58_and_refuse_waiting_tools() {
     let named = HOOKS
         .replace("json_settings", "json_named_groups")
         .replace("waiting_tools = [\"AskUserQuestion\"]\n", "");
-    // A json_settings declaration, so only the identity field needs API 55.
+    // A json_settings declaration, so only the identity field needs API 58.
     let root = HOOKS.replace(
         "status = \"waiting\"",
         "status = \"waiting\"\nidentity_field = \"root_conversation_id\"",
     );
     let invocation = HOOKS.replace("\"PreToolUse\"", "\"PreInvocation\"");
     for body in [&named, &root, &invocation] {
-        let errors = invalid(54, &agent(body)).join("\n");
+        let errors = invalid(57, &agent(body)).join("\n");
         assert!(
-            errors.contains("require api_version >= 55"),
+            errors.contains("require api_version >= 58"),
             "{body}: {errors}"
         );
-        parse(55, &agent(body));
+        parse(58, &agent(body));
     }
     let waiting = invalid(
-        55,
+        58,
         &agent(&HOOKS.replace("json_settings", "json_named_groups")),
     );
     assert!(

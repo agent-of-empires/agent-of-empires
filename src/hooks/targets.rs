@@ -571,7 +571,7 @@ mod tests {
         crate::session::test_support::install_agent_plugin(
             "acme.declared-hooks",
             &manifest
-                .replace("api_version = 28", "api_version = 55")
+                .replace("api_version = 28", "api_version = 58")
                 .replace("json_settings", "json_named_groups"),
         );
         assert!(matches!(

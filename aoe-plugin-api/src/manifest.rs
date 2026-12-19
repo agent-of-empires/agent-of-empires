@@ -2674,17 +2674,17 @@ impl PluginManifest {
             }
             if let Some(hooks) = &integration.hooks {
                 use crate::agent_integration::{AgentHookFormat, AgentHookIdentityField};
-                let needs_55 = hooks.format == AgentHookFormat::JsonNamedGroups
+                let needs_58 = hooks.format == AgentHookFormat::JsonNamedGroups
                     || hooks.events.iter().any(|event| {
                         matches!(event.event.as_str(), "PreInvocation" | "PostInvocation")
                             || event.identity_field
                                 == Some(AgentHookIdentityField::RootConversationId)
                     });
                 check(
-                    self.api_version >= 55 || !needs_55,
+                    self.api_version >= 58 || !needs_58,
                     format!(
                         "agent_integrations[{i}].hooks: json_named_groups, PreInvocation, \
-                         PostInvocation and root_conversation_id require api_version >= 55"
+                         PostInvocation and root_conversation_id require api_version >= 58"
                     ),
                 );
             }
