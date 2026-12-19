@@ -68,6 +68,7 @@ import { useDictationBurstGuard } from "./useDictationBurstGuard";
 import { useProviderSwitch } from "./useProviderSwitch";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 import type { AcpContext } from "./AcpRuntime";
+import { useToastClearance } from "../../hooks/useToastClearance";
 
 interface Props {
   /** False for a hidden or covered retained view: it takes no focus requests. */
@@ -130,6 +131,8 @@ export function Composer(props: Props) {
   const { sessionId, turnActive, connected, promptCapabilities, queuedPrompts } = props;
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+  useToastClearance(composerRef, props.active !== false);
   const { client, composerText, draftTextRef } = useComposerClient();
   const loadText = useLoadText(client, taRef);
   const attachments = useAttachments(promptCapabilities, props.pendingAttachments, props.setPendingAttachments);
@@ -313,6 +316,7 @@ export function Composer(props: Props) {
   return (
     <div className={wrapperLayout.className} style={wrapperLayout.style}>
       <div
+        ref={composerRef}
         data-session-composer
         className={TRANSCRIPT_COLUMN}
         onDragOver={(e) => {

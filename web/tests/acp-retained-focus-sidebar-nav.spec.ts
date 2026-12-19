@@ -2,6 +2,7 @@ import { test, expect } from "./helpers/mockedTest";
 import { mockStructuredSessionApis } from "./helpers/structuredSessionMocks";
 import { mockSessionsList } from "./helpers/sessions";
 import { clickSidebarSession } from "./helpers/sidebar";
+import { toastGapAboveComposer } from "./helpers/acp";
 import type { Page } from "@playwright/test";
 
 // Desktop fine pointer with retained structured views: selecting a retained
@@ -28,11 +29,10 @@ async function selectViaSidebar(page: Page, title: string, id: string) {
   await expect(selectedComposer(page)).toBeVisible();
 }
 
-test("sidebar A to B to A focuses retained A's composer and typing reaches only A", async ({ page }) => {
+async function openRetainedPair(page: Page) {
   await page.addInitScript(() => {
     window.localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentStructuredViews: true }));
   });
-  await page.clock.install();
   await mockStructuredSessionApis(page, { id: SESSIONS[0]!.id, title: SESSIONS[0]!.title });
   await mockSessionsList(page, () =>
     SESSIONS.map((s) => ({
@@ -46,6 +46,11 @@ test("sidebar A to B to A focuses retained A's composer and typing reaches only 
     })),
   );
   await page.goto("/");
+}
+
+test("sidebar A to B to A focuses retained A's composer and typing reaches only A", async ({ page }) => {
+  await page.clock.install();
+  await openRetainedPair(page);
 
   await selectViaSidebar(page, "focus-a", "sess-focus-a");
   // Retention keeps this DOM node alive across the A to B to A round trip.
@@ -64,4 +69,19 @@ test("sidebar A to B to A focuses retained A's composer and typing reaches only 
   await page.keyboard.type("only-a");
   await expect(composerA).toHaveValue("only-a");
   await expect(retainedComposer(page)).toHaveValue("");
+});
+
+test("a retained Session's taller composer does not lift the toasts over the selected one (#7098)", async ({
+  page,
+}) => {
+  await openRetainedPair(page);
+  await selectViaSidebar(page, "focus-a", "sess-focus-a");
+  await selectedComposer(page).fill("one\ntwo\nthree\nfour\nfive\nsix");
+  await selectViaSidebar(page, "focus-b", "sess-focus-b");
+  await page.route("**/api/sessions/*/acp/prompt", (r) => r.fulfill({ status: 500, body: "the worker went away" }));
+  await selectedComposer(page).fill("go");
+  await selectedComposer(page).press("Enter");
+  await expect(page.getByTestId("toast-list")).toContainText("Server error 500");
+  // The list sits 1rem above the selected composer, not above A's taller one.
+  await expect.poll(() => toastGapAboveComposer(page)).toBeCloseTo(16, 0);
 });
