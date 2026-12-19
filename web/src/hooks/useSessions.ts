@@ -121,6 +121,7 @@ export function useSessions() {
   const [error, setError] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [trashedCount, setTrashedCount] = useState(0);
+  const [incomplete, setIncomplete] = useState(false);
   const [trashEpoch, setTrashEpoch] = useState<string | null>(null);
   // The last trash read failed or timed out; cleared by the next one that lands.
   const [trashError, setTrashError] = useState(false);
@@ -286,6 +287,7 @@ export function useSessions() {
           if (!present.has(id) || !(outranks(held, cursor) || waiting)) pushed.delete(id);
         }
         setTrashedCount(data.trashed_count ?? 0);
+        setIncomplete(data.incomplete ?? false);
         setState((prev) => {
           // A row last observed at a newer revision of this epoch than this read (a trash read, for one) is not rolled
           // back, whether this read carries it or omits it. Rows of another epoch are not kept: the next read of this
@@ -634,6 +636,7 @@ export function useSessions() {
     error,
     loaded,
     trashedCount,
+    incomplete,
     // A restart installs a new epoch whose trash is unread, so a link to a trashed session must wait for it.
     trashLoaded: trashEpoch !== null && trashEpoch === state.epoch,
     trashError,

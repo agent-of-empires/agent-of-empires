@@ -416,6 +416,7 @@ async fn group_profile_move_preflights_creating_and_expired_reservations() {
         at: crate::time::Timestamp::now()
             - Instance::LIFECYCLE_RESERVATION_TTL
             - crate::time::Duration::seconds(1),
+        owner: None,
     };
     source
         .update(|instances, _groups| {

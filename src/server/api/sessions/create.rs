@@ -1536,6 +1536,8 @@ pub(crate) struct CreateOrigin {
     pub(crate) level_check: Option<LevelCheck>,
     /// The caller did not choose a sandbox, so the body's `false` gives way to the default.
     pub(crate) sandbox_omitted: bool,
+    /// When the create was requested; a batch shares one so its creates share one fetch.
+    pub(crate) requested: Option<std::time::Instant>,
 }
 
 pub(crate) type LevelCheck = Box<
@@ -1557,6 +1559,7 @@ impl CreateOrigin {
             level_elevated: true,
             level_check: None,
             sandbox_omitted: false,
+            requested: None,
         }
     }
 }
@@ -1580,6 +1583,7 @@ pub(crate) async fn create_session_with(
         level_elevated,
         level_check,
         sandbox_omitted,
+        requested,
     } = origin;
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
@@ -2443,6 +2447,7 @@ pub(crate) async fn create_session_with(
         fork_workspace,
         session_id: None,
         progress: Some(Arc::clone(&progress)),
+        requested,
     };
 
     // A suggestion has one primary Session: claim its link before provisioning

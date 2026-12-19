@@ -402,7 +402,7 @@ export function SuggestionsSettings({
         (pluginSettings.notice ? (
           <section aria-label="Source settings">{pluginSettings.notice}</section>
         ) : (
-          <fieldset disabled={readOnly} className="mx-0 min-w-0 space-y-6 border-0 p-0">
+          <fieldset disabled={readOnly} className="mx-0 min-w-0 space-y-6 border-0 p-0 empty:hidden">
             {providers.map((provider) => (
               <PluginSuggestionSettings
                 key={provider.id}

@@ -569,6 +569,7 @@ impl Instance {
                 op: LifecycleOperation::Launch,
                 generation,
                 at: Timestamp::now(),
+                owner: None,
             });
             row.status = Status::Starting;
             row.set_idle_entry(None);

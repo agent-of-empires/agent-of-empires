@@ -117,7 +117,13 @@ pub(super) fn session_response_from_instance_with_plan(
         command: row.command.to_string(),
         extra_args: inst.extra_args.clone(),
         status: status.wire_str().to_string(),
-        lifecycle_reservation: inst.lifecycle_reservation.clone(),
+        // Only the Daemon's host can check the owner.
+        lifecycle_reservation: inst.lifecycle_reservation.clone().map(|reservation| {
+            crate::session::LifecycleReservation {
+                owner: None,
+                ..reservation
+            }
+        }),
         lifecycle_generation: inst.lifecycle_generation,
         dormant: inst.is_shown_dormant(),
         idle_dormant_since: inst.idle_dormant_since.map(|t| t.to_rfc3339()),

@@ -15,7 +15,10 @@ function aoe(env: NodeJS.ProcessEnv, args: string[]) {
   }
 }
 
-test("press-and-hold drag reorders and round-trips PUT /api/workspace-ordering", async ({ page, spawnServe }) => {
+test("dragging a row with the mouse reorders it and round-trips PUT /api/workspace-ordering", async ({
+  page,
+  spawnServe,
+}) => {
   // #1220. Sessions without a branch have workspace id `<project_path>::__session__::<id>`.
   const serve = await spawnServe({ seedFn: seedSessionsInRepo({ titles: ["alpha", "beta", "gamma"] }) });
   const seeded = await listSessions(serve.baseUrl);
@@ -43,10 +46,8 @@ test("press-and-hold drag reorders and round-trips PUT /api/workspace-ordering",
   const sourceBox = await wrappers.nth(2).boundingBox();
   const targetBox = await wrappers.nth(0).boundingBox();
   if (!sourceBox || !targetBox) throw new Error("row boxes missing");
-  // Hold past dnd-kit's 150ms activation delay without moving more than 8px.
   await page.mouse.move(sourceBox.x + sourceBox.width - 4, sourceBox.y + sourceBox.height / 2);
   await page.mouse.down();
-  await page.waitForTimeout(250);
   await page.mouse.move(targetBox.x + targetBox.width / 2, targetBox.y + targetBox.height / 2, { steps: 12 });
   await expect(wrappers.nth(2)).toHaveClass(/ring-2/);
   const committed = page.waitForResponse(
