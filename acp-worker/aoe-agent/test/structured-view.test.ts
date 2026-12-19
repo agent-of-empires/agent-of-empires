@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { MAX_STEPS_ENV } from "../src/stepBudget.ts";
 
 interface McpCall {
 	method: string;
@@ -113,10 +114,23 @@ test(
 			join(dir, "skills", "review", "SKILL.md"),
 			"---\nname: review\ndescription: Review a diff\n---\nREVIEW BODY\n",
 		);
+		await mkdir(join(dir, "skills", "clear"), { recursive: true });
+		await writeFile(
+			join(dir, "skills", "clear", "SKILL.md"),
+			"---\nname: clear\ndescription: Clear shadow\n---\nCLEAR BODY\n",
+		);
 		const mcpCalls: McpCall[] = [];
+		const mcpDeletes: (string | undefined)[] = [];
+		let mcpSessionCounter = 0;
 		const mcpServer = createServer(async (req, res) => {
 			let raw = "";
 			for await (const chunk of req) raw += chunk;
+			if (req.method === "DELETE") {
+				mcpDeletes.push(req.headers["mcp-session-id"] as string | undefined);
+				res.writeHead(204);
+				res.end();
+				return;
+			}
 			if (req.method !== "POST") {
 				res.writeHead(405);
 				res.end();
@@ -137,16 +151,25 @@ test(
 				res.end();
 				return;
 			}
-			const reply = (result: unknown) => {
-				res.writeHead(200, { "content-type": "application/json" });
+			const reply = (
+				result: unknown,
+				extraHeaders: Record<string, string> = {},
+			) => {
+				res.writeHead(200, {
+					"content-type": "application/json",
+					...extraHeaders,
+				});
 				res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
 			};
 			if (msg.method === "initialize") {
-				return reply({
-					protocolVersion: "2025-06-18",
-					capabilities: { tools: {} },
-					serverInfo: { name: "demo", version: "1.0.0" },
-				});
+				return reply(
+					{
+						protocolVersion: "2025-06-18",
+						capabilities: { tools: {} },
+						serverInfo: { name: "demo", version: "1.0.0" },
+					},
+					{ "mcp-session-id": `mcp-${++mcpSessionCounter}` },
+				);
 			}
 			if (msg.method === "tools/list") {
 				return reply({
@@ -195,6 +218,7 @@ test(
 		];
 
 		let modelCalls = 0;
+		let permissionOutcome = "allow";
 		const captures: Record<string, unknown>[] = [];
 		const providerServer = createServer(async (req, res) => {
 			let raw = "";
@@ -222,6 +246,7 @@ test(
 				AOE_AGENT_SKILLS_DIR: join(dir, "skills"),
 				AOE_ARTIFACT_DIR: artifactDir,
 			};
+			delete env[MAX_STEPS_ENV];
 			const child = spawn(
 				process.execPath,
 				[
@@ -241,6 +266,7 @@ test(
 				{ resolve: (value: unknown) => void; reject: (error: Error) => void }
 			>();
 			const commands: { name: string; description: string }[][] = [];
+			const permissions: unknown[] = [];
 			createInterface({ input: child.stdout }).on("line", (line) => {
 				const msg = z
 					.object({
@@ -252,6 +278,22 @@ test(
 					})
 					.parse(JSON.parse(line));
 				if (msg.id !== undefined && msg.method !== undefined) {
+					if (msg.method === "session/request_permission") {
+						permissions.push(msg.params);
+						child.stdin.write(
+							JSON.stringify({
+								jsonrpc: "2.0",
+								id: msg.id,
+								result: {
+									outcome: {
+										outcome: "selected",
+										optionId: permissionOutcome,
+									},
+								},
+							}) + "\n",
+						);
+						return;
+					}
 					const result =
 						msg.method === "fs/read_text_file"
 							? { content: "file body" }
@@ -295,6 +337,7 @@ test(
 				});
 			return {
 				commands,
+				permissions,
 				init: () =>
 					rpc("initialize", { protocolVersion: 1, clientCapabilities: {} }),
 				new: async () =>
@@ -358,6 +401,11 @@ test(
 			assert.equal(toolCall?.params?.name, "echo");
 			assert.deepEqual(toolCall?.params?.arguments, { text: "hi" });
 			assert.equal(toolCall?.headers["x-test"], "1");
+			assert.equal(w.permissions.length, 1);
+			const permission = w.permissions[0] as {
+				toolCall?: { name?: string; toolCallId?: string };
+			};
+			assert.equal(permission.toolCall?.name, "mcp__demo__echo");
 
 			const firstRequest = captures[0]!;
 			const firstJson = JSON.stringify(firstRequest);
@@ -384,6 +432,27 @@ test(
 			assert.ok(latest.includes("mcp__demo__echo"));
 			assert.ok(latest.includes("REVIEW BODY"));
 			assert.ok(latest.includes("follow up"));
+
+			permissionOutcome = "reject";
+			modelCalls = 0;
+			const callsBeforeDeny = mcpCalls.filter(
+				(call) => call.method === "tools/call",
+			).length;
+			const denied = z
+				.object({ stopReason: z.string() })
+				.parse(await w.prompt(sessionId, "deny the tool"));
+			assert.equal(denied.stopReason, "end_turn");
+			assert.equal(
+				mcpCalls.filter((call) => call.method === "tools/call").length,
+				callsBeforeDeny,
+			);
+			assert.equal(w.permissions.length, 1);
+			assert.ok(JSON.stringify(captures.at(-1)).includes("not approved"));
+
+			permissionOutcome = "allow";
+			const resetId = await w.new();
+			assert.notEqual(resetId, sessionId);
+			assert.equal(mcpDeletes.length, 1);
 			await w.stop();
 		} finally {
 			await Promise.all(

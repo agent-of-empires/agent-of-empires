@@ -54,7 +54,7 @@ test("discovers skills under their frontmatter name", () => {
   assert.equal(entry?.path, review);
 });
 
-test("skips a directory without SKILL.md, a file without frontmatter, and an empty name", () => {
+test("skips a directory without SKILL.md, a file without frontmatter, and an empty or spaced name", () => {
   const root = tempRoot();
   fs.mkdirSync(path.join(root, "no-skill-md"));
   fs.writeFileSync(path.join(root, "no-skill-md", "notes.md"), "nothing\n");
@@ -62,6 +62,7 @@ test("skips a directory without SKILL.md, a file without frontmatter, and an emp
   fs.mkdirSync(broken);
   fs.writeFileSync(path.join(broken, "SKILL.md"), "name: broken\n");
   writeSkill(root, "empty-name", "name: \"\"\ndescription: Nameless");
+  writeSkill(root, "spaced", "name: code review\ndescription: Spaced");
   writeSkill(root, "good", "name: good\ndescription: Fine");
 
   const found = discoverSkills([root]);

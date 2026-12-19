@@ -49,7 +49,11 @@ import {
   type TurnEvent,
 } from "./history.ts";
 import { serializeMutation, throwIfAborted } from "./fileQueue.ts";
-import { connectMcpServers, type McpSession } from "./mcp.ts";
+import {
+  connectMcpServers,
+  type McpAuthorizationRequest,
+  type McpSession,
+} from "./mcp.ts";
 import {
   findSkillInvocation,
   skillCommands,
@@ -298,6 +302,47 @@ async function handlePrompt(
   }
 }
 
+/** Ask the user before one MCP tool call; only an allow option runs it. */
+async function authorizeMcpTool(
+  client: acp.AgentContext,
+  sessionId: string,
+  request: McpAuthorizationRequest,
+): Promise<boolean> {
+  if (request.abortSignal?.aborted) return false;
+  try {
+    const response = await client.request(
+      "session/request_permission",
+      {
+        sessionId,
+        toolCall: {
+          toolCallId: request.toolCallId ?? request.name,
+          title: request.name,
+          name: request.name,
+          kind: classifyKind(request.name),
+          status: "pending",
+          rawInput: request.input,
+        },
+        options: [
+          { optionId: "allow", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject", name: "Reject", kind: "reject_once" },
+        ],
+      },
+      request.abortSignal
+        ? { cancellationSignal: request.abortSignal, stopWaitingOnCancel: true }
+        : undefined,
+    );
+    return (
+      response.outcome.outcome === "selected" &&
+      response.outcome.optionId === "allow"
+    );
+  } catch (err) {
+    process.stderr.write(
+      `[aoe-agent] MCP permission request failed: ${err}\n`,
+    );
+    return false;
+  }
+}
+
 /**
  * Issue one ACP request, naming the method and the daemon's reason on
  * failure. Throwing keeps the tool result an error the model can read.
@@ -503,6 +548,7 @@ function serialiseToolOutput(output: unknown): Record<string, unknown> {
 }
 
 async function startSession(
+  client: acp.AgentContext,
   sessionId: string,
   messages: ModelMessage[],
   cwd: string,
@@ -519,7 +565,9 @@ async function startSession(
   }
   const previous = sessions.get(sessionId);
   if (previous) await previous.mcp.close().catch(() => undefined);
-  const mcp = await connectMcpServers(mcpServers, cwd);
+  const mcp = await connectMcpServers(mcpServers, cwd, (request) =>
+    authorizeMcpTool(client, sessionId, request),
+  );
   sessions.set(sessionId, {
     pendingPrompt: null,
     modelId: process.env.AOE_AGENT_MODEL ?? DEFAULT_MODEL,
@@ -546,6 +594,21 @@ async function announceSkills(
       },
     })
     .catch(() => undefined);
+}
+
+/** Release superseded MCP clients once a replacement session is ready. */
+async function retireSupersededMcp(
+  previous: readonly [string, SessionState][],
+  keepId: string,
+): Promise<void> {
+  await Promise.all(
+    previous
+      .filter(([id]) => id !== keepId)
+      .map(async ([, session]) => {
+        await session.mcp.close().catch(() => undefined);
+        session.mcp = { tools: {}, close: async () => undefined };
+      }),
+  );
 }
 
 function randomHexId(): string {
@@ -591,12 +654,18 @@ function main() {
           );
         }
       }
+      // A fresh session on this connection replaces the previous conversation
+      // (a driven /clear). Retire the old conversation only after the new one
+      // starts, so a failed replacement leaves it intact.
+      const superseded = [...sessions.entries()];
       const skills = await startSession(
+        client,
         sessionId,
         [],
         params.cwd,
         params.mcpServers ?? [],
       );
+      await retireSupersededMcp(superseded, sessionId);
       await announceSkills(client, sessionId, skills);
       return { sessionId };
     })
@@ -606,6 +675,7 @@ function main() {
       if (!artifactDir) throw new Error("Session persistence is unavailable");
       const messages = await loadTranscript(artifactDir, params.sessionId);
       const skills = await startSession(
+        client,
         params.sessionId,
         elideOldToolOutput(
           messages as unknown as StoredMessage[],

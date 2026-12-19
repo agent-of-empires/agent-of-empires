@@ -44,7 +44,8 @@ export function skillRoots(env: NodeJS.ProcessEnv): string[] {
  * Find the skills in `roots`: each child directory's `SKILL.md`, listed under
  * its frontmatter `name` rather than its directory name. A missing root, an
  * unreadable or oversized file, or a file without a usable frontmatter `name`
- * is skipped, never thrown.
+ * (empty, or containing whitespace that would break `/name`) is skipped,
+ * never thrown.
  */
 export function discoverSkills(roots: string[]): SkillEntry[] {
   const found: SkillEntry[] = [];
@@ -61,7 +62,7 @@ export function discoverSkills(roots: string[]): SkillEntry[] {
       const content = readContained(file, root);
       if (content === null) continue;
       const parsed = parseFrontmatter(content);
-      if (!parsed || parsed.name.length === 0) continue;
+      if (!parsed || parsed.name.length === 0 || /\s/.test(parsed.name)) continue;
       found.push({
         name: parsed.name,
         description: parsed.description,

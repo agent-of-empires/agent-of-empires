@@ -28,13 +28,18 @@ export function findSkillInvocation(
 	return { skill, args: (match[2] ?? "").trim() };
 }
 
+/** AoE routes these commands itself; a skill must not shadow them. */
+const RESERVED_COMMANDS = new Set(["clear"]);
+
 /** The command list advertised through ACP `available_commands_update`. */
 export function skillCommands(skills: Map<string, SkillEntry>) {
-	return [...skills.values()].map((skill) => ({
-		name: skill.name,
-		description: skill.description,
-		input: { hint: "arguments" },
-	}));
+	return [...skills.values()]
+		.filter((skill) => !RESERVED_COMMANDS.has(skill.name))
+		.map((skill) => ({
+			name: skill.name,
+			description: skill.description,
+			input: { hint: "arguments" },
+		}));
 }
 
 /** The skill body and the user's arguments, as the model sees the turn. */

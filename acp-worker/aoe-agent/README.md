@@ -9,9 +9,11 @@ ownership of the disk and the shell.
 ## MCP
 
 The adapter advertises HTTP and SSE support and connects every server in
-`session/new` and `session/load` (stdio, HTTP and SSE). Their tools are exposed
-to the model as `mcp__<server>__<tool>`, so AoE renders MCP tool cards. A server
-that cannot connect is logged and skipped without blocking the session.
+`session/new` and `session/load` (stdio, HTTP and SSE) in parallel, with a
+bounded setup deadline. Their tools are exposed to the model as
+`mcp__<server>__<tool>`, so AoE renders MCP tool cards. A server that cannot
+connect is logged and skipped without blocking the session. Each MCP tool call
+asks for permission through `session/request_permission` before it runs.
 
 ## Commands
 
