@@ -517,6 +517,13 @@ impl PluginManagerDialog {
         }
     }
 
+    /// Select `id`'s row, if it is installed.
+    pub fn select_plugin(&mut self, id: &str) {
+        if let Some(at) = self.rows.iter().position(|row| row.id == id) {
+            self.selected = at;
+        }
+    }
+
     fn reload(&mut self) {
         // Only a config-mutating action reloads, so flag the mutation here.
         self.mutated = true;

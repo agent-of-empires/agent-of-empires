@@ -1,7 +1,7 @@
 //! The tmux pane behind a plugin page's terminal view: one per page, started on request and
 //! kept until the plugin no longer provides it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{bail, Context, Result};
@@ -9,6 +9,7 @@ use aoe_plugin_api::UiSlot;
 
 use super::launch::{LaunchResolver, OsLaunchResolver};
 use super::registry::PluginRegistry;
+use super::ui_state::{TerminalPage, TerminalPageState};
 use crate::session::environment::shell_escape;
 use crate::session::Config;
 use crate::tmux::utils::{append_session_setup_args, probe_pane, sanitize_session_name, PaneProbe};
@@ -161,6 +162,50 @@ fn stop(name: &str) -> Result<()> {
     crate::tmux::utils::kill_session_if_present(name)
 }
 
+/// The running views, each with whether its program ended. `None` when that can't be told: without
+/// tmux, or without a folder for its output.
+fn views(prefix: &str) -> Result<Option<HashMap<String, bool>>> {
+    let output = match run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
+        "list-panes",
+        "-a",
+        "-F",
+        "#{@aoe_kind}|#{pane_dead}|#{session_name}",
+    ])) {
+        Ok(output) if output.status.success() => output,
+        Ok(output) if tmux_no_server_running(&output.stderr) => return Ok(Some(HashMap::new())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(output) => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+        Err(error) => return Err(error.into()),
+    };
+    // An agent's title can give it a name with this prefix.
+    let views = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('|'))
+        .filter(|(kind, _)| SessionKind::from_marker(kind) == Some(SessionKind::Page))
+        .filter_map(|(_, view)| view.split_once('|'))
+        .filter(|(_, name)| name.starts_with(prefix))
+        .map(|(dead, name)| (name.to_owned(), dead == "1"))
+        .collect();
+    Ok(Some(views))
+}
+
+/// Mark the pages whose program ended. Clients poll this, so it asks tmux only when a view may run.
+pub(crate) fn mark_stopped(pages: &mut [TerminalPage]) {
+    if !*lock() {
+        return;
+    }
+    let Ok(prefix) = name_prefix() else { return };
+    let Ok(Some(views)) = views(&prefix) else {
+        return;
+    };
+    for page in pages {
+        let name = session_name(&prefix, &page.plugin_id, &page.id);
+        if page.state == TerminalPageState::Ready && views.get(&name) == Some(&true) {
+            page.state = TerminalPageState::Stopped;
+        }
+    }
+}
+
 /// Stop the views of pages no active plugin declares: removed, turned off, or approval withdrawn.
 /// An update keeps its running view, which may hold text not sent yet.
 pub(crate) fn stop_undeclared() {
@@ -180,28 +225,10 @@ pub(crate) fn stop_undeclared() {
 /// was turned on in between isn't taken for undeclared.
 fn try_stop_undeclared() -> Result<bool> {
     let prefix = name_prefix()?;
-    let output = match run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
-        "list-sessions",
-        "-F",
-        "#{@aoe_kind}|#{session_name}",
-    ])) {
-        Ok(output) if output.status.success() => output,
-        Ok(output) if tmux_no_server_running(&output.stderr) => return Ok(false),
-        // No tmux, or no folder for its output: views may still run.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Ok(output) => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
-        Err(error) => return Err(error.into()),
+    let Some(running) = views(&prefix)? else {
+        return Ok(true);
     };
-    let listed = String::from_utf8_lossy(&output.stdout);
-    // An agent's title can give it a name with this prefix.
-    let running: Vec<&str> = listed
-        .lines()
-        .filter_map(|line| line.split_once('|'))
-        .filter(|(kind, name)| {
-            SessionKind::from_marker(kind) == Some(SessionKind::Page) && name.starts_with(&prefix)
-        })
-        .map(|(_, name)| name)
-        .collect();
+    let running: Vec<&str> = running.keys().map(String::as_str).collect();
     if running.is_empty() {
         return Ok(false);
     }
@@ -299,6 +326,23 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn an_enabled_plugins_row_says_whether_it_is_approved() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        for (enabled, approved, state) in [
+            (true, true, Some(TerminalPageState::Ready)),
+            (true, false, Some(TerminalPageState::NeedsApproval)),
+            (false, true, None),
+        ] {
+            install(&["bin/view"], enabled, approved);
+            let (config, registry) = plugins_on_disk().unwrap();
+            let plugin = registry.get(ID).unwrap();
+            let mut states = plugin.terminal_pages(&config).map(|page| page.state);
+            assert_eq!(states.next(), state, "{enabled} {approved}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn a_view_runs_only_for_an_approved_plugin_and_ends_with_it() {
         require_tmux!();
         let home = crate::session::test_support::isolate_app_dir();
@@ -344,6 +388,28 @@ mod tests {
         install(&["bin/view", "new"], true, true);
         stop_undeclared();
         assert_eq!(open(ID, "board", None).unwrap(), (name.clone(), false));
+
+        let page = TerminalPage {
+            plugin_id: ID.into(),
+            id: "board".into(),
+            title: "Board".into(),
+            state: TerminalPageState::Ready,
+        };
+        let state = || {
+            let mut pages = [page.clone()];
+            mark_stopped(&mut pages);
+            pages[0].state
+        };
+        assert_eq!(state(), TerminalPageState::Ready);
+        crate::process::kill_process_tree(crate::process::get_pane_pid(&name).unwrap());
+        while probe_pane(&name) != PaneProbe::Dead {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program never ended"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(state(), TerminalPageState::Stopped);
 
         install(&view, true, false);
         stop_undeclared();

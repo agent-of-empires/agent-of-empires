@@ -537,7 +537,8 @@ pub async fn plugin_ui_state(
     }
     let registry = plugin::registry();
     // Clients poll this route, so read the config only for a page that depends on a setting.
-    let config = if registry.active().any(|p| p.has_conditional_page()) {
+    let enabled = || registry.all().iter().filter(|p| p.enabled);
+    let config = if enabled().any(|p| p.has_conditional_page()) {
         tokio::task::spawn_blocking(crate::session::Config::load_or_warn)
             .await
             .unwrap_or_default()
@@ -545,6 +546,8 @@ pub async fn plugin_ui_state(
         crate::session::Config::default()
     };
     let pages: Vec<_> = registry.active().flat_map(|p| p.pages(&config)).collect();
+    let terminal_pages = enabled().flat_map(|p| p.terminal_pages(&config)).collect();
+    let terminal_pages = with_stopped_pages(&state, terminal_pages).await;
     let empty = || json!({ "entries": [], "notifications": [] });
     let mut body = match state.plugin_host.as_ref().map(|h| h.ui_snapshot()) {
         Some(snapshot) => serde_json::to_value(snapshot).unwrap_or_else(|e| {
@@ -556,6 +559,7 @@ pub async fn plugin_ui_state(
         None => empty(),
     };
     body["pages"] = json!(pages);
+    body["terminal_pages"] = json!(terminal_pages);
     body["registry_revision"] = json!(plugin::registry_revision());
     body["config_revision"] = json!(crate::session::config::config_revision());
     mark_lazy_panes(&mut body);
@@ -585,6 +589,32 @@ pub async fn plugin_ui_state(
         bytes,
     )
         .into_response()
+}
+
+/// Marks the pages whose worker gave up or whose program ended.
+async fn with_stopped_pages(
+    state: &AppState,
+    mut pages: Vec<plugin::ui_state::TerminalPage>,
+) -> Vec<plugin::ui_state::TerminalPage> {
+    use plugin::ui_state::TerminalPageState;
+    if pages.is_empty() {
+        return pages;
+    }
+    if let Some(host) = &state.plugin_host {
+        let crashed = host.crashed_workers().await;
+        for page in &mut pages {
+            if page.state == TerminalPageState::Ready && crashed.contains(&page.plugin_id) {
+                page.state = TerminalPageState::Stopped;
+            }
+        }
+    }
+    let unmarked = pages.clone();
+    tokio::task::spawn_blocking(move || {
+        plugin::page_terminal::mark_stopped(&mut pages);
+        pages
+    })
+    .await
+    .unwrap_or(unmarked)
 }
 
 /// Tells the dashboard which pane entries are stubs whose content it fetches on open.

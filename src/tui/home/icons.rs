@@ -23,6 +23,7 @@ pub(in crate::tui) const ICON_PINNED: &str = "◆";
 pub(in crate::tui) const ICON_TRASH_SECTION: &str = "⊘";
 pub(in crate::tui) const ICON_ARCHIVED_SECTION: &str = "▤";
 pub(in crate::tui) const ICON_SUGGESTED: &str = "◇";
+pub(in crate::tui) const ICON_PLUGIN_PAGE: &str = "⊞";
 
 const INDENTS: [&str; 10] = [
     "",
