@@ -337,7 +337,12 @@ const storedLabels = new Map<string, Map<string, string>>();
 
 const labelOf = (row: ActivityRow) => (row.notSent ? "notSent" : row.unconfirmed ? "unconfirmed" : null);
 
-function storedLabelledRow({ attachments, ...row }: ActivityRow): ActivityRow {
+function storedLabelledRow({
+  attachments,
+  unconfirmedMessage: _message,
+  restoredMessage: _restored,
+  ...row
+}: ActivityRow): ActivityRow {
   const notKept = (attachments?.length ?? 0) + (row.attachmentsNotKept ?? 0);
   return notKept > 0 ? { ...row, attachmentsNotKept: notKept } : row;
 }
@@ -370,7 +375,7 @@ function capLabelledRows(sessionId: string, labels: Map<string, string>): void {
 function syncLabelledRows(sessionId: string, state: AcpState): void {
   if (typeof window === "undefined") return;
   const stored = storedLabels.get(sessionId);
-  const rows = state.optimisticRows.filter((r) => labelOf(r) !== null);
+  const rows = state.optimisticRows.filter((r) => labelOf(r) !== null && !r.restored);
   if (rows.length === 0 && !stored?.size) return;
   const labels = new Map<string, string>();
   try {
@@ -435,7 +440,7 @@ export function sweepOrphanAcpState(sessionIds: ReadonlySet<string>): void {
   for (const [sessionId, isFresh] of fresh) if (!isFresh) clearAcpCache(sessionId);
 }
 
-/** The state with its stored labelled rows back in the transcript, dropping any whose server row has landed. */
+/** The state with its stored labelled rows back in the transcript, dropping any Not confirmed one whose server row has landed. */
 function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
   const rows = readLabelledRows(sessionId);
   const labels = new Map<string, string>();
@@ -447,7 +452,7 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
   const shown = new Set(state.optimisticRows.map((r) => r.id));
   const back: ActivityRow[] = [];
   for (const row of rows) {
-    if (landed.has(row.id)) {
+    if (landed.has(row.id) && !row.notSent) {
       window.localStorage.removeItem(labelledPrefix(sessionId) + row.id);
       continue;
     }
