@@ -17,6 +17,11 @@ async function jobsOf(github, context, run) {
   return { turn: data.jobs.find(j => j.name === TURN), macos: data.jobs.find(j => j.name === MACOS) };
 }
 
+// Whether a run tests macOS, or still may: skipped, canceled and timed out give no answer.
+const takesTurn = ({ turn, macos }) => macos
+  ? macos.status !== 'completed' || ['success', 'failure'].includes(macos.conclusion)
+  : Boolean(turn) && turn.status !== 'completed';
+
 // release.yml and nightly.yml build this commit only if it passed macOS.
 async function needed(github, context) {
   for (const workflow_id of ['release.yml', 'nightly.yml']) {
@@ -36,8 +41,7 @@ async function look(github, context) {
   const runs = data.workflow_runs;
   let newer, older;
   for (const run of runs.filter(r => r.run_number > context.runNumber)) {
-    const { turn, macos } = await jobsOf(github, context, run);
-    if (turn && turn.conclusion !== 'cancelled' && macos?.conclusion !== 'cancelled') newer ??= run;
+    if (takesTurn(await jobsOf(github, context, run))) newer ??= run;
   }
   for (const run of runs.filter(r => r.run_number < context.runNumber && r.status !== 'completed')) {
     const { turn, macos } = await jobsOf(github, context, run);

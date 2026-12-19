@@ -10,6 +10,8 @@ const onMac = [...granted, job('Cargo Test (macos)', 'queued')];
 const done = [...granted, job('Cargo Test (macos)', 'completed', 'success')];
 const gaveWay = [...granted, job('Cargo Test (macos)', 'completed', 'skipped')];
 const canceled = [job('macOS turn', 'completed', 'cancelled')];
+const neverLooked = [job('macOS turn', 'completed', 'skipped')];
+const macEnded = conclusion => [...granted, job('Cargo Test (macos)', 'completed', conclusion)];
 
 // Run 5 decides. `polls` holds, per look, the jobs of the other runs on main.
 async function decide(polls, { attempt, pinned = [], fail } = {}) {
@@ -53,7 +55,15 @@ test('one commit at a time runs macOS and only the newest waits', async () => {
     ['newer one gets ready while waiting', [{ 4: onMac, 6: onLinux }, { 4: onMac, 6: waiting }], {}, 'false', 2],
     ['newer one already passed', [{ 6: done }], {}, 'false', 0],
     ['newer one is still on Linux', [{ 6: onLinux }], {}, 'true', 0],
+    ['newer one is on macOS', [{ 6: onMac }], {}, 'false', 0],
+    ['newer one failed', [{ 6: macEnded('failure') }], {}, 'false', 0],
     ['newer one was canceled', [{ 6: canceled }], {}, 'true', 0],
+    ['newer one was canceled before its turn', [{ 6: neverLooked }], {}, 'true', 0],
+    ['newer one was canceled on macOS', [{ 6: macEnded('cancelled') }], {}, 'true', 0],
+    ['newer one timed out on macOS', [{ 6: macEnded('timed_out') }], {}, 'true', 0],
+    ['newer one gave way and the newest was canceled', [{ 6: gaveWay, 7: canceled }], {}, 'true', 0],
+    ['newer one gave way to the newest', [{ 6: gaveWay, 7: waiting }], {}, 'false', 0],
+    ['newer one may have given way, macOS job not listed yet', [{ 6: granted }], {}, 'true', 0],
     ['a release needs this commit', [{ 6: waiting }], { pinned: ['release.yml'] }, 'true', 0],
     ['a nightly needs it, after the older one', [{ 4: onMac, 6: waiting }, { 4: done, 6: waiting }], { pinned: ['nightly.yml'] }, 'true', 2],
     ['re-run by hand', [{ 4: onMac, 6: waiting }], { attempt: 2 }, 'true', 0],
