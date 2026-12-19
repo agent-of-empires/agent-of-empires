@@ -4514,7 +4514,7 @@ fn spec_payload_hash(spec: &StructuredSessionSpec) -> String {
             .map_or("", |turn| turn.text.as_str()),
     );
     field(
-        "requested_mode_id",
+        "acp_mode_id",
         spec.requested_mode_id.as_deref().unwrap_or_default(),
     );
     field("view", &format!("{:?}", spec.view));
