@@ -613,6 +613,12 @@ pub(crate) enum ToolIdentity {
     Bundled,
 }
 
+/// The install command when only a featured plugin that is not installed provides `tool`.
+fn missing_plugin_hint(registry: &crate::plugin::PluginRegistry, tool: &str) -> Option<String> {
+    let featured = crate::plugin::featured::FeaturedIndex::load().ok()?;
+    crate::plugin::agent_integration::agent_availability(registry, &featured, tool).install_hint()
+}
+
 /// What `tool` names for a create. A configured agent wins over the bundled one of the
 /// same name, since the agent list offers only the configured row then.
 pub(crate) fn session_tool_identity(
@@ -2017,6 +2023,15 @@ pub(crate) async fn create_session_with(
     ) else {
         // A configured custom agent of that name would have resolved above.
         let registry = crate::plugin::registry();
+        if let Some(hint) = missing_plugin_hint(&registry, &body.tool) {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::AgentUnavailable,
+                format!(
+                    "Agent '{}' needs its plugin. Install it with: {hint}",
+                    body.tool
+                ),
+            );
+        }
         // Create takes only a tool name, so match a held agent by tool alone.
         let message = crate::plugin::agent_integration::remote_held_catalog(
             &registry,

@@ -9476,6 +9476,45 @@ async fn create_names_the_remote_hold_on_a_dev_plugin_agent() {
     assert!(state.instances.read().await.is_empty());
 }
 
+/// A featured plugin's agent that is not installed is refused with its install command.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_refuses_an_agent_whose_featured_plugin_is_missing() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("featured.toml");
+    std::fs::write(
+        &index,
+        "[plugins.\"acme.zzmissing\"]\nsource = \"gh:acme/zzmissing\"\nversions = {}\nprovides_agents = [\"zzmissing\"]\n",
+    )
+    .unwrap();
+    let _featured =
+        crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+    let state = crate::server::test_support::build_test_app_state_impl(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        |_| {},
+        |supervisor| supervisor,
+    );
+    let (status, body) = post_create(
+        &state,
+        serde_json::json!({
+            "title": "missing", "path": "", "tool": "zzmissing", "scratch": true, "view": "terminal",
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "agent_unavailable");
+    assert!(body["message"]
+        .as_str()
+        .unwrap()
+        .contains("aoe plugin install gh:acme/zzmissing"));
+    assert!(state.instances.read().await.is_empty());
+}
+
 #[tokio::test]
 async fn create_rejects_blank_or_oversized_initial_prompt() {
     let _home = crate::session::test_support::isolate_app_dir();
