@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::session::attach_project::{
-    AttachMetadataUnconfirmed, AttachOutcome, AttachReplanRefused, AttachRollbackIncomplete,
-    AttachRolledBack, ExistingBranch,
+    AttachMetadataUnconfirmed, AttachOutcome, AttachRefusedWithRetainedPaths, AttachReplanRefused,
+    AttachRollbackIncomplete, AttachRolledBack, ExistingBranch,
 };
 
 use super::AppState;
@@ -192,7 +192,9 @@ pub(crate) async fn attach_project(
                         .await;
                 if strict
                     && warnings.is_empty()
-                    && (error.is::<AttachRolledBack>() || error.is::<AttachReplanRefused>())
+                    && (error.is::<AttachRolledBack>()
+                        || error.is::<AttachReplanRefused>()
+                        || error.is::<AttachRefusedWithRetainedPaths>())
                 {
                     return Err(AttachError::Rejected(error));
                 }

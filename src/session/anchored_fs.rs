@@ -987,18 +987,6 @@ impl AnchoredDir {
             .context("renaming anchored entry without replacement")
     }
 
-    pub(crate) fn rename_into_private_dir(
-        &self,
-        from: &Path,
-        staging: &Self,
-        to: &Path,
-    ) -> Result<()> {
-        let (source, from) = self.open_parent(from)?;
-        let (destination, to) = staging.open_parent(to)?;
-        renameat(&source, from.as_os_str(), &destination, to.as_os_str())
-            .context("claiming entry in private staging")
-    }
-
     pub(crate) fn remove_empty_dir(&self, relative: &Path) -> Result<()> {
         let (parent, leaf) = self.open_parent(relative)?;
         unlinkat(&parent, leaf.as_os_str(), UnlinkatFlags::RemoveDir)
