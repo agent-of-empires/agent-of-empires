@@ -153,12 +153,8 @@ impl GroupTree {
         tree
     }
 
+    /// Adds `path` and any missing parent; a group without its parent is on no row.
     fn ensure_group_exists(&mut self, path: &str) {
-        if self.groups_by_path.contains_key(path) {
-            return;
-        }
-
-        // Create all parent groups
         let parts: Vec<&str> = path.split('/').collect();
         let mut current_path = String::new();
 
@@ -489,7 +485,6 @@ impl GroupTree {
             }
         }
 
-        // Ensure all parent groups of new_path exist
         self.ensure_group_exists(new_path);
 
         self.rebuild_tree();
@@ -1104,6 +1099,10 @@ mod tests {
 
         tree.rename_group("projects", "existing");
         assert!(!tree.group_exists("projects") && tree.group_exists("existing"));
+
+        tree.rename_group("existing", "team/apps");
+        assert_eq!(tree.roots.len(), 1, "a missing parent is made");
+        assert_eq!(tree.roots[0].children[0].path, "team/apps");
     }
 
     #[test]
