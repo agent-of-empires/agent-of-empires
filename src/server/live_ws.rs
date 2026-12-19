@@ -3604,6 +3604,11 @@ mod tests {
                 format!("error connecting to {socket} (Permission denied)\n"),
                 false,
             ),
+            ("can't find pane: %3\n".to_string(), true),
+            (
+                "error connecting to /tmp/can't find.sock (Permission denied)\n".to_string(),
+                false,
+            ),
             ("server exited unexpectedly\n".to_string(), false),
         ] {
             assert_eq!(

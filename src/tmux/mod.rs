@@ -2318,7 +2318,10 @@ pub(crate) fn session_exists_live(name: &str) -> bool {
 
 /// tmux answered that the named session, or the whole server, does not exist.
 pub(crate) fn tmux_session_absent(stderr: &[u8]) -> bool {
-    String::from_utf8_lossy(stderr).contains("can't find") || tmux_no_server_running(stderr)
+    tmux_no_server_running(stderr)
+        || String::from_utf8_lossy(stderr)
+            .lines()
+            .any(|line| line.trim().starts_with("can't find "))
 }
 
 /// `true` only when tmux confirmed the session is absent; a timeout or spawn
