@@ -73,6 +73,13 @@ impl RemoteExposureGuard {
 }
 
 #[cfg(test)]
+impl Default for RemoteExposureGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
 impl Drop for RemoteExposureGuard {
     fn drop(&mut self) {
         REMOTE_EXPOSURE.store(false, std::sync::atomic::Ordering::SeqCst);

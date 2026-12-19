@@ -534,6 +534,12 @@ impl TmuxCommandDeadline {
         run_tmux_command_with_timeout_inner(cmd.stdin(stdin), remaining)
     }
 }
+
+impl Default for TmuxCommandDeadline {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 #[cfg(test)]
 thread_local! {
     pub(crate) static TMUX_COMMAND_EXECUTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
