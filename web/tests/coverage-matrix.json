@@ -7034,29 +7034,34 @@
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/components/session-wizard/__tests__/ProjectStep.test.tsx",
         "src/components/session-wizard/__tests__/SessionWizard.projectWorktreeOverride.test.tsx",
-        "src/components/session-wizard/__tests__/SessionWizard.lastProject.test.tsx"
+        "src/components/session-wizard/__tests__/SessionWizard.lastProject.test.tsx",
+        "src/lib/__tests__/aboutRequests.test.ts",
+        "src/__tests__/appBoot.test.tsx"
       ],
       "components": [
         "web/src/App.tsx",
+        "web/src/lib/aboutRequests.ts",
         "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/session-wizard/wizardReducer.ts",
         "web/src/components/session-wizard/steps/ProjectStep.tsx",
         "web/src/components/session-wizard/steps/ImportSessionPicker.tsx",
         "web/src/components/session-wizard/steps/projectPicker.ts",
         "web/src/components/session-wizard/steps/ExtraReposPicker.tsx"
-      ]
+      ],
+      "notes": "Every way a Profile reaches the form (first load, a pick, a served change; in time, late, failed or superseded) leaves the values a form opened on that Profile sends, and Launch waits for them. A launch that names no Profile is not sent once another Profile is served, while that is being checked, when the Daemon about to take it names another one, after a later Launch replaced it, or after its form closed, which a toast says; a sent request is still retried. A form reopened from a background failure names the Profile it was launched on. A Daemon change during the first /api/about read asks again and drops the older answer."
     },
     {
       "id": "wizard.served-profile-scope",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/served-profile-browser.spec.ts"],
+      "specs": ["tests/served-profile-browser.spec.ts", "tests/wizard.spec.ts"],
       "components": [
         "web/src/App.tsx",
         "web/src/components/session-wizard/SessionWizard.tsx",
         "web/src/components/session-wizard/steps/projectPicker.ts",
         "web/src/components/session-wizard/steps/ExtraReposPicker.tsx"
       ],
-      "notes": "Both Settings rename origins invalidate implicit authority until refresh or explicit retry succeeds, without old-profile reads or dirty-field loss. Existing explicit-profile and no-default fallback cases remain."
+      "notes": "An open form names the new Profile after a new runtime epoch. Both Settings rename origins invalidate implicit authority until refresh or explicit retry succeeds, without old-profile reads or dirty-field loss. Existing explicit-profile and no-default fallback cases remain."
     },
     {
       "id": "connectivity.poll-abort-deadline.unit",

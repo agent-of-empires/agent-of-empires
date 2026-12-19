@@ -9,7 +9,7 @@ import { keepFolded, renderUnfolded as render, unfoldOnRender } from "./renderUn
 import { initialData } from "../wizardReducer";
 import {
   fetchProfileAgents,
-  fetchCreateBootId,
+  fetchCreateOrigin,
   fetchCreateProgress,
   fetchDockerStatus,
   fetchIsGitRepo,
@@ -45,7 +45,7 @@ const FINGERPRINT = {
 vi.mock("../../../lib/api", () => ({
   CREATE_OUTCOME_UNKNOWN: "create_outcome_unknown",
   fetchCreateProgress: vi.fn().mockResolvedValue(null),
-  fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
+  fetchCreateOrigin: vi.fn().mockResolvedValue({ bootId: "boot-1" }),
   fetchSettings: vi.fn().mockResolvedValue({}),
   fetchProfileAgents: vi.fn().mockResolvedValue([]),
   fetchAgents: vi.fn().mockResolvedValue([]),
@@ -1099,7 +1099,7 @@ describe("SessionWizard served-profile authority", () => {
   // Every way a Profile's defaults reach the form: the first load, a pick, and a change of the served Profile, each
   // read in time, late, failed or superseded. Only Beta turns Yolo on, so a value from another Profile shows.
   describe("each path of a Profile load", () => {
-    const sent = { data: { ...initialData, path: "/tmp/proj", tool: "claude", yoloMode: true } };
+    const sent = { data: { ...initialData, path: "/tmp/proj", tool: "claude", yoloMode: true, profile: "Alpha" } };
     const restore = { ...sent, failure: { code: "create_failed", stage: "preparing", message: "x", reference: null } };
     const launchButton = () => screen.getByText(/Launch session/).closest("button")!;
     const flush = () => act(async () => {});
@@ -1296,10 +1296,10 @@ describe("SessionWizard served-profile authority", () => {
         { yolo_mode: false },
       ],
       [
-        "served change keeps what a reopened form sent",
+        "served change keeps what a reopened form sent, and where",
         { prefill: undefined, restore },
         (f) => f.serve("Main"),
-        { yolo_mode: true },
+        { profile: "Alpha", yolo_mode: true },
       ],
       [
         "served change after a reset replaces a reopened form",
@@ -1503,6 +1503,8 @@ describe("SessionWizard served-profile authority", () => {
 
   describe("a launch paused before its first send", () => {
     const stale = /The server's Profile changed or is being checked/;
+    const onRetryServedProfile = vi.fn(async () => {});
+    const origin = (profile: string) => ({ bootId: "boot-1", profile });
     const flush = () => act(async () => {});
     const offer = { plugin_id: "p", plugin_version: "1", tool: "claude", targets: [], is_update: false };
     /** Launches a sandboxed form on Beta, which alone turns Yolo on, with `pause` holding it. */
@@ -1520,6 +1522,7 @@ describe("SessionWizard served-profile authority", () => {
           onOpenSettingsTab={onOpenSettingsTab}
           servedProfile={served}
           servedProfileCheck={check}
+          onRetryServedProfile={onRetryServedProfile}
           onClose={vi.fn()}
           onCreated={vi.fn()}
           onOpenCreating={onOpenCreating}
@@ -1574,10 +1577,10 @@ describe("SessionWizard served-profile authority", () => {
     });
 
     it("isn't sent when another Profile is served after the last confirmation", async () => {
-      const boot = Promise.withResolvers<string>();
-      const serve = await launched(() => void vi.mocked(fetchCreateBootId).mockReturnValueOnce(boot.promise));
+      const boot = Promise.withResolvers<{ bootId: string; profile: string }>();
+      const serve = await launched(() => void vi.mocked(fetchCreateOrigin).mockReturnValueOnce(boot.promise));
       await serve("Alpha");
-      await act(async () => boot.resolve("boot-1"));
+      await act(async () => boot.resolve(origin("Beta")));
       await screen.findByText(stale);
       expect(createSession).not.toHaveBeenCalled();
     });
@@ -1633,6 +1636,29 @@ describe("SessionWizard served-profile authority", () => {
       await serve("Beta");
       await act(async () => late.resolve(undefined as never));
       expect(createSession).not.toHaveBeenCalled();
+    });
+
+    // The App learns of a restarted Daemon from its next poll, and a closed form learns nothing more.
+    it("isn't sent when the Daemon that takes it serves another Profile than the form knows", async () => {
+      await launched(() => void vi.mocked(fetchCreateOrigin).mockResolvedValueOnce(origin("Alpha")));
+      await screen.findByText(stale);
+      expect(createSession).not.toHaveBeenCalled();
+      expect(onRetryServedProfile).toHaveBeenCalledOnce();
+    });
+
+    it.each<[string, (late: Promise<never>) => void, unknown]>([
+      ["boot-ID lookup", (late) => vi.mocked(fetchCreateOrigin).mockReturnValueOnce(late), origin("Beta")],
+      ["extension offer", (late) => vi.mocked(fetchAgentExtensionOffer).mockReturnValueOnce(late), { ok: true }],
+    ])("isn't sent when the form closes during its %s, and says so", async (_, hold, answer) => {
+      const info = vi.fn();
+      toastBus.handler = { push: vi.fn(), error: vi.fn(), info, openLink: vi.fn() };
+      onTestFinished(() => void (toastBus.handler = null));
+      const late = Promise.withResolvers<never>();
+      await launched(() => void hold(late.promise));
+      cleanup();
+      await act(async () => late.resolve(answer as never));
+      expect(createSession).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/closed before/));
     });
 
     it("goes on when it names its Profile", async () => {
@@ -2159,6 +2185,23 @@ describe("SessionWizard create failures", () => {
     expect(screen.getByTestId("wizard-project-row").textContent).toContain("not found where the Daemon runs");
     fireEvent.click(screen.getByTestId("create-failure-choose_project"));
     expect(screen.getByText("Back")).toBeTruthy();
+  });
+
+  it("a form reopened after another Profile is served sends to the one it was launched on", async () => {
+    const { restore } = await backgroundFailure(failure("create_failed", "preparing", "boom"));
+    expect(payload().profile).toBeUndefined();
+    render(
+      <SessionWizard
+        onOpenSettingsTab={onOpenSettingsTab}
+        servedProfile="other"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        restore={restore}
+      />,
+    );
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(2));
+    expect(payload(1).profile).toBe("default");
   });
 });
 

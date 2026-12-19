@@ -1,13 +1,15 @@
 // @vitest-environment jsdom
 
 import { afterEach, expect, it, vi } from "vitest";
-import { act, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import App from "../App";
 import { ToastProvider } from "../components/Toasts";
 import { getSettingsSchema, resetSettingsSchemaCache } from "../lib/api";
+import { noteDaemonChanged } from "../lib/connectionState";
 
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
   resetSettingsSchemaCache();
 });
@@ -51,6 +53,15 @@ function bootResponse(path: string): Response {
   }
 }
 
+const renderApp = () =>
+  render(
+    <ToastProvider>
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>
+    </ToastProvider>,
+  );
+
 it("boot leaves the schema uncached, so a read after a plugin install sees the new fields", async () => {
   let pluginInstalled = false;
   const calls: string[] = [];
@@ -78,13 +89,7 @@ it("boot leaves the schema uncached, so a read after a plugin install sees the n
     }),
   );
 
-  render(
-    <ToastProvider>
-      <MemoryRouter>
-        <App />
-      </MemoryRouter>
-    </ToastProvider>,
-  );
+  renderApp();
   // The app has consumed the settings response; the awaits that follow it in
   // boot settle within the flush below, so a boot-time schema read would
   // already be recorded.
@@ -96,4 +101,27 @@ it("boot leaves the schema uncached, so a read after a plugin install sees the n
 
   pluginInstalled = true;
   expect(await getSettingsSchema()).toEqual([{ section: "plugin", field: "provider_token" }]);
+});
+
+it("a Daemon change during the first /api/about read asks again, and the old answer is dropped", async () => {
+  const held: ((res: Response) => void)[] = [];
+  const answer = (requests: typeof held, profile: string) =>
+    act(async () => requests.forEach((resolve) => resolve(ok({ profile, read_only: false }))));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) => {
+      const path = String(input).split("?")[0]!;
+      if (path === "/api/about") return new Promise<Response>((resolve) => void held.push(resolve));
+      if (path === "/api/profiles") return Promise.resolve(ok([{ name: "Alpha" }, { name: "Beta" }]));
+      return Promise.resolve(bootResponse(path));
+    }),
+  );
+  renderApp();
+  await act(async () => {});
+  const before = held.splice(0);
+  await act(async () => noteDaemonChanged());
+  await answer(before, "Alpha");
+  await answer(held, "Beta");
+  fireEvent.click((await screen.findAllByRole("button", { name: /^New session/i }))[0]!);
+  expect(await screen.findByText("Server default (Beta)")).toBeTruthy();
 });

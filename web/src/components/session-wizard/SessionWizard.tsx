@@ -20,7 +20,7 @@ import {
   createSession,
   approveAgentHooks,
   reviewCreationTrust,
-  fetchCreateBootId,
+  fetchCreateOrigin,
   fetchCreateProgress,
   CREATE_OUTCOME_UNKNOWN,
   fetchVolumeIgnoresPreview,
@@ -251,6 +251,7 @@ interface LaunchAttempt {
 
 const STALE_REQUEST_ERROR =
   "The server's Profile changed or is being checked, so nothing was sent. Check the form, then launch again.";
+const CLOSED_BEFORE_SEND = "The New session form was closed before its launch was sent, so nothing was created.";
 
 const REGISTRY_UNRESOLVED_ERROR =
   "Could not load this project's settings, so its sandbox and worktree defaults are unknown. Select the project again to retry.";
@@ -1067,13 +1068,26 @@ export function SessionWizard({
     }
   }
 
-  /** Whether a launch must stop before its first send: it was cancelled or replaced, or it names no Profile and the
-   *  Daemon may serve another than it was built for, which is dropped here. Checked after each wait, before the form
-   *  changes; a retry of a sent request keeps going. */
-  const dropStaleRequest = (body: CreateSessionRequest, attempt: LaunchAttempt): boolean => {
+  /** Whether a launch was cancelled or replaced before it was sent. Closing the form cancels it too: a closed form
+   *  can't confirm anything, nor learn that another Profile is served. */
+  const isCancelled = (attempt: LaunchAttempt): boolean => {
     if (attemptRef.current !== attempt) return true;
-    if (body.profile || (!servedCheckRef.current && servedRef.current === attempt.servedProfile)) return false;
-    if (backgroundRef.current) toastBus.handler?.error(STALE_REQUEST_ERROR);
+    if (!unmountedRef.current) return false;
+    attemptRef.current = null;
+    toastBus.handler?.info(CLOSED_BEFORE_SEND);
+    return true;
+  };
+
+  /** Whether a launch must stop before its first send: it is cancelled, or it names no Profile and the Daemon may
+   *  serve another than it was built for, which is dropped here. Checked after each wait, before the form changes; a
+   *  retry of a sent request keeps going. `answered` is the Profile the Daemon itself just named. */
+  const dropStaleRequest = (body: CreateSessionRequest, attempt: LaunchAttempt, answered?: string): boolean => {
+    if (isCancelled(attempt)) return true;
+    if (body.profile) return false;
+    // A change the app hasn't noticed yet, so it must ask, or the next Launch would stop here too.
+    const unnoticed = !!answered && answered !== servedRef.current;
+    if (!unnoticed && !servedCheckRef.current && servedRef.current === attempt.servedProfile) return false;
+    if (unnoticed) void onRetryServedProfile?.();
     cancelPending();
     setLaunchDropped(true);
     return true;
@@ -1092,7 +1106,7 @@ export function SessionWizard({
       profile: body.profile,
       scratch: body.scratch,
     });
-    if (attemptRef.current !== attempt) return null;
+    if (isCancelled(attempt)) return null;
     if (!review.ok) {
       dispatch({ type: "SUBMIT_ERROR", error: review.error });
       return null;
@@ -1172,10 +1186,15 @@ export function SessionWizard({
         }
       };
       if (expired()) return giveUp();
-      const origin = resume ? resume.origin : key ? await fetchCreateBootId() : null;
-      if (!resume && dropStaleRequest(body, attempt)) return settle();
+      const daemon = resume || !key ? null : await fetchCreateOrigin();
+      if (!resume && dropStaleRequest(body, attempt, daemon?.profile)) return settle();
       const pending: PendingCreate | null = key
-        ? { body: { ...body, idempotency_key: key }, tool, since, origin }
+        ? {
+            body: { ...body, idempotency_key: key },
+            tool,
+            since,
+            origin: resume ? resume.origin : (daemon?.bootId ?? null),
+          }
         : null;
       // Recorded before the request goes out, so a reload mid-flight still has the key.
       if (pending) registerPendingCreate(pending, { claimed: true });
@@ -1230,7 +1249,8 @@ export function SessionWizard({
         const failure = result.failure;
         if (failure && onReopenFailure && sent) {
           const restored = {
-            data: sent,
+            // Named, so the values launched on one Profile don't go to another served since.
+            data: { ...sent, profile: sent.profile || attempt.servedProfile || "" },
             failure,
             progress: lastProgressRef.current,
             suggestion: body.suggestion,
