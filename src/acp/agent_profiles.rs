@@ -75,6 +75,14 @@ impl Execution {
         self.is_clear_command(text) || self.is_compact_command(text)
     }
 
+    /// This execution with no clear alias that drives a reset, so no prompt it classifies does.
+    pub(crate) fn without_driven_reset(mut self) -> Self {
+        if self.clear_requires_driven_reset {
+            self.clear_aliases.clear();
+        }
+        self
+    }
+
     /// This execution with each field `decl` sets replaced, where an empty alias list keeps the
     /// current one; `None` when a command would then both clear and compact.
     fn merged(

@@ -1600,6 +1600,11 @@ impl SessionService {
             Some(execution) => execution,
             None => self.acp_supervisor.execution_for_session(id, text).await,
         };
+        // A plugin's message never drives a reset: it reaches the agent as text.
+        let execution = match caller.message_origin() {
+            Some(_) => execution.without_driven_reset(),
+            None => execution,
+        };
         let reset_yolo_mode_id = execution.yolo_mode_id.clone();
         let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
         let _handoff;
@@ -5512,22 +5517,26 @@ mod tests {
     async fn the_queue_drain_keeps_a_custom_reset_as_its_own_turn() {
         let _home = crate::session::test_support::isolate_app_dir();
         declare_custom_reset("/new");
-        // (session, queued rows, worker commands, rows left queued)
-        let cases: [(&str, &[&str], &[&str], &[&str]); 2] = [
+        // (session, queued rows, sending plugin, worker commands, rows left queued)
+        let cases: [(&str, &[&str], Option<&str>, &[&str], &[&str]); 3] = [
             (
                 "text-first",
                 &["first", "/new", "after"],
+                None,
                 &["prompt"],
                 &["/new", "after"],
             ),
             (
                 "reset-first",
                 &["/new", "after"],
+                None,
                 &["reset_session"],
                 &["after"],
             ),
+            // A plugin's message never drives a host reset.
+            ("plugin-sent", &["/new"], Some("cron"), &["prompt"], &[]),
         ];
-        for (id, queued, commands, left) in cases {
+        for (id, queued, plugin, commands, left) in cases {
             let service = persisted_queue_service(structured_idle_row(id, "claude"));
             let recorded = service
                 .acp_supervisor
@@ -5542,7 +5551,10 @@ mod tests {
                         text.to_string(),
                         Vec::new(),
                         None,
-                        QueueSender::default(),
+                        QueueSender {
+                            plugin: plugin.map(str::to_string),
+                            ..QueueSender::default()
+                        },
                     )
                     .await
                     .unwrap();
