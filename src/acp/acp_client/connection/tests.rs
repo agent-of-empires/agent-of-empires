@@ -730,7 +730,7 @@ async fn spawn_fake_connection_raw(
     (ready, fake)
 }
 
-const ADVERTISED_MODES: &str = r#"{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"reject","name":"Reject"},{"id":"slow","name":"Slow"}]}"#;
+const ADVERTISED_MODES: &str = r#"{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"reject","name":"Reject"},{"id":"slow","name":"Slow"},{"id":"drop","name":"Drop"}]}"#;
 
 /// `set_mode_confirmed` is `Ok` only when the adapter accepts the mode. A
 /// refused or unadvertised mode is `ModeNotApplied`; only silence is
