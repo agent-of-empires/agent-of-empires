@@ -141,6 +141,8 @@ export type Action =
       extraEnv: string[];
       agentModel?: string;
       agentEffort?: string;
+      /** The agent `agentModel` and `agentEffort` were read for. */
+      modelTool: string;
       useStructuredView?: boolean;
       structuredViewOffered?: boolean;
       profileStructuredDefault?: boolean;
@@ -323,12 +325,12 @@ function defaultStructuredView(
 function untouchedProfileDefaults(
   data: WizardData,
   edited: readonly string[],
-  defaults: { yoloMode: boolean; extraEnv: string[]; tool: string; agentModel?: string; agentEffort?: string },
+  defaults: { yoloMode: boolean; extraEnv: string[]; agentModel?: string; agentEffort?: string; modelTool: string },
   tool: string,
 ): Partial<WizardData> {
   const kept = (field: string) => edited.includes(field);
-  // The seeded model and effort describe `defaults.tool`, and a kept one describes the kept agent.
-  const seeded = tool === (defaults.tool || data.baseTool || data.tool);
+  // A kept model and effort describe the kept agent.
+  const seeded = tool === defaults.modelTool;
   const scoped = (field: "agentModel" | "agentEffort") =>
     kept(field) && tool === data.tool ? data[field] : seeded ? (defaults[field] ?? "") : "";
   return {
@@ -578,10 +580,9 @@ function reduce(state: WizardState, action: Action): WizardState {
         { useStructuredView: defaultViewFor(resolvedTool) },
         structuredViewOffered,
       );
-      // The seeded model and effort describe `action.tool`; another agent's are not its defaults.
-      // Without a `default_tool` the settings still carry the current agent's model and effort.
+      // Another agent's model and effort are not its defaults.
       const agentDefaults =
-        resolvedTool === (action.tool || state.data.baseTool || state.data.tool)
+        resolvedTool === action.modelTool
           ? { agentModel: action.agentModel ?? "", agentEffort: action.agentEffort ?? "" }
           : { agentModel: "", agentEffort: "" };
       if (action.skipIfDirty && state.data.profileDirty) {

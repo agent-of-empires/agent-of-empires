@@ -33,6 +33,7 @@ const defaults = (over: Partial<Extract<Action, { type: "APPLY_PROFILE_DEFAULTS"
   extraEnv: [],
   skipIfDirty: true,
   ...over,
+  modelTool: over.modelTool ?? over.tool ?? "claude",
 });
 const run = (state: WizardState, ...actions: Action[]) => actions.reduce(reducer, state);
 
@@ -396,6 +397,10 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
         if (want === "claude") expect(onB.agentModel, `${name} ${i}`).toBe("");
       }
     }
+    // b moves the project to claude before its settings, read for the form's codex, arrive.
+    const toProject = [set("profile", "b"), seed("claude"), { ...bDefaults, modelTool: "codex" } as Action];
+    const onProject = run(makeState({ path: "/repo" }, "a"), aAgents, defaults({ tool: "codex" }), ...toProject);
+    expect(onProject.data).toMatchObject({ tool: "claude", agentModel: "" });
   });
 
   it("keeps an agent the host lacks unless its plugin is missing, else falls back to the first listed", () => {
