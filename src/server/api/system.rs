@@ -147,7 +147,8 @@ pub struct AgentInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<AgentUnavailable>,
     /// The agent a new session launches when the caller names none, for this profile and no
-    /// project. At most one row; none when nothing is launchable.
+    /// project, resolved as a create does. At most one row; none when that agent is not
+    /// selectable (not installed, or its plugin is missing).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
 }
@@ -171,10 +172,12 @@ fn unavailable_agent_infos<'a>(
         .filter_map(|tool| {
             let availability =
                 crate::plugin::agent_integration::agent_availability(registry, featured, tool);
-            let install_hint = availability.install_hint()?;
-            let crate::plugin::agent_integration::AgentAvailability::Unavailable {
-                plugin_id, ..
-            } = availability
+            let (
+                Some(install_hint),
+                crate::plugin::agent_integration::AgentAvailability::Unavailable {
+                    plugin_id, ..
+                },
+            ) = (availability.install_hint(), availability)
             else {
                 return None;
             };
@@ -632,11 +635,11 @@ pub async fn list_agents(
             data_dir.as_deref(),
             crate::acp::quickstart::bundled_ready_cached,
         ));
-        if let Ok(name) =
-            crate::agents::resolve_default_tool(config.session.default_tool.clone(), available)
-        {
+        // Marked as a create resolves it, and only when a client could select that row.
+        if let Ok(name) = super::sessions::resolve_offer_tool("", None, &config) {
             if let Some(agent) = agents.iter_mut().find(|agent| agent.name == name) {
-                agent.default = true;
+                agent.default =
+                    agent.unavailable.is_none() && (agent.kind == "custom" || agent.installed);
             }
         }
         agents

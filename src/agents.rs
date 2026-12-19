@@ -1930,6 +1930,8 @@ pub fn oneshot_capable_names() -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn default_tool_keeps_configured_else_first_available() {
         let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
@@ -1943,8 +1945,6 @@ mod tests {
             assert_eq!(got.ok().as_deref(), expected);
         }
     }
-
-    use super::*;
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
     #[test]

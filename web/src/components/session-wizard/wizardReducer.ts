@@ -363,9 +363,14 @@ function listFor(state: WizardState, profile: string): AgentInfo[] | null {
   return state.agentsStatus === "ready" && state.agentsFor === profile ? state.agents : null;
 }
 
-/** The agent a session runs when none is chosen: the Daemon's default, else the first one that can run. */
+/** Whether the picker lets a session run this agent: installed or custom, and not missing its plugin. */
+export function isSelectableAgent(agent: AgentInfo): boolean {
+  return !agent.unavailable && (agent.kind === "custom" || agent.installed);
+}
+
+/** The agent a session runs when none is chosen: the Daemon's default, else the first one the picker can select. */
 export function launchableDefault(agents: AgentInfo[]): string | undefined {
-  return (agents.find((a) => a.default && !a.unavailable) ?? agents.find((a) => !a.unavailable))?.name;
+  return (agents.find((a) => a.default && isSelectableAgent(a)) ?? agents.find(isSelectableAgent))?.name;
 }
 
 /** `tool` when the list offers it and its plugin is installed. An unloaded list offers nothing yet, so it keeps the name. */
