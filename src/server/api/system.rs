@@ -4169,6 +4169,40 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn agents_list_a_missing_featured_agent_and_one_selectable_default() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("featured.toml");
+        std::fs::write(
+            &index,
+            "[plugins.\"acme.zzmissing\"]\nsource = \"gh:acme/zzmissing\"\nversions = {}\nprovides_agents = [\"zzmissing\"]\n",
+        )
+        .unwrap();
+        let _featured =
+            crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("wrapper".into(), "pi".into());
+            config.session.default_tool = Some("wrapper".into());
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Ok(Json(agents)) = list_agents(State(state), Default::default()).await else {
+            panic!("list_agents failed");
+        };
+        let missing: Vec<_> = agents.iter().filter(|a| a.name == "zzmissing").collect();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].unavailable.is_some() && !missing[0].default);
+        let defaults: Vec<_> = agents.iter().filter(|a| a.default).collect();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].name, "wrapper");
+        assert!(defaults[0].unavailable.is_none());
+    }
+
+    #[tokio::test]
     async fn serve_sound_serves_events_and_refuses_anything_else() {
         let resp = serve_sound(axum::extract::Path("idle".to_string())).await;
         assert_eq!(resp.status(), StatusCode::OK);
