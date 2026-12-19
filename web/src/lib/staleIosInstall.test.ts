@@ -35,11 +35,19 @@ function launch(iPhoneApp = true, reading = opaque, inApp = () => {}): unknown[]
   return [reportInfo, reportStayingInfo].flatMap((report) => vi.mocked(report).mock.calls.flat());
 }
 
+/** The CSS support of iOS 26, or of an older one. */
+const useIOS = (version: 18 | 26) =>
+  vi.stubGlobal("CSS", { supports: (property: string) => version >= 26 || property !== "anchor-name" });
+
 beforeEach(() => {
   vi.useFakeTimers();
   localStorage.clear();
+  useIOS(26);
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 it("tells an app added before the strip followed the theme once, from its first launch in a light theme", () => {
   useTheme("dark");
@@ -60,6 +68,19 @@ it("never tells an app added since, whose storage starts empty or as a copy of S
   localStorage.removeItem(INSTALL_KEY);
   expect(launch(false), "the Safari tab it is added from").toEqual([]);
   expect(launch(), "a copy of that tab's storage").toEqual([]);
+});
+
+it("says nothing of the strip where iOS can't colour it, until an update to iOS 26", () => {
+  useTheme("light");
+  useIOS(18);
+  expect(launch()).toEqual([]);
+  expect(launch(true, translucent), "the gap is there on any iOS").toEqual([REINSTALL_NOTICE]);
+
+  localStorage.removeItem(INSTALL_KEY);
+  vi.stubGlobal("CSS", undefined);
+  expect(launch(), "can't be told").toEqual([]);
+  useIOS(26);
+  expect(launch()).toEqual([STRIP_NOTICE]);
 });
 
 it("keeps telling a translucent install about its gap, and then not about the strip", () => {

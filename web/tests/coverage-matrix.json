@@ -6014,7 +6014,7 @@
       "risk": "low",
       "specs": ["src/lib/staleIosInstall.test.ts", "tests/theme-switch.spec.ts"],
       "components": ["web/src/lib/staleIosInstall.ts", "web/src/components/Toasts.tsx"],
-      "notes": "An installed iPhone app added while the page asked for a black status bar is told once, in a light theme, to re-add itself; one added since, or a browser tab, never is. A translucent install still hears of its gap on each launch instead."
+      "notes": "An installed iPhone app added while the page asked for a black status bar is told once, in a light theme on iOS 26 or later, to re-add itself; one added since, or a browser tab, never is. A translucent install still hears of its gap on each launch instead."
     },
     {
       "id": "story.settings-logging-level",

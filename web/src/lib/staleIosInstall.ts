@@ -53,6 +53,12 @@ function readWindow(): WindowReading {
   };
 }
 
+/**
+ * Whether iOS colours the strip from the page: iOS 26 and later (#top-edge in index.css). The userAgent can't tell: from
+ * 26 on it says iOS 18, and a Home Screen app's names no Safari version. So this asks for CSS WebKit has had since 26.0.
+ */
+const stripFollowsPage = () => window.CSS?.supports?.("anchor-name", "--a") ?? false;
+
 export function warnOfStaleIosInstall(
   iPhoneStandalone = /iPhone|iPod/.test(navigator.userAgent) && isStandalone(),
   read: () => WindowReading = readWindow,
@@ -74,7 +80,8 @@ export function warnOfStaleIosInstall(
       `${band ? "translucent status bar band" : "launch"}: window ${r.innerWidth}x${r.innerHeight}, screen ${r.screenWidth}x${r.screenHeight}, safe top ${r.safeTop}`,
       { level: band ? "warn" : "info", target: "viewport.install" },
     );
-    const blackStrip = old && getResolvedTheme()?.appearance === "light";
+    // Left unmarked on an older iOS, so an update to 26 brings the notice.
+    const blackStrip = old && stripFollowsPage() && getResolvedTheme()?.appearance === "light";
     if (band) reportInfo(REINSTALL_NOTICE);
     else if (blackStrip) reportStayingInfo(STRIP_NOTICE);
     // Either notice has the app re-added, which settles the strip as well.

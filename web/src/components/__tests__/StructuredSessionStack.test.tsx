@@ -66,7 +66,8 @@ describe("StructuredSessionStack", () => {
 
   it("darkens the strip behind an iPhone's clock for a dialog in the session on screen only", async () => {
     const css = readFileSync(resolve(import.meta.dirname, "../../index.css"), "utf8");
-    const dims = css.match(/html:has\((\.page-dim:not.+)\) #top-edge \{/)![1]!;
+    const dims = css.match(/html:has\((\.page-dim:not.+)\) #top-edge \{/)?.[1] ?? "";
+    expect(dims, "index.css has no `html:has(.page-dim:not(...)) #top-edge {` rule on one line").not.toBe("");
     const ui = (id: string) => (
       <StructuredSessionStack
         activeSessionId={id}
