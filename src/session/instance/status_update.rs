@@ -693,6 +693,7 @@ impl Instance {
         let owned_hook = hook.is_some()
             && tmux::detect::has_manifest(hook_tool)
             && self.declared_detection_wins();
+        let owned_tools = owned_hook.then(|| (hook_tool.to_string(), pane_tool.to_string()));
         let hook_outranks_declared =
             owned_hook || (hook.is_some() && !tmux::detect::has_manifest(hook_tool));
         if tmux::detector_applies(&self.source_profile, hook_tool) && !hook_outranks_declared {
@@ -734,8 +735,8 @@ impl Instance {
                     self.last_error.clear();
                     self.last_error_evidence = None;
                 }
-                if owned_hook {
-                    return self.owned_mode_evidence(&session, metadata, (hook_tool, &pane_tool));
+                if let Some((agent, rules_tool)) = owned_tools {
+                    return self.owned_mode_evidence(&session, metadata, (&agent, &rules_tool));
                 }
                 return ModeEvidence::Unread;
             }
