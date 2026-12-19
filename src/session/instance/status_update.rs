@@ -1632,6 +1632,21 @@ contains = "working"
 
         inst.update_status_with_metadata_inner(None, Some(&name));
         assert_eq!(inst.status, Status::Waiting, "the hook write decides");
+
+        // A one-shot reader reads through the same plan: the hook, else the declared rules.
+        let plan =
+            tmux::DetectionPlan::for_instance(&inst, &inst.source_profile, "claude", "claude")
+                .unwrap();
+        let hook = tmux::detect::HookObservation {
+            status: Status::Waiting,
+            age: None,
+        };
+        let read = |hook| {
+            plan.detect("working", &tmux::Observation::new("", hook, true))
+                .status
+        };
+        assert_eq!(read(Some(hook)), Some(Status::Waiting));
+        assert_eq!(read(None), Some(Status::Running));
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 

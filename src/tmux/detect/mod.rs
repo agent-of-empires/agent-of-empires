@@ -115,6 +115,10 @@ impl<'a> Observation<'a> {
             live_owned,
         }
     }
+
+    pub fn hook(&self) -> Option<HookObservation> {
+        self.hook
+    }
 }
 
 /// The detector and adapter-defined identity of non-screen evidence, which a cached

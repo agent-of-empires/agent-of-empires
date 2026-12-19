@@ -186,13 +186,18 @@ impl<'a> DetectionPlan<'a> {
             },
             |detector| {
                 let detection = detector.detect(clean, observation);
-                if self.owned {
-                    return Detection {
-                        mode: self.mode_detector.mode_label(clean),
-                        ..detection
-                    };
+                if !self.owned {
+                    return detection;
                 }
-                detection
+                // A declaration carries no hook rule, so the hook decides here as it does
+                // for the poller, and the pane rules are the fallback.
+                Detection {
+                    status: observation
+                        .hook()
+                        .map_or(detection.status, |hook| Some(hook.status)),
+                    mode: self.mode_detector.mode_label(clean),
+                    ..detection
+                }
             },
         )
     }
