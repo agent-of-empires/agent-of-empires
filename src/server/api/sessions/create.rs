@@ -613,10 +613,17 @@ pub(crate) enum ToolIdentity {
     Bundled,
 }
 
-/// The install command when only a featured plugin that is not installed provides `tool`.
-fn missing_plugin_hint(registry: &crate::plugin::PluginRegistry, tool: &str) -> Option<String> {
+/// The refusal text when only a featured plugin that is not installed provides `tool`.
+pub(super) fn missing_plugin_message(
+    registry: &crate::plugin::PluginRegistry,
+    tool: &str,
+) -> Option<String> {
     let featured = crate::plugin::featured::FeaturedIndex::load().ok()?;
-    crate::plugin::agent_integration::agent_availability(registry, &featured, tool).install_hint()
+    let hint = crate::plugin::agent_integration::agent_availability(registry, &featured, tool)
+        .install_hint()?;
+    Some(format!(
+        "Agent '{tool}' needs its plugin. Install it with: {hint}"
+    ))
 }
 
 /// What `tool` names for a create. A configured agent wins over the bundled one of the
@@ -1751,6 +1758,12 @@ pub(crate) async fn create_session_with(
                 error.to_string(),
             );
         }
+        Err(error) if error.is::<super::cli_create::AgentUnavailable>() => {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::AgentUnavailable,
+                error.to_string(),
+            );
+        }
         Err(error) => {
             let code = error
                 .downcast_ref::<super::cli_create::CliParentRefused>()
@@ -2023,13 +2036,10 @@ pub(crate) async fn create_session_with(
     ) else {
         // A configured custom agent of that name would have resolved above.
         let registry = crate::plugin::registry();
-        if let Some(hint) = missing_plugin_hint(&registry, &body.tool) {
+        if let Some(message) = missing_plugin_message(&registry, &body.tool) {
             return crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::AgentUnavailable,
-                format!(
-                    "Agent '{}' needs its plugin. Install it with: {hint}",
-                    body.tool
-                ),
+                message,
             );
         }
         // Create takes only a tool name, so match a held agent by tool alone.

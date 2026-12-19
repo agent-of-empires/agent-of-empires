@@ -9512,6 +9512,21 @@ async fn create_refuses_an_agent_whose_featured_plugin_is_missing() {
         .as_str()
         .unwrap()
         .contains("aoe plugin install gh:acme/zzmissing"));
+    for cli in [
+        serde_json::json!({}),
+        serde_json::json!({ "command": "zzmissing" }),
+    ] {
+        let (status, body) = post_create(
+            &state,
+            serde_json::json!({
+                "title": "missing", "path": "", "tool": "zzmissing", "scratch": true,
+                "view": "terminal", "profile": "test", "cli": cli,
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "agent_unavailable", "{body}");
+    }
     assert!(state.instances.read().await.is_empty());
 }
 

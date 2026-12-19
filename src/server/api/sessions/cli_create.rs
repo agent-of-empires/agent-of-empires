@@ -17,6 +17,11 @@ pub(crate) fn resolve_cli_session<'a>(
     Ok(*crate::cli::resolve_session(selector, &rows)?)
 }
 
+/// A tool only a featured plugin that is not installed provides, refused as HTTP create does.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct AgentUnavailable(String);
+
 /// A `--parent` HTTP's create would refuse, with HTTP's code for it.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CliParentRefused {
@@ -415,6 +420,10 @@ fn resolve_host_creation(
             configured_custom_agents.iter().copied(),
         )
     };
+    let missing_plugin = |name: &str| {
+        super::create::missing_plugin_message(&plugin_registry, name)
+            .map(|message| anyhow::Error::new(AgentUnavailable(message)))
+    };
     let plugin_owned = |name: &str| {
         if config
             .session
@@ -445,10 +454,14 @@ fn resolve_host_creation(
     if let Some(command) = options.command.as_deref() {
         body.tool = match normalize_tool(command) {
             Some(tool) => tool,
-            None => plugin_tool(command).map_err(|held| {
-                anyhow::Error::msg(held.unwrap_or_else(|| {
-                    unknown_tool(&format!("Unknown tool in command: {command}"))
-                }))
+            None => plugin_tool(command).map_err(|held| match held {
+                Some(held) => anyhow::Error::msg(held),
+                None => missing_plugin(command.split_whitespace().next().unwrap_or(command))
+                    .unwrap_or_else(|| {
+                        anyhow::Error::msg(unknown_tool(&format!(
+                            "Unknown tool in command: {command}"
+                        )))
+                    }),
             })?,
         };
         if command.trim().contains(' ')
@@ -488,6 +501,9 @@ fn resolve_host_creation(
                 Ok(tool) => tool,
                 Err(Some(held)) => bail!(held),
                 Err(None) => {
+                    if let Some(error) = missing_plugin(name) {
+                        return Err(error);
+                    }
                     anyhow::ensure!(
                         !config.session.custom_agents.contains_key(name),
                         "custom agent '{name}' has an empty command"
