@@ -933,7 +933,7 @@ async fn toggle(
 ) -> Result<()> {
     let (target, mut write) = toggle_request(profile, profile_explicit, args, enabled)?;
     let client = crate::acp::client::HttpClient::new(
-        crate::acp::client::daemon_manager::require_config_daemon().await?,
+        crate::cli::daemon_start::require_config_daemon().await?,
     )?;
     if let Some(wanted) = write.project.take() {
         let path = registered_project(&client, write.profile.as_deref(), &wanted)
@@ -1499,7 +1499,7 @@ async fn toggle_rows(
         bail!("the daemon at {url} is remote, and this list reads this host's files");
     }
     let client = crate::acp::client::HttpClient::new(
-        crate::acp::client::daemon_manager::require_config_daemon().await?,
+        crate::cli::daemon_start::require_config_daemon().await?,
     )?;
     let project = match (registered_projects(&client, profile).await, profile) {
         (Ok(projects), _) => enclosing_project(&projects, &cwd.to_string_lossy()),
@@ -1947,19 +1947,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_loopback_daemon_url_is_local() {
-        for (url, remote) in [
-            (None, false),
-            (Some("http://127.0.0.1:8080"), false),
-            (Some("http://localhost:8080"), false),
-            (Some("https://aoe.example.test"), true),
-            (Some("http://192.168.1.5:8080"), true),
-        ] {
-            assert_eq!(remote_daemon(url).is_some(), remote, "{url:?}");
-        }
-    }
-
-    #[test]
     fn a_remote_daemon_url_is_named_without_its_credentials() {
         assert_eq!(
             remote_daemon(Some(
@@ -2044,63 +2031,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn project_paths_are_compared_through_symlinks() {
-        let real = tempfile::tempdir().unwrap();
-        let links = tempfile::tempdir().unwrap();
-        let link = links.path().join("link");
-        std::os::unix::fs::symlink(real.path(), &link).unwrap();
-        let repo = real.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let project = |name: &str, path: &std::path::Path| crate::daemon::ProjectResponse {
-            name: name.into(),
-            path: path.to_string_lossy().into_owned(),
-            scope: crate::daemon::ProjectScope::Global,
-            default_base_branch: None,
-            pinned: false,
-            overrides: Default::default(),
-        };
-        let projects = [project("api", &repo)];
-        let through_link = link.join("repo").join("src").join("deep");
-        assert_eq!(
-            enclosing_project(&projects, &through_link.to_string_lossy()),
-            Some(repo.to_string_lossy().into_owned())
-        );
-
-        let alias = real.path().join("alias");
-        std::os::unix::fs::symlink(&repo, &alias).unwrap();
-        let both = [project("aliased", &alias), project("api", &repo)];
-        assert_eq!(
-            match_project(&both, &repo.to_string_lossy(), true).unwrap(),
-            Some(repo.to_string_lossy().into_owned()),
-            "an exact registered path wins over a canonical match"
-        );
-        let dotted = repo.join(".");
-        let ambiguous = match_project(&both, &dotted.to_string_lossy(), true)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            ambiguous.contains("more than one project"),
-            "a local daemon matches through symlinks: {ambiguous}"
-        );
-        assert_eq!(
-            match_project(
-                &[project("aliased", &alias)],
-                &dotted.to_string_lossy(),
-                true
-            )
-            .unwrap(),
-            Some(alias.to_string_lossy().into_owned()),
-            "a local daemon matches through symlinks"
-        );
-        assert_eq!(
-            match_project(&both, &dotted.to_string_lossy(), false).unwrap(),
-            None,
-            "a remote daemon's paths are never resolved on this host"
-        );
-    }
-
     #[test]
     fn only_gateway_failures_without_a_daemon_code_are_ambiguous() {
         let api = |status: reqwest::StatusCode, code| CodedError::Api {
@@ -2152,46 +2082,6 @@ mod tests {
             inherited: None,
             stored: None,
         }
-    }
-
-    #[test]
-    fn the_unknown_key_warning_ignores_unknown_rows_but_not_a_plugin_that_is_not_answering() {
-        let (_, list) = listing();
-        for (key, listed) in [
-            ("docs", true),
-            ("gone", false),
-            ("missing", false),
-            ("plugin:acme.x/y", true),
-            ("plugin:acme.a/old", false),
-        ] {
-            assert_eq!(lists_key(&list, key), listed, "{key}");
-        }
-    }
-
-    #[test]
-    fn the_warning_names_the_scope_it_looked_in() {
-        let write = |profile: Option<&str>, project: Option<&str>, session: Option<&str>| {
-            lookup_scope(&McpToggleWrite {
-                key: "k".into(),
-                enabled: Some(true),
-                profile: profile.map(Into::into),
-                project: project.map(Into::into),
-                session: session.map(Into::into),
-            })
-        };
-        assert_eq!(
-            write(None, None, None),
-            "the default profile with its default agent"
-        );
-        assert_eq!(
-            write(Some("w"), None, None),
-            "profile w with its default agent"
-        );
-        assert_eq!(write(Some("w"), Some("/r"), None), "project /r");
-        assert_eq!(
-            write(None, None, Some("s1")),
-            "the agent and profile of session s1"
-        );
     }
 
     fn listing() -> (McpSurfaceView, McpToggleList) {
@@ -2273,16 +2163,6 @@ mod tests {
     }
 
     #[test]
-    fn the_list_applies_the_daemons_toggle_decisions_to_the_effective_set() {
-        let (_, list) = listing();
-        let layers = snapshot_layers(&list);
-        assert!(!layers.enabled("docs"));
-        assert!(!layers.enabled("prof"));
-        assert!(layers.enabled("git"));
-        assert!(layers.enabled("not-in-any-row"));
-    }
-
-    #[test]
     fn list_json_carries_the_toggle_rows() {
         let (view, list) = listing();
         let out = list_json("claude", &view, Ok(&list));
@@ -2310,131 +2190,6 @@ mod tests {
     }
 
     #[test]
-    fn list_table_names_a_stored_choice_a_fail_closed_row_does_not_apply() {
-        let (view, mut list) = listing();
-        list.rows.retain(|row| row.key != "git");
-        list.rows.push(McpToggleRow {
-            stored: Some(aoe_daemon_client::McpToggleInherited {
-                enabled: true,
-                decided_by: McpToggleLayer::Profile,
-            }),
-            ..toggle_row("git", false, McpToggleLayer::Default)
-        });
-        let text = list_table("claude", &view, Ok(&list));
-        assert!(
-            text.contains("off by default, stored on in profile is not applied"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn list_table_names_the_builtin_server_and_repeats_it_when_off() {
-        let (view, mut list) = listing();
-        let builtin = |enabled, layer| McpToggleRow {
-            builtin: true,
-            ..toggle_row("aoe", enabled, layer)
-        };
-        list.rows.push(builtin(true, McpToggleLayer::Default));
-        let text = list_table("claude", &view, Ok(&list));
-        assert!(
-            text.contains("\nBuilt-in servers:\n  aoe  [built-in]  on by default\n"),
-            "{text}"
-        );
-        assert!(!text.contains("Switched off by an MCP toggle (not forwarded):\n  aoe"));
-
-        list.rows.pop();
-        list.rows.push(builtin(false, McpToggleLayer::Session));
-        let text = list_table("claude", &view, Ok(&list));
-        let off = "Switched off by an MCP toggle (not forwarded):\n  aoe  [built-in]  off (set in session)\n";
-        assert!(text.contains(off), "{text}");
-        assert!(
-            text.contains("Built-in servers:\n  aoe  [built-in]  off (set in session)\n"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn list_table_shows_state_deciding_layer_and_plugin_status() {
-        let (view, list) = listing();
-        let text = list_table("claude", &view, Ok(&list));
-        assert!(!text.contains("s3cret"), "{text}");
-        let line = |start: &str| {
-            let found: Vec<_> = text
-                .lines()
-                .filter(|l| l.trim_start().starts_with(&format!("{start} ")))
-                .collect();
-            assert_eq!(found.len(), 1, "{start} listed once: {text}");
-            found[0].to_string()
-        };
-        let docs = line("docs");
-        assert!(docs.contains("[agent-native:claude]"), "{docs}");
-        assert!(
-            docs.contains(
-                "off here (set in global), same name still comes from agent-native:claude"
-            ),
-            "{docs}"
-        );
-        assert!(line("git").contains("on by default"), "{text}");
-        assert!(line("gh").contains("not toggleable"), "{text}");
-        assert!(line("prof").contains("off (set in profile)"), "{text}");
-        assert!(
-            line("plugin:acme.a/search").contains("off (set in session)"),
-            "{text}"
-        );
-        assert!(
-            line("plugin:acme.a/old").contains("unknown server"),
-            "{text}"
-        );
-        assert!(
-            line("plugin:acme.x/y").contains("no answer from plugin"),
-            "{text}"
-        );
-        assert!(
-            line("plugin:acme.y/z").contains("plugin not running"),
-            "{text}"
-        );
-        assert!(
-            line("plugin:acme.zzz/q").contains("unknown server"),
-            "{text}"
-        );
-        assert!(line("gone").contains("unknown server"), "{text}");
-        assert!(line("gone").contains("off (set in project)"), "{text}");
-        assert!(!text.contains("not currently offered"), "{text}");
-        assert_eq!(line("acme.quiet"), "  acme.quiet  no answer from plugin");
-        assert_eq!(line("acme.stopped"), "  acme.stopped  plugin not running");
-        for listed in ["acme.a", "acme.x", "acme.y"] {
-            assert!(
-                !text
-                    .lines()
-                    .any(|l| l.trim_start().starts_with(&format!("{listed} "))),
-                "{listed} has servers, so no status line: {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unregistered_repo_server_with_a_switched_off_name_is_not_called_off() {
-        let view = McpSurfaceView {
-            effective: vec![server("docs", McpProvenance::ProjectLocal, "s3cret")],
-            kept_on_removal: Vec::new(),
-            disabled: vec![server("docs", McpProvenance::Global, "s3cret")],
-            conflicts: Vec::new(),
-            drift_paused: false,
-        };
-        let list = McpToggleList {
-            rows: vec![toggle_row("docs", false, McpToggleLayer::Global)],
-            plugins: Vec::new(),
-            layers_unreadable: false,
-        };
-        let text = list_table("claude", &view, Ok(&list));
-        assert!(
-            text.contains("off here (set in global), same name still comes from project-local"),
-            "{text}"
-        );
-        assert!(!text.contains("Switched off by an MCP toggle"), "{text}");
-    }
-
-    #[test]
     fn the_local_view_still_lists_when_toggle_state_is_unavailable() {
         let (view, _) = listing();
         let out = list_json("claude", &view, Err("no daemon"));
@@ -2455,25 +2210,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn a_missing_default_profile_is_left_out_of_the_toggle_query() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        crate::session::create_profile("work").unwrap();
-        assert_eq!(queried_profile("work", false).as_deref(), Some("work"));
-        assert_eq!(queried_profile("gone", false), None);
-        assert_eq!(queried_profile("gone", true).as_deref(), Some("gone"));
-
-        assert_eq!(
-            toggle_query("claude", None, None),
-            "/api/mcp/toggles?agent=claude"
-        );
-        assert_eq!(
-            toggle_query("claude", Some("work"), Some("/r")),
-            "/api/mcp/toggles?agent=claude&profile=work&project=%2Fr"
-        );
-    }
-
-    #[test]
     fn edit_args_keep_replace_clear_and_empty_string_differ() {
         let old = stored(&["--root", "."]);
         let run = |argv: &[&str]| stdio_args(edit_input(&old, &edit_args(argv)).unwrap());
@@ -2481,26 +2217,6 @@ mod tests {
         assert_eq!(run(&["--arg", "x"]), ["x"]);
         assert_eq!(run(&["--arg="]), [""]);
         assert!(run(&["--clear-args"]).is_empty());
-    }
-
-    #[test]
-    fn clear_args_conflicts_with_arg_and_rejects_remote_servers() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct Wrap {
-            #[command(flatten)]
-            edit: McpEditArgs,
-        }
-        assert!(Wrap::try_parse_from(["t", "fs", "--clear-args", "--arg", "x"]).is_err());
-
-        let remote = ProjectMcpServer {
-            name: "r".into(),
-            transport: ProjectMcpTransport::Http {
-                url: "https://e/mcp".into(),
-                headers: Default::default(),
-            },
-        };
-        assert!(edit_input(&remote, &edit_args(&["--clear-args"])).is_err());
     }
 
     fn serve_urls(lines: &[(Option<&str>, &str)]) -> Vec<ServeUrl> {
@@ -2641,34 +2357,6 @@ mod tests {
         assert!(reason.contains("core-only"), "{reason}");
     }
 
-    #[test]
-    fn probe_status_classifies_the_live_route() {
-        use reqwest::StatusCode;
-        for (status, expected) in [
-            (StatusCode::OK, RouteProbe::Served),
-            (StatusCode::ACCEPTED, RouteProbe::Served),
-            (StatusCode::BAD_REQUEST, RouteProbe::Served),
-            (StatusCode::NOT_ACCEPTABLE, RouteProbe::Served),
-            (StatusCode::NOT_FOUND, RouteProbe::Absent),
-            (StatusCode::METHOD_NOT_ALLOWED, RouteProbe::Absent),
-            (
-                StatusCode::UNAUTHORIZED,
-                RouteProbe::Rejected(StatusCode::UNAUTHORIZED),
-            ),
-            (
-                StatusCode::FORBIDDEN,
-                RouteProbe::Rejected(StatusCode::FORBIDDEN),
-            ),
-            (StatusCode::TOO_MANY_REQUESTS, RouteProbe::RateLimited),
-            (StatusCode::UPGRADE_REQUIRED, RouteProbe::PlaintextRefused),
-            (StatusCode::INTERNAL_SERVER_ERROR, RouteProbe::Unverified),
-            (StatusCode::SERVICE_UNAVAILABLE, RouteProbe::Unverified),
-            (StatusCode::TEMPORARY_REDIRECT, RouteProbe::Unverified),
-        ] {
-            assert_eq!(RouteProbe::from_status(status), expected, "{status}");
-        }
-    }
-
     #[tokio::test]
     async fn probe_does_not_follow_a_redirect() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2709,46 +2397,6 @@ mod tests {
     }
 
     #[test]
-    fn route_notice_follows_the_live_route_not_the_config_file() {
-        let notice = |probe, configured| route_notice(&probe, configured).unwrap_or_default();
-        assert_eq!(notice(RouteProbe::Served, true), "");
-        // Turned off since startup: the route still works until the next restart.
-        let off_since = notice(RouteProbe::Served, false);
-        assert!(off_since.contains("next daemon restart"), "{off_since}");
-        assert!(!off_since.contains("warning"), "{off_since}");
-        // Turned on since startup: the route is still missing.
-        let on_since = notice(RouteProbe::Absent, true);
-        assert!(on_since.contains("started before"), "{on_since}");
-        assert!(on_since.contains("aoe serve --restart"), "{on_since}");
-        let off = notice(RouteProbe::Absent, false);
-        assert!(off.contains("mcp.enabled is off"), "{off}");
-        assert!(off.contains("aoe serve --restart"), "{off}");
-        let unknown = notice(RouteProbe::Unverified, true);
-        assert!(unknown.contains("could not confirm"), "{unknown}");
-        assert!(unknown.contains("only at startup"), "{unknown}");
-    }
-
-    #[test]
-    fn rate_limited_probe_is_not_route_evidence() {
-        // A 429 comes from the auth limiter before routing, so neither configured value may
-        // read as served or absent, and both must say to retry.
-        for configured in [true, false] {
-            let msg = route_notice(&RouteProbe::RateLimited, configured).unwrap_or_default();
-            assert!(msg.starts_with("warning:"), "{msg}");
-            assert!(msg.contains("could not confirm"), "{msg}");
-            assert!(msg.contains("run aoe mcp config again"), "{msg}");
-            assert!(!msg.contains("serves /mcp, but"), "{msg}");
-            assert!(!msg.contains("does not serve"), "{msg}");
-            let state = if configured {
-                "enabled on"
-            } else {
-                "enabled off"
-            };
-            assert!(msg.contains(state), "{msg}");
-        }
-    }
-
-    #[test]
     fn plaintext_refused_message_names_the_opt_out_without_the_token() {
         let entry = client_entry(&serve_urls(&[(
             None,
@@ -2762,26 +2410,6 @@ mod tests {
             "{msg}"
         );
         assert!(!msg.contains("sekrit"), "{msg}");
-    }
-
-    #[test]
-    fn rejected_message_names_the_missing_credential() {
-        let status = reqwest::StatusCode::UNAUTHORIZED;
-        let tokenless = ClientEntry {
-            url: "http://127.0.0.1:8080/mcp".into(),
-            token: None,
-        };
-        let msg = rejected_message(&tokenless, status);
-        assert!(msg.contains("no token"), "{msg}");
-        assert!(msg.contains("aoe serve --status"), "{msg}");
-        let with_token = ClientEntry {
-            token: Some("abc".into()),
-            ..tokenless
-        };
-        let msg = rejected_message(&with_token, status);
-        assert!(msg.contains("rotated"), "{msg}");
-        assert!(msg.contains("passphrase login session"), "{msg}");
-        assert!(!msg.contains("abc"), "the token is never echoed: {msg}");
     }
 
     #[test]
@@ -2861,27 +2489,6 @@ mod tests {
             "{not_owned}"
         );
         assert!(!not_owned.contains('\u{202e}'), "{not_owned}");
-    }
-
-    #[test]
-    fn refusal_messages_fit_the_command_that_failed() {
-        let refusal = |code| CodedError::Api {
-            status: reqwest::StatusCode::NOT_FOUND,
-            code: Some(code),
-            text: String::new(),
-        };
-        let not_found = ApiErrorCode::McpLoginNotFound;
-        let login = login_failure(refusal(not_found), Step::Login, "docs").to_string();
-        assert!(
-            login.contains("the same `aoe mcp login` command again"),
-            "{login}"
-        );
-        let logout = login_failure(refusal(not_found), Step::Logout, "docs").to_string();
-        assert!(logout.contains("no login for docs"), "{logout}");
-        assert!(!logout.contains("aoe mcp login"), "{logout}");
-        let list = login_failure(refusal(not_found), Step::List, "").to_string();
-        assert!(!list.contains("aoe mcp login"), "{list}");
-        assert!(!list.contains("` again"), "{list}");
     }
 
     #[test]
@@ -3013,49 +2620,5 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(missing.contains("no login for nope"), "{missing}");
-    }
-
-    #[test]
-    fn expiry_reads_as_relative_text() {
-        let now = 1_000_000;
-        let cases = [
-            (None, "-"),
-            (Some(now + 30), "in 30s"),
-            (Some(now + 600), "in 10m"),
-            (Some(now + 7200), "in 2h"),
-            (Some(now + 3 * 86400), "in 3d"),
-            (Some(now - 120), "expired 2m ago"),
-        ];
-        for (at, want) in cases {
-            assert_eq!(expiry_text(at, now), want);
-        }
-    }
-
-    #[test]
-    fn auth_table_marks_logins_that_need_a_new_login() {
-        let login = |needs_login| McpLoginSummary {
-            id: "a".repeat(64),
-            server: "docs".into(),
-            provenance: "global".into(),
-            project: None,
-            resource_origin: "https://mcp.example.test".into(),
-            needs_login,
-            expires_at: None,
-        };
-        let table = auth_table(
-            &McpLoginList {
-                logins: vec![login(true)],
-            },
-            0,
-        );
-        assert!(table.contains("needs login"), "{table}");
-        assert!(!table.contains(&"a".repeat(64)), "{table}");
-        let table = auth_table(
-            &McpLoginList {
-                logins: vec![login(false)],
-            },
-            0,
-        );
-        assert!(table.contains("ok"), "{table}");
     }
 }

@@ -21,7 +21,7 @@ interface Props {
   takeControlRef: RefObject<HTMLButtonElement | null>;
 }
 
-/** Docked under a view-only terminal, above where you type. It never shows while this tab holds control. */
+/** Shows control hints and unsent input beneath the terminal. */
 export function LiveControlStrip({
   mode,
   hold,

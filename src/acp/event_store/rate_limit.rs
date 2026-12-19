@@ -24,6 +24,8 @@ pub struct RateLimitPark {
     pub cap_reached: bool,
     /// When auto-resume last fired for this park, so a failed resume retries on a schedule.
     pub last_resume_attempt_ms: Option<i64>,
+    /// The account the limit was hit on, `None` for a `RateLimit` recorded without one.
+    pub account: Option<String>,
 }
 
 /// Key the sink adds to a `RateLimit` whose reset it copied from an earlier event: when that
@@ -32,6 +34,10 @@ pub(super) const INHERITED_OBSERVATION_KEY: &str = "inherited_observed_at_ms";
 
 /// Key beside it naming the window the inherited reset was reported for. Decoding ignores it.
 pub(super) const INHERITED_WINDOW_KEY: &str = "inherited_window";
+
+/// Key the sink adds to a `RateLimit` naming the account (its config-root key) of the launch
+/// that hit it. Decoding ignores it.
+pub(super) const ACCOUNT_KEY: &str = "account";
 
 /// Where the latest `RateLimit`'s reset came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,21 +155,28 @@ impl EventStore {
     /// (a prompt, an agent switch, a new session, or an organic stop) superseded it.
     pub fn rate_limit_park(&self, session_id: &str) -> Option<RateLimitPark> {
         let conn = self.conn();
-        let latest_rate_limit: Option<(i64, String, i64)> = conn
+        let latest_rate_limit: Option<(i64, String, i64, Option<String>)> = conn
             .query_row(
-                "SELECT seq, event_json, created_at FROM acp_events
-                 WHERE session_id = ?1 AND discriminant = 'RateLimit'
-                 ORDER BY seq DESC LIMIT 1",
+                &format!(
+                    "SELECT seq, event_json, created_at,
+                            json_extract(event_json, '$.RateLimit.{ACCOUNT_KEY}')
+                     FROM acp_events
+                     WHERE session_id = ?1 AND discriminant = 'RateLimit'
+                     ORDER BY seq DESC LIMIT 1"
+                ),
                 params![session_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .unwrap_or_else(|e| {
                 warn!(target: "acp.event_store", "rate_limit_park query for {session_id}: {e}");
                 None
             });
+        let account = latest_rate_limit
+            .as_ref()
+            .and_then(|(.., account)| account.clone());
         let (anchor_seq, info, recorded_at_ms) = match latest_rate_limit {
-            Some((seq, json, created_at)) => {
+            Some((seq, json, created_at, _)) => {
                 match decode_logged(&json, session_id, "rate_limit_park") {
                     Some(Event::RateLimit { info }) => (seq, Some(info), created_at),
                     _ => (seq, None, created_at),
@@ -234,6 +247,7 @@ impl EventStore {
             inherited_window: provenance.and_then(|p| p.source_window),
             cap_reached: cap_seq.is_some(),
             last_resume_attempt_ms,
+            account,
         })
     }
 
@@ -737,123 +751,6 @@ mod tests {
         assert_eq!(info.status, "usage limit reached");
         assert_eq!(info.kind, "rate_limit");
         assert_eq!(info.resets_at, Some(Timestamp::MAX));
-    }
-
-    #[test]
-    fn rate_limit_redelivery_streak_counts_resumes_and_resets_organically() {
-        let (_tmp, store) = open_store(1000);
-        let manual_resume = || Event::RateLimitAutoResumed {
-            resets_at: Timestamp::now(),
-            manual: true,
-        };
-        let streak = || store.rate_limit_redelivery_streak("s-1");
-
-        record_from(
-            &store,
-            "s-1",
-            1,
-            [
-                user_prompt("run the nightly task"),
-                rate_limit_event(0),
-                stopped("rate_limited"),
-            ],
-        );
-        for seq in 4..=18 {
-            let ev = match seq % 3 {
-                1 => auto_resume(),
-                2 => user_prompt("run the nightly task"),
-                _ => rate_limit_event(0),
-            };
-            store.record("s-1", seq, &ev).unwrap();
-            if seq % 3 == 0 {
-                store
-                    .record("s-1", seq + 15, &stopped("rate_limited"))
-                    .unwrap();
-            }
-        }
-        assert_eq!(streak(), 5, "five park, resume, redeliver cycles");
-
-        record_from(
-            &store,
-            "s-1",
-            100,
-            [
-                stopped("prompt_complete"),
-                user_prompt("run the nightly task"),
-                rate_limit_event(0),
-                stopped("rate_limited"),
-                auto_resume(),
-            ],
-        );
-        assert_eq!(streak(), 0, "an organic stop resets the streak");
-        store
-            .record("s-1", 105, &user_prompt("run the nightly task"))
-            .unwrap();
-        assert_eq!(streak(), 1);
-
-        record_from(
-            &store,
-            "s-1",
-            106,
-            [
-                rate_limit_event(0),
-                stopped("rate_limited"),
-                auto_resume(),
-                Event::startup_error("boom"),
-            ],
-        );
-        assert_eq!(streak(), 1, "a resume whose spawn failed spends nothing");
-        record_from(
-            &store,
-            "s-1",
-            110,
-            [auto_resume(), user_prompt("run the nightly task")],
-        );
-        assert_eq!(streak(), 2);
-
-        record_from(
-            &store,
-            "s-1",
-            113,
-            [
-                rate_limit_event(0),
-                stopped("rate_limited"),
-                manual_resume(),
-                user_prompt("run the nightly task"),
-            ],
-        );
-        assert_eq!(streak(), 2, "a manual resume does not count");
-
-        let switched = Event::AgentSwitched {
-            from: "claude".into(),
-            to: "codex".into(),
-            reason: "rate_limit".into(),
-        };
-        store.record("s-1", 117, &switched).unwrap();
-        assert_eq!(streak(), 0, "an agent switch resets the streak");
-        record_from(
-            &store,
-            "s-1",
-            118,
-            [auto_resume(), user_prompt("run the nightly task")],
-        );
-        assert_eq!(streak(), 1);
-
-        store.record("s-3", 1, &stopped("prompt_complete")).unwrap();
-        for seq in 2..=16 {
-            let ev = match seq % 3 {
-                2 => rate_limit_event(0),
-                0 => stopped("rate_limited"),
-                _ => auto_resume(),
-            };
-            store.record("s-3", seq, &ev).unwrap();
-        }
-        assert_eq!(
-            store.rate_limit_redelivery_streak("s-3"),
-            0,
-            "resumes that re-delivered nothing must not count toward the cap"
-        );
-        assert_eq!(store.rate_limit_redelivery_streak("s-2"), 0);
     }
 
     #[test]

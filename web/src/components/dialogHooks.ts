@@ -33,6 +33,28 @@ export function useBusyAction(action: () => Promise<void>) {
   return [busy, run] as const;
 }
 
+/** How long an offer that opens by itself ignores answers. */
+export const ANSWER_DELAY_MS = 600;
+/** Longer than the gap between the repeats of a held key. */
+const REPEAT_GAP_MS = 150;
+
+/**
+ * Whether a dialog that opened by itself may take an answer yet. A second Enter or tap meant for the form
+ * before it, or a key still held down, decides nothing.
+ */
+export function useAnswerDelay(): () => boolean {
+  const readyAt = useRef(Infinity);
+  useLayoutEffect(() => {
+    readyAt.current = performance.now() + ANSWER_DELAY_MS;
+  }, []);
+  return useCallback(() => {
+    const now = performance.now();
+    if (now >= readyAt.current) return true;
+    readyAt.current = Math.max(readyAt.current, now + REPEAT_GAP_MS);
+    return false;
+  }, []);
+}
+
 const OWNS_ENTER = ["INPUT", "TEXTAREA", "BUTTON", "SELECT"];
 
 /** Escape cancels; Enter confirms unless a focused control already handles Enter. */

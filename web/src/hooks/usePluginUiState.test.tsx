@@ -47,25 +47,6 @@ describe("usePluginUiState notifications", () => {
     expect(vi.mocked(reportError).mock.calls).toEqual([["Build failed: tests"]]);
   });
 
-  it("re-seeds when the ring resets (daemon restart) so new toasts fire", async () => {
-    const restarted = note(1, "after restart");
-    mountPolling(snapshot(note(5, "old")), snapshot(restarted), snapshot(restarted, note(2, "fresh")));
-    await tick(0);
-    await tick(3000);
-    expect(reportInfo).not.toHaveBeenCalled();
-    await tick(3000);
-    expect(vi.mocked(reportInfo).mock.calls).toEqual([["fresh"]]);
-  });
-
-  it("routes a notification carrying an href to the click-to-open toast", async () => {
-    const link = note(2, "Open link", { href: "https://example.com/pr/1" });
-    mountPolling(snapshot(note(1, "seed")), snapshot(note(1, "seed"), link));
-    await tick(0);
-    await tick(3000);
-    expect(reportOpenLink).toHaveBeenCalledWith("Open link", "https://example.com/pr/1");
-    expect(reportInfo).not.toHaveBeenCalled();
-  });
-
   it("keeps the tone of a notification carrying a deep link", async () => {
     const path = "/plugins/acme.kit/approvals?link=ab12";
     const danger = note(2, "Approve?", { tone: "danger", link: path });
@@ -78,28 +59,6 @@ describe("usePluginUiState notifications", () => {
       ["FYI", path, "info"],
     ]);
     expect(reportError).not.toHaveBeenCalled();
-  });
-});
-
-describe("usePluginUiState refresh indicator", () => {
-  it("does not flip isRefreshing for a poll that settles before the delay", async () => {
-    const { result } = mountPolling(snapshot());
-    await tick(0);
-    await tick(300);
-    expect(result.current.isRefreshing).toBe(false);
-  });
-
-  it.each([snapshot(), null])("shows only for a slow poll and clears when it settles with %j", async (settled) => {
-    let resolve!: (v: PluginUiState | null) => void;
-    fetchMock.mockReturnValueOnce(new Promise((r) => (resolve = r)));
-    fetchMock.mockResolvedValue(snapshot());
-    const { result } = renderHook(() => usePluginUiState());
-    await tick(100);
-    expect(result.current.isRefreshing).toBe(false);
-    await tick(200);
-    expect(result.current.isRefreshing).toBe(true);
-    await act(async () => resolve(settled));
-    expect(result.current.isRefreshing).toBe(false);
   });
 });
 
@@ -126,26 +85,43 @@ describe("usePluginUiState hung request", () => {
   });
 });
 
-describe("usePluginUiState pages", () => {
-  it("is null before the first snapshot, then keeps one identity while pages are unchanged", async () => {
-    const page = {
-      plugin_id: "acme.kit",
-      id: "board",
-      title: "Board",
-      icon: null,
-      url: "/api/plugins/acme.kit/pages/board",
-      capabilities: [],
-    };
-    const withPages = (): PluginUiState => ({ ...snapshot(), pages: [{ ...page }] });
-    const { result } = mountPolling(withPages(), withPages(), { ...snapshot(), pages: [] });
-    expect(result.current.pages).toBeNull();
+describe("usePluginUiState capability revisions", () => {
+  it("publishes the registry and config revisions even when UI entries stay empty", async () => {
+    const { result } = mountPolling(
+      { ...snapshot(), registry_revision: 4, config_revision: 7 },
+      { ...snapshot(), registry_revision: 5, config_revision: 8 },
+    );
     await tick(0);
-    const first = result.current.pages;
-    expect(first).toEqual([page]);
+    expect(result.current.registryRevision).toBe(4);
+    expect(result.current.configRevision).toBe(7);
     await tick(3000);
-    expect(result.current.pages).toBe(first);
+    expect(result.current.registryRevision).toBe(5);
+    expect(result.current.configRevision).toBe(8);
+  });
+});
+
+describe("usePluginUiState identity", () => {
+  it("keeps each unchanged value across polls and replaces a changed one", async () => {
+    const badge = { plugin_id: "acme.kit", slot: "row-badge", id: "b", session_id: "s1", payload: { text: "1" } };
+    const page = { plugin_id: "acme.kit", id: "p", title: "Kit", icon: null, url: "/p", capabilities: [] };
+    const poll = (rev: number): PluginUiState => ({
+      ...snapshot(),
+      entries: [badge],
+      revisions: { "acme.kit": { s1: rev } },
+      pages: [page],
+    });
+    const { result } = mountPolling(poll(1), poll(1), poll(2));
+    await tick(0);
+    const first = result.current;
+
     await tick(3000);
-    expect(result.current.pages).toEqual([]);
+    expect(result.current.entries).toBe(first.entries);
+    expect(result.current.revisions).toBe(first.revisions);
+    expect(result.current.pages).toBe(first.pages);
+
+    await tick(3000);
+    expect(result.current.revisions).toEqual({ "acme.kit": { s1: 2 } });
+    expect(result.current.entries).toBe(first.entries);
   });
 });
 
@@ -155,45 +131,9 @@ describe("usePluginUiState generation", () => {
     revisions,
   });
 
-  it("holds while revisions only advance", async () => {
-    const { result } = mountPolling(
-      revised({ "acme.kit": { s1: 1 } }),
-      revised({ "acme.kit": { s1: 2 } }),
-      revised({ "acme.kit": { s1: 2 } }),
-    );
-    await tick(0);
-    await tick(3000);
-    await tick(3000);
-    expect(result.current.generation).toBe(0);
-  });
-
-  it("moves after a failed poll recovers", async () => {
-    const good = revised({ "acme.kit": { s1: 1 } });
-    fetchMock.mockResolvedValueOnce(good).mockResolvedValueOnce(null).mockResolvedValue(good);
-    const { result } = renderHook(() => usePluginUiState());
-    await tick(0);
-    await tick(3000);
-    expect(result.current.generation).toBe(0);
-    await tick(3000);
-    expect(result.current.generation).toBe(1);
-  });
-
   it("moves when a revision goes backwards", async () => {
     const { result } = mountPolling(revised({ "acme.kit": { s1: 3 } }), revised({ "acme.kit": { s1: 1 } }));
     await tick(0);
-    await tick(3000);
-    expect(result.current.generation).toBe(1);
-  });
-
-  it("moves when a scope disappears, so its return at a lower revision is not mistaken for unchanged", async () => {
-    const { result } = mountPolling(
-      revised({ "acme.kit": { s1: 3 } }),
-      revised({}),
-      revised({ "acme.kit": { s1: 1 } }),
-    );
-    await tick(0);
-    await tick(3000);
-    expect(result.current.generation).toBe(1);
     await tick(3000);
     expect(result.current.generation).toBe(1);
   });

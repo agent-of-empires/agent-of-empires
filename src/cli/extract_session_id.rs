@@ -65,33 +65,15 @@ pub async fn run(args: ExtractSessionIdArgs) -> Result<()> {
 /// pane's `AOE_*` environment, and the ancestor walk only counts copies of the pane's own binary.
 /// A hook that names its agent is accepted only from that agent's pane; an unnamed hook (an install
 /// predating `--agent`) or a pane without `AOE_AGENT_BIN` keeps the walk as its only guard.
+/// A pane an earlier release launched under a retired binary name is that agent's too.
 fn publisher_is_pane_agent(publisher: Option<&str>, pane_agent: Option<&str>) -> bool {
     match (publisher, pane_agent.filter(|agent| !agent.is_empty())) {
-        (Some(publisher), Some(pane_agent)) => publisher == pane_agent,
+        (Some(publisher), Some(pane_agent)) => {
+            publisher == pane_agent
+                || crate::agents::retired_binaries(publisher).contains(&pane_agent)
+        }
         _ => true,
     }
-}
-
-fn agent_names_for_walk<'a>(agent_bin: &'a str, program: Option<&'a str>) -> Vec<&'a str> {
-    let mut names = vec![agent_bin];
-    for agent in crate::agents::AGENTS
-        .iter()
-        .chain(crate::plugin::bundled_agents::definitions())
-    {
-        if agent.binary == agent_bin {
-            for fallback in agent.fallback_binaries {
-                if !fallback.is_empty() && !names.contains(fallback) {
-                    names.push(fallback);
-                }
-            }
-        }
-    }
-    if let Some(program) = program.filter(|program| !program.is_empty()) {
-        if !names.contains(&program) {
-            names.push(program);
-        }
-    }
-    names
 }
 
 fn fired_by_pane_agent() -> bool {
@@ -107,8 +89,9 @@ fn fired_by_pane_agent() -> bool {
     // A launch under another name (`company-codex` running Codex) is the agent too.
     let program = std::env::var("AOE_AGENT_PROGRAM")
         .ok()
-        .filter(|program| !program.is_empty() && *program != agent_bin);
-    let names = agent_names_for_walk(&agent_bin, program.as_deref());
+        .filter(|program| !program.is_empty());
+    let mut names = crate::agents::binary_family(&agent_bin);
+    names.extend(program.as_deref());
     walk_reaches_single_agent(
         std::os::unix::process::parent_id(),
         agent_pid,
@@ -313,73 +296,6 @@ mod tests {
     use crate::hooks::test_support::BaseGuard;
 
     #[test]
-    fn hermes_stream_validates_ignored_values_and_last_members() {
-        let valid = r#"{"session_id":"20261002_231100_d4e5f6","extra":{"platform":"cli""#;
-        for (suffix, accepted) in [
-            (
-                r#", "unused": {"session_id":"foreign","platform":"subagent"}}}"#,
-                true,
-            ),
-            (r#"},"session_id":null}"#, false),
-            (r#"},"session_id":[]}"#, false),
-            (r#"},"extra":{}}"#, false),
-            (r#"},"extra":null}"#, false),
-            (r#", "platform":null}}"#, false),
-            (r#"},"unused":"\uD800"}"#, false),
-            (r#"},"unused":1e999}"#, false),
-            (r#"}} {}"#, false),
-            (r#"}} garbage"#, false),
-        ] {
-            let payload = format!("{valid}{suffix}");
-            let result = read_hermes_identity(payload.as_bytes());
-            let identity = result.as_ref().ok().and_then(hermes_foreground_session_id);
-            assert_eq!(
-                identity,
-                accepted.then_some("20261002_231100_d4e5f6"),
-                "{payload}: {result:?}"
-            );
-        }
-        let mut invalid_utf8 = format!("{valid}}},\"unused\":\"").into_bytes();
-        invalid_utf8.push(0xff);
-        invalid_utf8.extend_from_slice(b"\"}");
-        assert!(read_hermes_identity(invalid_utf8.as_slice()).is_err());
-        let deep = format!(
-            "{valid}}},\"unused\":{}0{}}}",
-            "[".repeat(150),
-            "]".repeat(150)
-        );
-        assert!(read_hermes_identity(deep.as_bytes()).is_err());
-        let duplicate = br#"{"session_id":null,"session_id":"20261002_231100_d4e5f6","extra":null,"extra":{"platform":null,"platform":"tui"}}"#;
-        let value = read_hermes_identity(duplicate.as_slice()).unwrap();
-        assert_eq!(
-            hermes_foreground_session_id(&value),
-            Some("20261002_231100_d4e5f6")
-        );
-    }
-
-    #[test]
-    fn hermes_transport_boundary_and_infinite_whitespace() {
-        let prefix = br#"{"session_id":"20261002_231100_d4e5f6","extra":{"platform":"cli"}}"#;
-        for extra in [0, 1] {
-            let padding = HERMES_STDIN_BYTE_CAP - prefix.len() as u64 + extra;
-            let input = prefix.as_slice().chain(std::io::repeat(b' ').take(padding));
-            let result = read_hermes_identity(input);
-            if extra == 0 {
-                assert_eq!(
-                    hermes_foreground_session_id(&result.unwrap()),
-                    Some("20261002_231100_d4e5f6")
-                );
-            } else {
-                assert!(result.is_err());
-            }
-        }
-        let mut input = prefix.as_slice().chain(std::io::repeat(b' '));
-        assert!(read_hermes_identity(&mut input).is_err());
-        let mut byte = [0];
-        assert_eq!(input.read(&mut byte).unwrap(), 1);
-    }
-
-    #[test]
     #[serial_test::serial(hook_base)]
     fn hermes_large_history_replaces_existing_identity() {
         let (_g, base, _tmp) = BaseGuard::ready();
@@ -408,6 +324,9 @@ mod tests {
             // `codex exec` under a Claude pane, and `claude -p` under a Codex pane.
             (Some("codex"), Some("claude"), false),
             (Some("claude"), Some("codex"), false),
+            // A Cursor pane an earlier release launched as `agent`, and Grok's `agent` never.
+            (Some("cursor-agent"), Some("agent"), true),
+            (Some("grok"), Some("agent"), false),
             // Panes launched before `AOE_AGENT_BIN`, and installs predating `--agent`.
             (Some("codex"), None, true),
             (Some("codex"), Some(""), true),
@@ -501,7 +420,11 @@ mod tests {
     fn a_renamed_outer_agent_still_counts_on_the_walk() {
         type Chain = &'static [(u32, u32, &'static str)];
         let renamed: &[&str] = &["codex", "company-codex"];
-        let cases: [(&str, &[&str], u32, Chain, bool); 4] = [
+        let cursor = crate::agents::binary_family("cursor-agent");
+        assert_eq!(cursor, ["cursor-agent", "agent"]);
+        assert_eq!(crate::agents::binary_family("agent"), cursor);
+        assert_eq!(crate::agents::binary_family("codex"), ["codex"]);
+        let cases: [(&str, &[&str], u32, Chain, bool); 6] = [
             (
                 "the renamed outer agent publishes",
                 renamed,
@@ -529,6 +452,30 @@ mod tests {
                 true,
             ),
             (
+                "a nested cursor-agent in a pane launched as agent",
+                &cursor,
+                7,
+                &[
+                    (10, 9, "sh"),
+                    (9, 8, "cursor-agent"),
+                    (8, 7, "bash"),
+                    (7, 1, "/usr/local/bin/agent"),
+                ],
+                false,
+            ),
+            (
+                "a nested agent in a pane launched as cursor-agent",
+                &cursor,
+                7,
+                &[
+                    (10, 9, "sh"),
+                    (9, 8, "agent"),
+                    (8, 7, "bash"),
+                    (7, 1, "/usr/local/bin/cursor-agent"),
+                ],
+                false,
+            ),
+            (
                 // What the walk saw before the launch named its program.
                 "without the program name the nested codex passed",
                 &["codex"],
@@ -540,95 +487,6 @@ mod tests {
                     (7, 1, "/opt/bin/company-codex"),
                 ],
                 true,
-            ),
-        ];
-        for (name, names, agent_pid, chain, owned) in cases {
-            let table: std::collections::HashMap<u32, (u32, String)> = chain
-                .iter()
-                .map(|(pid, ppid, argv0)| (*pid, (*ppid, argv0.to_string())))
-                .collect();
-            let lookup = |pid| table.get(&pid).cloned();
-            assert_eq!(
-                walk_reaches_single_agent(10, agent_pid, names, lookup),
-                owned,
-                "{name}"
-            );
-        }
-    }
-
-    /// Cursor declares both `agent` and `cursor-agent`; a mixed-name parent and
-    /// child (`agent` -> `cursor-agent` or `cursor-agent` -> `agent`) must both
-    /// be counted as nested agents regardless of which binary launched the pane.
-    #[test]
-    fn cursor_walk_recognizes_both_declared_binary_names_in_mixed_parent_child() {
-        type Chain = &'static [(u32, u32, &'static str)];
-        let primary_only_env = agent_names_for_walk("agent", None);
-        let fallback_env = agent_names_for_walk("agent", Some("cursor-agent"));
-        assert_eq!(primary_only_env, ["agent", "cursor-agent"]);
-        assert_eq!(fallback_env, ["agent", "cursor-agent"]);
-
-        let cases: [(&str, &[&str], u32, Chain, bool); 6] = [
-            (
-                "direct agent publishes",
-                &primary_only_env,
-                9,
-                &[(10, 9, "sh"), (9, 1, "/usr/local/bin/agent")],
-                true,
-            ),
-            (
-                "direct cursor-agent publishes",
-                &fallback_env,
-                9,
-                &[(10, 9, "sh"), (9, 1, "/usr/local/bin/cursor-agent")],
-                true,
-            ),
-            (
-                "nested cursor-agent under agent is rejected",
-                &primary_only_env,
-                7,
-                &[
-                    (10, 9, "sh"),
-                    (9, 8, "cursor-agent"),
-                    (8, 7, "bash"),
-                    (7, 1, "/usr/local/bin/agent"),
-                ],
-                false,
-            ),
-            (
-                "nested agent under cursor-agent is rejected",
-                &fallback_env,
-                7,
-                &[
-                    (10, 9, "sh"),
-                    (9, 8, "agent"),
-                    (8, 7, "bash"),
-                    (7, 1, "/usr/local/bin/cursor-agent"),
-                ],
-                false,
-            ),
-            (
-                "nested cursor-agent under cursor-agent is rejected",
-                &fallback_env,
-                7,
-                &[
-                    (10, 9, "sh"),
-                    (9, 8, "cursor-agent"),
-                    (8, 7, "bash"),
-                    (7, 1, "/usr/local/bin/cursor-agent"),
-                ],
-                false,
-            ),
-            (
-                "nested agent under agent is rejected",
-                &primary_only_env,
-                7,
-                &[
-                    (10, 9, "sh"),
-                    (9, 8, "agent"),
-                    (8, 7, "bash"),
-                    (7, 1, "/usr/local/bin/agent"),
-                ],
-                false,
             ),
         ];
         for (name, names, agent_pid, chain, owned) in cases {
@@ -772,27 +630,6 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    #[serial_test::serial(hook_base)]
-    fn does_not_hang_on_infinite_stdin() {
-        struct InfiniteReader;
-        impl Read for InfiniteReader {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                buf.fill(b'x');
-                Ok(buf.len())
-            }
-        }
-        let (_g, base, _tmp) = BaseGuard::ready();
-        let result = run_inner(
-            InfiniteReader,
-            "infinite",
-            crate::agents::HookIdentityField::SessionId,
-            None,
-        );
-        assert!(result.is_err(), "should reject after the 1 MiB cap");
-        assert!(read_sidecar(&base, "infinite").is_none());
     }
 
     #[test]

@@ -41,11 +41,15 @@ runs:
       with:
         role-to-assume: arn:aws:iam::745600963472:role/${{ steps.role.outputs.role }}
         aws-region: us-east-1
-        # Covers the longest job (90 min); the daemon keeps these credentials.
+        # Covers the longest job (120 min); the daemon keeps these credentials.
         role-duration-seconds: 7200
+    - id: kache
+      uses: $/.github/actions/fetch-tool
+      with:
+        tool: kache
     - uses: kunobi-ninja/kache-action@v1
       with:
-        version: v2.0.0
+        version: v${{ steps.kache.outputs.version }}
         s3-bucket: ${{ steps.role.outputs.role != '' && 'aoe-rust-kache' || '' }}
         s3-region: us-east-1
         save-cache: ${{ steps.role.outputs.role != '' }}

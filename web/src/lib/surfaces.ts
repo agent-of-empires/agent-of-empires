@@ -7,6 +7,17 @@
 export const CAPTION =
   "block px-1 mb-2 text-[12px] md:text-meta font-semibold uppercase tracking-[0.06em] text-text-dim";
 
+/** A Settings section's heading: the caption on a phone, a 14px heading from md up. */
+export const SECTION_HEADING =
+  "flex flex-wrap items-center gap-2 px-1 text-[12px] font-semibold uppercase tracking-[0.06em] text-text-dim md:px-0 md:text-sm md:normal-case md:tracking-normal md:text-text-primary";
+
+/** The one line under a Settings section's heading. */
+export const SECTION_DESCRIPTION = "px-1 md:px-0 text-meta leading-normal text-text-secondary";
+
+/** A row's or heading's note, such as "Needs restart". */
+export const SETTING_TAG =
+  "whitespace-nowrap rounded border border-dashed border-surface-700 px-1 font-mono text-[11px] md:text-meta leading-4 font-normal normal-case tracking-normal text-text-secondary";
+
 /** A raised card holding a group of rows, or a panel's own content. */
 export const CARD =
   "rounded-xl max-md:rounded-2xl border border-surface-700/50 bg-surface-850 max-md:bg-surface-800 shadow-md px-4";
@@ -50,8 +61,8 @@ export const SHEET =
 /** The grab handle at the top of a sheet. */
 export const SHEET_HANDLE = "mx-auto mt-2 h-1 w-9 shrink-0 rounded-full bg-surface-600";
 
-/** The dim behind a dialog or sheet. */
-export const BACKDROP = "bg-black/60";
+/** The dim behind a dialog or sheet. `page-dim` darkens the strip behind an iPhone's clock with it (index.css). */
+export const BACKDROP = "page-dim bg-black/60";
 
 /** A dialog's panel. */
 export const DIALOG = "rounded-2xl border border-surface-700/60 bg-surface-850 shadow-2xl";
@@ -136,7 +147,7 @@ export const DIALOG_FOOTER =
   "flex flex-wrap items-center justify-end gap-2 px-5 max-md:px-4 py-3 border-t border-surface-700/50 max-h-[40vh] overflow-y-auto max-md:[&_button]:flex-1";
 
 /** The dim behind a full-size image, darker than a dialog's. */
-export const LIGHTBOX = "fixed inset-0 flex items-center justify-center bg-black/85 p-4 animate-fade-in";
+export const LIGHTBOX = "page-dim-image fixed inset-0 flex items-center justify-center bg-black/85 p-4 animate-fade-in";
 
 /** A CARD of rows set into a dialog, darker than the panel it sits on. */
 export const INSET_CARD = `${CARD} !px-0 !bg-surface-900`;

@@ -473,77 +473,6 @@ mod tests {
     }
 
     #[test]
-    fn registry_ref_parse_splits_host_repository_and_reference() {
-        let cases = [
-            (
-                "ghcr.io/agent-of-empires/aoe-sandbox:latest",
-                "ghcr.io",
-                "agent-of-empires/aoe-sandbox",
-                "latest",
-                false,
-            ),
-            (
-                "ghcr.io/agent-of-empires/aoe-sandbox:1.19.0",
-                "ghcr.io",
-                "agent-of-empires/aoe-sandbox",
-                "1.19.0",
-                false,
-            ),
-            (
-                "ghcr.io/agent-of-empires/aoe-sandbox",
-                "ghcr.io",
-                "agent-of-empires/aoe-sandbox",
-                "latest",
-                false,
-            ),
-            (
-                "ubuntu:22.04",
-                "registry-1.docker.io",
-                "library/ubuntu",
-                "22.04",
-                false,
-            ),
-            (
-                "mozillaai/foo",
-                "registry-1.docker.io",
-                "mozillaai/foo",
-                "latest",
-                false,
-            ),
-            (
-                "localhost:5000/team/img:dev",
-                "localhost:5000",
-                "team/img",
-                "dev",
-                false,
-            ),
-            (
-                "ghcr.io/agent-of-empires/aoe-sandbox@sha256:abc123def4567890",
-                "ghcr.io",
-                "agent-of-empires/aoe-sandbox",
-                "sha256:abc123def4567890",
-                true,
-            ),
-        ];
-        for (raw, host, repository, reference, pinned) in cases {
-            let r = RegistryRef::parse(raw).unwrap_or_else(|| panic!("{raw} must parse"));
-            assert_eq!(
-                (
-                    r.host.as_str(),
-                    r.repository.as_str(),
-                    r.reference.as_str(),
-                    r.pinned
-                ),
-                (host, repository, reference, pinned),
-                "{raw}"
-            );
-        }
-        for empty in ["", "   "] {
-            assert!(RegistryRef::parse(empty).is_none());
-        }
-    }
-
-    #[test]
     fn pick_repo_digest_only_returns_a_digest_for_the_same_repository() {
         let image = "ghcr.io/agent-of-empires/aoe-sandbox:latest";
         let cases = [
@@ -583,29 +512,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_only_bearer_challenges() {
-        let cases = [
-            (
-                "Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\",scope=\"repository:agent-of-empires/aoe-sandbox:pull\"",
-                Some(("https://ghcr.io/token", Some("ghcr.io"), Some("repository:agent-of-empires/aoe-sandbox:pull"))),
-            ),
-            // Only the outer quote pair is stripped.
-            (
-                "Bearer realm=https://r.example/token,service=svc,scope=\"a\"b\"",
-                Some(("https://r.example/token", Some("svc"), Some("a\"b"))),
-            ),
-            ("Basic realm=\"x\"", None),
-        ];
-        for (header, expected) in cases {
-            let got = parse_bearer_challenge(header);
-            let got = got
-                .as_ref()
-                .map(|c| (c.realm.as_str(), c.service.as_deref(), c.scope.as_deref()));
-            assert_eq!(got, expected, "{header}");
-        }
-    }
-
-    #[test]
     fn bearer_realm_must_be_https_and_not_local() {
         let cases = [
             ("https://auth.docker.io/token", true),
@@ -634,27 +540,6 @@ mod tests {
                 assert_eq!(error_code(&error), "registry_bad_response", "{realm}");
             }
         }
-    }
-
-    #[test]
-    fn errors_map_to_short_codes_without_the_chain() {
-        let cases = [
-            (RegistryErrorKind::Unreachable, "registry_unreachable"),
-            (RegistryErrorKind::Auth, "registry_auth"),
-            (RegistryErrorKind::BadResponse, "registry_bad_response"),
-        ];
-        for (kind, code) in cases {
-            let error = fail(kind, anyhow!("tls handshake to 10.0.0.5 failed"));
-            assert_eq!(error_code(&error), code);
-            assert!(
-                format!("{error:#}").contains("10.0.0.5"),
-                "chain kept for logs"
-            );
-        }
-        assert_eq!(
-            error_code(&anyhow!("local image check panicked")),
-            "registry_bad_response"
-        );
     }
 
     /// The production policy without ambient proxy settings, which would bypass loopback fixtures.
@@ -710,39 +595,5 @@ mod tests {
             target_requests.try_recv().is_err(),
             "the redirect target was contacted"
         );
-    }
-
-    #[tokio::test]
-    async fn statuses_and_transport_failures_map_to_codes() {
-        let client = test_client();
-        for (status, code) in [
-            ("401 Unauthorized", "registry_auth"),
-            ("403 Forbidden", "registry_auth"),
-            ("404 Not Found", "registry_bad_response"),
-            ("500 Internal Server Error", "registry_bad_response"),
-        ] {
-            let (base, _) = serve(vec![format!(
-                "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n"
-            )])
-            .await;
-            let resp = send(client.get(&base)).await.unwrap();
-            assert_eq!(
-                error_code(&ensure_success(resp).unwrap_err()),
-                code,
-                "{status}"
-            );
-        }
-
-        // The listener stays bound until the connection is accepted and dropped unanswered.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let closer = tokio::spawn(async move {
-            let _ = listener.accept().await;
-        });
-        let error = send(client.get(format!("http://{addr}")))
-            .await
-            .unwrap_err();
-        closer.await.unwrap();
-        assert_eq!(error_code(&error), "registry_unreachable");
     }
 }

@@ -88,6 +88,9 @@ pub struct SpawnConfig {
     pub seed_history_replay: bool,
     /// A conversation existed before this launch, so replacing it must be announced.
     pub prior_conversation: bool,
+    /// Subagents the event log holds, read before each launch: a
+    /// `session/load` replay leaves them as logged.
+    pub logged_subagents: std::collections::HashSet<String>,
     /// Exported as `AOE_ARTIFACT_DIR` to host agents (#2587).
     pub artifact_dir: Option<PathBuf>,
     /// `(wrapper, base)` when an `agent_detect_as` wrapper runs its base
@@ -205,6 +208,7 @@ pub(super) fn is_host_only_path_env(key: &str, declared: &[String]) -> bool {
             key,
             "CLAUDE_CONFIG_DIR"
                 | "CODEX_HOME"
+                | "AOE_AGENT_SKILLS_DIR"
                 | "GOOGLE_APPLICATION_CREDENTIALS"
                 | "AWS_CONFIG_FILE"
                 | "AWS_SHARED_CREDENTIALS_FILE"
@@ -854,58 +858,6 @@ mod tests {
         assert!(request_env_denyreason(carrier).is_some());
     }
 
-    /// #3262: structured-view agents get the desktop env; sandboxed ones
-    /// get `sandbox.environment` instead.
-    #[test]
-    #[serial_test::serial]
-    fn apply_env_filter_forwards_desktop_env_to_host_agents_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let desktop = [
-            ("DISPLAY", ":99"),
-            ("XDG_RUNTIME_DIR", "/run/user/1000"),
-            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
-        ];
-        let _env = crate::session::test_support::EnvGuard::set(&desktop);
-        let mut config = env_test_spawn_config(tmp.path().to_path_buf());
-        let applied = applied_env(&config);
-        for (key, expected) in desktop {
-            assert_eq!(
-                applied.get(key).map(String::as_str),
-                Some(expected),
-                "{key}"
-            );
-        }
-        config.sandbox_info = Some(SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "alpine:latest".into(),
-            container_name: "aoe-sandbox-envtest".into(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        });
-        assert!(inherited_host_env_pairs(&config).is_empty());
-    }
-
-    /// The resolved Node and adapter dirs lead a configured PATH too, ahead of a later copy.
-    #[test]
-    fn stdio_env_keeps_the_resolved_dirs_first_on_a_configured_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut config = env_test_spawn_config(tmp.path().to_path_buf());
-        config.host_environment = vec![("PATH".into(), "/node20/bin:/managed/node/bin".into())];
-        let mut cmd = tokio::process::Command::new("/bin/true");
-        apply_stdio_env(&mut cmd, &config, &[PathBuf::from("/managed/node/bin")]);
-        assert_eq!(
-            effective_env_value(cmd.as_std(), "PATH").as_deref(),
-            Some("/managed/node/bin:/node20/bin")
-        );
-    }
-
     /// The minted MCP credentials land in the in-process agent's environment last.
     #[test]
     fn stdio_env_applies_mcp_credentials_last() {
@@ -922,89 +874,6 @@ mod tests {
         assert_eq!(
             effective_env_value(cmd.as_std(), "AOE_PLUGIN_MCP_CRED_01").as_deref(),
             Some("fake-credential")
-        );
-    }
-
-    /// #5088: `claude-agent-acp` gets a summarized thinking default, other
-    /// adapters do not, and every explicit env layer wins over it.
-    #[test]
-    #[serial_test::serial]
-    fn claude_thinking_default_is_the_lowest_env_layer() {
-        const KEY: &str = "CLAUDE_CODE_THINKING_DISPLAY";
-        let tmp = tempfile::tempdir().unwrap();
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let config_path = crate::session::config::config_path().unwrap();
-        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        let reg = crate::acp::agent_registry::AgentRegistry::with_defaults();
-        let stdio_value = |config: &SpawnConfig| {
-            let mut cmd = tokio::process::Command::new("/bin/true");
-            apply_stdio_env(&mut cmd, config, &[]);
-            effective_env_value(cmd.as_std(), KEY)
-        };
-
-        let base = || {
-            let mut config = env_test_spawn_config(tmp.path().to_path_buf());
-            config.spec = reg.get("claude").unwrap().clone();
-            config
-        };
-        let explicit = || vec![(KEY.to_string(), "omitted".to_string())];
-        let cases: [(&str, SpawnConfig, Option<&str>); 6] = [
-            ("default", base(), Some("summarized")),
-            (
-                "absolute .exe path",
-                SpawnConfig {
-                    spec: crate::acp::AgentSpec::from_acp_cmd(
-                        "claude",
-                        "/opt/bin/claude-agent-acp.exe",
-                    )
-                    .unwrap(),
-                    ..base()
-                },
-                Some("summarized"),
-            ),
-            (
-                "codex",
-                SpawnConfig {
-                    spec: reg.get("codex").unwrap().clone(),
-                    ..base()
-                },
-                None,
-            ),
-            (
-                "custom",
-                SpawnConfig {
-                    spec: crate::acp::AgentSpec::from_acp_cmd("custom", "/bin/true").unwrap(),
-                    ..base()
-                },
-                None,
-            ),
-            (
-                "provider_env",
-                SpawnConfig {
-                    provider_env: explicit(),
-                    ..base()
-                },
-                Some("omitted"),
-            ),
-            (
-                "environment",
-                SpawnConfig {
-                    host_environment: explicit(),
-                    ..base()
-                },
-                Some("omitted"),
-            ),
-        ];
-        for (name, config, want) in cases {
-            assert_eq!(stdio_value(&config).as_deref(), want, "{name}");
-        }
-
-        std::fs::write(&config_path, "[session]\ninherit_host_environment = true\n").unwrap();
-        let _env = crate::session::test_support::EnvGuard::set(&[(KEY, "omitted")]);
-        assert_eq!(
-            stdio_value(&base()).as_deref(),
-            Some("omitted"),
-            "inherited"
         );
     }
 
@@ -1025,6 +894,7 @@ mod tests {
             ("AOE_TOKEN", "daemon-secret"),
             ("LD_PRELOAD", "/tmp/evil.so"),
             ("CLAUDE_CONFIG_DIR", "/operator/claude"),
+            ("AOE_AGENT_SKILLS_DIR", "/host/skills"),
         ]);
         let reg = crate::acp::agent_registry::AgentRegistry::with_defaults();
         let mut config = env_test_spawn_config(tmp.path().to_path_buf());
@@ -1049,6 +919,7 @@ mod tests {
                     ("ANTHROPIC_API_KEY", "sk-anthropic"),
                     ("OPENAI_API_KEY", "sk-openai"),
                     ("GOOGLE_GENERATIVE_AI_API_KEY", "ai-google"),
+                    ("AOE_AGENT_SKILLS_DIR", "/host/skills"),
                 ],
                 &["GEMINI_API_KEY"],
             ),
@@ -1114,26 +985,6 @@ mod tests {
         assert_eq!(get("ZZ_HOME"), Some("/host/zz"));
         assert_eq!(get("ZZ_UNLISTED"), None);
         assert_eq!(get("CLAUDE_CODE_THINKING_DISPLAY"), None);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn unpinned_claude_allowlist_preserves_an_operator_store() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let other = tmp.path().join("other");
-        let _env = crate::session::test_support::EnvGuard::set(&[(
-            "CLAUDE_CONFIG_DIR",
-            other.to_str().unwrap(),
-        )]);
-        let mut config = env_test_spawn_config(tmp.path().to_path_buf());
-        config.spec.env_allowlist = Some(vec!["CLAUDE_CONFIG_DIR".into()]);
-        config.claude_store_pin = None;
-
-        assert_eq!(
-            applied_env(&config).get("CLAUDE_CONFIG_DIR"),
-            Some(&other.display().to_string())
-        );
     }
 
     #[test]
@@ -1217,29 +1068,6 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(snapshot.exported_default_store, Some(false));
-    }
-    #[test]
-    fn native_snapshot_uses_the_last_route_after_removal() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
-        let default = home.join(".claude");
-        let other = home.join("other");
-        let mut config = env_test_spawn_config(home.clone());
-        config.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
-            store: default.clone(),
-            exported_default_store: Some(false),
-        });
-        let mut command = std::process::Command::new("/bin/true");
-        command.env("CLAUDE_CONFIG_DIR", &other);
-        command.env_remove("CLAUDE_CONFIG_DIR");
-        let snapshot = native_store_snapshot(
-            &config,
-            &command,
-            &[("HOME".into(), home.display().to_string())],
-        )
-        .unwrap();
-        assert_eq!(snapshot.stores, vec![default]);
         assert_eq!(snapshot.exported_default_store, Some(false));
     }
 

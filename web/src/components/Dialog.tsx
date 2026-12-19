@@ -27,6 +27,7 @@ type DivProps = HTMLAttributes<HTMLDivElement> & {
   ref?: Ref<HTMLDivElement>;
   "data-testid"?: string;
   "data-no-bare-shortcuts"?: boolean;
+  "data-answers-escape"?: boolean;
 };
 
 /**
@@ -62,7 +63,7 @@ export function ModalFrame({
   return (
     <div
       {...rootProps}
-      className={`fixed inset-0 ${layer} ${BACKDROP} flex items-end md:items-center md:justify-center md:p-4 animate-fade-in`}
+      className={`fixed inset-0 ${layer} ${BACKDROP} flex items-end md:items-center md:justify-center md:p-4 outline-none animate-fade-in`}
       onClick={dismissOn === "click" ? onBackdropEvent : undefined}
       onMouseDown={dismissOn === "mousedown" ? onBackdropEvent : undefined}
     >
@@ -153,6 +154,7 @@ export function Dialog({
   onDismiss,
   dismissOn,
   noBareShortcuts,
+  answersEscape,
   footer,
   outside,
   children,
@@ -178,8 +180,10 @@ export function Dialog({
   /** Backdrop dismissal; omitted while the dialog can't be dismissed. */
   onDismiss?: () => void;
   dismissOn?: "click" | "mousedown";
-  /** Keeps bare global shortcuts, including Escape, from acting behind this dialog. */
+  /** Keeps bare global shortcuts from acting behind this dialog. Escape is not one of them. */
   noBareShortcuts?: boolean;
+  /** Escape is an answer here, so the app's Escape shortcut leaves the surface behind this dialog open. */
+  answersEscape?: boolean;
   footer?: ReactNode;
   outside?: ReactNode;
   children: ReactNode;
@@ -196,6 +200,7 @@ export function Dialog({
         "aria-describedby": describedBy || undefined,
         "data-testid": testId,
         ...(noBareShortcuts ? { "data-no-bare-shortcuts": true } : {}),
+        ...(answersEscape ? { "data-answers-escape": true } : {}),
       }}
       panelProps={{ "data-testid": panelTestId }}
       panelClassName={panelClassName}

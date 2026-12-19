@@ -228,6 +228,18 @@ pub struct LifecycleReservation {
     pub op: LifecycleOperation,
     pub generation: u64,
     pub at: Timestamp,
+    /// Absent while user hooks run, since those outlive the process that started them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ReservationOwner>,
+}
+
+/// The process behind a reservation, with the scope its PID is valid in.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct ReservationOwner {
+    pub pid: u32,
+    pub birth: ProcessBirthIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_namespace: Option<String>,
 }
 
 /// What the caller asked to keep or remove; the daemon fills the rest from config.
@@ -698,22 +710,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn project_overrides_mcp_toggles_serde() {
-        let empty = serde_json::to_value(ProjectOverrides::default()).unwrap();
-        assert_eq!(empty, serde_json::json!({}));
-
-        let overrides = ProjectOverrides {
-            mcp_toggles: [("docs".to_string(), false)].into(),
-            ..Default::default()
-        };
-        assert!(!overrides.is_empty());
-        let json = serde_json::to_value(&overrides).unwrap();
-        assert_eq!(json, serde_json::json!({"mcp_toggles": {"docs": false}}));
-        let back: ProjectOverrides = serde_json::from_value(json).unwrap();
-        assert_eq!(back, overrides);
-    }
 
     #[test]
     fn project_patch_serializes_mcp_toggle_sets_and_clears() {

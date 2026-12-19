@@ -13,7 +13,9 @@ export function classifyKind(toolName: string): acp.ToolKind {
   switch (toolName.toLowerCase()) {
     case "read":
       return "read";
+    // Edit changes a file in place, so it draws the same card as Write.
     case "write":
+    case "edit":
       return "edit";
     case "bash":
       return "execute";

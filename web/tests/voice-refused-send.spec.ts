@@ -1,7 +1,6 @@
-// A refused voice command reports its own failure (#6874). An earlier refusal left a banner
-// on screen, so a loop that read that banner instead of its own send would sit in "Waiting
-// for the agent to finish the turn." with nothing said. The two refusals say different
-// things, so reporting the old one is visible here.
+// A refused voice command reports its own failure (#6874), so the loop never sits in "Waiting
+// for the agent to finish the turn." with nothing said. An earlier refusal's words are already
+// on screen, and the two refusals say different things, so reporting the old one is visible here.
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
@@ -40,11 +39,11 @@ test("a refused voice command reports the failure instead of waiting on the bann
   await openStructuredSession(page, mock);
   await waitForComposerConnected(page);
 
-  // The composer's own refusal leaves the banner up, with the words the next one repeats.
+  // The composer's own refusal stays on screen under its Not confirmed label.
   const composer = page.getByRole("textbox", { name: /Send a message/i });
   await composer.fill("first try");
   await composer.press("Enter");
-  await expect(page.getByText(/Could not send prompt \(500\)/).first()).toBeVisible();
+  await expect(page.getByTestId("user-message-send-failure")).toHaveText("Error 500: the earlier refusal");
 
   await page.getByRole("button", { name: "Voice mode" }).click();
   const panel = page.getByTestId("voice-mode");

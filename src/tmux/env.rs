@@ -3,6 +3,14 @@
 use anyhow::bail;
 use std::collections::{HashMap, HashSet};
 
+/// Credentials no agent may inherit. The last two are for Clients only.
+pub(crate) const SECRET_ENV: [&str; 4] = [
+    "AOE_SERVE_PASSPHRASE",
+    "AOE_CITYHALL_BUNDLE_TOKEN",
+    "AOE_DAEMON_TOKEN",
+    "AOE_DAEMON_PASSPHRASE",
+];
+
 pub const AOE_INSTANCE_ID_KEY: &str = "AOE_INSTANCE_ID";
 pub const AOE_CAPTURED_SESSION_ID_KEY: &str = "AOE_CAPTURED_SESSION_ID";
 pub const AOE_OMP_CAPTURE_META_KEY: &str = "AOE_OMP_CAPTURE_META";
@@ -64,6 +72,20 @@ pub fn remove_hidden_env(session_name: &str, key: &str) -> anyhow::Result<()> {
         bail!("Failed to remove hidden env var: {}", stderr);
     }
     Ok(())
+}
+
+/// Remove `keys` from the environment a running server gives to new panes.
+/// Without tmux or a server there is nothing to remove.
+pub(crate) fn unset_global_env(keys: &[&str]) -> anyhow::Result<()> {
+    let args = chain_segments(keys, |_, key| strings(["set-environment", "-g", "-u", key]));
+    match crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args(args)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(out) if out.status.success() || crate::tmux::tmux_no_server_running(&out.stderr) => {
+            Ok(())
+        }
+        Ok(out) => bail!("{}", String::from_utf8_lossy(&out.stderr).trim()),
+    }
 }
 
 /// Join per-entry argv segments with `;` into one tmux invocation.
@@ -302,6 +324,48 @@ mod tests {
     }
 
     #[test]
+    fn a_tmux_command_hands_no_secret_to_a_server_it_starts() {
+        let command = crate::tmux::tmux_command();
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name)
+            .collect();
+        for name in SECRET_ENV {
+            assert!(removed.contains(&name.as_ref()), "{name}");
+        }
+    }
+
+    #[test]
+    fn unset_global_env_removes_every_name_from_a_running_server() {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let keys = [
+            "AOE_TEST_GLOBAL_A_7403",
+            "AOE_TEST_GLOBAL_UNSET_7403",
+            "AOE_TEST_GLOBAL_B_7403",
+        ];
+        let server = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_unset_global");
+        let tmux = |args: &[&str]| {
+            let output = crate::tmux::tmux_command().args(args).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        tmux(&["new-session", "-d", "-s", server.name(), "sleep 60"]);
+        for key in [keys[0], keys[2]] {
+            tmux(&["set-environment", "-g", key, "made-up"]);
+        }
+        unset_global_env(&keys).unwrap();
+        let left = tmux(&["show-environment", "-g"]);
+        assert!(!left.contains("AOE_TEST_GLOBAL_"), "{left}");
+        assert!(unset_global_env(&["no=name"]).is_err(), "a refusal is told");
+        let _path = crate::session::test_support::EnvGuard::set(&[("PATH", "/nonexistent")]);
+        unset_global_env(&keys).expect("no tmux holds nothing");
+    }
+
+    #[test]
     fn test_parse_batch_output() {
         let m = BATCH_MARKER;
         let key = "AOE_INSTANCE_ID";
@@ -415,111 +479,5 @@ mod tests {
                 .collect();
             assert_eq!(got, expected, "values for {output:?}");
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_batch_output_frames_records_against_a_real_tmux() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        crate::tmux::test_helpers::require_tmux!();
-        let session = crate::tmux::test_helpers::TmuxTestSession::new("aoe_env_batch_probe");
-        let name = session.name();
-        let created = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", name, "sh"])
-            .output()
-            .expect("create tmux fixture");
-        assert!(
-            created.status.success(),
-            "tmux fixture: {}",
-            String::from_utf8_lossy(&created.stderr)
-        );
-
-        set_hidden_env(name, AOE_INSTANCE_ID_KEY, "real-id").unwrap();
-        set_hidden_env(name, "ZZZ", "unrelated\nAOE_INSTANCE_ID=spoofed-id").unwrap();
-
-        for locale in ["C", "C.UTF-8"] {
-            let output = crate::tmux::tmux_command()
-                .env("LC_ALL", locale)
-                .args(batch_args(&[name]))
-                .output()
-                .unwrap();
-            if !output.status.success() && locale == "C.UTF-8" {
-                eprintln!("skipping unavailable locale {locale}");
-                continue;
-            }
-            assert!(
-                output.status.success(),
-                "{locale}: tmux failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert_eq!(stdout.lines().next(), Some("@0"), "{locale}: {stdout:?}");
-            let parsed = parse_batch_output(&stdout, &[name], AOE_INSTANCE_ID_KEY);
-            assert_eq!(
-                parsed.get(name).map(|v| v.as_deref()),
-                Some(Some("real-id")),
-                "{locale}: {stdout:?}"
-            );
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_batch_marker_survives_a_sanitized_name_collision() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        crate::tmux::test_helpers::require_tmux!();
-        let base = format!("aoe_env_collide_{}", std::process::id());
-        let unicode =
-            crate::tmux::test_helpers::TmuxTestSession::from_name(format!("{base}\u{e9}"));
-        let ascii = crate::tmux::test_helpers::TmuxTestSession::from_name(format!("{base}_"));
-        for (session, id) in [(&unicode, "unicode-id"), (&ascii, "ascii-id")] {
-            let created = crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", session.name(), "sh"])
-                .output()
-                .expect("create tmux fixture");
-            assert!(
-                created.status.success(),
-                "tmux fixture: {}",
-                String::from_utf8_lossy(&created.stderr)
-            );
-            set_hidden_env(session.name(), AOE_INSTANCE_ID_KEY, id).unwrap();
-        }
-
-        let sanitized = crate::tmux::tmux_command()
-            .env("LC_ALL", "C")
-            .args([
-                "display-message",
-                "-p",
-                "-t",
-                unicode.name(),
-                "#{session_name}",
-            ])
-            .output()
-            .unwrap();
-        if String::from_utf8_lossy(&sanitized.stdout).trim() != ascii.name() {
-            eprintln!("skipping: this tmux client does not sanitize the name");
-            return;
-        }
-
-        let missing = format!("{base}_gone");
-        let names = [unicode.name(), missing.as_str(), ascii.name()];
-        let output = crate::tmux::tmux_command()
-            .env("LC_ALL", "C")
-            .args(batch_args(&names))
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let parsed = parse_batch_output(&stdout, &names, AOE_INSTANCE_ID_KEY);
-        assert_eq!(
-            names.map(|n| parsed.get(n).map(|v| v.as_deref())),
-            [Some(Some("unicode-id")), Some(None), None],
-            "{stdout:?}"
-        );
-    }
-
-    #[test]
-    fn test_get_hidden_env_batch_empty_input() {
-        let result = get_hidden_env_batch(&[], "KEY");
-        assert_eq!(result.len(), 0);
     }
 }

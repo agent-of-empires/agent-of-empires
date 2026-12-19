@@ -1,7 +1,9 @@
 //! Structured view render: transcript, approval shelf, queue, composer, and
 //! status line, with pickers floating above the composer.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -32,6 +34,7 @@ use crate::acp::state::{
 };
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
 use crate::tui::components::hover::paint_hover_bg;
+use crate::tui::message_time::MessageClock;
 use crate::tui::plugin_ui;
 use crate::tui::styles::Theme;
 
@@ -1455,6 +1458,8 @@ pub(super) fn wrapped_transcript_rows(
     tool_output: ToolOutputMode,
 ) -> (Text<'static>, Vec<Option<String>>) {
     let revision = state.transcript.projection_revision();
+    // Read before projecting, so a projection that crosses midnight is rebuilt next frame.
+    let day = message_day(state);
     if let ToolOutputMode::Compact = tool_output {
         let cached = state.transcript_cache.borrow();
         if let Some(hit) = cached.as_ref().filter(|hit| {
@@ -1464,21 +1469,27 @@ pub(super) fn wrapped_transcript_rows(
                 theme,
                 state.path_roots.as_ref(),
                 state.show_full_thinking,
+                &day,
             )
         }) {
             return (hit.text.clone(), hit.groups.clone());
         }
     }
+    if let ToolOutputMode::Compact = tool_output {
+        state.tool_diffs.borrow_mut().start_projection();
+    }
     let projected = project_transcript_rows(state, theme, width, tool_output);
     // The retained reader builds its own cache over outputs the state does not
     // hold, so only the compact projection is stored here.
     if let ToolOutputMode::Compact = tool_output {
+        state.tool_diffs.borrow_mut().finish_projection();
         *state.transcript_cache.borrow_mut() = Some(TranscriptTextCache {
             revision,
             width,
             theme: theme.clone(),
             roots: state.path_roots.clone(),
             full_thinking: state.show_full_thinking,
+            message_day: day,
             text: projected.0.clone(),
             groups: projected.1.clone(),
         });
@@ -1503,12 +1514,16 @@ fn project_transcript_rows(
     width: u16,
     tool_output: ToolOutputMode,
 ) -> (Text<'static>, Vec<Option<String>>) {
+    let now = crate::time::Timestamp::now();
+    let zone = state.message_times.as_ref().map(MessageClock::zone);
     let text = transcript_lines(
         &state.transcript,
         theme,
         state.path_roots.as_ref(),
         state.show_full_thinking,
         tool_output,
+        zone.as_ref().map(|zone| (zone, now)),
+        &state.tool_diffs,
     );
     let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(text.lines.len());
     let mut groups: Vec<Option<String>> = Vec::with_capacity(text.lines.len());
@@ -2301,6 +2316,50 @@ fn render_agent_message_lines(text: &str) -> Vec<Line<'static>> {
     body
 }
 
+/// The zone and day a cached projection's message times were built in.
+pub(super) fn message_day(
+    state: &StructuredViewState,
+) -> Option<(jiff::tz::TimeZone, jiff::civil::Date)> {
+    let zone = state.message_times.as_ref()?.zone();
+    let day = crate::tui::message_time::day(&zone, crate::time::Timestamp::now());
+    Some((zone, day))
+}
+
+/// A row the dashboard shows as the user's own message.
+fn is_user_turn_row(kind: TranscriptRowKind) -> bool {
+    matches!(
+        kind,
+        TranscriptRowKind::UserPrompt
+            | TranscriptRowKind::UserDiffComments
+            | TranscriptRowKind::ElicitationAnswered
+    )
+}
+
+/// A visible top-level agent reply row.
+fn is_agent_reply_row(row: &TranscriptRow, starts: &HashSet<&str>) -> bool {
+    match row.kind {
+        TranscriptRowKind::Message
+        | TranscriptRowKind::Thinking
+        | TranscriptRowKind::EmptyOutput => true,
+        TranscriptRowKind::ToolStart => in_window_parent(row, starts).is_none(),
+        _ => false,
+    }
+}
+
+/// The time line above a message, when message times are on. Imported history has none:
+/// the log only knows when it was loaded.
+fn message_time_line(
+    times: Option<(&jiff::tz::TimeZone, crate::time::Timestamp)>,
+    row: &TranscriptRow,
+    theme: &Theme,
+) -> Option<Line<'static>> {
+    let (zone, now) = times.filter(|_| !row.imported)?;
+    Some(Line::from(Span::styled(
+        format!("  {}", crate::tui::message_time::label(zone, row.at, now)),
+        Style::default().fg(theme.dimmed),
+    )))
+}
+
 /// Project the daemon's transcript rows to lines. Approvals are control state
 /// shown in the shelf, not here.
 fn transcript_lines(
@@ -2309,6 +2368,8 @@ fn transcript_lines(
     path_roots: Option<&SessionPathRoots>,
     full_thinking: bool,
     tool_output: ToolOutputMode,
+    times: Option<(&jiff::tz::TimeZone, crate::time::Timestamp)>,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> TranscriptText {
     let rows = transcript.rows();
     // One card per tool call at its start row; the last terminal row wins.
@@ -2344,13 +2405,29 @@ fn transcript_lines(
         theme,
         path_roots,
         tool_output,
+        tool_diffs,
     };
 
     let mut out = TranscriptText::new();
+    // The agent's side of a turn carries one time, from its first row, as on the web.
+    let mut reply_time_due = true;
+    let mut unprompted_turn = None;
     let mut i = 0;
     while i < rows.len() {
         let row = &rows[i];
         out.row_of(group_key(row));
+        // A Turn no prompt opened gets its own time too.
+        if row.unprompted_turn.is_some() && row.unprompted_turn != unprompted_turn {
+            unprompted_turn = row.unprompted_turn;
+            reply_time_due = true;
+        }
+        if is_user_turn_row(row.kind) {
+            reply_time_due = true;
+            out.extend(message_time_line(times, row, theme));
+        } else if reply_time_due && is_agent_reply_row(row, &starts) {
+            reply_time_due = false;
+            out.extend(message_time_line(times, row, theme));
+        }
         match row.kind {
             TranscriptRowKind::Message => {
                 // Consecutive chunks of one group form one bubble.
@@ -2504,6 +2581,7 @@ struct ToolBlocks<'a> {
     theme: &'a Theme,
     path_roots: Option<&'a SessionPathRoots>,
     tool_output: ToolOutputMode<'a>,
+    tool_diffs: &'a RefCell<DiffMemo>,
 }
 
 impl ToolBlocks<'_> {
@@ -2551,7 +2629,7 @@ impl ToolBlocks<'_> {
             {
                 card.name = title.clone();
             }
-            render_tool_lines(&card, self.theme, self.path_roots)
+            render_tool_lines(&card, self.theme, self.path_roots, self.tool_diffs)
         };
         if let (Some(record), Some(header)) = (record, lines.first_mut()) {
             header.spans.push(subagent_badge(record.state, self.theme));
@@ -2786,13 +2864,14 @@ fn render_tool_lines(
     tool: &ToolCallRow,
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> Vec<Line<'static>> {
     if tool
         .completed
         .as_ref()
         .is_some_and(|completion| completion.outcome == ToolOutcome::Ok)
     {
-        return vec![compact_tool_line(tool, theme, path_roots)];
+        return vec![compact_tool_line(tool, theme, path_roots, tool_diffs)];
     }
     let mut lines = Vec::new();
     let header = format!(
@@ -2814,13 +2893,18 @@ fn render_tool_lines(
 
     // Structured per-file diffs win over args-derived diffs.
     if !tool.diffs.is_empty() {
-        lines.extend(render_structured_diffs(&tool.diffs, theme, path_roots));
+        lines.extend(render_structured_diffs(
+            &tool.diffs,
+            theme,
+            path_roots,
+            tool_diffs,
+        ));
         return lines;
     }
 
     let args = parse_args_object(&tool.args);
     let body = match tool.kind.as_str() {
-        "edit" | "write" => render_edit_body(args.as_ref(), theme, path_roots),
+        "edit" | "write" => render_edit_body(args.as_ref(), theme, path_roots, tool_diffs),
         "execute" => render_execute_body(args.as_ref(), tool),
         "read" => render_read_body(args.as_ref(), tool, path_roots),
         "delete" => render_delete_body(args.as_ref(), path_roots),
@@ -2834,6 +2918,7 @@ fn compact_tool_line(
     tool: &ToolCallRow,
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> Line<'static> {
     let args = parse_args_object(&tool.args);
     let target = if let Some(diff) = tool.diffs.first() {
@@ -2854,7 +2939,7 @@ fn compact_tool_line(
             Style::default().fg(theme.hint),
         ));
     }
-    let (added, removed) = tool_diff_counts(tool, args.as_ref());
+    let (added, removed) = tool_diff_counts(tool, args.as_ref(), tool_diffs);
     if added > 0 || removed > 0 {
         spans.push(Span::styled(
             format!(" · +{added} -{removed}"),
@@ -2864,20 +2949,95 @@ fn compact_tool_line(
     Line::from(spans)
 }
 
+struct ToolDiff {
+    added: usize,
+    removed: usize,
+    shown: Vec<(bool, String)>,
+    hidden: usize,
+}
+
+impl ToolDiff {
+    fn compute(old: &str, new: &str) -> Self {
+        let mut diff = Self {
+            added: 0,
+            removed: 0,
+            shown: Vec::new(),
+            hidden: 0,
+        };
+        for change in TextDiff::from_lines(old, new).iter_all_changes() {
+            let inserted = match change.tag() {
+                ChangeTag::Insert => {
+                    diff.added += 1;
+                    true
+                }
+                ChangeTag::Delete => {
+                    diff.removed += 1;
+                    false
+                }
+                ChangeTag::Equal => continue,
+            };
+            if diff.shown.len() >= TOOL_DIFF_MAX_LINES {
+                diff.hidden += 1;
+                continue;
+            }
+            let text = change.value();
+            let text = text.strip_suffix('\n').unwrap_or(text);
+            diff.shown.push((inserted, text.to_string()));
+        }
+        diff
+    }
+}
+
+type DiffKey = (u64, usize, usize);
+
+/// Line diffs keyed by edit text. A projection keeps only the entries it
+/// looked up.
+#[derive(Default)]
+pub(super) struct DiffMemo {
+    current: HashMap<DiffKey, ToolDiff>,
+    previous: HashMap<DiffKey, ToolDiff>,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl DiffMemo {
+    pub(super) fn start_projection(&mut self) {
+        self.previous = std::mem::take(&mut self.current);
+    }
+
+    pub(super) fn finish_projection(&mut self) {
+        self.previous.clear();
+    }
+
+    fn get(&mut self, old: &str, new: &str) -> &ToolDiff {
+        let mut hasher = DefaultHasher::new();
+        old.hash(&mut hasher);
+        new.hash(&mut hasher);
+        let key = (hasher.finish(), old.len(), new.len());
+        self.current.entry(key).or_insert_with(|| {
+            self.previous.remove(&key).unwrap_or_else(|| {
+                #[cfg(test)]
+                {
+                    self.misses += 1;
+                }
+                ToolDiff::compute(old, new)
+            })
+        })
+    }
+}
+
 fn tool_diff_counts(
     tool: &ToolCallRow,
     args: Option<&serde_json::Map<String, serde_json::Value>>,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> (usize, usize) {
     let mut added = 0;
     let mut removed = 0;
     let mut count = |old: &str, new: &str| {
-        for change in TextDiff::from_lines(old, new).iter_all_changes() {
-            match change.tag() {
-                ChangeTag::Insert => added += 1,
-                ChangeTag::Delete => removed += 1,
-                ChangeTag::Equal => {}
-            }
-        }
+        let mut memo = tool_diffs.borrow_mut();
+        let diff = memo.get(old, new);
+        added += diff.added;
+        removed += diff.removed;
     };
     if tool.diffs.is_empty() {
         if let Some(new) = pick_str(args, NEW_KEYS) {
@@ -2898,6 +3058,7 @@ fn render_structured_diffs(
     diffs: &[crate::acp::state::DiffPreview],
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for diff in diffs {
@@ -2907,6 +3068,7 @@ fn render_structured_diffs(
             diff.old_text.as_deref().unwrap_or(""),
             diff.new_text.as_deref().unwrap_or(""),
             theme,
+            tool_diffs,
         ));
     }
     out
@@ -2936,6 +3098,7 @@ fn render_edit_body(
     args: Option<&serde_json::Map<String, serde_json::Value>>,
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
+    tool_diffs: &RefCell<DiffMemo>,
 ) -> Option<Vec<Line<'static>>> {
     let new = pick_str(args, NEW_KEYS)?;
     let old = pick_str(args, OLD_KEYS).unwrap_or("");
@@ -2947,32 +3110,37 @@ fn render_edit_body(
         path_roots,
     );
     let mut lines = vec![Line::from(format!("  {path}"))];
-    lines.extend(diff_lines(old, new, theme));
+    lines.extend(diff_lines(old, new, theme, tool_diffs));
     Some(lines)
 }
 
 /// Only changed lines, capped at `TOOL_DIFF_MAX_LINES`.
-fn diff_lines(old: &str, new: &str, theme: &Theme) -> Vec<Line<'static>> {
-    let diff = TextDiff::from_lines(old, new);
-    let mut out = Vec::new();
-    let mut hidden = 0usize;
-    for change in diff.iter_all_changes() {
-        let (sign, style) = match change.tag() {
-            ChangeTag::Delete => ("-", Style::default().fg(theme.diff_delete)),
-            ChangeTag::Insert => ("+", Style::default().fg(theme.diff_add)),
-            ChangeTag::Equal => continue,
-        };
-        if out.len() >= TOOL_DIFF_MAX_LINES {
-            hidden += 1;
-            continue;
-        }
-        let text = change.value();
-        let text = text.strip_suffix('\n').unwrap_or(text);
-        out.push(Line::from(Span::styled(format!("  {sign} {text}"), style)));
-    }
-    if hidden > 0 {
+fn diff_lines(
+    old: &str,
+    new: &str,
+    theme: &Theme,
+    tool_diffs: &RefCell<DiffMemo>,
+) -> Vec<Line<'static>> {
+    let mut memo = tool_diffs.borrow_mut();
+    let diff = memo.get(old, new);
+    let mut out: Vec<Line<'static>> = diff
+        .shown
+        .iter()
+        .map(|(inserted, text)| {
+            let (sign, color) = if *inserted {
+                ("+", theme.diff_add)
+            } else {
+                ("-", theme.diff_delete)
+            };
+            Line::from(Span::styled(
+                format!("  {sign} {text}"),
+                Style::default().fg(color),
+            ))
+        })
+        .collect();
+    if diff.hidden > 0 {
         out.push(Line::from(Span::styled(
-            format!("  … +{hidden} more diff lines; press `o` for full"),
+            format!("  … +{} more diff lines; press `o` for full", diff.hidden),
             Style::default().fg(theme.dimmed),
         )));
     }
@@ -3132,7 +3300,7 @@ fn help_hint(focus: Focus, approval_is_choice: bool, has_notices: bool) -> &'sta
 mod tests {
     use super::*;
     use crate::acp::client::HttpClient;
-    use crate::acp::state::{AvailableCommand, Event, SessionNotice};
+    use crate::acp::state::Event;
     use crate::daemon::{DaemonEndpoint, Source};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -3141,210 +3309,6 @@ mod tests {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
         let http = HttpClient::new(endpoint.clone()).unwrap();
         StructuredViewState::new("s-1".into(), endpoint, http, None)
-    }
-
-    /// A state with a live socket, which the working banner and the steering
-    /// hint both require.
-    fn live_state() -> StructuredViewState {
-        let mut state = test_state();
-        state.ws = Some(crate::acp::client::WsHandle::for_test());
-        state
-    }
-
-    /// #4242: the strip is the TUI's only dismissible advisory surface, and the
-    /// transcript row must outlive a dismissal so the history stays complete.
-    #[test]
-    fn session_notices_render_in_a_strip_and_dismiss_locally() {
-        let mut state = test_state();
-        state.transcript.session_notices = vec![
-            SessionNotice {
-                id: "notice-1".into(),
-                severity: "warning".into(),
-                title: "Model fallback".into(),
-                description: Some("Switched to Sonnet.".into()),
-            },
-            SessionNotice {
-                id: "notice-2".into(),
-                severity: "info".into(),
-                title: "Fast mode turned off".into(),
-                description: None,
-            },
-        ];
-        state
-            .transcript
-            .merge_server_rows(server_rows(&[Event::SessionNotice {
-                severity: "warning".into(),
-                title: "Model fallback".into(),
-                description: Some("Switched to Sonnet.".into()),
-                key: None,
-            }]));
-
-        // One strip row per undismissed notice, each with its own close target.
-        let strip_rows = |state: &StructuredViewState| -> Vec<String> {
-            render_rows(state, 80, 24, true)
-                .into_iter()
-                .filter(|row| row.contains('×'))
-                .collect()
-        };
-
-        let rows = strip_rows(&state);
-        assert_eq!(rows.len(), 2, "{rows:?}");
-        assert!(rows[0].contains("Model fallback"), "{rows:?}");
-        assert!(rows[1].contains("Fast mode turned off"), "{rows:?}");
-        assert!(
-            help_hint(Focus::Transcript, false, true).contains("x dismiss"),
-            "the key is advertised while a notice is up"
-        );
-
-        state.dismissed_notices.insert("notice-1".into());
-        let rows = strip_rows(&state);
-        assert_eq!(rows.len(), 1, "the dismissed notice leaves the strip");
-        assert!(rows[0].contains("Fast mode turned off"), "{rows:?}");
-        let painted = render_rows(&state, 80, 24, true).join("\n");
-        assert!(
-            painted.contains("· warning: Model fallback: Switched to Sonnet."),
-            "the transcript row survives the dismissal: {painted}"
-        );
-
-        // A narrow terminal clips the text rather than painting under the `×`.
-        let narrow = render_rows(&state, 24, 24, true);
-        assert!(
-            narrow.iter().any(|row| row.contains('×')),
-            "the close target survives a narrow frame: {narrow:?}"
-        );
-
-        // The daemon retiring the notice must not leave the id behind.
-        state.transcript.session_notices.clear();
-        state.prune_dismissed_notices();
-        assert!(state.dismissed_notices.is_empty());
-    }
-
-    #[test]
-    fn integration_lost_renders_a_line_per_reason_above_the_notices() {
-        let mut state = test_state();
-        state.transcript.session_notices = vec![SessionNotice {
-            id: "notice-1".into(),
-            severity: "info".into(),
-            title: "Fast mode turned off".into(),
-            description: None,
-        }];
-        let strip = |state: &StructuredViewState| -> Vec<String> {
-            render_rows(state, 100, 24, true)
-                .into_iter()
-                .filter(|row| row.contains("integration") || row.contains('×'))
-                .collect()
-        };
-
-        for (reason, expected) in [
-            (
-                IntegrationLostReason::ProxyExited,
-                "The integration process exited.",
-            ),
-            (
-                IntegrationLostReason::ContractViolation {
-                    detail: "bad seq".into(),
-                },
-                "The integration broke the protocol: bad seq.",
-            ),
-            (
-                IntegrationLostReason::HoldOverflow,
-                "The integration held back too many messages.",
-            ),
-            (
-                IntegrationLostReason::LeaseOverflow,
-                "The integration left too many requests open.",
-            ),
-        ] {
-            state.transcript.integration_lost = Some(reason);
-            let rows = strip(&state);
-            assert_eq!(rows.len(), 2, "{rows:?}");
-            assert!(rows[0].contains("Agent integration lost"), "{rows:?}");
-            assert!(rows[0].contains(expected), "{rows:?}");
-            assert!(
-                rows[0].contains("Messages you send stay queued."),
-                "{rows:?}"
-            );
-            assert!(rows[1].contains("Fast mode turned off"), "{rows:?}");
-        }
-
-        state.transcript.integration_lost = None;
-        assert_eq!(strip(&state).len(), 1);
-    }
-
-    #[test]
-    fn integration_lost_wraps_at_80_columns_and_caps_long_detail() {
-        let mut state = test_state();
-        state.transcript.session_notices = vec![SessionNotice {
-            id: "notice-1".into(),
-            severity: "info".into(),
-            title: "Fast mode turned off".into(),
-            description: None,
-        }];
-        let rows = |state: &StructuredViewState| render_rows(state, 80, 24, true);
-
-        state.transcript.integration_lost = Some(IntegrationLostReason::ProxyExited);
-        let text = rows(&state).join("\n");
-        assert!(text.contains("process exited"), "{text}");
-        assert!(text.contains("queued."), "{text}");
-        let all = rows(&state);
-        let lost = all
-            .iter()
-            .position(|r| r.contains("Agent integration lost"));
-        let notice = all.iter().position(|r| r.contains("Fast mode turned off"));
-        assert!(notice > lost.map(|i| i + 1), "{all:?}");
-        assert!(all[notice.unwrap()].contains('×'), "{all:?}");
-
-        state.transcript.integration_lost = Some(IntegrationLostReason::ContractViolation {
-            detail: "word ".repeat(100),
-        });
-        let all = rows(&state);
-        let lost = all
-            .iter()
-            .position(|r| r.contains("Agent integration lost"))
-            .expect("lost line");
-        let notice = all
-            .iter()
-            .position(|r| r.contains("Fast mode turned off"))
-            .expect("notice row");
-        assert_eq!(notice - lost, 3, "{all:?}");
-        assert!(all[lost + 2].trim_end().ends_with('\u{2026}'), "{all:?}");
-    }
-
-    #[test]
-    fn notice_policy_hides_advisories_but_never_errors() {
-        use crate::session::config::{NoticeDisplay, NoticePolicy};
-
-        let notice = |id: &str, severity: &str| SessionNotice {
-            id: id.into(),
-            severity: severity.into(),
-            title: id.into(),
-            description: None,
-        };
-        let mut state = test_state();
-        state.transcript.session_notices = vec![
-            notice("info", "info"),
-            notice("warning", "warning"),
-            notice("error", "error"),
-        ];
-        let visible = |state: &StructuredViewState| -> Vec<String> {
-            state.visible_notices().map(|n| n.id.clone()).collect()
-        };
-
-        assert_eq!(visible(&state), ["info", "warning", "error"]);
-
-        for display in [NoticeDisplay::Hidden, NoticeDisplay::Timeout] {
-            state.notice_policy = NoticePolicy {
-                display,
-                timeout_secs: 0,
-            };
-            assert_eq!(visible(&state), ["error"], "{display:?}");
-        }
-
-        state.notice_policy = NoticePolicy {
-            display: NoticeDisplay::Timeout,
-            timeout_secs: 3600,
-        };
-        assert_eq!(visible(&state), ["info", "warning", "error"]);
     }
 
     fn line_text(line: &Line) -> String {
@@ -3399,23 +3363,6 @@ mod tests {
         m.rows().to_vec()
     }
 
-    fn cmd(name: &str, desc: &str) -> AvailableCommand {
-        AvailableCommand {
-            name: name.to_string(),
-            description: desc.to_string(),
-            accepts_input: false,
-            input_hint: None,
-        }
-    }
-
-    fn usage(used: u64, size: u64) -> SessionUsage {
-        SessionUsage {
-            used,
-            size,
-            cost: None,
-        }
-    }
-
     #[test]
     fn a_held_queue_shows_the_recovery_hint() {
         let mut state = test_state();
@@ -3427,28 +3374,6 @@ mod tests {
         let rendered = render_dump(&state, 80, 24);
         assert!(rendered.contains("Delivery unconfirmed"), "{rendered}");
         assert!(rendered.contains("Ctrl+X clear all"), "{rendered}");
-    }
-
-    #[test]
-    fn layout_heights() {
-        let mut state = test_state();
-        assert_eq!(queued_strip_height(&state), 0);
-        for n in 1..=5 {
-            state.queue.push(format!("q{n}"));
-            assert_eq!(queued_strip_height(&state), 1);
-        }
-
-        assert_eq!(composer_height(&state), 2);
-        state.composer.insert_newline();
-        state.composer.insert_newline();
-        assert_eq!(composer_height(&state), 4);
-        for _ in 0..10 {
-            state.composer.insert_newline();
-        }
-        assert_eq!(
-            composer_height(&state),
-            COMPOSER_MAX_CONTENT_ROWS + COMPOSER_CHROME_ROWS
-        );
     }
 
     #[test]
@@ -3505,166 +3430,6 @@ mod tests {
         assert!(help_hint(Focus::Approval, true, false).contains("a answer"));
         assert!(!help_hint(Focus::Approval, true, false).contains("always"));
         assert!(help_hint(Focus::Approval, false, false).contains("A always"));
-    }
-
-    #[test]
-    fn wrapping_keeps_cross_style_ansi_graphemes_in_paint_and_copy() {
-        use crate::tui::components::text::line_columns;
-        use unicode_segmentation::UnicodeSegmentation;
-
-        for text in [
-            "Ae\u{301}XYZ",
-            "A♥\u{fe0f}x",
-            "A👩\u{200d}💻x",
-            "A👩\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{200d}💻x",
-            "A🇫🇷🇨🇦x",
-            "Aक्\u{200d}षx",
-            "Aｶﾞx",
-        ] {
-            for group in 1..=text.chars().count() {
-                let mut ansi = String::new();
-                for (index, ch) in text.chars().enumerate() {
-                    let color = if (index / group) % 2 == 0 { 31 } else { 34 };
-                    ansi.push_str(&format!("\x1b[{color}m{ch}"));
-                }
-                let expected: Vec<_> = text
-                    .grapheme_indices(true)
-                    .map(|(byte, glyph)| {
-                        let index = text[..byte].chars().count();
-                        let color = if (index / group) % 2 == 0 {
-                            Color::Red
-                        } else {
-                            Color::Blue
-                        };
-                        (glyph.to_string(), color)
-                    })
-                    .collect();
-                for width in [4, 7, 80] {
-                    let mut line = styled_output_lines(&ansi)
-                        .remove(0)
-                        .style(Style::default().bg(Color::Green));
-                    line.spans.insert(0, Span::raw(""));
-                    line.spans.push(Span::raw(""));
-                    let mut rows = Vec::new();
-                    wrap_line_into(line, width, &mut rows);
-                    let copied = rows
-                        .iter()
-                        .map(|row| line_columns(row, width).slice(0, width))
-                        .collect::<String>();
-                    assert_eq!(copied, text, "width={width}, group={group}");
-                    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
-                        width,
-                        rows.len() as u16,
-                    ))
-                    .unwrap();
-                    terminal
-                        .draw(|frame| {
-                            frame.render_widget(Paragraph::new(Text::from(rows)), frame.area());
-                        })
-                        .unwrap();
-                    let painted: Vec<_> = terminal
-                        .backend()
-                        .buffer()
-                        .content()
-                        .iter()
-                        .filter(|cell| cell.symbol() != " ")
-                        .map(|cell| {
-                            assert_eq!(cell.bg, Color::Green);
-                            (cell.symbol().to_owned(), cell.fg)
-                        })
-                        .collect();
-                    assert_eq!(
-                        painted, expected,
-                        "text={text:?}, width={width}, group={group}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn wrapping_preserves_painted_and_copied_graphemes() {
-        use crate::tui::components::text::line_columns;
-        for (text, width) in [
-            ("a".repeat(31) + "♥️x", 32),
-            ("a".repeat(30) + "ｶﾞx", 32),
-            ("a".repeat(31) + "e\u{301}x", 32),
-            ("a".repeat(31) + "👩‍💻x", 32),
-            (" bbb界".into(), 4),
-            ("界a".into(), 1),
-        ] {
-            let mut rows = Vec::new();
-            wrap_line_into(Line::from(text.clone()), width, &mut rows);
-            let copied = rows
-                .iter()
-                .map(|row| line_columns(row, width).slice(0, width))
-                .collect::<String>();
-            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
-                width,
-                rows.len() as u16,
-            ))
-            .unwrap();
-            terminal
-                .draw(|frame| frame.render_widget(Paragraph::new(Text::from(rows)), frame.area()))
-                .unwrap();
-            let painted: String = terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            if width == 1 {
-                assert_eq!(copied, "a");
-                assert!(painted.contains('a'));
-            } else {
-                assert_eq!(copied, text.trim_start(), "width={width}, screen={painted}");
-                assert!(painted.contains('x') || painted.contains('界'));
-            }
-        }
-    }
-
-    #[test]
-    fn wrapping_preserves_equal_style_ansi_graphemes_and_line_style() {
-        use crate::tui::components::text::line_columns;
-        for (prefix, suffix, width) in [
-            ("Ae".to_string(), "\u{301}XYZ", 3),
-            ("a".repeat(31) + "♥", "\u{fe0f}x", 32),
-        ] {
-            let text = format!("{prefix}{suffix}");
-            let ansi = format!("\x1b[31m{prefix}\x1b[31m{suffix}");
-            let line = styled_output_lines(&ansi)
-                .remove(0)
-                .style(Style::default().bg(Color::Blue));
-            let mut rows = Vec::new();
-            wrap_line_into(line, width, &mut rows);
-            let copied = rows
-                .iter()
-                .map(|row| line_columns(row, width).slice(0, width))
-                .collect::<String>();
-            assert_eq!(copied, text);
-            assert!(rows.iter().all(|row| row.style.bg == Some(Color::Blue)));
-            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
-                width,
-                rows.len() as u16,
-            ))
-            .unwrap();
-            terminal
-                .draw(|frame| {
-                    frame.render_widget(Paragraph::new(Text::from(rows)), frame.area());
-                })
-                .unwrap();
-            let painted: String = terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .filter(|symbol| *symbol != " ")
-                .collect();
-            assert_eq!(painted, text);
-            assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::Red);
-        }
     }
 
     /// The wrapped transcript is cached across frames, so it must never serve
@@ -3741,34 +3506,6 @@ mod tests {
     }
 
     #[test]
-    fn wrap_line_rows_and_styles() {
-        let rows = |line: Line<'static>, width| {
-            let mut out = Vec::new();
-            wrap_line_into(line, width, &mut out);
-            out.len()
-        };
-        assert_eq!(rows(Line::from("a".repeat(40)), 10), 4, "hard break");
-        assert_eq!(rows(Line::default(), 10), 1);
-        assert_eq!(rows(Line::from("x"), 0), 1, "zero width floors to 1");
-        // Streaming growth must add rows so stick-to-bottom keeps tracking.
-        assert!(rows(Line::from("a".repeat(200)), 40) > rows(Line::from("a".repeat(20)), 40));
-
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        let line = Line::from(vec![
-            Span::raw("hello brave "),
-            Span::styled("new world", bold),
-        ]);
-        let mut out = Vec::new();
-        wrap_line_into(line, 12, &mut out);
-        let texts: Vec<String> = out.iter().map(line_text).collect();
-        assert_eq!(texts, ["hello brave", "new world"]);
-        assert!(out[1]
-            .spans
-            .iter()
-            .any(|s| s.style == bold && s.content.contains("new")));
-    }
-
-    #[test]
     fn truncate_chars_is_char_safe() {
         assert_eq!(truncate_chars("hi", 10), None);
         // Byte slicing used to panic on a multi-byte boundary.
@@ -3776,225 +3513,6 @@ mod tests {
         assert_eq!(
             truncate_chars("日本語のテスト", 3).as_deref(),
             Some("日本語")
-        );
-    }
-
-    #[test]
-    fn message_lines_render_markdown_and_user_turns() {
-        let lines = render_agent_message_lines("# Title\n\n**bold** and `code`");
-        let text = joined(&lines);
-        for marker in ["#", "**", "`"] {
-            assert!(!text.contains(marker), "{marker} leaked: {text:?}");
-        }
-        for word in ["Title", "bold", "code"] {
-            assert!(text.contains(word), "{text:?}");
-        }
-        assert!(lines
-            .iter()
-            .flat_map(|l| &l.spans)
-            .any(|s| s.style.add_modifier.contains(Modifier::BOLD)));
-        assert!(
-            lines
-                .iter()
-                .flat_map(|l| &l.spans)
-                .all(|s| s.style.fg.is_none()),
-            "the theme owns colors: {lines:?}"
-        );
-
-        let text = joined(&render_agent_message_lines(
-            "before\n\n```\nlet x = 1;\n```\n\nafter",
-        ));
-        assert!(!text.contains("```") && text.contains("let x = 1;") && text.contains("after"));
-
-        let texts: Vec<String> = render_agent_message_lines("1\n2\n3")
-            .iter()
-            .map(line_text)
-            .collect();
-        assert!(texts.iter().any(|t| t.trim() == "1") && texts.iter().any(|t| t.trim() == "3"));
-
-        let lines = render_agent_message_lines("line one\n\nline two");
-        assert!(
-            line_text(&lines[0]).contains("line one"),
-            "no speaker label"
-        );
-
-        let text = joined(&render_agent_message_lines(
-            "- one\n- two\n\n1. first\n2. second",
-        ));
-        for want in ["• one", "• two", "1. first", "2. second"] {
-            assert!(text.contains(want), "{text:?}");
-        }
-
-        let text = joined(&render_agent_message_lines(
-            "see [the docs](https://example.com/d) here <https://example.com>",
-        ));
-        assert!(text.contains("the docs") && text.contains("(https://example.com/d)"));
-        assert!(!text.contains('['));
-        assert_eq!(text.matches("https://example.com").count(), 2, "{text:?}");
-
-        let text = joined(&render_agent_message_lines(
-            "| Name | Value |\n| --- | --- |\n| alpha | 1 |",
-        ));
-        assert!(text.contains("Name │ Value") && text.contains("alpha │ 1"));
-        assert!(!text.contains("---"));
-
-        for input in ["", "   ", "\n\n"] {
-            let lines = render_agent_message_lines(input);
-            assert_eq!(joined(&lines), "…", "input {input:?}");
-        }
-
-        // A user message takes one chevron and no background.
-        let theme = crate::tui::styles::load_theme("empire");
-        let lines = user_message_lines("first\nsecond", &theme);
-        assert_eq!(joined(&lines), "› first\n  second");
-        assert!(lines
-            .iter()
-            .flat_map(|line| &line.spans)
-            .all(|span| span.style.bg.is_none()));
-    }
-
-    #[test]
-    fn window_follows_selection_past_cap() {
-        // (selected, previous start) -> start: scroll only as far as needed.
-        for (selected, prev, want) in [(0, 0, 0), (9, 0, 7), (5, 4, 4), (3, 4, 3), (7, 9, 7)] {
-            assert_eq!(
-                window_start(selected, 3, 10, prev),
-                want,
-                "{selected} from {prev}"
-            );
-        }
-        let cmds: Vec<AvailableCommand> = (0..10).map(|i| cmd(&format!("c{i}"), "")).collect();
-        let area = Rect::new(0, 5, 20, 2);
-        let (first, lines) = window_rows(area, 8, 9, 0, &cmds, |c| vec![format!("/{}", c.name)]);
-        assert_eq!(first, 7);
-        assert_eq!(lines.len(), 3, "capped by the rows above the composer");
-        assert_eq!(line_text(&lines[2]), "▶ /c9");
-    }
-
-    #[test]
-    fn overlays_render() {
-        let mut state = test_state();
-        state.focus = Focus::Pane;
-        state.plugin_ui = serde_json::from_value(serde_json::json!({
-            "entries": [{
-                "plugin_id": "gh", "slot": "pane", "id": "p", "session_id": "s-1",
-                "payload": {"title": "GitHub", "blocks": [{"kind": "heading", "text": "Checks"}]}
-            }],
-            "notifications": [],
-        }))
-        .expect("snapshot");
-        let dump = render_dump(&state, 80, 24);
-        // The status hint is covered, so the overlay carries the way out.
-        assert!(
-            dump.contains("GitHub") && dump.contains("Esc to close"),
-            "{dump:?}"
-        );
-
-        let mut state = test_state();
-        state.focus = Focus::Composer;
-        state.transcript.available_commands =
-            vec![cmd("compact", "shrink context"), cmd("clear", "wipe")];
-        state.composer.insert_str("/comp");
-        assert!(state.slash_picker_open());
-        let dump = render_dump(&state, 80, 24);
-        assert!(dump.contains("Commands") && dump.contains("/compact") && dump.contains('▶'));
-
-        let mut state = test_state();
-        state.focus = Focus::Composer;
-        let mut mcp = cmd("mcp", "MCP servers");
-        mcp.input_hint = Some("[reconnect|enable|disable]".into());
-        state.transcript.available_commands = vec![mcp];
-        state.composer.insert_str("/mc");
-        let dump = render_dump(&state, 80, 24);
-        assert!(dump.contains("/mcp [reconnect|enable|disable]"), "{dump:?}");
-
-        // A short terminal must keep the selected last row on screen.
-        let mut state = test_state();
-        state.focus = Focus::Composer;
-        state.transcript.available_commands =
-            (0..12).map(|i| cmd(&format!("cmd{i:02}"), "")).collect();
-        state.composer.insert_str("/cmd");
-        let last = state.slash_matches().len() - 1;
-        state.move_slash_selection(last as i32);
-        let last_name = state.slash_matches()[last].name.clone();
-        let dump = render_dump(&state, 40, 9);
-        assert!(dump.contains(&format!("▶ /{last_name}")), "{dump:?}");
-    }
-
-    #[test]
-    fn mention_picker_lists_matching_files() {
-        let mention_state = |query: &str, files: &[&str]| {
-            let mut state = test_state();
-            state.focus = Focus::Composer;
-            state.composer.insert_str(format!("@{query}"));
-            state.file_index = FileIndex::Loaded {
-                files: files.iter().map(|f| f.to_string()).collect(),
-                truncated: false,
-            };
-            state.mention = Some(super::super::state::MentionSession { selected: 0 });
-            state
-        };
-        let dump = render_dump(
-            &mention_state("", &["src/main.rs", "docs/readme.md"]),
-            80,
-            24,
-        );
-        assert!(
-            dump.contains("Files")
-                && dump.contains("src/main.rs")
-                && dump.contains("docs/readme.md")
-        );
-        let dump = render_dump(
-            &mention_state("src", &["src/main.rs", "zzz/other.md"]),
-            80,
-            24,
-        );
-        assert!(dump.contains("src/main.rs") && !dump.contains("zzz/other.md"));
-    }
-
-    /// A pending question has to say what it is asking: the option labels alone
-    /// leave the lead-in and the chosen answer's detail unsaid.
-    #[test]
-    fn question_picker_shows_the_question_context_and_highlighted_detail() {
-        use super::super::state::{ChoicePicker, ChoicePurpose};
-
-        let mut state = test_state();
-        state.choice = Some(ChoicePicker {
-            title: " Which store? (Enter=pick · Esc=dismiss) ".into(),
-            context: Some(
-                "Picking the store for the new service; the one we can migrate cheaply".into(),
-            ),
-            options: vec![
-                ("a".into(), "Postgres".into()),
-                ("b".into(), "SQLite".into()),
-            ],
-            details: vec![Some("Managed, boring, already there".into()), None],
-            selected: 0,
-            purpose: ChoicePurpose::Mode,
-        });
-        let dump = render_dump(&state, 80, 24);
-        assert!(dump.contains("Picking the store for"), "{dump}");
-        assert!(
-            dump.contains("Postgres") && dump.contains("SQLite"),
-            "{dump}"
-        );
-        assert!(dump.contains("Managed, boring"), "{dump}");
-
-        // The context rows sit above the items, so clicking the first item row
-        // must still resolve to the first option rather than to the context.
-        let targets = state.mouse_targets.borrow();
-        let picker = targets.picker.expect("choice picker target");
-        let first_row = Rect {
-            y: picker.rows.y,
-            height: 1,
-            ..picker.rows
-        };
-        assert_eq!(
-            super::super::input::picker_row_at(
-                &targets,
-                ratatui::layout::Position::new(first_row.x, first_row.y)
-            ),
-            Some((PickerKind::Choice, 0))
         );
     }
 
@@ -4054,63 +3572,6 @@ mod tests {
         state.choice.as_mut().unwrap().selected = 0;
 
         render_dump(&state, 80, 40);
-        assert!(!super::super::open_withheld(&state));
-    }
-
-    #[test]
-    fn a_canonical_link_renders_whole_and_its_message_stays_separate() {
-        use super::super::state::{ChoicePicker, ChoicePurpose};
-        let url = reqwest::Url::parse("https://EXA\nMPLE.com/a\tb").unwrap();
-        let url = url.as_str().to_string();
-        assert_eq!(url, "https://example.com/ab");
-        let mut state = test_state();
-        state.choice = Some(ChoicePicker {
-            title: " Open this link? ".into(),
-            context: Some("MESSAGE-ONLY".into()),
-            options: vec![
-                ("open".into(), "Open link".into()),
-                ("decline".into(), "Decline".into()),
-            ],
-            details: Vec::new(),
-            selected: 0,
-            purpose: ChoicePurpose::ElicitationUrl {
-                nonce: "n-1".into(),
-                url: url.clone(),
-            },
-        });
-        let dump = render_dump(&state, 80, 24);
-        assert!(dump.contains(&url), "{dump}");
-        assert!(dump.contains("MESSAGE-ONLY"), "{dump}");
-        assert!(!super::super::open_withheld(&state));
-    }
-
-    #[test]
-    fn a_long_message_never_withholds_open_for_a_short_link() {
-        use super::super::state::{ChoicePicker, ChoicePurpose};
-        let url = "https://example.com/auth".to_string();
-        let message = (0..40)
-            .map(|i| format!("word{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut state = test_state();
-        state.choice = Some(ChoicePicker {
-            title: " Open this link? ".into(),
-            context: Some(message),
-            options: vec![
-                ("open".into(), "Open link".into()),
-                ("decline".into(), "Decline".into()),
-            ],
-            details: Vec::new(),
-            selected: 0,
-            purpose: ChoicePurpose::ElicitationUrl {
-                nonce: "n-1".into(),
-                url: url.clone(),
-            },
-        });
-        let dump = render_dump(&state, 40, 12);
-        assert!(dump.contains(&url), "{dump}");
-        assert!(dump.contains('…'), "{dump}");
-        assert!(!dump.contains("Terminal too small"), "{dump}");
         assert!(!super::super::open_withheld(&state));
     }
 
@@ -4257,149 +3718,62 @@ mod tests {
         );
     }
 
-    /// A question whose lead-in is longer than the room above the composer must
-    /// still show its answers: they are what the keys act on.
+    /// A prompt, an answer to the agent's question, and each agent turn after them,
+    /// including one with no output and one the agent started, carry one time;
+    /// dates show when it isn't today.
     #[test]
-    fn question_picker_keeps_its_options_visible_on_a_short_terminal() {
-        use super::super::state::{ChoicePicker, ChoicePurpose};
+    fn message_times_label_each_prompt_and_turn_once() {
+        use crate::acp::approvals::Nonce;
+        use crate::acp::elicitations::{ElicitationAnswer, ElicitationOutcome};
+        use crate::acp::state::test_support::{chunk, prompt, stopped};
+        let answered = Event::ElicitationResolved {
+            nonce: Nonce("e-1".into()),
+            outcome: ElicitationOutcome::Accepted,
+            answers: vec![ElicitationAnswer {
+                question: "Proceed?".into(),
+                answer: "Yes".into(),
+            }],
+        };
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        for (seq, event) in [
+            prompt("Hello."),
+            chunk("Looking."),
+            Event::ThinkingStarted,
+            chunk("Done."),
+            answered,
+            chunk("Continuing."),
+            stopped("prompt_complete"),
+            prompt("/usage"),
+            stopped("prompt_complete"),
+            chunk("The build failed."),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let at = format!("2001-02-03T04:{:02}:00Z", seq + 5);
+            let at = crate::time::Timestamp::parse_rfc3339(&at).ok();
+            model.apply_recorded_event(seq as u64 + 1, event, at);
+        }
         let mut state = test_state();
-        state.choice = Some(ChoicePicker {
-            title: " Which store? ".into(),
-            context: Some(
-                (0..6)
-                    .map(|i| format!("line {i} of the lead-in"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-            options: vec![
-                ("a".into(), "Postgres".into()),
-                ("b".into(), "SQLite".into()),
-            ],
-            details: vec![Some("Managed, boring, already there".into()), None],
-            selected: 0,
-            purpose: ChoicePurpose::Mode,
-        });
-        let dump = render_dump(&state, 60, 12);
-        assert!(
-            dump.contains("Postgres") && dump.contains("SQLite"),
-            "the answers must stay on screen:\n{dump}"
-        );
-    }
-
-    /// Moving between options must not resize the popup: it is bottom-anchored,
-    /// so a shorter detail would slide the options out from under the pointer.
-    #[test]
-    fn question_picker_option_rows_hold_still_while_the_detail_changes() {
-        use super::super::state::{ChoicePicker, ChoicePurpose};
-        let mut state = test_state();
-        state.choice = Some(ChoicePicker {
-            title: " Which store? ".into(),
-            context: None,
-            options: vec![
-                ("a".into(), "Postgres".into()),
-                ("b".into(), "SQLite".into()),
-            ],
-            details: vec![
-                Some("Managed, boring, already there and worth its own rows".into()),
-                None,
-            ],
-            selected: 0,
-            purpose: ChoicePurpose::Mode,
-        });
-        let _ = render_dump(&state, 80, 24);
-        let with_detail = state.mouse_targets.borrow().picker.expect("picker").rows;
-
-        state.choice.as_mut().unwrap().selected = 1;
-        let _ = render_dump(&state, 80, 24);
-        let without_detail = state.mouse_targets.borrow().picker.expect("picker").rows;
-        assert_eq!(
-            with_detail.y, without_detail.y,
-            "the option rows must keep their place when the detail shrinks"
-        );
-    }
-
-    /// An option detail written over several lines has to read as those lines:
-    /// the popup has no other way to show a break, so losing it runs two
-    /// sentences together.
-    #[test]
-    fn question_picker_keeps_the_lines_of_a_multiline_detail() {
-        use super::super::state::{ChoicePicker, ChoicePurpose};
-        let mut state = test_state();
-        state.choice = Some(ChoicePicker {
-            title: " Which store? ".into(),
-            context: None,
-            options: vec![
-                ("a".into(), "Postgres".into()),
-                ("b".into(), "SQLite".into()),
-            ],
-            details: vec![
-                Some("Use the managed one\nOnly for the new service".into()),
-                None,
-            ],
-            selected: 0,
-            purpose: ChoicePurpose::Mode,
-        });
-        let rows = render_rows(&state, 80, 24, true);
-        let dump = rows.join("\n");
-        assert!(
-            rows.iter().any(|row| row.contains("· Use the managed one")),
-            "the detail's first line is missing:\n{dump}"
-        );
-        assert!(
-            rows.iter()
-                .any(|row| row.contains("Only for the new service")),
-            "the detail's second line is missing:\n{dump}"
-        );
-        assert!(
-            !rows
-                .iter()
-                .any(|row| row.contains("managed one") && row.contains("Only for the new service")),
-            "the detail's lines ran together:\n{dump}"
-        );
-    }
-
-    /// A detail clipped by a short terminal ends on the marker, so a cut
-    /// sentence never reads as the whole of it.
-    #[test]
-    fn question_picker_marks_a_detail_clipped_to_the_reserved_height() {
-        use super::super::state::{ChoicePicker, ChoicePurpose};
-        let tail = "and the tail of this answer must not survive the clip";
-        let mut state = test_state();
-        state.choice = Some(ChoicePicker {
-            title: " Which store? ".into(),
-            context: None,
-            options: vec![
-                ("a".into(), "Postgres".into()),
-                ("b".into(), "SQLite".into()),
-            ],
-            details: vec![
-                Some(format!(
-                    "This answer needs more rows than the popup can spare here, {tail}"
-                )),
-                None,
-            ],
-            selected: 0,
-            purpose: ChoicePurpose::Mode,
-        });
-        let rows = render_rows(&state, 40, 8, true);
-        let dump = rows.join("\n");
-        assert!(
-            rows.iter().any(|row| row.contains("· This answer needs")),
-            "the detail has to start on screen:\n{dump}"
-        );
-        let marker_rows: Vec<&String> = rows
+        let mut imported = model.into_rows();
+        state.transcript.set_rows(imported.clone());
+        state.message_times = Some(MessageClock::fixed(jiff::tz::TimeZone::UTC));
+        let rows = render_rows(&state, 80, 40, true);
+        let labels: Vec<_> = rows
             .iter()
-            .filter(|row| row.trim_matches(['│', ' ']) == "…")
+            .filter_map(|r| r.trim().strip_prefix("Feb 3, 2001, "))
             .collect();
         assert_eq!(
-            marker_rows.len(),
-            1,
-            "a clipped detail must end on a marker row of its own:\n{dump}"
+            labels,
+            ["04:05", "04:06", "04:09", "04:10", "04:12", "04:13", "04:14"],
+            "{rows:?}"
         );
-        assert!(
-            !dump.contains("must not survive"),
-            "the clip must still drop the tail:\n{dump}"
-        );
+
+        // Imported history has no send time to show.
+        imported.iter_mut().for_each(|row| row.imported = true);
+        state.transcript.set_rows(imported);
+        let rows = render_rows(&state, 80, 40, true);
+        assert!(!rows.iter().any(|r| r.contains("2001")), "{rows:?}");
     }
 
     /// Two agent messages render as two bubbles; one streamed message
@@ -4420,7 +3794,16 @@ mod tests {
             chunk("ing now", "m-c"),
         ]));
         let out = joined(
-            &transcript_lines(&t, &Theme::default(), None, false, ToolOutputMode::Compact).lines,
+            &transcript_lines(
+                &t,
+                &Theme::default(),
+                None,
+                false,
+                ToolOutputMode::Compact,
+                None,
+                &RefCell::default(),
+            )
+            .lines,
         );
         assert!(!out.contains("#4656.The waiter"), "{out:?}");
         assert!(
@@ -4444,13 +3827,20 @@ mod tests {
             thought("options\nsecond line", "t-a"),
             thought(&long, "t-b"),
         ]));
-        let lines: Vec<String> =
-            transcript_lines(&t, &Theme::default(), None, false, ToolOutputMode::Compact)
-                .lines
-                .iter()
-                .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
-                .filter(|line: &String| !line.is_empty())
-                .collect();
+        let lines: Vec<String> = transcript_lines(
+            &t,
+            &Theme::default(),
+            None,
+            false,
+            ToolOutputMode::Compact,
+            None,
+            &RefCell::default(),
+        )
+        .lines
+        .iter()
+        .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+        .filter(|line: &String| !line.is_empty())
+        .collect();
         assert_eq!(
             lines,
             [
@@ -4460,13 +3850,20 @@ mod tests {
         );
 
         // Expanded, the same thoughts render whole: every line, no elision.
-        let expanded: Vec<String> =
-            transcript_lines(&t, &Theme::default(), None, true, ToolOutputMode::Compact)
-                .lines
-                .iter()
-                .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
-                .filter(|line: &String| !line.trim().is_empty())
-                .collect();
+        let expanded: Vec<String> = transcript_lines(
+            &t,
+            &Theme::default(),
+            None,
+            true,
+            ToolOutputMode::Compact,
+            None,
+            &RefCell::default(),
+        )
+        .lines
+        .iter()
+        .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+        .filter(|line: &String| !line.trim().is_empty())
+        .collect();
         let body = expanded.join("\n");
         assert!(body.contains("Weighing options"), "{body:?}");
         assert!(body.contains("second line"), "{body:?}");
@@ -4490,7 +3887,16 @@ mod tests {
             "t-a",
         )]));
         let body = joined(
-            &transcript_lines(&t, &Theme::default(), None, true, ToolOutputMode::Compact).lines,
+            &transcript_lines(
+                &t,
+                &Theme::default(),
+                None,
+                true,
+                ToolOutputMode::Compact,
+                None,
+                &RefCell::default(),
+            )
+            .lines,
         );
         assert!(body.contains("Compare both alternatives."), "{body:?}");
     }
@@ -4542,225 +3948,6 @@ mod tests {
         );
     }
 
-    /// A separator at the top of the pane names no row, so anchoring on it used
-    /// to pick whichever blank sat nearest the old offset and move the reader.
-    #[test]
-    fn a_blank_top_row_keeps_the_reader_on_their_content() {
-        let chunk = |text: &str, id: &str| Event::AgentMessageChunk {
-            text: text.into(),
-            message_id: Some(id.into()),
-        };
-        let thought = |text: &str, id: &str| Event::AgentThoughtChunk {
-            text: text.into(),
-            message_id: Some(id.into()),
-        };
-        let mut state = test_state();
-        let mut events = vec![thought(
-            "first thought\nweighing the options\nchecking the second one\nsettling on one",
-            "t-a",
-        )];
-        for index in 0..12 {
-            events.push(chunk(
-                &format!("reply number {index}"),
-                &format!("m-{index}"),
-            ));
-        }
-        state.transcript.set_rows(server_rows(&events));
-
-        // Find an offset that puts a blank separator at the top of the pane, so
-        // the reader's own row is the first line of content below it.
-        let offset = (1..20u16)
-            .find(|offset| {
-                state.scroll_offset.set(*offset);
-                let rows = render_rows(&state, 60, 20, true);
-                let top = render_geometry(&state, 60, 20).text_area.y as usize;
-                rows[top].trim().is_empty() && !rows[top + 1].trim().is_empty()
-            })
-            .expect("fixture has a blank separator above a reply");
-        state.scroll_offset.set(offset);
-        let before = render_geometry(&state, 60, 20);
-        let rows_before = render_rows(&state, 60, 20, true);
-        let content_before = rows_before[(before.text_area.y + 1) as usize]
-            .trim()
-            .to_string();
-
-        state.anchor_scroll_to_top_line();
-        state.show_full_thinking = true;
-        let after = render_geometry(&state, 60, 20);
-        let rows_after = render_rows(&state, 60, 20, true);
-        assert_eq!(
-            rows_after[(after.text_area.y + 1) as usize].trim(),
-            content_before,
-            "the content under the separator stays where the reader had it"
-        );
-    }
-
-    /// Identical replies either side of the reader must not hijack the anchor:
-    /// the stored row says which copy they were reading, so an unchanged
-    /// projection leaves the pane where it was.
-    #[test]
-    fn a_repeated_reply_keeps_the_reader_on_their_row() {
-        let chunk = |text: &str, id: &str| Event::AgentMessageChunk {
-            text: text.into(),
-            message_id: Some(id.into()),
-        };
-        let mut state = test_state();
-        let events: Vec<Event> = (0..12)
-            .map(|index| chunk("same reply", &format!("m-{index}")))
-            .collect();
-        state.transcript.set_rows(server_rows(&events));
-
-        // A separator at the top puts the anchor one row down, where the copy
-        // above the reader sits as near as the copy they are on.
-        let offset = (2..18u16)
-            .find(|offset| {
-                state.scroll_offset.set(*offset);
-                let rows = render_rows(&state, 60, 20, true);
-                let top = render_geometry(&state, 60, 20).text_area.y as usize;
-                if !rows[top].trim().is_empty() {
-                    return false;
-                }
-                let below = rows[top + 1].trim().to_string();
-                if below.is_empty() {
-                    return false;
-                }
-                // The same reply also sits directly above that separator.
-                state.scroll_offset.set(offset - 1);
-                let above = render_rows(&state, 60, 20, true);
-                above[top].trim() == below
-            })
-            .expect("fixture repeats a reply above the reader");
-        state.scroll_offset.set(offset);
-        let before = render_geometry(&state, 60, 20);
-        let rows_before = render_rows(&state, 60, 20, true);
-        let reply_before = rows_before[before.text_area.y as usize + 1].clone();
-
-        state.anchor_scroll_to_top_line();
-        let after = render_geometry(&state, 60, 20);
-        let rows_after = render_rows(&state, 60, 20, true);
-        assert_eq!(
-            after.first_line, before.first_line,
-            "an unchanged projection keeps the offset"
-        );
-        assert_eq!(
-            rows_after[after.text_area.y as usize + 1],
-            reply_before,
-            "the reader stays on the copy they were reading"
-        );
-    }
-
-    /// The same reply either side of a thought the reader expands: the copy they
-    /// were on has to stay under them even though the other copy is nearer the
-    /// text match once the thought grows.
-    #[test]
-    fn an_expanded_thought_keeps_the_reader_on_a_repeated_reply() {
-        let chunk = |text: &str, id: &str| Event::AgentMessageChunk {
-            text: text.into(),
-            message_id: Some(id.into()),
-        };
-        let thought = |text: &str, id: &str| Event::AgentThoughtChunk {
-            text: text.into(),
-            message_id: Some(id.into()),
-        };
-        let mut state = test_state();
-        let mut events = vec![
-            chunk("same reply", "m-a"),
-            thought(
-                &(0..10)
-                    .map(|line| format!("thought line {line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                "t-a",
-            ),
-            chunk("same reply", "m-b"),
-        ];
-        for index in 0..12 {
-            events.push(chunk(
-                &format!("reply number {index}"),
-                &format!("m-{index}"),
-            ));
-        }
-        state.transcript.set_rows(server_rows(&events));
-
-        // Land the pane on the second copy, with the thought's preview just above
-        // it, so the first copy sits only a few rows further up.
-        let row_at = |state: &StructuredViewState, offset: u16| {
-            state.scroll_offset.set(offset);
-            let geometry = render_geometry(state, 60, 20);
-            let rows = render_rows(state, 60, 20, true);
-            rows[geometry.text_area.y as usize].trim().to_string()
-        };
-        let offset = (3..20u16)
-            .find(|offset| {
-                if !row_at(&state, *offset).ends_with("same reply") {
-                    return false;
-                }
-                (1..=3).any(|above| row_at(&state, offset - above).contains("Thinking"))
-            })
-            .expect("fixture puts the second copy of the reply below the thought");
-        state.scroll_offset.set(offset);
-        let before = render_geometry(&state, 60, 20);
-        let rows_before = render_rows(&state, 60, 20, true);
-        let visible_before = rows_before[before.text_area.y as usize..].to_vec();
-
-        state.anchor_scroll_to_top_line();
-        state.show_full_thinking = true;
-        let after = render_geometry(&state, 60, 20);
-        let rows_after = render_rows(&state, 60, 20, true);
-        assert_eq!(
-            rows_after[after.text_area.y as usize..].to_vec(),
-            visible_before,
-            "expanding the thought leaves the reader's pane as it was"
-        );
-    }
-
-    /// Collapsing a thought the reader was inside has to keep its preview on
-    /// screen. Its group ends on a blank separator, so anchoring there with
-    /// later replies filling the pane drops the preview above the viewport.
-    #[test]
-    fn collapsing_a_thought_keeps_its_preview_visible() {
-        let thought = |text: &str, id: &str| Event::AgentThoughtChunk {
-            text: text.into(),
-            message_id: Some(id.into()),
-        };
-        let mut state = test_state();
-        let body = (0..10)
-            .map(|line| format!("thought line {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut events = vec![thought(&body, "t-a")];
-        for index in 0..20 {
-            events.push(Event::AgentMessageChunk {
-                text: format!("reply number {index}"),
-                message_id: Some(format!("m-{index}")),
-            });
-        }
-        state.transcript.set_rows(server_rows(&events));
-        state.show_full_thinking = true;
-
-        let row_at = |state: &StructuredViewState, offset: u16| {
-            state.scroll_offset.set(offset);
-            let geometry = render_geometry(state, 60, 20);
-            let rows = render_rows(state, 60, 20, true);
-            rows[geometry.text_area.y as usize].trim().to_string()
-        };
-        let offset = (1..20u16)
-            .find(|offset| row_at(&state, *offset).starts_with("thought line"))
-            .expect("fixture puts the pane inside the expanded thought");
-        state.scroll_offset.set(offset);
-        state.anchor_scroll_to_top_line();
-
-        state.show_full_thinking = false;
-        let geometry = render_geometry(&state, 60, 20);
-        let rows = render_rows(&state, 60, 20, true);
-        assert!(
-            rows[geometry.text_area.y as usize..]
-                .iter()
-                .any(|row| row.contains("Thinking")),
-            "the collapsed preview stays visible: {rows:?}"
-        );
-    }
-
     #[test]
     fn transcript_projection() {
         use crate::acp::approvals::Nonce;
@@ -4801,7 +3988,16 @@ mod tests {
             },
         ]));
         let out = joined(
-            &transcript_lines(&t, &Theme::default(), None, false, ToolOutputMode::Compact).lines,
+            &transcript_lines(
+                &t,
+                &Theme::default(),
+                None,
+                false,
+                ToolOutputMode::Compact,
+                None,
+                &RefCell::default(),
+            )
+            .lines,
         );
         assert_eq!(out.matches("Compaction summary").count(), 1, "{out:?}");
         for want in [
@@ -4817,27 +4013,6 @@ mod tests {
             !out.contains("Read file") && !out.contains("internal-"),
             "{out:?}"
         );
-    }
-
-    fn tool_row(kind: &str, args: &str, completion: Option<(bool, &str)>) -> ToolCallRow {
-        ToolCallRow {
-            name: "Tool".into(),
-            kind: kind.into(),
-            args: args.into(),
-            diffs: Vec::new(),
-            completed: completion.map(|(ok, content)| ToolCompletion {
-                outcome: if ok {
-                    ToolOutcome::Ok
-                } else {
-                    ToolOutcome::Error
-                },
-                content: content.into(),
-            }),
-        }
-    }
-
-    fn tool_text(row: &ToolCallRow, roots: Option<&SessionPathRoots>) -> String {
-        joined(&render_tool_lines(row, &Theme::default(), roots))
     }
 
     fn tool_event(id: &str, name: &str, parent: Option<&str>) -> Event {
@@ -4856,661 +4031,181 @@ mod tests {
         }
     }
 
-    fn tool_lines(t: &AcpTranscript) -> Vec<String> {
-        transcript_lines(t, &Theme::default(), None, false, ToolOutputMode::Compact)
-            .lines
-            .iter()
-            .map(line_text)
-            .filter(|line| !line.is_empty())
-            .collect()
-    }
-
-    /// Children indent under their parent card; orphans and unparented rows
-    /// stay at top level.
-    #[test]
-    fn child_tool_calls_nest_under_their_parent_with_orphan_fallback() {
-        let mut t = AcpTranscript::new("s-1");
-        t.set_rows(server_rows(&[
-            tool_event("p1", "Agent", None),
-            tool_event("c1", "Read", Some("p1")),
-            tool_event("c2", "Grep", Some("p1")),
-            tool_event("o1", "Orphan", Some("gone")),
-            tool_event("n1", "Plain", None),
-        ]));
-        assert_eq!(
-            tool_lines(&t),
-            [
-                "tool ▶ · Agent",
-                "  tool ▶ · Read",
-                "  tool ▶ · Grep",
-                "tool ▶ · Orphan",
-                "tool ▶ · Plain",
-            ]
-        );
-    }
-
-    /// The adapter's wire shape: the card is synthesized from the delegation
-    /// message id, so no background-agent record backs it. The child's tool
-    /// calls nest under it and the roster alone badges it.
-    #[test]
-    fn delegation_card_nests_children_and_badges_from_the_roster_alone() {
-        use crate::acp::state::SubagentState::*;
-        let cases = [
-            (Running, None, vec!["tool ▶ · Explore repo · running"]),
-            (
-                RequiresAction,
-                None,
-                vec!["tool ▶ · Explore repo · waiting on you"],
-            ),
-            (Idle, None, vec!["✓ Explore repo · idle"]),
-            (
-                Idle,
-                Some("error"),
-                vec![
-                    "tool ✗ · Explore repo · idle",
-                    "  (tool failed; press `o` for details)",
-                ],
-            ),
-            (
-                Idle,
-                Some("cancelled"),
-                vec![
-                    "tool ◼ · Explore repo · idle",
-                    "  (stopped when the turn ended)",
-                ],
-            ),
-            (Unknown, None, vec!["tool ▶ · Explore repo · unknown"]),
-        ];
-        for (state, stop_reason, head) in cases {
-            let mut t = AcpTranscript::new("s-1");
-            t.set_rows(server_rows(&[
-                tool_event("msg-1", "Explore repo", None),
-                tool_event("c1", "Read", Some("msg-1")),
-            ]));
-            t.set_subagents(vec![SubagentRecord {
-                session_id: "child".into(),
-                parent_session_id: "s-1".into(),
-                parent_tool_call_id: Some("msg-1".into()),
-                title: Some("Explore repo".into()),
-                description: None,
-                state,
-                stop_reason: stop_reason.map(Into::into),
-                error: None,
-                cancel_capable: true,
-                model: None,
-                background: false,
-                runs: 0,
-            }]);
-            let mut want: Vec<String> = head.into_iter().map(Into::into).collect();
-            want.push("  tool ▶ · Read".into());
-            assert_eq!(tool_lines(&t), want);
-            assert_eq!(
-                t.stoppable_subagent().map(|r| r.session_id.as_str()),
-                matches!(state, Running | RequiresAction).then_some("child")
-            );
-        }
-    }
-
-    /// A background child outlives the turn whose end stopped its launch call.
-    #[test]
-    fn turn_end_stop_does_not_close_a_card_whose_child_is_active() {
-        use crate::acp::state::SubagentState::*;
-        let cases = [
-            (Running, "tool ▶ · Explore repo · running"),
-            (RequiresAction, "tool ▶ · Explore repo · waiting on you"),
-            (Idle, "✓ Explore repo · idle"),
-            (Unknown, "tool ◼ · Explore repo · unknown"),
-        ];
-        for (state, head) in cases {
-            let mut t = AcpTranscript::new("s-1");
-            let mut events = vec![tool_event("msg-1", "Explore repo", None)];
-            events.push(Event::Stopped {
-                reason: "end_turn".into(),
-                initiator: None,
-            });
-            t.set_rows(server_rows(&events));
-            t.set_subagents(vec![SubagentRecord {
-                session_id: "child".into(),
-                parent_session_id: "s-1".into(),
-                parent_tool_call_id: Some("msg-1".into()),
-                title: Some("Explore repo".into()),
-                description: None,
-                state,
-                stop_reason: None,
-                error: None,
-                cancel_capable: true,
-                model: None,
-                background: false,
-                runs: 0,
-            }]);
-            let lines = tool_lines(&t);
-            assert_eq!(lines[0], head);
-            assert!(
-                lines.iter().all(|l| !l.contains("stopped when the turn")) || state == Unknown,
-                "{lines:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn edit_diffs_prefer_structured_previews_and_cap_at_budget() {
-        use crate::acp::state::DiffPreview;
-        let mut row = tool_row(
-            "edit",
-            r#"{"file_path":"args.rs","old_string":"stale","new_string":"ignored"}"#,
-            None,
-        );
-        let diff = |path: &str, old: Option<&str>, new: &str| DiffPreview {
-            path: path.into(),
-            old_text: old.map(Into::into),
-            new_text: Some(new.into()),
-            created_at: crate::time::Timestamp::now(),
-        };
-        row.diffs = vec![
-            diff("src/one.rs", Some("let a = 1;"), "let a = 2;"),
-            diff("src/two.rs", None, "brand new"),
-        ];
-        let out = tool_text(&row, None);
-        for want in [
-            "src/one.rs",
-            "- let a = 1;",
-            "+ let a = 2;",
-            "src/two.rs",
-            "+ brand new",
-        ] {
-            assert!(out.contains(want), "{out:?}");
-        }
-        assert!(!out.contains("stale"), "{out:?}");
-
-        // An args-derived edit diff caps at its budget with a "more" footer.
-        let new_body: String = (0..30).map(|i| format!("line {i}\n")).collect();
-        let args =
-            serde_json::json!({ "file_path": "big.txt", "old_string": "", "new_string": new_body });
-        let lines = render_tool_lines(
-            &tool_row("edit", &args.to_string(), None),
-            &Theme::default(),
-            None,
-        );
-        let plus = lines
-            .iter()
-            .filter(|l| line_text(l).trim_start().starts_with("+ "))
-            .count();
-        assert_eq!(plus, TOOL_DIFF_MAX_LINES);
-        assert!(joined(&lines).contains("+10 more diff lines"));
-    }
-
-    /// (kind, args, completion, must contain, must not contain)
-    type ToolCardCase<'a> = (
-        &'a str,
-        &'a str,
-        Option<(bool, &'a str)>,
-        &'a [&'a str],
-        &'a [&'a str],
-    );
-
-    #[test]
-    fn tool_card_bodies() {
-        let cases: &[ToolCardCase] = &[
-            (
-                "edit",
-                r#"{"file_path":"src/a.rs","old_string":"let x = 1;","new_string":"let x = 2;"}"#,
-                None,
-                &["src/a.rs", "- let x = 1;", "+ let x = 2;"],
-                &[],
-            ),
-            (
-                "write",
-                r#"{"file_path":"new.txt","content":"line one\nline two"}"#,
-                None,
-                &["new.txt", "+ line one", "+ line two"],
-                &[],
-            ),
-            (
-                "execute",
-                r#"{"command":"ls -la"}"#,
-                Some((true, "file_a\nfile_b")),
-                &["✓ Tool · ls -la"],
-                &["file_a"],
-            ),
-            (
-                "read",
-                r#"{"path":"src/lib.rs"}"#,
-                Some((true, "pub fn main() {}")),
-                &["src/lib.rs"],
-                &["pub fn main()"],
-            ),
-            (
-                "delete",
-                r#"{"path":"old.txt"}"#,
-                Some((true, "")),
-                &["old.txt"],
-                &["+ ", "- "],
-            ),
-            (
-                "fetch",
-                "https://example.com",
-                None,
-                &["$ https://example.com"],
-                &[],
-            ),
-            // Truncated JSON falls back to the generic renderer.
-            (
-                "edit",
-                r#"{"file_path":"a.rs","old_str"#,
-                None,
-                &["$ {\"file_path\""],
-                &[],
-            ),
-            (
-                "fetch",
-                "https://example.com",
-                Some((false, "\u{1b}[32m200 OK\u{1b}[0m")),
-                &["200 OK"],
-                &["\u{1b}"],
-            ),
-        ];
-        for (kind, args, completion, present, absent) in cases {
-            let out = tool_text(&tool_row(kind, args, *completion), None);
-            for want in *present {
-                assert!(out.contains(want), "{kind}: {want:?} missing in {out:?}");
-            }
-            for unwanted in *absent {
-                assert!(
-                    !out.contains(unwanted),
-                    "{kind}: {unwanted:?} leaked in {out:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn tool_paths_render_relative_to_session_roots() {
-        let roots = SessionPathRoots {
-            id: "s-1".into(),
-            project_path: "/Users/me/.aoe/worktrees/feat".into(),
-            main_repo_path: Some("/Users/me/repo".into()),
-            workspace_repos: vec![crate::acp::session_paths::WorkspaceRepoRoot {
-                name: "api".into(),
-                source_path: "/Users/me/api".into(),
+    fn edit_call(n: usize, old: &str, new: &str, done: bool) -> Vec<TranscriptRow> {
+        let call_id = format!("tc-{n}");
+        let mut start = bench_row(n * 2, n * 2, TranscriptRowKind::ToolStart, "Edit".into());
+        start.tool_call_id = Some(call_id.clone());
+        start.tool = Some(crate::acp::state::ToolCall {
+            id: call_id.clone(),
+            name: "Edit".into(),
+            kind: "edit".into(),
+            args_preview: String::new(),
+            prompt: None,
+            started_at: crate::time::Timestamp::now(),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            diffs: vec![crate::acp::state::DiffPreview {
+                path: format!("src/f{n}.rs"),
+                old_text: Some(old.into()),
+                new_text: Some(new.into()),
+                created_at: crate::time::Timestamp::now(),
             }],
+        });
+        let mut rows = vec![start];
+        if done {
+            let mut end = bench_row(
+                n * 2 + 1,
+                n * 2,
+                TranscriptRowKind::ToolComplete,
+                "ok".into(),
+            );
+            end.tool_call_id = Some(call_id);
+            rows.push(end);
+        }
+        rows
+    }
+
+    fn project(state: &StructuredViewState, mode: ToolOutputMode) -> String {
+        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
+        joined(&wrapped_transcript(state, &theme, 100, mode).lines)
+    }
+
+    fn memo_stats(state: &StructuredViewState) -> (usize, usize) {
+        let memo = state.tool_diffs.borrow();
+        (memo.misses, memo.current.len() + memo.previous.len())
+    }
+
+    fn three_edits() -> Vec<TranscriptRow> {
+        [
+            edit_call(0, "a\n", "b\n", true),
+            edit_call(1, "c\n", "d\n", true),
+            edit_call(2, "e\n", "f\n", false),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn compact_projection_diffs_only_edit_texts_it_has_not_seen() {
+        let mut state = test_state();
+        state.transcript.set_rows(three_edits());
+        project(&state, ToolOutputMode::Compact);
+        assert_eq!(
+            memo_stats(&state),
+            (3, 3),
+            "first projection diffs each edit"
+        );
+
+        for row in edit_call(3, "g\n", "h\n", true) {
+            state
+                .transcript
+                .apply_transcript_delta(1, crate::acp::transcript::TranscriptDelta::Append(row));
+        }
+        project(&state, ToolOutputMode::Compact);
+        assert_eq!(
+            memo_stats(&state),
+            (4, 4),
+            "only the appended edit is diffed"
+        );
+
+        let patched = edit_call(2, "e\n", "gamma\n", false).remove(0);
+        let delta = crate::acp::transcript::TranscriptDelta::Patch {
+            id: patched.id.clone(),
+            row: patched,
         };
-        let read = |path: &str| format!(r#"{{"path":"{path}"}}"#);
-        // (kind, args, shown, absent)
+        state.transcript.apply_transcript_delta(2, delta);
+        let text = project(&state, ToolOutputMode::Compact);
+        assert!(text.contains("+ gamma") && !text.contains("+ f"), "{text}");
+        assert_eq!(
+            memo_stats(&state),
+            (5, 4),
+            "the replaced texts drop their old entry"
+        );
+    }
+
+    #[test]
+    fn retained_projection_and_cache_hits_leave_the_diff_memo_alone() {
+        let mut state = test_state();
+        let all = three_edits();
+        state.transcript.set_rows(all.clone());
+        project(&state, ToolOutputMode::Compact);
+        assert_eq!(memo_stats(&state), (3, 3));
+
+        state.transcript.set_rows(all[..2].to_vec());
+        project(&state, ToolOutputMode::Retained(&[]));
+        assert_eq!(
+            memo_stats(&state),
+            (3, 3),
+            "a retained projection never sweeps"
+        );
+
+        state.transcript.set_rows(all.clone());
+        project(&state, ToolOutputMode::Compact);
+        let revision = state.transcript.projection_revision();
+        assert!(state
+            .transcript_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|cache| cache.revision == revision));
+        project(&state, ToolOutputMode::Compact);
+        assert_eq!(memo_stats(&state), (3, 3), "every entry is still reused");
+
+        state.transcript.set_rows(all[..2].to_vec());
+        project(&state, ToolOutputMode::Compact);
+        assert_eq!(
+            memo_stats(&state),
+            (3, 1),
+            "a row that left the transcript is dropped"
+        );
+    }
+
+    #[test]
+    fn tool_diff_header_and_body_match_the_line_diff() {
+        let many: String = (0..25).map(|i| format!("l{i}\n")).collect();
+        let mut twenty: Vec<String> = (0..20).map(|i| format!("  + l{i}")).collect();
+        twenty.push("  … +5 more diff lines; press `o` for full".into());
         let cases = [
             (
-                "edit",
-                r#"{"file_path":"/Users/me/.aoe/worktrees/feat/src/a.rs","old_string":"a","new_string":"b"}"#
-                    .to_string(),
-                "src/a.rs",
-                Some("/Users/me/.aoe/worktrees/feat/src/a.rs"),
+                "a\nb\nc\n",
+                "a\nB\nc\nd\n",
+                " · +2 -1",
+                vec!["  - b".into(), "  + B".into(), "  + d".into()],
             ),
-            ("read", read("/Users/me/api/src/h.ts"), "api/src/h.ts", Some("/Users/me/api/src/h.ts")),
-            ("delete", read("/etc/hosts"), "/etc/hosts", None),
-            // A sibling with a shared prefix is not under the root.
-            ("read", read("/Users/me/repo_old/src/lib.rs"), "/Users/me/repo_old/src/lib.rs", None),
+            ("", many.as_str(), " · +25 -0", twenty),
+            (
+                "same\n",
+                "same\n",
+                "",
+                vec!["  (no textual changes)".to_string()],
+            ),
         ];
-        for (kind, args, shown, absent) in cases {
-            let row = tool_row(kind, &args, (kind != "edit").then_some((true, "x")));
-            let out = tool_text(&row, Some(&roots));
-            assert!(out.contains(shown), "{out:?}");
-            if let Some(absent) = absent {
-                assert!(!out.contains(absent), "{out:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn execute_output_interprets_ansi_colors() {
-        let row = tool_row(
-            "execute",
-            r#"{"command":"cargo test"}"#,
-            Some((false, "test result: \u{1b}[31mFAILED\u{1b}[0m. 1 failed")),
-        );
-        let lines = render_tool_lines(&row, &Theme::default(), None);
-        assert!(!joined(&lines).contains('\u{1b}'));
-        assert!(lines.iter().flat_map(|l| &l.spans).any(|s| {
-            s.content.contains("FAILED") && s.style.fg == Some(ratatui::style::Color::Red)
-        }));
-        assert_eq!(joined(&styled_output_lines("plain\ntext")), "plain\ntext");
-    }
-
-    #[test]
-    fn usage_formatting() {
-        use crate::acp::state::UsageCost;
-        for (n, want) in [
-            (842, "842"),
-            (1_000, "1.0k"),
-            (9_940, "9.9k"),
-            (12_300, "12k"),
-            (200_000, "200k"),
-            (1_250_000, "1.25M"),
-            (12_500_000, "12.5M"),
-        ] {
-            assert_eq!(format_tokens(n), want);
-        }
-        let cost = |amount, currency: &str| {
-            Some(UsageCost {
-                amount,
-                currency: currency.into(),
-            })
-        };
-        let with_cost = |used, size, cost| SessionUsage { used, size, cost };
-        assert_eq!(
-            format_usage(&with_cost(12_300, 200_000, cost(0.4231, "USD"))),
-            "12k/200k (6%) · $0.4231"
-        );
-        assert_eq!(format_usage(&usage(100_000, 200_000)), "100k/200k (50%)");
-        assert_eq!(
-            format_usage(&with_cost(1_000, 200_000, cost(2.5, "EUR"))),
-            "1.0k/200k (1%) · 2.50 EUR"
-        );
-        assert_eq!(usage_percent(&usage(5, 0)), 0);
-        assert_eq!(usage_percent(&usage(210_000, 200_000)), 100, "#2927");
-    }
-
-    #[test]
-    fn compaction_reminder_gating() {
-        // (threshold, used, size, compacting, expected)
-        let cases = [
-            (None, 190_000, 200_000, false, false),
-            (Some(75), 150_000, 200_000, false, true),
-            (Some(75), 190_000, 200_000, false, true),
-            (Some(75), 148_000, 200_000, false, false),
-            (Some(75), 190_000, 200_000, true, false),
-            (Some(75), 0, 0, false, false),
-            (Some(99), 210_000, 200_000, false, true),
-        ];
-        for (threshold, used, size, compacting, expected) in cases {
+        for ((old, new, header, want_body), via_args) in
+            cases.iter().flat_map(|c| [(c, false), (c, true)])
+        {
+            let rows = |done| {
+                let mut rows = edit_call(0, old, new, done);
+                if via_args {
+                    let tool = rows[0].tool.as_mut().expect("tool");
+                    tool.diffs.clear();
+                    tool.args_preview = serde_json::json!({"file_path": "src/f0.rs", "old_string": old, "new_string": new}).to_string();
+                }
+                rows
+            };
             let mut state = test_state();
-            state.compaction_reminder_percent = threshold;
-            state.transcript.compacting = compacting;
-            state.transcript.usage = Some(usage(used, size));
-            assert_eq!(
-                compaction_reminder_due(&state),
-                expected,
-                "threshold={threshold:?} used={used} size={size} compacting={compacting}"
-            );
+            state.transcript.set_rows(rows(true));
+            let text = project(&state, ToolOutputMode::Compact);
+            assert_eq!(text.contains(" · +"), !header.is_empty(), "{text}");
+            assert!(text.contains(header), "{text}");
+
+            state.transcript.set_rows(rows(false));
+            let text = project(&state, ToolOutputMode::Compact);
+            let body: Vec<&str> = text
+                .lines()
+                .skip_while(|l| *l != "  src/f0.rs")
+                .skip(1)
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            assert_eq!(body, *want_body, "{old:?} via_args={via_args}");
         }
-        let mut state = test_state();
-        state.compaction_reminder_percent = Some(75);
-        assert!(!compaction_reminder_due(&state), "no snapshot yet");
-    }
-
-    #[test]
-    fn status_line_renders_usage_and_reminder() {
-        let mut state = test_state();
-        state.transcript.usage = Some(usage(12_300, 200_000));
-        assert!(render_dump(&state, 80, 24).contains("12k/200k (6%)"));
-
-        let mut state = test_state();
-        state.compaction_reminder_percent = Some(75);
-        state.transcript.usage = Some(usage(160_000, 200_000));
-        assert!(render_dump(&state, 100, 24).contains("/compact"));
-    }
-
-    #[test]
-    fn status_line_hints_while_a_url_request_is_pending() {
-        let mut state = test_state();
-        state.transcript.pending_elicitations =
-            vec![crate::tui::structured_view::reducer::PendingElicitation {
-                nonce: "n-1".into(),
-                message: "Sign in".into(),
-                kind: crate::acp::elicitations::ElicitationKind::Url {
-                    url: "https://example.com/auth".into(),
-                    elicitation_id: "el-1".into(),
-                },
-            }];
-        assert!(render_dump(&state, 100, 24).contains("link request pending"));
-
-        state.transcript.pending_elicitations.clear();
-        assert!(!render_dump(&state, 100, 24).contains("link request pending"));
-    }
-
-    #[test]
-    fn status_line_shows_toggle_state() {
-        use crate::acp::state::{ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor};
-        let toggle = |id: &str, name: &str, current: &str| ConfigOptionDescriptor {
-            id: id.into(),
-            name: name.into(),
-            description: None,
-            category: ConfigOptionCategory::Other("model_config".into()),
-            current_value: current.into(),
-            options: ["on", "off"]
-                .map(|v| ConfigOptionChoice {
-                    value: v.into(),
-                    name: v.into(),
-                    description: None,
-                })
-                .to_vec(),
-        };
-        let mut state = test_state();
-        state.transcript.config_options = vec![
-            toggle("fast", "Fast mode", "on"),
-            toggle("ultracode", "Ultracode", "off"),
-        ];
-        let dump = render_dump(&state, 120, 24);
-        assert!(dump.contains("Fast mode on"), "{dump}");
-        assert!(dump.contains("Ultracode off"), "{dump}");
-    }
-
-    /// #4001: the banner lights up for a background sub-agent even while the
-    /// main turn is idle.
-    #[tokio::test]
-    async fn status_line_shows_working_banner_for_a_background_agent_alone() {
-        let mut state = live_state();
-        state.transcript.turn_active = false;
-        state.transcript.background_agent_active = true;
-        let dump = render_dump(&state, 80, 24);
-        assert!(dump.contains("working"), "{dump}");
-    }
-
-    /// A dropped socket keeps the turn flags, but nothing is live: the status
-    /// line says so and the composer stops promising steering.
-    #[test]
-    fn status_line_says_disconnected_when_the_socket_drops_mid_turn() {
-        let mut state = test_state();
-        state.transcript.turn_active = true;
-        let dump = render_dump(&state, 80, 24);
-        assert!(dump.contains("Disconnected"), "{dump}");
-        assert!(!dump.contains("working"), "{dump}");
-        assert!(!dump.contains("steers or queues"), "{dump}");
-    }
-
-    #[test]
-    fn status_line_shows_lifecycle_badges_and_drops_ended_ones() {
-        use crate::acp::state::{
-            ArmedMonitor, LifecycleRunRecord, PendingWakeup, WorkflowProgress,
-        };
-        let mut state = test_state();
-        let t = &mut state.transcript;
-        t.background_task_count = 2;
-        t.lifecycle_runs = vec![LifecycleRunRecord {
-            run_id: "r".into(),
-            progress: Some(WorkflowProgress {
-                label: Some("build".into()),
-                completed: Some(2),
-                total: Some(5),
-            }),
-            started_at: None,
-        }];
-        t.pending_wakeup = Some(PendingWakeup {
-            at: crate::time::Timestamp::now() + crate::time::Duration::minutes(10),
-            reason: Some("check ci".into()),
-        });
-        t.armed_monitor =
-            Some(serde_json::from_str::<ArmedMonitor>(r#"{"description":"tail logs"}"#).unwrap());
-        let dump = render_dump(&state, 160, 24);
-        for want in [
-            "2 tasks",
-            "workflow build 2/5",
-            "wakeup in 10m: check ci",
-            "monitor: tail logs",
-        ] {
-            assert!(dump.contains(want), "missing {want:?}: {dump}");
-        }
-
-        let t = &mut state.transcript;
-        t.background_task_count = 0;
-        t.lifecycle_runs.clear();
-        t.pending_wakeup = Some(PendingWakeup {
-            at: crate::time::Timestamp::now() - crate::time::Duration::minutes(1),
-            reason: Some("check ci".into()),
-        });
-        t.armed_monitor = None;
-        let dump = render_dump(&state, 160, 24);
-        for gone in ["task", "workflow", "wakeup", "monitor"] {
-            assert!(!dump.contains(gone), "{gone:?} should be gone: {dump}");
-        }
-    }
-
-    /// Steering and queueing stay open mid-turn; the composer says so instead of
-    /// looking inert while the agent works.
-    #[tokio::test]
-    async fn composer_hints_that_enter_steers_or_queues_while_working() {
-        let mut state = live_state();
-        assert!(
-            !render_dump(&state, 80, 24).contains("steers or queues"),
-            "an idle composer keeps the row clear"
-        );
-
-        state.transcript.turn_active = true;
-        let dump = render_dump(&state, 80, 24);
-        assert!(dump.contains("Working · Enter steers or queues"), "{dump}");
-
-        // A preview has no keyboard, so it makes no promise about Enter.
-        let rows = render_rows(&state, 80, 24, false);
-        assert!(!rows.concat().contains("steers or queues"));
-    }
-
-    /// A background sub-agent leaves the main turn idle, where Enter starts a
-    /// new turn, so only a main turn may promise steering or queueing.
-    #[tokio::test]
-    async fn composer_promises_nothing_while_only_a_sub_agent_runs() {
-        let mut state = live_state();
-        state.transcript.background_agent_active = true;
-        let dump = render_dump(&state, 80, 24);
-        assert!(
-            dump.contains("working"),
-            "the banner still animates: {dump}"
-        );
-        assert!(!dump.contains("steers or queues"), "{dump}");
-    }
-
-    /// The chrome row neither wraps nor scrolls, so a narrow composer keeps the
-    /// part that names Enter.
-    #[tokio::test]
-    async fn narrow_composer_keeps_the_enter_hint() {
-        let mut state = live_state();
-        state.transcript.turn_active = true;
-        let dump = render_dump(&state, 24, 24);
-        assert!(dump.contains("Enter steers or queues"), "{dump}");
-        assert!(!dump.contains("Working · Enter"), "{dump}");
-    }
-
-    #[test]
-    fn full_render_layout() {
-        let rows = render_rows(&test_state(), 60, 12, true);
-        let prompt = rows
-            .iter()
-            .find(|row| row.contains("Message the agent"))
-            .expect("prompt row");
-        assert!(prompt.trim_start().starts_with('›'), "{prompt:?}");
-        assert!(!prompt.contains('╰') && !prompt.contains('╯'), "{prompt:?}");
-
-        let rows = render_rows(&test_state(), 60, 12, false);
-        assert!(rows[0].contains("○ s-1"), "{rows:?}");
-        assert!(rows.iter().any(|row| row.contains("Press Enter to reply")));
-
-        // The metadata card stays compact and the transcript is unframed.
-        let mut state = test_state();
-        state.transcript.session_title = Some("virtual-wardrobe".into());
-        state.transcript.agent_name = Some("codex".into());
-        state.transcript.current_mode = Some("yolo".into());
-        state.path_roots = Some(SessionPathRoots {
-            id: "s-1".into(),
-            project_path: "/workspace/virtual-wardrobe".into(),
-            main_repo_path: None,
-            workspace_repos: Vec::new(),
-        });
-        state.transcript.set_rows(server_rows(&[
-            Event::UserPromptSent {
-                merged_prompt_ids: Vec::new(),
-                prompt_id: None,
-                text: "Hello.".into(),
-                attachments: Vec::new(),
-                synthesized: false,
-                origin_plugin: None,
-                origin_session: None,
-                origin: crate::daemon::PromptOrigin::Unknown,
-            },
-            Event::AgentMessageChunk {
-                text: "What should we build?".into(),
-                message_id: None,
-            },
-        ]));
-
-        let rows = render_rows(&state, 80, 20, true);
-        let card_right = rows[0].chars().position(|ch| ch == '╮').expect("card edge");
-        assert!(card_right < 79, "card spans the viewport: {rows:?}");
-        for want in [
-            "Agent of Empires · codex",
-            "virtual-wardrobe",
-            "/workspace/virtual-wardrobe",
-            "permissions: yolo",
-            "• What should we build?",
-        ] {
-            assert!(
-                rows.iter().any(|row| row.contains(want)),
-                "{want}: {rows:?}"
-            );
-        }
-        let prompt = rows
-            .iter()
-            .find(|row| row.contains("› Hello."))
-            .expect("user turn");
-        assert!(
-            !prompt.starts_with('│') && !prompt.ends_with('│'),
-            "{prompt:?}"
-        );
-
-        // A plugin-sent message names its sender; a typed one does not.
-        state
-            .transcript
-            .set_rows(server_rows(&[Event::UserPromptSent {
-                merged_prompt_ids: Vec::new(),
-                prompt_id: None,
-                text: "PR merged".into(),
-                attachments: Vec::new(),
-                synthesized: false,
-                origin_plugin: Some("cron".into()),
-                origin_session: None,
-                origin: crate::daemon::PromptOrigin::Unknown,
-            }]));
-        let rows = render_rows(&state, 80, 20, true);
-        assert!(
-            rows.iter()
-                .any(|row| row.contains("› [plugin cron] PR merged")),
-            "{rows:?}"
-        );
-
-        state
-            .transcript
-            .set_rows(server_rows(&[Event::UserPromptSent {
-                merged_prompt_ids: Vec::new(),
-                prompt_id: None,
-                text: "child done".into(),
-                attachments: Vec::new(),
-                synthesized: false,
-                origin_plugin: None,
-                origin_session: Some("0123456789abcdef".into()),
-                origin: crate::daemon::PromptOrigin::Mcp,
-            }]));
-        let rows = render_rows(&state, 80, 20, true);
-        assert!(
-            rows.iter()
-                .any(|row| row.contains("› [session 01234567] child done")),
-            "{rows:?}"
-        );
     }
 
     fn bench_row(id: usize, group: usize, kind: TranscriptRowKind, text: String) -> TranscriptRow {
@@ -5531,6 +4226,8 @@ mod tests {
             elicitation_answers: Vec::new(),
             async_subagent: false,
             message_start: false,
+            unprompted_turn: None,
+            imported: false,
         }
     }
 
@@ -5614,6 +4311,64 @@ mod tests {
         rows
     }
 
+    /// One user prompt then one completed Edit per step. Every `big_every`th
+    /// edit carries 16 KiB per side, the `cap_diff_text` limit; the rest about
+    /// ten lines.
+    fn bench_edit_rows(edits: usize, big_every: usize) -> Vec<TranscriptRow> {
+        let text = |lines: usize, edit: usize, changed: bool| {
+            (0..lines)
+                .map(|i| {
+                    let tag = if changed && i % 4 == 0 { "new" } else { "old" };
+                    format!("    let v{i} = {tag}_{edit}({i});\n")
+                })
+                .collect::<String>()
+        };
+        let mut rows = Vec::with_capacity(edits * 3);
+        for edit in 0..edits {
+            let id = edits * 2 + edit;
+            rows.push(bench_row(
+                id,
+                id,
+                TranscriptRowKind::UserPrompt,
+                "please continue".into(),
+            ));
+            let lines = if edit % big_every == 0 {
+                16 * 1024 / 30
+            } else {
+                10
+            };
+            rows.extend(edit_call(
+                edit,
+                &text(lines, edit, false),
+                &text(lines, edit, true),
+                true,
+            ));
+        }
+        rows
+    }
+
+    fn time_cache_misses(
+        state: &StructuredViewState,
+        theme: &Theme,
+        frames: usize,
+    ) -> (std::time::Duration, std::time::Duration) {
+        let mut terminal = Terminal::new(TestBackend::new(160, 50)).expect("terminal");
+        let mut times: Vec<_> = (0..frames)
+            .map(|_| {
+                *state.transcript_cache.borrow_mut() = None;
+                let start = std::time::Instant::now();
+                terminal
+                    .draw(|f| {
+                        render(f, f.area(), theme, state, true);
+                    })
+                    .expect("draw");
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        (times[frames / 2], times[frames * 99 / 100])
+    }
+
     /// `cargo test --profile dev-release --lib bench_structured_render -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -5646,20 +4401,17 @@ mod tests {
                 times[FRAMES / 2],
                 times[FRAMES * 99 / 100]
             );
-            let mut miss_times: Vec<_> = (0..FRAMES)
-                .map(|_| {
-                    *state.transcript_cache.borrow_mut() = None;
-                    let start = Instant::now();
-                    draw();
-                    start.elapsed()
-                })
-                .collect();
-            miss_times.sort();
-            println!(
-                "render cache-miss rows={n} p50={:?} p99={:?}",
-                miss_times[FRAMES / 2],
-                miss_times[FRAMES * 99 / 100]
-            );
+            let (p50, p99) = time_cache_misses(&state, &theme, FRAMES);
+            println!("render cache-miss rows={n} p50={p50:?} p99={p99:?}");
+        }
+        for (edits, big_every) in [(200, 10), (100, 1)] {
+            let mut state = test_state();
+            state.transcript.set_rows(bench_edit_rows(edits, big_every));
+            let (p50, p99) = time_cache_misses(&state, &theme, 50);
+            println!("render cache-miss edits={edits} p50={p50:?} p99={p99:?}");
+            *state.tool_diffs.borrow_mut() = DiffMemo::default();
+            let (cold, _) = time_cache_misses(&state, &theme, 1);
+            println!("render cold-memo edits={edits} took={cold:?}");
         }
 
         let rows = bench_rows(20_000);

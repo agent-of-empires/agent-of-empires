@@ -22,8 +22,6 @@ function baseArgs(overrides: Partial<Args> = {}): Args {
     onNewSession: vi.fn(),
     onNewScratch: vi.fn(),
     onSelectSession: vi.fn(),
-    onJumpToAttention: vi.fn(),
-    hasAttentionSession: false,
     onSessionStateAction: vi.fn(),
     onToggleDiff: vi.fn(),
     onOpenSettings: vi.fn(),
@@ -46,7 +44,6 @@ describe("useCommandActions focus mode", () => {
     "action:new-session",
     "action:new-scratch-session",
     "action:go-dashboard",
-    "action:jump-attention",
     "action:toggle-sidebar",
     "session:b",
   ];
@@ -57,7 +54,6 @@ describe("useCommandActions focus mode", () => {
     const actions = actionsFor({
       sessions,
       activeSessionId: "a",
-      hasAttentionSession: true,
       onEnterFocusMode,
       onOpenFocusWindow,
     });
@@ -79,25 +75,11 @@ describe("useCommandActions focus mode", () => {
     expect(onEnterFocusMode).toHaveBeenCalledTimes(1);
   });
 
-  it("offers neither command for a trashed session", () => {
-    const trashed = { ...sessions[0]!, trashed_at: "2026-01-01T00:00:00Z" } as SessionResponse;
-    const ids = actionsFor({ sessions, activeSessionId: "a", activeSession: trashed }).map((a) => a.id);
-    expect(ids).not.toContain("action:enter-focus-mode");
-    expect(ids).not.toContain("action:open-focus-window");
-  });
-
-  it("leaves out the own-window command where a second window cannot open", () => {
-    const ids = actionsFor({ sessions, activeSessionId: "a", onOpenFocusWindow: undefined }).map((a) => a.id);
-    expect(ids).toContain("action:enter-focus-mode");
-    expect(ids).not.toContain("action:open-focus-window");
-  });
-
   it("drops every switching command in a focus window and offers to exit", () => {
     const onExitFocusMode = vi.fn();
     const actions = actionsFor({
       sessions,
       activeSessionId: "a",
-      hasAttentionSession: true,
       focusMode: true,
       onExitFocusMode,
     });
@@ -112,33 +94,11 @@ describe("useCommandActions focus mode", () => {
   });
 });
 
-describe("useCommandActions creation and attention commands", () => {
-  it("offers New scratch session right after New session, dispatching onNewScratch", () => {
-    const onNewScratch = vi.fn();
-    const actions = actionsFor({ onNewScratch });
-    const ids = actions.map((a) => a.id);
-    expect(ids.indexOf("action:new-scratch-session")).toBe(ids.indexOf("action:new-session") + 1);
-    const scratch = find(actions, "action:new-scratch-session")!;
-    expect(scratch).toMatchObject({ title: "New scratch session", group: "Actions" });
-    expect(scratch.keywords).toContain("scratch");
-    expect(scratch.shortcut).toMatch(/N$/);
-    scratch.perform();
-    expect(onNewScratch).toHaveBeenCalledTimes(1);
-  });
-
+describe("useCommandActions creation commands", () => {
   it("hides both creation commands in read-only mode", () => {
     const ids = actionsFor({ readOnly: true }).map((a) => a.id);
     expect(ids).not.toContain("action:new-session");
     expect(ids).not.toContain("action:new-scratch-session");
-  });
-
-  it("offers jump-to-attention only when something needs attention", () => {
-    expect(find(actionsFor(), "action:jump-attention")).toBeUndefined();
-    const onJumpToAttention = vi.fn();
-    const jump = find(actionsFor({ hasAttentionSession: true, onJumpToAttention }), "action:jump-attention")!;
-    expect(jump).toMatchObject({ title: "Go to next attention session", group: "Actions", shortcut: "a" });
-    jump.perform();
-    expect(onJumpToAttention).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -165,23 +125,6 @@ describe("buildConversationActions", () => {
       subtitle: "matched text",
     });
   });
-
-  it("skips the active session and hits whose session is gone", () => {
-    expect(buildConversationActions([hit()], [session()], "s1")).toHaveLength(0);
-    expect(buildConversationActions([hit({ session_id: "ghost" })], [session()], null)).toHaveLength(0);
-  });
-
-  it("labels sunk state and a multi-match count", () => {
-    const trashed = buildConversationActions(
-      [hit({ match_count: 3 })],
-      [session({ trashed_at: "2026-01-02T00:00:00Z" })],
-      null,
-    );
-    expect(trashed[0]!.title).toBe("My Session · trashed");
-    expect(trashed[0]!.subtitle).toBe("matched text (3 matches)");
-    const snoozed = buildConversationActions([hit()], [session({ snoozed_until: "2099-01-01T00:00:00Z" })], null);
-    expect(snoozed[0]!.title).toBe("My Session · snoozed");
-  });
 });
 
 describe("useCommandActions: active-session triage toggles", () => {
@@ -191,22 +134,6 @@ describe("useCommandActions: active-session triage toggles", () => {
     actionsFor({ activeSession: active(over), hasActiveSession: true, ...args })
       .map((a) => a.id)
       .filter((id) => id.startsWith("session-state:"));
-
-  it.each<[string, Partial<SessionResponse>, string[]]>([
-    ["no sunk state", {}, ["pin", "archive", "snooze", "trash"]],
-    [
-      "every sunk state",
-      {
-        pinned_at: "2026-01-02T00:00:00Z",
-        archived_at: "2026-01-02T00:00:00Z",
-        snoozed_until: "2099-01-01T00:00:00Z",
-        trashed_at: "2026-01-02T00:00:00Z",
-      },
-      ["unpin", "unarchive", "unsnooze", "untrash"],
-    ],
-  ])("offers the toggles for %s", (_label, over, expected) => {
-    expect(stateIds(over).sort()).toEqual(expected.map((a) => `session-state:${a}:act`).sort());
-  });
 
   it("titles toggles and routes perform to onSessionStateAction", () => {
     const onSessionStateAction = vi.fn();

@@ -26,6 +26,8 @@ pub enum SendOutcome {
     Gone,
     /// The subscription is bound to a different VAPID key, so no send with ours can succeed.
     KeyMismatch,
+    /// 413: too large a message; says nothing about the subscription.
+    TooLarge,
     /// Any other 4xx except 429: the push service refused this request.
     Rejected,
     /// Timeout, connection error, 429 or 5xx; may succeed later.
@@ -44,6 +46,7 @@ impl SendOutcome {
             Self::Delivered => "delivered",
             Self::Gone => "gone",
             Self::KeyMismatch => "key-mismatch",
+            Self::TooLarge => "too-large",
             Self::Rejected => "rejected",
             Self::Failed => "failed",
         }
@@ -61,6 +64,7 @@ pub fn classify_response(status: u16, body: &str) -> SendOutcome {
         {
             SendOutcome::KeyMismatch
         }
+        413 => SendOutcome::TooLarge,
         429 => SendOutcome::Failed,
         400..=499 => SendOutcome::Rejected,
         _ => SendOutcome::Failed,
@@ -315,7 +319,7 @@ mod tests {
             ),
             (403, r#"{"reason":"BadJwtToken"}"#, Rejected),
             (400, r#"{"reason":"BadWebPushRequest"}"#, Rejected),
-            (413, r#"{"reason":"PayloadTooLarge"}"#, Rejected),
+            (413, r#"{"reason":"PayloadTooLarge"}"#, TooLarge),
             (429, r#"{"reason":"TooManyRequests"}"#, Failed),
             (500, "", Failed),
             (503, r#"{"reason":"ServiceUnavailable"}"#, Failed),
@@ -347,6 +351,7 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".to_string(),
+            client: None,
         };
 
         let body = encrypt_aes128gcm(&subscription, b"hello").expect("encrypt");

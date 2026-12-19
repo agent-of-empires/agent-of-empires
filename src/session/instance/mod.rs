@@ -5,10 +5,8 @@
 //! and adds its own `impl Instance` block.
 
 use crate::session::CaptureStorage;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::time::Timestamp;
@@ -104,8 +102,8 @@ pub(crate) use last_error::TmuxAbsence;
 pub use polling::PollerStart;
 pub use ready::{EnsureReadyError, EnsureReadyOutcome, SessionGone};
 pub(crate) use resume::{
-    LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, ResumeAttemptPolicy,
-    ResumeLaunchOptions,
+    LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, PinnedLaunchExited,
+    ResumeAttemptPolicy, ResumeLaunchOptions,
 };
 pub use resume::{LaunchIndeterminateCause, ManagedResumeCause};
 pub(crate) use sid_persist::{
@@ -115,7 +113,7 @@ pub(crate) use sid_persist::{
 pub use start::{LaunchSidOutcome, StartOutcome};
 pub(crate) use status::PassiveStatusPatch;
 pub(crate) use status::{
-    reports_tmux_session_gone, REFUSED_RESTART, TMUX_SERVER_UNREACHABLE_LEAD,
+    is_terminated, reports_tmux_session_gone, REFUSED_RESTART, TMUX_SERVER_UNREACHABLE_LEAD,
     TMUX_SESSION_GONE_LEAD,
 };
 pub use status::{
@@ -314,8 +312,8 @@ pub struct PendingInitialTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Stable machine-readable form of `error`, for the causes a client can act
-    /// on (`agent_folder_not_trusted`, `agent_bypass_not_accepted`,
-    /// `agent_waiting`, `input_line_busy`).
+    /// on (`agent_folder_not_trusted`, `agent_folder_trust_refused`,
+    /// `agent_bypass_not_accepted`, `agent_waiting`, `input_line_busy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     /// Identifies this turn across reloads, so state kept for one turn never
@@ -752,6 +750,11 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at: Option<Timestamp>,
 
+    /// The user named this account, so `acp.rate_limit_prefer_first_account` leaves the
+    /// session on it. Choosing the pool's plain agent clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_pinned: bool,
+
     /// Trash marker: the session is soft-deleted. A trashed row is hidden
     /// from every normal and archived view (trash is its own bucket, see
     /// `effective_bucket()`), its live processes are stopped, but its
@@ -873,9 +876,10 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub queued_prompt_next_seq: u64,
 
-    /// Digests of submission IDs that left the queue or began a worker handoff.
+    /// Digests of submission IDs that left the queue or began a worker handoff, oldest first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) prompt_receipts: Option<BTreeMap<String, crate::acp::dispatch::PromptReceipt>>,
+    pub(crate) prompt_receipts:
+        Option<indexmap::IndexMap<String, crate::acp::dispatch::PromptReceipt>>,
 
     /// Explicit ACP approval-mode id this session should run under (#2897),
     /// applied via `session/set_mode` after every worker (re)spawn, taking
@@ -1130,7 +1134,8 @@ pub struct Instance {
     pub acp_session_id: Option<String>,
 
     /// Set when this session was imported from an existing Claude Code
-    /// session on disk. While true, the next structured spawn seeds the
+    /// session on disk, or switched to Structured view with its terminal
+    /// conversation. While true, the next structured spawn seeds the
     /// event store from the agent's `session/load` history replay (instead
     /// of suppressing it like a normal reattach does) so the imported
     /// transcript renders. Cleared once the load completes and the history

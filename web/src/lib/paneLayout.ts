@@ -532,6 +532,13 @@ function ownerLive(live: ReadonlySet<string>) {
   };
 }
 
+/** The Sessions with a stored layout or a stored terminal tab. */
+export function storedLayoutSessionIds(): string[] {
+  const s = readStore();
+  const owners = (s.terminals ?? []).flatMap((t) => parseTerminalTabId(t.id)?.sessionId ?? []);
+  return [...Object.keys(s.sessions), ...owners];
+}
+
 /** Drops saved layouts of Sessions not in `live` and terminal tabs of their shells, writes v4 if it was read from
  *  an older store, then deletes the old stores. */
 export function sweepOrphanPaneLayouts(live: ReadonlySet<string>): void {

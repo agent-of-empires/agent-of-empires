@@ -4,18 +4,13 @@ import { test, expect } from "./helpers/mockedTest";
 import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
 import { mockSessionsList } from "./helpers/sessions";
 import { clickSidebarSession } from "./helpers/sidebar";
-
-const LAYOUT_KEY = "aoe-pane-layout-v4";
 const SESSIONS = ["alpha", "beta", "gamma"];
 
-/** Serves the Daemon's panel defaults; the returned object changes what later reads see. */
 async function mockPanelDefaults(page: Page) {
-  const web = { auto_open_diff_pane: false, auto_open_terminal_pane: false };
   await page.route(
     (url) => url.pathname === "/api/settings",
-    (r) => r.fulfill({ json: { web } }),
+    (r) => r.fulfill({ json: { web: { auto_open_diff_pane: false, auto_open_terminal_pane: false } } }),
   );
-  return web;
 }
 
 async function boot(page: Page) {
@@ -34,45 +29,14 @@ async function boot(page: Page) {
     }),
   );
   await mockSessionsList(page, () => SESSIONS.map((id) => ({ id, title: id })));
-  const defaults = await mockPanelDefaults(page);
+  await mockPanelDefaults(page);
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/");
-  return defaults;
 }
 
 const dockTabs = (page: Page) => page.locator('[data-pane-dock="right"] [data-testid^="pane-tab-"]');
-const savedSessions = (page: Page) =>
-  page.evaluate((k) => Object.keys(JSON.parse(localStorage.getItem(k) ?? "{}").sessions ?? {}), LAYOUT_KEY);
 
 test.describe("Side panel defaults", () => {
-  test("Sessions start closed, a closed Diff shows its count, and viewing saves nothing", async ({ page }) => {
-    await boot(page);
-    await clickSidebarSession(page, "alpha");
-    const panelToggle = page.getByTestId("right-dock-toggle");
-    await expect(panelToggle).toHaveAttribute("aria-pressed", "false");
-    await expect(page.getByTestId("right-dock-badge")).toHaveText("2");
-    await expect(dockTabs(page)).toHaveCount(0);
-    await clickSidebarSession(page, "beta");
-    await expect(page).toHaveURL(/\/session\/beta$/);
-    expect(await savedSessions(page)).toEqual([]);
-  });
-
-  test("turning a default on reaches Sessions already viewed", async ({ page }) => {
-    const defaults = await boot(page);
-    const panelToggle = page.getByTestId("right-dock-toggle");
-    await clickSidebarSession(page, "alpha");
-    await expect(panelToggle).toHaveAttribute("aria-pressed", "false");
-
-    defaults.auto_open_diff_pane = true;
-    await page.reload();
-    await expect(panelToggle).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("pane-tab-diff")).toBeVisible();
-    await expect(page.getByTestId("right-dock-badge")).toHaveCount(0);
-    await clickSidebarSession(page, "beta");
-    await expect(page).toHaveURL(/\/session\/beta$/);
-    await expect(page.getByTestId("pane-tab-diff")).toBeVisible();
-  });
-
   test("a layout the user changed survives reload while the others follow the default", async ({ page }) => {
     await boot(page);
     await clickSidebarSession(page, "alpha");

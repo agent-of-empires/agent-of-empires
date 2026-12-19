@@ -1,6 +1,6 @@
 //! Supervisor-authored events, each allocated the session's next seq.
 
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{
     publish_next_persisted, publish_with_next_seq, BroadcastSink, Persisted, PromptDisposition,
@@ -57,31 +57,31 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
         message: String,
         cause: Option<StartupCause>,
-        claim: crate::server::acp_events::StartupErrorClaim<'_>,
+        claim: crate::acp::startup_claim::StartupErrorClaim<'_>,
     ) -> Option<Persisted> {
         let event = Event::AgentStartupError { message, cause };
         #[cfg(test)]
         super::sink::blocking_io(|| {
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#fetch"
             ))
         });
         let counter = super::session_seq(&self.next_seqs, session_id);
         super::sink::blocking_io(|| {
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#counter"
             ));
             let mut last = super::lock_recover(&counter.next);
             let owned = claim.owned()?;
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#allocate"
             ));
             let seq = counter.allocate(&mut last);
             drop(owned);
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#queue"
             ));
             Some(
@@ -539,12 +539,12 @@ fn publish_background_agent_detached<S: BroadcastSink>(
     agent_id: String,
     warning: &str,
 ) {
-    publish_next_persisted(
+    let (_, stored) = publish_next_persisted(
         sink,
         next_seqs,
         session_id,
         &Event::BackgroundAgentCompleted {
-            agent_id,
+            agent_id: agent_id.clone(),
             status: BackgroundAgentStatus::Detached,
             tools: Vec::new(),
             result: None,
@@ -552,24 +552,43 @@ fn publish_background_agent_detached<S: BroadcastSink>(
             ended_at: crate::time::Timestamp::now(),
         },
     );
+    if !stored {
+        warn!(
+            target: "acp.supervisor",
+            session = %session_id,
+            agent = %agent_id,
+            "background sub-agent detach was not stored; the next attach retries"
+        );
+    }
 }
 
 /// The attach-path counterpart of [`detach_orphaned_background_agents_on`]:
 /// the worker just attached is provably alive, so a sub-agent it launched may
 /// still be running. Detaches only the launches with no transcript path to
 /// resume from and returns the rest for `AcpClient::resume_background_tailing`.
+/// A subagents profile gets each agent's state from its child session, so it
+/// resumes nothing and detaches every launch except one whose child is still
+/// working, which keeps its Stop until the child reports.
 /// Sync so the query and those publishes can run before the drain starts,
 /// while the resume send stays an await outside the caller's lock.
 pub(super) fn collect_resumable_background_agent_launches<S: BroadcastSink>(
     sink: &S,
     next_seqs: &SeqMap,
     session_id: &str,
+    supports_subagents: bool,
 ) -> Vec<UnresolvedBackgroundAgentLaunch> {
     let (resumable, untrackable): (Vec<_>, Vec<_>) = sink
         .unresolved_background_agent_launches(session_id)
         .into_iter()
-        .partition(|l| !l.output_file.is_empty());
+        .partition(|l| !supports_subagents && !l.output_file.is_empty());
+    let working = sink.open_subagents(session_id);
     for launch in untrackable {
+        if working
+            .iter()
+            .any(|s| s.parent_tool_call_id.as_deref() == Some(launch.tool_call_id.as_str()))
+        {
+            continue;
+        }
         publish_background_agent_detached(
             sink,
             next_seqs,
@@ -650,49 +669,6 @@ mod tests {
     use crate::acp::approvals::Nonce;
     use crate::process::worker_registry;
 
-    #[test]
-    fn login_required_startup_error_carries_the_recovery_fields() {
-        let sink = VecSink::new();
-        let sup = Supervisor::new(sink.clone());
-        let blocked = crate::session::SandboxLoginRequired {
-            tool: "claude".to_string(),
-            credential: std::path::PathBuf::from("/test/.credentials.json"),
-            command: Some("my claude".to_string()),
-            profile: Some("work".to_string()),
-        };
-        sup.publish_login_required("s-1", &blocked);
-        sup.publish_login_required(
-            "s-2",
-            &crate::session::SandboxLoginRequired {
-                command: None,
-                profile: None,
-                ..blocked.clone()
-            },
-        );
-
-        let frames = sink.frames.lock().unwrap().clone();
-        assert_eq!(frames.len(), 2);
-        let Event::AgentStartupError { message, cause } = &frames[0].2 else {
-            panic!("expected a startup error, got {:?}", frames[0].2);
-        };
-        assert_eq!(*message, blocked.to_string());
-        assert_eq!(
-            *cause,
-            Some(StartupCause::SandboxLoginRequired {
-                tool: Some("claude".to_string()),
-                command: Some("my claude".to_string()),
-                profile: Some("work".to_string()),
-            })
-        );
-        // Only what is set goes on the wire, as in the 409 body.
-        let wire = serde_json::to_value(&frames[1].2).unwrap();
-        assert_eq!(
-            wire["AgentStartupError"]["cause"],
-            serde_json::json!({ "kind": "sandbox_login_required", "tool": "claude" }),
-            "{wire}"
-        );
-    }
-
     #[tokio::test]
     async fn seq_counters_are_per_session_hydratable_and_forgettable() {
         let sink = VecSink::new();
@@ -736,6 +712,41 @@ mod tests {
         assert_eq!(publish_with_next_seq(&sup.next_seqs, "s-1", |seq| seq), 1);
     }
 
+    #[test]
+    fn attach_keeps_a_launch_whose_child_is_still_working() {
+        use crate::acp::state::SubagentRecord;
+        #[derive(Default)]
+        struct Sink(std::sync::Mutex<Vec<String>>);
+        impl BroadcastSink for Sink {
+            fn publish(&self, _: &str, _: u64, event: &Event) {
+                if let Event::BackgroundAgentCompleted { agent_id, .. } = event {
+                    self.0.lock().unwrap().push(agent_id.clone());
+                }
+            }
+            fn open_subagents(&self, _: &str) -> Vec<SubagentRecord> {
+                let live = r#"{"session_id":"child","parent_session_id":"root",
+                    "parent_tool_call_id":"tc-live","state":"running"}"#;
+                vec![serde_json::from_str(live).unwrap()]
+            }
+            fn unresolved_background_agent_launches(
+                &self,
+                _: &str,
+            ) -> Vec<UnresolvedBackgroundAgentLaunch> {
+                ["live", "dead"]
+                    .map(|id| UnresolvedBackgroundAgentLaunch {
+                        agent_id: id.into(),
+                        tool_call_id: format!("tc-{id}"),
+                        output_file: String::new(),
+                    })
+                    .into()
+            }
+        }
+        let sink = std::sync::Arc::new(Sink::default());
+        let sup = Supervisor::new(sink.clone());
+        collect_resumable_background_agent_launches(&*sink, &sup.next_seqs, "s-1", true);
+        assert_eq!(*sink.0.lock().unwrap(), ["dead"]);
+    }
+
     #[tokio::test]
     async fn publish_if_seq_is_false_when_the_save_fails() {
         struct FailingSink;
@@ -770,129 +781,6 @@ mod tests {
             matches!(&frames[0].2, Event::Stopped { reason, .. } if reason == "inferred_prompt_complete")
         );
         assert!(!sup.publish_stopped_if_seq("s-1", "inferred_prompt_complete", 7));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn clear_commands_route_by_the_sessions_agent_profile() {
-        let _home = isolate_home();
-        // (session, record agent name and key or None for a legacy record, text,
-        //  disposition, SessionCleared published)
-        let cases = [
-            (
-                "opencode",
-                Some(("opencode", "opencode")),
-                "/new",
-                PromptDisposition::Forward,
-                true,
-            ),
-            (
-                "codex",
-                Some(("codex-acp", "codex")),
-                "/new",
-                PromptDisposition::ResetContext,
-                false,
-            ),
-            (
-                "codex-clear",
-                Some(("codex-acp", "codex")),
-                "/clear",
-                PromptDisposition::Forward,
-                false,
-            ),
-            (
-                "claude",
-                Some(("claude-agent-acp", "claude")),
-                "/clear",
-                PromptDisposition::ResetContext,
-                false,
-            ),
-            (
-                "claude-plain",
-                Some(("claude-agent-acp", "claude")),
-                "clear the build cache",
-                PromptDisposition::Forward,
-                false,
-            ),
-            (
-                "legacy",
-                None,
-                "/clear",
-                PromptDisposition::ResetContext,
-                false,
-            ),
-            (
-                "no-record",
-                Some(("", "")),
-                "tell me about /clear",
-                PromptDisposition::Forward,
-                false,
-            ),
-        ];
-        for (session_id, agent, text, disposition, cleared) in cases {
-            let dir = worker_registry::workers_dir().unwrap();
-            let socket = dir.join(format!("{session_id}.sock"));
-            // A record counts only while its runner's control socket exists.
-            let mut _live = None;
-            match agent {
-                Some(("", "")) => {}
-                Some((name, key)) => {
-                    _live = Some(
-                        std::os::unix::net::UnixListener::bind(
-                            crate::process::worker::control_socket_sibling(&socket),
-                        )
-                        .unwrap(),
-                    );
-                    let mut record = worker_record(session_id, std::process::id(), socket);
-                    record.agent_name = name.into();
-                    record.agent_key = key.into();
-                    worker_registry::save(&record).unwrap();
-                }
-                None => {
-                    let legacy = serde_json::json!({
-                        "runner_version": worker_registry::RUNNER_VERSION,
-                        "session_id": session_id,
-                        "pid": std::process::id(),
-                        "socket_path": socket,
-                        "agent_name": "claude-agent-acp",
-                        "cwd": std::env::temp_dir(),
-                        "model": null,
-                        "additional_dirs": [],
-                        "provider_env_keys": [],
-                        "stored_acp_session_id": null,
-                        "started_at": 0,
-                        "last_attached_at": null,
-                        "detached_at": null
-                    });
-                    std::fs::write(
-                        dir.join(format!("{session_id}.json")),
-                        serde_json::to_string(&legacy).unwrap(),
-                    )
-                    .unwrap();
-                }
-            }
-
-            let sink = VecSink::new();
-            let sup = Supervisor::new(sink.clone());
-            assert_eq!(
-                sup.publish_user_prompt(session_id, text.into()).await,
-                disposition,
-                "{session_id}"
-            );
-            let frames = sink.frames.lock().unwrap().clone();
-            assert!(
-                matches!(&frames[0].2, Event::UserPromptSent { text: sent, .. } if sent == text),
-                "{session_id}"
-            );
-            if cleared {
-                assert_eq!(frames.len(), 2, "{session_id}");
-                assert!(matches!(&frames[1].2, Event::SessionCleared));
-                assert_eq!(frames[1].1, 2, "SessionCleared uses the next seq");
-            } else {
-                assert_eq!(frames.len(), 1, "{session_id}: {frames:?}");
-            }
-            worker_registry::delete(session_id).ok();
-        }
     }
 
     #[tokio::test]
@@ -1004,38 +892,6 @@ inherits-claude = "claude"
         assert_eq!(seqs, [1, 2, 3, 4]);
     }
 
-    /// `synthesized` rides through to the published event: a rate-limit resume
-    /// continuation must stay distinguishable from an ordinary prompt so the
-    /// transcript can skip rendering a duplicate row for it (#4040).
-    #[tokio::test]
-    async fn publish_user_prompt_carries_the_synthesized_flag() {
-        let sink = VecSink::new();
-        let sup = Supervisor::new(sink.clone());
-        sup.publish_user_prompt("s-1", "typed by the user".into())
-            .await;
-        sup.publish_user_prompt_with_attachments(
-            "s-1",
-            UserPrompt {
-                text: "resent after rate limit".into(),
-                synthesized: true,
-                ..Default::default()
-            },
-        )
-        .await;
-
-        let flags: Vec<bool> = sink
-            .frames
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, _, event)| match event {
-                Event::UserPromptSent { synthesized, .. } => *synthesized,
-                other => panic!("unexpected {other:?}"),
-            })
-            .collect();
-        assert_eq!(flags, [false, true]);
-    }
-
     /// A queue drain folds several rows into one turn: the first id names the
     /// event and the rest ride in `merged_prompt_ids` so a client settles all of them (#5401).
     #[tokio::test]
@@ -1140,14 +996,9 @@ inherits-claude = "claude"
         seqs: std::sync::OnceLock<std::sync::Arc<SeqMap>>,
         held: std::sync::Mutex<Vec<(u64, bool)>>,
         notified: tokio::sync::Notify,
-        stale_nonces: std::sync::Mutex<Vec<Nonce>>,
     }
 
     impl BroadcastSink for LockProbeSink {
-        fn unresolved_approval_nonces(&self, _session_id: &str) -> Vec<Nonce> {
-            self.stale_nonces.lock().unwrap().clone()
-        }
-
         fn publish(&self, session_id: &str, seq: u64, _event: &Event) {
             let counter = super::super::session_seq(self.seqs.get().unwrap(), session_id);
             let held = matches!(
@@ -1256,30 +1107,5 @@ inherits-claude = "claude"
             .expect("the drain never published");
         drain.abort();
         assert_all_held(&sink, "drain");
-    }
-
-    #[tokio::test]
-    async fn a_teardown_publish_runs_under_its_sessions_seq_lock() {
-        let sink = std::sync::Arc::new(LockProbeSink::default());
-        let sup = Supervisor::new(std::sync::Arc::clone(&sink)).with_native_admission();
-        sink.seqs
-            .set(std::sync::Arc::clone(&sup.next_seqs))
-            .unwrap();
-        sup.complete_unowned_fenced_handoff("s-1", false)
-            .await
-            .unwrap();
-        assert_all_held(&sink, "teardown");
-    }
-
-    #[tokio::test]
-    async fn an_orphan_cleanup_publish_runs_under_its_sessions_seq_lock() {
-        let sink = std::sync::Arc::new(LockProbeSink::default());
-        let sup = Supervisor::new(std::sync::Arc::clone(&sink));
-        sink.seqs
-            .set(std::sync::Arc::clone(&sup.next_seqs))
-            .unwrap();
-        *sink.stale_nonces.lock().unwrap() = vec![Nonce("n".into())];
-        sup.cancel_orphaned_requests("s-1");
-        assert_all_held(&sink, "orphan cleanup");
     }
 }

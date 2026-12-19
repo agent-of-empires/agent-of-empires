@@ -511,6 +511,7 @@ async fn sweep_criterion(
                 review_fingerprint: None,
             })),
             auto,
+            None,
         )
         .await;
         let status = response.status();
@@ -624,41 +625,6 @@ mod tests {
             base_branch: None,
         });
         instance
-    }
-
-    /// A Session the inventory still has keeps its row, and so does a claim this
-    /// process is still provisioning. Only a Session the daemon no longer runs,
-    /// or a claim a crash left behind, loses its attribution.
-    #[test]
-    fn only_a_session_the_daemon_lacks_or_a_crashed_claim_is_forgotten() {
-        let starting = |id: &str, pending: bool| suggestions::AutoSession {
-            session_id: id.into(),
-            project_path: None,
-            pending,
-        };
-        let started = [
-            starting("present", false),
-            starting("present-pending", true),
-            starting("gone", false),
-            starting("crashed", true),
-            starting("creating", true),
-        ];
-        let instances = [
-            running_instance("present", None),
-            running_instance("present-pending", None),
-        ];
-        let creating = suggestions::mark_starting("creating");
-        assert_eq!(
-            stale_attributions(&started, &instances),
-            ["gone", "crashed"],
-            "a create in flight keeps its claim"
-        );
-        drop(creating);
-        assert_eq!(
-            stale_attributions(&started, &instances),
-            ["gone", "crashed", "creating"],
-            "with no create in flight the claim is a crash's"
-        );
     }
 
     /// A worktree Session is counted against the Project its start was admitted

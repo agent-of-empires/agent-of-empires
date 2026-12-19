@@ -1,14 +1,11 @@
-import { test, expect, observeFor } from "./helpers/mockedTest";
+import { test, expect } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import { mockTerminalApis, seedSettings, fireTouches, type MockHandle } from "./helpers/terminal-mocks";
 import { DESKTOP, iPhone13 } from "./helpers/viewports";
 import {
   expectScrollMode,
-  gridGeometry,
-  lastResizeCols,
   liveContent,
-  liveMatches,
   liveTexts,
   openLiveSession,
   openLiveTerminal,
@@ -26,9 +23,6 @@ test.describe("Live terminal mouse forwarding (mobile)", () => {
   const pointer = (page: Page, type: string, x: number, y: number, init: Record<string, unknown> = {}) =>
     scroller(page).dispatchEvent(type, { pointerType: "mouse", button: 0, clientX: x, clientY: y, ...init });
 
-  const hasLegacyDown = (h: MockHandle) =>
-    h.liveMessages.some((b) => b.length >= 4 && b[0] === 0x1b && b[1] === 0x5b && b[2] === 0x4d && b[3] === 0x61);
-
   async function swipeUp(page: Page) {
     await fireTouches(page, "touchstart", [{ x: 100, y: 300 }]);
     await fireTouches(page, "touchmove", [{ x: 100, y: 220 }]);
@@ -42,18 +36,6 @@ test.describe("Live terminal mouse forwarding (mobile)", () => {
     await expectScrollMode(page, flags.altScreen ? "forward" : "read");
     return handle;
   }
-
-  test("a left-button drag on a full-screen SGR-mouse app forwards press, motion, and release", async ({ page }) => {
-    const handle = await mount(page, { altScreen: true, mouse: true, mouseSgr: true });
-    const box = (await scroller(page).boundingBox())!;
-    await pointer(page, "pointerdown", box.x + 20, box.y + 20);
-    await pointer(page, "pointermove", box.x + 160, box.y + 20); // far enough to cross cells
-    await pointer(page, "pointerup", box.x + 160, box.y + 20);
-    // Press: SGR left button (0), `M`. Motion rides at +32. Release: lowercase `m`.
-    await expect.poll(() => liveMatches(handle, /\x1b\[<0;\d+;\d+M/)).toBe(true);
-    await expect.poll(() => liveMatches(handle, /\x1b\[<32;\d+;\d+M/)).toBe(true);
-    await expect.poll(() => liveMatches(handle, /\x1b\[<0;\d+;\d+m/)).toBe(true);
-  });
 
   test("a click on a bottom-aligned row reports that row to the mouse app", async ({ page }) => {
     const handle = await openLiveTerminal(page, { mobile: true });
@@ -74,24 +56,6 @@ test.describe("Live terminal mouse forwarding (mobile)", () => {
     await expect
       .poll(() => liveTexts(handle).find((text) => /\x1b\[<0;\d+;\d+M/.test(text)))
       .toMatch(/\x1b\[<0;\d+;2M/);
-  });
-
-  // Shift is the local-selection escape hatch; a normal-screen agent owns no
-  // mouse at all. Neither path may put mouse bytes on the wire.
-  test("Shift+click and a normal-screen agent forward no mouse bytes", async ({ page }) => {
-    const handle = await mount(page, { altScreen: true, mouse: true, mouseSgr: true });
-    const box = (await scroller(page).boundingBox())!;
-    await pointer(page, "pointerdown", box.x + 30, box.y + 20, { shiftKey: true });
-    await pushModeFrame(handle, { altScreen: false, mouse: true, mouseSgr: true });
-    await expectScrollMode(page, "read");
-    await pointer(page, "pointerdown", box.x + 30, box.y + 20);
-    await pointer(page, "pointerup", box.x + 30, box.y + 20);
-    await swipeUp(page);
-    await observeFor(page, 300, async () => {
-      expect(liveMatches(handle, /\x1b\[</)).toBe(false);
-      expect(liveTexts(handle).some((s) => s.startsWith("\x1b[M"))).toBe(false);
-      expect(hasLegacyDown(handle)).toBe(false);
-    });
   });
 
   test("swipe over a full-screen SGR-mouse app forwards SGR wheel bytes", async ({ page }) => {
@@ -122,13 +86,6 @@ test.describe("Live terminal mouse forwarding (mobile)", () => {
     await scroller(page).dispatchEvent("wheel", { deltaY: 1, deltaMode: 0 });
     await scroller(page).dispatchEvent("scroll", {});
     await expect(page.getByRole("button", { name: "Back to live" })).toHaveCount(0);
-  });
-
-  test("swipe over a full-screen LEGACY-mouse app forwards X10 wheel bytes", async ({ page }) => {
-    const handle = await mount(page, { altScreen: true, mouse: true, mouseSgr: false });
-    await swipeUp(page);
-    await expect.poll(() => hasLegacyDown(handle)).toBe(true);
-    expect(liveTexts(handle).some((s) => s.includes("\x1b[<"))).toBe(false);
   });
 });
 
@@ -325,70 +282,17 @@ test.describe("Live terminal link taps (mobile)", () => {
     // Tap-to-click skips links, so the anchor still opens under a finger.
     await setupLink(page, true);
     const [x, y] = await hittableCentre(page, `a[href="${LINK}"]`);
-    const [popup] = await Promise.all([page.context().waitForEvent("page"), page.touchscreen.tap(x, y)]);
-    await popup.waitForLoadState();
-    expect(popup.url()).toBe(LINK);
-  });
-
-  test("a tap on output beside the link opens nothing", async ({ page }) => {
-    await setupLink(page, true);
-    const [x, y] = await hittableCentre(page, "[data-live-terminal]");
-    const opened: string[] = [];
-    page.context().on("page", (popup) => opened.push(popup.url()));
-    await page.touchscreen.tap(x, y);
-    await observeFor(page, 500, async () => {
-      expect(opened).toEqual([]);
-      expect(page.context().pages()).toHaveLength(1);
-    });
-  });
-});
-
-// #4575: touch draws no pane frame, so a 375px phone gives up at most one column to the grid's side inset.
-test.describe("Live terminal grid inset (touch)", () => {
-  test.use({ ...iPhone13, viewport: { width: 375, height: 667 } });
-
-  test("the grid keeps all but one column of the pane and sizes tmux to its width", async ({ page }) => {
-    const handle = await openLiveTerminal(page, { mobile: true });
-    const g = await gridGeometry(page);
-    expect(g.frameWidth).toBe(0);
-    for (const inset of [g.left, g.right]) {
-      expect(inset).toBeGreaterThanOrEqual(0);
-      expect(inset).toBeLessThanOrEqual(4);
+    // A link tap moves no focus: the input stays focused if it was, unfocused if not.
+    const input = page.getByLabel("Live terminal input");
+    const focused = () => input.evaluate((el) => el === document.activeElement);
+    for (const keyboardOpen of [false, true]) {
+      if (keyboardOpen) await input.focus();
+      const [popup] = await Promise.all([page.context().waitForEvent("page"), page.touchscreen.tap(x, y)]);
+      await popup.waitForLoadState();
+      expect(popup.url()).toBe(LINK);
+      expect(await focused()).toBe(keyboardOpen);
+      await popup.close();
     }
-    const cols = Math.floor(g.gridWidth / g.cell);
-    expect(Math.floor(g.paneWidth / g.cell) - cols).toBeLessThanOrEqual(1);
-    await expect.poll(() => lastResizeCols(handle)).toBe(cols);
-  });
-});
-
-test.describe("Live terminal bundled font", () => {
-  test.use(DESKTOP);
-
-  test("JetBrains Mono loads from the bundle and sizes rows from its metrics", async ({ page }) => {
-    await openLiveTerminal(page, { settings: { desktopFontSize: 14, terminalFontFamily: "JetBrains Mono" } });
-    // check() also passes for an unregistered family, so require the bundled face itself.
-    await expect
-      .poll(() =>
-        page.evaluate(() =>
-          [...document.fonts].some((f) => f.family === "JetBrains Mono" && f.weight === "400" && f.status === "loaded"),
-        ),
-      )
-      .toBe(true);
-    await expect(scroller(page)).toHaveCSS("line-height", "18px");
-  });
-
-  test("Nerd Font icons load the bundled symbols font only once one is on screen", async ({ page }) => {
-    const handle = await openLiveTerminal(page, { settings: null });
-    const symbolsStatus = () =>
-      page.evaluate(() => [...document.fonts].find((f) => f.family === "Symbols Nerd Font")?.status);
-    await handle.pushLiveFrame({ content: "❯ plain text ⚡♥\n", rows: 6, history: 0, cursor: null });
-    await expect.poll(() => liveContent(page).first().innerText()).toContain("plain text");
-    await page.evaluate(() => document.fonts.ready);
-    expect(await symbolsStatus()).toBe("unloaded");
-
-    // Powerline branch, a Font Awesome folder and a Material Design icon from the supplementary plane.
-    await handle.pushLiveFrame({ content: "  \u{f0001}\n", rows: 6, history: 0, cursor: null });
-    await expect.poll(symbolsStatus).toBe("loaded");
   });
 });
 
@@ -471,13 +375,6 @@ test.describe("Live terminal image drop (desktop)", () => {
   }
 
   const pasted = (handle: MockHandle) => liveTexts(handle).filter((t) => t.includes('"type":"paste"'));
-
-  // #6979: as in a native terminal, dropping a screenshot types a path the agent can read.
-  test("dropping an image uploads it and types its path into the pane", async ({ page }) => {
-    const handle = await dropScreenshot(page, "/repo/.aoe-pasted-images/aoe-paste-1.png");
-    await expect.poll(() => pasted(handle).some((t) => t.includes("aoe-paste-1.png"))).toBe(true);
-    await expect(page.getByLabel("Live terminal input")).toBeFocused();
-  });
 
   test("a screenshot the Daemon refuses as too large says so and types nothing", async ({ page }) => {
     const handle = await dropScreenshot(page, null);

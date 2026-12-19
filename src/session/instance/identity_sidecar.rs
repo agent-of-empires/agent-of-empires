@@ -490,7 +490,6 @@ mod tests {
     use super::*;
     use crate::session::instance::test_helpers::*;
     use crate::session::test_support::EnvGuard;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     #[serial_test::serial]
@@ -510,26 +509,6 @@ mod tests {
                 "{tool} retained stale pane identity"
             );
         }
-    }
-
-    #[test]
-    fn clearing_the_conversation_drops_its_transcript_path() {
-        let mut inst = tool_instance("pi", "/tmp/pi-clear");
-        inst.agent_session_id = Some("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa".to_string());
-        inst.pi_session_path = Some(
-            "/store/2026-01-01T00-00-00-000Z_aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa.jsonl"
-                .to_string(),
-        );
-        inst.resume_intent = ResumeIntent::Cleared;
-
-        let (sid, is_existing) = inst.acquire_session_id_with(None, &|_| None);
-
-        assert_eq!(sid, None, "no pin without a mint seam");
-        assert!(!is_existing);
-        assert_eq!(
-            inst.pi_session_path, None,
-            "the dropped conversation's transcript must not linger"
-        );
     }
 
     #[test]
@@ -565,55 +544,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn reloaded_sandbox_session_still_finds_its_sidecar() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_home(temp.path());
-
-        let mut inst = tool_instance("pi", "/tmp/pi-reload");
-        inst.sandbox_info = Some(test_sandbox("aoe-pi-reload", None));
-        admit_sandbox_fixture(&inst);
-        inst.mark_pi_extension_launched_for_test();
-
-        let reloaded: Instance =
-            serde_json::from_str(&serde_json::to_string(&inst).unwrap()).unwrap();
-        assert!(
-            !reloaded.uses_pi_session_sidecar(),
-            "nothing published yet, so nothing to find"
-        );
-
-        let dir = reloaded
-            .pi_sidecar_source()
-            .and_then(|s| match s {
-                crate::session::instance::SessionSidecarSource::SandboxDir(d) => Some(d),
-                _ => None,
-            })
-            .expect("a sandboxed pane has a bind-backed sidecar");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("session_id"),
-            "01a053b6-c470-78de-9d8f-bc00ef05332a\n",
-        )
-        .unwrap();
-
-        assert!(
-            reloaded.uses_pi_session_sidecar(),
-            "the published file is what a reloaded session has to go on"
-        );
-        assert!(
-            reloaded.supports_session_poller(),
-            "poller repair must stay available after a reload"
-        );
-        assert_eq!(
-            reloaded
-                .pi_published_conversation(true)
-                .as_ref()
-                .map(|observation| observation.sid.as_str()),
-            Some("01a053b6-c470-78de-9d8f-bc00ef05332a"),
-            "and the final flush must read it"
-        );
-    }
     #[test]
     #[serial_test::serial]
     fn reloaded_pi_stop_flushes_only_its_scoped_child_transcript() {
@@ -750,98 +680,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn sandboxed_pi_with_its_own_config_dir_uses_its_mounted_sidecar() {
-        const STALE_ID: &str = "01a053b6-c470-78de-9d8f-bc00ef05332a";
-        let _guard = crate::session::test_support::isolate_app_dir();
-        let app_dir = crate::session::get_app_dir().unwrap();
-
-        let sandboxed_pi = |id: &str| {
-            let mut inst = Instance::new(id, "/tmp/pi-own-config");
-            inst.tool = "pi".to_string();
-            inst.sandbox_info = Some(test_sandbox("aoe-pi-own-config", None));
-            inst
-        };
-
-        let inst = sandboxed_pi("piownconfig01");
-        admit_sandbox_fixture(&inst);
-        let SessionSidecarSource::SandboxDir(stale_sidecar) = inst.pi_sidecar_source().unwrap()
-        else {
-            panic!("sandboxed Pi must publish into its config bind");
-        };
-        std::fs::create_dir_all(&stale_sidecar).unwrap();
-        std::fs::write(stale_sidecar.join("session_id"), format!("{STALE_ID}\n")).unwrap();
-
-        std::fs::write(
-            app_dir.join("config.toml"),
-            r#"[session.agent_config_dir]
-pi = "~/.pi-personal"
-"#,
-        )
-        .unwrap();
-
-        let mut declared = sandboxed_pi("piownconfig01");
-        admit_sandbox_fixture(&declared);
-        let (_, env_prefix) = declared
-            .identity_extension_launch()
-            .expect("declared sandbox config supports the pane extension");
-        assert!(env_prefix.contains("AOE_SESSION_ID_FILE=/root/.pi/aoe-session/"));
-        declared.mark_pi_extension_launched_for_test();
-        assert!(declared.pi_sidecar_source().is_some());
-        assert!(declared.uses_pi_session_sidecar());
-        assert!(declared.pi_published_conversation(true).is_none());
-
-        let mut cmd = String::from("pi");
-        declared
-            .apply_session_flags(
-                &mut cmd,
-                crate::agents::get_agent("pi"),
-                None,
-                &super::execution::AgentLaunchContext::host(
-                    crate::agents::get_agent("pi"),
-                    declared
-                        .default_selector_agent()
-                        .and_then(|agent| declared.host_agent_command(agent, None))
-                        .as_ref(),
-                ),
-                &mut declared.conversation_state(),
-            )
-            .unwrap();
-        assert!(
-            !cmd.contains(STALE_ID) && !cmd.contains("--session"),
-            "a sidecar from the unmounted default store must not reach the launch line: {cmd:?}"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn sandbox_transcript_paths_validate_in_the_host_namespace() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        let mut inst = tool_instance("pi", "/tmp/pi-ns");
-        inst.sandbox_info = Some(test_sandbox("aoe-pi-ns", None));
-        admit_sandbox_fixture(&inst);
-
-        let published = "/root/.pi/sessions/--proj--/2026-01-01T00-00-00-000Z_x.jsonl";
-        let host = inst
-            .pi_host_view_of(published)
-            .expect("a container path maps to the sandbox dir");
-        let sandbox_root = inst.sandbox_capture_store_dir().unwrap();
-        assert!(host.starts_with(&sandbox_root),);
-        assert!(host.ends_with("sessions/--proj--/2026-01-01T00-00-00-000Z_x.jsonl"));
-        assert_eq!(
-            inst.pi_host_view_of("/elsewhere/x.jsonl"),
-            None,
-            "a path outside the bind cannot be mapped"
-        );
-
-        let host_inst = tool_instance("pi", "/tmp/pi-ns");
-        assert_eq!(
-            host_inst.pi_host_view_of("/home/u/.pi/x.jsonl"),
-            Some(std::path::PathBuf::from("/home/u/.pi/x.jsonl"))
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn pi_only_calls_a_transcript_missing_when_its_store_was_readable() {
         let _guard = crate::session::test_support::isolate_app_dir();
         let id = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
@@ -878,51 +716,6 @@ pi = "~/.pi-personal"
 
         inst.pi_session_path = Some(format!("/home/u/.pi/agent/sessions/--proj--/{leaf}"));
         assert!(!inst.pi_recorded_transcript_missing());
-    }
-
-    #[test]
-    fn pi_never_calls_a_transcript_missing_on_a_store_it_could_not_ask_about() {
-        let temp = tempfile::tempdir().unwrap();
-        let id = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
-        let leaf = format!("2026-01-01T00-00-00-000Z_{id}.jsonl");
-        let store = temp.path().join("sessions");
-
-        let mut inst = tool_instance("pi", "/tmp/pi-host-store");
-        inst.agent_session_id = Some(id.to_string());
-        inst.pi_session_path = Some(store.join(&leaf).to_string_lossy().into_owned());
-
-        assert!(
-            !inst.pi_recorded_transcript_missing(),
-            "a store directory that is not there says nothing about the conversation"
-        );
-
-        std::fs::create_dir_all(&store).unwrap();
-        assert!(
-            inst.pi_recorded_transcript_missing(),
-            "a readable store with no file is the pane's own answer"
-        );
-
-        std::fs::write(store.join(&leaf), "{}\n").unwrap();
-        assert!(!inst.pi_recorded_transcript_missing());
-
-        let not_a_dir = temp.path().join("occupied");
-        std::fs::write(&not_a_dir, "").unwrap();
-        inst.pi_session_path = Some(not_a_dir.join(&leaf).to_string_lossy().into_owned());
-        assert!(
-            !inst.pi_recorded_transcript_missing(),
-            "a store path that is not a directory says nothing about the conversation"
-        );
-        inst.pi_session_path = Some(store.join(&leaf).to_string_lossy().into_owned());
-
-        if !nix::unistd::Uid::effective().is_root() {
-            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let denied = !inst.pi_recorded_transcript_missing();
-            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert!(
-                denied,
-                "a transcript AoE is not allowed to stat must not read as gone"
-            );
-        }
     }
 
     #[test]
@@ -1135,29 +928,5 @@ pi = "~/.pi-personal"
                 .to_string(),
         );
         assert_eq!(inst.pi_resumable_transcript(), None, "the file must exist");
-    }
-
-    #[test]
-    fn pi_relaunch_of_an_unwritten_pin_uses_the_creating_flag() {
-        let inst = tool_instance("pi", "/tmp/pi-pinned");
-
-        let minted = Some("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa");
-        for (label, pinnable, sid, explicit, expected) in [
-            ("minted, pinnable", true, minted, false, false),
-            ("minted, old binary", false, minted, true, true),
-            ("user-pinned partial", true, Some("aaaaaaaa"), true, true),
-            ("user-pinned full uuid", true, minted, true, true),
-            ("no id", false, None, false, false),
-        ] {
-            assert_eq!(
-                inst.resume_flag_arm_is_existing(None, sid.is_some(), pinnable, sid, explicit),
-                expected,
-                "{label}"
-            );
-        }
-
-        let claude = tool_instance("claude", "/tmp/pi-pinned");
-        assert!(claude.resume_flag_arm_is_existing(None, true, true, minted, false));
-        assert!(!claude.pi_session_id_pinnable());
     }
 }

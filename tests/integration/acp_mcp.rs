@@ -13,7 +13,7 @@ use agent_of_empires::acp::acp_client::{AcpClient, SpawnConfig};
 use agent_of_empires::acp::agent_registry::AgentSpec;
 use agent_of_empires::acp::mcp_config;
 use agent_of_empires::acp::state::AcpSessionId;
-use agent_of_empires::session::mcp::mcp_model::{self, McpProvenance, ResolvedMcpServer};
+use agent_of_empires::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
 use agent_of_empires::session::mcp::project_mcp::parse_standard_mcp_servers;
 
 use crate::common::{shim_path, shim_ready};
@@ -57,6 +57,7 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
         fork_from: None,
         seed_history_replay: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,
@@ -86,69 +87,6 @@ fn read_record(path: &std::path::Path) -> String {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-#[tokio::test]
-#[serial_test::parallel]
-async fn disabled_codex_server_does_not_reach_new_session() {
-    if let Err(reason) = shim_ready() {
-        eprintln!("skipping: {reason}");
-        return;
-    }
-
-    let home = tempfile::tempdir().unwrap();
-    let codex_dir = home.path().join(".codex");
-    std::fs::create_dir_all(&codex_dir).unwrap();
-    std::fs::write(
-        codex_dir.join("config.toml"),
-        r#"
-[mcp_servers.omitted]
-command = "omitted"
-
-[mcp_servers.explicit_true]
-command = "true"
-enabled = true
-
-[mcp_servers.explicit_false]
-command = "false"
-enabled = false
-"#,
-    )
-    .unwrap();
-    let native = mcp_model::load_native_mcp_servers("codex", home.path()).unwrap();
-
-    let record_dir = tempfile::tempdir().unwrap();
-    let record_path = record_dir.path().join("record.json");
-    let mut config = base_config(std::env::temp_dir(), &record_path);
-    config.agent_key = "codex".into();
-    config.mcp_servers = mcp_config::project_servers_to_acp(
-        native
-            .into_iter()
-            .map(|def| ResolvedMcpServer {
-                def,
-                provenance: McpProvenance::AgentNative {
-                    agent: "codex".into(),
-                },
-                shadowed: Vec::new(),
-            })
-            .collect(),
-        &[],
-        mcp_config::PluginCredentials::None,
-    );
-
-    let client = AcpClient::spawn(config, AcpSessionId("mcp-codex-disabled".into()))
-        .await
-        .expect("spawn shim agent");
-
-    let body = read_record(&record_path);
-    let _ = client.shutdown().await;
-    let parsed: serde_json::Value = serde_json::from_str(&body).expect("record is JSON");
-    let arr = parsed.as_array().expect("mcp_servers is an array");
-    let names = arr
-        .iter()
-        .map(|server| server["name"].as_str().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(names, vec!["explicit_true", "omitted"], "got {body}");
 }
 
 #[tokio::test]

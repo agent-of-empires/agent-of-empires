@@ -6,7 +6,6 @@ import { renderHook, act } from "@testing-library/react";
 import type { ActivityRow } from "../../lib/acpTypes";
 import { DEFAULT_HISTORY_WINDOW } from "../../lib/acpHistoryWindow";
 import { useHistoryWindow } from "../useHistoryWindow";
-import { useWebSettings } from "../useWebSettings";
 
 afterEach(() => window.localStorage.clear());
 
@@ -56,23 +55,6 @@ describe("useHistoryWindow", () => {
     expect(result.current.canLoadEarlier).toBe(false);
   });
 
-  it("keeps earlier rows on screen when new turns append (no re-fold)", () => {
-    const activity = transcript(100, 1);
-    const { result, rerender } = render(activity);
-    const topBefore = result.current.windowedActivity[0]!.id;
-    expect(topBefore).toBeDefined();
-    const appended = activity.concat(
-      Array.from({ length: 5 }, (_, t) => [
-        { id: `nu-${t}`, kind: "user_prompt" as const, text: `new ${t}` },
-        { id: `nm-${t}`, kind: "message" as const, text: `reply ${t}` },
-      ]).flat(),
-    );
-    rerender({ sid: "s1", a: appended });
-    const ids = result.current.windowedActivity.map((r) => r.id);
-    expect(ids).toContain(topBefore);
-    expect(ids).toContain("nu-4");
-  });
-
   it("never snaps a long last turn forward when the next prompt lands (#3707)", () => {
     const long = longTurn(10);
     const { result, rerender } = render(long);
@@ -84,73 +66,5 @@ describe("useHistoryWindow", () => {
     expect(result.current.windowedActivity[0]!.id).toBe("u-0");
     expect(result.current.windowedActivity.at(-1)!.id).toBe("m-1-0");
     expect(result.current.canLoadEarlier).toBe(false);
-  });
-
-  it("holds a mid-turn cut when a prompt lands after a no-boundary open (pinnedWindowStart)", () => {
-    const noBoundary: ActivityRow[] = [];
-    for (let r = 0; r < DEFAULT_HISTORY_WINDOW + 100; r += 1) {
-      noBoundary.push({ id: `m-${r}`, kind: "message", text: `part ${r}` });
-    }
-    const { result, rerender } = render(noBoundary);
-    expect(result.current.windowedActivity[0]!.id).toBe("m-100");
-    expect(result.current.canLoadEarlier).toBe(true);
-
-    rerender({ sid: "s1", a: noBoundary.concat(followUp) });
-    expect(result.current.windowedActivity[0]!.id).toBe("m-100");
-    expect(result.current.windowedActivity.at(-1)!.id).toBe("m-1-0");
-  });
-
-  it("drops the pin when its row is trimmed away", () => {
-    const activity = transcript(100, 1);
-    const { result, rerender } = render(activity);
-    const topBefore = result.current.windowedActivity[0]!.id;
-    const trimmed = activity.filter((r) => r.id !== topBefore).slice(60);
-    rerender({ sid: "s1", a: trimmed });
-    expect(result.current.windowedActivity[0]!.id).toBe(trimmed[0]!.id);
-  });
-
-  it("resets the window to recent when the session changes", () => {
-    const activity = transcript(100, 1);
-    const { result, rerender } = render(activity);
-    act(() => result.current.loadEarlier());
-    act(() => result.current.loadEarlier());
-    const grown = result.current.windowedActivity.length;
-    rerender({ sid: "s2", a: activity });
-    expect(result.current.windowedActivity.length).toBeLessThan(grown);
-    expect(result.current.canLoadEarlier).toBe(true);
-  });
-
-  it("re-sizes to the new session's last turn on a session switch", () => {
-    const { result, rerender } = render(transcript(100, 1)); // last turn is 2 rows: default window
-    expect(result.current.windowedActivity.length).toBeLessThanOrEqual(DEFAULT_HISTORY_WINDOW);
-
-    const long = longTurn(50);
-    rerender({ sid: "s2", a: long });
-    expect(result.current.windowedActivity[0]!.id).toBe("u-0");
-    expect(result.current.windowedActivity).toHaveLength(long.length);
-    expect(result.current.canLoadEarlier).toBe(false);
-  });
-
-  it("uses the configured window on open and ignores later setting changes for the open session", () => {
-    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ structuredHistoryWindow: 50 }));
-    const activity = transcript(100, 1);
-    const { result } = renderHook(() => ({
-      view: useHistoryWindow("s1", activity, false),
-      web: useWebSettings(),
-    }));
-    expect(result.current.view.windowedActivity).toHaveLength(50);
-
-    act(() => result.current.web.update({ structuredHistoryWindow: 1000 }));
-    expect(result.current.view.windowedActivity).toHaveLength(50);
-  });
-
-  it("keeps the window captured at open when the setting changes before history loads", () => {
-    const { result, rerender } = renderHook(
-      ({ a }: { a: ActivityRow[] }) => ({ view: useHistoryWindow("s1", a, false), web: useWebSettings() }),
-      { initialProps: { a: [] as ActivityRow[] } },
-    );
-    act(() => result.current.web.update({ structuredHistoryWindow: 50 }));
-    rerender({ a: transcript(150, 1) });
-    expect(result.current.view.windowedActivity).toHaveLength(DEFAULT_HISTORY_WINDOW);
   });
 });

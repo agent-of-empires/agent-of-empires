@@ -29,6 +29,7 @@ pub(crate) fn config() -> Value {
         }},
         "logging": {"targets": {"aoe": "debug"}},
         "acp": {
+            "default_agent": "claude",
             "allowed_agents": ["claude"],
             "rate_limit_failover_accounts": ["work"],
             "acp_defaults": {"claude": {
@@ -41,6 +42,7 @@ pub(crate) fn config() -> Value {
         },
         "session": {
             "default_tool": "claude",
+            "default_instructions": "be terse",
             "agent_extra_args": {"claude": "--verbose"},
             "agent_command_override": {"claude": "claude-dev"},
             "smart_rename_model": {"claude": "haiku"},
@@ -72,6 +74,7 @@ pub(crate) fn config() -> Value {
         },
         "tmux": {"socket_name": "aoe"},
         "systemd": {"memory_max": "1G"},
+        "web": {"notify_muted_plugins": ["acme.desks"]},
         "hooks": {"on_create": ["make"], "on_launch": ["make"], "on_destroy": ["make"]},
         "host_hooks": {"before_start": ["a"], "before_session": ["b"], "before_destroy": ["c"]},
         "sound": {"server_volume": 0.5, "browser_volume": 0.5, "browser_scope": "hidden_tab"},

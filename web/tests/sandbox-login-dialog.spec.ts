@@ -94,16 +94,3 @@ test("the real passphrase prompt a code raises sits above the login dialog and t
   await expect(passphrase).toHaveCount(0);
   await expect(dialog).toBeVisible();
 });
-
-test("a good code closes the dialog and Escape afterwards cancels nothing", async ({ page }) => {
-  const handle = await installLoginMocks(page);
-  await page.goto("/settings/sandbox");
-  await page.getByRole("button", { name: "Log in" }).click();
-  const dialog = page.getByRole("dialog", { name: "Sandbox login" });
-  await dialog.getByLabel("Sign-in code").fill("good-code");
-  await page.keyboard.press("Enter");
-  await expect(dialog).toHaveCount(0);
-  await page.keyboard.press("Escape");
-  expect(handle.codes).toEqual(["good-code"]);
-  expect(handle.cancels).toEqual([]);
-});

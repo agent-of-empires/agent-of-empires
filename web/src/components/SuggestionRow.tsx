@@ -45,6 +45,10 @@ interface RowProps {
   title: string;
   /** Shown above the title when non-empty. */
   sourceRef?: string;
+  /** The item's associated record, when it is an http(s) link. */
+  sourceUrl?: string | null;
+  /** Provider display name for the source links' titles. */
+  providerName?: string | null;
   /** One line on wide screens, with this short reference (`#12`) ahead of the reason. */
   inlineRef?: string;
   reason: string;
@@ -64,26 +68,45 @@ interface RowProps {
   actions: ReactNode;
 }
 
+const externalUrl = (url: string | null | undefined) => (url && /^https?:\/\//i.test(url) ? url : null);
+
 /**
  * A `scope/name#n` reference that, when cut, loses the scope first and never the
  * trailing `#n`.
  */
-function SourceRef({ value }: { value: string }) {
+function SourceRef({ value, href, linkTitle }: { value: string; href?: string; linkTitle?: string }) {
   const hash = value.lastIndexOf("#");
   const head = hash > 0 ? value.slice(0, hash) : value;
   const tail = hash > 0 ? value.slice(hash) : "";
   const slash = head.indexOf("/");
   const scope = slash > 0 ? head.slice(0, slash + 1) : "";
   const name = slash > 0 ? head.slice(slash + 1) : head;
+  const content = (
+    <>
+      {scope && <span className="min-w-0 shrink-[100] truncate">{scope}</span>}
+      <span className="min-w-0 truncate">{name}</span>
+      {tail && <span className="shrink-0">{tail}</span>}
+    </>
+  );
   return (
     <p
       className="flex font-mono text-[11px] md:text-meta text-text-secondary"
       title={value}
       data-testid="suggestion-source-ref"
     >
-      {scope && <span className="min-w-0 shrink-[100] truncate">{scope}</span>}
-      <span className="min-w-0 truncate">{name}</span>
-      {tail && <span className="shrink-0">{tail}</span>}
+      {href ? (
+        <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={linkTitle}
+          className="flex min-w-0 hover:text-text-primary hover:underline"
+        >
+          {content}
+        </a>
+      ) : (
+        content
+      )}
     </p>
   );
 }
@@ -91,6 +114,8 @@ function SourceRef({ value }: { value: string }) {
 export function SuggestionRow({
   title,
   sourceRef,
+  sourceUrl,
+  providerName,
   inlineRef,
   reason,
   author,
@@ -102,6 +127,8 @@ export function SuggestionRow({
   select,
   actions,
 }: RowProps) {
+  const href = externalUrl(sourceUrl) ?? undefined;
+  const linkTitle = providerName ? `Open in ${providerName}` : "Open the associated record";
   return (
     <li
       className={`flex items-center gap-3 border-t border-surface-700/40 px-3 py-2.5 first:rounded-t-lg first:border-t-0 last:rounded-b-lg ${
@@ -119,7 +146,7 @@ export function SuggestionRow({
         />
       )}
       <div className={`min-w-0 flex-1 ${failure ? "max-md:basis-full" : ""}`}>
-        {sourceRef && <SourceRef value={sourceRef} />}
+        {sourceRef && <SourceRef value={sourceRef} href={href} linkTitle={linkTitle} />}
         <div className={inlineRef !== undefined ? "md:flex md:items-baseline md:gap-3" : ""}>
           <p className={`truncate text-sm text-text-primary ${stale ? "opacity-[0.55]" : ""} md:min-w-0 md:flex-1`}>
             {title}
@@ -127,7 +154,20 @@ export function SuggestionRow({
           <p className={`mt-0.5 truncate text-meta md:mt-0 md:flex-none md:max-w-[45%] text-text-secondary`}>
             {inlineRef && (
               <>
-                <span className="font-mono text-text-secondary">{inlineRef}</span>
+                {href ? (
+                  <a
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={linkTitle}
+                    data-testid="suggestion-inline-source-link"
+                    className="font-mono text-text-secondary hover:text-text-primary hover:underline"
+                  >
+                    {inlineRef}
+                  </a>
+                ) : (
+                  <span className="font-mono text-text-secondary">{inlineRef}</span>
+                )}
                 {" · "}
               </>
             )}

@@ -5,7 +5,7 @@
 
 import type { ThreadMessageLike } from "@assistant-ui/react";
 
-import { hasTodoArrayArgsText, parseJsonObject } from "../../lib/acpArgs";
+import { hasTodoArrayArgsText, leadingQuestion, parseJsonObject } from "../../lib/acpArgs";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes";
 import { type AgentProfile, DEFAULT_AGENT_PROFILE } from "../../lib/agentProfile";
@@ -16,6 +16,9 @@ export const SUBAGENT_TASK_NAME = "_aoe_subagent_task";
 export const TOOL_GROUP_NAME = "_aoe_tool_group";
 /** Synthetic part for a folded run of todo snapshots. */
 export const TODO_GROUP_NAME = "_aoe_todo_group";
+
+/** The label on a user row whose send got no answer: the Daemon may still run it, and a resend would be a new prompt. */
+export const UNCONFIRMED_SEND = "Not confirmed: it may still run. Check before sending it again.";
 
 /** Fewer than three items (calls plus thoughts) in a row stay inline; three or more fold, given two calls. */
 const TOOL_GROUP_MIN_RUN = 3;
@@ -30,6 +33,12 @@ export function clearFoldGeneration(rows: readonly ActivityRow[], showClearedTur
 function parseDate(iso: string): Date | undefined {
   const d = new Date(iso);
   return Number.isFinite(d.getTime()) ? d : undefined;
+}
+
+/** When a row's message was sent. Imported history has no such time, so it gets an invalid date:
+ *  assistant-ui fills a missing one with the current time. */
+function sentAt(row: ActivityRow): Date | undefined {
+  return row.imported ? new Date(NaN) : parseDate(row.at);
 }
 
 /** Rows rendered as an assistant blockquote callout, by kind. */
@@ -53,6 +62,7 @@ export function activityToThreadMessages(
   showClearedTurns = false,
   todosEnabled = true,
   profile: AgentProfile = DEFAULT_AGENT_PROFILE,
+  splitUnpromptedTurns = false,
 ): ThreadMessageLike[] {
   // Turns before the last /clear are forgotten by the model, so they fold by default.
   const start = showClearedTurns ? -1 : lastClearIndex(rows);
@@ -62,6 +72,7 @@ export function activityToThreadMessages(
   const messages: (ThreadMessageLike | AssistantBuilder)[] = [];
   let currentAssistant: AssistantBuilder | null = null;
   const builderByToolId = new Map<string, AssistantBuilder>();
+  let unpromptedTurn: number | undefined;
   const flushAssistant = () => {
     if (!currentAssistant) return;
     messages.push(currentAssistant);
@@ -73,7 +84,7 @@ export function activityToThreadMessages(
     extra: Partial<ThreadMessageLike> = {},
   ) => {
     flushAssistant();
-    messages.push({ id: row.id, role: "user", content, ...extra, createdAt: parseDate(row.at) });
+    messages.push({ id: row.id, role: "user", content, ...extra, createdAt: sentAt(row) });
   };
   const withCustom = (key: string, value: unknown) => ({ metadata: value ? { custom: { [key]: value } } : undefined });
 
@@ -85,7 +96,7 @@ export function activityToThreadMessages(
         id: `assistant-${row.id}`,
         role: "assistant",
         content: [{ type: "text", text: callout(row.text) }],
-        createdAt: parseDate(row.at),
+        createdAt: sentAt(row),
       });
       continue;
     }
@@ -98,7 +109,7 @@ export function activityToThreadMessages(
         id: `assistant-${row.id}`,
         role: "assistant",
         content: [{ type: "text", text: row.text }],
-        createdAt: parseDate(row.at),
+        createdAt: sentAt(row),
         ...withCustom("compactionSummary", true),
       });
       continue;
@@ -122,8 +133,17 @@ export function activityToThreadMessages(
       ];
       pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
         metadata:
-          row.originPlugin || row.originSession
-            ? { custom: { originPlugin: row.originPlugin, originSession: row.originSession } }
+          row.originPlugin || row.originSession || row.notSent || row.unconfirmed
+            ? {
+                custom: {
+                  originPlugin: row.originPlugin,
+                  originSession: row.originSession,
+                  notSent: row.notSent,
+                  unconfirmed: row.unconfirmed,
+                  attachmentsNotKept: row.attachmentsNotKept,
+                  sendFailure: row.sendFailure,
+                },
+              }
             : undefined,
       });
       continue;
@@ -138,12 +158,17 @@ export function activityToThreadMessages(
       continue;
     }
 
+    // With message times on, a Turn no prompt opened starts its own message, so it gets its own time.
+    if (splitUnpromptedTurns && row.unpromptedTurn !== undefined && row.unpromptedTurn !== unpromptedTurn) {
+      unpromptedTurn = row.unpromptedTurn;
+      flushAssistant();
+    }
     if (row.kind === "tool_start" && row.tool) {
       const parentId = row.tool.parent_tool_call_id;
       const parentBuilder = parentId ? builderByToolId.get(parentId) : undefined;
       // A sub-agent call whose card is outside these rows is never a row of its own.
       if (parentId && !parentBuilder) continue;
-      const builder = parentBuilder ?? (currentAssistant ??= new AssistantBuilder(row.id, row.at));
+      const builder = parentBuilder ?? (currentAssistant ??= new AssistantBuilder(row));
       builder.appendToolCall(row.tool, !!parentBuilder);
       builderByToolId.set(row.tool.id, builder);
     } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
@@ -162,12 +187,12 @@ export function activityToThreadMessages(
       );
     } else if (row.kind === "empty_output") {
       // A turn with no output (interactive-only slash commands) gets a muted note.
-      (currentAssistant ??= new AssistantBuilder(row.id, row.at)).appendText(`_${row.text}_`);
+      (currentAssistant ??= new AssistantBuilder(row)).appendText(`_${row.text}_`);
     } else if (row.kind === "thinking") {
-      (currentAssistant ??= new AssistantBuilder(row.id, row.at)).appendReasoning(row.text, row.messageStart);
+      (currentAssistant ??= new AssistantBuilder(row)).appendReasoning(row.text, row.messageStart);
     } else {
       // Message and unknown kinds render as text.
-      (currentAssistant ??= new AssistantBuilder(row.id, row.at)).appendText(row.text, row.messageStart);
+      (currentAssistant ??= new AssistantBuilder(row)).appendText(row.text, row.messageStart);
     }
   }
   flushAssistant();
@@ -214,9 +239,9 @@ class AssistantBuilder {
   /** A new agent message opened, possibly on an empty row, so the next text starts a paragraph. */
   private paragraphBreak = false;
 
-  constructor(id: string, createdAtIso: string) {
-    this.id = `assistant-${id}`;
-    this.createdAt = parseDate(createdAtIso);
+  constructor(row: ActivityRow) {
+    this.id = `assistant-${row.id}`;
+    this.createdAt = sentAt(row);
   }
 
   appendText(text: string, messageStart = false) {
@@ -238,7 +263,11 @@ class AssistantBuilder {
 
   /** assistant-ui parts carry no timestamps or titles, so they travel as namespaced args. */
   appendToolCall(tool: ToolCall, isChild = false) {
-    const argsObj = parseJsonObject(tool.args_preview, true) ?? {};
+    const parsed = parseJsonObject(tool.args_preview, true);
+    const argsObj = parsed ?? {};
+    // A cut preview is dropped here, so its leading question, which titles a question call, travels on.
+    const question = parsed ? null : leadingQuestion(tool.args_preview);
+    if (question) argsObj._aoe_question = question;
     if (tool.name) argsObj._aoe_title = tool.name;
     if (tool.started_at) argsObj._aoe_started_at = tool.started_at;
     if (tool.parent_tool_call_id) argsObj._aoe_parent_tool_call_id = tool.parent_tool_call_id;

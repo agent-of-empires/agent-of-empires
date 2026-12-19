@@ -267,9 +267,13 @@ native clients on the owner-verified Unix API retain the local-owner exemption.
 - **Step-up elevation**: writes that can plant code for, or widen, the next session spawn require passphrase confirmation valid for 15 minutes. This covers the `sandbox` and `worktree` sections plus `acp.restrict_agents`, `skills.auto_propagate`, `session.smart_rename_model`, and `session.inherit_host_environment`. The gate is per field; ordinary preference writes need no elevation. Passkey sign-in does not satisfy step-up.
 - **Local-only fields**: the agent-command surface and status-hook shell commands map names to arbitrary host commands, so the server rejects any PATCH touching them; they are editable only in the TUI on the host.
 
+The Daemon takes `AOE_SERVE_PASSPHRASE`, `AOE_CITYHALL_BUNDLE_TOKEN`, `AOE_DAEMON_TOKEN` and `AOE_DAEMON_PASSPHRASE` out of its own environment and out of a running tmux server's at startup, so new sessions do not inherit them; if tmux refuses, `aoe serve` prints a warning. To start the Daemon from a new pane later, set `AOE_SERVE_PASSPHRASE` there again: without it only the token protects the dashboard. Panes that were already open keep them until you restart the session, and agents running as your user can still read `serve.passphrase` and `serve.token`.
+
 The server also sets `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer` (the last prevents token leaks via Referer).
 
 ### Plugin pages
+
+A page that declares `split_view` starts at full size, and a session it opens shows in a pane below it. Close the pane to give the page its full size back. From 1024px wide, a button in the pane's header moves the session beside the page and back, and the browser remembers the choice for each page; from 768px to 1023px the session is always below. In a narrower window the page opens the session itself instead. Drag the divider, or focus it and use the arrow keys, to resize the panes.
 
 A plugin page is framed with `sandbox="allow-scripts allow-downloads"` and served under its own policy (see [Pages](../plugin-api.md#pages)), so its script runs in an opaque origin: it cannot read the dashboard's token, binding secret, storage or cookies, call the API, or navigate the dashboard; it can save files to the downloads folder, subject to the browser's download protections. The host inlines `/plugin-page-bridge.js` for a page that names it, and the page loads no other subresource. Because a frame load cannot send the device-binding header, the dashboard first mints a page ticket through a bound request. The ticket rides an `HttpOnly` cookie scoped to that page's URL, lasts 60 seconds, and authenticates only that page for the still-signed-in session that minted it; it never appears in the frame URL or document. That route is the only one framable, and only by the dashboard.
 
@@ -315,5 +319,7 @@ Both flags are repeatable and replayed across `aoe serve --restart`.
 ## Installing as a PWA
 
 Install the dashboard as a Progressive Web App: Chrome's **Install Agent of Empires**, Safari's **File > Add to Dock**, iOS **Share > Add to Home Screen**, or Android's install prompt. Use a stable Funnel or named-Cloudflare URL; a quick-tunnel URL changes on restart.
+
+On an iPhone with iOS 26 or later, the strip behind the clock follows the theme. An app added by an older version keeps a black strip: remove it from the Home Screen and add it again from Safari, then sign in and turn on notifications again.
 
 `aoe serve` keeps the Daemon running in the background; stop it with `aoe serve --stop`. The PWA returns to the last session on that device, or the dashboard if no session was selected or that session is gone. Stopping a foreground or background Daemon exits within about five seconds with open tabs; clients receive `1001` (going away) and reconnect when a new Daemon runs.

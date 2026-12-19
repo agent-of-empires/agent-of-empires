@@ -7,6 +7,7 @@ pub(crate) mod persisted_sample;
 pub mod profile_config;
 pub mod repo_config;
 pub mod settings_schema;
+pub(crate) mod stamp;
 
 use self::repo_config::{HooksConfig, HostHooksConfig};
 use super::get_app_dir;
@@ -17,6 +18,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOAD_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -569,6 +575,16 @@ pub struct AcpConfig {
         summary = "Start long lines wrapped. Each block still has its own switch."
     )]
     pub wrap_tool_output: bool,
+    /// Show a timestamp above each prompt and agent turn: the local time, with
+    /// the date when it isn't today. The dashboard shows the full date and time
+    /// on hover. Imported history shows none, since only its load time is known.
+    #[serde(default)]
+    #[setting(
+        label = "Show message times",
+        widget = "toggle",
+        summary = "Timestamps on each message. Hover one in the dashboard for the full date and time."
+    )]
+    pub show_message_times: bool,
     /// Show a dismissable reminder in the structured view once the agent's
     /// context window passes `compaction_reminder_percent`, suggesting
     /// `/compact`. Off by default: the composer's usage chip already
@@ -713,6 +729,19 @@ pub struct AcpConfig {
         web = "local_only:names accounts whose config directories hold credentials"
     )]
     pub rate_limit_failover_accounts: Vec<String>,
+    /// With failover on, treat `rate_limit_failover_accounts` as a preference order: a session
+    /// on one of them is created, started, restarted and woken by a prompt on the first account
+    /// that is not limited, unless the user pinned it by naming one account. Choosing the plain
+    /// agent frees it again. Order the pool from the smallest plan to the largest so the largest
+    /// stays the fallback.
+    #[serde(default)]
+    #[setting(
+        label = "Prefer the first free failover account",
+        widget = "toggle",
+        summary = "Start, restart and wake Sessions on the first failover account that is not limited, unless you named one account for them.",
+        web = "local_only:moves sessions between configured accounts"
+    )]
+    pub rate_limit_prefer_first_account: bool,
     /// Allow the web dashboard's "Update & restart" control to run the
     /// agent's `npm install -g <pkg>` on the host and respawn the worker.
     /// Off by default: the daemon executing a global package install is a
@@ -800,6 +829,7 @@ impl Default for AcpConfig {
             node_path: String::new(),
             show_tool_durations: true,
             wrap_tool_output: false,
+            show_message_times: false,
             compaction_reminder: false,
             compaction_reminder_percent: default_compaction_reminder_percent(),
             notice_display: NoticeDisplay::default(),
@@ -809,6 +839,7 @@ impl Default for AcpConfig {
             rate_limit_auto_resume: false,
             rate_limit_failover: false,
             rate_limit_failover_accounts: Vec::new(),
+            rate_limit_prefer_first_account: false,
             allow_agent_install: false,
             auto_install_adapters: true,
             acp_defaults: HashMap::new(),
@@ -2486,7 +2517,7 @@ impl SessionConfig {
             return resolved;
         }
         crate::agents::get_agent(tool)
-            .map(|agent| agent.resolved_binary().to_string())
+            .map(|agent| agent.binary.to_string())
             .unwrap_or_default()
     }
 
@@ -2758,6 +2789,18 @@ pub struct WebConfig {
     )]
     pub notify_wait_for_response_secs: u64,
 
+    /// Ids of plugins that may not send push notifications to the user's devices. Their messages
+    /// in AoE itself still show.
+    #[serde(default)]
+    #[setting(
+        label = "Notifications from plugins",
+        widget = "custom:plugin-notifications",
+        validate = "string_set",
+        global_only,
+        summary = "Turn a plugin off to silence it on your devices. Its messages in the dashboard still show."
+    )]
+    pub notify_muted_plugins: Vec<String>,
+
     /// Show the diff pane when a Session opens whose pane layout the user has
     /// not changed in this browser.
     #[serde(default)]
@@ -2828,6 +2871,7 @@ impl Default for WebConfig {
             notify_on_error: true,
             notify_on_wake_fire: true,
             notify_wait_for_response_secs: default_attention_wait_secs(),
+            notify_muted_plugins: Vec::new(),
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
@@ -3152,9 +3196,8 @@ pub struct ThemeConfig {
     pub color_mode: ColorMode,
     /// Off by default (0). Set a positive value to opt in: a freshly-stopped
     /// Idle session keeps a fresh-idle tint and an animated breathe icon for
-    /// this many minutes before snapping back to the static look, and is
-    /// treated as actionable by the `w` keybind. The time-since-stop column
-    /// is the separate "Show Session age" setting.
+    /// this many minutes before snapping back to the static look. The
+    /// time-since-stop column is the separate "Show Session age" setting.
     #[serde(default = "default_idle_decay_minutes")]
     #[setting(
         label = "Highlight Sessions that just finished",
@@ -3162,7 +3205,7 @@ pub struct ThemeConfig {
         min = 0,
         tui_only,
         web_tab = "layout",
-        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time, and w jumps to them."
+        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time."
     )]
     pub idle_decay_minutes: u64,
 }
@@ -3983,19 +4026,14 @@ pub struct TmuxConfig {
     pub socket_name: Option<String>,
 
     /// Render agent previews and the web dashboard's agent terminal from a
-    /// persistent VT channel (`tmux pipe-pane` into an in-process terminal
-    /// grid) instead of polling `capture-pane`. On tmux 3.8 or newer
-    /// keystrokes ride the same socket; older tmux keeps the `send-keys` fork
-    /// per keystroke. The paired host and container shells and every fallback
-    /// keep tmux's rendered capture, with OSC 52 forwarding through a raw
-    /// observer; a split window is composited from captured panes.
+    /// persistent VT channel instead of polling `capture-pane`.
     #[serde(default = "default_true")]
     #[setting(
         label = "Live terminal stream",
         widget = "toggle",
         advanced,
         global_only,
-        summary = "Faster terminal updates, and faster typing on tmux 3.8+. Turn off if a terminal glitches; applies to the next one you open."
+        summary = "Streams terminal output instead of polling. Turn off to troubleshoot display glitches."
     )]
     pub vt_live: bool,
 }
@@ -4570,7 +4608,12 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        Self::load_via(&read_file)
+        static MEMO: stamp::StampMemo<PathBuf, Config, 2> = stamp::StampMemo::new();
+        let path = config_path()?;
+        let state = state_path()?;
+        let config =
+            MEMO.get_or_load(path.clone(), [&path, &state], || Self::load_via(&read_file))?;
+        Ok(Config::clone(&config))
     }
 
     /// The `[mcp.toggles]` table alone, so an unrelated broken table or `state.toml` does not hide it.
@@ -4598,6 +4641,8 @@ impl Config {
     }
 
     pub(crate) fn load_via(read: ReadFile) -> Result<Self> {
+        #[cfg(test)]
+        LOAD_PARSES.with(|n| n.set(n.get() + 1));
         let table = Self::load_raw_table_via(read)?;
         let mut config: Config = table.try_into().map_err(|error: toml::de::Error| {
             let error = anyhow::Error::new(error);
@@ -4688,7 +4733,7 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     let app_dir = get_app_dir()?;
     let _flock = super::storage::acquire_storage_flock(&app_dir, CONFIG_LOCK_FILENAME)?;
 
-    let mut config = Config::load()?;
+    let mut config = Config::load_via(&read_file)?;
     let web_was_disabled = config
         .plugins
         .get("aoe.web")
@@ -4716,6 +4761,122 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
 
 pub(crate) fn state_path() -> Result<PathBuf> {
     Ok(get_app_dir()?.join("state.toml"))
+}
+
+/// File-state stamp of one configuration file, so a cached snapshot can be
+/// rejected when the file is created, removed or changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ConfigStamp {
+    /// No directory entry, which a reader resolves as no file at all.
+    Absent,
+    /// An entry whose target cannot be read: a dangling symlink or an
+    /// unreadable path. The reader attempts it and fails, so it must not share
+    /// `Absent`'s key with a deleted file.
+    Unreadable,
+    /// Target metadata of the file the reader opens.
+    Readable {
+        dev: u64,
+        ino: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+        mode: u32,
+    },
+}
+
+pub(crate) fn config_stamp(path: &Path) -> ConfigStamp {
+    use std::os::unix::fs::MetadataExt;
+    // Entry presence is stamped separately from target metadata: `chmod 000`
+    // makes a fresh read fail while mtime can stay untouched, so mode and ctime
+    // are part of it, and a dangling symlink has no target metadata to stamp.
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ConfigStamp::Absent;
+        }
+        // A denied directory hides whether the reader's file exists at all, so
+        // it must not share `Absent`'s key with a deleted file.
+        Err(_) => return ConfigStamp::Unreadable,
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) => ConfigStamp::Readable {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mode: meta.mode(),
+        },
+        Err(_) => ConfigStamp::Unreadable,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RevisionStamp {
+    File(ConfigStamp),
+    StateLoadable(bool),
+}
+
+static CONFIG_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONFIG_REVISION_STAMPS: Mutex<Option<Vec<(PathBuf, RevisionStamp)>>> = Mutex::new(None);
+static STATE_LOAD_STAMP: Mutex<Option<(ConfigStamp, bool)>> = Mutex::new(None);
+
+/// Changes whenever the effective configuration changes: the global config or any profile's
+/// override. Clients re-read values derived from the effective configuration, such as pane
+/// transcript ownership, when this moves. `state.toml` moves it only when the file becomes
+/// loadable or unloadable, since a malformed state file fails the whole config load.
+pub fn config_revision() -> u64 {
+    use std::sync::atomic::Ordering;
+    let mut seen = CONFIG_REVISION_STAMPS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(stamps) = config_revision_stamps() else {
+        return CONFIG_REVISION.load(Ordering::SeqCst);
+    };
+    if seen.as_ref() == Some(&stamps) {
+        return CONFIG_REVISION.load(Ordering::SeqCst);
+    }
+    *seen = Some(stamps);
+    CONFIG_REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn config_revision_stamps() -> Option<Vec<(PathBuf, RevisionStamp)>> {
+    let app_dir = super::get_app_dir_path().ok()?;
+    let profiles = app_dir.join("profiles");
+    let mut paths = vec![app_dir.join("config.toml")];
+    if let Ok(names) = super::list_profile_names_in(&profiles) {
+        paths.extend(
+            names
+                .into_iter()
+                .map(|name| profiles.join(name).join("config.toml")),
+        );
+    }
+    let mut stamps: Vec<(PathBuf, RevisionStamp)> = paths
+        .into_iter()
+        .map(|path| {
+            let stamp = config_stamp(&path);
+            (path, RevisionStamp::File(stamp))
+        })
+        .collect();
+    let state = state_path().ok()?;
+    let state_stamp = config_stamp(&state);
+    let loadable = {
+        let mut cached = STATE_LOAD_STAMP
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match *cached {
+            Some((cached_stamp, loadable)) if cached_stamp == state_stamp => loadable,
+            _ => {
+                let loadable = AppStateConfig::load().is_ok();
+                *cached = Some((state_stamp, loadable));
+                loadable
+            }
+        }
+    };
+    stamps.push((state, RevisionStamp::StateLoadable(loadable)));
+    Some(stamps)
 }
 
 impl AppStateConfig {
@@ -5993,6 +6154,52 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn config_load_memoizes_each_file_and_never_caches_errors() {
+        use crate::session::test_support::{isolate_app_dir, write_aged};
+        type Read = fn(&Config) -> String;
+        let files: [(fn() -> Result<PathBuf>, &str, Read); 2] = [
+            (config_path, "default_profile", |c| {
+                c.default_profile.clone()
+            }),
+            (state_path, "last_seen_version", |c| {
+                c.app_state.last_seen_version.clone().unwrap_or_default()
+            }),
+        ];
+        let parses = || LOAD_PARSES.with(|n| n.get());
+        for (path, key, read) in files {
+            let _home = isolate_app_dir();
+            write_aged(&config_path().unwrap(), "default_profile = \"base\"\n", 60);
+            write_aged(&state_path().unwrap(), "last_seen_version = \"base\"\n", 60);
+            let target = path().unwrap();
+            let value = |value: &str| format!("{key} = \"{value}\"\n");
+            let loaded = || read(&Config::load().unwrap());
+
+            write_aged(&target, &value("one"), 61);
+            let before = parses();
+            assert_eq!([loaded(), loaded()], ["one", "one"], "{key}");
+            assert_eq!(parses() - before, 1, "{key}: unchanged files parse once");
+
+            std::fs::write(&target, value("two")).unwrap();
+            assert_eq!(loaded(), "two", "{key}: in-place edit right after a read");
+
+            write_aged(&target, &format!("{key} = [broken\n"), 62);
+            assert!(Config::load().is_err() && Config::load().is_err(), "{key}");
+            write_aged(&target, &value("one"), 63);
+            assert_eq!(loaded(), "one", "{key}: fix seen");
+
+            write_aged(&target, &value("two"), -60);
+            let before = parses();
+            assert_eq!([loaded(), loaded()], ["two", "two"], "{key}");
+            assert_eq!(
+                parses() - before,
+                2,
+                "{key}: an unsettled file parses every call"
+            );
+        }
+    }
+
     /// Missing Web entries mean enabled. Refuse effective state changes atomically,
     /// without blocking unrelated writes or writes that preserve that state.
     #[cfg(feature = "web")]
@@ -6278,6 +6485,24 @@ mod tests {
             .parse()
             .unwrap();
         assert!(!raw["mcp"].as_table().unwrap().contains_key("toggles"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn config_revision_moves_when_state_loadability_changes() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let path = state_path().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        super::super::atomic_write(&path, b"last_seen_version = \"1\"\n").unwrap();
+        let start = config_revision();
+        super::super::atomic_write(&path, b"[broken\n").unwrap();
+        assert!(config_revision() > start);
+        let corrupt = config_revision();
+        super::super::atomic_write(&path, b"last_seen_version = \"2\"\n").unwrap();
+        assert!(config_revision() > corrupt);
+        let repaired = config_revision();
+        super::super::atomic_write(&path, b"last_seen_version = \"3\"\n").unwrap();
+        assert_eq!(config_revision(), repaired);
     }
 
     #[test]

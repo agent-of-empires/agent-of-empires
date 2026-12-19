@@ -3,7 +3,7 @@
 use anyhow::Result;
 use clap::{Args, Subcommand};
 
-use crate::acp::client::require_daemon;
+use crate::cli::daemon_start::require_daemon;
 use crate::daemon::{
     ApiErrorCode, CreateGroupBody, DaemonClient, DaemonClientError, DeleteGroupBody,
     DeleteGroupMode, GroupLocation, RuntimeHealth, RUNTIME_PROTOCOL_VERSION,

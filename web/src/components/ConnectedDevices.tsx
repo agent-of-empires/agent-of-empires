@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { CAPTION } from "../lib/surfaces";
+import type { ReactNode } from "react";
+import { CARD } from "../lib/surfaces";
+import { SettingsGroup } from "./settings/SettingsGroup";
 import { CONNECTED_DEVICES_ROW } from "./settings/settingsSearchRows";
 
 import { fetchDevices, revokeDevice, signOutAllDevices, type DeviceSession } from "../lib/api";
@@ -48,10 +50,10 @@ function isInactive(iso: string): boolean {
   return Date.now() - new Date(iso).getTime() > 3_600_000;
 }
 
-const Heading = () => (
-  <h3 className={CAPTION} data-settings-anchor={CONNECTED_DEVICES_ROW.id}>
-    {CONNECTED_DEVICES_ROW.label}
-  </h3>
+const Section = ({ children }: { children: ReactNode }) => (
+  <SettingsGroup title={CONNECTED_DEVICES_ROW.label} anchor={CONNECTED_DEVICES_ROW.id}>
+    <div className={`${CARD} py-1`}>{children}</div>
+  </SettingsGroup>
 );
 
 export function ConnectedDevices() {
@@ -109,26 +111,23 @@ export function ConnectedDevices() {
 
   if (error) {
     return (
-      <div>
-        <Heading />
-        <p className="font-body text-[13px] md:text-body text-status-error">Could not load devices</p>
-      </div>
+      <Section>
+        <p className="py-3 font-body text-[13px] md:text-body text-status-error">Could not load devices</p>
+      </Section>
     );
   }
 
   if (devices === null) {
     return (
-      <div>
-        <Heading />
-        <p className="font-mono text-[11px] md:text-meta text-text-muted">Loading...</p>
-      </div>
+      <Section>
+        <p className="py-3 font-mono text-[11px] md:text-meta text-text-muted">Loading...</p>
+      </Section>
     );
   }
 
   if (devices.length === 0) {
     return (
-      <div>
-        <Heading />
+      <Section>
         <div className="flex flex-col items-center py-8">
           <svg
             className="w-12 h-12 text-brand-600 mb-3"
@@ -148,13 +147,12 @@ export function ConnectedDevices() {
             Devices appear here after they sign in with the passphrase
           </p>
         </div>
-      </div>
+      </Section>
     );
   }
 
   return (
-    <div>
-      <Heading />
+    <Section>
       <div>
         {devices.map((device, i) => (
           <div
@@ -205,10 +203,10 @@ export function ConnectedDevices() {
         type="button"
         onClick={onSignOutAll}
         disabled={busy !== null}
-        className="mt-4 font-mono text-[11px] md:text-meta uppercase tracking-wider text-status-error border border-status-error/40 rounded px-3 py-1.5 hover:bg-status-error/10 disabled:opacity-50"
+        className="mt-1 mb-3 font-mono text-[11px] md:text-meta uppercase tracking-wider text-status-error border border-status-error/40 rounded px-3 py-1.5 hover:bg-status-error/10 disabled:opacity-50"
       >
         {busy === "__all__" ? "Signing out..." : "Sign out all devices"}
       </button>
-    </div>
+    </Section>
   );
 }

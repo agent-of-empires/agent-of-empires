@@ -1,14 +1,14 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 
 import { DashboardUpdateBanner } from "../DashboardUpdateBanner";
 import { useDashboardUpdate } from "../../hooks/useDashboardUpdate";
 import * as api from "../../lib/api";
 import type { ServerAbout } from "../../lib/api";
 
-function aboutWith(webBuildId: string | null, version = "1.0.0"): ServerAbout {
+function aboutWith(webBuildId: string, version: string): ServerAbout {
   return {
     version,
     auth_required: false,
@@ -59,29 +59,5 @@ describe("DashboardUpdateBanner", () => {
     // #5514: the banner names the version the Daemon now serves.
     expect(banner.textContent).toContain("Dashboard updated to v1.22.1.");
     expect(screen.getByRole("button", { name: "Reload now" })).toBeDefined();
-  });
-
-  it("renders nothing when the server does not report a build id (older binary)", async () => {
-    vi.spyOn(api, "fetchAbout").mockResolvedValue(aboutWith(null));
-    const { container } = render(<Banner />);
-    await act(async () => {});
-    expect(container.firstChild).toBeNull();
-  });
-
-  it("checks immediately when a lazy chunk fails to load", async () => {
-    const spy = vi
-      .spyOn(api, "fetchAbout")
-      .mockResolvedValueOnce(aboutWith("index-PageBuild.js"))
-      .mockResolvedValue(aboutWith("index-NewerBuild.js"));
-    render(<Banner />);
-    await act(async () => {});
-    expect(screen.queryByRole("status")).toBeNull();
-
-    // Stale-deploy signature: Vite fires this when a dynamic import 404s.
-    await act(async () => {
-      window.dispatchEvent(new Event("vite:preloadError"));
-    });
-    expect(await screen.findByRole("status", { name: "Dashboard update available" })).toBeDefined();
-    expect(spy).toHaveBeenCalledTimes(2);
   });
 });

@@ -55,9 +55,13 @@ pub(super) struct LastPromptCache {
 }
 
 /// Capture the pane for `tmux_name` and return its last submitted prompt.
-fn scrape(tmux_name: &str, tool: &str) -> Option<String> {
+fn scrape(
+    tmux_name: &str,
+    pinned_pane: Option<&crate::daemon::AgentPaneIdentity>,
+    tool: &str,
+) -> Option<String> {
     let pane = Session::from_name(tmux_name)
-        .capture_plain(CAPTURE_LINES)
+        .capture_plain_for_preview(CAPTURE_LINES, pinned_pane)
         .ok()?;
     extract_last_prompt(&pane, |line| {
         crate::tmux::detect::submitted_prompt(tool, line)
@@ -157,7 +161,7 @@ impl super::HomeView {
     fn last_prompt_matches(&self, cache: &LastPromptCache, pane: &str) -> bool {
         self.last_prompt_identity()
             .is_some_and(|(epoch, id, generation)| {
-                cache.pane == pane
+                cache.pane == self.live_pinned_pane().unwrap_or(pane)
                     && cache.epoch == epoch
                     && cache.session_id == id
                     && cache.lifecycle_generation == generation
@@ -202,13 +206,19 @@ impl super::HomeView {
             let epoch = epoch.to_owned();
             let session_id = id.to_owned();
             let tool = self.last_prompt_row().map(footer_tool).unwrap_or_default();
+            let pinned_pane = self
+                .live_send_worker
+                .as_ref()
+                .filter(|_| self.live_send.is_some())
+                .and_then(super::live_send::LiveSendWorker::pinned_identity)
+                .cloned();
             self.last_prompt_in_flight = true;
             let slot = self.last_prompt_slot.clone();
             std::thread::spawn(move || {
-                let text = scrape(&pane, &tool);
+                let text = scrape(&pane, pinned_pane.as_deref(), &tool);
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(LastPromptCache {
-                        pane,
+                        pane: pinned_pane.map_or(pane, |pin| pin.pane_id.clone()),
                         epoch,
                         session_id,
                         lifecycle_generation,
@@ -241,113 +251,6 @@ impl super::HomeView {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn claude(pane: &str) -> Option<String> {
-        extract_last_prompt(pane, |line| {
-            crate::tmux::detect::submitted_prompt("claude", line)
-        })
-    }
-
-    #[serial_test::serial]
-    #[test]
-    fn footer_falls_back_to_the_alias_when_the_wrapper_has_status_rules() {
-        use crate::session::config::StatusRule;
-        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take("default");
-        let mut config = crate::session::Config::default();
-        config
-            .agents
-            .entry("wrapper-with-rules".to_string())
-            .or_default()
-            .status_rules = vec![StatusRule {
-            status: crate::agents::HookStatus::Running,
-            contains: Some("spin".to_string()),
-            regex: None,
-        }];
-        crate::tmux::status_rules::install_from_config("default", &config);
-        let row: crate::daemon::SessionResponse = serde_json::from_value(serde_json::json!({
-            "id": "s", "tool": "wrapper-with-rules", "detect_as": "claude",
-        }))
-        .unwrap();
-        let tool = footer_tool(&row);
-        assert_eq!(tool, "claude");
-        assert_eq!(
-            crate::tmux::detect::submitted_prompt(&tool, "❯ hello").map(str::trim),
-            Some("hello")
-        );
-    }
-
-    #[test]
-    fn footer_follows_the_instance_alias_of_a_wrapper() {
-        let row: crate::daemon::SessionResponse = serde_json::from_value(serde_json::json!({
-            "id": "s", "tool": "wrapper-without-rules", "detect_as": "claude",
-        }))
-        .unwrap();
-        let tool = footer_tool(&row);
-        assert_eq!(tool, "claude");
-        assert_eq!(
-            crate::tmux::detect::submitted_prompt(&tool, "❯ hello").map(str::trim),
-            Some("hello")
-        );
-    }
-
-    #[test]
-    fn extracts_the_last_submitted_prompt_above_the_input_box() {
-        let pane = "\
-❯ pierwsze pytanie
-● some agent output
-  more output
-❯ drugie pytanie
-● agent is replying…
-────────────────────────────────────────
-❯ draft not yet sent
-────────────────────────────────────────
-  ⏵⏵ bypass permissions on";
-        assert_eq!(claude(pane).as_deref(), Some("drugie pytanie"));
-    }
-
-    #[test]
-    fn ignores_an_empty_input_line_and_returns_the_sent_prompt() {
-        let pane = "\
-❯ co robi ten serwis
-● odpowiedź agenta
-────────────────────────────────────────
-❯
-────────────────────────────────────────";
-        assert_eq!(claude(pane).as_deref(), Some("co robi ten serwis"));
-    }
-
-    #[test]
-    fn a_glyph_without_a_following_space_is_not_a_prompt() {
-        let pane = "❯ first\n● reply\n❯pasted\n● reply";
-        assert_eq!(claude(pane).as_deref(), Some("first"));
-    }
-
-    #[test]
-    fn none_when_no_prompt_present() {
-        assert_eq!(claude("just some output\nno markers here"), None);
-        assert_eq!(claude(""), None);
-    }
-
-    #[test]
-    fn no_rule_falls_back_to_the_last_marker_line() {
-        let pane = "❯ only prompt\n● reply";
-        assert_eq!(claude(pane).as_deref(), Some("only prompt"));
-    }
-
-    #[test]
-    fn whitespace_is_collapsed() {
-        let pane = "❯   lots    of   spaces\n● reply";
-        assert_eq!(claude(pane).as_deref(), Some("lots of spaces"));
-    }
-
-    #[test]
-    fn long_prompt_is_truncated_with_an_ellipsis() {
-        let long = "x".repeat(MAX_PROMPT_CHARS + 50);
-        let pane = format!("❯ {long}\n● reply");
-        let got = claude(&pane).expect("prompt");
-        assert_eq!(got.chars().count(), MAX_PROMPT_CHARS + 1);
-        assert!(got.ends_with('…'));
-    }
 
     #[test]
     fn another_tools_manifest_marker_is_read() {

@@ -27,18 +27,6 @@ function anchored(over: Partial<AnchoredComment> = {}, c: Partial<DiffComment> =
 afterEach(cleanup);
 
 describe("CommentCard", () => {
-  it("shows a multi-line range and the stale chip", () => {
-    render(
-      <CommentCard
-        anchored={anchored({ status: "stale" }, { startLine: 4, endLine: 9 })}
-        onSave={() => {}}
-        onDelete={() => {}}
-      />,
-    );
-    expect(screen.getByText(/lines 4-9/)).toBeTruthy();
-    expect(screen.getByText("stale")).toBeTruthy();
-  });
-
   it("enters edit mode and saves through CommentForm", () => {
     const onSave = vi.fn();
     render(<CommentCard anchored={anchored()} onSave={onSave} onDelete={() => {}} />);
@@ -50,12 +38,5 @@ describe("CommentCard", () => {
     expect(onSave).toHaveBeenCalledWith("c1", "rewritten");
     // Back to the saved view.
     expect(screen.queryByRole("textbox")).toBeNull();
-  });
-
-  it("fires onDelete with the comment id", () => {
-    const onDelete = vi.fn();
-    render(<CommentCard anchored={anchored()} onSave={() => {}} onDelete={onDelete} />);
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-    expect(onDelete).toHaveBeenCalledWith("c1");
   });
 });

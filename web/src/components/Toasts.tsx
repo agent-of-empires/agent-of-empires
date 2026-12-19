@@ -142,10 +142,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const push = useCallback(
-    (message: string, kind: ToastKind = "info") => {
+    (message: string, kind: ToastKind = "info", stay = false) => {
       const id = nextId.current++;
       setToasts((t) => [...t, { id, kind, message }]);
-      scheduleDismiss(id);
+      if (!stay) scheduleDismiss(id);
     },
     [scheduleDismiss],
   );
@@ -191,7 +191,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     () => ({
       push,
       error: (m: string) => push(m, "error"),
-      info: (m: string) => push(m, "info"),
+      info: (m: string, stay?: boolean) => push(m, "info", stay),
       openLink: pushWithHref,
       action: pushWithAction,
       infoAction: pushInfoAction,
@@ -285,9 +285,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               }}
               className={`flex items-start gap-2 px-3 py-2 rounded-md border shadow-lg animate-slide-up text-sm ${
                 t.kind === "error"
-                  ? "bg-status-error/10 border-status-error/40 text-status-error"
+                  ? "bg-surface-850 border-status-error/40 text-status-error-text"
                   : "bg-surface-800 border-surface-700 text-text-primary"
-              } ${clickable ? "cursor-pointer hover:bg-surface-700 transition-colors" : ""}`}
+              } ${clickable ? `cursor-pointer transition-colors ${t.kind === "error" ? "hover:bg-surface-900" : "hover:bg-surface-700"}` : ""}`}
             >
               {clickable ? (
                 // The message is the toast's own control, so the keyboard can follow its link; a click on the

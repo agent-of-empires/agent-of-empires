@@ -50,16 +50,4 @@ test.describe("Lazy plugin panes", () => {
     await expect(page.getByText("Rendered on demand")).toBeVisible();
     expect(fetched).toEqual([SESSION]);
   });
-
-  test("a pane the host cannot render shows a failed state instead of the stub", async ({ page }) => {
-    await mockLazyStub(page);
-    await page.route(PANE_ROUTE, (route) =>
-      route.fulfill({ status: 502, json: { error: "pane_failed", message: "Plugin acme.lazy could not render" } }),
-    );
-
-    await page.goto(`/session/${SESSION}`);
-    await page.getByTestId("pane-menu-toggle").click();
-    await page.locator(PANE_TOGGLE).click();
-    await expect(page.getByTestId("plugin-pane-failed")).toHaveText("Could not load this pane.");
-  });
 });

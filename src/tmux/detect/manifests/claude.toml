@@ -23,6 +23,11 @@ chrome = [
 [mode]
 line = '^(?:\x{23F5}\x{23F5}|\x{23F8})\s+(?P<label>[^(\x{00B7}]*?\son)(?:\s|$)'
 
+# The sign-in menu's heading; the last one on screen is the active dialog.
+[markers.login_heading]
+contains = ["select login method:"]
+wrap = 3
+
 # The terminal title Claude publishes over OSC: a braille or half-circle spinner
 # frame while a turn runs, a static glyph when it is over.
 [[rules]]
@@ -91,16 +96,33 @@ region = "whole_recent"
 visible = true
 line_regex = ['^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\p{Lu}\S*(?:\x{2026}|\s+\S*\x{2026})']
 
+# A spinner labelled with a task name of any length, known by the counter after
+# it: `✽ Reviewing the rules… (1m 3s · ↓ 2.1k tokens · thinking)`. What follows
+# the token count is free text. A finished turn has no `… (`. The joints accept a
+# newline, as in `live_token_counter`. A completion line in the status slot means
+# the match is quoted text; a label can read like one (`Wait for 30s…`), so the
+# completion line must have no ellipsis.
+[[rules]]
+id = "labelled_spinner"
+state = "running"
+priority = 970
+region = "whole_recent"
+visible = true
+regex = ['(?m)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S[^\n]*\x{2026}\s*\(\s*(?:\d+\s*[hms]\s+)*\d+\s*[hms]\s*\x{b7}\s*[\x{2191}\x{2193}]\s*\d+(?:\.\d+)?[kmg]?\s+tokens\s*[\x{b7})]']
+not = [
+  { region = "last_non_empty_above_prompt_box", regex = ['^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\p{Lu}[^\s\x{2026}]*\s+for\s+\d+[smh]\b[^\x{2026}]*$'] },
+]
+
 # `✻ Waiting for 1 background agent to finish`: the main REPL is between turns
-# while background agents run, so the pane shows an idle box with this line in
-# the status slot.
+# while background agents or workflows run, so the pane shows an idle box with
+# this line in the status slot.
 [[rules]]
 id = "background_agent_wait"
 state = "running"
 priority = 970
 region = "last_non_empty_above_prompt_box"
 visible = true
-line_regex = ['(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+waiting for \d+ background agents? to finish(?:\s+\x{b7}.*)?\s*$']
+line_regex = ['(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+waiting for (?:background work|(?:(?: and )?\d+ (?:background agents?|(?:background )?dynamic workflows?))+) to finish(?:\s+\x{b7}.*)?\s*$']
 
 # `✻ Sautéed for 39s · 1 monitor still running`: a monitor the agent armed
 # outlives the turn and resumes it when it reports. Only the status slot counts,
@@ -113,9 +135,20 @@ region = "last_non_empty_above_prompt_box"
 visible = true
 line_regex = ['(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S.*\x{b7}\s*[1-9]\d*\s+monitors? still running(?:\s+\x{b7}.*)?\s*$']
 
-# There is deliberately no rule for the footer's `· N shells ·` segment: it
-# counts live children of the pane's shell, which a user can attach to for the
-# session's lifetime, not work the agent is doing.
+# `✻ Worked for 21m 25s · 1 shell still running`: a command that resumes the agent
+# when it ends, or a dev server that never does, so the hold ends 30 minutes after
+# the last idle hook write. The footer's `· N shells ·` is not read: it also counts
+# shells the agent did not start.
+[[rules]]
+id = "background_shell"
+state = "running"
+priority = 970
+region = "hook"
+hook_status = "idle"
+max_age_secs = 1800
+all = [
+  { region = "last_non_empty_above_prompt_box", line_regex = ['(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S.*\x{b7}[^\x{b7}]*\b[1-9]\d*\s+shells?\b[^\x{b7}]*\s+still running(?:\s+\x{b7}.*)?\s*$'] },
+]
 
 # MCP tasks still running behind a finished turn.
 [[rules]]
@@ -146,6 +179,30 @@ contains = [
   "is this a project you created or one you trust",
   "yes, i trust this folder",
 ]
+
+# Claude's own setup before its first prompt: the theme, the sign-in method (no
+# footer), a `Press Enter to continue` page, the Bypass Permissions warning,
+# where Enter exits Claude. A box at column 0 means the text is quoted; an open
+# menu hides that box, so the sign-in heading needs its first option after it.
+# Only rows below the last heading count: a `\u276F` row that is not an option, or a
+# second `1.` row, is another dialog drawn over the menu.
+[[rules]]
+id = "setup_screen"
+state = "waiting"
+priority = 955
+region = "whole_recent"
+visible = true
+any = [
+  { region = "bottom_non_empty_lines(3)", regex = ['(?i)\benter\s+to\s+continue\b'] },
+  { region = "after(login_heading)", line_regex = ['^\s*(?:\x{276F}\s*)?1\.'], not = [
+    { line_regex = ['^\s*\x{276F}\s*(?:[^\s1-9]|$)'] },
+    { line_regex = ['^\s*(?:\x{276F}\s*)?1\.'], min_lines = 2 },
+  ] },
+  { region = "collapsed_recent", contains = ["running in bypass permissions mode", "yes, i accept"], all = [
+    { region = "bottom_non_empty_lines(3)", regex = ['(?i)\benter\s+to\s+confirm\b'] },
+  ] },
+]
+not = [{ region = "prompt_box_body", line_regex = ['^\x{276F}'] }]
 
 # The completion line a finished turn leaves in the status slot above the input
 # box (`✻ Cooked for 1m 58s`).
@@ -228,14 +285,11 @@ not = [
   { contains = ["enter to select"] },
 ]
 
-# The input box on screen at all, whatever it holds.
+# The input box on screen at all, whatever it holds. A menu's selected row has
+# the same glyph, but indented.
 [[rules]]
 id = "live_prompt_box"
 state = "idle"
 priority = 350
 region = "prompt_box_body"
-line_regex = ['^\s*\x{276F}']
-not = [
-  { contains = ["enter to select"] },
-  { contains = ["esc to cancel"] },
-]
+line_regex = ['^\x{276F}']

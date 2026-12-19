@@ -36,7 +36,7 @@ import {
 import type { NavigateOptions, To } from "react-router-dom";
 import { useLocation, useMatch, useNavigate, useNavigationType, useSearchParams } from "react-router-dom";
 import { SettingsRedirect } from "./components/settings/SettingsRedirect";
-import { settingsSubPageOf } from "./components/settings/settingsSubPage";
+import { SETTINGS_BACK_EVENT, settingsSubPageOf } from "./components/settings/settingsSubPage";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { linkPeerAccess, linkPeerTitle } from "./lib/aoeTools";
 import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
@@ -71,7 +71,6 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
 import { buildPluginPageActions } from "./lib/pluginPages";
-import { nextAttentionSessionId } from "./lib/sidebarSort";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -148,7 +147,7 @@ import { reportFeatureUse, type FeatureUse } from "./lib/featureUse";
 import { autoResumeSettingsHref } from "./lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "./lib/agentModelDefault";
 import { getClientCapabilities } from "./lib/clientCapabilities";
-import { onServerDownChange } from "./lib/connectionState";
+import { onDaemonChanged } from "./lib/connectionState";
 import { createAboutRequests } from "./lib/aboutRequests";
 import { ABOUT_RETRY_DELAYS_MS, fetchAboutOnce, fetchAboutRetrying } from "./lib/serverAbout";
 import { normalizeProjectPathKey } from "./lib/registeredProjects";
@@ -346,6 +345,7 @@ import { DialogLoading } from "./components/DialogLoading";
 import type { NewSessionLike } from "./components/acp/ContainerGoneCard";
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
+import { ClockStrip } from "./components/ClockStrip";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
 import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, resetTokenExpired } from "./lib/fetchInterceptor";
@@ -625,6 +625,7 @@ function AppContent({
     error,
     loaded: sessionsLoaded,
     trashedCount,
+    incomplete: sessionsIncomplete,
     trashLoaded,
     trashError,
     loadTrash,
@@ -686,17 +687,13 @@ function AppContent({
   const needsYouCount = useNeedsYouCount(windowSessions);
   const { onSoundDue, cancelCue } = useStatusSounds(windowSessions, activeSessionId);
   const onPushedStatus = useCallback(
-    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => {
+    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
       cancelCue(id);
-      applyPushedStatus(id, status, cursor);
+      applyPushedStatus(id, status, cursor, lastIdleAt);
     },
     [cancelCue, applyPushedStatus],
   );
-  const statusStream = useSessionStatusStream({
-    onStatus: onPushedStatus,
-    onSoundDue,
-    onResync: refreshSessions,
-  });
+  const statusStream = useSessionStatusStream({ onStatus: onPushedStatus, onSoundDue, onResync: refreshSessions });
   const liveUpdates = useLiveUpdatesStatus(statusStream.outage);
   const retryConnection = useConnectionRetry(statusStream.reconnect, retrySessions);
   // Shown in focus mode too: the focused session's sounds are blocked like any other.
@@ -712,7 +709,7 @@ function AppContent({
     loadTrash,
   });
 
-  useOrphanSweep(sessions, sessionsLoaded, error, trashedCount);
+  useOrphanSweep(sessions, sessionsLoaded, error, sessionsIncomplete, trashedCount);
 
   const pluginUiEntries = usePluginUiEntries();
   const pluginPages = usePluginPages();
@@ -728,7 +725,7 @@ function AppContent({
   const sidebarPluginPage = openPluginPage?.placement === "sidebar";
   // Settings, suggestions, and header plugin pages take the full width. A sidebar page keeps the session shell.
   const fullPageView = showSettings || (pluginPageMatch !== null && !sidebarPluginPage) || suggestionsMatch !== null;
-  const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages ?? []), [pluginPages]);
+  const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages), [pluginPages]);
   const suggestionsAction = useMemo<CommandAction>(
     () => ({
       id: "page:suggestions",
@@ -858,13 +855,7 @@ function AppContent({
       if (!res) return;
       setPluginIdentityById(
         Object.fromEntries(
-          res.plugins.map((p) => [
-            p.id,
-            {
-              icon: p.icon ?? undefined,
-              iconAssetUrl: p.icon_asset_url ?? undefined,
-            },
-          ]),
+          res.plugins.map((p) => [p.id, { icon: p.icon ?? undefined, iconAssetUrl: p.icon_asset_url ?? undefined }]),
         ),
       );
     });
@@ -878,11 +869,7 @@ function AppContent({
         const icon = resolvePaneIcon(plugin.icon, identity?.icon) ?? Puzzle;
         // A plugin's real logo outranks any lucide glyph, including a
         // per-pane runtime icon a worker chose before icon_asset existed.
-        return {
-          title: plugin.title,
-          icon,
-          iconAssetUrl: identity?.iconAssetUrl,
-        };
+        return { title: plugin.title, icon, iconAssetUrl: identity?.iconAssetUrl };
       }
       const shell = parseTerminalTabId(id);
       if (shell) {
@@ -981,11 +968,7 @@ function AppContent({
   const placeVisibleTab = useCallback(
     (id: string, target: DropTarget) => {
       if (target.newGroup) {
-        placeTab(id, {
-          dock: target.dock,
-          group: target.group,
-          newGroup: true,
-        });
+        placeTab(id, { dock: target.dock, group: target.group, newGroup: true });
         return;
       }
       const fullBase = (dockGroups(paneLayout, target.dock)[target.group]?.tabs ?? []).filter((tab) => tab !== id);
@@ -1000,8 +983,10 @@ function AppContent({
   // pane shows one of agent / diff / paired, chosen via the picker (#1452).
   const isMdUp = useIsWideViewport();
   const singlePane = !isMdUp;
-  // Between md and the inline threshold the right dock overlays the main area as a sheet.
-  const rightDockSheet = useMediaQuery(SHEET_MEDIA_QUERY, true);
+  // Between md and the inline threshold the right dock overlays the main area as a sheet, and in a wider window
+  // where a sidebar or a plugin page's split leaves the main area too narrow for both.
+  const [mainCramped, setMainCramped] = useState(false);
+  const rightDockSheet = useMediaQuery(SHEET_MEDIA_QUERY, true) || (isMdUp && mainCramped);
   const rightSheetOpen = rightDockSheet && !rightDockCollapsed;
   // Not persisted: a reload shows the agent again.
   const [rightMaximized, setRightMaximized] = useState(false);
@@ -1081,9 +1066,9 @@ function AppContent({
       session && session.id === activeSessionId
         ? surface
         : session
-          ? unopenedSurface(session, deviceSurface.cardSessions)
+          ? unopenedSurface(session, deviceSurface.predictedCards)
           : "terminal",
-    [activeSessionId, surface, deviceSurface.cardSessions],
+    [activeSessionId, surface, deviceSurface.predictedCards],
   );
   // Whether this device draws that Session as cards, which its own runtime does not decide.
   const drawsCards = useCallback(
@@ -1279,7 +1264,7 @@ function AppContent({
   const keyboardProxyViewRef = useRef<RightPanelView>(singlePane ? rightPanelView : "agent");
   const keyboardProxySurfaceRef = useRef<Surface>(surface);
   const transitionKeyboardProxy = useCallback(
-    (nextSessionId: string | null, nextView: RightPanelView, nextSurface: Surface, readOnlyCards = false) => {
+    (nextSessionId: string | null, nextView: RightPanelView, nextSurface: Surface) => {
       const drawsAgentSurface = nextView === "agent";
       if (
         keyboardProxySessionIdRef.current === nextSessionId &&
@@ -1291,18 +1276,25 @@ function AppContent({
       keyboardProxyViewRef.current = nextView;
       keyboardProxySurfaceRef.current = nextSurface;
       clearMobileKeyboardProxyInput();
-      // A feed-only pane panel has no input, so the waiting proxy must not keep the keyboard open.
-      if (readOnlyCards && drawsAgentSurface) closeKeyboardProxy();
     },
-    [closeKeyboardProxy],
+    [],
   );
 
+  const agentView = singlePane ? rightPanelView : "agent";
+  const feedOnlyCards =
+    deviceSurface.read === "ready" &&
+    surface === "structured" &&
+    activeSession !== undefined &&
+    activeSession.view !== "structured";
   // Cover history and programmatic switches before the next input event.
   useLayoutEffect(() => {
-    const feedOnlyCards =
-      surface === "structured" && activeSession !== undefined && activeSession.view !== "structured";
-    transitionKeyboardProxy(activeSessionId, singlePane ? rightPanelView : "agent", surface, feedOnlyCards);
-  }, [activeSession, activeSessionId, singlePane, rightPanelView, surface, transitionKeyboardProxy]);
+    transitionKeyboardProxy(activeSessionId, agentView, surface);
+  }, [activeSessionId, agentView, surface, transitionKeyboardProxy]);
+  // A feed-only pane panel has no input, so blur only after a ready document confirms cards;
+  // a pending read keeps the gesture-authorized proxy focused in case the terminal answers.
+  useLayoutEffect(() => {
+    if (feedOnlyCards && agentView === "agent") closeKeyboardProxy();
+  }, [feedOnlyCards, agentView, closeKeyboardProxy]);
 
   useEffect(() => {
     const proxy = keyboardProxy;
@@ -1338,7 +1330,6 @@ function AppContent({
           sessionId,
           sessionId === activeSessionId && singlePane ? rightPanelView : "agent",
           drawsCards(picked) ? "structured" : "terminal",
-          drawsCards(picked) && picked?.view !== "structured",
         );
         if (route) navigate(route);
         // iOS does not permit a session's asynchronously mounted terminal
@@ -1400,7 +1391,6 @@ function AppContent({
           picked.id,
           picked.id === activeSessionId && singlePane ? rightPanelView : "agent",
           drawsCards(picked) ? "structured" : "terminal",
-          drawsCards(picked) && picked.view !== "structured",
         );
         navigate(`/session/${encodeURIComponent(picked.id)}`);
         // See handleSelectSession: keep focus on the persistent keyboard input
@@ -1461,23 +1451,26 @@ function AppContent({
   const { wizardRestore, reopenFailure, clearRestore } = useWizardReopen(showSessionWizard, setShowSessionWizard);
   const [deletingSessions, setDeletingSessions] = useState<SessionResponse[]>([]);
   const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
-  const [switchViewTarget, setSwitchViewTarget] = useState<{
-    sessionId: string;
-    toStructured: boolean;
-  } | null>(null);
+  const [switchViewTarget, setSwitchViewTarget] = useState<{ sessionId: string; toStructured: boolean } | null>(null);
   // `serverAbout === null` conflates "not fetched yet" with "fetch failed", so
   // the tips auto-pop gates on an explicit loaded flag instead.
   const [serverAboutLoaded, setServerAboutLoaded] = useState(false);
   const [servedProfileReady, setServedProfileReady] = useState(false);
+  // After a Daemon change the kept served Profile is unconfirmed until /api/about answers.
+  const [servedProfileCheck, setServedProfileCheck] = useState<"checking" | "failed" | null>(null);
   const [aboutRequests] = useState(() =>
     createAboutRequests(() => fetchAboutOnce(fetchAbout), {
       start: () => setServedProfileReady(false),
       answer: (about) => {
         setServerAbout(about);
         setServedProfileReady(true);
+        setServedProfileCheck(null);
         settleSettingsIntrosReadOnly(about.read_only);
       },
-      settled: () => setServerAboutLoaded(true),
+      settled: () => {
+        setServerAboutLoaded(true);
+        setServedProfileCheck((check) => (check === "checking" ? "failed" : check));
+      },
     }),
   );
   const refreshServerAbout = aboutRequests.refresh;
@@ -1498,42 +1491,44 @@ function AppContent({
   const firstSessionPending = useFirstSessionOpen(opensFirstSession, openFirstSession, setup.refresh);
   const recoverServerAbout = aboutRequests.recover;
 
-  // Kick off the initial server-about fetch on mount. The effect body only
-  // calls fetchAbout, which doesn't setState synchronously, so
-  // set-state-in-effect is not triggered.
+  // Read /api/about on mount, and again whenever the Daemon changes: a restarted one may serve another Profile,
+  // which an implicit New Session would use. A change during the first read starts its tries over; a later one keeps
+  // the last answer meanwhile, so an open form keeps its place when the Profile is the same.
   useEffect(() => {
     let active = true;
-    const generation = aboutRequests.begin();
-    void fetchAboutRetrying(fetchAbout, ABOUT_RETRY_DELAYS_MS, () => !active || !aboutRequests.isCurrent(generation))
-      .then((about) => {
-        if (!active || !aboutRequests.isCurrent(generation)) return;
-        if (about) {
+    let started = false;
+    const start = () => {
+      const generation = aboutRequests.begin();
+      const stopped = () => !active || !aboutRequests.isCurrent(generation);
+      void fetchAboutRetrying(fetchAbout, ABOUT_RETRY_DELAYS_MS, stopped)
+        .then((about) => {
+          if (!about || stopped()) return;
           setServerAbout(about);
           setServedProfileReady(true);
           // Settings intro choices made before this answer was in wait to learn where they go.
           settleSettingsIntrosReadOnly(about.read_only);
-        }
-        // Read-only servers can't persist an opt-in choice, so skip the ping.
-        if (about && !about.read_only) reportTelemetrySeen("web");
-      })
-      // `serverAboutLoaded` gates the shell render, so it must flip once the tries
-      // run out too, not only on success. Otherwise the shell would hang on its
-      // placeholder; it then renders read-only with a Retry notice.
-      .finally(() => {
-        if (active && aboutRequests.isCurrent(generation)) setServerAboutLoaded(true);
-      });
+          // Read-only servers can't persist an opt-in choice, so skip the ping.
+          if (!about.read_only) reportTelemetrySeen("web");
+        })
+        // The shell waits for this, so it also flips once the tries run out: it then renders read-only with a
+        // Retry notice.
+        .finally(() => {
+          if (stopped()) return;
+          started = true;
+          setServerAboutLoaded(true);
+        });
+    };
+    start();
+    const offDaemonChanged = onDaemonChanged(() => {
+      if (!started) return start();
+      setServedProfileCheck("checking");
+      void aboutRequests.revalidate();
+    });
     return () => {
       active = false;
+      offDaemonChanged();
     };
   }, [aboutRequests]);
-
-  // A failed /api/about leaves write actions hidden, so ask again once the server answers.
-  useEffect(() => {
-    if (!serverAboutLoaded || serverAbout) return;
-    return onServerDownChange((down) => {
-      if (!down) void recoverServerAbout();
-    });
-  }, [serverAboutLoaded, serverAbout, recoverServerAbout]);
 
   // Telemetry: report that the acp web UI was opened, folded into the
   // daemon's next opt-in snapshot under the `usage_seen` map's `acp` key.
@@ -1682,11 +1677,7 @@ function AppContent({
 
   // Restore only the trashed sessions supplied by the recovery surface.
   const handleRestoreSession = useCallback(
-    (sessionIds: string[]) =>
-      restoreSessions(sessionIds, {
-        applySessionMutation,
-        notify: toastBus.handler,
-      }),
+    (sessionIds: string[]) => restoreSessions(sessionIds, { applySessionMutation, notify: toastBus.handler }),
     [applySessionMutation],
   );
 
@@ -1855,20 +1846,11 @@ function AppContent({
       let failed: { error?: string } | undefined;
       if (existing.length > 0) {
         const results = await Promise.all(
-          existing.map((p) =>
-            updateProject(p.path, projectTarget(p.scope, profile), {
-              pinned: true,
-            }),
-          ),
+          existing.map((p) => updateProject(p.path, projectTarget(p.scope, profile), { pinned: true })),
         );
         failed = results.find((r) => !r.ok);
       } else {
-        const res = await createProject({
-          path: repoPath,
-          scope: "global",
-          profile,
-          pinned: true,
-        });
+        const res = await createProject({ path: repoPath, scope: "global", profile, pinned: true });
         if (!res.ok) failed = res;
       }
       if (failed) {
@@ -1887,11 +1869,7 @@ function AppContent({
       if (!profile || !group.registeredProjects.every((project) => projects.includes(project))) return;
       const pinned = group.registeredProjects.filter((p) => p.pinned);
       const results = await Promise.all(
-        pinned.map((p) =>
-          updateProject(p.path, projectTarget(p.scope, profile), {
-            pinned: false,
-          }),
-        ),
+        pinned.map((p) => updateProject(p.path, projectTarget(p.scope, profile), { pinned: false })),
       );
       const failed = results.find((r) => !r.ok);
       if (failed) {
@@ -1902,10 +1880,7 @@ function AppContent({
     [projects, refreshProjects, requireProjectProfile],
   );
 
-  const [projectForm, setProjectForm] = useState<{
-    editProject: ProjectInfo | null;
-    profile: string;
-  } | null>(null);
+  const [projectForm, setProjectForm] = useState<{ editProject: ProjectInfo | null; profile: string } | null>(null);
   const handleAddProject = useCallback(() => {
     const profile = requireProjectProfile();
     if (profile) setProjectForm({ editProject: null, profile });
@@ -1937,11 +1912,7 @@ function AppContent({
         return;
       }
       if (!group.repoPath) return;
-      const result = await createProject({
-        path: group.repoPath,
-        scope: "global",
-        profile,
-      });
+      const result = await createProject({ path: group.repoPath, scope: "global", profile });
       if (!result.ok || !result.project) {
         toastBus.handler?.error(result.error ?? "Failed to register project");
         return;
@@ -2084,10 +2055,7 @@ function AppContent({
   // Profiles moved into Settings as a tab; redirect the retired standalone
   // route so old bookmarks and links still land somewhere valid.
   useEffect(() => {
-    if (profilesMatch)
-      navigate(`/settings/profiles${window.location.search}`, {
-        replace: true,
-      });
+    if (profilesMatch) navigate(`/settings/profiles${window.location.search}`, { replace: true });
   }, [profilesMatch, navigate]);
 
   const handleCloseSettings = useCallback(() => {
@@ -2122,6 +2090,10 @@ function AppContent({
     (action: DrawerSwipeAction) => {
       // On a phone page a right swipe opens the session drawer and a left swipe the header's ⋯.
       const phonePage = !focusMode && !fullPageView;
+      if (action === "settings-back") {
+        window.dispatchEvent(new Event(SETTINGS_BACK_EVENT));
+        return;
+      }
       if (action === "open-sidebar" || action === "close-sidebar") {
         if (phonePage) setSidebarOpen(action === "open-sidebar");
       } else if (action === "open-panels") {
@@ -2187,6 +2159,7 @@ function AppContent({
       panelsOpen: pickerOpen,
       // A left swipe opens the header's ⋯, which holds More panes and the rest.
       panelsAvailable: phoneDrawerTracking,
+      settingsOpen: showSettings,
     },
     handleDrawerSwipe,
     // Only a phone's session drawer, which the page card covers, follows the finger.
@@ -2320,14 +2293,6 @@ function AppContent({
     dispatchFocusTerminal(target);
   }, [activeSessionId, singlePane, fileShown, selectedFile, showPairedTerminal]);
 
-  const { attentionJump } = sidebar;
-
-  const handleJumpToAttention = useCallback(() => {
-    reportFeatureUse("attention_jump");
-    const next = nextAttentionSessionId(attentionJump.orderedIds, attentionJump.attention, activeSessionId);
-    if (next) handleSelectSession(next);
-  }, [attentionJump, activeSessionId, handleSelectSession]);
-
   const handleFocusSidebar = useCallback(() => {
     // Commit the drawer's visible state before moving focus.
     flushSync(() => setSidebarOpen(true));
@@ -2342,7 +2307,6 @@ function AppContent({
       () => ({
         // A focus window has no sidebar and never switches session.
         onNew: focusMode ? noop : handleNewSession,
-        onJumpToAttention: focusMode ? noop : handleJumpToAttention,
         onFocusSidebar: focusMode ? noop : handleFocusSidebar,
         onNewScratch: focusMode ? noop : handleNewScratch,
         onDiff: () => toggleDiff(),
@@ -2366,6 +2330,8 @@ function AppContent({
             setPaletteQuery("");
             return;
           }
+          // The dialog takes Escape as its answer and still needs the wizard behind it.
+          if (document.querySelector("[data-answers-escape]")) return;
           // Only when the sheet is on top: Escape over Help, Settings or another dialog closes that first.
           if (rightSheetOpen && !showHelp && !showSessionWizard && !showSettings && !showAbout) {
             setDockCollapsed("right", true);
@@ -2407,7 +2373,6 @@ function AppContent({
         toggleTerminalSwitcher,
         handleNewSession,
         handleNewScratch,
-        handleJumpToAttention,
         handleFocusSidebar,
         focusMode,
       ],
@@ -2513,52 +2478,20 @@ function AppContent({
     }
     items.push(
       s.pinned_at != null
-        ? {
-            label: "Unpin",
-            icon: PinOff,
-            onClick: () => void handleSessionStateAction(s.id, "unpin"),
-          }
-        : {
-            label: "Pin",
-            icon: Pin,
-            onClick: () => void handleSessionStateAction(s.id, "pin"),
-          },
+        ? { label: "Unpin", icon: PinOff, onClick: () => void handleSessionStateAction(s.id, "unpin") }
+        : { label: "Pin", icon: Pin, onClick: () => void handleSessionStateAction(s.id, "pin") },
       s.snoozed_until != null
-        ? {
-            label: "Unsnooze",
-            icon: AlarmClockOff,
-            onClick: () => void handleSessionStateAction(s.id, "unsnooze"),
-          }
-        : {
-            label: "Snooze…",
-            icon: AlarmClock,
-            onClick: () => void handleSessionStateAction(s.id, "snooze"),
-          },
+        ? { label: "Unsnooze", icon: AlarmClockOff, onClick: () => void handleSessionStateAction(s.id, "unsnooze") }
+        : { label: "Snooze…", icon: AlarmClock, onClick: () => void handleSessionStateAction(s.id, "snooze") },
       s.archived_at != null
-        ? {
-            label: "Unarchive",
-            icon: ArchiveRestore,
-            onClick: () => void handleSessionStateAction(s.id, "unarchive"),
-          }
-        : {
-            label: "Archive",
-            icon: Archive,
-            onClick: () => void handleSessionStateAction(s.id, "archive"),
-          },
+        ? { label: "Unarchive", icon: ArchiveRestore, onClick: () => void handleSessionStateAction(s.id, "unarchive") }
+        : { label: "Archive", icon: Archive, onClick: () => void handleSessionStateAction(s.id, "archive") },
     );
     if (sessionActionEligible("stop", s)) {
-      items.push({
-        label: "Stop",
-        icon: Square,
-        onClick: () => handleStopSession(s.id),
-      });
+      items.push({ label: "Stop", icon: Square, onClick: () => handleStopSession(s.id) });
     }
     if (!s.trashed_at) {
-      items.push({
-        label: "Move to Trash",
-        icon: Trash2,
-        onClick: () => void handleSessionStateAction(s.id, "trash"),
-      });
+      items.push({ label: "Move to Trash", icon: Trash2, onClick: () => void handleSessionStateAction(s.id, "trash") });
     }
     // Cycle mode is the agent's, a group of its own above the Session's actions.
     if (cycle && items[1]) items[1] = { ...items[1], separated: true };
@@ -2575,8 +2508,6 @@ function AppContent({
     onNewSession: handleNewSession,
     onNewScratch: handleNewScratch,
     onSelectSession: handleSelectSession,
-    onJumpToAttention: handleJumpToAttention,
-    hasAttentionSession: attentionJump.attention.size > 0,
     onSessionStateAction: handleSessionStateAction,
     onToggleDiff: toggleDiff,
     onOpenSettings: handleOpenSettings,
@@ -2655,6 +2586,7 @@ function AppContent({
             sessionId={activeSessionId}
             readOnly={caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at}
             focus={agentFocus}
+            agentProfile={activeSession?.agent_profile}
           />
         );
       }
@@ -2727,6 +2659,7 @@ function AppContent({
             onToggleCollapse={toggleRightDock}
             sheet={rightDockSheet}
             maximized={rightMaximized}
+            onCramped={setMainCramped}
             left={
               <div className="flex-1 flex flex-col min-h-0 overflow-hidden relative">
                 {selectedFilePath && (
@@ -2741,11 +2674,7 @@ function AppContent({
                 <div
                   className={fileShown ? "hidden" : "flex-1 flex flex-col min-h-0 overflow-hidden"}
                   {...(selectedFilePath
-                    ? {
-                        id: MAIN_VIEW_IDS.agentPanel,
-                        role: "tabpanel",
-                        "aria-labelledby": MAIN_VIEW_IDS.agentTab,
-                      }
+                    ? { id: MAIN_VIEW_IDS.agentPanel, role: "tabpanel", "aria-labelledby": MAIN_VIEW_IDS.agentTab }
                     : {})}
                 >
                   {surface === "structured" ? (
@@ -2769,6 +2698,8 @@ function AppContent({
                           accessRequest={session.access_request}
                           accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
                           accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
+                          pluginPrompts={session.plugin_prompts}
+                          sessionTitle={(id) => sessions.find((s) => s.id === id)?.title}
                           onSessionMutation={applySessionMutation}
                           settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                           agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}
@@ -2863,10 +2794,7 @@ function AppContent({
                   maximize={
                     rightDockSheet
                       ? undefined
-                      : {
-                          maximized: rightMaximized,
-                          onToggle: () => setRightMaximized((m) => !m),
-                        }
+                      : { maximized: rightMaximized, onToggle: () => setRightMaximized((m) => !m) }
                   }
                 />
               </div>
@@ -2933,11 +2861,7 @@ function AppContent({
           onSelectSession={selectPluginPageSession}
           renderSession={() => {
             if (!sessionsLoaded) return { title: "", view: <MainPaneSkeleton /> };
-            if (openedSessionUnread)
-              return {
-                title: "",
-                view: <TrashReadFailed onRetry={loadTrash} />,
-              };
+            if (openedSessionUnread) return { title: "", view: <TrashReadFailed onRetry={loadTrash} /> };
             return activeSession ? { title: activeSession.title, view: renderSessionLayout() } : null;
           }}
           renderSessionMenu={renderSessionMenu}
@@ -3182,6 +3106,7 @@ function AppContent({
       compactionReminderPercent: serverAbout?.acp_compaction_reminder_percent ?? 75,
       noticeDisplay: serverAbout?.acp_notice_display ?? "persistent",
       noticeTimeoutSecs: serverAbout?.acp_notice_timeout_secs ?? 10,
+      showMessageTimes: serverAbout?.acp_show_message_times ?? false,
     }),
     [
       serverAbout?.acp_show_tool_durations,
@@ -3191,6 +3116,7 @@ function AppContent({
       serverAbout?.acp_compaction_reminder_percent,
       serverAbout?.acp_notice_display,
       serverAbout?.acp_notice_timeout_secs,
+      serverAbout?.acp_show_message_times,
     ],
   );
 
@@ -3214,17 +3140,11 @@ function AppContent({
     !stoppingSessionId &&
     !snoozeTargetId;
   // The symbol legend opens from the app's ⋯, beside whichever ⋯ opened it.
-  const [legend, setLegend] = useState<{
-    anchor: { x: number; y: number };
-    opener: HTMLElement | null;
-  } | null>(null);
+  const [legend, setLegend] = useState<{ anchor: { x: number; y: number }; opener: HTMLElement | null } | null>(null);
   const openLegend = useCallback(() => {
     const opener = findAppMenuTrigger();
     const r = opener?.getBoundingClientRect();
-    setLegend({
-      anchor: { x: r ? r.right - 340 : 8, y: r ? r.bottom + 6 : 56 },
-      opener,
-    });
+    setLegend({ anchor: { x: r ? r.right - 340 : 8, y: r ? r.bottom + 6 : 56 }, opener });
   }, []);
   const closeLegend = useCallback(() => setLegend(null), []);
   const appMenu = useMemo(
@@ -3336,13 +3256,7 @@ function AppContent({
           : undefined
       }
       appMenu={appMenu}
-      phoneViews={
-        phoneViews && {
-          ...phoneViews,
-          onPick: handlePickView,
-          onMore: () => setPickerOpen(true),
-        }
-      }
+      phoneViews={phoneViews && { ...phoneViews, onPick: handlePickView, onMore: () => setPickerOpen(true) }}
       panels={
         dockPaneIds.length > 0
           ? {
@@ -3369,12 +3283,7 @@ function AppContent({
         !rightDockCollapsed
       }
       liveUpdatesDelayed={
-        liveUpdates.delayed
-          ? {
-              onReconnect: statusStream.reconnect,
-              onDismiss: liveUpdates.dismiss,
-            }
-          : undefined
+        liveUpdates.delayed ? { onReconnect: statusStream.reconnect, onDismiss: liveUpdates.dismiss } : undefined
       }
     />
   );
@@ -3398,22 +3307,12 @@ function AppContent({
               // What a phone's floating header covers, for the views that keep their banners and first lines clear of it.
               style={
                 phoneDrawer
-                  ? ({
-                      "--phone-header-h": "76px",
-                      "--phone-overlay-top": "76px",
-                    } as CSSProperties)
+                  ? ({ "--phone-header-h": "76px", "--phone-overlay-top": "76px" } as CSSProperties)
                   : undefined
               }
             >
               {phoneDrawer && (
-                // Under the clock, which an installed app draws beneath: the page colour, never content. Fixed and opaque,
-                // so iOS 26 tints the status bar from it rather than blurring; under sheets and dialogs, and following the
-                // visible viewport while the keyboard pans the page.
-                <div
-                  className={`md:hidden fixed inset-x-0 top-[var(--vv-offset-top,0px)] z-30 h-[env(safe-area-inset-top)] transition-colors duration-[400ms] [mask-image:linear-gradient(to_bottom,#000_calc(100%-0.375rem),transparent)] ${
-                    drawerPushed || (phoneHome && !sidebarPluginPage) ? "bg-surface-950" : "bg-surface-900"
-                  }`}
-                />
+                <ClockStrip surface={drawerPushed || (phoneHome && !sidebarPluginPage) ? "950" : "900"} />
               )}
               {!phoneDrawer && (
                 // A phone's Settings and header plugin pages head themselves. A sidebar page uses the session header.
@@ -3577,6 +3476,7 @@ function AppContent({
                   restore={wizardRestore ?? undefined}
                   onReopenFailure={reopenFailure}
                   servedProfile={servedProfileReady ? serverAbout?.profile : undefined}
+                  servedProfileCheck={servedProfileCheck ?? undefined}
                   onRetryServedProfile={refreshServerAbout}
                   onClose={() => {
                     setShowSessionWizard(false);

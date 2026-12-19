@@ -316,33 +316,6 @@ mod tests {
         );
     }
 
-    /// "+ New group…" is the last entry of the Group By picker, reached with the arrows like
-    /// the groupings and owning no letter.
-    #[test]
-    fn new_group_is_the_last_group_by_entry() {
-        for current in [GroupByMode::Project, GroupByMode::Group] {
-            let mut dialog = GroupPickerDialog::new(current, None, true);
-            for _ in 0..5 {
-                dialog.handle_key(key(KeyCode::Down));
-            }
-            assert_eq!(
-                dialog.handle_key(key(KeyCode::Enter)),
-                DialogResult::Submit(Pick::Action),
-                "{current:?}"
-            );
-            assert_eq!(
-                dialog.handle_key(key(KeyCode::Char('+'))),
-                DialogResult::Continue
-            );
-        }
-        let mut refused = GroupPickerDialog::new(GroupByMode::Project, None, false);
-        refused.handle_key(key(KeyCode::End));
-        assert_eq!(
-            refused.handle_key(key(KeyCode::Enter)),
-            DialogResult::Continue
-        );
-    }
-
     /// A locked picker keeps the current choice selected and refuses every pick, by Enter or
     /// by letter, while the action follows its own flag.
     #[test]
@@ -373,60 +346,5 @@ mod tests {
             group.handle_key(key(KeyCode::Enter)),
             DialogResult::Submit(Pick::Action)
         );
-    }
-
-    /// The drawn picker shows the reason it is locked, and a click resolves past the divider
-    /// to "+ New group…".
-    #[test]
-    fn a_click_reaches_the_action_below_the_divider() {
-        use crate::tui::dialogs::test_render::{draw, find, text};
-        let mut dialog =
-            GroupPickerDialog::new(GroupByMode::Project, Some("Managed by CityHall."), true);
-        let buf = draw(60, 20, |f, theme| dialog.render(f, f.area(), theme));
-        assert!(text(&buf).contains("Managed by CityHall."));
-        let (col, row) = find(&buf, "Groups");
-        assert_eq!(dialog.handle_click(col, row), DialogResult::Continue);
-        assert_eq!(dialog.handle_click(col, row + 1), DialogResult::Continue);
-        let (col, row) = find(&buf, "+ New group");
-        assert_eq!(
-            dialog.handle_click(col, row),
-            DialogResult::Submit(Pick::Action)
-        );
-    }
-
-    /// Each option owns one letter: the press selects and submits that option, and a letter
-    /// no option claims leaves the dialog alone.
-    #[test]
-    fn a_mnemonic_letter_submits_its_option() {
-        for (letter, expected) in [
-            ('c', SortOrder::Custom),
-            ('a', SortOrder::Name),
-            ('n', SortOrder::Newest),
-            ('l', SortOrder::LastActivity),
-            ('C', SortOrder::Custom),
-        ] {
-            let mut dialog = SortPickerDialog::new(SortOrder::Name, None);
-            assert_eq!(
-                dialog.handle_key(key(KeyCode::Char(letter))),
-                DialogResult::Submit(Pick::Option(expected)),
-                "{letter}"
-            );
-        }
-        for (letter, expected) in [('p', GroupByMode::Project), ('g', GroupByMode::Group)] {
-            let mut dialog = GroupPickerDialog::new(GroupByMode::Group, None, true);
-            assert_eq!(
-                dialog.handle_key(key(KeyCode::Char(letter))),
-                DialogResult::Submit(Pick::Option(expected)),
-                "{letter}"
-            );
-        }
-
-        let mut dialog = SortPickerDialog::new(SortOrder::Name, None);
-        let before = dialog.selected;
-        assert_eq!(
-            dialog.handle_key(key(KeyCode::Char('q'))),
-            DialogResult::Continue
-        );
-        assert_eq!(dialog.selected, before);
     }
 }

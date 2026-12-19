@@ -33,9 +33,21 @@ export interface PendingApprovalSummary {
   retry?: boolean;
 }
 
+/** Published suggestion that started a Session, with its provider's display name. */
+export interface SessionSuggestion {
+  provider_id: string;
+  /** The provider's manifest name; `provider_id` when the provider is gone. */
+  provider_name?: string;
+  id: string;
+  profile?: string | null;
+  source_url?: string | null;
+}
+
 export interface SessionResponse {
   id: string;
   idempotency_key?: string | null;
+  /** Suggestion this Session was started from, when any. */
+  suggestion?: SessionSuggestion | null;
   parent_session_id?: string | null;
   title: string;
   project_path: string;
@@ -66,7 +78,8 @@ export interface SessionResponse {
   last_error_evidence?: OperationErrorEvidence | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
-  /** `agent_folder_not_trusted`, `agent_bypass_not_accepted`, or absent for other causes. */
+  /** `agent_folder_not_trusted`, `agent_folder_trust_refused`, `agent_bypass_not_accepted`, or absent for other
+   *  causes. */
   initial_prompt_error_code?: string | null;
   branch: string | null;
   main_repo_path: string | null;
@@ -83,6 +96,8 @@ export interface SessionResponse {
   mcp_links?: string[];
   /** What this Session asked its user for and still waits on. */
   access_request?: AccessRequest;
+  /** What plugin tools asked this Session's user to allow, oldest first. */
+  plugin_prompts?: PluginPrompt[];
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
   /** Created with its `on_create` hooks skipped, so their setup never ran. */
@@ -177,11 +192,21 @@ export interface SessionResponse {
   next_wakeup_reason?: string;
   monitor_active?: boolean;
   monitor_description?: string;
+  /** The structured Session's newest five working subagents, oldest first; absent when none. */
+  subagents?: SubagentSummary[];
+  /** How many subagents are working; `subagents` lists the newest. */
+  subagents_total?: number;
   /** One-line explanation when a lifecycle action took a non-default path,
    *  e.g. a start that fell back to a fresh conversation because the stored
    *  one could not be resumed. Present only on the start/ensure responses
    *  that carry it; absent on regular session fetches. */
   message?: string;
+}
+
+export interface SubagentSummary {
+  id: string;
+  title: string;
+  state: "running" | "requires_action";
 }
 
 export interface PlanSummary {
@@ -449,6 +474,22 @@ export type AccessRequest = { id: number; reason: string; created_at: string } &
   | { kind: "find"; keywords: string[] }
 );
 
+/** A plugin tool's ask from inside one tool call. Every text field is plugin text the Daemon
+ *  sanitized; render it as plain text only. */
+export interface PluginPrompt {
+  id: number;
+  plugin_id: string;
+  plugin_name: string;
+  tool: string;
+  title: string;
+  summary?: string;
+  details?: { label: string; value: string }[];
+  verbatim?: { label: string; text: string };
+  sessions?: { label: string; session_id: string }[];
+  created_at: string;
+  expires_at: string;
+}
+
 export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
@@ -668,6 +709,7 @@ export type SettingsValidation =
   | { rule: "bool" }
   | { rule: "str" }
   | { rule: "str_list" }
+  | { rule: "string_set" }
   | { rule: "range_u64"; min: number; max?: number }
   | { rule: "range_i64"; min?: number; max?: number }
   | { rule: "one_of"; options: string[] }

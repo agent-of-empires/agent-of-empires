@@ -352,10 +352,22 @@ impl<'a> Screen<'a> {
         self.joined.get_or_init(|| self.recent.join("\n"))
     }
 
+    /// The box's prompt sits at column 0 below the upper of the last two rules there. Typed rows
+    /// are indented, so a prompt glyph pasted into a draft is not it. Without such a box, the last
+    /// matching row.
     fn prompt_line(&self, input_box: &InputBox) -> Option<usize> {
-        self.recent
-            .iter()
-            .rposition(|l| input_box.prompt.is_match(l))
+        let is_prompt = |line: &str| input_box.prompt.is_match(line);
+        let mut rules = (0..self.recent.len())
+            .rev()
+            .filter(|row| line_is_horizontal_rule(self.recent[*row].trim_end()));
+        rules
+            .nth(1)
+            .map(|top| top + 1)
+            .filter(|row| {
+                let line = self.recent[*row];
+                !line.starts_with(char::is_whitespace) && is_prompt(line)
+            })
+            .or_else(|| self.recent.iter().rposition(|line| is_prompt(line)))
     }
 
     fn compute_above_input_box(&self, input_box: &InputBox) -> Option<String> {

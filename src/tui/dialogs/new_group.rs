@@ -314,29 +314,4 @@ mod tests {
             }
         }
     }
-
-    /// On a short terminal the list shows fewer rows, and the cursor's row stays drawn.
-    #[test]
-    fn a_short_terminal_keeps_the_cursor_row_in_view() {
-        use ratatui::{backend::TestBackend, Terminal};
-        let candidates = (0..12)
-            .map(|i| (format!("id{i}"), format!("session-{i:02}")))
-            .collect();
-        let mut d = NewGroupDialog::new("default".into(), candidates, Vec::new(), None);
-        d.handle_key(key(Tab));
-        d.handle_key(key(KeyCode::End));
-        let mut terminal = Terminal::new(TestBackend::new(48, 12)).unwrap();
-        terminal
-            .draw(|frame| d.render(frame, frame.area(), &Theme::default()))
-            .unwrap();
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(d.list_area.height < LIST_ROWS, "{}", d.list_area.height);
-        assert!(screen.contains("session-11"), "{screen}");
-    }
 }

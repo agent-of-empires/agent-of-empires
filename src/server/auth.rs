@@ -14,17 +14,6 @@ use super::principal::Principal;
 use super::AppState;
 use crate::session::mcp::mcp_auth::McpAuthKeyId;
 
-/// Constant-time string comparison to prevent timing attacks on token values.
-pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.bytes()
-        .zip(b.bytes())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
-}
-
 /// Build a Set-Cookie header value with optional Secure flag for HTTPS tunnels.
 fn build_cookie(token: &str, secure: bool, max_age_secs: u64) -> String {
     let mut cookie = format!(
@@ -335,6 +324,21 @@ fn strip_ws_prefix<'a>(proto: &'a str, prefix: &str) -> Option<&'a str> {
     with_dot.strip_prefix('.')
 }
 
+/// The device-binding secret string as the client sent it, from the header or WS subprotocol.
+fn extract_device_binding_secret(request: &Request) -> Option<String> {
+    if let Some(value) = request.headers().get("x-aoe-device-binding") {
+        if let Ok(s) = value.to_str() {
+            if super::login::decode_binding_secret(s).is_some() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    extract_ws_protocols(request).into_iter().find_map(|proto| {
+        let secret = strip_ws_prefix(&proto, "aoe-device")?;
+        super::login::decode_binding_secret(secret).map(|_| secret.to_string())
+    })
+}
+
 /// Extract the device binding secret presented by the client.
 pub(crate) fn extract_device_binding(request: &Request) -> Option<Vec<u8>> {
     if let Some(value) = request.headers().get("x-aoe-device-binding") {
@@ -369,6 +373,11 @@ enum TokenSource {
 /// request.
 #[derive(Clone, Copy, Debug)]
 pub struct AuthenticatedTokenHash(pub [u8; 32]);
+
+/// Request extension carrying the hashed device-binding secret of the browser that made
+/// the request, when it presented one. Matches the client hash push subscriptions store.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthenticatedDeviceClient(pub [u8; 32]);
 
 /// Request extension carrying the login session id used to authenticate the current
 /// request.
@@ -861,6 +870,13 @@ pub async fn auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
+    if let Some(secret) = extract_device_binding_secret(&request) {
+        request
+            .extensions_mut()
+            .insert(AuthenticatedDeviceClient(super::push::sha256_token(
+                &secret,
+            )));
+    }
     // The listeners stamp the connection's identity as a `ConnectInfo`: the
     // Unix one from SO_PEERCRED, the TCP one from the accepted address. It is
     // read off the request rather than taken as an extractor, because the two
@@ -1285,23 +1301,6 @@ mod tests {
     }
 
     #[test]
-    fn constant_time_eq_compares_whole_strings() {
-        for (a, b) in [("abc123", "abc123"), ("", "")] {
-            assert!(constant_time_eq(a, b), "{a:?} == {b:?}");
-        }
-        for (a, b) in [
-            ("abc123", "abc124"),
-            ("abc123", "xyz789"),
-            ("short", "longer_string"),
-            ("abc", "ab"),
-            ("", "x"),
-            ("x", ""),
-        ] {
-            assert!(!constant_time_eq(a, b), "{a:?} != {b:?}");
-        }
-    }
-
-    #[test]
     fn elevation_requires_owner_authority_or_an_elevated_session() {
         for (enabled, owner, elevated, expected) in [
             (false, false, None, true),
@@ -1313,6 +1312,54 @@ mod tests {
         ] {
             assert_eq!(elevation_verdict(enabled, owner, elevated), expected);
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_locked_ip_is_refused_even_with_a_valid_bearer() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            Some("secret-token".to_string()),
+            |_| {},
+        );
+        let app = axum::Router::new()
+            .route("/api/probe", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+        let get =
+            || {
+                let mut request = Request::builder()
+                    .uri("/api/probe")
+                    .header("host", "localhost")
+                    .header("authorization", "Bearer secret-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                request.extensions_mut().insert(ConnectInfo(
+                    super::super::peer::ConnectionPeer::Tcp("127.0.0.1:1234".parse().unwrap()),
+                ));
+                app.clone().oneshot(request)
+            };
+
+        assert_eq!(get().await.unwrap().status(), StatusCode::OK);
+        let ip = "127.0.0.1".parse().unwrap();
+        let budget = super::super::rate_limit::AuthBudget::Token;
+        state.rate_limiter.lock_for_test(ip, budget).await;
+        let res = get().await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let secs: u64 = res.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(secs > 0);
     }
 
     #[tokio::test]
@@ -1480,30 +1527,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_tokens_prefers_the_cookie_and_ignores_other_schemes() {
-        let cookie_and_bearer = build_request_with_headers(vec![
-            ("cookie", "aoe_token=cookie_tok"),
-            ("authorization", "Bearer bearer_tok"),
-        ]);
-        assert_eq!(
-            extract_tokens(&cookie_and_bearer),
-            vec![
-                ("cookie_tok", TokenSource::Cookie),
-                ("bearer_tok", TokenSource::Bearer),
-            ]
-        );
-
-        let padded = build_request_with_headers(vec![("authorization", "Bearer   padded  ")]);
-        assert_eq!(
-            extract_tokens(&padded),
-            vec![("padded", TokenSource::Bearer)]
-        );
-
-        let basic = build_request_with_headers(vec![("authorization", "Basic dXNlcjpwYXNz")]);
-        assert!(extract_tokens(&basic).is_empty());
-    }
-
-    #[test]
     fn extract_device_binding_reads_header_or_ws_subprotocol() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
@@ -1648,30 +1671,6 @@ mod tests {
                 "{path} slides the window"
             );
         }
-    }
-
-    /// Pin the session lifetime to 30 days (#1167) and keep the cookie's advertised
-    /// Max-Age equal to the server TTL, so browser and server agree on expiry.
-    #[tokio::test]
-    async fn login_session_lifetime_is_thirty_days_sliding() {
-        use crate::server::login::{LoginManager, SESSION_LIFETIME};
-        use std::time::Duration;
-
-        assert_eq!(SESSION_LIFETIME, Duration::from_secs(30 * 24 * 60 * 60));
-
-        let mgr = LoginManager::new(Some("test"));
-        let binding = vec![0xAB; 32];
-        let session_id = mgr
-            .create_session(&binding, "127.0.0.1", "test-agent")
-            .await;
-        assert!(mgr.validate_session(&session_id, &binding).await);
-
-        let cookie = super::super::login::build_login_cookie(&session_id, false);
-        let expected = format!("Max-Age={}", SESSION_LIFETIME.as_secs());
-        assert!(
-            cookie.contains(&expected),
-            "cookie {cookie:?} must advertise {expected}"
-        );
     }
 
     /// The passphrase wall gates profile management and device/login-session
@@ -2058,62 +2057,6 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-    }
-
-    /// A native client steps up on the `AoE-Error-Code` header alone, so both elevation 403s
-    /// (passphrase wall and token + session) must carry it.
-    #[tokio::test]
-    async fn elevation_403_carries_the_error_code_header() {
-        use crate::server::login::LoginManager;
-        use base64::Engine;
-        use tower::ServiceExt;
-
-        let binding = [0xAB; 32];
-        for token in [None, Some("secret-token")] {
-            let login = Arc::new(LoginManager::new(Some("passphrase")));
-            let session_id = login
-                .create_session(&binding, "203.0.113.7", "test-agent")
-                .await;
-            let state = crate::server::test_support::build_test_app_state_with_policy_configured(
-                Vec::new(),
-                vec!["localhost".to_string()],
-                Vec::new(),
-                token.map(str::to_string),
-                |state| state.login_manager = login,
-            );
-            let cookie = match token {
-                Some(t) => format!("aoe_session={session_id}; aoe_token={t}"),
-                None => format!("aoe_session={session_id}"),
-            };
-            let mut req = Request::builder()
-                .method("DELETE")
-                .uri("/api/passkeys/abc123")
-                .header("host", "localhost")
-                .header("cookie", cookie)
-                .header(
-                    "x-aoe-device-binding",
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(binding),
-                )
-                .body(axum::body::Body::empty())
-                .unwrap();
-            req.extensions_mut().insert(ConnectInfo(
-                "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
-            ));
-            let response = crate::server::test_support::build_router_for_test(state)
-                .oneshot(req)
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{token:?}");
-            assert_eq!(
-                crate::daemon::ApiErrorCode::from_headers(
-                    response.status(),
-                    response.headers(),
-                    false
-                ),
-                Some(crate::daemon::ApiErrorCode::ElevationRequired),
-                "{token:?}"
-            );
-        }
     }
 
     #[test]

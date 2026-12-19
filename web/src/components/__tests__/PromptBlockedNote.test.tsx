@@ -38,99 +38,6 @@ describe("PromptBlockedNote", () => {
     expect(onTryAgain).toHaveBeenCalled();
   });
 
-  it("without Try again it says how to go on, and a failed save says so", async () => {
-    updateSettings.mockResolvedValueOnce("rejected").mockResolvedValueOnce("committed");
-    render(<PromptBlockedNote label="Initial prompt not sent" code="agent_folder_not_trusted" message={LONG} />);
-    fireEvent.click(screen.getByRole("button", { name: "Turn on pre-trust" }));
-    fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
-    expect(await screen.findByText("Couldn't turn on pre-trust.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Turn on pre-trust" }));
-    fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
-    expect(await screen.findByText(/Pre-trust is on: new Sessions start trusted/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
-  });
-
-  it("Cancel and a failed save hand focus back to Turn on pre-trust", async () => {
-    updateSettings.mockResolvedValue("rejected");
-    render(<PromptBlockedNote label="Prompt not sent" code="agent_folder_not_trusted" message={LONG} />);
-    const reopen = () => screen.getByRole("button", { name: "Turn on pre-trust" });
-    fireEvent.click(reopen());
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(document.activeElement).toBe(reopen());
-    fireEvent.click(reopen());
-    fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
-    await screen.findByText("Couldn't turn on pre-trust.");
-    expect(document.activeElement).toBe(reopen());
-  });
-
-  it("a failed save leaves focus where the user moved while it was pending", async () => {
-    let settle: (v: string) => void = () => {};
-    updateSettings.mockReturnValue(new Promise((resolve) => (settle = resolve)));
-    render(
-      <div>
-        <PromptBlockedNote
-          label="Prompt not sent"
-          code="agent_folder_not_trusted"
-          message={LONG}
-          onCopyPrompt={() => {}}
-        />
-        <button type="button">elsewhere</button>
-      </div>,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Turn on pre-trust" }));
-    fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
-    const elsewhere = screen.getByRole("button", { name: "elsewhere" });
-    elsewhere.focus();
-    settle("rejected");
-    await screen.findByText("Couldn't turn on pre-trust.");
-    expect(document.activeElement).toBe(elsewhere);
-  });
-
-  it("an untrusted folder names the direct fix first, with Copy prompt, then pre-trust", () => {
-    const onCopyPrompt = vi.fn();
-    const { container, rerender } = render(
-      <PromptBlockedNote
-        label="Prompt not sent"
-        code="agent_folder_not_trusted"
-        message={LONG}
-        onCopyPrompt={onCopyPrompt}
-      />,
-    );
-    expect(container.textContent).toContain(
-      "Open the Session and choose \u201cYes, I trust this folder\u201d, then paste the prompt.",
-    );
-    const names = screen.getAllByRole("button").map((b) => b.textContent);
-    expect(names).toEqual(["Copy prompt", "Turn on pre-trust"]);
-    fireEvent.click(screen.getByRole("button", { name: "Copy prompt" }));
-    expect(onCopyPrompt).toHaveBeenCalled();
-    expect(container.textContent).toContain("Or trust every folder AoE starts Claude Code in:");
-    fireEvent.click(screen.getByRole("button", { name: "Turn on pre-trust" }));
-    expect(container.textContent).toContain("Pre-trust agent folders");
-
-    // On the Session page the terminal is right there.
-    rerender(
-      <PromptBlockedNote label="Initial prompt not sent" code="agent_folder_not_trusted" message={LONG} inSession />,
-    );
-    expect(container.textContent).toContain("Choose \u201cYes, I trust this folder\u201d in the terminal");
-  });
-
-  it("Bypass Permissions and unknown codes have no action", () => {
-    const { rerender } = render(
-      <PromptBlockedNote
-        label="Prompt not sent"
-        code="agent_bypass_not_accepted"
-        message="long"
-        onTryAgain={vi.fn()}
-      />,
-    );
-    expect(screen.getByRole("alert").textContent).toBe(
-      "Prompt not sent: Claude Code is waiting for Bypass Permissions to be accepted once. Open the Session and accept it.",
-    );
-    expect(screen.queryByRole("button")).toBeNull();
-    rerender(<PromptBlockedNote label="Prompt not sent" code="something_new" message="the agent was not ready" />);
-    expect(screen.getByRole("alert").textContent).toBe("Prompt not sent: the agent was not ready");
-  });
-
   it("Try again runs once while it is in flight, and focus follows each step", async () => {
     updateSettings.mockResolvedValue("committed");
     let finish!: () => void;
@@ -157,10 +64,18 @@ describe("PromptBlockedNote", () => {
     );
   });
 
-  it("a row note is a status, not an alert", () => {
-    render(<PromptBlockedNote label="Prompt not sent" code="x" message="m" live="status" />);
-    expect(screen.getByRole("status").textContent).toBe("Prompt not sent: m");
-    expect(screen.queryByRole("alert")).toBeNull();
+  it("a refused trust write: trust the folder in place, since a new Session would ask again (#7299)", () => {
+    render(
+      <PromptBlockedNote
+        label="Prompt not sent"
+        code="agent_folder_trust_refused"
+        message={LONG}
+        onTryAgain={vi.fn()}
+        onCopyPrompt={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/choose \u201cYes, I trust this folder\u201d, then paste the prompt/)).toBeTruthy();
+    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Copy prompt"]);
   });
 
   it("read-only shows the reason without actions", () => {

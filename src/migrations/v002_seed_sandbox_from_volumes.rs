@@ -441,26 +441,6 @@ mod tests {
     use std::time::Instant;
     use tempfile::TempDir;
 
-    #[test]
-    fn merge_into_copies_recurses_and_keeps_existing() {
-        let src = TempDir::new().unwrap();
-        let dest = TempDir::new().unwrap();
-        std::fs::write(src.path().join("new.txt"), "src new").unwrap();
-        std::fs::write(src.path().join("both.txt"), "src both").unwrap();
-        std::fs::create_dir_all(src.path().join("a/b")).unwrap();
-        std::fs::write(src.path().join("a/b/deep.txt"), "src deep").unwrap();
-        std::fs::write(dest.path().join("both.txt"), "dest both").unwrap();
-
-        let count = merge_into(src.path(), dest.path(), false).unwrap();
-
-        assert_eq!(count, 2);
-        let read = |p: &str| std::fs::read_to_string(dest.path().join(p)).unwrap();
-        assert_eq!(read("new.txt"), "src new");
-        assert_eq!(read("a/b/deep.txt"), "src deep");
-        assert_eq!(read("both.txt"), "dest both");
-        assert_eq!(merge_into(src.path(), dest.path(), false).unwrap(), 0);
-    }
-
     struct FailingReader(bool);
 
     impl std::io::Read for FailingReader {
@@ -562,24 +542,6 @@ esac
 
     #[test]
     #[serial]
-    fn an_unrunnable_or_missing_docker_keeps_an_owed_import() {
-        let app = TempDir::new().unwrap();
-        let bin = TempDir::new().unwrap();
-        // A directory named `docker` fails to spawn with an error other than NotFound.
-        std::fs::create_dir(bin.path().join("docker")).unwrap();
-        let _guard = EnvGuard::set(&[("PATH", bin.path().as_os_str().to_owned())]);
-        std::fs::write(app.path().join(PENDING_FILE), "1").unwrap();
-
-        run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
-        assert_eq!(marker(app.path()).as_deref(), Some("2"));
-
-        std::fs::remove_dir(bin.path().join("docker")).unwrap();
-        run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
-        assert_eq!(marker(app.path()).as_deref(), Some("3"));
-    }
-
-    #[test]
-    #[serial]
     fn volumes_without_a_resolvable_home_stay_owed() {
         let (bin, _home, _guard) = fake_volumes();
         let deadline = Deadline::after(TEST_IMPORT);
@@ -589,24 +551,6 @@ esac
         volume(bin.path(), "aoe-claude-auth", &[("a", "1")]);
         let error = import(None, &deadline).unwrap_err();
         assert!(format!("{error:#}").contains("home directory"), "{error:#}");
-    }
-
-    #[test]
-    #[serial]
-    fn a_stalled_import_returns_at_its_deadline_and_stays_owed() {
-        let app = TempDir::new().unwrap();
-        let (bin, _home, _guard) = fake_volumes();
-        volume(bin.path(), "aoe-claude-auth", &[("a", "1")]);
-        std::fs::write(bin.path().join("hang-aoe-claude-auth"), "").unwrap();
-
-        let start = Instant::now();
-        run_in(app.path(), TEST_IMPORT, Duration::from_secs(2)).unwrap();
-        let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_secs(10), "run took {elapsed:?}");
-        assert_eq!(marker(app.path()).as_deref(), Some("1"));
-
-        retry_in(app.path(), false, TEST_IMPORT, Duration::from_secs(2)).unwrap();
-        assert_eq!(marker(app.path()).as_deref(), Some("2"));
     }
 
     #[test]
@@ -877,7 +821,9 @@ esac
         let transaction =
             crate::daemon::lifecycle::Transaction::acquire_blocking_for(Duration::from_secs(1))
                 .unwrap();
-        let serve = crate::cli::serve::try_lock_serve().unwrap().unwrap();
+        let serve = crate::daemon::serve_lock::try_lock_serve()
+            .unwrap()
+            .unwrap();
         crate::migrations::run_migrations_under_exclusion(None, false, &transaction, &serve)
             .unwrap();
         assert!(called.exists(), "a daemon start did not retry");

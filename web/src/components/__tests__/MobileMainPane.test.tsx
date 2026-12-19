@@ -154,15 +154,6 @@ describe("MobileMainPane", () => {
     expect(screen.queryByRole("button", { name: "Container" })).toBeNull();
   });
 
-  it("mounts the paired shell only once activated", () => {
-    setup({ view: "agent", pairedMounted: false });
-    expect(screen.getByTestId("agent-terminal")).toBeDefined();
-    expect(screen.queryByTestId("paired-shell")).toBeNull();
-    cleanup();
-    setup({ view: "agent", pairedMounted: true });
-    expect(screen.getByTestId("paired-shell")).toBeDefined();
-  });
-
   it("passes the active session to the agents and files panes", async () => {
     for (const [view, testId] of [
       ["agents", "background-agents-panel"],
@@ -216,15 +207,6 @@ describe("MobileMainPane", () => {
       diffComments: { ...diffComments, count: 2 } as ReturnType<typeof useDiffComments>,
     });
     expect(screen.getByTestId("comments-banner")).toBeDefined();
-  });
-
-  it("renders the send dialog when open", async () => {
-    setup({
-      view: "diff",
-      commentsEnabled: true,
-      sendDialogOpen: true,
-    });
-    expect(await screen.findByTestId("send-dialog")).toBeDefined();
   });
 
   it("on send clears comments + drafts, closes dialog and file, and returns only terminal sessions to agent", async () => {

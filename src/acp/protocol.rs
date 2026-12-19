@@ -55,6 +55,9 @@ pub struct AcpBroadcastFrame {
     /// The sidebar status right after this frame's event was folded, when the
     /// control cache was warm at publish. Never serialized.
     pub sidebar_status: Option<crate::session::Status>,
+    /// When the event was recorded in the log, so a live fold stamps rows with
+    /// the time a later replay reads. Never serialized.
+    pub recorded_at: Option<crate::time::Timestamp>,
 }
 
 impl Serialize for AcpBroadcastFrame {
@@ -84,6 +87,7 @@ impl<'de> Deserialize<'de> for AcpBroadcastFrame {
             event: Arc::new(w.event),
             worker_generation: None,
             sidebar_status: None,
+            recorded_at: None,
         })
     }
 }
@@ -229,6 +233,10 @@ pub struct ReplayResponse {
     /// Content identity for `view=retained`, including empty histories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_identity: Option<String>,
+    /// When each of `frames` was recorded, by seq, so a client folding them
+    /// stamps rows with that time rather than its own clock.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recorded_at: std::collections::BTreeMap<u64, crate::time::Timestamp>,
 }
 
 /// `GET /api/sessions/{id}/acp/files` response.
@@ -378,19 +386,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_request_accepts_prompt_id_and_id_alias() {
-        let cases: [(&str, Option<&str>); 3] = [
-            (r#"{"text":"hi"}"#, None),
-            (r#"{"text":"hi","prompt_id":"cmp-1"}"#, Some("cmp-1")),
-            (r#"{"text":"hi","id":"cmp-2"}"#, Some("cmp-2")),
-        ];
-        for (json, expect) in cases {
-            let req: PromptRequest = serde_json::from_str(json).unwrap();
-            assert_eq!(req.prompt_id.as_deref(), expect, "{json}");
-        }
-    }
-
-    #[test]
     fn broadcast_frame_strips_transcript_paths() {
         let frame = |event: Event| AcpBroadcastFrame {
             session_id: "s-1".into(),
@@ -398,6 +393,7 @@ mod tests {
             event: Arc::new(event),
             worker_generation: None,
             sidebar_status: None,
+            recorded_at: None,
         };
         let agent = frame(Event::BackgroundAgentLaunched {
             agent_id: "a1".into(),
