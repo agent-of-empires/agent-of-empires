@@ -23,6 +23,11 @@ pub const MAX_KEY_BYTES: usize = 256;
 #[serde(deny_unknown_fields)]
 pub struct Suggestion {
     pub id: String,
+    /// IDs this item had before, in the same provider and profile. The host
+    /// moves persisted state from each old ID to this item's ID.
+    /// Requires `api_version >= 57`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_ids: Vec<String>,
     pub title: String,
     pub reason: String,
     pub source_url: String,

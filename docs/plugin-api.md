@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `54`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `57`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -23,7 +23,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 54
+api_version = 57
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -34,7 +34,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `54`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `57`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -949,7 +949,7 @@ Plugin [settings](#settings) whose key starts with `suggestion_` also show in Se
 
 Call `suggestions.sources` before discovering and skip every criterion that is not enabled. A source is enabled when the user's stored switch says so, else when its `default_enabled` (default `true`) does. The host sends the `suggestions.refresh` notification with `{ refresh_minutes }`, the user's refresh interval (5, 15, 30, 60 or 120; 15 until they choose); on it, discover again and call `suggestions.set` or `suggestions.error`. `refresh_minutes` is a hint for how often to discover on your own: refresh less often if your rate limits need it, never more often. The host re-sends `suggestions.refresh` when the user changes it, but not when a worker starts, so use 15 until the first one arrives.
 
-An item is `{ id, title, reason, source_url, source_ref, preview, author?, project?, mapping_key?, criterion, stale?, variables, draft: { title, prompt } }`. `variables` holds exactly the names the item's source declares. Clients may show `source_ref` as a short human-readable reference, cutting the text before a trailing `#…` first, so send a compact one such as `owner/repo#123`, not a URL; `source_url` is the link. `author` is the login of the item's author, such as a GitHub login; it requires `api_version >= 33`, and the TUI and web rows show it as "by <author>". Treat `preview`, `author`, `variables` and `draft` as untrusted source content. `projects.list` returns the registered projects so a provider can map its own keys to a `project` name or path. A user's [mapping](#project-mappings) for `mapping_key` takes precedence over `project`.
+An item is `{ id, title, reason, source_url, source_ref, preview, author?, project?, mapping_key?, criterion, stale?, variables, draft: { title, prompt }, previous_ids? }`. `variables` holds exactly the names the item's source declares. Clients may show `source_ref` as a short human-readable reference, cutting the text before a trailing `#…` first, so send a compact one such as `owner/repo#123`, not a URL; `source_url` is the link. `author` is the login of the item's author, such as a GitHub login; it requires `api_version >= 33`, and the TUI and web rows show it as "by <author>". `previous_ids` lists item IDs this item had before, in the same provider and profile, and requires `api_version >= 57`; on the first publish under a new ID, name the old ID there. The host moves the item's dismissal, stale time, auto-start attempt and skip, primary Session link and Session attribution to the new ID. If the new ID already holds another item's state that this publication does not vacate, the host leaves both histories in place. Treat `preview`, `author`, `variables` and `draft` as untrusted source content. `projects.list` returns the registered projects so a provider can map its own keys to a `project` name or path. A user's [mapping](#project-mappings) for `mapping_key` takes precedence over `project`.
 
 `suggestions.set` fails with invalid-params, and publishes nothing, when:
 
@@ -957,11 +957,12 @@ An item is `{ id, title, reason, source_url, source_ref, preview, author?, proje
 - `source_url` is not an http(s) URL, or has an empty host, userinfo, percent-encoding in the host, or non-ASCII characters;
 - `id`, `title` or `source_ref` is empty, `mapping_key` is present but empty, or an `id` repeats;
 - `author` is present but empty, contains a control character, or the plugin's `api_version` is below 33;
+- `previous_ids` is present but empty, has more than 32 IDs, an ID is longer than 256 bytes or equals the item's own `id`, repeats within the publication, or the plugin's `api_version` is below 57;
 - there are more than 500 items, or a string exceeds its bound (`id` and `mapping_key` 256 bytes, `title`, `author` and `draft.title` 512, `reason`, `source_url`, `source_ref` and each variable value 2 KiB, `preview` 16 KiB, `draft.prompt` 64 KiB, `project` 4 KiB).
 
 After validation, items of a source that is not enabled are dropped and counted in `dropped`. `stale: true` marks an item whose source closed or changed; clients dim it and offer only Dismiss, and put the explanation in `reason`. Core drops a stale item, counted in `dropped`, at the first publish more than 24 hours after the one that first marked it stale, and keeps dropping it while the provider publishes it stale. Publishing it without `stale` starts it over. `suggestions.error` messages are limited to 4096 bytes.
 
-Each `suggestions.set` replaces the provider's whole set, so an empty `items` clears it and an item left out disappears. `suggestions.error` records the failure on the provider and keeps the last published items; the next successful `suggestions.set` clears it. A user's dismissal is stored by provider and item `id` and never changes the source, so reuse an `id` only for the same suggestion. A permanent dismissal (`scope: "item"`, the default) survives republishing. A trigger-scoped one (`scope: "trigger"`) hides only the occurrence published when the user dismissed it: the item stays hidden while it is republished unchanged and returns when a later publish changes what it shows or would start (`title`, `reason`, `preview`, `source_url`, `source_ref`, `variables`, `draft`). Changes to `author`, `project`, `mapping_key`, `criterion` or `stale` are not a new occurrence.
+Each `suggestions.set` replaces the provider's whole set, so an empty `items` clears it and an item left out disappears. `suggestions.error` records the failure on the provider and keeps the last published items; the next successful `suggestions.set` clears it. A user's dismissal is stored by provider and item `id` and never changes the source, so reuse an `id` only for the same suggestion unless the rename is named in `previous_ids`. A permanent dismissal (`scope: "item"`, the default) survives republishing. A trigger-scoped one (`scope: "trigger"`) hides only the occurrence published when the user dismissed it: the item stays hidden while it is republished unchanged and returns when a later publish changes what it shows or would start (`title`, `reason`, `preview`, `source_url`, `source_ref`, `variables`, `draft`). Changes to `author`, `project`, `mapping_key`, `criterion` or `stale` are not a new occurrence.
 
 ### Setup checks
 

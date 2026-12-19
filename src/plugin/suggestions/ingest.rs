@@ -49,13 +49,14 @@ fn set_at(
         DispatchError::invalid_params(format!("invalid suggestions.set params: {e}"))
     })?;
     let total = request.items.len();
-    let overrides = overrides(conn, profile, provider_id).map_err(db_error)?;
+    // `unchecked_`: the connection is only reachable as `&Connection` behind the host mutex.
+    // Immediate takes the write lock before the reconciliation reads.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let overrides = overrides(&tx, profile, provider_id).map_err(db_error)?;
     let accepted = validate_items(spec, &overrides, api_version, request.items)
         .map_err(DispatchError::invalid_params)?;
-    // `unchecked_`: the connection is only reachable as `&Connection` behind the host mutex.
-    let tx = conn.unchecked_transaction().map_err(db_error)?;
-    let stored_sources = stored_item_sources(&tx, profile, provider_id).map_err(db_error)?;
-    let renames = source_url_renames(&stored_sources, &accepted);
+    let renames = item_renames(&accepted);
     apply_item_renames(&tx, profile, provider_id, &renames).map_err(db_error)?;
     let first_stale: HashMap<String, i64> = tx
         .prepare(
@@ -115,68 +116,50 @@ fn set_at(
     Ok(json!({ "ok": true, "accepted": kept.len(), "dropped": total - kept.len() }))
 }
 
-/// Stored `(item_id, source_url)` pairs that a publication can match by source.
-fn stored_item_sources(
-    conn: &Connection,
-    profile: &str,
-    provider_id: &str,
-) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT item_id, item_json FROM suggestion_items WHERE profile = ?1 AND provider_id = ?2",
-    )?;
-    let rows = stmt
-        .query_map(params![profile, provider_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(id, json)| {
-            let item: Suggestion = serde_json::from_str(&json).ok()?;
-            (!item.source_url.is_empty()).then_some((id, item.source_url))
-        })
-        .collect())
-}
+const ITEM_STATE_TABLES: [&str; 6] = [
+    "suggestion_dismissals",
+    "suggestion_links",
+    "suggestion_auto_started",
+    "suggestion_auto_skips",
+    "suggestion_stale",
+    "suggestion_auto_sessions",
+];
 
-/// Unambiguous old-to-new item ids for the same non-empty `source_url`.
-fn source_url_renames(
-    stored: &[(String, String)],
-    published: &[Suggestion],
-) -> Vec<(String, String)> {
-    let mut old_by_url: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (id, url) in stored {
-        old_by_url
-            .entry(url.as_str())
-            .or_default()
-            .push(id.as_str());
-    }
-    let mut new_by_url: HashMap<&str, Vec<&str>> = HashMap::new();
-    for item in published {
-        if !item.source_url.is_empty() {
-            new_by_url
-                .entry(item.source_url.as_str())
-                .or_default()
-                .push(item.id.as_str());
-        }
-    }
+/// Old-to-new item ids the provider named in `previous_ids`.
+fn item_renames(published: &[Suggestion]) -> Vec<(String, String)> {
     let mut renames = Vec::new();
-    for (url, old_ids) in old_by_url {
-        if old_ids.len() != 1 {
-            continue;
-        }
-        let Some(new_ids) = new_by_url.get(url) else {
-            continue;
-        };
-        if new_ids.len() != 1 {
-            continue;
-        }
-        let (old_id, new_id) = (old_ids[0], new_ids[0]);
-        if old_id != new_id {
-            renames.push((old_id.to_string(), new_id.to_string()));
+    for item in published {
+        for old in &item.previous_ids {
+            if old != &item.id {
+                renames.push((old.clone(), item.id.clone()));
+            }
         }
     }
     renames.sort();
+    renames.dedup();
     renames
+}
+
+fn item_has_state(
+    tx: &rusqlite::Transaction<'_>,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<bool> {
+    for table in ITEM_STATE_TABLES {
+        let exists: bool = tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {table}
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3)"
+            ),
+            params![profile, provider_id, item_id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Moves the persisted per-item state from an old id to its new id.
@@ -189,16 +172,29 @@ fn apply_item_renames(
     if renames.is_empty() {
         return Ok(());
     }
-    for table in [
-        "suggestion_dismissals",
-        "suggestion_links",
-        "suggestion_auto_started",
-        "suggestion_auto_skips",
-        "suggestion_stale",
-    ] {
+    // Skip a rename whose destination holds another item's state and is not
+    // vacated by this batch, so neither side's history is deleted.
+    let mut renames = renames.to_vec();
+    loop {
+        let vacated: HashSet<String> = renames.iter().map(|(old, _)| old.clone()).collect();
+        let before = renames.len();
+        let mut kept = Vec::with_capacity(renames.len());
+        for rename in renames {
+            if item_has_state(tx, profile, provider_id, &rename.1)? && !vacated.contains(&rename.1)
+            {
+                continue;
+            }
+            kept.push(rename);
+        }
+        renames = kept;
+        if renames.len() == before {
+            break;
+        }
+    }
+    for table in ITEM_STATE_TABLES {
         // Two phases keep an id swap from overwriting the other row.
         let mut moved = Vec::with_capacity(renames.len());
-        for (old, new) in renames {
+        for (old, new) in &renames {
             let temp = format!("__reconcile__{}", uuid::Uuid::new_v4().simple());
             let changed = tx.execute(
                 &format!(
@@ -214,19 +210,12 @@ fn apply_item_renames(
         for (temp, new) in moved {
             tx.execute(
                 &format!(
-                    "UPDATE OR REPLACE {table} SET item_id = ?4
+                    "UPDATE {table} SET item_id = ?4
                      WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3"
                 ),
                 params![profile, provider_id, temp, new],
             )?;
         }
-    }
-    for (old, new) in renames {
-        tx.execute(
-            "UPDATE suggestion_auto_sessions SET item_id = ?4
-             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
-            params![profile, provider_id, old, new],
-        )?;
     }
     Ok(())
 }
@@ -344,6 +333,7 @@ fn validate_items(
         return Err(format!("suggestions.set accepts at most {MAX_ITEMS} items"));
     }
     let mut ids = HashSet::new();
+    let mut previous_ids = HashSet::new();
     for item in &items {
         // `author` arrived in api_version 33; older workers must not publish it.
         if item.author.is_some() && api_version < AUTHOR_API_VERSION {
@@ -352,9 +342,23 @@ fn validate_items(
                 item.id
             ));
         }
+        if !item.previous_ids.is_empty() && api_version < PREVIOUS_IDS_API_VERSION {
+            return Err(format!(
+                "suggestion {:?}: previous_ids requires api_version >= {PREVIOUS_IDS_API_VERSION}",
+                item.id
+            ));
+        }
         validate_item(spec, item, false)?;
         if !ids.insert(item.id.as_str()) {
             return Err(format!("duplicate suggestion id {:?}", item.id));
+        }
+        for old in &item.previous_ids {
+            if !previous_ids.insert(old.as_str()) {
+                return Err(format!(
+                    "suggestion {:?}: duplicate previous id {:?}",
+                    item.id, old
+                ));
+            }
         }
     }
     Ok(items
@@ -392,6 +396,28 @@ pub(super) fn validate_item(
         if author.chars().any(char::is_control) {
             return Err(format!(
                 "suggestion {id:?}: author must not contain control characters"
+            ));
+        }
+    }
+    if item.previous_ids.len() > MAX_PREVIOUS_IDS {
+        return Err(format!(
+            "suggestion {id:?}: previous_ids accepts at most {MAX_PREVIOUS_IDS} ids"
+        ));
+    }
+    for old in &item.previous_ids {
+        if old.trim().is_empty() {
+            return Err(format!(
+                "suggestion {id:?}: previous_ids must not contain an empty id"
+            ));
+        }
+        if old.len() > MAX_KEY_BYTES {
+            return Err(format!(
+                "suggestion {id:?}: previous_ids ids are limited to {MAX_KEY_BYTES} bytes"
+            ));
+        }
+        if old == id {
+            return Err(format!(
+                "suggestion {id:?}: previous_ids must not contain its own id"
             ));
         }
     }
@@ -593,24 +619,29 @@ mod tests {
         );
     }
 
+    fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn renamed(id: &str, previous: &[&str]) -> Suggestion {
+        let mut item = item(id, "assigned");
+        item.previous_ids = previous.iter().map(|id| id.to_string()).collect();
+        item
+    }
+
     #[test]
     fn republishing_an_item_under_a_new_id_carries_its_state_over() {
         let conn = store();
         let p = provider();
         const P: &str = "acme.github";
-        let url = "https://example.com/source-1";
-
         let mut old = item("old", "assigned");
-        old.source_url = url.into();
         old.stale = true;
+        old.source_url = "https://example.com/old-url".into();
         publish(&conn, "p", &[old]);
-        let since: i64 = conn
-            .query_row(
-                "SELECT since FROM suggestion_stale WHERE item_id = 'old'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let since: i64 = scalar(
+            &conn,
+            "SELECT since FROM suggestion_stale WHERE item_id = 'old'",
+        );
         assert!(set_dismissed(&conn, "p", &p, "old", true, DismissScope::Item, None).unwrap());
         assert!(claim_auto(&conn, "p", P, "old").unwrap());
         fail_auto(&conn, "p", P, "old", "boom").unwrap();
@@ -635,132 +666,104 @@ mod tests {
             .unwrap(),
             Claim::Won
         );
-        settle_link(&conn, "p", P, "old", "s1").unwrap();
+        settle_link(&conn, "p", P, "s1").unwrap();
 
-        let mut renamed = item("new", "assigned");
-        renamed.source_url = url.into();
-        renamed.stale = true;
-        publish(&conn, "p", &[renamed]);
+        let mut renamed_item = renamed("new", &["old"]);
+        renamed_item.stale = true;
+        renamed_item.source_url = "https://example.com/new-url".into();
+        publish(&conn, "p", &[renamed_item]);
 
         let snapshot = snap(&conn, "p");
         assert_eq!(ids(&snapshot), ["new"]);
         assert_eq!(snapshot["items"][0]["dismissed"], true);
-        let moved_since: i64 = conn
-            .query_row(
-                "SELECT since FROM suggestion_stale WHERE item_id = 'new'",
-                [],
-                |row| row.get(0),
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT since FROM suggestion_stale WHERE item_id = 'new'"
+            ),
+            since
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_stale WHERE item_id = 'old'"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar::<Option<String>>(
+                &conn,
+                "SELECT failure FROM suggestion_auto_started WHERE item_id = 'new'"
             )
-            .unwrap();
-        assert_eq!(moved_since, since);
-        let old_stale: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM suggestion_stale WHERE item_id = 'old'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(old_stale, 0);
-        let failure: Option<String> = conn
-            .query_row(
-                "SELECT failure FROM suggestion_auto_started WHERE item_id = 'new'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(failure.as_deref(), Some("boom"));
+            .as_deref(),
+            Some("boom")
+        );
         assert!(!claim_auto(&conn, "p", P, "new").unwrap());
-        let note: String = conn
-            .query_row(
-                "SELECT note FROM suggestion_auto_skips WHERE item_id = 'new'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(note, "skip note");
+        assert_eq!(
+            scalar::<String>(
+                &conn,
+                "SELECT note FROM suggestion_auto_skips WHERE item_id = 'new'"
+            ),
+            "skip note"
+        );
         let links = links(&conn, "p").unwrap();
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].item_id, "new");
-        assert_eq!(links[0].session_id, "s1");
-        let attributed: String = conn
-            .query_row(
-                "SELECT item_id FROM suggestion_auto_sessions WHERE session_id = 's1'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(attributed, "new");
+        assert_eq!(
+            (links[0].item_id.as_str(), links[0].session_id.as_str()),
+            ("new", "s1")
+        );
+        assert_eq!(
+            scalar::<String>(
+                &conn,
+                "SELECT item_id FROM suggestion_auto_sessions WHERE session_id = 's1'"
+            ),
+            "new"
+        );
     }
 
     #[test]
-    fn a_source_already_auto_started_under_the_old_id_is_not_a_candidate_under_the_new_id() {
+    fn auto_started_item_is_not_a_candidate_after_a_previous_id_rename() {
         let conn = store();
         let p = provider();
-        let mut old = item("old", "assigned");
-        old.source_url = "https://example.com/auto".into();
-        publish(&conn, "p", &[old]);
+        publish(&conn, "p", &[item("old", "assigned")]);
         assert!(claim_auto(&conn, "p", &p.id, "old").unwrap());
 
-        let mut renamed = item("new", "assigned");
-        renamed.source_url = "https://example.com/auto".into();
-        publish(&conn, "p", &[renamed]);
-
-        let candidates = auto_candidates(&conn, "p", &p, "assigned")
+        publish(&conn, "p", &[renamed("new", &["old"])]);
+        assert!(!claim_auto(&conn, "p", &p.id, "new").unwrap());
+        let candidates: Vec<_> = auto_candidates(&conn, "p", &p, "assigned")
             .unwrap()
             .into_iter()
             .map(|item| item.id)
-            .collect::<Vec<_>>();
-        assert!(candidates.is_empty(), "{candidates:?}");
-        assert!(!claim_auto(&conn, "p", &p.id, "new").unwrap());
+            .collect();
+        assert!(candidates.is_empty());
     }
 
     #[test]
-    fn an_unchanged_id_publish_keeps_its_state() {
+    fn unchanged_id_publish_keeps_its_state() {
         let conn = store();
         let p = provider();
-        let mut original = item("a", "assigned");
-        original.source_url = "https://example.com/same".into();
-        publish(&conn, "p", &[original]);
+        publish(&conn, "p", &[item("a", "assigned")]);
         assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
         assert!(claim_auto(&conn, "p", &p.id, "a").unwrap());
 
-        let mut same = item("a", "assigned");
-        same.source_url = "https://example.com/same".into();
-        publish(&conn, "p", &[same]);
-        assert_eq!(ids(&snap(&conn, "p")), ["a"]);
+        publish(&conn, "p", &[item("a", "assigned")]);
         assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
         assert!(!claim_auto(&conn, "p", &p.id, "a").unwrap());
     }
 
     #[test]
-    fn distinct_source_urls_stay_distinct_when_titles_match() {
+    fn items_sharing_a_url_or_title_stay_distinct_without_previous_ids() {
         let conn = store();
         let p = provider();
-        let with = |id: &str, url: &str| {
+        let with = |id: &str| {
             let mut item = item(id, "assigned");
             item.title = "Same title".into();
-            item.draft.title = "Same title".into();
-            item.source_url = url.into();
+            item.source_url = "https://www.icloud.com/reminders/".into();
             item
         };
-        publish(
-            &conn,
-            "p",
-            &[
-                with("first", "https://example.com/one"),
-                with("second", "https://example.com/two"),
-            ],
-        );
+        publish(&conn, "p", &[with("first"), with("second")]);
         assert!(set_dismissed(&conn, "p", &p, "first", true, DismissScope::Item, None).unwrap());
+        publish(&conn, "p", &[with("first"), with("second")]);
 
-        publish(
-            &conn,
-            "p",
-            &[
-                with("moved-two", "https://example.com/two"),
-                with("moved-one", "https://example.com/one"),
-            ],
-        );
         let snapshot = snap(&conn, "p");
         let dismissed = |id: &str| {
             snapshot["items"]
@@ -772,8 +775,197 @@ mod tests {
                 .as_bool()
                 .unwrap()
         };
-        assert!(dismissed("moved-one"));
-        assert!(!dismissed("moved-two"));
+        assert!(dismissed("first"));
+        assert!(!dismissed("second"));
+    }
+
+    #[test]
+    fn omitted_item_keeps_its_state_until_previous_ids_returns_it() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("old", "assigned")]);
+        assert!(claim_auto(&conn, "p", &p.id, "old").unwrap());
+        publish(&conn, "p", &[]);
+        assert!(!claim_auto(&conn, "p", &p.id, "old").unwrap());
+
+        publish(&conn, "p", &[renamed("new", &["old"])]);
+        assert!(auto_candidates(&conn, "p", &p, "assigned")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn occupied_destination_keeps_both_histories() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
+        assert!(set_dismissed(&conn, "p", &p, "b", true, DismissScope::Item, None).unwrap());
+
+        publish(&conn, "p", &[renamed("b", &["a"])]);
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'a'"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'b'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn swapping_previous_ids_stages_session_attribution_and_links() {
+        let conn = store();
+        const P: &str = "acme.github";
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        for (id, session) in [("a", "sA"), ("b", "sB")] {
+            let origin = AutoOrigin {
+                criterion: "assigned".into(),
+                project_path: "/repos/acme".into(),
+            };
+            assert_eq!(
+                claim_link(
+                    &conn,
+                    "p",
+                    P,
+                    id,
+                    Start {
+                        session_id: session,
+                        via: StartedVia::Start(None),
+                        auto_start: Some(&origin),
+                    },
+                    &|_| false,
+                )
+                .unwrap(),
+                Claim::Won
+            );
+        }
+
+        publish(&conn, "p", &[renamed("a", &["b"]), renamed("b", &["a"])]);
+        assert_eq!(
+            scalar::<String>(
+                &conn,
+                "SELECT item_id FROM suggestion_auto_sessions WHERE session_id = 'sA'"
+            ),
+            "b"
+        );
+        assert_eq!(
+            scalar::<String>(
+                &conn,
+                "SELECT item_id FROM suggestion_auto_sessions WHERE session_id = 'sB'"
+            ),
+            "a"
+        );
+        let links = links(&conn, "p").unwrap();
+        let item_of = |session: &str| {
+            links
+                .iter()
+                .find(|link| link.session_id == session)
+                .unwrap()
+                .item_id
+                .clone()
+        };
+        assert_eq!(item_of("sA"), "b");
+        assert_eq!(item_of("sB"), "a");
+    }
+
+    #[test]
+    fn sweep_completion_writes_follow_a_rename() {
+        let conn = store();
+        const P: &str = "acme.github";
+        publish(&conn, "p", &[item("old", "assigned")]);
+        assert!(claim_auto(&conn, "p", P, "old").unwrap());
+        assert_eq!(
+            claim_link(
+                &conn,
+                "p",
+                P,
+                "old",
+                Start {
+                    session_id: "s1",
+                    via: StartedVia::Start(None),
+                    auto_start: None,
+                },
+                &|_| false,
+            )
+            .unwrap(),
+            Claim::Won
+        );
+
+        publish(&conn, "p", &[renamed("new", &["old"])]);
+        fail_auto(&conn, "p", P, "old", "boom").unwrap();
+        assert_eq!(
+            scalar::<Option<String>>(
+                &conn,
+                "SELECT failure FROM suggestion_auto_started WHERE item_id = 'new'"
+            )
+            .as_deref(),
+            Some("boom")
+        );
+        settle_link(&conn, "p", P, "s1").unwrap();
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT pending FROM suggestion_links WHERE item_id = 'new'"
+            ),
+            0
+        );
+        release_auto(&conn, "p", P, "old").unwrap();
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'new'"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn previous_ids_are_versioned_bounded_and_unique() {
+        let old_version = validate_items(
+            &spec(),
+            &HashMap::new(),
+            PREVIOUS_IDS_API_VERSION - 1,
+            vec![renamed("a", &["old"])],
+        );
+        assert!(old_version
+            .unwrap_err()
+            .contains("previous_ids requires api_version >= 57"));
+        for (expected, previous) in [
+            ("empty id", vec![" ".to_string()]),
+            ("limited to 256", vec!["x".repeat(257)]),
+            ("own id", vec!["a".to_string()]),
+            (
+                "at most 32",
+                (0..=MAX_PREVIOUS_IDS).map(|n| format!("o{n}")).collect(),
+            ),
+        ] {
+            let mut bad = item("a", "assigned");
+            bad.previous_ids = previous;
+            let err = validate_items(
+                &spec(),
+                &HashMap::new(),
+                PREVIOUS_IDS_API_VERSION,
+                vec![bad],
+            )
+            .unwrap_err();
+            assert!(err.contains(expected), "{expected:?} not in {err:?}");
+        }
+        let err = validate_items(
+            &spec(),
+            &HashMap::new(),
+            PREVIOUS_IDS_API_VERSION,
+            vec![renamed("a", &["old"]), renamed("b", &["old"])],
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate previous id"), "{err:?}");
     }
 
     #[test]

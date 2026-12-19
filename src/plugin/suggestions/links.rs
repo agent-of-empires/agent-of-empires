@@ -224,18 +224,18 @@ pub(crate) fn links(conn: &Connection, profile: &str) -> rusqlite::Result<Vec<Li
     .collect()
 }
 
-/// Marks the claim of `session_id` as a created Session.
+/// Marks the claim of `session_id` as a created Session. The Session id,
+/// not the item id, names the claim after a rename moved the item.
 pub(crate) fn settle_link(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
-    item_id: &str,
     session_id: &str,
 ) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE suggestion_links SET pending = 0
-         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND holder = ?4",
-        params![profile, provider_id, item_id, session_id],
+         WHERE profile = ?1 AND provider_id = ?2 AND holder = ?3",
+        params![profile, provider_id, session_id],
     )?;
     conn.execute(
         "UPDATE suggestion_auto_sessions SET pending = 0 WHERE session_id = ?1",
@@ -249,13 +249,12 @@ pub(crate) fn release_link(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
-    item_id: &str,
     session_id: &str,
 ) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM suggestion_links
-         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND holder = ?4",
-        params![profile, provider_id, item_id, session_id],
+         WHERE profile = ?1 AND provider_id = ?2 AND holder = ?3",
+        params![profile, provider_id, session_id],
     )?;
     conn.execute(
         "DELETE FROM suggestion_auto_sessions WHERE session_id = ?1",
@@ -291,7 +290,7 @@ mod tests {
         let first = mark_starting("s1");
         assert_eq!(claim("s1", &none), Claim::Won);
         assert_eq!(claim("s2", &none), Claim::Starting("s1".into()));
-        settle_link(&conn, "p", "acme.github", "a", "s1").unwrap();
+        settle_link(&conn, "p", "acme.github", "s1").unwrap();
         drop(first);
         let live = |id: &str| id == "s1";
         assert_eq!(claim("s3", &live), Claim::Session("s1".into()));
@@ -332,9 +331,9 @@ mod tests {
         let sixth = mark_starting("s6");
         assert_eq!(claim("s6", &none), Claim::Won);
         // A failed start releases, and only its own claim.
-        release_link(&conn, "p", "acme.github", "a", "s3").unwrap();
+        release_link(&conn, "p", "acme.github", "s3").unwrap();
         assert_eq!(claim("s7", &none), Claim::Starting("s6".into()));
-        release_link(&conn, "p", "acme.github", "a", "s6").unwrap();
+        release_link(&conn, "p", "acme.github", "s6").unwrap();
         drop(sixth);
         assert_eq!(claim("s8", &none), Claim::Won);
     }
@@ -421,7 +420,7 @@ mod tests {
             &|_| false,
         )
         .unwrap();
-        release_link(&conn, "p", "acme.github", "a", "s1").unwrap();
+        release_link(&conn, "p", "acme.github", "s1").unwrap();
         let pending: i64 = conn
             .query_row("SELECT COUNT(*) FROM suggestion_auto_sessions", [], |r| {
                 r.get(0)

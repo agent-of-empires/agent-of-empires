@@ -44,6 +44,7 @@ pub(crate) fn push(conn: &Connection, profile: &str, input: Push) -> Result<Valu
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let item = Suggestion {
         id: id.clone(),
+        previous_ids: Vec::new(),
         title: input.title.clone(),
         reason: input.reason,
         source_url: String::new(),

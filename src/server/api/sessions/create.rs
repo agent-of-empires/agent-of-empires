@@ -1423,7 +1423,7 @@ pub(super) async fn settle_suggestion_link(
             } else {
                 crate::plugin::suggestions::release_link
             };
-            settle(conn, &profile, &origin.provider_id, &origin.id, &session_id)
+            settle(conn, &profile, &origin.provider_id, &session_id)
         })
     })
     .await;

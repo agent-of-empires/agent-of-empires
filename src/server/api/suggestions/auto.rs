@@ -533,7 +533,16 @@ async fn sweep_criterion(
         }
         let (code, reason) = failure(response).await;
         // Started by hand between the check and the create.
-        if matches!(code.as_str(), "already_started" | "stale_suggestion") {
+        if code == "already_started" {
+            continue;
+        }
+        // A rename can move the attempt while the start still asks for the old id.
+        if code == "stale_suggestion" {
+            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            run(host, move |conn, profile| {
+                suggestions::release_moved_auto(conn, profile, &provider_id, &id)
+            })
+            .await;
             continue;
         }
         // The item or its preset started needing the user between admission and

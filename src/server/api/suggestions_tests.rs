@@ -124,7 +124,7 @@ pub(crate) fn link_session_on(host: &PluginHost, id: &str, session_id: &str) {
             &|_| false,
         )
         .unwrap();
-        crate::plugin::suggestions::settle_link(conn, profile, PROVIDER, id, session_id).unwrap();
+        crate::plugin::suggestions::settle_link(conn, profile, PROVIDER, session_id).unwrap();
     });
 }
 
@@ -1432,7 +1432,7 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
     // Persisted and settled, but Idle until its task reaches the worker.
     drop(starting);
     f.host.with_suggestions_db(|conn, profile| {
-        store::settle_link(conn, profile, PROVIDER, "being-created", "s-admitted").unwrap();
+        store::settle_link(conn, profile, PROVIDER, "s-admitted").unwrap();
     });
     set(&f, crate::session::Status::Idle, true).await;
     super::suggestions::sweep_auto_start(&f.state).await;
@@ -1549,14 +1549,7 @@ async fn auto_start_keeps_attribution_while_the_session_inventory_is_degraded() 
             &|_| false,
         )
         .unwrap();
-        store::settle_link(
-            conn,
-            profile,
-            PROVIDER,
-            "started-before-the-reload",
-            "s-unreadable",
-        )
-        .unwrap();
+        store::settle_link(conn, profile, PROVIDER, "s-unreadable").unwrap();
     });
     let count = |table: &str| -> i64 {
         f.host.with_suggestions_db(|conn, _| {
