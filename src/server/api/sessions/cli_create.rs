@@ -176,6 +176,15 @@ pub(super) async fn resolve_cli_creation(
     Ok((body, warnings))
 }
 
+/// The configured default tool name; a blank one is unset.
+fn configured_default(config: &crate::session::Config) -> Option<&str> {
+    config
+        .session
+        .default_tool
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+}
+
 /// The canonical tool the creation path would launch for this selection.
 pub(crate) fn resolve_offer_tool(
     explicit_tool: &str,
@@ -225,7 +234,7 @@ pub(crate) fn resolve_offer_tool(
     }
     let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
     let configured = inherited_tool.map(str::to_owned).or_else(|| {
-        config.session.default_tool.as_deref().map(|name| {
+        configured_default(config).map(|name| {
             if config
                 .session
                 .custom_agents
@@ -425,13 +434,13 @@ fn resolve_host_creation(
             .map(|message| anyhow::Error::new(AgentUnavailable(message)))
     };
     let unresolved_tool = |name: &str| {
-        missing_plugin(name).unwrap_or_else(|| {
-            if config.session.custom_agents.contains_key(name) {
-                anyhow::anyhow!("custom agent '{name}' has an empty command")
-            } else {
+        if config.session.custom_agents.contains_key(name) {
+            anyhow::anyhow!("custom agent '{name}' has an empty command")
+        } else {
+            missing_plugin(name).unwrap_or_else(|| {
                 anyhow::Error::msg(unknown_tool(&format!("Unknown tool: {name}")))
-            }
-        })
+            })
+        }
     };
     let plugin_owned = |name: &str| {
         if config
@@ -516,11 +525,7 @@ fn resolve_host_creation(
         let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
         let configured = match inherited_tool {
             Some(tool) => Some(tool),
-            None => config
-                .session
-                .default_tool
-                .as_deref()
-                .filter(|name| !name.trim().is_empty())
+            None => configured_default(&config)
                 .map(|name| {
                     if config
                         .session
