@@ -197,11 +197,13 @@ impl<'a> DetectionPlan<'a> {
                 if !self.owned {
                     return detection;
                 }
-                // A declaration carries no hook rule, so the hook decides here, unless it is
-                // a `running` write older than the bound, and the pane rules are the fallback.
+                // A declaration carries no hook rule: a declared pane rule that matches decides,
+                // else the hook does, unless it is a `running` write older than the bound.
+                let matched = detection.rule != Detection::idle_by_default().rule;
                 let hook = observation.hook().filter(|hook| {
-                    hook.status != Status::Running
-                        || hook.age.is_none_or(|age| age < LEGACY_RUNNING_HOOK_MAX_AGE)
+                    !matched
+                        && (hook.status != Status::Running
+                            || hook.age.is_none_or(|age| age < LEGACY_RUNNING_HOOK_MAX_AGE))
                 });
                 let mode = self.mode_detector.mode_label(clean);
                 match hook {

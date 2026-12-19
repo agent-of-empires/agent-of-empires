@@ -1537,11 +1537,11 @@ contains = "working"
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 
-    /// A takeover's declared pane rules are only the fallback for the Session it launched: a
-    /// hook write decides ahead of them until a `running` one outlives its bound.
+    /// For the Session a takeover launched, a declared pane rule that matches decides; with no
+    /// match the hook does, until a `running` one outlives its bound.
     #[test]
     #[serial_test::serial]
-    fn an_owned_session_keeps_its_hook_status_ahead_of_declared_pane_rules() {
+    fn an_owned_session_reads_declared_pane_rules_ahead_of_its_hook() {
         use crate::plugin::agent_integration::tests::takeover_plugin;
         use crate::tmux::{detect::HookObservation, status_detection::LEGACY_RUNNING_HOOK_MAX_AGE};
         let temp = tempfile::tempdir().unwrap();
@@ -1568,7 +1568,7 @@ contains = "working"
             (Status::Waiting, Some("owned_hook"))
         );
 
-        // One-shot readers use the same plan: the hook, else the declared rules.
+        // One-shot readers use the same plan: a matching declared rule, else the hook.
         let plan =
             tmux::DetectionPlan::for_instance(&inst, &inst.source_profile, "claude", "claude")
                 .unwrap();
@@ -1582,9 +1582,10 @@ contains = "working"
         for (screen, observed, expected) in [
             (
                 "plugin-says-busy",
-                hook(Status::Waiting, stale),
-                Status::Waiting,
+                hook(Status::Waiting, Duration::ZERO),
+                Status::Running,
             ),
+            ("quiet", hook(Status::Waiting, stale), Status::Waiting),
             (
                 "quiet",
                 hook(Status::Running, Duration::ZERO),
