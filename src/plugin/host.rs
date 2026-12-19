@@ -67,12 +67,14 @@ impl Drop for LaneProbe {
 const MAX_INFLIGHT_WORKER_RPCS: usize = 32;
 type WorkerCall<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
 const RESPAWN_WINDOW: Duration = Duration::from_secs(60);
-// Unit tests reap `sleep` workers that ignore SIGTERM; don't wait out the grace.
-const REAP_GRACE: Duration = if cfg!(test) {
-    Duration::from_millis(50)
-} else {
-    Duration::from_secs(2)
-};
+/// Tests reap `sleep` workers that ignore SIGTERM, so they don't wait out the grace.
+fn reap_grace() -> Duration {
+    if crate::test_mode::on() {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_secs(2)
+    }
+}
 
 /// First manifest schema version whose workers receive `session.status.changed`.
 const SESSION_STATUS_API_VERSION: u32 = 14;
@@ -919,7 +921,7 @@ impl PluginHost {
 
     /// Abort each supervisor, retire its UI generation, and reap its group.
     /// Reaps in parallel and off the table lock; each escalating reap awaits up
-    /// to [`REAP_GRACE`] before SIGKILL, so join_all bounds the whole thing to
+    /// to [`reap_grace`] before SIGKILL, so join_all bounds the whole thing to
     /// one grace period. Aborting the task, and waiting for it to stop, keeps it
     /// from respawning or signalling the worker we are about to reap.
     async fn teardown_workers(&self, workers: Vec<(String, RunningWorker)>) {
@@ -931,7 +933,7 @@ impl PluginHost {
                 self.api.clear_ui(&plugin_id, generation);
             }
             if w.pid != 0 {
-                worker::reap_group_escalating(w.pid, REAP_GRACE).await;
+                worker::reap_group_escalating(w.pid, reap_grace()).await;
             }
             if let Some(rpc) = &self.session_rpc {
                 rpc.worker_stopped(&plugin_id).await;
@@ -1189,7 +1191,7 @@ impl PluginHost {
             writer.abort();
             self.api.clear_ui(plugin_id, ui_generation);
             if pid != 0 {
-                worker::reap_group_escalating(pid, REAP_GRACE).await;
+                worker::reap_group_escalating(pid, reap_grace()).await;
             }
             let _ = child.wait().await;
             anyhow::bail!("plugin {plugin_id} worker slot was torn down before registration");
@@ -1247,7 +1249,7 @@ impl PluginHost {
         // decide whether to respawn.
         self.api.clear_ui(plugin_id, ui_generation);
         if pid != 0 {
-            worker::reap_group_escalating(pid, REAP_GRACE).await;
+            worker::reap_group_escalating(pid, reap_grace()).await;
         }
         let uptime_s = started.elapsed().as_secs();
         match child.wait().await {
