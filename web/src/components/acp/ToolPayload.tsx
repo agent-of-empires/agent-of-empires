@@ -19,6 +19,7 @@ import {
   objectView,
   outputView,
   parseExact,
+  type PayloadItem,
   type PayloadView,
   type SectionKind,
   type ValueNode,
@@ -140,11 +141,6 @@ function rowCount(node: ValueNode): number {
             1,
             node.items.reduce((n, i) => n + rowCount(i), 0),
           );
-    case "map":
-      return Math.max(
-        1,
-        node.entries.reduce((n, e) => n + rowCount(e.value), 0),
-      );
     case "more":
       return 1;
   }
@@ -153,27 +149,6 @@ function rowCount(node: ValueNode): number {
 /** A field's React key: its name, so fold state follows it when others come and go. The "N more" entry gets
  *  one no field name can take, since a real value is never a `more` node. */
 const entryKey = (key: string, value?: ValueNode) => (value?.t === "more" ? "\u0000more" : `=${key}`);
-
-// Each level measures its own width: a narrow one stacks key over value, a wide one caps the key column.
-function KeyValues({ entries }: { entries: { key: string; value: ValueNode }[] }) {
-  return (
-    <div className="@container min-w-0">
-      <dl
-        data-testid="key-values"
-        className="grid grid-cols-1 gap-x-3 gap-y-0.5 @sm:grid-cols-[fit-content(40%)_minmax(0,1fr)] [&>div:last-child>dd]:mb-0"
-      >
-        {entries.map((e) => (
-          <div key={entryKey(e.key, e.value)} className="contents">
-            <dt className="min-w-0 font-mono text-text-dim [overflow-wrap:anywhere]">{e.key}</dt>
-            <dd className="mb-1 min-w-0 pl-2 @sm:mb-0 @sm:pl-0">
-              <ValueTree node={e.value} />
-            </dd>
-          </div>
-        ))}
-      </dl>
-    </div>
-  );
-}
 
 const EMPTY = "font-mono text-text-dim";
 
@@ -187,6 +162,7 @@ function ValueTree({ node }: { node: ValueNode }) {
         <span className="whitespace-pre-wrap break-words font-mono text-text-secondary">{node.s}</span>
       );
     case "json":
+      if (node.s === "{}") return <span className={EMPTY}>{"{}"}</span>;
       return <pre className="whitespace-pre-wrap break-words font-mono text-text-secondary">{node.s}</pre>;
     case "list":
       if (node.items.length === 0) return <span className={EMPTY}>[]</span>;
@@ -214,9 +190,6 @@ function ValueTree({ node }: { node: ValueNode }) {
           ))}
         </ol>
       );
-    case "map":
-      if (node.entries.length === 0) return <span className={EMPTY}>{"{}"}</span>;
-      return <KeyValues entries={node.entries} />;
     case "more":
       return (
         <span className="italic text-text-dim" data-testid="value-more">
@@ -331,17 +304,78 @@ function ValueBody({ node, maxRows }: { node: ValueNode; maxRows: number }) {
   );
 }
 
-/** Rows the cards take once each has folded on its own, title rows included. */
+/** Rows an item's card takes once folded on its own, title row included. */
+function itemRows(item: PayloadItem, maxRows: number): number {
+  if (item.kind === "group") return 1 + Math.min(cardRows({ items: item.items }, maxRows), maxRows * 3);
+  return 1 + Math.min(item.kind === "value" ? rowCount(item.value) : item.text.split("\n").length, maxRows);
+}
+
 function cardRows(view: PayloadView, maxRows: number): number {
-  const items = view.items.reduce(
-    (n, i) => n + 1 + Math.min(i.kind === "value" ? rowCount(i.value) : i.text.split("\n").length, maxRows),
-    0,
-  );
+  const items = view.items.reduce((n, i) => n + itemRows(i, maxRows), 0);
   return items + (view.list ? Math.min(rowCount(view.list), maxRows) : 0);
 }
 
-/** Input and output share this: a header row, then one card per top-level key; a long run of them folds as a whole.
- *  Raw swaps the cards for the exact text. */
+/** One card per item; a long run of them folds as a whole. A group's card holds its own run, laid out the same. */
+function Cards({ view, maxRows, whole }: { view: PayloadView; maxRows: number; whole: boolean }) {
+  return (
+    <Fold rows={cardRows(view, maxRows)} maxRows={maxRows * 3}>
+      <div className="flow-root">
+        {view.list && (
+          <div data-testid="payload-value" className={CARD}>
+            <ValueBody node={view.list} maxRows={maxRows} />
+          </div>
+        )}
+        {view.items.map((item) => (
+          <Card
+            key={entryKey(item.key, item.kind === "value" ? item.value : undefined)}
+            item={item}
+            maxRows={maxRows}
+            whole={whole}
+          />
+        ))}
+      </div>
+    </Fold>
+  );
+}
+
+function Card({ item, maxRows, whole }: { item: PayloadItem; maxRows: number; whole: boolean }) {
+  switch (item.kind) {
+    case "value":
+      return (
+        <div data-testid="payload-value" className={CARD}>
+          <BlockHeader label={item.label} />
+          <ValueBody node={item.value} maxRows={maxRows} />
+        </div>
+      );
+    case "group":
+      return (
+        <div data-testid="payload-group" className={CARD}>
+          <BlockHeader label={item.label} />
+          <Cards view={{ items: item.items }} maxRows={maxRows} whole={false} />
+        </div>
+      );
+    default:
+      return (
+        <div data-testid="payload-section" className={CARD}>
+          {/* The section caps its own line count; this fold only catches wrapped lines that run too tall. */}
+          <Fold rows={0} maxRows={maxRows + 4}>
+            <Section
+              label={item.label}
+              name={item.key}
+              whole={whole}
+              kind={item.kind}
+              text={item.text}
+              language={item.language}
+              maxRows={maxRows}
+            />
+          </Fold>
+        </div>
+      );
+  }
+}
+
+/** Input and output share this: a header row, then one card per top-level key. Raw swaps the cards for the
+ *  exact text. */
 function PayloadBlock({
   testId,
   label,
@@ -379,38 +413,7 @@ function PayloadBlock({
           />
         </div>
       ) : (
-        <Fold rows={cardRows(view, maxRows)} maxRows={maxRows * 3}>
-          <div className="flow-root">
-            {view.list && (
-              <div data-testid="payload-value" className={CARD}>
-                <ValueBody node={view.list} maxRows={maxRows} />
-              </div>
-            )}
-            {view.items.map((item) =>
-              item.kind === "value" ? (
-                <div key={entryKey(item.key, item.value)} data-testid="payload-value" className={CARD}>
-                  <BlockHeader label={item.label} />
-                  <ValueBody node={item.value} maxRows={maxRows} />
-                </div>
-              ) : (
-                <div key={entryKey(item.key)} data-testid="payload-section" className={CARD}>
-                  {/* The section caps its own line count; this fold only catches wrapped lines that run too tall. */}
-                  <Fold rows={0} maxRows={maxRows + 4}>
-                    <Section
-                      label={item.label}
-                      name={item.key}
-                      whole={whole}
-                      kind={item.kind}
-                      text={item.text}
-                      language={item.language}
-                      maxRows={maxRows}
-                    />
-                  </Fold>
-                </div>
-              ),
-            )}
-          </div>
-        </Fold>
+        <Cards view={view} maxRows={maxRows} whole={whole} />
       )}
     </div>
   );

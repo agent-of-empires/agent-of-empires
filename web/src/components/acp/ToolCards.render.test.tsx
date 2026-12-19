@@ -410,11 +410,13 @@ describe("formatted tool input and output", () => {
     expect(section.querySelector("strong")?.textContent).toBe("bold");
   });
 
-  it("lays out JSON output as a tree and shows the exact text under Raw", () => {
+  it("lays out JSON output card by card, a nested object as cards in its own card, and shows the exact text under Raw", () => {
     const { container, getAllByRole } = open(ghTool, '{"number":7,"labels":["bug","web"],"head":{"ref":"main"}}');
     const output = container.querySelector('[data-testid="tool-output"]')!;
-    expect(cards(output)).toEqual(["number7", "labelsbugweb", "headrefmain"]);
-    expect([...output.querySelectorAll("dt")].map((n) => n.textContent)).toEqual(["ref"]);
+    expect(cards(output)).toEqual(["number7", "labelsbugweb", "refmain"]);
+    const head = output.querySelector('[data-testid="payload-group"]')!;
+    expect(head.textContent).toBe("headrefmain");
+    expect(cards(head)).toEqual(["refmain"]);
     expect([...output.querySelectorAll('[data-testid="value-pill"]')].map((n) => n.textContent)).toEqual([
       "bug",
       "web",
