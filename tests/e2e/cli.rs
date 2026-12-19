@@ -948,15 +948,46 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
 
     let default_path = app_dir_in(h.home_path()).join("profiles/default/sessions.json");
     let before = std::fs::read(&default_path).unwrap();
-    let mismatch = h
-        .cli_command(&["session", "stop", &default_id])
-        .env("AOE_TMUX_SOCKET", h.home_path().join("unrelated.sock"))
-        .output()
-        .unwrap();
-    assert_eq!(mismatch.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("different tmux sockets"));
+    for verb in ["start", "stop"] {
+        let mismatch = h
+            .cli_command(&["session", verb, &default_id])
+            .env("AOE_TMUX_SOCKET", h.home_path().join("unrelated.sock"))
+            .output()
+            .unwrap();
+        assert_eq!(mismatch.status.code(), Some(1), "{verb}");
+        assert!(
+            String::from_utf8_lossy(&mismatch.stderr).contains("different tmux sockets"),
+            "{verb}"
+        );
+    }
     assert_eq!(std::fs::read(&default_path).unwrap(), before);
     assert!(h.tmux_has_session(&other));
+}
+
+#[test]
+#[parallel]
+fn cli_terminal_start_shows_the_local_cause_of_a_committed_launch_failure() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_start_failure");
+    h.use_claude_agent();
+    h.stop_daemon_on_drop();
+    let project = h.home_path().join("removed-start-project");
+    std::fs::create_dir(&project).unwrap();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "Missing directory",
+        "--tool",
+        "claude",
+        "--terminal-view",
+    ]);
+    std::fs::remove_dir(&project).unwrap();
+
+    let failed = h.run_cli_err(&["session", "start", &id]);
+    assert!(failed.contains("working directory"), "{failed}");
+    assert!(failed.contains("removed-start-project"), "{failed}");
+    assert!(!failed.contains("outcome unconfirmed"), "{failed}");
+    assert!(!h.tmux_has_session(&tmux_name(&id, "Missing directory")));
 }
 
 /// #3625: `aoe session capture` must run the profile's own
@@ -1092,9 +1123,9 @@ exec sleep 60\n",
         "--cmd-override",
         agent.to_str().unwrap(),
     ]);
+    h.run_cli_ok(&["session", "start", &session_id]);
     h.run_cli_ok(&["serve", "--stop"]);
     h.set_env("AOE_NO_AUTOSTART", "1");
-    h.run_cli_ok(&["session", "start", &session_id]);
     wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
         let json = json_out(&h, &["session", "capture", &session_id, "--json"]);
         let content = json["content"].as_str().unwrap_or_default();

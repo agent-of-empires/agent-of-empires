@@ -66,6 +66,8 @@ type PromptSendResult =
   | { kind: "queued_gone" }
   /** A replayed receipt recorded a removal, so this prompt never runs and its row never lands. */
   | { kind: "cleared" }
+  /** A replayed receipt says delivery is unknown: the row stays labelled Not confirmed. */
+  | { kind: "unconfirmed"; message: string; reason: string }
   /** No answer after the same-id retry, or a 5xx: the Daemon may have admitted it. `message` is the strip's error,
    *  `reason` the shorter one a labelled row shows; the caller raises whichever applies. */
   | { kind: "retryable_failure"; message: string | null; reason: string }
@@ -78,8 +80,9 @@ export type PromptSendOutcome =
   | { kind: "accepted"; promptId: string; queued: boolean }
   /** Nothing ran and the caller has nothing to restore: a queue retry row holds the text, or it was removed. */
   | { kind: "refused"; message: string | null }
-  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller rolls it back or marks it
-   *  Not sent. The caller shows `message` as an error if the text goes back, or `reason` on the row it marks. */
+  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text (the
+   *  row stays as a hidden Not sent carrier, labelled once a server row exists) or marks it Not sent. The caller shows
+   *  `message` as an error when no label says why, or `reason` on the row it marks. */
   | {
       kind: "unsent";
       text: string;
@@ -273,16 +276,20 @@ function forgetSettledOrder(sessionId: string, order: QueueAdmissionOrder): void
   if (!order.clear && !order.pending.size) queueAdmissionOrder.delete(sessionId);
 }
 
-function orderQueueAdmission(sessionId: string, task: (promptId: string) => Promise<void>): Promise<void> {
+const CLEAR_UNCONFIRMED_MESSAGE = "Clear is unconfirmed. Your message was not sent.";
+
+/** Resolves true when the task ran, false when an unconfirmed Clear refused it. */
+function orderQueueAdmission(sessionId: string, task: (promptId: string) => Promise<void>): Promise<boolean> {
   const order = admissionOrder(sessionId);
   const promptId = newRandomId();
   const clear = order.clear;
   const run = clear
-    ? clear.allowAdmission.then((allow) => {
-        if (allow) return task(promptId);
-        reportError("Clear is unconfirmed. Your message was not sent.");
+    ? clear.allowAdmission.then(async (allow) => {
+        if (!allow) return false;
+        await task(promptId);
+        return true;
       })
-    : task(promptId);
+    : task(promptId).then(() => true);
   order.pending.add(promptId);
   const settle = () => {
     if (order.pending.delete(promptId)) forgetSettledOrder(sessionId, order);
@@ -304,7 +311,7 @@ function orderPromptSend(
   text: string,
   attachments: PromptAttachmentInput[] | undefined,
   send: (id: string, text: string, afterEarlier: boolean) => Promise<void>,
-): Promise<void> {
+): Promise<boolean> {
   const order = admissionOrder(sessionId);
   const earlier = order.lastSend;
   let mustWait = earlier !== undefined;
@@ -872,24 +879,18 @@ export function useAcpSession(
             refreshQueue();
             return { kind: "queued", queuedId: promptId, submissionId: promptId };
           }
-          dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: promptId });
-          const unconfirmed = body.outcome === "delivery_unknown";
-          if (unconfirmed) {
-            dispatchQueueAction(sessionId, {
-              kind: "error",
-              message: "The Daemon could not confirm delivery of this prompt.",
-            });
+          if (body.outcome === "delivery_unknown") {
+            const message = "The Daemon could not confirm delivery of this prompt.";
+            refreshQueue();
+            return { kind: "unconfirmed", message, reason: "The Daemon could not confirm delivery" };
           }
+          dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: promptId });
           if (body.outcome === "cleared") {
             // The recorded receipt says the row was removed, so no turn follows.
             refreshQueue();
             return { kind: "cleared" };
           }
-          if (unconfirmed) {
-            refreshQueue();
-          } else {
-            dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: promptId });
-          }
+          dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: promptId });
         }
         return { kind: "dispatched" };
       } catch (e) {
@@ -917,7 +918,7 @@ export function useAcpSession(
       }
       // Set by the callback below, so a send that never reaches it stays refused.
       let outcome: PromptSendOutcome = { kind: "refused", message: null };
-      await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
+      const admitted = await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
           const message = "Could not wake this session. Please retry, or unsnooze from the sidebar.";
@@ -943,13 +944,14 @@ export function useAcpSession(
           };
           return;
         }
-        if (result.kind === "retryable_failure") {
+        if (result.kind === "retryable_failure" || result.kind === "unconfirmed") {
           dispatchQueueAction(sessionId, {
             kind: "mark_prompt_unconfirmed",
             id: promptId,
             text: sent,
             attachments: attachmentPreviews(attachments),
             reason: result.reason,
+            message: result.kind === "unconfirmed" ? (result.message ?? undefined) : undefined,
           });
           outcome = { kind: "uncertain", rowId: promptId, message: result.message };
           return;
@@ -987,6 +989,16 @@ export function useAcpSession(
         }
         outcome = { kind: "accepted", promptId, queued: false };
       });
+      if (!admitted) {
+        return {
+          kind: "unsent",
+          text,
+          attachments,
+          rowId: null,
+          message: CLEAR_UNCONFIRMED_MESSAGE,
+          reason: "Clear is unconfirmed",
+        };
+      }
       return outcome;
     },
     [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow],
@@ -1007,10 +1019,19 @@ export function useAcpSession(
         return;
       }
       const outcome = await sendPrompt(prompt.text, attachments.length > 0 ? attachments : undefined);
-      // The Rejected entry stays to retry or copy from, so the row goes and the strip says why.
+      // The Rejected entry stays to retry or copy from, so the row stays as a hidden Not sent carrier and the strip says why.
       if (outcome.kind !== "unsent" || !sessionId) return;
-      if (outcome.rowId) dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: outcome.rowId });
-      dispatchQueueAction(sessionId, { kind: "error", message: outcome.message ?? outcome.reason });
+      const message = outcome.message ?? outcome.reason;
+      if (outcome.rowId)
+        dispatchQueueAction(sessionId, {
+          kind: "unsent_prompt_restored",
+          id: outcome.rowId,
+          text: outcome.text,
+          attachments: attachmentPreviews(outcome.attachments),
+          reason: outcome.reason,
+          message,
+        });
+      else dispatchQueueAction(sessionId, { kind: "error", message });
     },
     [sendPrompt, sessionId],
   );
@@ -1219,11 +1240,14 @@ export function useAcpSession(
       if (prompt.attachments?.some((a) => !a.dataB64)) return;
       // The daemon consumes the row once it accepts the send, so the drain can't also deliver it
       // and a plugin-sent row keeps the sender it stored.
-      await orderQueueAdmission(sid, async () => {
+      const admitted = await orderQueueAdmission(sid, async () => {
         dispatch({ kind: "dequeue_prompt", id: prompt.id });
         const result = await dispatchPromptNow(prompt.id, prompt.text, prompt.attachments, prompt.id);
         // The daemon keeps the row until it accepts the send.
-        if (result.kind === "queued") {
+        if (result.kind === "unconfirmed") {
+          dispatchQueueAction(sid, { kind: "rollback_optimistic_prompt", id: prompt.id });
+          dispatchQueueAction(sid, { kind: "error", message: result.message });
+        } else if (result.kind === "queued") {
           showServerQueued(sid, result.queuedId, prompt.text, prompt.attachments, result.submissionId);
         } else if (
           result.kind === "retryable_failure" ||
@@ -1236,6 +1260,7 @@ export function useAcpSession(
           showServerQueued(sid, prompt.id, prompt.text, prompt.attachments);
         }
       });
+      if (!admitted) reportError(CLEAR_UNCONFIRMED_MESSAGE);
     },
     [sessionIdRef, state.turnActive, steerable, cancelPrompt, dispatchPromptNow],
   );
@@ -1282,8 +1307,9 @@ export function useAcpSession(
     [],
   );
 
-  // What a caller does with an unsent prompt's row: drop it once the text is back in the field, or label it. A send
-  // refused before it had a row gets one, labelled, when the field can't take it back.
+  // What a caller does with an unsent prompt's row: keep it as a hidden Not sent carrier once the text is back in
+  // the field (labelled when a server row exists), or label it. A send refused before it had a row gets one, labelled,
+  // when the field can't take it back.
   const unsentRows = useMemo(
     () => ({
       keepNotSent: (text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
@@ -1297,8 +1323,22 @@ export function useAcpSession(
           reason,
         });
       },
-      forgetUnsentPrompt: (id: string) => {
-        if (sessionId) dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id });
+      restoreUnsentPrompt: (
+        id: string,
+        text: string,
+        attachments?: PromptAttachmentInput[],
+        reason?: string,
+        message?: string,
+      ) => {
+        if (sessionId)
+          dispatchQueueAction(sessionId, {
+            kind: "unsent_prompt_restored",
+            id,
+            text,
+            attachments: attachmentPreviews(attachments),
+            reason,
+            message,
+          });
       },
       markPromptNotSent: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
         if (sessionId)

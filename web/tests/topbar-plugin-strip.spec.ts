@@ -148,6 +148,65 @@ test.describe("TopBar plugin strip", () => {
     });
   }
 
+  for (const url of ["/session/sess-a", "/plugins/acme.kit/board?session=sess-a"]) {
+    test(`beside a 480px sidebar, +N and the terminal button stay apart at ${url}`, async ({ page: p }) => {
+      await p.addInitScript(() => {
+        if (window.origin !== "null") localStorage.setItem("aoe-sidebar-width", "480");
+      });
+      await mockApis(p, [{ ...page("board", "Board"), placement: "sidebar", split_view: true }], PHONE_BADGES);
+      await p.setViewportSize({ width: 1024, height: 800 });
+      await p.goto(url);
+      const header = p.getByRole("banner");
+      const plusN = header.getByTestId("topbar-plugin-more");
+      const terminal = header.getByRole("button", { name: "Toggle terminal pane" });
+      for (const width of [800, 768]) {
+        await p.setViewportSize({ width, height: 800 });
+        await expect(async () => {
+          for (const part of [plusN, terminal])
+            await expect(part, `at ${width}px`).toBeInViewport({ ratio: 1, timeout: 500 });
+          await expectSideBySide(plusN, terminal);
+        }).toPass({ timeout: 5000 });
+        await plusN.focus();
+        await p.keyboard.press("Tab");
+        await expect(terminal).toBeFocused();
+        // A click lands only on the control at its point, so a covered button would fail here.
+        await plusN.click();
+        await expect(p.getByTestId("topbar-plugin-more-menu")).toBeVisible();
+        await p.keyboard.press("Escape");
+        await terminal.click();
+        await expect(terminal).toHaveAttribute("aria-pressed", "true");
+        await terminal.click();
+        await expect(terminal).toHaveAttribute("aria-pressed", "false");
+      }
+    });
+  }
+
+  test("beside a 755px inline right panel at 1100px, every header control stays whole and in reach", async ({
+    page: p,
+  }) => {
+    await p.addInitScript(() => {
+      if (window.origin !== "null") localStorage.setItem("aoe-split-ratio", "755");
+    });
+    await mockApis(p, [{ ...page("board", "Board"), placement: "sidebar", split_view: true }], PHONE_BADGES);
+    await p.route(
+      (url) => url.pathname === "/api/settings",
+      (r) => r.fulfill({ json: { web: { auto_open_diff_pane: true } } }),
+    );
+    await p.setViewportSize({ width: 1100, height: 800 });
+    await p.goto("/session/sess-a");
+    const header = p.getByRole("banner");
+    const controls = [
+      header.getByRole("button", { name: "Toggle sidebar" }),
+      header.getByRole("button", { name: "Go to dashboard" }),
+      header.getByTestId("topbar-plugin-more"),
+      header.getByRole("button", { name: "Toggle terminal pane" }),
+    ];
+    for (const control of controls) await expect(control).toBeInViewport({ ratio: 1 });
+    await expectSideBySide(...controls, header.getByTestId("session-breadcrumb"));
+    // A trial click passes only when the control itself is what the pointer would hit.
+    for (const control of controls) await control.click({ trial: true, timeout: 2000 });
+  });
+
   test("a phone's header gives a page's room to the badges, and a wide screen reaches every page", async ({
     page: p,
   }) => {

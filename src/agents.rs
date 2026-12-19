@@ -431,6 +431,8 @@ pub struct AgentDef<'a> {
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
+    /// Declared `launch.env` templates, rendered per launch.
+    pub launch_env: &'a [(&'a str, &'a str)],
     pub hook_config: Option<AgentHookConfig<'a>>,
     /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
@@ -440,6 +442,8 @@ pub struct AgentDef<'a> {
     /// The fork reads the parent's transcript on the host, so a sandboxed parent cannot fork.
     pub fork_host_only: bool,
     pub host_only: bool,
+    /// A declaration whose session hook directory is bind-mounted into the container.
+    pub mounts_hook_dir: bool,
     /// Delay before Enter, for agents whose paste-burst detection swallows a fast Enter.
     pub send_keys_enter_delay_ms: u64,
     /// Case-insensitive screen text that shows the agent's input box is up;
@@ -606,7 +610,7 @@ const fn json_hooks(
 }
 
 /// Defaults shared by every registry entry; each entry overrides what differs.
-const fn agent(
+pub(crate) const fn agent(
     name: &'static str,
     binary: &'static str,
     install_hint: &'static str,
@@ -630,6 +634,7 @@ const fn agent(
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
+        launch_env: &[],
         hook_config: None,
         trust: None,
         sidecar_hooks: None,
@@ -637,6 +642,7 @@ const fn agent(
         fork_strategy: ForkStrategy::Unsupported,
         fork_host_only: false,
         host_only: false,
+        mounts_hook_dir: false,
         send_keys_enter_delay_ms: 0,
         ready_markers: &[],
         install_hint,
@@ -972,6 +978,16 @@ pub static AGENTS: &[AgentDef<'static>] = &[
 ];
 
 impl AgentDef<'_> {
+    /// A sandbox capture through the extension sidecar writes into the hook directory.
+    pub(crate) fn publishes_sandbox_sidecar(&self) -> bool {
+        self.session_support
+            .and_then(|support| support.capture)
+            .is_some_and(|capture| {
+                capture.backend == SessionCaptureBackend::ExtensionSidecar
+                    && capture.sandbox == SessionCaptureContext::PaneScoped
+            })
+    }
+
     /// Whether a fork can run in this context. A host-only fork needs a host
     /// parent, and a `ValueFlag` fork leaves the child id to the agent, so it
     /// needs a capture context that can read it.

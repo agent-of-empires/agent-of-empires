@@ -71,6 +71,7 @@ const INITIAL_STATE: LiveTerminalState = {
 };
 
 export type LiveOwnerKind = "web" | "tui";
+type InputFailure = "disconnected" | "not_owner" | "unconfirmed";
 
 /** `size_owner.owner` arrives with #5543; any other value reads as unknown. */
 function ownerKindOf(msg: object): LiveOwnerKind | null {
@@ -85,15 +86,17 @@ export function useLiveTerminal(
   onClipboard?: (text: string) => void,
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
+  onInputFailure?: (reason: InputFailure) => void,
 ) {
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
+  const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
   const redialRef = useRef<WebSocket | null>(null);
-  // A tap arms the next socket to open to take control outright; only spent retries drop it.
+  // A tap arms the next socket to open, including retries while write access remains.
   const claimOnOpenRef = useRef(false);
   const connectRef = useRef<(() => void) | null>(null);
   const desiredRef = useRef<{
@@ -105,16 +108,26 @@ export function useLiveTerminal(
   const telemetrySeenRef = useRef(false);
   // Binary keystrokes and JSON paste messages, in send order.
   const pendingInputRef = useRef<(Uint8Array<ArrayBuffer> | string)[]>([]);
+  const firstSocketRef = useRef<WebSocket | null>(null);
   // Hold input until the server confirms this connection owns the pane.
   const ownerKnownRef = useRef(false);
+  const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const pendingClaimRef = useRef<(() => void) | null>(null);
+  const cancelDeferredClaim = useCallback(() => {
+    clearTimeout(claimAfterResizeRef.current);
+    claimAfterResizeRef.current = undefined;
+    pendingClaimRef.current = null;
+  }, []);
   const readOnlyRef = useRef(readOnly);
   useLayoutEffect(() => {
     readOnlyRef.current = readOnly;
     if (readOnly) {
       pendingInputRef.current = [];
       desiredRef.current.resize = null;
+      claimOnOpenRef.current = false;
+      cancelDeferredClaim();
     }
-  }, [readOnly]);
+  }, [readOnly, cancelDeferredClaim]);
 
   const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
 
@@ -180,6 +193,7 @@ export function useLiveTerminal(
     setState(() => INITIAL_STATE);
 
     let disposed = false;
+    firstSocketRef.current = null;
     let resumeWindowEnd = 0;
     // Bumped on every hide, so a hide voids the redial an earlier resume asked for.
     let resumeEpoch = 0;
@@ -223,6 +237,12 @@ export function useLiveTerminal(
       inflater = null;
     };
 
+    const discardPendingInput = (reason: InputFailure = "disconnected") => {
+      if (pendingInputRef.current.length === 0) return;
+      pendingInputRef.current = [];
+      handleInputFailure(reason);
+    };
+
     function connect() {
       if (disposed) return;
       dialedAt = Date.now();
@@ -230,6 +250,7 @@ export function useLiveTerminal(
       if (resumeRedial === resumeEpoch) resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
       resumeRedial = -1;
       disposeInflater();
+      discardPendingInput();
       ownerKnownRef.current = false;
       // A replaced socket's onclose returns early, so its ownership must not outlive it here.
       setState((prev) =>
@@ -253,6 +274,7 @@ export function useLiveTerminal(
       if (bindingSecret) protocols.push(`aoe-device.${bindingSecret}`);
       const ws = new WebSocket(url, protocols);
       ws.binaryType = "arraybuffer";
+      firstSocketRef.current ??= ws;
       wsRef.current = ws;
 
       const flushPendingInput = () => {
@@ -311,6 +333,7 @@ export function useLiveTerminal(
               : { ...prev, isOwner: owner, ownerKnown: true, ownerKind },
           );
           if (owner) flushPendingInput();
+          else discardPendingInput("not_owner");
           return;
         }
         if (msg.type === "transport") {
@@ -322,6 +345,10 @@ export function useLiveTerminal(
               : { ...prev, transport, transportReason },
           );
           if (msg.grid) handleGridTransport();
+          return;
+        }
+        if (msg.type === "input_unconfirmed") {
+          handleInputFailure("unconfirmed");
           return;
         }
         if (msg.type === "clipboard") {
@@ -398,6 +425,7 @@ export function useLiveTerminal(
 
       ws.onclose = (event: CloseEvent) => {
         if (disposed || wsRef.current !== ws) return;
+        discardPendingInput();
         disposeInflater();
         if (probedSocket === ws) stopProbe();
         ownerKnownRef.current = false;
@@ -472,14 +500,20 @@ export function useLiveTerminal(
     const onResume = () => {
       // A hidden page redials when it becomes visible, not on the network event it saw meanwhile.
       if (document.visibilityState !== "visible") return;
+      // A pagehide-only resume consumes the hide so the next short hide is measured on its own.
+      hiddenAt = 0;
       tryAutoReconnect(true);
+    };
+    const onHide = () => {
+      // A hide gives the next show its own dial, even inside this resume's grace.
+      if (hiddenAt !== 0) return;
+      hiddenAt = Date.now();
+      resumeEpoch += 1;
+      resumeWindowEnd = 0;
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        // A hide gives the next show its own dial, even inside this resume's grace.
-        hiddenAt = Date.now();
-        resumeEpoch += 1;
-        resumeWindowEnd = 0;
+        onHide();
         return;
       }
       if (document.visibilityState !== "visible") return;
@@ -490,15 +524,17 @@ export function useLiveTerminal(
       tryAutoReconnect(suspended);
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopPagehide = listen(onHide, [window, "pagehide"]);
     const stopNetwork = listen(onResume, [window, "online"], [window, "pageshow"]);
 
     return () => {
       disposed = true;
-      // A claim armed for this session's socket must not reach the next session's dial.
       claimOnOpenRef.current = false;
+      cancelDeferredClaim();
       disposeInflater();
       stopProbe();
       stopVisibility();
+      stopPagehide();
       stopNetwork();
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       const ws = wsRef.current;
@@ -511,20 +547,21 @@ export function useLiveTerminal(
       wsRef.current = null;
       connectRef.current = null;
     };
-  }, [sessionId, wsPath, setState, read, setWindowInternal, closeAndRedial]);
+  }, [sessionId, wsPath, setState, read, setWindowInternal, closeAndRedial, cancelDeferredClaim]);
 
   /** Whether `message` was sent or queued for the owner confirmation. */
   const sendInput = useCallback(
     (message: Uint8Array<ArrayBuffer> | string): boolean => {
       if (readOnlyRef.current) return false;
       const ws = wsRef.current;
+      if (!ws || (ws.readyState !== WebSocket.CONNECTING && ws.readyState !== WebSocket.OPEN)) return false;
       const isOwner = read().isOwner;
-      if (ownerKnownRef.current && isOwner && ws?.readyState === WebSocket.OPEN) {
+      if (ownerKnownRef.current && isOwner && ws.readyState === WebSocket.OPEN) {
         ws.send(message);
         return true;
       }
-      // A confirmed non-owner must not queue keystrokes for a later takeover.
-      if (ownerKnownRef.current && !isOwner) return false;
+      // Only the first socket can queue input: a redial might bind to a different pane.
+      if (ws !== firstSocketRef.current || ownerKnownRef.current) return false;
       const size = (item: Uint8Array | string) =>
         typeof item === "string" ? new TextEncoder().encode(item).byteLength : item.byteLength;
       const pending = pendingInputRef.current;
@@ -556,7 +593,7 @@ export function useLiveTerminal(
     [read],
   );
 
-  /** Like `sendPaste` with Enter, but never queued (`sendNow`). */
+  /** Compose is sent only to the current owner and is never queued for a later socket. */
   const submitPaste = useCallback(
     (text: string) => sendNow(encodeControl({ type: "paste", text, submit: true })),
     [sendNow],
@@ -566,31 +603,20 @@ export function useLiveTerminal(
   const sendKeysNow = useCallback((data: string) => sendNow(new TextEncoder().encode(data)), [sendNow]);
 
   // The Daemon resizes the pane to this socket's last reported grid when it grants a claim.
-  const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Set while a claim waits for that report; sendResize runs it.
-  const pendingClaimRef = useRef<(() => void) | null>(null);
   const claim = useCallback(() => {
-    if (claimAfterResizeRef.current) clearTimeout(claimAfterResizeRef.current);
-    claimAfterResizeRef.current = null;
-    pendingClaimRef.current = null;
+    cancelDeferredClaim();
     sendMutationIfOpen(encodeControl({ type: "claim" }));
-  }, [sendMutationIfOpen]);
+  }, [cancelDeferredClaim, sendMutationIfOpen]);
   /** Claims once the view's next grid report goes out, so the claim resizes the pane to that grid only; a view
    *  that reports nothing within `deadlineMs` claims with the grid it last reported. */
   const claimAfterResize = useCallback(
     (deadlineMs: number) => {
       if (readOnlyRef.current) return;
-      if (claimAfterResizeRef.current) clearTimeout(claimAfterResizeRef.current);
+      clearTimeout(claimAfterResizeRef.current);
       claimAfterResizeRef.current = setTimeout(claim, deadlineMs);
       pendingClaimRef.current = claim;
     },
     [claim],
-  );
-  useEffect(
-    () => () => {
-      if (claimAfterResizeRef.current) clearTimeout(claimAfterResizeRef.current);
-    },
-    [],
   );
 
   const forwardWheel = useCallback(

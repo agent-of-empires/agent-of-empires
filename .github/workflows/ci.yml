@@ -14,9 +14,10 @@ on:
 # The event keeps a queue run and the push of its fast-forwarded commit apart.
 # Queue generations have distinct refs; cancel-obsolete-queue-runs handles them.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  # A push to main runs to completion so macOS results and kache seeds land;
-  # a newer push waits as the single pending run.
+  # One group per commit on main: GitHub keeps only one pending run in a group, so
+  # a shared one drops runs when merges come close together. An admin merge skips
+  # the queue, which makes this its only full run.
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -62,13 +63,14 @@ jobs:
           python3 scripts/check-core-references.py --self-test
           python3 scripts/check-core-references.py
       # Self-tests for scripts other workflows rely on.
-      - run: node --test .github/scripts/cancel-obsolete-queue-runs.test.cjs .github/scripts/macos-gate.test.cjs .github/scripts/macos-runner.test.cjs .github/scripts/change-gate.test.cjs .github/scripts/self-merge-guard.test.cjs .github/scripts/removed-tests.test.cjs
+      - run: node --test .github/scripts/cancel-obsolete-queue-runs.test.cjs .github/scripts/macos-gate.test.cjs .github/scripts/macos-runner.test.cjs .github/scripts/macos-turn.test.cjs .github/scripts/change-gate.test.cjs .github/scripts/self-merge-guard.test.cjs .github/scripts/removed-tests.test.cjs
       - run: scripts/verify-shared-target.sh --self-test
       - run: python3 .github/scripts/select-internal-pr.py --self-test
       - run: python3 .github/scripts/check-dependabot-pr.py --self-test
       - run: python3 .github/scripts/classify-cachix-failure.py --self-test
       - run: python3 .github/scripts/nightly-notes.py --self-test
       - run: .github/scripts/release-pr-fresh.sh --self-test
+      - run: .github/actions/fetch-tool/fetch-tool.sh --self-test
       - run: python3 scripts/check-no-claude-in-core.py --self-test
       # #6339: shipped migrations stay an exact prefix of the table. Lists tags with
       # ls-remote and fetches only the newest stable and nightly tag (depth 1).
@@ -114,7 +116,7 @@ jobs:
     name: Change gate
     if: github.event_name == 'pull_request'
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-changes-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -123,7 +125,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
       - id: decide
         uses: actions/github-script@v9.0.0
         env:
@@ -140,7 +141,8 @@ jobs:
     # A job skipped by this `if` still reports the `Clippy` context as skipped, which
     # satisfies the required check, so a failed Windows check must keep Clippy running.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true' || needs.daemon-client-windows.result != 'success') }}
-    runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-clippy-{1}/runner=4cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    # m-family only: 16 GB at 4 vCPU. All-features Clippy runs out of memory on 8 GB (#7356).
+    runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-clippy-{1}/runner=4cpu-linux-x64/family=m8a+m8i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -157,6 +159,7 @@ jobs:
         with:
           components: clippy
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: clippy
       # `--all-features` so the `web`-gated dashboard tree gets linted too.
@@ -216,6 +219,7 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: msrv
       # Lib and bins only: dev-dependencies such as `serial_test` may need a
@@ -236,13 +240,18 @@ jobs:
     name: Lint (web)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-web-lint-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
       - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -264,6 +273,7 @@ jobs:
     name: Supply Chain
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-deny-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Test toolchain editor
@@ -271,7 +281,13 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/toolchain-editor"
           "$RUNNER_TEMP/toolchain-editor/bin/python" -m pip install --require-hashes -r .github/scripts/requirements-toolchain.txt
           "$RUNNER_TEMP/toolchain-editor/bin/python" .github/scripts/update-rust-toolchain.py --self-test
+      # The second run decides: the first may have lost its connection while
+      # cloning the advisory database.
       - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+        id: deny
+        continue-on-error: true
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+        if: steps.deny.outcome == 'failure'
 
   docs:
     # Also the skill check: both build xtask.
@@ -288,6 +304,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: docs
       - name: Build xtask and workspace member tests
@@ -396,7 +413,7 @@ jobs:
     name: Nix Changes
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-nix-changes-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64', github.run_id, github.run_attempt) }}
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       build: ${{ steps.changes.outputs.build }}
       web: ${{ steps.changes.outputs.web }}
@@ -507,11 +524,16 @@ jobs:
     name: Website Build
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-website-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
       - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm

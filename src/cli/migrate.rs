@@ -413,4 +413,68 @@ mod tests {
             .to_string();
         assert!(error.contains("PID 4242") && error.contains("aoe serve --stop"));
     }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn explicit_migrate_fails_until_the_running_sandbox_stops() {
+        use crate::migrations::v033_isolate_sandbox_content::{
+            install_test_reconcile_probes, roots_ready,
+        };
+        use crate::session::config::container_config;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut instance = crate::session::Instance::new("codex", project.to_str().unwrap());
+        instance.tool = "codex".to_owned();
+        instance.sandbox_store_generation = 2;
+        let config = crate::session::Config::default();
+        let roots = container_config::sandbox_content_roots(
+            "codex",
+            None,
+            &config.session,
+            &home,
+            &instance.id,
+        )
+        .unwrap();
+        fs::create_dir_all(roots[0].path.join("sessions")).unwrap();
+        fs::write(roots[0].path.join("sessions/original.jsonl"), b"original").unwrap();
+        let mut row = serde_json::to_value(&instance).unwrap();
+        row["sandbox_info"] = serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": "aoe-sandbox-fixture"
+        });
+        fs::write(
+            app.join("sessions.json"),
+            serde_json::to_vec(&[row]).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            app.join(".schema_version"),
+            crate::migrations::current_schema_version().to_string(),
+        )
+        .unwrap();
+        crate::session::purge_owners::initialize(&app).unwrap();
+
+        let probes = install_test_reconcile_probes(|_| Ok(true), |_| Ok(true), |_| Ok(Vec::new()));
+        let args = super::MigrateArgs::default();
+        let result = super::run(&args).await;
+        assert!(!roots_ready(&app, &instance.id, "codex", &roots).unwrap());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&instance.id), "{error}");
+        assert!(error.contains("aoe migrate"), "{error}");
+        drop(probes);
+
+        let _probes =
+            install_test_reconcile_probes(|_| Ok(false), |_| Ok(true), |_| Ok(Vec::new()));
+        super::run(&args).await.unwrap();
+        assert!(roots_ready(&app, &instance.id, "codex", &roots).unwrap());
+    }
 }

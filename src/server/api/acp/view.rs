@@ -1178,6 +1178,7 @@ fn claim_handoff_in(
             op: LifecycleOperation::Launch,
             generation,
             at: crate::time::Timestamp::now(),
+            owner: None,
         });
         row.terminal_handoff
             .as_mut()
@@ -5224,6 +5225,37 @@ mod tests {
         row.source_profile = "default".into();
         row.acp_session_id = sid.map(Into::into);
         row
+    }
+
+    /// A switch that keeps its target commits AoE's conversation, so any selector conflicts. An
+    /// owed switch asks without one: only a conversation AoE holds makes it end.
+    #[test]
+    #[serial_test::serial]
+    fn the_command_selector_conflicts_only_beside_a_conversation_aoe_holds() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let selects = "claude --resume old-id";
+        let held = || Some("sid-aoe".to_string());
+        let pinned = ResumeIntent::Use("sid-aoe".into());
+        // (command, AoE id, intent, conflicts when the switch keeps its target, when it doesn't)
+        let cases = [
+            (selects, None, ResumeIntent::Default, true, false),
+            (selects, held(), ResumeIntent::Default, true, true),
+            (selects, None, pinned, true, true),
+            (selects, held(), ResumeIntent::Cleared, true, false),
+            ("claude", held(), ResumeIntent::Default, false, false),
+        ];
+        let mut mismatches = Vec::new();
+        for (command, sid, intent, keeping, owed) in cases {
+            let mut row = structured_claude_row(command, "/tmp/selector", None);
+            row.command = command.into();
+            row.agent_session_id = sid.clone();
+            row.resume_intent = intent.clone();
+            let seen = [true, false].map(|keeps| command_selector_conflicts(&row, keeps));
+            if seen != [keeping, owed] {
+                mismatches.push(format!("{command}, {sid:?}, {intent:?}: {seen:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
     /// A success body as JSON, or a refusal as `{error: <code header>, message: <text body>}`.

@@ -14,9 +14,9 @@ When a notification fires while a focus-mode dashboard window is foregrounded fo
 
 ### Plugins
 
-A plugin with the `notifications` capability can send notifications too, for example when it has a question for you. The title starts with the plugin's name. Tapping one opens the page it is about, and a newer one about the same thing replaces it. They follow the same rule as status notifications while you are using aoe, and a plugin is limited to 10 in 10 minutes.
+A plugin with the `notifications` capability can send notifications too, for example when it has a question for you. The title starts with the plugin's name. Tapping one opens the page it is about, and a newer one about the same thing replaces it. They follow the same rule as status notifications while you are using aoe, unless the plugin sends a message without a toast: that one comes as a system notification even then. A plugin is limited to 10 in 10 minutes.
 
-To silence one plugin, turn it off under Settings, Notifications, *Notifications from plugins*. This applies at once, and the plugin's messages in the dashboard still show. In the TUI and the config file the setting is the list of silenced plugin ids, `web.notify_muted_plugins`. Nothing is sent in read-only or CityHall mode.
+To silence one plugin, turn it off under Settings, Notifications, *Notifications from plugins*. This applies at once, and the plugin's toasts in the dashboard still show. In the TUI and the config file the setting is the list of silenced plugin ids, `web.notify_muted_plugins`. Nothing is sent in read-only or CityHall mode.
 
 ## A stable HTTPS origin first
 

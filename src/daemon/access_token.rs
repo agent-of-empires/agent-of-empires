@@ -119,7 +119,15 @@ impl TokenManager {
 
         // Persist to disk
         if let Ok(app_dir) = crate::session::get_app_dir() {
-            write_secret_file(&app_dir.join("serve.token"), &new_token).await;
+            let path = app_dir.join("serve.token");
+            if let Err(error) = try_write_secret_file(&path, &new_token).await {
+                tracing::warn!(target: "auth.token", path = %path.display(), %error, "failed to persist rotated token; removing the stale file");
+                if let Err(error) = tokio::fs::remove_file(&path).await {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(target: "auth.token", path = %path.display(), %error, "could not remove the stale token file");
+                    }
+                }
+            }
         }
 
         info!(
@@ -201,17 +209,27 @@ pub(crate) async fn write_secret_file(path: &std::path::Path, contents: &str) {
 
 #[cfg(unix)]
 async fn try_write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .await?;
-    file.write_all(contents.as_bytes()).await?;
-    // write_all can return while the blocking write is still queued.
-    file.flush().await
+    let (dir, name) = path
+        .parent()
+        .zip(path.file_name())
+        .ok_or_else(|| std::io::Error::other("secret file path has no parent"))?;
+    let (dir, name, bytes) = (
+        dir.to_owned(),
+        name.to_owned(),
+        contents.as_bytes().to_vec(),
+    );
+    // A fresh 0600 inode keeps the new contents out of the old, looser file.
+    tokio::task::spawn_blocking(move || {
+        crate::session::replace_file_no_follow_as(
+            &dir,
+            std::path::Path::new(&name),
+            &bytes,
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+    })
+    .await
+    .map_err(std::io::Error::other)?
+    .map_err(|error| std::io::Error::other(format!("{error:#}")))
 }
 
 #[cfg(not(unix))]
@@ -345,6 +363,12 @@ mod tests {
         assert_eq!(mgr.validate(&current).await, (true, false));
     }
 
+    #[cfg(unix)]
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
     #[tokio::test]
     async fn load_or_generate_token_is_stable_across_restarts_but_rotates_when_idle() {
         let dir = tempfile::tempdir().unwrap();
@@ -354,6 +378,8 @@ mod tests {
         // First start generates and persists a token.
         let first = load_or_generate_token_at(&path, day).await;
         assert!(is_valid_token_format(&first));
+        #[cfg(unix)]
+        assert_eq!(mode(&path), 0o600);
 
         // Reuse refreshes last use, rather than retaining the creation timestamp.
         let backdated = std::time::SystemTime::now() - std::time::Duration::from_secs(23 * 60 * 60);
@@ -361,6 +387,11 @@ mod tests {
             .unwrap()
             .set_modified(backdated)
             .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let reused = load_or_generate_token_at(&path, day).await;
         assert_eq!(
             reused, first,
@@ -368,6 +399,8 @@ mod tests {
         );
         let refreshed = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert!(refreshed > backdated, "reuse must refresh the mtime");
+        #[cfg(unix)]
+        assert_eq!(mode(&path), 0o600, "reuse must tighten a loosened file");
 
         // A zero window makes expiration independent of filesystem precision.
         let rotated = load_or_generate_token_at(&path, std::time::Duration::ZERO).await;

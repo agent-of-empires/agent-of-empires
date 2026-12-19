@@ -431,6 +431,8 @@ rejects symlinks, special files, packages over 64 MiB, individual files over
 
 Native clients classify errors from the status and one `AoE-Error-Code` response header, never from the body. A missing, repeated, unknown or status-inconsistent value means "generic status". Plain HTTP from a non-loopback peer gets `426 tls_required` before authentication unless the bind sets `--dangerously-allow-plaintext-remote`.
 
+`GET /api/sessions/status/ws` sends `{"kind":"ready"}`, then a `{"kind":"status", id, status, last_idle_at, epoch, revision}` frame after a status move. The frame carries the row as published in the snapshot its cursor names, `last_idle_at` null when never Idle, so a `GET /api/sessions` after it is never older; moves that land before one publication show only the latest status, and a removed row sends none. It also sends `{"kind":"sound_due", id, event}` once a Waiting, Idle or Error status has held for its dwell, and `{"kind":"resync"}` when moves were dropped. Nothing from before `ready` is replayed: read the list after `ready` and after `resync`.
+
 Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
 
 ## Plugin lifecycle
@@ -694,7 +696,8 @@ The response is an object, not a bare array:
   "repository_order": ["/path/to/repo"],
   "sidebar_view": { "group_by": "project", "sort": "custom" },
   "group_order": { "default": ["work", "work/api"] },
-  "trashed_count": 0
+  "trashed_count": 0,
+  "incomplete": false
 }
 ```
 
@@ -702,6 +705,9 @@ The response is an object, not a bare array:
 - `trashed_count`: the trashed rows in the whole snapshot, whatever `state`
   filtered out, so a client that lists without the trash can still show its
   size.
+- `incomplete`: `true` while the Daemon's last read of the stored Sessions
+  failed in part, so rows may be missing. Do not treat a missing Session as
+  deleted then.
 - `workspace_ordering`: the shared Custom order of workspaces, so a client can
   render them in place without a second request. Workspaces never moved come
   first, newest first, then the persisted order. Each row's `sort_index` is its
@@ -1063,7 +1069,7 @@ nothing is typed and neither screen is ever accepted for the user. The row
 then also carries `initial_prompt_error_code`: `agent_folder_not_trusted`
 (turn on `session.pre_trust_agent_folders`, or trust the folder once),
 `agent_folder_trust_refused` (the same dialog with pre-trust in effect: AoE could not
-write the trust record, and the Daemon log says why; trust the folder in the session),
+write the trust record, and the Daemon log may say why; trust the folder in the session),
 `agent_bypass_not_accepted` (open the session once and accept it), or
 `agent_waiting` (a markerless agent is waiting on a dialog: answer it in the
 session). Text a

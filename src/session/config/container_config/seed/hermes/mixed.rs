@@ -414,13 +414,13 @@ pub(in super::super) fn seed_skill_controls(
 }
 #[cfg(test)]
 mod tests {
-    use super::super::super::super::AGENT_CONFIG_MOUNTS;
+    use super::super::super::super::agent_config_mounts;
     use super::*;
     use std::os::unix::fs::symlink;
 
     fn boundary(source: &Path, destination: &Path) -> NativeStateBoundary {
         fs::create_dir_all(destination).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "hermes")
             .unwrap();

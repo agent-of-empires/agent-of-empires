@@ -201,6 +201,7 @@ describe("SuggestionsSettings", () => {
     fireEvent.keyDown(screen.getByLabelText("Source GitHub"), { key: "ArrowUp", altKey: true });
     expect(api.updateSuggestionPrefs).not.toHaveBeenCalledWith({ provider_order: ["gh", "lin"] });
 
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     fireEvent.change(screen.getByLabelText("Check for new suggestions every"), { target: { value: "60" } });
     await waitFor(() => expect(api.updateSuggestionPrefs).toHaveBeenCalledWith({ refresh_minutes: 60 }));
     expect(screen.getByText("1 hidden.")).toBeTruthy();
@@ -230,6 +231,7 @@ describe("SuggestionsSettings", () => {
     open({ readOnly: true });
     await screen.findByText("Updated 2 min ago");
     for (const sw of screen.getAllByRole("switch")) expect((sw as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     expect((screen.getByLabelText("Check for new suggestions every") as HTMLSelectElement).disabled).toBe(true);
   });
 

@@ -30,9 +30,3 @@ export function SuggestionSwitch({
     </button>
   );
 }
-
-export function SectionHeader({ children }: { children: string }) {
-  return (
-    <h3 className="mb-2 font-mono text-[11px] md:text-meta uppercase tracking-[0.14em] text-text-muted">{children}</h3>
-  );
-}

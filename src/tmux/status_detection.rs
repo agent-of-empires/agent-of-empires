@@ -2918,14 +2918,44 @@ Allow once
                 "folder_trust_prompt",
                 Status::Waiting,
             ),
+            // Text below a live menu with `1.` or `\u{276f}` inside is not a new dialog.
+            (
+                format!("{CLAUDE_LOGIN_SETUP}\n claude v2.1.349 \u{b7} $1.23\n"),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            // A stale menu above the live one: the live heading decides.
+            (
+                format!("{CLAUDE_LOGIN_SETUP}\n\u{276f} /login\n{box_}\n{CLAUDE_LOGIN_SETUP}"),
+                "setup_screen",
+                Status::Waiting,
+            ),
             // The submitted command stays at column 0 above its menu.
             (
                 format!("\u{276f} /login\n{box_}\n{CLAUDE_LOGIN_SETUP}"),
                 "setup_screen",
                 Status::Waiting,
             ),
+            (
+                CLAUDE_LOGIN_SETUP
+                    .replace("\u{276f} 1.", "  1.")
+                    .replace("  2.", "\u{276f} 2."),
+                "setup_screen",
+                Status::Waiting,
+            ),
             (question.to_string(), "approval_prompt", Status::Waiting),
             (CLAUDE_CONFIG_PICKER.to_string(), "no_rule", Status::Idle),
+            // A whole login menu left in the capture above a later picker.
+            (
+                format!("{CLAUDE_LOGIN_SETUP}\n{CLAUDE_CONFIG_PICKER}"),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                format!("{CLAUDE_BYPASS_WARNING}\n{CLAUDE_CONFIG_PICKER}"),
+                "no_rule",
+                Status::Idle,
+            ),
             (
                 format!("{quoted}\n{CLAUDE_CONFIG_PICKER}"),
                 "no_rule",
@@ -2947,6 +2977,16 @@ Allow once
         for (screen, rule, status) in cases {
             assert_eq!(claude_rule(&screen), rule, "{screen}");
             assert_eq!(detect_claude_status(&screen), status, "{screen}");
+        }
+        // A menu left above another numbered picker is not the active dialog.
+        for picked in ["\u{276f} 1. Foo\n   2. Bar", "1. Foo\n \u{276f} 2. Bar"] {
+            let stale_menu = format!("{CLAUDE_LOGIN_SETUP}\n Pick one\n {picked}\n");
+            assert_ne!(claude_rule(&stale_menu), "setup_screen", "{stale_menu}");
+            assert_ne!(
+                detect_claude_status(&stale_menu),
+                Status::Waiting,
+                "{stale_menu}"
+            );
         }
         assert_hook_all("claude", stale_wait(), Status::Idle, &[&pasted]);
     }
