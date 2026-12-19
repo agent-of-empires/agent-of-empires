@@ -696,6 +696,7 @@ The response is an object, not a bare array:
   "repository_order": ["/path/to/repo"],
   "sidebar_view": { "group_by": "project", "sort": "custom" },
   "group_order": { "default": ["work", "work/api"] },
+  "hidden_groups": { "default": ["old"] },
   "trashed_count": 0
 }
 ```
@@ -716,6 +717,9 @@ The response is an object, not a bare array:
   Custom order of its Group headers (its `groups.json` order). Siblings keep
   their relative order in the list; `POST /api/reorder` moves one a slot, after
   arranging its siblings as an optional `siblings` list gives them.
+- `hidden_groups`: each profile's hidden Groups with no hidden Group above them,
+  those without sessions included; a profile with none is absent. A row's
+  `hidden_group` names one of them.
 
 `PUT /api/workspace-ordering` takes `{"order": [...], "repositories": [...]}`;
 an omitted list keeps its value and an empty one clears it. An optional

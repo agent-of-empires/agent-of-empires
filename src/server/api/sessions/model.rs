@@ -36,6 +36,23 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
     response
 }
 
+/// Sets what the row's Group decides about the Hidden section, which the session itself doesn't hold.
+pub(crate) fn overlay_hidden(
+    session: &mut SessionResponse,
+    profiles: &[crate::daemon::ProfileSnapshot],
+) {
+    session.hidden_group = profiles
+        .iter()
+        .find(|profile| profile.name == session.profile)
+        .and_then(|profile| crate::session::hiding_group(&session.group_path, &profile.groups))
+        .map(str::to_owned);
+    session.hidden = crate::session::listed_in_hidden(
+        session.hidden_at.is_some() || session.hidden_group.is_some(),
+        session.archived_at.is_some(),
+        session.trashed_at.is_some(),
+    );
+}
+
 /// The agent a row resolves its profile for: `agent_name`, else `tool`.
 fn agent_key(inst: &Instance) -> &str {
     inst.agent_name
@@ -145,6 +162,13 @@ pub(super) fn session_response_from_instance_with_plan(
         pinned_at: timestamp(row.pinned_at),
         archived_at: timestamp(row.archived_at),
         ignored_at: timestamp(row.ignored_at),
+        hidden_at: timestamp(row.hidden_at),
+        hidden: crate::session::listed_in_hidden(
+            row.hidden_at.is_some(),
+            row.archived_at.is_some(),
+            row.trashed_at.is_some(),
+        ),
+        hidden_group: None,
         snoozed_until: timestamp(row.active_snoozed_until),
         trashed_at: timestamp(row.trashed_at),
         trash_lifecycle_id: inst.trash_lifecycle_id.clone(),

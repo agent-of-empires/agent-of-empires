@@ -644,6 +644,26 @@ impl serde::Serialize for GroupOrder<'_> {
     }
 }
 
+/// Each profile's hidden Groups with no hidden Group above them, empty ones included, so a Client
+/// can offer to unhide a Group that has no row left.
+fn hidden_groups(
+    profiles: &[crate::daemon::ProfileSnapshot],
+) -> std::collections::BTreeMap<&str, Vec<&str>> {
+    profiles
+        .iter()
+        .map(|profile| {
+            let paths = profile.groups.iter().map(|group| group.path.as_str());
+            let topmost =
+                |path: &&str| crate::session::hiding_group(path, &profile.groups) == Some(*path);
+            (
+                profile.name.as_str(),
+                paths.filter(topmost).collect::<Vec<_>>(),
+            )
+        })
+        .filter(|(_, hidden)| !hidden.is_empty())
+        .collect()
+}
+
 pub(crate) struct SessionsView {
     snapshot: Arc<crate::server::runtime::PublishedSnapshot>,
     filter: SessionFilter,
@@ -653,9 +673,9 @@ pub(crate) struct SessionsView {
 
 impl SessionsView {
     /// Drops everything in the envelope that describes sessions beyond the filtered rows: the
-    /// workspace, repository and group orders and the trashed count cover every session. Rows
-    /// other than `caller`'s own hide their pending request, links and suggestion source, which
-    /// name sessions, search keywords or records the caller may not see.
+    /// workspace, repository and group orders, the hidden groups and the trashed count cover every
+    /// session. Rows other than `caller`'s own hide their pending request, links and suggestion
+    /// source, which name sessions, search keywords or records the caller may not see.
     pub(crate) fn confined(mut self, caller: String) -> Self {
         self.confined = true;
         self.owner = Some(caller);
@@ -672,6 +692,7 @@ impl serde::Serialize for SessionsView {
             repository_order: &'a [String],
             sidebar_view: &'a crate::session::config::SidebarView,
             group_order: GroupOrder<'a>,
+            hidden_groups: std::collections::BTreeMap<&'a str, Vec<&'a str>>,
             trashed_count: usize,
         }
         let rows = &self.snapshot.value.contents.sessions;
@@ -696,6 +717,7 @@ impl serde::Serialize for SessionsView {
             repository_order,
             sidebar_view: &self.snapshot.value.contents.sidebar_view,
             group_order: GroupOrder(profiles),
+            hidden_groups: hidden_groups(profiles),
             trashed_count: if self.confined {
                 0
             } else {
@@ -1547,6 +1569,9 @@ mod workspace_ordering_tests {
             pinned_at: None,
             archived_at: None,
             ignored_at: None,
+            hidden_at: None,
+            hidden: false,
+            hidden_group: None,
             snoozed_until: None,
             unread: false,
         }
