@@ -438,6 +438,17 @@ struct FixPlan {
     hints: Vec<String>,
 }
 
+/// The bundled adapter aoe owns for `row`: its command is bundled and any declared adapter
+/// is the pinned package aoe installs, not a plugin's own build under the same name.
+fn bundled_owner(row: &ResolvedAcpAgent) -> Option<&'static crate::acp::adapters::BundledAdapter> {
+    let bundled = crate::acp::adapters::lookup(&row.spec.command)?;
+    let pinned = crate::acp::adapters::pinned_npm_spec(bundled.binary);
+    row.adapter
+        .as_ref()
+        .is_none_or(|a| pinned == Some(format!("{}@{}", a.upstream_package, a.upstream_pin)))
+        .then_some(bundled)
+}
+
 /// What `--fix` does for each row. aoe installs the adapters it bundles; any other row
 /// whose command is missing gets a manual hint, since aoe cannot install it yet.
 /// `resolve` maps a requested name to its row, as `AgentRegistry::resolved` does.
@@ -481,7 +492,7 @@ fn fix_plan<'a>(
     };
     let mut hints = Vec::new();
     for row in selected {
-        if let Some(bundled) = adapters::lookup(&row.spec.command) {
+        if let Some(bundled) = bundled_owner(row) {
             if !everything {
                 install.push(bundled.binary);
             }
@@ -1637,6 +1648,9 @@ mod tests {
                 "{label}"
             );
         }
+        let mut foreign = plugin.clone();
+        foreign.spec.command = "pi-acp".into();
+        assert!(bundled_owner(&foreign).is_none() && bundled_owner(&base).is_some());
         assert_eq!(row_problems(&unavailable), ["cannot launch"]);
     }
 }
