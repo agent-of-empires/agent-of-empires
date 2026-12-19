@@ -1795,6 +1795,13 @@ describe("SessionWizard served-profile authority", () => {
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ tool: "codex" });
   });
+
+  it("says why Launch waits when the title-only form has no Agent and the list fails", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue(null);
+    render(<SessionWizard servedProfile="Alpha" onClose={vi.fn()} onCreated={vi.fn()} nameOnly />);
+    expect(await screen.findByText(/Couldn't load the agent list/)).toBeTruthy();
+    expect(screen.getByText(/Launch session/).closest("button")!.disabled).toBe(true);
+  });
 });
 // #4517: only a sandboxed launch has to wait on the Docker probe.
 describe("SessionWizard Docker readiness", () => {

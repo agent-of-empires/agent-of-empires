@@ -2207,7 +2207,8 @@ export function SessionWizard({
               (defaultsFailed && !defaultsReady && defaultsFailed === (d.profile || servedProfile) && !retryDefaults
                 ? `Could not load the defaults for profile ${defaultsFailed}. Choose a Profile to retry.`
                 : null) ??
-              (!nameOnly && agentsStatus === "failed" ? AGENTS_UNAVAILABLE_ERROR : null) ??
+              // A name-only form hides Yolo, so the list matters there only while it leaves no Agent to launch.
+              (agentsStatus === "failed" && (!nameOnly || !d.tool) ? AGENTS_UNAVAILABLE_ERROR : null) ??
               (unknownOutcome ? UNKNOWN_OUTCOME_ERROR : null) ??
               (launchDropped ? STALE_REQUEST_ERROR : null)
             }
