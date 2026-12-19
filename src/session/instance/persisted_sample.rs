@@ -254,7 +254,7 @@ pub(crate) fn instance() -> Value {
         "resume_binding": conversation,
         "active_execution": active,
         "sandbox_launch": {"launch_id": "l", "container": container},
-        "launch_owner": {"plugin": "agent-of-empires.claude", "command": "claude"},
+        "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
         "omp_capture_generation": "g",
         "lifecycle_generation": 5_000_000_000_u64,
         "unproven_native_birth_generation": 5_000_000_000_u64,

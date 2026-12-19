@@ -31,7 +31,7 @@ fn declared_owner<'i>(instance: &'i Instance, agent: &str) -> Option<&'i str> {
         return None;
     }
     instance
-        .launch_owner
+        .launch_declaration
         .as_ref()
         .map(|owner| owner.plugin.as_str())
 }

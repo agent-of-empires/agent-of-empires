@@ -674,7 +674,7 @@ pub struct ScheduledPrompt {
 /// The reserved-namespace plugin and declared command that launched a Session, so its declared
 /// pane rules can read it (ADR 0008).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LaunchOwner {
+pub struct LaunchDeclaration {
     pub plugin: String,
     pub command: String,
 }
@@ -776,7 +776,7 @@ pub struct Instance {
     /// The plugin declaration that took over a bundled fallback's tool for the last launch.
     /// `None` for a native, fallback or legacy launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch_owner: Option<LaunchOwner>,
+    pub launch_declaration: Option<LaunchDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
 

@@ -2765,14 +2765,14 @@ provider_versions = [">=1.0.0"]
         let temp = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
         let owner = |plugin: &str, command: &str| {
-            Some(crate::session::LaunchOwner {
+            Some(crate::session::LaunchDeclaration {
                 plugin: plugin.into(),
                 command: command.into(),
             })
         };
         for tool in ["claude", "omp"] {
             let next = format!("{tool}-next");
-            for (case, launch_owner, enabled, pane_rules, want) in [
+            for (case, launch_declaration, enabled, pane_rules, want) in [
                 (
                     "matching owner",
                     owner("aoe.takeover", &next),
@@ -2818,7 +2818,7 @@ provider_versions = [">=1.0.0"]
                 ));
                 let mut instance = Instance::new(case, "/tmp");
                 instance.tool = tool.into();
-                instance.launch_owner = launch_owner;
+                instance.launch_declaration = launch_declaration;
                 let status = crate::tmux::detect_status_from_content_for(
                     &instance,
                     "",
@@ -2864,11 +2864,11 @@ provider_versions = [">=1.0.0"]
             let _registry = super::super::install_test_registry(plugin);
             let mut instance = Instance::new("owner", "/tmp");
             instance.tool = tool.into();
-            let expected = want.then(|| crate::session::LaunchOwner {
+            let expected = want.then(|| crate::session::LaunchDeclaration {
                 plugin: id.into(),
                 command: format!("{tool}-next"),
             });
-            assert_eq!(instance.takeover_launch_owner(), expected, "{tool}");
+            assert_eq!(instance.takeover_launch_declaration(), expected, "{tool}");
         }
     }
 

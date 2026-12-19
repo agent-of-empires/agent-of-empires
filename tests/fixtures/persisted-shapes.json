@@ -532,7 +532,7 @@
       "last_auto_title": "string",
       "last_idle_at": "string",
       "launch_executable": "string",
-      "launch_owner": {
+      "launch_declaration": {
         "command": "string",
         "plugin": "string"
       },
