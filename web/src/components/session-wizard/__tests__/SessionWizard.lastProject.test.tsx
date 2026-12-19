@@ -281,7 +281,8 @@ describe("SessionWizard last-project memory", () => {
     await waitFor(() => expect(launchButton(getByText).disabled).toBe(false));
     // The same press, still held: only a new one launches.
     fireEvent.keyDown(window, { key: "Enter", metaKey: true, repeat: true });
-    expect(createSession).not.toHaveBeenCalled();
+    // A started launch disables the button at once, and creates the session only later.
+    expect(launchButton(getByText).disabled).toBe(false);
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
