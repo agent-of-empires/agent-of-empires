@@ -26,7 +26,7 @@ function loadSw() {
     clients: { matchAll, claim: vi.fn(), openWindow: vi.fn() },
     registration: { showNotification, getNotifications, pushManager: { getSubscription } },
   };
-  vm.runInNewContext(swSource, { self, URL, caches: { keys: vi.fn(), delete: vi.fn() } });
+  vm.runInNewContext(swSource, { self, URL, console, caches: { keys: vi.fn(), delete: vi.fn() } });
   return {
     handlers,
     showNotification,
