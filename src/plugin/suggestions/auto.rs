@@ -76,20 +76,34 @@ pub(crate) fn auto_starts(
     .collect()
 }
 
+/// Records the attempt before the create and returns its stable row id.
+/// `None` when the item was attempted before.
+pub(crate) fn claim_auto_attempt(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO suggestion_auto_started (profile, provider_id, item_id, failure)
+         VALUES (?1, ?2, ?3, NULL)",
+        params![profile, provider_id, item_id],
+    )?;
+    Ok((inserted > 0).then(|| conn.last_insert_rowid()))
+}
+
 /// Records the attempt before the create. `false` when the item was attempted before.
+#[cfg(test)]
 pub(crate) fn claim_auto(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     item_id: &str,
 ) -> rusqlite::Result<bool> {
-    Ok(conn.execute(
-        "INSERT OR IGNORE INTO suggestion_auto_started (profile, provider_id, item_id, failure)
-         VALUES (?1, ?2, ?3, NULL)",
-        params![profile, provider_id, item_id],
-    )? > 0)
+    Ok(claim_auto_attempt(conn, profile, provider_id, item_id)?.is_some())
 }
 
+#[cfg(test)]
 fn current_item_id(
     conn: &Connection,
     profile: &str,
@@ -103,6 +117,7 @@ fn current_item_id(
 }
 
 /// Keeps the ledger row and records why the create failed.
+#[cfg(test)]
 pub(crate) fn fail_auto(
     conn: &Connection,
     profile: &str,
@@ -121,6 +136,7 @@ pub(crate) fn fail_auto(
 
 /// Frees the attempt of an item no Session was made for, so a later pass may
 /// admit it again.
+#[cfg(test)]
 pub(crate) fn release_auto(
     conn: &Connection,
     profile: &str,
@@ -136,16 +152,34 @@ pub(crate) fn release_auto(
     Ok(())
 }
 
-/// Frees the attempt of `item_id` when a publication moved it to a new id.
-pub(crate) fn release_moved_auto(
+/// Keeps the attempt row and records why its create failed, by attempt id.
+pub(crate) fn fail_auto_attempt(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
-    item_id: &str,
+    attempt: i64,
+    reason: &str,
 ) -> rusqlite::Result<()> {
-    if renamed_item_id(conn, profile, provider_id, item_id)?.is_some() {
-        release_auto(conn, profile, provider_id, item_id)?;
-    }
+    conn.execute(
+        "UPDATE suggestion_auto_started SET failure = ?4
+         WHERE profile = ?1 AND provider_id = ?2 AND rowid = ?3",
+        params![profile, provider_id, attempt, reason],
+    )?;
+    Ok(())
+}
+
+/// Frees an attempt no Session was made for, by attempt id, even after a rename.
+pub(crate) fn release_auto_attempt(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    attempt: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM suggestion_auto_started
+         WHERE profile = ?1 AND provider_id = ?2 AND rowid = ?3",
+        params![profile, provider_id, attempt],
+    )?;
     Ok(())
 }
 

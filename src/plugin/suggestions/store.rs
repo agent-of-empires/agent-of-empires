@@ -172,7 +172,8 @@ pub(crate) fn item_has_state(
     Ok(false)
 }
 
-/// Whether `old` -> `new` was already applied by an earlier publication.
+/// Whether `old` -> `new` is the current transition, so the same publication
+/// replay is idempotent. A later transition into `old` starts a new one.
 pub(crate) fn rename_recorded(
     conn: &Connection,
     profile: &str,
@@ -180,10 +181,33 @@ pub(crate) fn rename_recorded(
     old: &str,
     new: &str,
 ) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM suggestion_item_renames
-         WHERE profile = ?1 AND provider_id = ?2 AND old_item_id = ?3 AND new_item_id = ?4)",
+    let batch: Option<i64> = conn.query_row(
+        "SELECT MAX(batch) FROM suggestion_item_renames
+         WHERE profile = ?1 AND provider_id = ?2 AND old_item_id = ?3 AND new_item_id = ?4",
         params![profile, provider_id, old, new],
+        |row| row.get(0),
+    )?;
+    let Some(batch) = batch else {
+        return Ok(false);
+    };
+    let superseded: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM suggestion_item_renames
+         WHERE profile = ?1 AND provider_id = ?2 AND batch > ?3 AND new_item_id = ?4)",
+        params![profile, provider_id, batch, old],
+        |row| row.get(0),
+    )?;
+    Ok(!superseded)
+}
+
+pub(crate) fn next_rename_batch(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(batch), 0) + 1 FROM suggestion_item_renames
+         WHERE profile = ?1 AND provider_id = ?2",
+        params![profile, provider_id],
         |row| row.get(0),
     )
 }
@@ -194,12 +218,13 @@ pub(crate) fn record_rename(
     provider_id: &str,
     old: &str,
     new: &str,
+    batch: i64,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT OR IGNORE INTO suggestion_item_renames
-             (profile, provider_id, old_item_id, new_item_id)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![profile, provider_id, old, new],
+        "INSERT INTO suggestion_item_renames
+             (profile, provider_id, old_item_id, new_item_id, batch)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![profile, provider_id, old, new, batch],
     )?;
     Ok(())
 }
@@ -207,6 +232,7 @@ pub(crate) fn record_rename(
 /// The ID that holds `item_id`'s auto-start attempt now, when a publication
 /// renamed it. `None` when `item_id` still holds its own attempt or the ledger
 /// has no path.
+#[cfg(test)]
 pub(crate) fn renamed_item_id(
     conn: &Connection,
     profile: &str,
@@ -227,7 +253,7 @@ pub(crate) fn renamed_item_id(
             .query_row(
                 "SELECT new_item_id FROM suggestion_item_renames
                  WHERE profile = ?1 AND provider_id = ?2 AND old_item_id = ?3
-                 ORDER BY id DESC LIMIT 1",
+                 ORDER BY batch DESC, id DESC LIMIT 1",
                 params![profile, provider_id, current],
                 |row| row.get(0),
             )

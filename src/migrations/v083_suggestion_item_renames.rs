@@ -33,7 +33,7 @@ fn migrate_database(path: &Path) -> Result<()> {
              provider_id TEXT NOT NULL,
              old_item_id TEXT NOT NULL,
              new_item_id TEXT NOT NULL,
-             UNIQUE (profile, provider_id, old_item_id, new_item_id)
+             batch       INTEGER NOT NULL
          );",
     )?;
     info!(target: "migrations.v083", "Suggestion item rename ledger ready");

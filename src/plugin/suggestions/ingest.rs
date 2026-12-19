@@ -213,9 +213,18 @@ fn apply_item_renames(
             )?;
         }
     }
+    let mut batch = None;
     for (index, (old, new)) in candidates.iter().enumerate() {
         if !source_has_state[index] || moved_any[index] {
-            record_rename(tx, profile, provider_id, old, new)?;
+            let current = match batch {
+                Some(current) => current,
+                None => {
+                    let current = next_rename_batch(tx, profile, provider_id)?;
+                    batch = Some(current);
+                    current
+                }
+            };
+            record_rename(tx, profile, provider_id, old, new, current)?;
         }
     }
     Ok(())
@@ -816,7 +825,6 @@ mod tests {
                 1
             );
         }
-        release_moved_auto(&conn, "p", P, "a").unwrap();
         fail_auto(&conn, "p", P, "a", "boom").unwrap();
         assert_eq!(
             scalar::<Option<String>>(
@@ -833,6 +841,36 @@ mod tests {
             .as_deref(),
             Some("boom")
         );
+        release_auto(&conn, "p", P, "a").unwrap();
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'b'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn a_repeated_id_transition_starts_a_new_rename_batch() {
+        let conn = store();
+        const P: &str = "acme.github";
+        publish(&conn, "p", &[item("a", "assigned")]);
+        assert!(claim_auto(&conn, "p", P, "a").unwrap());
+
+        publish(&conn, "p", &[renamed("b", &["a"])]);
+        publish(&conn, "p", &[renamed("a", &["b"])]);
+        publish(&conn, "p", &[renamed("b", &["a"])]);
+        assert_eq!(
+            scalar::<String>(
+                &conn,
+                "SELECT item_id FROM suggestion_auto_started WHERE profile = 'p'"
+            ),
+            "b"
+        );
+        assert!(auto_candidates(&conn, "p", &provider(), "assigned")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1055,6 +1093,48 @@ mod tests {
             None
         );
         release_auto(&conn, "p", P, "b").unwrap();
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'a'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn attempt_id_follows_a_swap_completion() {
+        let conn = store();
+        const P: &str = "acme.github";
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        let attempted_a = claim_auto_attempt(&conn, "p", P, "a").unwrap().unwrap();
+        assert!(claim_auto(&conn, "p", P, "b").unwrap());
+
+        publish(&conn, "p", &[renamed("a", &["b"]), renamed("b", &["a"])]);
+        fail_auto_attempt(&conn, "p", P, attempted_a, "boom").unwrap();
+        assert_eq!(
+            scalar::<Option<String>>(
+                &conn,
+                "SELECT failure FROM suggestion_auto_started WHERE item_id = 'b'"
+            )
+            .as_deref(),
+            Some("boom")
+        );
+        assert_eq!(
+            scalar::<Option<String>>(
+                &conn,
+                "SELECT failure FROM suggestion_auto_started WHERE item_id = 'a'"
+            ),
+            None
+        );
+        release_auto_attempt(&conn, "p", P, attempted_a).unwrap();
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'b'"
+            ),
+            0
+        );
         assert_eq!(
             scalar::<i64>(
                 &conn,

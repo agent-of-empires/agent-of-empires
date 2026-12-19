@@ -264,7 +264,7 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              provider_id TEXT NOT NULL,
              old_item_id TEXT NOT NULL,
              new_item_id TEXT NOT NULL,
-             UNIQUE (profile, provider_id, old_item_id, new_item_id)
+             batch       INTEGER NOT NULL
          );",
     )?;
     Ok(())

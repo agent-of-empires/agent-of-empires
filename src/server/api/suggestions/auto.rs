@@ -483,14 +483,14 @@ async fn sweep_criterion(
         }
         // Recorded before the create: a crash or a failed create must not start it twice.
         let (provider_id, id) = (provider.id.clone(), item.id.clone());
-        let claimed = run(host, move |conn, profile| {
-            suggestions::claim_auto(conn, profile, &provider_id, &id).unwrap_or(false)
+        let attempt = run(host, move |conn, profile| {
+            suggestions::claim_auto_attempt(conn, profile, &provider_id, &id).unwrap_or(None)
         })
         .await
-        .unwrap_or(false);
-        if !claimed {
+        .flatten();
+        let Some(attempt) = attempt else {
             continue;
-        }
+        };
         *remaining -= 1;
         // The admitted path travels with the start, so a relink between the two
         // reads is refused rather than charged to the wrong Project.
@@ -538,9 +538,9 @@ async fn sweep_criterion(
         }
         // A rename can move the attempt while the start still asks for the old id.
         if code == "stale_suggestion" {
-            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            let provider_id = provider.id.clone();
             run(host, move |conn, profile| {
-                suggestions::release_moved_auto(conn, profile, &provider_id, &id)
+                suggestions::release_auto_attempt(conn, profile, &provider_id, attempt)
             })
             .await;
             continue;
@@ -552,9 +552,9 @@ async fn sweep_criterion(
         if code == "eligibility_changed" {
             let note = format!("{SKIPPED}{reason}");
             skips.push((item.id.clone(), note.clone()));
-            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            let provider_id = provider.id.clone();
             run(host, move |conn, profile| {
-                suggestions::fail_auto(conn, profile, &provider_id, &id, &note)
+                suggestions::fail_auto_attempt(conn, profile, &provider_id, attempt, &note)
             })
             .await;
             continue;
@@ -567,9 +567,9 @@ async fn sweep_criterion(
                 item.id.clone(),
                 format!("{SKIPPED}its Project changed; the next refresh tries it again"),
             ));
-            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            let provider_id = provider.id.clone();
             run(host, move |conn, profile| {
-                suggestions::release_auto(conn, profile, &provider_id, &id)
+                suggestions::release_auto_attempt(conn, profile, &provider_id, attempt)
             })
             .await;
             continue;
@@ -578,10 +578,10 @@ async fn sweep_criterion(
             target: "plugin.suggestions",
             provider = %provider.id, item = %item.id, %reason, "auto start failed"
         );
-        let (provider_id, id) = (provider.id.clone(), item.id.clone());
+        let provider_id = provider.id.clone();
         let note = format!("Auto start failed: {reason}. Start it by hand.");
         run(host, move |conn, profile| {
-            suggestions::fail_auto(conn, profile, &provider_id, &id, &note)
+            suggestions::fail_auto_attempt(conn, profile, &provider_id, attempt, &note)
         })
         .await;
     }
