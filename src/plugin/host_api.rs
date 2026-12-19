@@ -702,6 +702,11 @@ fn session_capture_set(
             let Some(existence) = existence else {
                 return Ok(json!({ "applied": true }));
             };
+            let Some(existence) = existence else {
+                clear_absent(&storage, &session_id, captured, &expected)
+                    .map_err(|error| DispatchError::internal(error.to_string()))?;
+                return Ok(json!({ "applied": true }));
+            };
             let launch = params.get("launch_id").and_then(Value::as_str);
             let recorded = record_existence(
                 &storage,
@@ -771,6 +776,31 @@ fn record_existence(
             binding.provenance = crate::session::ConversationProvenance::Observed;
         }
         Ok(true)
+    })
+}
+
+/// A plain re-report of the stored id makes a recorded `Absent` stale, so it
+/// falls back to `Unknown`. `Present` is never touched.
+fn clear_absent(
+    storage: &dyn crate::session::SessionStore,
+    session_id: &str,
+    captured: &str,
+    expected: &crate::session::ConversationState,
+) -> anyhow::Result<()> {
+    storage.update(|instances, _groups| {
+        if let Some(instance) = instances.iter_mut().find(|i| i.id == session_id) {
+            if instance.active_execution == expected.active
+                && instance.agent_session_id.as_deref() == Some(captured)
+            {
+                if let Some(binding) = instance.agent_session_binding.as_mut().filter(|b| {
+                    b.session_id == captured
+                        && b.existence == crate::session::ConversationExistence::Absent
+                }) {
+                    binding.existence = crate::session::ConversationExistence::Unknown;
+                }
+            }
+        }
+        Ok(())
     })
 }
 
@@ -2524,6 +2554,43 @@ method = "{tool}.session_id"
             row(&matching).agent_session_binding.unwrap().existence,
             crate::session::ConversationExistence::Absent
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_plain_report_clears_absent_but_keeps_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin("acme.capture", "capture-helper");
+        let state = state(tmp.path());
+        for (before, after) in [
+            (
+                crate::session::ConversationExistence::Absent,
+                crate::session::ConversationExistence::Unknown,
+            ),
+            (
+                crate::session::ConversationExistence::Present,
+                crate::session::ConversationExistence::Present,
+            ),
+        ] {
+            let id = seed_row(tmp.path(), "capture-helper", &|inst| {
+                inst.agent_session_id = Some("sid-a".into());
+                inst.agent_session_binding = Some(crate::session::ConversationBinding {
+                    session_id: "sid-a".into(),
+                    existence: before,
+                    ..Default::default()
+                });
+            });
+            dispatch(
+                &state,
+                &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
+                "session.capture.set",
+                &json!({ "session_id": id, "agent_session_id": "sid-a" }),
+            )
+            .unwrap();
+            assert_eq!(row(&id).agent_session_binding.unwrap().existence, after);
+        }
     }
 
     #[test]
