@@ -608,6 +608,7 @@ activate = ["C-Enter"]
 ## Profiles
 
 Profiles have separate sessions, groups, and overrides of profile-overridable settings. Press `P` in the TUI to choose from the last applied Daemon profile list. Reopen it to see later changes. A removed profile stays selected until you choose another filter; choose `all` to see remaining profiles.
+If you try to create a session with a removed profile, the TUI asks you to choose another profile instead of switching to the default automatically.
 
 ```bash
 aoe                        # "default" profile

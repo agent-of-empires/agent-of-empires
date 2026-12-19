@@ -954,8 +954,12 @@ impl HomeView {
                                 self.reload_failure_state.record_canonical(&Ok(()));
                                 self.observed_workspace_ordering = persisted_ordering;
                                 self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
+                                let profile_was_missing = self.active_profile_missing();
                                 metadata_changed |=
                                     self.session_feed.mark_snapshot_applied(snapshot);
+                                if !profile_was_missing && self.active_profile_missing() {
+                                    self.flash_status("The active profile is no longer available. Choose another profile.");
+                                }
                                 snapshot_applied = true;
                                 self.enforce_trash_read_only();
                             }

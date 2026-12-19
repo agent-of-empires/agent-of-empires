@@ -1935,6 +1935,9 @@ impl HomeView {
             }
             return true;
         }
+        if self.new_dialog.is_some() && self.handle_info_dialog_click(col, row) {
+            return true;
+        }
         if let Some(dialog) = &mut self.new_dialog {
             if let Some(result) = dialog.handle_click(col, row) {
                 self.pending_dialog_click_action = self.apply_new_dialog_result(result);
@@ -2009,10 +2012,7 @@ impl HomeView {
             let _ = view.handle_click(col, row);
             return true;
         }
-        if let Some(dialog) = &self.info_dialog {
-            if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
-                self.dismiss_info_dialog();
-            }
+        if self.handle_info_dialog_click(col, row) {
             return true;
         }
         if let Some(view) = &mut self.connections_view {
@@ -2298,6 +2298,16 @@ impl HomeView {
         }
     }
 
+    fn handle_info_dialog_click(&mut self, col: u16, row: u16) -> bool {
+        let Some(dialog) = &self.info_dialog else {
+            return false;
+        };
+        if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
+            self.dismiss_info_dialog();
+        }
+        true
+    }
+
     /// Act on a new-session dialog result, from a key or a click.
     fn apply_new_dialog_result(&mut self, result: DialogResult<NewSessionData>) -> Option<Action> {
         match result {
@@ -2325,6 +2335,9 @@ impl HomeView {
             // The creation already continues once the sent answer is saved.
             DialogResult::Submit(_) if self.pending_extension_decision.is_some() => None,
             DialogResult::Submit(data) => {
+                if self.refuse_missing_creation_profile(&data.profile) {
+                    return None;
+                }
                 // Check if the tool uses hooks and user hasn't acknowledged yet
                 let tool_name = if data.tool.is_empty() {
                     "claude".to_string()
@@ -3265,6 +3278,13 @@ impl HomeView {
                         } else {
                             Some(name)
                         };
+                        if profile
+                            .as_deref()
+                            .is_some_and(|name| self.session_feed.applied_profile_missing(name))
+                        {
+                            self.show_profile_picker();
+                            return None;
+                        }
                         if let Err(e) = self.switch_profile(profile) {
                             tracing::error!(target: "tui.input", "Failed to switch profile: {}", e);
                         }
@@ -4010,6 +4030,9 @@ impl HomeView {
     }
 
     fn open_new_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -4239,6 +4262,9 @@ impl HomeView {
     /// path and group like "new from selection". Refuses with an info dialog when the
     /// agent can't fork or nothing is captured yet.
     pub(super) fn open_fork_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -6272,6 +6298,9 @@ impl HomeView {
     /// info dialog while a session is being created, the no-agents dialog when no tool is
     /// available, otherwise the full dialog. Shared by `'n'` and the empty-sidebar click.
     pub(super) fn open_new_session_dialog(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         self.open_new_session_dialog_with(self.dialog_tools());
     }
 
