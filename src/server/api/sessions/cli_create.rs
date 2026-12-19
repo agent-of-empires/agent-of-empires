@@ -181,7 +181,6 @@ pub(super) async fn resolve_cli_creation(
     Ok((body, warnings))
 }
 
-/// The configured default tool name; a blank one is unset.
 /// The agent a configured default names exactly, by name or alias. Substring
 /// matching is for commands: a default of "retired-agent" must not launch Cursor.
 fn configured_tool(name: &str) -> Option<String> {
@@ -194,12 +193,14 @@ fn configured_tool(name: &str) -> Option<String> {
         .map(|agent| agent.name.to_owned())
 }
 
+/// The configured default tool name, trimmed; a blank one is unset.
 fn configured_default(config: &crate::session::Config) -> Option<&str> {
     config
         .session
         .default_tool
         .as_deref()
-        .filter(|name| !name.trim().is_empty())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
 }
 
 /// The canonical tool the creation path would launch for this selection.
@@ -936,8 +937,8 @@ provider_versions = ["^18"]
         );
     }
 
-    /// A configured default names an agent exactly; one that only contains an
-    /// agent's name or alias is kept as typed.
+    /// A configured default names an agent exactly, ignoring surrounding blanks; one
+    /// that only contains an agent's name or alias is kept as typed.
     #[test]
     #[serial_test::serial]
     fn a_configured_default_matches_agent_names_exactly() {
@@ -947,8 +948,13 @@ provider_versions = ["^18"]
             ("retired-agent", "retired-agent"),
             ("lenovo-claude", "lenovo-claude"),
             ("Claude", "claude"),
+            (" my-agent ", "my-agent"),
         ] {
             let mut config = crate::session::Config::default();
+            config
+                .session
+                .custom_agents
+                .insert("my-agent".into(), "my-agent --run".into());
             config.session.default_tool = Some(default.into());
             let resolved = resolve_offer_tool("", None, &config).unwrap();
             assert_eq!(resolved, tool, "{default}");
