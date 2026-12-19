@@ -840,8 +840,6 @@ pub async fn live_terminal_ws(
                     daemon_read_only || (instance.is_archived() && !instance.is_trashed());
                 let wake = (!read_only).then_some((state, id));
                 let kind = LiveKind::Agent {
-                    id: instance.id.clone(),
-                    title: instance.title.clone(),
                     stopped: instance.status == crate::session::Status::Stopped,
                 };
                 let _ = work
@@ -1045,14 +1043,10 @@ struct LiveInput {
 }
 
 /// What a socket's pane belongs to, which decides how losing it is told to the browser.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum LiveKind {
-    /// A Session's agent pane. A rename moves it to another tmux name, which a redial finds.
-    Agent {
-        id: String,
-        title: String,
-        stopped: bool,
-    },
+    /// A Session's agent pane. A rename or a restart replaces it, which a redial finds.
+    Agent { stopped: bool },
     /// A paired shell. A Session rename leaves it alone, so a lost pane is a killed one.
     Shell,
 }
@@ -1361,7 +1355,7 @@ async fn handle_live_ws_inner(
     let capture_nudge = Arc::clone(&nudge);
     let capture_tx = out_tx.clone();
     let capture_tmux = tmux_name.clone();
-    let capture_kind = kind.clone();
+    let capture_kind = kind;
     let capture_owner = owner_id.clone();
     #[cfg(unix)]
     let mut capture_osc52 = osc52;
@@ -1388,7 +1382,7 @@ async fn handle_live_ws_inner(
                 return;
             }
             #[cfg(unix)]
-            if capture_loss_close(&capture_tmux, &capture_kind).await.0 == CLOSE_CODE_PTY_DEAD {
+            if capture_loss_close(&capture_tmux, capture_kind).await.0 == CLOSE_CODE_PTY_DEAD {
                 let frame = axum::extract::ws::CloseFrame {
                     code: CLOSE_CODE_PTY_DEAD,
                     reason: "pty_dead".into(),
@@ -2305,7 +2299,7 @@ async fn handle_live_ws_inner(
         }
         if capture_lost {
             #[cfg(unix)]
-            let (code, reason) = capture_loss_close(&capture_tmux, &capture_kind).await;
+            let (code, reason) = capture_loss_close(&capture_tmux, capture_kind).await;
             #[cfg(not(unix))]
             let (code, reason) = (CLOSE_CODE_TRY_AGAIN_LATER, "capture_lost");
             let _receipt = capture_fence.lock().await;
@@ -2725,40 +2719,20 @@ fn window_pane_lookup(tmux_name: &str) -> PaneLookup {
     }
 }
 
-/// A rename that moves an agent pane to another live tmux name is the one loss
-/// a redial fixes; a pane gone for good would only be revived or loop.
+/// An agent's pane is also missing for the moment between a restart's kill and its new tmux
+/// session, so only a killed shell is final here; the redial answers for a Stopped Session.
 #[cfg(unix)]
-async fn capture_loss_close(tmux_name: &str, kind: &LiveKind) -> (u16, &'static str) {
-    let name = tmux_name.to_string();
-    let kind = kind.clone();
-    let ended = tokio::task::spawn_blocking(move || {
-        if !matches!(window_pane_lookup(&name), PaneLookup::Gone) {
-            return false;
+async fn capture_loss_close(tmux_name: &str, kind: LiveKind) -> (u16, &'static str) {
+    if matches!(kind, LiveKind::Shell) {
+        let name = tmux_name.to_string();
+        let gone = tokio::task::spawn_blocking(move || {
+            matches!(window_pane_lookup(&name), PaneLookup::Gone)
+        });
+        if gone.await.unwrap_or(false) {
+            return (CLOSE_CODE_PTY_DEAD, "pty_dead");
         }
-        match kind {
-            LiveKind::Shell => true,
-            LiveKind::Agent { id, title, .. } => match crate::tmux::scan_live_sessions() {
-                crate::tmux::LiveScan::Unknown => false,
-                crate::tmux::LiveScan::NoServer => true,
-                crate::tmux::LiveScan::Sessions(sessions) => {
-                    let derived = crate::tmux::Session::generate_name(&id, &title);
-                    let live = crate::tmux::agent_name_in_scan(&id, &derived, &sessions);
-                    if live == name {
-                        !sessions.contains_key(&name)
-                    } else {
-                        matches!(window_pane_lookup(&live), PaneLookup::Gone)
-                    }
-                }
-            },
-        }
-    })
-    .await
-    .unwrap_or(false);
-    if ended {
-        (CLOSE_CODE_PTY_DEAD, "pty_dead")
-    } else {
-        (CLOSE_CODE_TRY_AGAIN_LATER, "capture_lost")
     }
+    (CLOSE_CODE_TRY_AGAIN_LATER, "capture_lost")
 }
 
 /// The session's first window: its pane count, the id of its lowest pane and
@@ -3561,8 +3535,14 @@ mod tests {
                 CLOSE_CODE_TRY_AGAIN_LATER,
             ),
             (LiveTransport::Grid, true, true, CLOSE_CODE_TRY_AGAIN_LATER),
-            (LiveTransport::Snapshot, true, false, CLOSE_CODE_PTY_DEAD),
-            (LiveTransport::Grid, true, false, CLOSE_CODE_PTY_DEAD),
+            // A restart kills the agent's tmux session before it creates the next one.
+            (
+                LiveTransport::Snapshot,
+                true,
+                false,
+                CLOSE_CODE_TRY_AGAIN_LATER,
+            ),
+            (LiveTransport::Grid, true, false, CLOSE_CODE_TRY_AGAIN_LATER),
             (LiveTransport::Snapshot, false, false, CLOSE_CODE_PTY_DEAD),
         ];
         for (n, (transport, agent, rename, want)) in cases.into_iter().enumerate() {
@@ -3579,11 +3559,7 @@ mod tests {
             let target = crate::tmux::test_helpers::only_pane_id(&before);
             crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
             let kind = if agent {
-                LiveKind::Agent {
-                    id: ID.into(),
-                    title: format!("before{n}"),
-                    stopped: false,
-                }
+                LiveKind::Agent { stopped: false }
             } else {
                 LiveKind::Shell
             };
@@ -3654,11 +3630,7 @@ mod tests {
             (true, CLOSE_CODE_PTY_DEAD),
             (false, CLOSE_CODE_TRY_AGAIN_LATER),
         ] {
-            let kind = LiveKind::Agent {
-                id: "fedcba9876543210".into(),
-                title: "never_started".into(),
-                stopped,
-            };
+            let kind = LiveKind::Agent { stopped };
             let name = crate::tmux::Session::generate_name("fedcba9876543210", "never_started");
             assert!(matches!(window_pane_lookup(&name), PaneLookup::Gone));
             assert!(crate::tmux::session_confirmed_absent_live(&name));
@@ -3936,7 +3908,6 @@ mod tests {
                 let rearm_hook = rearm_hook.clone();
                 let pasted_body = pasted_body.clone();
                 let selected = selected.clone();
-                let kind = kind.clone();
                 async move {
                     ws.on_upgrade(move |socket| async move {
                         handle_live_ws_inner(
