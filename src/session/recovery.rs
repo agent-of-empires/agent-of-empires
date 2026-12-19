@@ -218,9 +218,33 @@ fn gc_stale_boot_ledgers(dir: &Path, keep: Option<&std::ffi::OsStr>) {
 
 /// Warm up the tmux server so that the first concurrent `new-session` from recovery workers does
 /// not race the server's cold start.
-pub(crate) fn warm_tmux_server(deadline: &crate::tmux::TmuxCommandDeadline) {
-    if let Err(error) = deadline.run(crate::tmux::tmux_command().arg("start-server")) {
-        tracing::debug!(target: "session.startup_recovery", %error, "tmux start-server failed");
+///
+/// A client that has not answered within `limit` is left running: a server without a client and
+/// without a session can exit when a `run-shell` in its config ends, and skip the rest of it.
+pub(crate) fn warm_tmux_server(limit: Duration) {
+    use std::process::Stdio;
+    let client = crate::tmux::tmux_command()
+        .arg("start-server")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut client = match client {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::debug!(target: "session.startup_recovery", %error, "tmux start-server failed");
+            return;
+        }
+    };
+    let (exited, exit) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = exited.send(client.wait());
+    });
+    if exit.recv_timeout(limit).is_err() {
+        tracing::warn!(
+            target: "session.startup_recovery",
+            "tmux start-server has not answered yet; going on without it",
+        );
     }
 }
 
@@ -678,11 +702,13 @@ mod tests {
     #[serial_test::serial]
     fn warming_gives_up_on_a_tmux_that_never_answers() {
         let temp = tempfile::TempDir::new().unwrap();
-        let _path = tmux_shim(temp.path(), "sleep 30");
+        let script = format!(
+            "sh -c 'while [ -d {} ]; do sleep 0.1; done'",
+            temp.path().display()
+        );
+        let _path = tmux_shim(temp.path(), &script);
         let start = Instant::now();
-        warm_tmux_server(&crate::tmux::TmuxCommandDeadline::until(
-            start + Duration::from_millis(300),
-        ));
+        warm_tmux_server(Duration::from_millis(300));
         let waited = start.elapsed();
         assert!(
             waited >= Duration::from_millis(300),
@@ -697,15 +723,18 @@ mod tests {
         crate::tmux::test_helpers::require_tmux!();
         let tmux = which::which("tmux").unwrap();
         let temp = tempfile::TempDir::new().unwrap();
-        let [conf, socket, started] =
-            ["conf", "socket", "started"].map(|name| temp.path().join(name));
-        // The config holds the server until `temp` goes, then the server exits by itself.
+        let [conf, socket, started, go, loaded] =
+            ["conf", "socket", "started", "go", "loaded"].map(|name| temp.path().join(name));
+        // Without a session the server exits by itself once its config is loaded.
         std::fs::write(
             &conf,
             format!(
-                "run-shell 'echo #{{pid}} > {}; while [ -d {} ]; do sleep 0.05; done'\n",
+                "run-shell 'echo #{{pid}} > {}; while [ -d {} ] && [ ! -e {} ]; do sleep 0.05; done'\n\
+                 run-shell 'touch {}'\n",
                 started.display(),
-                temp.path().display()
+                temp.path().display(),
+                go.display(),
+                loaded.display()
             ),
         )
         .unwrap();
@@ -719,9 +748,7 @@ mod tests {
             ),
         );
         let start = Instant::now();
-        warm_tmux_server(&crate::tmux::TmuxCommandDeadline::until(
-            start + Duration::from_secs(2),
-        ));
+        warm_tmux_server(Duration::from_secs(2));
         assert!(
             start.elapsed() >= Duration::from_secs(2),
             "tmux answered early"
@@ -734,13 +761,14 @@ mod tests {
         let birth = crate::process::process_birth_identity(pid)
             .unwrap()
             .expect("the server died with its client");
-        // It takes the server a moment to notice that its client is gone.
-        let watched = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < watched {
+        std::fs::write(&go, "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !loaded.exists() {
             assert!(
-                crate::process::process_birth_is_live(pid, &birth).unwrap(),
-                "the server died with its client"
+                crate::process::process_birth_is_live(pid, &birth).unwrap() || loaded.exists(),
+                "the server exited before the rest of its config"
             );
+            assert!(Instant::now() < deadline, "tmux was slow to go on");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
