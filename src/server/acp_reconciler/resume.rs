@@ -236,15 +236,13 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     let instances = state.instances.read().await;
                     instances.iter().find(|i| i.id == id).and_then(|i| {
                         let config_path = i.repo_config_path().to_path_buf();
-                        i.sandbox_info
-                            .clone()
-                            .map(|info| (info, config_path, i.workspace_info.clone()))
+                        i.sandbox_info.clone().map(|info| (info, config_path))
                     })
                 };
                 let attach = state.acp_supervisor.attach_inner(
                     id.clone(),
                     PathBuf::from(&target.project_path),
-                    record.additional_dirs.clone(),
+                    vec![],
                     in_flight_turn,
                     sandbox,
                     reservation,

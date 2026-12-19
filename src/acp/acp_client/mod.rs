@@ -81,7 +81,6 @@ use agent_client_protocol::v1::schema::{
     ImageContent, McpServer, TextContent,
 };
 use agent_client_protocol::ByteStreams;
-pub(crate) use session_sandbox::add_external_roots;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -685,35 +684,6 @@ impl AcpClient {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
         inject_agent_cli_env(&mut config)?;
-        let sandbox = match &config.sandbox_info {
-            // Resolving the workdir touches git2 and may shell out to docker.
-            Some(info) => {
-                let (info, cwd, config_path) =
-                    (info.clone(), config.cwd.clone(), config.config_path.clone());
-                let profile = config.source_profile.clone();
-                let workspace = config.workspace_info.clone();
-                let id = session_id.0.clone();
-                let resolved = tokio::task::spawn_blocking(move || {
-                    SessionSandbox::from_info(
-                        &info,
-                        cwd.as_path(),
-                        &config_path,
-                        profile,
-                        workspace.as_ref(),
-                        &id,
-                    )
-                })
-                .await
-                .map_err(|e| AcpError::Spawn(format!("sandbox resolve task panicked: {e}")))??;
-                Some(resolved)
-            }
-            None => None,
-        };
-        session_sandbox::add_external_roots(
-            &mut config.additional_dirs,
-            config.workspace_info.as_ref(),
-            sandbox.as_ref().map(|(_, map)| map),
-        );
         let state = Arc::<SessionState>::default();
         state.pin_fs_roots(&config.cwd, &config.additional_dirs);
         state.turns.set_generation(config.generation);
@@ -724,6 +694,21 @@ impl AcpClient {
                 .as_ref()
                 .and_then(|info| info.workspace_root_identity),
         )?;
+        let sandbox = match &config.sandbox_info {
+            // Resolving the workdir touches git2 and may shell out to docker.
+            Some(info) => {
+                let (info, cwd, config_path) =
+                    (info.clone(), config.cwd.clone(), config.config_path.clone());
+                let profile = config.source_profile.clone();
+                let resolved = tokio::task::spawn_blocking(move || {
+                    SessionSandbox::from_info(&info, cwd.as_path(), &config_path, profile)
+                })
+                .await
+                .map_err(|e| AcpError::Spawn(format!("sandbox resolve task panicked: {e}")))??;
+                Some(resolved)
+            }
+            None => None,
+        };
         let cancellation = config
             .launch_lease
             .as_ref()

@@ -83,15 +83,13 @@ The session's branch name is a suggestion: if the added repo lacks that branch, 
 
 AoE creates new branches only after the checkouts are ready. If a later step fails, AoE keeps any branch it has already published because another checkout may have started using it. Inspect the branch before opting to reuse it.
 
-On filesystems without exclusive rename, AoE assigns unique directory names to newly created workspaces and checkouts. An existing primary worktree stays at its original path and remains part of the session. Find it in the session details, the dashboard Files pane, or the terminal agent's `AOE_EXTERNAL_WORKTREES` environment variable (a JSON array of paths). If attachment fails before the session is updated, AoE reports any new paths it kept in place rather than risking a move or deletion of concurrent changes.
+On filesystems without exclusive rename, AoE places both checkouts inside a uniquely named private workspace. Moving an existing primary checkout preserves its files without duplicating them. The original checkout and workspace must be on the same filesystem. If exclusive rename is unavailable and the filesystem cannot provide an owner-only directory, AoE refuses before stopping the agent. This can affect some WSL2 and CIFS configurations.
 
-The portable layout requires a filesystem that can create owner-only directories. Mounts that report broader directory permissions, including some WSL2 and CIFS mounts, are refused. A terminal agent does not automatically add the external checkout to its project scope: use the path in the session details to add it in the agent, if supported.
+If the session record cannot be updated after a portable move, AoE keeps the checkout at its recovery path instead of risking an overwrite at its old path. An unconfirmed result does not mean the operation can be safely retried. Inspect the session and check the Daemon log for the recovery path. Do not remove the primary recovery checkout if it contains work you need.
 
-If a failed attachment leaves a registered checkout behind, inspect the reported path before retrying. To discard an unused checkout, unlock it if AoE locked it (`git -C <main-repo> worktree unlock <checkout>`), then remove it with `git -C <main-repo> worktree remove <checkout>`. Do not force removal if the checkout contains work you need. If the branch was already published, inspect it before opting to reuse it.
+To discard an unused checkout left by a failed attachment, inspect the reported path, unlock it if AoE locked it (`git -C <main-repo> worktree unlock <checkout>`), then remove it with `git -C <main-repo> worktree remove <checkout>` without force. If the branch was already published, inspect it before opting to reuse it.
 
-Do not purge a session with an external checkout using an older AoE version that does not support this layout. Upgrade before purging.
-
-Unless the session is already a workspace, its directory moves, so it is stopped for the move and restarted. A known conversation bound to the old directory blocks the move; other sessions may attempt to resume their stored ID, but continuity is not guaranteed. Attaching is refused mid-turn. Everything that can refuse the attach is checked before stopping; if conversion later fails, AoE attempts to restore the worker.
+Unless the session is already a workspace, its directory moves, so it is stopped for the move and restarted. A known conversation bound to the old directory blocks the move; other sessions may attempt to resume their stored ID, but continuity is not guaranteed. Attaching is refused mid-turn. AoE checks the planned placement before stopping the worker. If conversion later fails, AoE attempts to restore the worker only when the original checkout is still verified at its old path.
 
 Scratch sessions cannot accept attached repositories; they have no repository of their own.
 

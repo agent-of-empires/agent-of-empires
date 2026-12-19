@@ -452,10 +452,8 @@ impl Instance {
                 (on_launch_hooks.as_ref(), self.sandbox_info.as_ref())
             {
                 let hook_env = crate::session::config::repo_config::lifecycle_env_vars(self);
-                let result =
-                    self.verified_hook_container_workdir(*from_repo)
-                        .and_then(|workdir| {
-                            match progress {
+                let workdir = self.hook_container_workdir(*from_repo);
+                let result = match progress {
                     Some(progress) => {
                         crate::session::config::repo_config::execute_hooks_in_container_streamed(
                             hook_cmds,
@@ -471,8 +469,7 @@ impl Instance {
                         &workdir,
                         &hook_env,
                     ),
-                }
-                        });
+                };
                 if let Err(error) = result {
                     if error.chain().any(|cause| {
                         cause
@@ -544,55 +541,18 @@ impl Instance {
 
     pub(crate) fn hook_container_workdir(&self, from_repo: bool) -> String {
         let workdir = self.container_workdir();
-        let Some(workspace) = self.workspace_info.as_ref().filter(|_| from_repo) else {
-            return workdir;
-        };
-        let repo = self.repo_config_path();
-        if let Ok(relative) = repo.strip_prefix(&workspace.workspace_dir) {
-            return Path::new(&workdir)
+        let relative = self
+            .workspace_info
+            .as_ref()
+            .filter(|_| from_repo)
+            .and_then(|w| self.repo_config_path().strip_prefix(&w.workspace_dir).ok());
+        match relative {
+            Some(relative) => Path::new(&workdir)
                 .join(relative)
                 .to_string_lossy()
-                .into_owned();
+                .into_owned(),
+            None => workdir,
         }
-        let canonical = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
-        crate::session::config::container_config::compute_workspace_volume_paths(
-            Path::new(&self.project_path),
-            workspace,
-        )
-        .ok()
-        .and_then(|(volumes, _)| {
-            volumes
-                .into_iter()
-                .find(|volume| Path::new(&volume.host_path) == canonical)
-        })
-        .map_or(workdir, |volume| volume.container_path)
-    }
-
-    pub(crate) fn verified_hook_container_workdir(
-        &self,
-        from_repo: bool,
-    ) -> anyhow::Result<String> {
-        use anyhow::Context;
-        let workdir = self.hook_container_workdir(from_repo);
-        let repo = self.repo_config_path();
-        if from_repo
-            && self
-                .workspace_info
-                .as_ref()
-                .is_some_and(|workspace| workspace.external_checkouts().any(|path| path == repo))
-        {
-            let host = repo.canonicalize()?;
-            let container = crate::containers::DockerContainer::from_session_id(&self.id);
-            let inspected = container
-                .inspect()?
-                .context("sandbox disappeared before repository hook")?;
-            anyhow::ensure!(
-                inspected.permits_checkout_mount(&host, Path::new(&workdir), true),
-                "repository hook has no verified writable sandbox bind for {}",
-                repo.display()
-            );
-        }
-        Ok(workdir)
     }
 
     /// Trusted repository hooks can replace the selected global/profile hooks; the flag

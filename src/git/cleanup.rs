@@ -419,8 +419,6 @@ pub enum SandboxCleanup {
     Blocked(String),
 }
 
-const EXTERNAL_PRECLEAN: &str = "cd \"$1\" && exec find . -mindepth 1 ! -path './.git' -delete";
-
 pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
     let container = DockerContainer::from_session_id(&instance.id);
     match container.exists() {
@@ -465,78 +463,17 @@ pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
             ));
         }
     }
-    let external = match external_preclean_paths(instance, &container) {
-        Ok(paths) => paths,
-        Err(error) => return SandboxCleanup::Blocked(format!("Worktree preclean: {error:#}")),
-    };
-    for target in std::iter::once(".").chain(external.iter().map(String::as_str)) {
-        let command = if target == "." {
-            vec!["find", ".", "-mindepth", "1", "-delete"]
-        } else {
-            vec!["sh", "-c", EXTERNAL_PRECLEAN, "aoe-preclean", target]
-        };
-        match container.exec(&command) {
-            Ok(output) if output.status.success() => {}
-            Ok(output) => return SandboxCleanup::Blocked(format!(
-                "Worktree preclean in container {} at {target} exited with {}. AoE did not remove the container or restart the sandbox.",
-                container.name, output.status,
-            )),
-            Err(error) => return SandboxCleanup::Blocked(format!(
-                "Worktree preclean in container {} at {target} failed: {error}. AoE did not remove the container or restart the sandbox.",
-                container.name,
-            )),
-        }
+    match container.exec(&["find", ".", "-mindepth", "1", "-delete"]) {
+        Ok(output) if output.status.success() => SandboxCleanup::Cleaned,
+        Ok(output) => SandboxCleanup::Blocked(format!(
+            "Worktree preclean in {:?} container {} at {} exited with {}. AoE did not remove the container or restart the sandbox.",
+            container.runtime().kind, container.name, instance.project_path, output.status,
+        )),
+        Err(error) => SandboxCleanup::Blocked(format!(
+            "Worktree preclean in {:?} container {} at {} failed: {error}. AoE did not remove the container or restart the sandbox.",
+            container.runtime().kind, container.name, instance.project_path,
+        )),
     }
-    SandboxCleanup::Cleaned
-}
-
-fn external_preclean_paths(
-    instance: &Instance,
-    container: &DockerContainer,
-) -> anyhow::Result<Vec<String>> {
-    use anyhow::Context;
-    let Some(workspace) = instance.workspace_info.as_ref() else {
-        return Ok(Vec::new());
-    };
-    let mut external = workspace.external_checkouts().peekable();
-    if external.peek().is_none() {
-        return Ok(Vec::new());
-    }
-    let inspected = container
-        .inspect()?
-        .context("container disappeared before checkout cleanup")?;
-    let (mounts, _) = crate::session::config::container_config::compute_workspace_volume_paths(
-        Path::new(&instance.project_path),
-        workspace,
-    )?;
-    let mut targets = Vec::new();
-    for path in external {
-        if !path.try_exists()? {
-            continue;
-        }
-        let repo = workspace
-            .repos
-            .iter()
-            .find(|repo| Path::new(&repo.worktree_path) == path && repo.managed_by_aoe)
-            .with_context(|| format!("checkout is not managed by AoE: {}", path.display()))?;
-        GitWorktree::new(PathBuf::from(&repo.main_repo_path))?
-            .check_attachment_worktree(path)
-            .with_context(|| format!("could not prove Git ownership of {}", path.display()))?;
-        let host = path.canonicalize()?;
-        let target = mounts
-            .iter()
-            .find(|mount| Path::new(&mount.host_path) == host)
-            .map(|mount| &mount.container_path)
-            .filter(|target| inspected.permits_checkout_mount(&host, Path::new(target), true))
-            .with_context(|| {
-                format!(
-                    "could not prove the writable sandbox bind for {}",
-                    path.display()
-                )
-            })?;
-        targets.push(target.clone());
-    }
-    Ok(targets)
 }
 
 /// Remove a managed checkout without exceeding the caller's sandbox permissions.
@@ -759,26 +696,6 @@ fn try_sandbox_dir_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn external_preclean_keeps_the_checkout_pointer_for_retry() {
-        let root = tempfile::tempdir().unwrap();
-        let checkout = root.path().join("repo[with spaces]");
-        std::fs::create_dir_all(checkout.join("nested")).unwrap();
-        std::fs::write(checkout.join(".git"), "ownership proof").unwrap();
-        std::fs::write(checkout.join("nested/file"), "content").unwrap();
-        let status = std::process::Command::new("sh")
-            .args(["-c", EXTERNAL_PRECLEAN, "aoe-preclean"])
-            .arg(&checkout)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert_eq!(
-            std::fs::read_to_string(checkout.join(".git")).unwrap(),
-            "ownership proof"
-        );
-        assert!(!checkout.join("nested").exists());
-    }
 
     #[test]
     fn test_remove_worktree_dir_refuses_same_as_main_repo() {

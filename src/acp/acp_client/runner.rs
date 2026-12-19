@@ -399,8 +399,15 @@ pub(super) async fn spawn_runner_detached(
         .arg(&config.agent_key)
         .arg("--cwd")
         .arg(&config.cwd);
-    for directory in &config.additional_dirs {
-        cmd.arg("--additional-dirs").arg(directory);
+    if !config.additional_dirs.is_empty() {
+        cmd.arg("--additional-dirs").arg(
+            config
+                .additional_dirs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
     }
     let provider_keys: Vec<&str> = config
         .provider_env

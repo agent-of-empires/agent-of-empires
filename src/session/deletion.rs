@@ -1256,19 +1256,21 @@ pub fn execute_deletion(request: DeletionRequest) -> DeletionResult {
 /// setting `workspace_dir` to a session's own checkout, but it does not claim
 /// to prove ownership by itself.
 ///
-/// At least one checkout must be under the workspace root. The root must not
-/// be a checkout or inside one, including when a portable attachment leaves
-/// its primary checkout alongside the workspace.
+/// There must be at least one repo, and every repo's worktree must be a strict
+/// descendant of `workspace_dir`. A `workspace_dir` that is one of the
+/// worktrees, or that holds none of them, was not laid out by the workspace
+/// builder. The final `remove_dir` succeeds only after the managed worktrees
+/// have been removed and the directory is empty, so a corrupt ancestor path
+/// cannot recursively remove unrelated user data.
 fn workspace_dir_is_aoe_owned(ws_info: &crate::session::WorkspaceInfo) -> bool {
     let ws_path = Path::new(&ws_info.workspace_dir);
-    let worktrees = || {
-        ws_info
-            .repos
-            .iter()
-            .map(|repo| Path::new(&repo.worktree_path))
-    };
-    worktrees().any(|worktree| worktree.starts_with(ws_path))
-        && worktrees().all(|worktree| !ws_path.starts_with(worktree))
+    if ws_info.repos.is_empty() {
+        return false;
+    }
+    ws_info.repos.iter().all(|repo| {
+        let worktree = Path::new(&repo.worktree_path);
+        worktree != ws_path && worktree.starts_with(ws_path)
+    })
 }
 
 /// Whether `branch` is one of the branches git states is `main_repo`'s default,
@@ -2660,20 +2662,14 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
     // (see issue); CLI passes detach=false so interactive prompts work.
     let errors = if is_sandboxed {
         if let Some(ref sandbox) = instance.sandbox_info {
-            match instance.verified_hook_container_workdir(from_repo) {
-                Ok(workdir) => repo_config::execute_hooks_in_container_best_effort(
-                    &resolved_on_destroy,
-                    &sandbox.container_name,
-                    &workdir,
-                    detach,
-                    &hook_env,
-                ),
-                Err(error) => {
-                    tracing::warn!(target: "session.delete", session = %instance.id, %error,
-                        "skipping repository on_destroy hook without a verified bind");
-                    Vec::new()
-                }
-            }
+            let workdir = instance.hook_container_workdir(from_repo);
+            repo_config::execute_hooks_in_container_best_effort(
+                &resolved_on_destroy,
+                &sandbox.container_name,
+                &workdir,
+                detach,
+                &hook_env,
+            )
         } else {
             vec![]
         }
@@ -5542,56 +5538,6 @@ mod tests {
                 "expected a 'kept' message: {:?}",
                 result.messages
             );
-        }
-
-        #[test]
-        fn e2e_workspace_purge_removes_its_external_checkout() {
-            let _guard = crate::session::test_support::isolate_app_dir();
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let tmp = tempfile::TempDir::new().unwrap();
-            let main = tmp.path().join("repo");
-            let workspace = tmp.path().join("workspace");
-            let external = tmp.path().join("original");
-            let internal = workspace.join("added");
-            init_repo(&main);
-            for (branch, checkout) in [("primary", &external), ("added", &internal)] {
-                git_in(
-                    &main,
-                    &[
-                        "worktree",
-                        "add",
-                        "-b",
-                        branch,
-                        checkout.to_str().unwrap(),
-                        "HEAD",
-                    ],
-                );
-            }
-            let mut instance = Instance::new("Portable", workspace.to_str().unwrap());
-            let mut info = workspace_info(
-                workspace.to_str().unwrap(),
-                &[external.to_str().unwrap(), internal.to_str().unwrap()],
-            );
-            for (repo, branch) in info.repos.iter_mut().zip(["primary", "added"]) {
-                repo.main_repo_path = main.to_string_lossy().into_owned();
-                repo.branch = branch.into();
-            }
-            instance.workspace_info = Some(info);
-            let request = DeletionRequest {
-                session_id: instance.id.clone(),
-                instance,
-                delete_worktree: true,
-                delete_branch: false,
-                delete_sandbox: false,
-                force_delete: false,
-                detach_hooks: true,
-                keep_scratch: false,
-            };
-            let result = perform_deletion(&request);
-            assert!(result.success, "{:?}", result.errors);
-            assert!(!workspace.exists() && !external.exists());
-            assert!(main.join(".git").exists());
         }
 
         // Checkout ownership does not imply branch ownership.

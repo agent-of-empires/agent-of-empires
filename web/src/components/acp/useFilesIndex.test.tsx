@@ -18,23 +18,6 @@ describe("useFilesIndex hook", () => {
     vi.unstubAllGlobals();
   });
 
-  it("uses the container file path for mentions without changing the Files pane path", async () => {
-    fetchSpy.mockImplementation(async (url: string) => ({
-      ok: true,
-      json: async () => ({
-        files: [url.endsWith("?agent_paths=true") ? "/workspace/external/a.txt" : "/home/user/repo/a.txt"],
-      }),
-    }));
-    const { result } = renderHook(() => ({
-      browse: useFilesIndex("session"),
-      mentions: useFilesIndex("session", true),
-    }));
-    await waitFor(() => {
-      expect(result.current.browse.files).toEqual(["/home/user/repo/a.txt"]);
-      expect(result.current.mentions.files).toEqual(["/workspace/external/a.txt"]);
-    });
-  });
-
   it.each(["success", "failure"] as const)("ignores a superseded session's late %s", async (outcome) => {
     let resolveFetch!: (value: Response) => void;
     let rejectFetch!: (reason: Error) => void;

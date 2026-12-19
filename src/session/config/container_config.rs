@@ -2091,20 +2091,21 @@ pub(crate) fn compute_workspace_volume_paths(
         .canonicalize()
         .unwrap_or_else(|_| workspace_path.to_path_buf());
 
-    let mut repo_paths: Vec<PathBuf> = Vec::new();
+    // Collect all unique main repo paths
+    let mut main_repo_paths: Vec<PathBuf> = Vec::new();
     for repo in &ws_info.repos {
-        for path in [&repo.main_repo_path, &repo.worktree_path] {
-            let path = Path::new(path);
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-            if !canonical.starts_with(&workspace_canonical) && !repo_paths.contains(&canonical) {
-                repo_paths.push(canonical);
-            }
+        let main_path = PathBuf::from(&repo.main_repo_path);
+        let canonical = main_path
+            .canonicalize()
+            .unwrap_or_else(|_| main_path.clone());
+        if !main_repo_paths.iter().any(|p| p == &canonical) {
+            main_repo_paths.push(canonical);
         }
     }
 
-    // Preserve relative Git pointers, including for a checkout kept outside the workspace.
+    // Find common ancestor of workspace dir and all main repos
     let mut common = workspace_canonical.clone();
-    for repo_path in &repo_paths {
+    for repo_path in &main_repo_paths {
         common = common_ancestor(&common, repo_path);
     }
 
@@ -2120,9 +2121,15 @@ pub(crate) fn compute_workspace_volume_paths(
         read_only: false,
     }];
 
-    for repo_path in &repo_paths {
+    // Mount each main repo (needed for .git/worktrees/ references)
+    for repo_path in &main_repo_paths {
         let repo_rel = repo_path.strip_prefix(&common).unwrap_or(repo_path);
         let repo_container = format!("/workspace/{}", repo_rel.display());
+
+        // Skip if already covered by the workspace mount
+        if repo_path.starts_with(&workspace_canonical) {
+            continue;
+        }
 
         volumes.push(VolumeMount {
             host_path: repo_path.to_string_lossy().to_string(),
@@ -5376,7 +5383,7 @@ mod tests {
 
     #[test]
     fn workspace_workdir_uses_the_multi_repo_mount_layout() {
-        let mut workspace = crate::session::WorkspaceInfo {
+        let workspace = crate::session::WorkspaceInfo {
             branch: "main".into(),
             workspace_dir: "/home/u/ws".into(),
             repos: vec![crate::session::WorkspaceRepo {
@@ -5402,25 +5409,6 @@ mod tests {
         assert_eq!(
             container_workdir_for("/home/u/ws", Some("/pinned/workdir"), Some(&workspace)),
             "/pinned/workdir"
-        );
-
-        workspace.repos[0].worktree_path = "/home/u/original/repo".into();
-        let (volumes, workdir) =
-            compute_workspace_volume_paths(Path::new("/home/u/ws"), &workspace).unwrap();
-        assert_eq!(workdir, "/workspace/home/u/ws");
-        assert!(volumes
-            .iter()
-            .any(|volume| volume.host_path == "/home/u/original/repo"
-                && volume.container_path == "/workspace/home/u/original/repo"));
-        let mut session = crate::session::Instance::new("Portable", "/home/u/ws");
-        session.workspace_info = Some(workspace);
-        assert_eq!(
-            session.hook_container_workdir(true),
-            "/workspace/home/u/original/repo"
-        );
-        assert_eq!(
-            session.hook_container_workdir(false),
-            "/workspace/home/u/ws"
         );
     }
 

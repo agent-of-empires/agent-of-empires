@@ -24,10 +24,7 @@ export function fuzzyFilter<T extends { label: string; description?: string }>(
 }
 
 /** The session's workspace file list, fetched once per session. */
-export function useFilesIndex(
-  sessionId: string,
-  agentPaths = false,
-): {
+export function useFilesIndex(sessionId: string): {
   files: string[];
   loading: boolean;
   /** The last fetch failed, as opposed to an empty list. */
@@ -46,7 +43,7 @@ export function useFilesIndex(
   }
   useEffect(() => {
     let cancelled = false;
-    fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/files${agentPaths ? "?agent_paths=true" : ""}`)
+    fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/files`)
       .then((r) => {
         if (!r.ok) throw new Error(`files list failed: ${r.status}`);
         return r.json();
@@ -67,6 +64,6 @@ export function useFilesIndex(
     return () => {
       cancelled = true;
     };
-  }, [sessionId, agentPaths, attempt]);
+  }, [sessionId, attempt]);
   return useMemo(() => ({ files, loading, error, reload }), [files, loading, error, reload]);
 }

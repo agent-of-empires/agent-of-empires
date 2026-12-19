@@ -1133,7 +1133,7 @@ pub(crate) fn run_create_hooks(
             .map_err(|error| {
                 crate::server::session_service::CreationCancelled::or_error(cancel, error)
             })?;
-        let workdir = instance.verified_hook_container_workdir(plan.on_create_from_repo)?;
+        let workdir = instance.hook_container_workdir(plan.on_create_from_repo);
         if let Some(sandbox) = instance.sandbox_info.as_ref() {
             repo_config::execute_hooks_in_container_streamed(
                 plan.on_create(),

@@ -1,7 +1,6 @@
 //! Read endpoints: transcript replay, context primer, workspace files, worker
 //! log, and importable native sessions.
 
-use axum::extract::Query;
 use serde::{Deserialize, Serialize};
 
 use crate::acp::event_store::ReplaySnapshot;
@@ -29,17 +28,10 @@ fn blocking_failed(context: &str, e: impl std::fmt::Display) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{context}: {e}")).into_response()
 }
 
-#[derive(Deserialize)]
-pub struct FilesQuery {
-    #[serde(default)]
-    agent_paths: bool,
-}
-
-/// File paths for the Files pane or the agent's @-mention picker.
+/// Workspace files for the @-mention picker.
 pub async fn acp_files(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Query(query): Query<FilesQuery>,
 ) -> impl IntoResponse {
     if let Some(resp) = cityhall_block(&state) {
         return resp;
@@ -47,94 +39,12 @@ pub async fn acp_files(
     let Some(inst) = find_instance(&state, &id).await else {
         return session_not_found();
     };
-    match tokio::task::spawn_blocking(move || {
-        let mounts = (query.agent_paths && inst.is_sandboxed()).then(|| mention_mounts(&inst));
-        list_session_files(&inst, MAX_LISTED_FILES, mounts.as_deref())
-    })
-    .await
-    {
+    let root = PathBuf::from(&inst.project_path);
+    match tokio::task::spawn_blocking(move || list_files(&root, MAX_LISTED_FILES)).await {
         Ok(Ok((files, truncated))) => Json(FilesResponse { files, truncated }).into_response(),
         Ok(Err(e)) => blocking_failed("file listing failed", e),
         Err(e) => blocking_failed("blocking task failed", e),
     }
-}
-
-fn list_session_files(
-    inst: &crate::session::Instance,
-    cap: usize,
-    mounts: Option<&[crate::containers::container_interface::VolumeMount]>,
-) -> std::io::Result<(Vec<String>, bool)> {
-    let mut files = Vec::new();
-    let mut truncated = false;
-    if let Some(workspace) = &inst.workspace_info {
-        for root in workspace.external_checkouts() {
-            if files.len() == cap {
-                truncated = true;
-                break;
-            }
-            let output_root = if let Some(mounts) = mounts {
-                let Ok(host) = root.canonicalize() else {
-                    continue;
-                };
-                let Some(mount) = mounts
-                    .iter()
-                    .find(|mount| std::path::Path::new(&mount.host_path) == host)
-                else {
-                    continue;
-                };
-                std::path::Path::new(&mount.container_path)
-            } else {
-                root
-            };
-            let (external, root_truncated) = list_files(root, cap - files.len())?;
-            files.extend(
-                external
-                    .into_iter()
-                    .map(|file| output_root.join(file).to_string_lossy().into_owned()),
-            );
-            truncated |= root_truncated;
-        }
-    }
-    if files.len() == cap {
-        return Ok((files, true));
-    }
-    let (workspace, workspace_truncated) =
-        list_files(std::path::Path::new(&inst.project_path), cap - files.len())?;
-    files.extend(workspace);
-    Ok((files, truncated || workspace_truncated))
-}
-
-fn mention_mounts(
-    inst: &crate::session::Instance,
-) -> Vec<crate::containers::container_interface::VolumeMount> {
-    use std::path::Path;
-    let Some(workspace) = inst
-        .workspace_info
-        .as_ref()
-        .filter(|workspace| workspace.external_checkouts().next().is_some())
-    else {
-        return Vec::new();
-    };
-    let container = crate::containers::DockerContainer::from_session_id(&inst.id);
-    let Ok(Some(inspected)) = container.inspect() else {
-        return Vec::new();
-    };
-    let Ok((mut mounts, _)) =
-        crate::session::config::container_config::compute_workspace_volume_paths(
-            Path::new(&inst.project_path),
-            workspace,
-        )
-    else {
-        return Vec::new();
-    };
-    mounts.retain(|mount| {
-        inspected.permits_checkout_mount(
-            Path::new(&mount.host_path),
-            Path::new(&mount.container_path),
-            false,
-        )
-    });
-    mounts
 }
 
 /// Relative file paths under `root`, skipping dotfiles and build/VCS dirs.
@@ -863,63 +773,6 @@ mod tests {
                 assert_eq!(lines.first().map(String::as_str), Some(first));
             }
         }
-    }
-
-    #[test]
-    fn file_index_exposes_external_checkout_without_listing_its_parent() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("workspace");
-        let primary = temp.path().join("original");
-        for (root, file) in [(&workspace, "added.txt"), (&primary, "primary.txt")] {
-            std::fs::create_dir(root).unwrap();
-            std::fs::write(root.join(file), "content").unwrap();
-        }
-        std::fs::write(temp.path().join("unrelated.txt"), "keep").unwrap();
-        let mut instance = crate::session::Instance::new("Portable", workspace.to_str().unwrap());
-        instance.workspace_info = Some(crate::session::WorkspaceInfo {
-            branch: "feature".into(),
-            workspace_dir: workspace.to_string_lossy().into_owned(),
-            repos: vec![crate::session::WorkspaceRepo {
-                name: "primary".into(),
-                source_path: String::new(),
-                branch: "feature".into(),
-                worktree_path: primary.to_string_lossy().into_owned(),
-                main_repo_path: String::new(),
-                managed_by_aoe: true,
-                branch_preexisting: false,
-                base_branch: None,
-                base_branch_override: None,
-                diff_base_generation: 0,
-            }],
-            created_at: crate::time::Timestamp::now(),
-            cleanup_on_delete: true,
-        });
-        let (files, truncated) = list_session_files(&instance, 5, None).unwrap();
-        assert!(!truncated);
-        assert_eq!(
-            files,
-            [
-                primary.join("primary.txt").to_string_lossy(),
-                "added.txt".into()
-            ]
-        );
-        let mounts = [crate::containers::container_interface::VolumeMount {
-            host_path: primary
-                .canonicalize()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-            container_path: "/workspace/original".into(),
-            read_only: true,
-        }];
-        assert_eq!(
-            list_session_files(&instance, 5, Some(&mounts)).unwrap().0,
-            ["/workspace/original/primary.txt", "added.txt"]
-        );
-        assert_eq!(
-            list_session_files(&instance, 5, Some(&[])).unwrap().0,
-            ["added.txt"]
-        );
     }
 
     #[test]

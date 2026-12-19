@@ -111,6 +111,7 @@ pub(crate) async fn attach_project(
                 &repo,
                 on_existing,
             )?;
+            plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
             let original_identity = if restarts {
