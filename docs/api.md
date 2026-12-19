@@ -905,6 +905,8 @@ CLI agent selection also resolves approved plugin agents on the Daemon host.
 Nonblank configured custom commands take precedence over plugin commands; blank
 custom commands allow built-in or plugin fallback. Plugin `--tool` selections
 reject command overrides, matching configured custom-agent selections.
+A configured default that names no agent this Daemon can launch is refused
+with `400 default_agent_unresolved`; its message names the setting and the fix.
 A terminal creation with `cli` runs creation hooks and finishes **Stopped**, without
 launching the agent. Launch is a separate epoch-checked request. The CLI client
 allows up to 30 minutes for creation and launch, including host hooks. Requests without

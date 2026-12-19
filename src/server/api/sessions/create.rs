@@ -1764,6 +1764,12 @@ pub(crate) async fn create_session_with(
                 error.to_string(),
             );
         }
+        Err(error) if error.is::<super::cli_create::DefaultAgentUnresolved>() => {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::DefaultAgentUnresolved,
+                error.to_string(),
+            );
+        }
         Err(error) => {
             let code = error
                 .downcast_ref::<super::cli_create::CliParentRefused>()

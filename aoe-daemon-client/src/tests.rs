@@ -162,6 +162,8 @@ fn creation_failure_discloses_only_the_public_contract_remotely() {
     }
     let unavailable = r#"{"error":"agent_unavailable","message":"Agent 'x' needs its plugin. Install it with: aoe plugin install gh:o/x"}"#;
     assert!(public_creation_failure(unavailable, false).contains("aoe plugin install gh:o/x"));
+    let default = r#"{"error":"default_agent_unresolved","message":"Unknown tool: x\nsession.default_tool names it: change it, or pass -t <tool>."}"#;
+    assert!(public_creation_failure(default, false).contains("pass -t <tool>"));
 }
 
 #[cfg(unix)]

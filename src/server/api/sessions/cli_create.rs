@@ -22,6 +22,11 @@ pub(crate) fn resolve_cli_session<'a>(
 #[error("{0}")]
 pub(crate) struct AgentUnavailable(String);
 
+/// A configured default naming no agent this Daemon can launch, refused with its fix.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct DefaultAgentUnresolved(String);
+
 /// A `--parent` HTTP's create would refuse, with HTTP's code for it.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CliParentRefused {
@@ -470,17 +475,22 @@ fn resolve_host_creation(
         } else {
             String::new()
         };
-        if config.session.custom_agents.contains_key(name) {
-            anyhow::anyhow!("custom agent '{name}' has an empty command{fix}")
+        let message = if config.session.custom_agents.contains_key(name) {
+            format!("custom agent '{name}' has an empty command{fix}")
         } else if let Some(message) = super::create::missing_plugin_message(&plugin_registry, name)
         {
-            anyhow::Error::new(AgentUnavailable(format!("{message}{fix}")))
+            return anyhow::Error::new(AgentUnavailable(format!("{message}{fix}")));
         } else if let Some(message) =
             crate::plugin::agent_integration::inactive_provider_message(&plugin_registry, name)
         {
-            anyhow::Error::msg(format!("{message}{fix}"))
+            format!("{message}{fix}")
         } else {
-            anyhow::Error::msg(unknown_tool(&format!("Unknown tool: {name}{fix}")))
+            unknown_tool(&format!("Unknown tool: {name}{fix}"))
+        };
+        if from_default {
+            anyhow::Error::new(DefaultAgentUnresolved(message))
+        } else {
+            anyhow::Error::msg(message)
         }
     };
     let plugin_owned = |name: &str| {
