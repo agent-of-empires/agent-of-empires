@@ -120,6 +120,7 @@ export async function installSidebarMocks(page: Page, opts: SidebarMockOptions):
       headers: runtime(),
       json: {
         sessions: filled.map(toResponse),
+        trashed_count: filled.filter((s) => s.fields?.trashed_at).length,
         workspace_ordering: ordering,
         repository_order: repositoryOrder,
         sidebar_view: handle.view,
@@ -127,14 +128,22 @@ export async function installSidebarMocks(page: Page, opts: SidebarMockOptions):
       },
     });
   });
-  // Hide clears the pin and pin clears the Session's own hide, as on the Daemon.
-  await page.route(/\/api\/sessions\/[^/]+\/(hidden|pin)$/, (r) => {
+  // Each action clears the others' marks; Trash and Restore are POSTs whose body doesn't say on or off.
+  await page.route(/\/api\/sessions\/[^/]+\/(hidden|pin|archive|snooze|trash|restore)$/, (r) => {
     const [, id, mark] = /sessions\/([^/]+)\/(\w+)$/.exec(new URL(r.request().url()).pathname)!;
     const s = filled.find((f) => f.id === id)!;
-    const on = Object.values(r.request().postDataJSON() as Record<string, boolean>)[0]!;
-    const now = new Date().toISOString();
-    const hidden = { hidden: mark === "hidden" && on, hidden_at: mark === "hidden" && on ? now : null };
-    s.fields = { ...s.fields, ...hidden, pinned_at: mark === "pin" && on ? now : null };
+    const [value] = Object.values((r.request().postDataJSON() ?? {}) as Record<string, unknown>);
+    const at = (name: string, iso = new Date().toISOString()) =>
+      mark === name && (mark === "trash" || value) ? iso : null;
+    s.fields = {
+      ...s.fields,
+      hidden: at("hidden") !== null,
+      hidden_at: at("hidden"),
+      pinned_at: at("pin"),
+      archived_at: at("archive"),
+      snoozed_until: at("snooze", "2999-01-01T00:00:00Z"),
+      trashed_at: at("trash"),
+    };
     return r.fulfill({ headers: runtime(true), json: toResponse(s) });
   });
   await page.route("**/api/workspace-ordering", (r: Route) => {

@@ -273,6 +273,20 @@ describe("the Hidden section", () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-hidden-toggle")));
   });
 
+  it("moves focus to the Snoozed & archived toggle when Archive all takes the only Group", async () => {
+    vi.stubGlobal("confirm", () => true);
+    const live = [ws("last", { group_path: "work" })];
+    const { rerender } = render(sidebar(live, sidebarProps(live)));
+    const header = within(screen.getByTestId("sidebar-group-header")).getByRole("button", { expanded: true });
+    header.focus();
+    fireEvent.keyDown(header, { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-archive-all"));
+
+    const sunk = [ws("last", { group_path: "work", archived_at: PAST })];
+    rerender(sidebar(sunk, sidebarProps(sunk)));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-sunk-toggle")));
+  });
+
   it("leaves focus alone when a row is hidden with the mouse", async () => {
     const live = [ws("a", {}), ws("b", {})];
     const { rerender } = render(sidebar(live, sidebarProps(live)));

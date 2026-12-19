@@ -13,6 +13,7 @@ import { CornerCount } from "../CornerCount";
 import { EmptyTrashConfirm } from "../EmptyTrashConfirm";
 import { useContextMenu } from "../useContextMenu";
 import { useOutsideDismiss } from "../useOutsideDismiss";
+import { nearest, refocusWhenRemoved } from "./keyboardNav";
 import type { RowActivate } from "./types";
 
 const ACTION =
@@ -83,6 +84,15 @@ export function TrashMenu({
   const restoreWorkspace = (ws: Workspace) => {
     const ids = sessionIds(ws);
     if (ids.length > 0) onRestore(ids);
+  };
+  /** Restore takes its row away: focus goes to the next row's Restore, else Trash, else the list. */
+  const restoreFrom = (ws: Workspace, button: HTMLElement) => {
+    restoreWorkspace(ws);
+    const sidebar = ref.current?.closest<HTMLElement>('[role="navigation"]');
+    const toggle = ref.current?.querySelector<HTMLElement>("button");
+    if (!sidebar || !toggle) return;
+    const restores = panelRef.current?.querySelectorAll<HTMLElement>('[data-testid="sidebar-trash-restore"]') ?? [];
+    refocusWhenRemoved(button, sidebar, [...nearest([...restores], button), toggle]);
   };
   const deleteWorkspace = (ws: Workspace) => {
     setOpen(false);
@@ -193,7 +203,7 @@ export function TrashMenu({
                       runtimeEpoch={runtimeEpoch}
                       onRetryTrash={onRetryTrash}
                       onOpen={() => openWorkspace(ws)}
-                      onRestore={() => restoreWorkspace(ws)}
+                      onRestore={(button) => restoreFrom(ws, button)}
                       onDelete={() => deleteWorkspace(ws)}
                       onContextMenu={(x, y) => openMenu({ x, y, ws, epoch: runtimeEpoch })}
                     />
@@ -296,7 +306,7 @@ function TrashRow({
   runtimeEpoch: string | null;
   onRetryTrash: (target: TrashRecoveryTarget) => Promise<void>;
   onOpen: () => void;
-  onRestore: () => void;
+  onRestore: (button: HTMLElement) => void;
   onDelete: () => void;
   onContextMenu: (x: number, y: number) => void;
 }) {
@@ -342,7 +352,7 @@ function TrashRow({
           <>
             <button
               type="button"
-              onClick={onRestore}
+              onClick={(e) => onRestore(e.currentTarget)}
               data-testid="sidebar-trash-restore"
               title="Restore"
               aria-label="Restore"

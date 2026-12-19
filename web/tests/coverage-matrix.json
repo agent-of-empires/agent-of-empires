@@ -5850,9 +5850,11 @@
         "web/src/components/sidebar/SessionRow.tsx",
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/SessionActions.tsx",
+        "web/src/components/sidebar/TrashMenu.tsx",
         "web/src/components/sidebar/keyboardNav.ts"
       ],
-      "notes": "Arrow keys over headers and rows under both groupings, with one tab stop per header, Left and Right to collapse and expand, and Enter to open a Session."
+      "notes": "Arrow keys over headers and rows under both groupings, with one tab stop per header, Left and Right to collapse and expand, and Enter to open a Session. Archive, Snooze, Trash and their way back keep focus in the sidebar."
     },
     {
       "id": "story.sidebar-plan-progress",

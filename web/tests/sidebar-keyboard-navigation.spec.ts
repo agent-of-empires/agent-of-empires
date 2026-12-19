@@ -1,5 +1,5 @@
 import { test, expect } from "./helpers/mockedTest";
-import type { Locator } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { installSidebarMocks, threeSessionsInOneRepo, type MockSessionInput } from "./helpers/sidebarMocks";
 
 test("arrow keys move focus through the session list and Enter opens the focused session", async ({ page }) => {
@@ -130,6 +130,15 @@ for (const [groupBy, compact] of [
   });
 }
 
+/** Tabs to `control` inside an open menu, dialog or panel and presses Enter. */
+async function tabTo(page: Page, control: Locator) {
+  await expect(async () => {
+    await page.keyboard.press("Tab");
+    await expect(control).toBeFocused({ timeout: 50 });
+  }).toPass({ intervals: [0], timeout: 10_000 });
+  await page.keyboard.press("Enter");
+}
+
 test("hiding, unhiding and pinning a Session from the keyboard keeps focus in the sidebar", async ({ page }) => {
   const [only] = threeSessionsInOneRepo();
   await installSidebarMocks(page, { sessions: [only!], view: { group_by: "group", sort: "custom" } });
@@ -140,20 +149,12 @@ test("hiding, unhiding and pinning a Session from the keyboard keeps focus in th
   const section = page.getByTestId("sidebar-hidden-section");
   const hiddenToggle = page.getByTestId("sidebar-hidden-toggle");
   const menu = page.getByTestId("sidebar-context-menu");
-  const pressItem = async (item: string) => {
-    const choice = page.getByTestId(`sidebar-context-menu-${item}`);
-    await expect(async () => {
-      await page.keyboard.press("Tab");
-      await expect(choice).toBeFocused({ timeout: 50 });
-    }).toPass({ intervals: [0], timeout: 10_000 });
-    await page.keyboard.press("Enter");
-  };
   // The menu opens on Pin; Hide and Unhide are under More.
   const pick = async (item: "hide" | "pin") => {
     await page.keyboard.press("Shift+F10");
     await expect(page.getByTestId("sidebar-context-menu-pin")).toBeFocused();
     if (item === "pin") await page.keyboard.press("Enter");
-    else for (const step of ["more", "hide"]) await pressItem(step);
+    else for (const step of ["more", "hide"]) await tabTo(page, page.getByTestId(`sidebar-context-menu-${step}`));
     await expect(menu).toHaveCount(0);
   };
   const intoHidden = async () => {
@@ -183,4 +184,66 @@ test("hiding, unhiding and pinning a Session from the keyboard keeps focus in th
   await pick("pin");
   await expect(section).toHaveCount(0);
   await expect(row).toBeFocused();
+});
+
+test("archiving, snoozing, trashing and restoring a Session from the keyboard keeps focus", async ({ page }) => {
+  const [only, trashed] = threeSessionsInOneRepo();
+  only!.fields = { cleanup_defaults: { delete_to_trash: true } };
+  trashed!.fields = { trashed_at: "2026-01-01T00:00:00Z" };
+  await installSidebarMocks(page, { sessions: [only!, trashed!], view: { group_by: "group", sort: "custom" } });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/");
+
+  const row = page.getByTestId("sidebar-session-row");
+  const sunkToggle = page.getByTestId("sidebar-sunk-toggle");
+  const sunkRow = page.getByTestId("sidebar-sunk-section").getByTestId("sidebar-session-row");
+  const trashToggle = page.getByTestId("sidebar-trash-toggle");
+  const pick = async (item: string) => {
+    await page.keyboard.press("Shift+F10");
+    await expect(page.getByTestId("sidebar-context-menu").locator(":focus")).toHaveCount(1);
+    const choice = page.getByTestId(`sidebar-context-menu-${item}`);
+    if (await choice.evaluate((el) => el === document.activeElement)) await page.keyboard.press("Enter");
+    else await tabTo(page, choice);
+  };
+
+  // Each way out empties the list, so focus follows the row to its section, and back with it.
+  await row.focus();
+  await pick("archive");
+  await expect(sunkToggle).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(sunkToggle).toHaveAttribute("aria-expanded", "true");
+  await page.keyboard.press("ArrowRight");
+  await expect(sunkRow).toBeFocused();
+  await pick("archive");
+  await expect(sunkToggle).toHaveCount(0);
+  await expect(row).toBeFocused();
+
+  await pick("snooze");
+  await tabTo(page, page.getByTestId("snooze-modal-cancel"));
+  await expect(row).toBeFocused();
+  await pick("snooze");
+  await tabTo(page, page.getByTestId("snooze-modal-preset-60"));
+  await expect(sunkToggle).toBeFocused();
+  // Waking the row has to keep focus by itself, not through the watch that Snooze left on the toggle.
+  await page.reload();
+  if ((await sunkToggle.getAttribute("aria-expanded")) === "false") await sunkToggle.click();
+  await sunkRow.focus();
+  await pick("unsnooze");
+  await expect(sunkToggle).toHaveCount(0);
+  await expect(row).toBeFocused();
+
+  await pick("delete");
+  await expect(page.getByTestId("delete-session-confirm")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(row).toHaveCount(0);
+  await expect(trashToggle).toBeFocused();
+  await page.keyboard.press("Enter");
+  const restore = page.getByTestId("sidebar-trash-restore");
+  await expect(restore).toHaveCount(2);
+  await tabTo(page, restore.first());
+  await expect(restore).toHaveCount(1);
+  await expect(restore).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(trashToggle).toHaveCount(0);
+  await expect(row.first()).toBeFocused();
 });
