@@ -671,6 +671,14 @@ pub struct ScheduledPrompt {
     pub delivery_attempt: Option<uuid::Uuid>,
 }
 
+/// The reserved-namespace plugin and declared command that launched a Session, so its declared
+/// pane rules can read it (ADR 0008).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchOwner {
+    pub plugin: String,
+    pub command: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -765,6 +773,10 @@ pub struct Instance {
     /// declaration. Absent on rows that predate it, which fall back to classifying the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launched_startup_turns: Option<crate::session::capture::LaunchedTurns>,
+    /// The plugin declaration that took over a bundled fallback's tool for the last launch.
+    /// `None` for a native, fallback or legacy launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_owner: Option<LaunchOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
 

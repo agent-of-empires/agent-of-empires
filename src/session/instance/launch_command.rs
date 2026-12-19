@@ -34,6 +34,8 @@ pub(super) struct PreparedLaunch {
     pub(super) expected_prior_omp_generation: Option<String>,
     pub(super) execution: Option<super::execution::NativeExecution>,
     pub(super) sandbox_launch: Option<super::SandboxLaunch>,
+    /// The takeover declaration this launch runs, recorded on commit.
+    pub(super) launch_owner: Option<super::LaunchOwner>,
     /// Relocated and store-adopted conversations require durable confirmation.
     pub(super) require_conversation_publication: bool,
 }
@@ -1341,6 +1343,7 @@ impl Instance {
             sandbox_context_reset,
             execution,
             sandbox_launch,
+            launch_owner: self.takeover_launch_owner(),
             require_conversation_publication,
         })
     }

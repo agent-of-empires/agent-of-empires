@@ -1227,6 +1227,7 @@ impl Instance {
             .filter(|execution| execution.inputs.container.is_none())
             .map(|execution| execution.program.clone());
         self.sandbox_launch = prepared.sandbox_launch.take();
+        self.launch_owner = prepared.launch_owner.take();
         if let Some(execution) = prepared.execution.take() {
             let attested = self.attested_claude_store_route(&execution);
             let container_cwd = execution
@@ -1602,6 +1603,7 @@ mod tests {
                 expected_prior_omp_generation: None,
                 execution: None,
                 sandbox_launch: launched.clone(),
+                launch_owner: None,
                 require_conversation_publication: false,
             };
             inst.apply_prepared_launch_state(&mut prepared, None);

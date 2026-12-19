@@ -176,6 +176,7 @@ impl Instance {
             unproven_native_birth_generation: None,
             native_birth_checkpoint: None,
             launch_executable: None,
+            launch_owner: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,
             pi_session_path: None,
@@ -442,6 +443,31 @@ impl Instance {
                 .filter(|(_, command)| !command.trim().is_empty())
                 .map(|(name, _)| name.as_str()),
         )
+    }
+
+    /// The owner a launch records: the declaration that took over a bundled fallback's tool.
+    /// A declaration for any other tool is not a takeover and records none.
+    pub(super) fn takeover_launch_owner(&self) -> Option<LaunchOwner> {
+        if !crate::plugin::bundled_agents::contains(&self.tool) {
+            return None;
+        }
+        let declared = self.declared_agent()?;
+        Some(LaunchOwner {
+            plugin: declared.plugin_id().to_string(),
+            command: declared.contribution().command.clone()?,
+        })
+    }
+
+    /// Whether the declaration that launched this session still stands, so its pane rules
+    /// outrank core's detector (ADR 0008). Reads no config for a session without an owner.
+    pub(crate) fn declared_detection_wins(&self) -> bool {
+        let Some(owner) = &self.launch_owner else {
+            return false;
+        };
+        self.declared_agent().is_some_and(|declared| {
+            declared.plugin_id() == owner.plugin
+                && declared.contribution().command.as_deref() == Some(owner.command.as_str())
+        })
     }
 
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.
