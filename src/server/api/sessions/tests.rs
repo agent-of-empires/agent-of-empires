@@ -9527,6 +9527,21 @@ async fn create_refuses_an_agent_whose_featured_plugin_is_missing() {
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"], "agent_unavailable", "{body}");
     }
+    // A configured default is classified before the view is validated.
+    crate::session::config::update_config(|config| {
+        config.session.default_tool = Some("zzmissing".into());
+    })
+    .unwrap();
+    let (status, body) = post_create(
+        &state,
+        serde_json::json!({
+            "title": "missing", "path": "", "tool": "", "scratch": true,
+            "view": "structured", "profile": "test", "cli": {},
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "agent_unavailable", "{body}");
     assert!(state.instances.read().await.is_empty());
 }
 

@@ -424,6 +424,15 @@ fn resolve_host_creation(
         super::create::missing_plugin_message(&plugin_registry, name)
             .map(|message| anyhow::Error::new(AgentUnavailable(message)))
     };
+    let unresolved_tool = |name: &str| {
+        missing_plugin(name).unwrap_or_else(|| {
+            if config.session.custom_agents.contains_key(name) {
+                anyhow::anyhow!("custom agent '{name}' has an empty command")
+            } else {
+                anyhow::Error::msg(unknown_tool(&format!("Unknown tool: {name}")))
+            }
+        })
+    };
     let plugin_owned = |name: &str| {
         if config
             .session
@@ -500,37 +509,37 @@ fn resolve_host_creation(
             body.tool = match plugin_tool(name) {
                 Ok(tool) => tool,
                 Err(Some(held)) => bail!(held),
-                Err(None) => {
-                    if let Some(error) = missing_plugin(name) {
-                        return Err(error);
-                    }
-                    anyhow::ensure!(
-                        !config.session.custom_agents.contains_key(name),
-                        "custom agent '{name}' has an empty command"
-                    );
-                    bail!(unknown_tool(&format!("Unknown tool: {name}")))
-                }
+                Err(None) => return Err(unresolved_tool(name)),
             };
         }
     } else {
         let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
-        let configured = inherited_tool.or_else(|| {
-            config.session.default_tool.as_deref().map(|name| {
-                if config
-                    .session
-                    .custom_agents
-                    .get(name)
-                    .is_some_and(|command| !command.trim().is_empty())
-                    || available.available_list().iter().any(|tool| tool == name)
-                {
-                    name.to_owned()
-                } else {
-                    normalize_tool(name)
-                        .or_else(|| plugin_tool(name).ok())
-                        .unwrap_or_else(|| name.to_owned())
-                }
-            })
-        });
+        let configured = match inherited_tool {
+            Some(tool) => Some(tool),
+            None => config
+                .session
+                .default_tool
+                .as_deref()
+                .map(|name| {
+                    if config
+                        .session
+                        .custom_agents
+                        .get(name)
+                        .is_some_and(|command| !command.trim().is_empty())
+                        || available.available_list().iter().any(|tool| tool == name)
+                    {
+                        return Ok(name.to_owned());
+                    }
+                    match normalize_tool(name) {
+                        Some(tool) => Ok(tool),
+                        None => plugin_tool(name).map_err(|held| match held {
+                            Some(held) => anyhow::Error::msg(held),
+                            None => unresolved_tool(name),
+                        }),
+                    }
+                })
+                .transpose()?,
+        };
         body.tool = crate::agents::resolve_default_tool(configured, available.available_list())?;
         if !config.session.custom_agents.contains_key(&body.tool) {
             if let Some(name) = normalize_tool(&body.tool) {
