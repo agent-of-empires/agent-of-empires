@@ -249,6 +249,25 @@ describe("useSessions polling", () => {
     stop();
   });
 
+  it("marks the Daemon down at the first read's deadline when its repeat hangs", async () => {
+    vi.mocked(fetchSessions)
+      .mockImplementationOnce(() => new Promise((resolve) => setTimeout(() => resolve(null), DEADLINE - 1000)))
+      .mockImplementationOnce(
+        (signal) => new Promise((resolve) => signal!.addEventListener("abort", () => resolve(null), { once: true })),
+      )
+      .mockResolvedValue(envelope(["fresh"]));
+    const { result } = renderHook(() => useSessions());
+    await settle(DEADLINE - 1);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    expect(isServerDown()).toBe(false);
+    await settle(1);
+    expect(isServerDown()).toBe(true);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    await settle(GAP);
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(isServerDown()).toBe(false);
+  });
+
   it("a returning network drops a hanging read and reads now, before any banner shows", async () => {
     vi.mocked(fetchSessions)
       .mockResolvedValueOnce(envelope(["initial"], 1n))
