@@ -254,19 +254,27 @@ describe("service worker notification click with focus-mode windows", () => {
     }
   });
 
-  it.each(["focus", "matchAll"])("opens a window when %s rejects", async (failing) => {
+  it("logs and stops when focus rejects, leaving other windows and openWindow alone", async () => {
     const { handlers, matchAll, openWindow } = loadSw();
-    const only = client("/");
-    if (failing === "focus") {
-      only.focus.mockRejectedValue(new Error("focus failed"));
-      matchAll.mockResolvedValue([only]);
-    } else {
-      matchAll.mockRejectedValue(new Error("matchAll failed"));
-    }
+    const first = client("/");
+    first.focus.mockRejectedValue(new Error("focus failed"));
+    const second = client("/other");
+    matchAll.mockResolvedValue([first, second]);
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     await click(handlers, "https://aoe.test/session/s1");
+    expect(error).toHaveBeenCalledWith("aoe sw: notificationclick focus failed", expect.any(Error));
+    expect(second.navigate).not.toHaveBeenCalled();
+    expect(openWindow).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
+
+  it("logs and opens a window when matchAll rejects", async () => {
+    const { handlers, matchAll, openWindow } = loadSw();
+    matchAll.mockRejectedValue(new Error("matchAll failed"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await click(handlers, "https://aoe.test/session/s1");
+    expect(error).toHaveBeenCalledWith("aoe sw: notificationclick matchAll failed", expect.any(Error));
     expect(openWindow).toHaveBeenCalledWith("https://aoe.test/session/s1");
-    expect(error).toHaveBeenCalledWith(expect.stringContaining("notificationclick"), expect.any(Error));
     error.mockRestore();
   });
 
@@ -288,7 +296,7 @@ describe("service worker notification click with focus-mode windows", () => {
     openWindow.mockRejectedValue(new Error("blocked"));
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     await click(handlers, "https://aoe.test/session/s1");
-    expect(error).toHaveBeenCalledWith("aoe sw: notificationclick failed to open", expect.any(Error));
+    expect(error).toHaveBeenCalledWith("aoe sw: notificationclick openWindow failed", expect.any(Error));
     error.mockRestore();
   });
 

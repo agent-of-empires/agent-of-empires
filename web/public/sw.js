@@ -287,34 +287,38 @@ self.addEventListener("notificationclick", (event) => {
   const targetSession = sessionOfUrl(target);
   event.waitUntil(
     (async () => {
+      let windows = [];
       try {
         const clientList = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-        const windows = clientList.filter((c) => "focus" in c);
-        const focusWindow = targetSession && windows.find((c) => focusSessionOf(c) === targetSession);
-        if (focusWindow) {
-          await focusWindow.focus();
-          return;
-        }
-        for (const client of windows) {
-          if (!focusSessionOf(client)) {
-            try {
-              // navigate() resolves with the window's new WindowClient; focus that one, not the stale object.
-              const navigated = client.url !== target && "navigate" in client ? await client.navigate(target) : null;
-              await (navigated || client).focus();
-              return;
-            } catch (err) {
-              console.error("aoe sw: notificationclick window failed", err);
-              continue; // Not controlled by this worker, or still starting: try the next window.
-            }
+        windows = clientList.filter((c) => "focus" in c);
+      } catch (err) {
+        console.error("aoe sw: notificationclick matchAll failed", err);
+      }
+      const focusWindow = targetSession && windows.find((c) => focusSessionOf(c) === targetSession);
+      const candidates = focusWindow ? [focusWindow] : windows.filter((c) => !focusSessionOf(c));
+      for (const client of candidates) {
+        let toFocus = client;
+        if (client !== focusWindow && client.url !== target && "navigate" in client) {
+          try {
+            // navigate() resolves with the window's new WindowClient; focus that one, not the stale object.
+            toFocus = (await client.navigate(target)) || client;
+          } catch (err) {
+            console.error("aoe sw: notificationclick navigate failed", err);
+            continue; // Not controlled by this worker, or still starting: try the next window.
           }
         }
-      } catch (err) {
-        console.error("aoe sw: notificationclick matchAll or focus failed", err);
+        // focus() spends the click's single window-interaction allowance, so a failure here ends the handler.
+        try {
+          await toFocus.focus();
+        } catch (err) {
+          console.error("aoe sw: notificationclick focus failed", err);
+        }
+        return;
       }
       try {
         if (self.clients.openWindow) await self.clients.openWindow(target);
       } catch (err) {
-        console.error("aoe sw: notificationclick failed to open", err);
+        console.error("aoe sw: notificationclick openWindow failed", err);
       }
     })(),
   );
