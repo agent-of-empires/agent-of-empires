@@ -246,11 +246,19 @@ fn plan_branch(
         });
     }
 
+    check_branch_namespace(git_wt, &branch)?;
     Ok(BranchPlan {
         branch,
         create: true,
         base,
     })
+}
+
+fn check_branch_namespace(git: &GitWorktree, branch: &str) -> Result<()> {
+    if let Some(conflict) = git.branch_namespace_conflict(branch)? {
+        bail!("cannot create branch '{branch}': local branch '{conflict}' conflicts");
+    }
+    Ok(())
 }
 
 /// Refuse when the resolved branch is already checked out in another worktree
@@ -279,8 +287,7 @@ enum Conversion {
     /// Already a workspace: only the new repo's worktree is created, inside the
     /// existing `workspace_dir`. Nothing moves and `project_path` is unchanged.
     Append { workspace_dir: PathBuf },
-    /// Worktree session: create a workspace directory and `git worktree move` the
-    /// session's existing worktree into it. A move, so uncommitted work travels.
+    /// Move the session's existing worktree into a new workspace with its uncommitted work.
     MoveIn {
         workspace_dir: PathBuf,
         primary: WorkspaceRepo,
@@ -353,6 +360,15 @@ fn plan_conversion(
 
     // Only an aoe-created worktree is ours to relocate.
     if let Some(wt) = instance.worktree_info.as_ref().filter(|w| w.managed_by_aoe) {
+        git_wt
+            .check_attachment_worktree(&current)
+            .with_context(|| {
+                format!(
+                    "{} is not a registered worktree of {}",
+                    current.display(),
+                    main_repo.display()
+                )
+            })?;
         return Ok(Conversion::MoveIn {
             workspace_dir,
             primary: WorkspaceRepo {
@@ -1065,6 +1081,23 @@ struct Undo {
 
 impl Undo {
     fn publish_branches(&mut self) -> Result<()> {
+        for checkout in [self.created_primary.as_ref(), self.added.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(NewBranch::Pending(branch, _)) = &checkout.branch {
+                let git = GitWorktree::new(checkout.main_repo_path.clone())?;
+                if git.branch_exists(branch)? {
+                    return Err(AttachBranchExists(branch.clone()).into());
+                }
+                check_branch_namespace(&git, branch).with_context(|| {
+                    format!(
+                        "branch namespace conflict in {}",
+                        checkout.main_repo_path.display()
+                    )
+                })?;
+            }
+        }
         for checkout in [self.created_primary.as_mut(), self.added.as_mut()]
             .into_iter()
             .flatten()
@@ -1164,6 +1197,9 @@ pub(crate) struct AttachRollbackIncomplete(String);
 #[derive(Debug, thiserror::Error)]
 #[error("attachment rolled back; no project was attached")]
 pub(crate) struct AttachRolledBack;
+#[derive(Debug, thiserror::Error)]
+#[error("attachment refused during revalidation; no project was attached")]
+pub(crate) struct AttachReplanRefused;
 
 fn rollback_error(error: anyhow::Error, warnings: Vec<String>, confirm: bool) -> anyhow::Error {
     if !warnings.is_empty() {
@@ -1277,7 +1313,8 @@ pub(crate) fn attach_planned(
         storage.storage().profile(),
         &plan.added_main_repo,
         plan.on_existing,
-    )?;
+    )
+    .context(AttachReplanRefused)?;
     anyhow::ensure!(
         refreshed.moves_session == plan.moves_session
             && refreshed.added_worktree == plan.added_worktree
@@ -2106,6 +2143,38 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn attachment_rechecks_both_branch_namespaces_before_publishing() {
+        let root = tempfile::tempdir().unwrap();
+        let _home = isolated_profile(root.path(), "attach-namespace");
+        let primary = root.path().join("primary");
+        let incoming = root.path().join("incoming");
+        init_repo(&primary);
+        init_repo(&incoming);
+        let instance = Instance::new("Feature", primary.to_str().unwrap());
+        let profile = "attach-namespace";
+        let planned = plan(&instance, profile, &incoming, ExistingBranch::Refuse).unwrap();
+        git_in(&incoming, &["branch", "feature/topic"]);
+        let Err(refusal) = plan(&instance, profile, &incoming, ExistingBranch::Refuse) else {
+            panic!("must refuse a conflicting branch namespace");
+        };
+        assert!(format!("{refusal:#}").contains("feature/topic"));
+
+        let Err(error) = execute(&instance, planned) else {
+            panic!("must not publish the primary branch if the second namespace conflicts");
+        };
+        assert!(error.is::<AttachRolledBack>(), "{error:#}");
+        assert!(!GitWorktree::new(primary)
+            .unwrap()
+            .branch_exists("feature")
+            .unwrap());
+        assert!(GitWorktree::new(incoming)
+            .unwrap()
+            .branch_exists("feature/topic")
+            .unwrap());
+    }
+
+    #[test]
     fn attachment_return_never_replaces_an_occupied_original_path() {
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("repo");
@@ -2124,6 +2193,13 @@ mod tests {
         verify_checkout(&old, &occupant).unwrap();
         verify_checkout(&moved, &original).unwrap();
         assert_eq!(GitWorktree::get_current_branch(&moved).unwrap(), "feature");
+        assert_eq!(std::fs::read_to_string(moved.join("work")).unwrap(), "keep");
+
+        std::fs::remove_dir(&old).unwrap();
+        std::fs::remove_file(moved.join(".git")).unwrap();
+        let error = move_owned_checkout(&git, &moved, &old, &original).unwrap_err();
+        assert!(format!("{error:#}").contains("not a registered worktree"));
+        assert!(!old.exists());
         assert_eq!(std::fs::read_to_string(moved.join("work")).unwrap(), "keep");
     }
 

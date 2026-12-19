@@ -4,6 +4,8 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+
 use super::{
     command_failed, path_str, run_bounded, GitWorktree, MUTATION_OBSERVATION_TIMEOUT,
     WORKTREE_MUTATION_TIMEOUT,
@@ -395,6 +397,13 @@ impl GitWorktree {
         to: &Path,
         relocate: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<MoveOutcome> {
+        self.check_attachment_worktree(from).with_context(|| {
+            format!(
+                "{} is not a registered worktree of {}",
+                from.display(),
+                self.repo_path.display()
+            )
+        })?;
         let relative = has_relative_pointer(from);
         let checkouts = if worktree_has_submodule_admin_state(from) {
             Self::populated_submodule_checkouts(from)?
@@ -417,6 +426,27 @@ impl GitWorktree {
         Ok(Self::finish_relocated_checkout(
             to, relative, &checkouts, problems,
         ))
+    }
+
+    pub(crate) fn check_attachment_worktree(&self, path: &Path) -> anyhow::Result<()> {
+        let repo = crate::git::open_repo_at(&self.repo_path)?;
+        let checkout = crate::git::open_repo_at(path)?;
+        anyhow::ensure!(checkout.is_worktree(), "not a linked worktree");
+        let admin = checkout.path().canonicalize()?;
+        let worktrees = repo.commondir().join("worktrees").canonicalize()?;
+        anyhow::ensure!(
+            admin.parent() == Some(worktrees.as_path()),
+            "worktree belongs to another repository"
+        );
+        let name = admin
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid worktree name")?;
+        anyhow::ensure!(
+            repo.find_worktree(name)?.path().canonicalize()? == path.canonicalize()?,
+            "worktree registration points elsewhere"
+        );
+        Ok(())
     }
 
     fn finish_relocated_checkout(

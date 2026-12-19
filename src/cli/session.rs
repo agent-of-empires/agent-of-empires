@@ -2786,7 +2786,7 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
     let mut project = args.project;
     if local {
         let path = std::path::Path::new(&project);
-        if !path.is_absolute() && (project.contains(std::path::MAIN_SEPARATOR) || path.exists()) {
+        if path.is_relative() && path.exists() {
             project = std::env::current_dir()?
                 .join(path)
                 .into_os_string()

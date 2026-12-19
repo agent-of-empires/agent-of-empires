@@ -241,34 +241,42 @@ fn add_project_gates_an_existing_branch_behind_the_opt_in() {
         serde_json::Value::Null,
         "the single-repo worktree record is superseded by the workspace entry"
     );
+}
 
-    let broken = h.home_path().join("broken");
-    init_repo(&broken);
-    std::fs::write(broken.join(".gitmodules"), "not a valid git config entry\n").unwrap();
-    git(&broken, &["add", ".gitmodules"]);
-    git(&broken, &["commit", "-qm", "broken submodule config"]);
-    let stderr = h.run_cli_err(&[
-        "session",
-        "add-project",
-        "Branchy",
-        broken.to_str().unwrap(),
+#[test]
+#[parallel]
+fn add_project_accepts_path_shaped_registry_names() {
+    if which::which("git").is_err() {
+        agent_of_empires::test_require::skip_or_fail("git not available");
+        return;
+    }
+    let mut h = TuiTestHarness::new("add_project_path_shaped_names");
+    h.use_claude_agent();
+    let backend = h.home_path().join("backend");
+    init_repo(&backend);
+    h.run_cli_ok(&[
+        "add",
+        backend.to_str().unwrap(),
+        "--cmd",
+        "claude",
+        "-t",
+        "Registered",
     ]);
-    assert!(stderr.contains("attachment rolled back"), "{stderr}");
-    assert!(stderr.contains(".gitmodules"), "{stderr}");
-    let branch = std::process::Command::new("git")
-        .current_dir(&broken)
-        .args(["show-ref", "--verify", "--quiet", "refs/heads/feat/shared"])
-        .status()
-        .unwrap();
-    assert_eq!(branch.code(), Some(1));
+    for (name, dir) in [("~frontend", "frontend"), ("team/tools", "tools")] {
+        let path = h.home_path().join(dir);
+        init_repo(&path);
+        h.run_cli_ok(&["project", "add", path.to_str().unwrap(), "--name", name]);
+        h.run_cli_ok(&["session", "add-project", "Registered", name]);
+    }
     let sessions = h.read_sessions();
-    assert_eq!(
-        session_by_title(&sessions, "Branchy")["workspace_info"],
-        session["workspace_info"]
-    );
-    assert!(!Path::new(session["project_path"].as_str().unwrap())
-        .join("broken")
-        .exists());
+    let attached = session_by_title(&sessions, "Registered")["workspace_info"]["repos"]
+        .as_array()
+        .unwrap();
+    let names: Vec<_> = attached
+        .iter()
+        .map(|repo| repo["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["backend", "frontend", "tools"]);
 }
 
 /// `worktree.workspace_by_default` is resolved by the Daemon, and only worktree

@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::session::attach_project::{
-    AttachMetadataUnconfirmed, AttachOutcome, AttachRollbackIncomplete, ExistingBranch,
+    AttachMetadataUnconfirmed, AttachOutcome, AttachReplanRefused, AttachRollbackIncomplete,
+    AttachRolledBack, ExistingBranch,
 };
 
 use super::AppState;
@@ -191,7 +192,7 @@ pub(crate) async fn attach_project(
                         .await;
                 if strict
                     && warnings.is_empty()
-                    && error.is::<crate::session::attach_project::AttachRolledBack>()
+                    && (error.is::<AttachRolledBack>() || error.is::<AttachReplanRefused>())
                 {
                     return Err(AttachError::Rejected(error));
                 }
@@ -375,6 +376,38 @@ async fn spawn_worker(state: &Arc<AppState>, id: &str) -> WorkerOutcome {
 mod tests {
     use super::*;
     use crate::server::test_support as support;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn attachment_replan_keeps_the_branch_exists_refusal() -> anyhow::Result<()> {
+        use crate::session::attach_project::{attach_planned, plan, AttachBranchExists};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, repo) = crate::git::test_support::init_repo();
+        let row = crate::session::Instance::new("Feature", main.path().to_str().unwrap());
+        let id = row.id.clone();
+        let planned = plan(&row, "default", added.path(), ExistingBranch::Refuse)?;
+        repo.branch("feature", &repo.head()?.peel_to_commit()?, false)?;
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
+
+        let error = run_blocking(&state, "default", &id, move |storage| {
+            attach_planned(storage, &row.id, &row, planned, None)
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            error.is::<AttachReplanRefused>() && error.is::<AttachBranchExists>(),
+            "{error:#}"
+        );
+        assert!(
+            crate::session::Storage::open_unwatched("default")?.load()?[0]
+                .workspace_info
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     #[serial_test::serial]
