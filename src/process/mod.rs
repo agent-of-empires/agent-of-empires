@@ -2863,6 +2863,19 @@ pub(crate) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u3
     }
 }
 
+pub(crate) fn shell_owns_foreground_alone(pid: u32) -> anyhow::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        Ok(foreground_group_leader(pid)? == Some(pid)
+            && !platform::process_group_executing(pid, Some(pid))?)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        Ok(false)
+    }
+}
+
 /// Read Linux's executable file identity, independent of the process's birth.
 /// On macOS the birth identity already changes across exec.
 pub(crate) fn foreground_image_identity(pid: u32) -> anyhow::Result<Option<String>> {

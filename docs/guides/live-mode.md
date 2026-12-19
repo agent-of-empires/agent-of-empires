@@ -32,7 +32,8 @@ AoE can offer **Move Aside**. Confirm to keep the shell running under the
 displayed tmux name, then start the agent separately. AoE does not send input,
 change the conversation, or move a shared or unverifiable shell. If the shell
 cannot be moved safely, inspect it in tmux before retrying. Move Aside requires
-tmux 3.5 or later and does not run tmux rename hooks.
+tmux 3.5 or later. It is not offered for custom pane startup commands or when
+tmux would run a rename hook.
 
 Mouse input is forwarded when the pane on screen is a full-screen app that asked for it, so clicks, drags, and the wheel reach tools like lazygit and yazi, and an agent that tracks the pointer receives hover motion. Hold `Shift` to bypass forwarding and use AoE's own selection and copy.
 

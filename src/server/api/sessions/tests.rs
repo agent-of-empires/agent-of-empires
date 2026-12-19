@@ -2367,6 +2367,8 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
     tmux(&["new-session", "-d", "-s", name])?;
     let pane = only_pane_id(name);
     tmux(&["set-window-option", "-t", &pane, "pane-base-index", "1"])?;
+    tmux(&["set-option", "-t", name, "default-shell", "/bin/sh"])?;
+    tmux(&["respawn-pane", "-k", "-t", &pane])?;
     wait_for_pane_shell(&pane);
     assert_eq!(pane_field(&pane, "#{pane_index}"), "1");
     if !crate::tmux::tmux_shell_move_version_supported(&pane_field(&pane, "#{version}")) {
@@ -2427,8 +2429,36 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
         StatusCode::CONFLICT
     );
 
-    let peer = TmuxTestSession::new("restore-sharing-peer");
     let captured = crate::tmux::utils::RestoredShell::observe(name)?.expect("exclusive shell");
+    let pid = pane_field(&pane, "#{pane_pid}").parse::<u32>()?;
+    let wait_for_group = |alone| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if crate::process::shell_owns_foreground_alone(pid)? == alone {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await?
+    };
+    tmux(&["send-keys", "-t", &pane, "-l", "set +m; sleep 60 &"])?;
+    tmux(&["send-keys", "-t", &pane, "Enter"])?;
+    wait_for_group(false).await?;
+    assert_eq!(crate::process::foreground_group_leader(pid)?, Some(pid));
+    assert!(captured
+        .move_aside(name)
+        .unwrap_err()
+        .is::<crate::tmux::InputTargetChanged>());
+    assert_eq!(
+        move_shell(current.clone()).await.into_response().status(),
+        StatusCode::CONFLICT
+    );
+    tmux(&["send-keys", "-t", &pane, "-l", "kill \"$!\"; wait \"$!\""])?;
+    tmux(&["send-keys", "-t", &pane, "Enter"])?;
+    wait_for_group(true).await?;
+
+    let peer = TmuxTestSession::new("restore-sharing-peer");
     tmux(&["new-session", "-d", "-s", peer.name(), "-t", name])?;
     assert!(captured
         .move_aside(name)
@@ -2484,14 +2514,14 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
     );
     assert_eq!(std::fs::read(storage.sessions_path())?, before);
     let response = assert_response_status(
-        move_shell(current).await.into_response(),
+        move_shell(current.clone()).await.into_response(),
         StatusCode::OK,
         "move exact shell",
     )
     .await;
     let aside = start_response_json(response).await;
     let aside = aside.as_str().unwrap();
-    let _aside = TmuxTestSession::from_name(aside.to_owned());
+    let aside_guard = TmuxTestSession::from_name(aside.to_owned());
     assert_eq!(pane_field(&pane, "#{session_name}"), aside);
     assert_eq!(
         pane_field(&pane, "#{session_id}|#{pane_id}|#{pane_pid}"),
@@ -2499,6 +2529,12 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
     );
     assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
     assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    drop(aside_guard);
+    settle_server();
+    assert_eq!(
+        move_shell(current).await.into_response().status(),
+        StatusCode::CONFLICT
+    );
     Ok(())
 }
 

@@ -1719,6 +1719,10 @@ pub(super) fn processes_matching(
 }
 
 pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
+    process_group_executing(group, None)
+}
+
+pub(super) fn process_group_executing(group: u32, except: Option<u32>) -> anyhow::Result<bool> {
     let mut command = Command::new("ps");
     command
         .args(["-A", "-o", "pid=,pgid=,stat="])
@@ -1731,7 +1735,7 @@ pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
     )?;
     for line in std::str::from_utf8(&output)?.lines() {
         let mut fields = line.split_ascii_whitespace();
-        fields
+        let pid = fields
             .next()
             .context("missing process PID")?
             .parse::<u32>()?;
@@ -1740,7 +1744,7 @@ pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
             .context("missing process group")?
             .parse::<u32>()?;
         let state = fields.next().context("missing process state")?;
-        if process_group == group && !state.starts_with('Z') {
+        if except != Some(pid) && process_group == group && !state.starts_with('Z') {
             return Ok(true);
         }
     }

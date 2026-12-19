@@ -976,6 +976,9 @@ impl RestoredShell {
                 &probe,
             ]),
         )?;
+        if !output.status.success() && crate::tmux::tmux_no_server_running(&output.stderr) {
+            return Ok(None);
+        }
         anyhow::ensure!(output.status.success(), "restored shell inspection failed");
         if output.stdout.is_empty() {
             return Ok(None);
@@ -986,7 +989,7 @@ impl RestoredShell {
             return Ok(None);
         }
         let pid = observation.identity.pane_pid.expect("live shell");
-        if crate::process::foreground_group_leader(pid)? != Some(pid) {
+        if !crate::process::shell_owns_foreground_alone(pid)? {
             return Ok(None);
         }
         let birth = crate::process::process_birth_identity(pid)?
@@ -1033,7 +1036,7 @@ impl RestoredShell {
             crate::process::process_birth_is_live(pane.server.pid, &pane.server.birth)?
                 && crate::process::process_birth_is_live(pid, &self.birth)?
                 && crate::process::foreground_image_identity(pid)? == self.image
-                && crate::process::foreground_group_leader(pid)? == Some(pid),
+                && crate::process::shell_owns_foreground_alone(pid)?,
             crate::tmux::InputTargetChanged
         );
         let aside = format!("restored-shell-{}", uuid::Uuid::new_v4().simple());
@@ -1063,6 +1066,9 @@ impl RestoredShell {
                 &effect,
             ]),
         )?;
+        if !output.status.success() && crate::tmux::tmux_no_server_running(&output.stderr) {
+            return Err(crate::tmux::InputTargetChanged.into());
+        }
         anyhow::ensure!(output.status.success(), "shell move outcome not confirmed");
         match std::str::from_utf8(&output.stdout)?.trim() {
             "aoe-shell-moved" => Ok(aside),

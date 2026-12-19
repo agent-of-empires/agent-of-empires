@@ -2559,6 +2559,10 @@ fn foreign_process_permission_error(error: &std::io::Error, owner: Option<u32>, 
 }
 
 pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
+    process_group_executing(group, None)
+}
+
+pub(super) fn process_group_executing(group: u32, except: Option<u32>) -> anyhow::Result<bool> {
     use std::io::Read as _;
     let mut bytes = [0u8; 1024];
     for entry in fs::read_dir("/proc")? {
@@ -2566,6 +2570,9 @@ pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
+        if except == Some(pid) {
+            continue;
+        }
         let size = match fs::File::open(entry.path().join("stat"))
             .and_then(|mut file| file.read(&mut bytes))
         {
