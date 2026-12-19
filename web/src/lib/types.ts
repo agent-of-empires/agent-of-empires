@@ -394,6 +394,8 @@ export interface AgentInfo {
   held_by_remote?: boolean;
   /** A featured plugin provides this agent and is not installed. Never selectable. */
   unavailable?: AgentUnavailable;
+  /** The agent a new session launches when none is named; the wizard preselects it. */
+  default?: boolean;
   /** Has a one-shot mode for smart rename. Always false for custom agents. */
   oneshot_capable?: boolean;
   acp_capable: boolean;

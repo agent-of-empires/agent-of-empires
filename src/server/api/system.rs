@@ -146,6 +146,10 @@ pub struct AgentInfo {
     /// A featured plugin provides this agent and is not installed. Clients must not select it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<AgentUnavailable>,
+    /// The agent a new session launches when the caller names none, for this profile and no
+    /// project. At most one row; none when nothing is launchable.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
 }
 
 #[derive(Serialize)]
@@ -200,6 +204,7 @@ fn unavailable_agent_infos<'a>(
                     plugin_id,
                     install_hint,
                 }),
+                default: false,
             })
         })
         .collect()
@@ -242,6 +247,7 @@ fn remote_held_agent_infos<'a>(
         structured_only: false,
         held_by_remote: true,
         unavailable: None,
+        default: false,
     })
     .collect()
 }
@@ -284,6 +290,7 @@ fn bundled_agent_info(
         structured_only: true,
         held_by_remote: false,
         unavailable: None,
+        default: false,
     })
 }
 
@@ -379,6 +386,7 @@ fn build_custom_agent_infos(
                 structured_only: false,
                 held_by_remote: false,
                 unavailable: None,
+                default: false,
             }
         })
         .collect();
@@ -477,6 +485,7 @@ pub async fn list_agents(
                     structured_only: false,
                     held_by_remote: false,
                     unavailable: None,
+                    default: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -561,6 +570,7 @@ pub async fn list_agents(
                 structured_only: false,
                 held_by_remote: false,
                 unavailable: None,
+                default: false,
             });
         }
         agents.extend(build_custom_agent_infos(
@@ -622,6 +632,13 @@ pub async fn list_agents(
             data_dir.as_deref(),
             crate::acp::quickstart::bundled_ready_cached,
         ));
+        if let Ok(name) =
+            crate::agents::resolve_default_tool(config.session.default_tool.clone(), &available)
+        {
+            if let Some(agent) = agents.iter_mut().find(|agent| agent.name == name) {
+                agent.default = true;
+            }
+        }
         agents
     })
     .await
