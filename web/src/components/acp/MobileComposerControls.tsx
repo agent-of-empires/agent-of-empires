@@ -451,7 +451,7 @@ export function MobileComposerControls({
           aria-label={`Mode: ${currentMode.name}`}
           onClick={(e) => open("mode", e.currentTarget)}
           className={[
-            "inline-flex min-h-11 min-w-0 max-w-[7rem] items-center gap-1 rounded-md border px-2 py-1 text-[11px] md:text-meta font-medium",
+            "inline-flex min-h-11 min-w-11 max-w-[7rem] shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] md:text-meta font-medium",
             "transition-colors",
             modeTone(channel.activeId).chip,
           ].join(" ")}

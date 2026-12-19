@@ -98,14 +98,12 @@ export function ToolbarButton({
   icon,
   label,
   hint,
-  compact = false,
   disabled,
   onClick,
 }: {
   icon: React.ReactNode;
   label: string;
   hint?: string;
-  compact?: boolean;
   disabled?: boolean;
   onClick?: () => void;
 }) {
@@ -117,7 +115,7 @@ export function ToolbarButton({
       disabled={disabled}
       onClick={onClick}
       className={[
-        `inline-flex items-center gap-1 rounded-md ${compact ? "px-1" : "px-2"} py-1 text-[11px] md:text-meta text-text-dim`,
+        "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] md:text-meta text-text-dim",
         "hover:bg-surface-800 hover:text-text-secondary",
         "disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent disabled:hover:text-text-dim",
         "transition-colors",
@@ -372,7 +370,7 @@ export function SendButton({
   );
 }
 
-export function StopButton({ compact = false }: { compact?: boolean }) {
+export function StopButton() {
   const aui = useAui();
   return (
     <button
@@ -389,7 +387,7 @@ export function StopButton({ compact = false }: { compact?: boolean }) {
       ].join(" ")}
     >
       <Square className="h-3.5 w-3.5 fill-current" strokeWidth={0} />
-      {!compact && <span>Stop</span>}
+      <span>Stop</span>
     </button>
   );
 }

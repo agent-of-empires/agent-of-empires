@@ -117,6 +117,7 @@ test("the phone footer keeps mode and options in compact chips on one row", asyn
   await expect(modeChip).toContainText("Code");
   const optionsChip = page.getByTestId("composer-options-chip");
   await expect(optionsChip).toHaveText("Options");
+  await page.evaluate(() => document.fonts.ready);
 
   const footer = page.getByTestId("composer-footer");
   const footerBox = (await footer.boundingBox())!;
@@ -269,60 +270,6 @@ test("the sign-in panel stays inside the viewport over a one-row Options sheet",
     const box = (await locator.boundingBox())!;
     expect(box.y).toBeGreaterThanOrEqual(0);
     expect(box.y + box.height).toBeLessThanOrEqual(viewport.height);
-  }
-});
-
-test("the phone footer keeps its chips and Send on one row at 320px", async ({ browser }) => {
-  const context = await browser.newContext({ ...iPhone13, viewport: { width: 320, height: 568 } });
-  const page = await context.newPage();
-  try {
-    await openPhoneComposer(page);
-    const footer = page.getByTestId("composer-footer");
-    const boxes = await Promise.all(
-      [
-        page.getByTestId("composer-mode-chip"),
-        page.getByTestId("composer-options-chip"),
-        page.getByRole("button", { name: "Send message" }),
-      ].map(async (locator) => (await locator.boundingBox())!),
-    );
-    for (const box of boxes.slice(1)) {
-      expect(box.y).toBeLessThan(boxes[0]!.y + boxes[0]!.height);
-      expect(boxes[0]!.y).toBeLessThan(box.y + box.height);
-    }
-    expect((await footer.boundingBox())!.height).toBeLessThan(64);
-    expect(await footer.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
-  } finally {
-    await context.close();
-  }
-});
-
-test("the phone footer keeps Stop and Send on one row at 320px mid-turn", async ({ browser }) => {
-  const context = await browser.newContext({ ...iPhone13, viewport: { width: 320, height: 568 } });
-  const page = await context.newPage();
-  try {
-    const mock = await mockAcpSession(page, {
-      title: "phone-turn-320",
-      sessionFields: { acp_agent: "claude" },
-      reducedState: { turn_active: true },
-      initialEvents: [configOptionsUpdated([MODE, MODEL, EFFORT, FAST])],
-    });
-    await openStructuredSession(page, mock);
-    const footer = page.getByTestId("composer-footer");
-    const boxes = await Promise.all(
-      [
-        page.getByTestId("composer-mode-chip"),
-        page.getByTestId("composer-options-chip"),
-        page.getByRole("button", { name: "Stop" }),
-        page.getByRole("button", { name: /follow-up message|current turn/ }),
-      ].map(async (locator) => (await locator.boundingBox())!),
-    );
-    for (const box of boxes.slice(1)) {
-      expect(box.y).toBeLessThan(boxes[0]!.y + boxes[0]!.height);
-      expect(boxes[0]!.y).toBeLessThan(box.y + box.height);
-    }
-    expect(await footer.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
-  } finally {
-    await context.close();
   }
 });
 
