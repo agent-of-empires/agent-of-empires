@@ -643,6 +643,8 @@ function ComposerDock({
   const serverDown = useServerDown();
   const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
+  // The composer's Send is off for an unconfirmed Clear, so the other ways to send are off too.
+  const clearPaused = ctx.queueClearState !== null && ctx.queueClearState !== "pending";
   // Keep planning hands the reply to the composer, opening it first when a phone has it folded away. It expands
   // rather than toggles: a late reply runs this from an older render, after the user may have opened it already.
   const focusComposer = () => {
@@ -727,7 +729,7 @@ function ComposerDock({
         onDismiss={ctx.dismissPrimer}
       />
 
-      {!blockedReason && (
+      {!blockedReason && !clearPaused && (
         <CompactionReminderBanner
           state={state}
           onCompact={() => ctx.sendPrompt("/compact")}
@@ -747,7 +749,9 @@ function ComposerDock({
               ? "This session is offline. Reconnect before using voice."
               : view.serverReadOnly
                 ? "This dashboard is read-only, so it cannot send a command."
-                : blockedReason
+                : clearPaused
+                  ? "Clear is unconfirmed. Sending is paused."
+                  : blockedReason
           }
           onSend={(text) => {
             // The banner on screen belongs to an earlier send, so a refusal of this one

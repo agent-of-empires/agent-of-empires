@@ -94,7 +94,7 @@
         "web/src/components/settings/PluginUpdateConsentModal.tsx",
         "web/src/components/settings/agentIntegrationDetails.ts"
       ],
-      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible and a one-shot flag that takes the prompt. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous; acp.agent-profile covers how the served profile then drives the dashboard."
+      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible and a one-shot flag that takes the prompt. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. Each declared sandbox mount is listed with its source, destination and copied files. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous; acp.agent-profile covers how the served profile then drives the dashboard."
     },
     {
       "id": "settings.plugin-agent-consent-browser",
@@ -278,7 +278,8 @@
         "web/src/components/McpServers.tsx",
         "web/src/components/McpServerForm.tsx",
         "web/src/components/panelParts.tsx"
-      ]
+      ],
+      "notes": "No caption repeats the page title over the server list; Built-in, plugin and unknown servers and Kept after removal from the native config are titled Settings sections, split at 1440px. #7314."
     },
     {
       "id": "settings.mcp-servers.handlers",
@@ -551,7 +552,7 @@
         "web/src/components/TerminalComposeSheet.tsx",
         "web/src/components/TerminalConnectionBanners.tsx"
       ],
-      "notes": "Deterministic real WebSocket and terminal consumers cover read-only agent, host and container observation, suppressed ensure/claim/resize/input/mouse/restart writes, late open and reconnect after revocation, retained callbacks and proxy refusal, no unsent replay, preserved compose drafts, accepted in-flight ensure results, and fresh writable takeover/paste. Real consumer cases revoke and restore policy while image decoding, dispatched upload responses and toolbar clipboard reads are pending; only fresh gesture admission permits later upload/paste, while dispatched upload receipts remain accepted. API tests also gate decoding before HTTP dispatch. Backend ownership heartbeat fences require the live read-only recheck; these unit cases do not claim physical tmux-lock coverage."
+      "notes": "Deterministic real WebSocket and terminal consumers cover read-only agent, host and container observation, suppressed ensure/claim/resize/input/mouse/restart writes, late open and reconnect after revocation, retained callbacks and proxy refusal, no unsent replay, preserved compose drafts, accepted in-flight ensure results, and fresh writable takeover/paste. Revocation or target change cancels pending takeover. Closing and closed sockets refuse input; a replacement socket never replays old input. Real consumer cases revoke and restore policy while image decoding, dispatched upload responses and toolbar clipboard reads are pending; only fresh gesture admission permits later upload/paste, while dispatched upload receipts remain accepted. API tests also gate decoding before HTTP dispatch. Backend ownership heartbeat fences require the live read-only recheck; these unit cases do not claim physical tmux-lock coverage."
     },
     {
       "id": "terminal.live-grid-transport",
@@ -816,12 +817,13 @@
       "components": [
         "web/src/components/LiveTerminalView.tsx",
         "web/src/components/LiveControlStrip.tsx",
+        "web/src/components/TerminalConnectionBanners.tsx",
         "web/src/components/live-terminal/useTerminalInput.ts",
         "web/src/hooks/useLiveTerminal.ts",
         "web/src/hooks/useCommandActions.ts",
         "web/src/lib/liveControl.ts"
       ],
-      "notes": "A view-only tab docks one strip above where you type (above the key bar on phones): \"Open in the TUI.\", \"Open in another Web dashboard window.\" or, without the Daemon's owner kind (#5543), \"Open in another window.\", then \"Take control to type.\"; Take control and the command palette's Take control send claim. × collapses it to a View only button, remembered per Session, surface and pane. A blocked key holds \"Not sent. Take control to type.\" for 2 s, restarted per key, and only then does a plain Tab from the terminal's input or App's keyboard proxy reach Take control; otherwise Tab stays terminal input. Take control from that escape gives focus back to the input or proxy it came from (a fine-pointer click falls back to the terminal's input; a touch tap moves nothing), and the claim follows the grid without the strip even when a fit was already queued at the click. A read-only Daemon shows a steady strip; disconnects keep the connection banner. A return from a hide of 5 s or more, long enough for the page to have been suspended, asks a socket the browser still reports OPEN for a frame and keeps it when it answers, so only a silent one is replaced; the replacement waits for a vacant claim instead of taking the pane the dead socket last reported, and its redial waits for the old socket's close so the size claim is released first. A Take control claim stays armed across a redial still waiting for its socket's close and across a replacement dial that fails before opening and across a plain Reconnect press, and a Session change drops it. A dial left CONNECTING is replaced without waiting, and a shorter tab switch leaves an OPEN socket alone. A network event that never hid the page probes the OPEN socket and keeps it when it answers. The live ping-pong cases take control through the strip; at 375px the owner's taller grid crops from the top so its input line stays visible."
+      "notes": "A view-only tab docks one strip above where you type (above the key bar on phones): \"Open in the TUI.\", \"Open in another Web dashboard window.\" or, without the Daemon's owner kind (#5543), \"Open in another window.\", then \"Take control to type.\"; Take control and the command palette's Take control send claim. × collapses it to a View only button, remembered per Session, surface and pane. A blocked key holds \"Not sent. Take control to type.\" for 2 s, restarted per key, and only then does a plain Tab from the terminal's input or App's keyboard proxy reach Take control; otherwise Tab stays terminal input. Take control from that escape gives focus back to the input or proxy it came from (a fine-pointer click falls back to the terminal's input; a touch tap moves nothing), and the claim follows the grid without the strip even when a fit was already queued at the click. A read-only Daemon shows a steady strip; disconnected typed keys report \"Not sent: terminal not connected.\" without waiting for the reconnect banner. A return from a hide of 5 s or more, long enough for the page to have been suspended, asks a socket the browser still reports OPEN for a frame and keeps it when it answers, so only a silent one is replaced; the replacement waits for a vacant claim instead of taking the pane the dead socket last reported, and its redial waits for the old socket's close so the size claim is released first. A Take control claim stays armed across a redial still waiting for its socket's close and across a replacement dial that fails before opening and across a plain Reconnect press, and a Session change drops it. A dial left CONNECTING is replaced without waiting, and a shorter tab switch leaves an OPEN socket alone. A network event that never hid the page probes the OPEN socket and keeps it when it answers. The live ping-pong cases take control through the strip; at 375px the owner's taller grid crops from the top so its input line stays visible."
     },
     {
       "id": "terminal.mobile-live-wheel-forward",
@@ -1136,7 +1138,8 @@
         "src/components/settings/__tests__/LogsSettings.test.tsx",
         "src/components/__tests__/SettingsView.test.tsx"
       ],
-      "components": ["web/src/components/settings/LogsSettings.tsx", "web/src/components/SettingsView.tsx"]
+      "components": ["web/src/components/settings/LogsSettings.tsx", "web/src/components/SettingsView.tsx"],
+      "notes": "Server log and Diagnostics take the Settings section heading without the 1440px split, so the log keeps the page's full width. #7314."
     },
     {
       "id": "settings.live-debug-overlay",
@@ -1387,6 +1390,29 @@
         "web/src/lib/generated/settingsLayout.ts"
       ],
       "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303. The fallback page in use stays when the remembered page changes (another window's pick), through a Profile switch, until a navigation. An empty /api/suggestions answer moves focus from Suggestions to the fallback page's button. #6997. The page hierarchy, aliases, default section placement, Sleep fields, and Trash fields come from the generated TypeScript projection of the Rust layout also read by the TUI, preventing cross-interface navigation drift."
+    },
+    {
+      "id": "suggestions.associated-record-links",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/SuggestionsView.test.tsx",
+        "src/components/__tests__/DashboardSuggestions.test.tsx",
+        "src/components/plugin/__tests__/PluginSlots.test.tsx"
+      ],
+      "components": [
+        "web/src/components/sidebar/rowModel.ts",
+        "web/src/components/sidebar/RowBadges.tsx",
+        "web/src/components/sidebar/SessionRowMenu.tsx",
+        "web/src/components/sidebar/SessionActions.tsx",
+        "web/src/lib/pluginUi.ts",
+        "web/src/components/plugin/PluginSlots.tsx",
+        "web/src/components/SuggestionRow.tsx",
+        "web/src/components/DashboardSuggestions.tsx",
+        "web/src/components/SuggestionsView.tsx"
+      ],
+      "notes": "A Session links its provider chip and row menu to a suggestion's associated record, and offers links carried by its row-badge and row-column status entries in the row menu. Web row status badges and columns render safe hrefs as links without activating the row. Suggestion rows link their source reference to the item's source_url. Non-http(s) or disallowed values render no link."
     },
     {
       "id": "suggestions.review-and-start",
@@ -1897,7 +1923,7 @@
         "web/src/App.tsx",
         "web/src/components/WorkspaceSidebar.tsx"
       ],
-      "notes": "With two or more Profiles: a list tagging the one that opens by default, New Profile, and the picked Profile's name with Rename, Make default and Delete (neither on the default), Delete confirming in the page and Cancel sending nothing, with focus back on Delete when the confirm closes without deleting; the Description saves once typing pauses (more typing restarts the wait), says Saved only while the field holds the saved text, or that it couldn't save with Try again (which keeps focus in the field); a rename or delete first sends unsaved text or waits for the newest save in flight (never resending older refused text), leaving the Profile shown (another Profile's row, New Profile, a rename or an Edit configuration page) stops while the description didn't save, a delete goes on regardless, and the Description takes no edits until every one that is waiting has finished; text not yet saved when Back, Forward or a resize shows another Profile is kept, saved, and on refusal reported in a banner naming its Profile, whose page shows it again with Try again, even after the Profile shown leaves the list or a delete leaves one Profile; a refusal that lands after the page unmounts (leaving for another Settings page) comes back with the banner, and its text with Try again, when the page does, until a later save commits or the Profile is deleted (in memory, so a reload drops it); a deleted Profile's refused text leaves no banner for a later Profile of that name; an Edit configuration page also waits on those kept fields and stays while any didn't save. A rename form names the Profile it opened on and closes once another is shown. Try again after a failed first load selects the default Profile. With one Profile: the explainer, its name and New Profile, plus its Description with Try again only while that holds text that didn't save. On a phone the list, then the picked Profile in its place as its own history entry, titled in the header with its name (no explainer and no second name, focus on that title, Rename in one group beside Make default and Delete, a rename retitles it): the Settings header's back and the browser's Back return to the list (focus back on its row), then to Settings. A Profile picked after widening is the one the phone's page shows on narrowing again, and the Profile a history entry names is the one shown and edited at any width, so a resize never switches it (Forward after a wide pick, a reload while wide, typing then widening), and a rename while wide retitles the phone's page for that Profile, while a delete while wide leaves it for the list. With one Profile, its Edit configuration links, hooks and MCP toggles show under its name, on a phone too. Widening while typing in a phone's Profile page keeps focus in Description. When the Settings schema fails to load, the configuration area shows the failure with Retry instead of hiding Edit configuration, and Profile management stays. Read-only shows no changes."
+      "notes": "With two or more Profiles: a list tagging the one that opens by default, New Profile, and the picked Profile's name with Rename, Make default and Delete (neither on the default), Delete confirming in the page and Cancel sending nothing, with focus back on Delete when the confirm closes without deleting; the Description saves once typing pauses (more typing restarts the wait), says Saved only while the field holds the saved text, or that it couldn't save with Try again (which keeps focus in the field); a rename or delete first sends unsaved text or waits for the newest save in flight (never resending older refused text), leaving the Profile shown (another Profile's row, New Profile, a rename or an Edit configuration page) stops while the description didn't save, a delete goes on regardless, and the Description takes no edits until every one that is waiting has finished; text not yet saved when Back, Forward or a resize shows another Profile is kept, saved, and on refusal reported in a banner naming its Profile, whose page shows it again with Try again, even after the Profile shown leaves the list or a delete leaves one Profile; a refusal that lands after the page unmounts (leaving for another Settings page) comes back with the banner, and its text with Try again, when the page does, until a later save commits or the Profile is deleted (in memory, so a reload drops it); a deleted Profile's refused text leaves no banner for a later Profile of that name; an Edit configuration page also waits on those kept fields and stays while any didn't save. A rename form names the Profile it opened on and closes once another is shown. Try again after a failed first load selects the default Profile. With one Profile: the explainer, its name and New Profile, plus its Description with Try again only while that holds text that didn't save. On a phone the list, then the picked Profile in its place as its own history entry, titled in the header with its name (no explainer and no second name, focus on that title, Rename in one group beside Make default and Delete, a rename retitles it): the Settings header's back and the browser's Back return to the list (focus back on its row), then to Settings. A Profile picked after widening is the one the phone's page shows on narrowing again, and the Profile a history entry names is the one shown and edited at any width, so a resize never switches it (Forward after a wide pick, a reload while wide, typing then widening), and a rename while wide retitles the phone's page for that Profile, while a delete while wide leaves it for the list. With one Profile, its Edit configuration links, hooks and MCP toggles show under its name, on a phone too. Widening while typing in a phone's Profile page keeps focus in Description. When the Settings schema fails to load, the configuration area shows the failure with Retry instead of hiding Edit configuration, and Profile management stays. Read-only shows no changes. Edit configuration, Lifecycle hooks and MCP servers take the Settings section heading (the caption on a phone), the hook groups and the servers each in one card, beside the Profiles list rather than split at 1440px; the session MCP dialog and the project form keep the MCP servers caption. #7314."
     },
     {
       "id": "web.primary-button-on-brand",
@@ -2825,8 +2851,8 @@
       "id": "sidebar.drawer-swipe",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/hooks/useDrawerSwipe.test.ts", "tests/mobile-panes.spec.ts"],
-      "components": ["web/src/hooks/useDrawerSwipe.ts"],
+      "specs": ["src/hooks/useDrawerSwipe.test.ts", "tests/mobile-panes.spec.ts", "tests/settings-swipe.spec.ts"],
+      "components": ["web/src/hooks/useDrawerSwipe.ts", "web/src/components/settings/SettingsHeader.tsx"],
       "notes": "Active chat text selection blocks both drawer swipe directions, including selection beginning mid-gesture. Cancellation lasts through touchend; a fresh swipe works after selection clears. Browser coverage preserves a DOM selection in the mobile chat while both drawers stay closed."
     },
     {
@@ -3011,7 +3037,7 @@
         "web/src/components/TrashReadFailed.tsx",
         "web/src/components/sidebar/TrashMenu.tsx"
       ],
-      "notes": "The polled session list omits trashed rows and reports their count, so the Trash control shows it before any row exists. Opening Trash, or opening a session absent from the list, fetches the trashed rows, which then follow every poll and drop out when restored. The orphan draft and comment sweep takes its ids from one complete snapshot when a trash exists, and is skipped after a failed first session list. A slow trash read lands despite newer list revisions, with each row fenced by its own newer receipt, and a pushed status for a trashed row survives older reads. A row last observed at a newer revision is not rolled back by a delayed list read, and a trash read's omission is fenced the same way in both directions: it does not drop a held row with a newer receipt, and it is remembered so an older list read cannot bring the row back. The newest observation of each row outlives its omission from the list, so an older trash read cannot reinstall a row that was shown and then left. A standalone cold launch whose saved session is trashed resolves it through the trash lookup instead of dropping it. A failed or timed-out trash read keeps the known rows and, for an opened session the list does not carry, shows an error with Retry instead of the skeleton or a gone screen; the next read that lands clears it. The daemon answers an unchanged list or UI state with a header-only 304 that the browser turns back into the stored body."
+      "notes": "The polled session list omits trashed rows and reports their count, so the Trash control shows it before any row exists. Opening Trash, or opening a session absent from the list, fetches the trashed rows, which then follow every poll and drop out when restored. The orphan sweep (drafts, comments, layouts and a Session's Structured view storage) removes only Sessions this browser held state for before the first session list was requested, takes its ids from one complete snapshot when a trash exists, and is skipped after a failed first session list. A slow trash read lands despite newer list revisions, with each row fenced by its own newer receipt, and a pushed status for a trashed row survives older reads. A row last observed at a newer revision is not rolled back by a delayed list read, and a trash read's omission is fenced the same way in both directions: it does not drop a held row with a newer receipt, and it is remembered so an older list read cannot bring the row back. The newest observation of each row outlives its omission from the list, so an older trash read cannot reinstall a row that was shown and then left. A standalone cold launch whose saved session is trashed resolves it through the trash lookup instead of dropping it. A failed or timed-out trash read keeps the known rows and, for an opened session the list does not carry, shows an error with Retry instead of the skeleton or a gone screen; the next read that lands clears it. The daemon answers an unchanged list or UI state with a header-only 304 that the browser turns back into the stored body."
     },
     {
       "id": "sidebar.trash-row-context-menu",
@@ -3675,6 +3701,19 @@
         "web/src/lib/acpTypes.ts"
       ],
       "notes": "A prompt a plugin sent through sessions.message.send carries a \"Sent by plugin\" label instead of passing for the user's own; the server stamps the sender on the row, and Send now on a queued row names it so the daemon keeps that sender. A prompt another session sent over MCP carries a \"Sent by session\" label with the first 8 characters of the sender id."
+    },
+    {
+      "id": "acp.message-times",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": [
+        "src/lib/messageTime.test.ts",
+        "src/hooks/useLocalDay.test.ts",
+        "src/components/acp/ThreadMessages.test.tsx",
+        "tests/live/acp-message-times.spec.ts"
+      ],
+      "components": ["web/src/components/acp/MessageTime.tsx", "web/src/components/acp/ThreadMessages.tsx"],
+      "notes": "With Show message times on, each prompt and agent reply shows its local send time, with the date when it isn't today, and the full date and time on hover. Rows keep the time their event was recorded across a reload and a daemon restart."
     },
     {
       "id": "acp.agent-message-boundaries",
@@ -5096,7 +5135,7 @@
         "web/src/hooks/acpSession/stateCache.ts",
         "web/src/hooks/useOrphanSweep.ts"
       ],
-      "notes": "A send nothing kept (a POST the Daemon refused with a 4xx, an archived Session, a failed snooze wake) no longer stays in the transcript looking sent until a reload. It goes back into the Session's composer on screen when the send settles (one reopened meanwhile included) if that holds nothing, with its attachments, and its transcript row goes. Otherwise it stays in the transcript labelled Not sent: over newer text (here, or saved by another tab), a recalled queued message (even with its text cleared) or staged files, and with no composer mounted, where nothing writes the stored draft, even once its view's cached state was dropped meanwhile. A send refused before it had a row gets a Not sent row with its attachments. A send that may have reached the Daemon (a 5xx, no answer after the same-id retry, or a 4xx on that retry) stays in the transcript labelled Not confirmed, and nothing goes back, since a resend would be a new prompt; its server row replaces it if it ran. While a reopened Session's stored files are still loading, the composer counts as holding something. A labelled row stays right after the row it was sent after, so later messages and replies land below it, and is hidden while that row is above the loaded history. It has a Dismiss, which removes it (a Not confirmed prompt's server row still shows if it ran), and a polite status says each time a message is marked, a repeated label included. Each labelled row is kept in this browser's storage until dismissed, for up to 7 days like a queued prompt, so a reload shows it again in place, with how many attachments weren't kept (their bytes are not stored). Past 20 in a Session the oldest go, Not sent or Not confirmed alike, and deleting the Session, here or from elsewhere (found when the dashboard loads), drops them; a failed removal is retried on the next save. A Not confirmed row also goes once its server row is in the transcript; one whose server row lands above the loaded history stays until dismissed. A labelled message says why under its label (the Daemon's status and trimmed detail, as plain text) and raises no strip error; a send that goes back into the composer, or a queued message the drain couldn't send, says why in the strip as before. A history reset keeps labelled rows; one whose row isn't loaded is hidden while older history can load, and one sent before any history loaded goes last. A dispatched, queued or Daemon-rejected send is untouched. Dismiss is a 44 px target on a touch screen. The Not confirmed label and the warning strip use the theme's warning text colour, which the projection lifts to 4.5:1 where the warning hue is too pale to read. A composer whose text is unchanged since it last loaded or saved the draft leaves another tab's saved draft when the page is hidden or the composer unmounts; an edit, emptying included, still saves."
+      "notes": "A send nothing kept (a POST the Daemon refused with a 4xx, an archived Session, a failed snooze wake) no longer stays in the transcript looking sent until a reload. It goes back into the Session's composer on screen when the send settles (one reopened meanwhile included) if that holds nothing, with its attachments, and its transcript row goes. Otherwise it stays in the transcript labelled Not sent: over newer text (here, or saved by another tab), a recalled queued message (even with its text cleared) or staged files, and with no composer mounted, where nothing writes the stored draft, even once its view's cached state was dropped meanwhile. A send refused before it had a row gets a Not sent row with its attachments. A send that may have reached the Daemon (a 5xx, no answer after the same-id retry, or a 4xx on that retry) stays in the transcript labelled Not confirmed, and nothing goes back, since a resend would be a new prompt; its server row replaces it if it ran. While a reopened Session's stored files are still loading, the composer counts as holding something. A labelled row stays right after the row it was sent after, so later messages and replies land below it, and is hidden while that row is above the loaded history. It has a Dismiss, which removes it (a Not confirmed prompt's server row still shows if it ran), and a polite status says each time a message is marked, a repeated label included. Each labelled row is kept in this browser's storage until dismissed, for up to 7 days like a queued prompt, or until its Session is found deleted, so a reload shows it again in place, with how many attachments weren't kept (their bytes are not stored). Past 20 in a Session the oldest go, Not sent or Not confirmed alike, and deleting the Session, here or from elsewhere (found when the dashboard loads), drops them; a failed removal is retried on the next save. A Not confirmed row also goes once its server row is in the transcript; one whose server row lands above the loaded history stays until dismissed. A labelled message says why under its label (the Daemon's status and trimmed detail, as plain text) and raises no strip error; a send that goes back into the composer, or a queued message the drain couldn't send, says why in the strip as before. A history reset keeps labelled rows; one whose row isn't loaded is hidden while older history can load, and one sent before any history loaded goes last. A dispatched, queued or Daemon-rejected send is untouched. Dismiss is a 44 px target on a touch screen. The Not confirmed label and the warning strip use the theme's warning text colour, which the projection lifts to 4.5:1 where the warning hue is too pale to read. A composer whose text is unchanged since it last loaded or saved the draft leaves another tab's saved draft when the page is hidden or the composer unmounts; an edit, emptying included, still saves."
     },
     {
       "id": "acp.lost-queued-response",
@@ -5989,6 +6028,27 @@
       "specs": ["src/hooks/useResolvedTheme.test.tsx"],
       "components": ["web/src/hooks/useResolvedTheme.ts", "web/src/hooks/useShikiTheme.ts", "web/src/lib/theme.ts"],
       "notes": "A theme picked in one window repaints every other open window of the browser at once, including already-mounted syntax highlighting; a window refetches the theme when it becomes visible."
+    },
+    {
+      "id": "theme.browser-bar-color",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/lib/theme.test.ts", "tests/theme-switch.spec.ts"],
+      "components": [
+        "web/src/lib/theme.ts",
+        "web/src/components/ClockStrip.tsx",
+        "web/public/theme-bootstrap.js",
+        "web/public/sw.js"
+      ],
+      "notes": "theme-color follows the theme and the surface at the top of the page: a phone's landing page and drawer use the darker one, every other page, sign-in included, the page surface. The cached theme paints it before React and on the offline page. An installed iPhone app ignores theme-color (WebKit 325807) and samples #top-edge, which follows the same surface and a dialog's dim; Chromium has no such strip, so a device is the real check."
+    },
+    {
+      "id": "theme.ios-strip-readd-notice",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/lib/staleIosInstall.test.ts", "tests/theme-switch.spec.ts"],
+      "components": ["web/src/lib/staleIosInstall.ts", "web/src/components/Toasts.tsx"],
+      "notes": "An installed iPhone app added while the page asked for a black status bar is told once, in a light theme on iOS 26 or later, to re-add itself; one added since, or a browser tab, never is. A translucent install still hears of its gap on each launch instead."
     },
     {
       "id": "story.settings-logging-level",
@@ -7053,29 +7113,34 @@
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/components/session-wizard/__tests__/ProjectStep.test.tsx",
         "src/components/session-wizard/__tests__/SessionWizard.projectWorktreeOverride.test.tsx",
-        "src/components/session-wizard/__tests__/SessionWizard.lastProject.test.tsx"
+        "src/components/session-wizard/__tests__/SessionWizard.lastProject.test.tsx",
+        "src/lib/__tests__/aboutRequests.test.ts",
+        "src/__tests__/appBoot.test.tsx"
       ],
       "components": [
         "web/src/App.tsx",
+        "web/src/lib/aboutRequests.ts",
         "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/session-wizard/wizardReducer.ts",
         "web/src/components/session-wizard/steps/ProjectStep.tsx",
         "web/src/components/session-wizard/steps/ImportSessionPicker.tsx",
         "web/src/components/session-wizard/steps/projectPicker.ts",
         "web/src/components/session-wizard/steps/ExtraReposPicker.tsx"
-      ]
+      ],
+      "notes": "Every way a Profile reaches the form (first load, a pick, a served change; in time, late, failed or superseded) leaves the values a form opened on that Profile sends, and Launch waits for them. Every create names the Profile its form shows, also when the last lookup fails. A launch on Server default is not sent once another Profile is served, while that is being checked, when the Daemon about to take it names another one, after a later Launch replaced it, or after its form closed, which a toast says; a sent request is still retried. A form reopened from a background failure names the Profile it was launched on. A failure box asks before it launches again on another Profile. A Daemon change during the first /api/about read asks again and drops the older answer."
     },
     {
       "id": "wizard.served-profile-scope",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/served-profile-browser.spec.ts"],
+      "specs": ["tests/served-profile-browser.spec.ts", "tests/wizard.spec.ts"],
       "components": [
         "web/src/App.tsx",
         "web/src/components/session-wizard/SessionWizard.tsx",
         "web/src/components/session-wizard/steps/projectPicker.ts",
         "web/src/components/session-wizard/steps/ExtraReposPicker.tsx"
       ],
-      "notes": "Both Settings rename origins invalidate implicit authority until refresh or explicit retry succeeds, without old-profile reads or dirty-field loss. Existing explicit-profile and no-default fallback cases remain."
+      "notes": "An open form names the new Profile after a new runtime epoch. Both Settings rename origins invalidate implicit authority until refresh or explicit retry succeeds, without old-profile reads or dirty-field loss. Existing explicit-profile and no-default fallback cases remain."
     },
     {
       "id": "connectivity.poll-abort-deadline.unit",
@@ -7205,15 +7270,15 @@
         "web/src/components/settings/SettingsHeader.tsx",
         "web/src/lib/surfaces.ts"
       ],
-      "notes": "A Settings page other than Skills starts beside the nav with no panel around it, one column up to 760px at every width. Each section is a heading (14px from md up, the uppercase caption on a phone), an optional 13px line under it, then one card of rows (Layout's Diff rows too); a row with a one-line summary is about 60px with a mouse, and its hover tint runs to the card's edges. When most open rows of a section need a restart the heading carries one Needs restart, the rows that need it leave it off and are described by the heading's tag, and the rest say Applies now (Server defaults' plugin row); a section where fewer do keeps it per row, and folded rows keep their own. At 1440px and wider a titled section is two columns 920px wide, a 240px heading column and 640px rows with a 40px gap; untitled content (rows and standalone cards such as Default profile and This device) keeps 760px. #7044. Across 768px, focus on the Back that closes Settings moves to the other layout's Back both ways, and focus on nothing is left alone."
+      "notes": "A Settings page other than Skills starts beside the nav with no panel around it, one column up to 760px at every width. Each section is a heading (14px from md up, the uppercase caption on a phone), an optional 13px line under it, then one card of rows (Layout's Diff rows too); a row with a one-line summary is about 60px with a mouse, and its hover tint runs to the card's edges. When most open rows of a section need a restart the heading carries one Needs restart, the rows that need it leave it off and are described by the heading's tag, and the rest say Applies now (Server defaults' plugin row); a section where fewer do keeps it per row, and folded rows keep their own. At 1440px and wider a titled section is two columns 920px wide, a 240px heading column and 640px rows with a 40px gap; untitled content (rows and standalone cards such as Default profile and This device) keeps 760px. The custom pages follow the same rule: Security's one card has no caption repeating the title; Devices & passkeys, City Hall, Suggestions (Sources, each provider's Kinds and source settings) and each plugin's settings on Plugins are titled sections with their rows, states and buttons in one card; Suggestions' first three rows are one untitled card and its Advanced is the folded card the schema pages use, closed by default, holding the same rows. Across 768px, focus on the Back that closes Settings moves to the other layout's Back both ways, and focus on nothing is left alone. #7044, #7314."
     },
     {
       "id": "settings.row-key-reveal",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/settings-row.spec.ts"],
+      "specs": ["tests/settings-row.spec.ts", "tests/settings-layout.spec.ts"],
       "components": ["web/src/components/settings/SettingRow.tsx"],
-      "notes": "With a mouse the key sits after the label and its tags in the room left on that line, laid over it so it never adds a line or moves the row, invisible until hover or focus and cut to fit with the full key as its title; Tab reaches its copy button, which copies. At 375 it always shows, on its own line under the summary. #5302, #7044."
+      "notes": "With a mouse the key sits after the label and its tags in the room left on that line, laid over it so it never adds a line or moves the row, invisible until hover or focus and cut to fit with the full key as its title; where under 30px is left it reaches back over the line's end, so its copy button shows whole; Tab reaches the copy button, which copies. At 375 it always shows, on its own line under the summary. #5302, #7044."
     },
     {
       "id": "terminal-switch-command-selector-conflict",
@@ -7422,7 +7487,7 @@
       "risk": "medium",
       "specs": ["src/components/settings/__tests__/PluginNotificationsWidget.test.tsx", "src/__tests__/sw.test.ts"],
       "components": ["web/src/components/settings/PluginNotificationsWidget.tsx", "web/public/sw.js"],
-      "notes": "The Daemon's side (silenced plugins, cap, tag, in-use rule and link) is in src/server/plugin_push.rs and src/plugin/phone_push.rs."
+      "notes": "A push with `toast: false` shows a system notification even in a focused window. The Daemon's side (silenced plugins, cap, tag, in-use rule and link) is in src/server/plugin_push.rs and src/plugin/phone_push.rs."
     }
   ]
 }

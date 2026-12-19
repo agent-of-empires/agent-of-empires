@@ -30,6 +30,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       startsWith(github.event.pull_request.head.ref, 'release-plz-')
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-release-plz-tag-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: write
@@ -51,7 +52,9 @@ jobs:
           MERGE: ${{ github.event.pull_request.merge_commit_sha }}
         run: |
           set -euo pipefail
-          git fetch -q origin "refs/pull/$PR/head"
+          # A stalled connection holds git for 300 s.
+          retry() { timeout 60 "$@" || timeout 60 "$@" || timeout 60 "$@"; }
+          retry git fetch -q origin "refs/pull/$PR/head"
           BASE="$(git merge-base FETCH_HEAD "$MERGE~1")"
           MISSED="$(git log --oneline "$BASE..$MERGE~1")"
           if [ -n "$MISSED" ]; then
@@ -85,6 +88,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       !(github.event_name == 'push' && contains(toJSON(github.event.commits.*.message), 'chore: release v'))
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-release-plz-pr-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 45
     # Never cancel: a cancelled run can leave the release PR half-updated.
     concurrency:
       group: release-plz-${{ github.ref }}

@@ -1083,6 +1083,7 @@ async fn test_delete_group_with_sessions_updates_groups_field() {
         op: LifecycleOperation::Launch,
         generation: 1,
         at: crate::time::Timestamp::now(),
+        owner: None,
     });
     storage
         .update(|instances, groups| {

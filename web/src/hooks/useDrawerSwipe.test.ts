@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { renderHook } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { feedDrawerSwipe, useDrawerSwipe, type DrawerSwipeState } from "./useDrawerSwipe";
 
@@ -29,7 +29,7 @@ function swipe(start: Point, ...moves: Point[]) {
   swipeMoves(...moves);
 }
 
-const CLOSED: DrawerSwipeState = { sidebarOpen: false, panelsOpen: false, panelsAvailable: true };
+const CLOSED: DrawerSwipeState = { sidebarOpen: false, panelsOpen: false, panelsAvailable: true, settingsOpen: false };
 
 function mount() {
   const onAction = vi.fn();
@@ -81,6 +81,33 @@ describe("useDrawerSwipe", () => {
     swipe(start, ...moves);
     if (action) expect(onAction).toHaveBeenCalledExactlyOnceWith(action);
     else expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, string, Point, Point, string | null]>([
+    ["a right swipe", "<p></p>", [150, 100], [250, 100], "settings-back"],
+    ["a left swipe", "<p></p>", [250, 100], [150, 100], null],
+    ["from the system's own back strip", "<p></p>", [20, 100], [250, 100], null],
+    ["on a slider", '<input type="range">', [150, 100], [250, 100], null],
+    ["under an open dialog", '<p></p><div aria-modal="true"></div>', [150, 100], [250, 100], null],
+  ])("in Settings, %s", (_label, html, start, end, action) => {
+    document.body.innerHTML = html;
+    onTestFinished(() => void (document.body.innerHTML = ""));
+    const onAction = vi.fn();
+    // A drawer left open before Settings doesn't decide the swipe.
+    renderHook(() => useDrawerSwipe({ ...CLOSED, sidebarOpen: true, settingsOpen: true }, onAction));
+    dispatchTouch("touchstart", [start], document.body.firstElementChild!);
+    swipeMoves(end);
+    expect(onAction.mock.calls).toEqual(action ? [[action]] : []);
+  });
+
+  it("in Settings, a dialog that opens during the swipe keeps it from going back", () => {
+    onTestFinished(() => void (document.body.innerHTML = ""));
+    const onAction = vi.fn();
+    renderHook(() => useDrawerSwipe({ ...CLOSED, settingsOpen: true }, onAction));
+    swipe([150, 100], [180, 100]);
+    document.body.innerHTML = '<div aria-modal="true"></div>';
+    swipeMoves([250, 100]);
+    expect(onAction).not.toHaveBeenCalled();
   });
 
   it("a cancel snaps a live drag back without the action, and neither a page nor the window ends the other's drag", () => {

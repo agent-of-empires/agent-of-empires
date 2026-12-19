@@ -1286,6 +1286,9 @@ fn disclosure_integrations(
             if let Some(command) = &out.command {
                 out.command = Some(super::agent_integration::display_command(command));
             }
+            if !super::agent_integration::applies_sandbox_mounts(plugin_id, integration) {
+                out.sandbox_mounts.clear();
+            }
             if let Some(acp) = &mut out.acp {
                 if acp.env == AcpEnv::default()
                     && super::agent_integration::takes_over(plugin_id, integration)
@@ -4485,6 +4488,38 @@ mod tests {
         assert_eq!(disclosed[0].command.as_deref(), Some("x\\u{202e}tail"));
         // The manifest / launch command stays raw.
         assert_eq!(raw.command.as_deref(), Some("x\u{202e}tail"));
+    }
+
+    #[test]
+    fn disclosure_keeps_only_the_sandbox_mounts_a_launch_applies() {
+        use aoe_plugin_api::agent_integration::{AgentLaunchDeclaration, AgentSandboxMount};
+        let mount = AgentSandboxMount {
+            host_dir: ".claude".into(),
+            container_dir: ".claude".into(),
+            config_dir_env_var: None,
+            copy_files: vec![],
+            copy_dirs: vec![],
+            preserve_files: vec![],
+            native_state: vec![],
+            host_process_markers: vec![],
+            follow_imports_in: vec![],
+            retains_native_resume: false,
+            home_seed_files: vec![],
+        };
+        let launch = AgentIntegrationContribution {
+            tool: "claude".into(),
+            command: Some("claude-next".into()),
+            launch: Some(AgentLaunchDeclaration::default()),
+            sandbox_mounts: vec![mount],
+            ..Default::default()
+        };
+        let mounts = |id: &str, entry: &AgentIntegrationContribution| {
+            disclosure_integrations(id, std::slice::from_ref(entry))[0]
+                .sandbox_mounts
+                .len()
+        };
+        assert_eq!(mounts("aoe.claude", &launch), 1);
+        assert_eq!(mounts("acme.claude", &launch), 0);
     }
 
     fn acp_integration() -> AgentIntegrationContribution {

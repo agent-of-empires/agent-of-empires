@@ -603,7 +603,7 @@ fn plain(s: &str) -> String {
 
 /// `plain` for text shown on a single line: line breaks cannot start a second
 /// one, and a tab becomes a space.
-fn plain_line(s: &str) -> String {
+pub(crate) fn plain_line(s: &str) -> String {
     plain(s).replace('\n', "\u{fffd}").replace('\t', " ")
 }
 
@@ -725,6 +725,9 @@ fn ago_label(secs: i64) -> String {
 
 /// `initial_prompt_error_code` values from the daemon.
 const FOLDER_NOT_TRUSTED: &str = "agent_folder_not_trusted";
+/// The trust dialog with pre-trust in effect: a new Session would ask again, so it
+/// is never retried.
+const FOLDER_TRUST_REFUSED: &str = "agent_folder_trust_refused";
 const BYPASS_NOT_ACCEPTED: &str = "agent_bypass_not_accepted";
 
 /// How long a dismissed row stays listed so `z` can undo it.
@@ -1853,10 +1856,12 @@ impl SuggestionsView {
         if let Some((_, code)) = store.blocked_prompt(item) {
             let next = match code.as_deref() {
                 _ if self.retries(store, item, block) => "Enter tries again".to_string(),
-                Some(FOLDER_NOT_TRUSTED) if self.pretrusted => {
+                Some(FOLDER_NOT_TRUSTED) if !self.pretrusted => {
+                    format!("{} turn on pre-trust", self.key_label('t'))
+                }
+                Some(FOLDER_NOT_TRUSTED | FOLDER_TRUST_REFUSED) => {
                     "trust the folder in the Session · Enter opens it".to_string()
                 }
-                Some(FOLDER_NOT_TRUSTED) => format!("{} turn on pre-trust", self.key_label('t')),
                 Some(BYPASS_NOT_ACCEPTED) => {
                     "accept Bypass Permissions once in the Session · Enter opens it".to_string()
                 }
@@ -2369,6 +2374,13 @@ impl SuggestionsFeed {
             }
         }
         Some(format!("Starts with {}", parts.join(" · ")))
+    }
+
+    /// Provider display name for `id`, sanitized for one line, falling back to
+    /// the id when no provider in the loaded snapshot carries a name.
+    pub(super) fn provider_label(&self, id: &str) -> String {
+        self.provider(id)
+            .map_or_else(|| plain_line(id), |p| plain_line(&p.name))
     }
 
     /// The provider's name and the item's `source_url` when it is an
@@ -3305,14 +3317,16 @@ mod tests {
     }
 
     #[test]
-    fn a_session_not_made_by_one_click_start_or_now_stale_is_opened_not_retried() {
+    fn a_session_not_made_by_one_click_start_stale_or_refused_trust_is_opened_not_retried() {
         let mut rig = blocked_rig("agent_folder_not_trusted");
         rig.view.pretrusted = true;
-        for (via, stale) in [
-            (None, false),
-            (Some("wizard"), false),
-            (Some("start"), true),
+        for (via, stale, code) in [
+            (None, false, FOLDER_NOT_TRUSTED),
+            (Some("wizard"), false, FOLDER_NOT_TRUSTED),
+            (Some("start"), true, FOLDER_NOT_TRUSTED),
+            (Some("start"), false, FOLDER_TRUST_REFUSED),
         ] {
+            rig.store.blocked_prompts.get_mut("s1").unwrap().1 = Some(code.into());
             let item = &mut rig.store.snapshot.as_mut().unwrap().items[0];
             item.stale = stale;
             item.started_session.as_mut().unwrap().started_via = via.map(Into::into);

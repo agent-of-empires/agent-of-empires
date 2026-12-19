@@ -4,15 +4,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TerminalConnectionBanners } from "../TerminalConnectionBanners";
 
-const props = { connected: false, reconnecting: true, retryCount: 1, maxRetries: 7, onRetry: () => {} };
-
 afterEach(cleanup);
 
 describe("TerminalConnectionBanners", () => {
   it("spins and disables Restart until the restart settles", async () => {
     let settle!: () => void;
     const onRestart = vi.fn(() => new Promise<void>((resolve) => (settle = resolve)));
-    render(<TerminalConnectionBanners {...props} reconnecting={false} paneDead onRestart={onRestart} />);
+    render(<TerminalConnectionBanners banner="exited" onRetry={() => {}} onRestart={onRestart} />);
     const button = screen.getByRole("button", { name: "Restart" }) as HTMLButtonElement;
     expect(button.querySelector(".animate-spin")).toBeNull();
 

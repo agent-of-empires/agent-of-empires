@@ -390,6 +390,9 @@ impl Instance {
         progress: Option<&dyn Fn(crate::session::config::repo_config::HookProgress)>,
         launch_generation: Option<u64>,
     ) -> Result<()> {
+        if let Some(generation) = launch_generation {
+            self.set_launch_owner(store, generation, None)?;
+        }
         if self.is_sandboxed() {
             self.ensure_sandbox_launchable(store)?;
         }
@@ -442,6 +445,9 @@ impl Instance {
                 launch_generation,
                 Self::mint_before_start_env,
             )?;
+            if let Some(generation) = launch_generation {
+                self.set_launch_owner(store, generation, None)?;
+            }
             if let (Some((hook_cmds, from_repo)), Some(sandbox)) =
                 (on_launch_hooks.as_ref(), self.sandbox_info.as_ref())
             {

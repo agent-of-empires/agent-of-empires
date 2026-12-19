@@ -1042,9 +1042,16 @@ export interface ActivityRow {
   originSession?: string;
   /** A `user_prompt` row whose send failed while the composer held newer text: shown, never delivered. */
   notSent?: true;
+  /** On a Not sent row: its text was restored to the composer, so the row is shown and stored only once a same-id server row lands (which clears this flag). */
+  restored?: true;
+  /** On a restored carrier: the strip message it raised, cleared when its server row lands. Memory only, never stored. */
+  restoredMessage?: string;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;
+  /** On a Not confirmed row: the receipt's message, raised once as the strip's error if the server row lands first.
+   *  Memory only, never stored. */
+  unconfirmedMessage?: string;
   /** On a Not sent or Not confirmed row: why, from the failed send (the Daemon's status and trimmed detail). */
   sendFailure?: string;
   /** On an optimistic `user_prompt` row: the last server row when it was sent, null for an empty transcript, unset if
@@ -1059,10 +1066,14 @@ export interface ActivityRow {
   asyncSubagent?: boolean;
   /** A `message` row that opens a new agent message, so its text starts a new paragraph. */
   messageStart?: boolean;
+  /** On rows of a Turn no prompt opened: the seq that opened it. */
+  unpromptedTurn?: number;
+  /** From a conversation an import or a fork replayed: `at` is when it was loaded, not sent. */
+  imported?: boolean;
   at: string; // ISO-8601
 }
 
-export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "unknown";
+export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "history" | "unknown";
 
 /** Wire mirror of the Rust `TranscriptRow` (src/acp/transcript.rs). */
 export interface TranscriptRow {
@@ -1087,6 +1098,8 @@ export interface TranscriptRow {
   elicitation_answers?: ElicitationAnswer[];
   async_subagent?: boolean;
   message_start?: boolean;
+  unprompted_turn?: number;
+  imported?: boolean;
 }
 
 export type TranscriptDelta =
@@ -1151,6 +1164,8 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
       : {}),
     ...(row.async_subagent ? { asyncSubagent: true } : {}),
     ...(row.message_start ? { messageStart: true } : {}),
+    ...(row.unprompted_turn !== undefined ? { unpromptedTurn: row.unprompted_turn } : {}),
+    ...(row.imported ? { imported: true } : {}),
   };
 }
 

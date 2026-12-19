@@ -18,9 +18,21 @@ export type AgentLifecycleInfo =
       replacement: string | null;
     };
 
+/** Published suggestion that started a Session, with its provider's display name. */
+export interface SessionSuggestion {
+  provider_id: string;
+  /** The provider's manifest name; `provider_id` when the provider is gone. */
+  provider_name?: string;
+  id: string;
+  profile?: string | null;
+  source_url?: string | null;
+}
+
 export interface SessionResponse {
   id: string;
   idempotency_key?: string | null;
+  /** Suggestion this Session was started from, when any. */
+  suggestion?: SessionSuggestion | null;
   parent_session_id?: string | null;
   title: string;
   project_path: string;
@@ -51,7 +63,8 @@ export interface SessionResponse {
   last_error_evidence?: OperationErrorEvidence | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
-  /** `agent_folder_not_trusted`, `agent_bypass_not_accepted`, or absent for other causes. */
+  /** `agent_folder_not_trusted`, `agent_folder_trust_refused`, `agent_bypass_not_accepted`, or absent for other
+   *  causes. */
   initial_prompt_error_code?: string | null;
   branch: string | null;
   main_repo_path: string | null;

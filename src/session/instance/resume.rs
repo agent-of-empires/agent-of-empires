@@ -50,6 +50,12 @@ pub(crate) struct RevivalTarget {
     pub(crate) state: crate::tmux::utils::PaneProbe,
 }
 
+impl RevivalTarget {
+    pub(crate) fn observation(&self) -> &LegacyToolObservation {
+        &self.pane
+    }
+}
+
 pub(crate) struct PreparedLaunchReservation {
     pub(crate) generation: u64,
     pub(super) revival: Option<RevivalTarget>,
@@ -502,6 +508,26 @@ impl Instance {
         let storage = crate::session::storage::Storage::new(&profile, self.resolve_file_watch())
             .context("failed to open lifecycle lock storage")?;
         let outcome = self.orchestrate_resume_launch_in(&storage, size, skip_on_launch, options);
+        if let Some(pending) = outcome
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<crate::session::storage::RefusedLaunchRelease>())
+        {
+            crate::session::storage::retry_deferred_lifecycle_release(
+                true,
+                || {
+                    crate::session::SessionStore::release_lifecycle_reservation(
+                        &storage,
+                        &self.id,
+                        crate::session::LifecycleRelease::RefusedLaunch(pending.status),
+                        pending.generation,
+                        None,
+                    )
+                },
+                std::thread::sleep,
+            )?;
+            return outcome;
+        }
         let Some(pending) = outcome
             .as_ref()
             .err()
@@ -931,7 +957,15 @@ impl Instance {
         reservation: PreparedLaunchReservation,
         hook_result: Result<()>,
     ) -> Result<StartOutcome> {
-        self.finish_reserved_launch_inner(storage, size, options, reservation, hook_result, None)
+        self.finish_reserved_launch_with_receipt(
+            storage,
+            size,
+            options,
+            reservation,
+            hook_result,
+            |_| Ok(()),
+        )
+        .map(|(outcome, _)| outcome)
     }
 
     pub(crate) fn finish_reserved_terminal_start(
@@ -950,9 +984,32 @@ impl Instance {
             reservation,
             hook_result,
             Some(prior_session_id),
+            |_| Ok(()),
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn finish_reserved_launch_with_receipt(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        size: Option<(u16, u16)>,
+        options: ResumeLaunchOptions,
+        reservation: PreparedLaunchReservation,
+        hook_result: Result<()>,
+        check_admission: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<(StartOutcome, Option<std::sync::Arc<LegacyToolObservation>>)> {
+        self.finish_reserved_launch_inner(
+            storage,
+            size,
+            options,
+            reservation,
+            hook_result,
+            None,
+            check_admission,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_reserved_launch_inner(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -961,7 +1018,8 @@ impl Instance {
         reservation: PreparedLaunchReservation,
         hook_result: Result<()>,
         prior_session_id: Option<&mut Option<String>>,
-    ) -> Result<StartOutcome> {
+        check_admission: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<(StartOutcome, Option<std::sync::Arc<LegacyToolObservation>>)> {
         let PreparedLaunchReservation {
             generation,
             revival,
@@ -970,6 +1028,9 @@ impl Instance {
         self.launch_created_pane = false;
         let (_title_lock, _lifecycle_lock) =
             self.reacquire_launch_locks_after_hooks(storage, generation, hook_result)?;
+        if let Err(error) = check_admission(self) {
+            return Err(self.release_blocked_launch(storage, generation, error));
+        }
         let ResumeLaunchOptions {
             resume_policy,
             restart,
@@ -1041,7 +1102,7 @@ impl Instance {
                             }
                         };
                     }
-                    return outcome;
+                    return outcome.map(|outcome| (outcome, None));
                 }
                 let (probe, prior) = born
                     .as_ref()
@@ -1067,13 +1128,15 @@ impl Instance {
             }
         };
         if let StartOutcome::Indeterminate { cause } = outcome {
-            return self.preserve_indeterminate_launch(
-                storage,
-                generation,
-                &probe,
-                sandbox_prior.as_ref(),
-                cause,
-            );
+            return self
+                .preserve_indeterminate_launch(
+                    storage,
+                    generation,
+                    &probe,
+                    sandbox_prior.as_ref(),
+                    cause,
+                )
+                .map(|outcome| (outcome, None));
         }
         let expected = matches!(
             outcome,
@@ -1082,13 +1145,15 @@ impl Instance {
         .then_some(&probe.expected);
         if let Err(error) = self.commit_lifecycle_launch(storage, generation, restart, expected) {
             if let Some(&cause) = error.downcast_ref::<LaunchIndeterminateCause>() {
-                return self.preserve_indeterminate_launch(
-                    storage,
-                    generation,
-                    &probe,
-                    sandbox_prior.as_ref(),
-                    cause,
-                );
+                return self
+                    .preserve_indeterminate_launch(
+                        storage,
+                        generation,
+                        &probe,
+                        sandbox_prior.as_ref(),
+                        cause,
+                    )
+                    .map(|outcome| (outcome, None));
             }
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
@@ -1096,7 +1161,7 @@ impl Instance {
         if let Some(prior_session_id) = prior_session_id {
             *prior_session_id = abandoned.filter(|sid| self.agent_session_id.as_ref() != Some(sid));
         }
-        Ok(outcome)
+        Ok((outcome, probe.pane))
     }
 
     /// Tear down the outgoing pane, carry the conversation, then build the
@@ -2299,10 +2364,8 @@ mod tests {
             let _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &tmux_name])
                 .output();
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(tmux_name);
             let outcome = inst.start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow);
-            let _ = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &tmux_name])
-                .output();
 
             assert_eq!(
                 outcome.unwrap(),

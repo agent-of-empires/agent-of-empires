@@ -59,6 +59,15 @@ pub struct TranscriptRow {
     /// client keeps it apart from the previous one's text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_start: bool,
+    /// On rows of a Turn no prompt opened (a background task, a wakeup, a resumed
+    /// rate limit): the seq of the event that opened it, so a client can tell
+    /// where that Turn starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unprompted_turn: Option<u64>,
+    /// A row of a conversation that predates the log, replayed by an import or a fork:
+    /// `at` is when it was loaded, not when it was sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,7 +183,7 @@ impl ToolLifecycle {
 
 /// Bump when `observe_prior` or [`TranscriptPrefixState`] changes meaning, so
 /// stored prefix states are rebuilt.
-pub const TRANSCRIPT_FOLD_VERSION: u32 = 4;
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 5;
 
 /// Everything `observe_prior` keeps, so a fold can resume after a stored
 /// prefix exactly as if it had observed that prefix itself.
@@ -194,6 +203,9 @@ pub struct TranscriptPrefixState {
     turn_active: bool,
     turn_has_output: bool,
     steering: bool,
+    unprompted_turn: Option<u64>,
+    #[serde(default)]
+    imported: Option<bool>,
 }
 
 /// The fields that decide which group and message start a chunk row gets.
@@ -208,6 +220,9 @@ pub struct TranscriptGrouping {
     turn_active: bool,
     turn_has_output: bool,
     steering: bool,
+    unprompted_turn: Option<u64>,
+    #[serde(default)]
+    imported: Option<bool>,
 }
 
 /// Folds the ACP `Event` stream into an ordered [`TranscriptRow`] list.
@@ -244,8 +259,15 @@ pub struct TranscriptModel {
     turn_has_output: bool,
     /// Whether a mid-turn prompt steers the running turn rather than opening a new one.
     steering: bool,
+    /// The seq that opened the running Turn when no prompt did, stamped on its rows.
+    unprompted_turn: Option<u64>,
+    /// Whether the events being folded are a replayed conversation, stamped on its rows.
+    /// `None` before the log's first prompt or session assignment.
+    imported: Option<bool>,
     /// The client holds no rows below this model's, so an open tool's terminal needs a start.
     prior_rows_unseen: bool,
+    /// When the event being folded was recorded, for rows rebuilt from the log.
+    recorded_at: Option<Timestamp>,
 }
 
 impl TranscriptModel {
@@ -317,7 +339,10 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
+            imported,
             prior_rows_unseen: _,
+            recorded_at: _,
         } = self;
         TranscriptPrefixState {
             last_seq: *last_seq,
@@ -336,6 +361,8 @@ impl TranscriptModel {
             turn_active: *turn_active,
             turn_has_output: *turn_has_output,
             steering: *steering,
+            unprompted_turn: *unprompted_turn,
+            imported: *imported,
         }
     }
 
@@ -358,7 +385,10 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
+            imported,
             prior_rows_unseen: _,
+            recorded_at: _,
         } = self;
         TranscriptGrouping {
             open_message_group: open_message_group.clone(),
@@ -370,6 +400,8 @@ impl TranscriptModel {
             turn_active: *turn_active,
             turn_has_output: *turn_has_output,
             steering: *steering,
+            unprompted_turn: *unprompted_turn,
+            imported: *imported,
         }
     }
 
@@ -386,6 +418,8 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
+            imported,
         } = grouping;
         Self {
             open_message_group,
@@ -397,6 +431,8 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
+            imported,
             last_seq,
             ..Self::default()
         }
@@ -418,6 +454,8 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
+            imported,
         } = prefix;
         Self {
             rows: Vec::new(),
@@ -437,7 +475,38 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            unprompted_turn,
+            imported,
             prior_rows_unseen: false,
+            recorded_at: None,
+        }
+    }
+
+    /// Seed the Turn a page starts in, for a fold with no stored state below it.
+    pub(crate) fn set_unprompted_turn(&mut self, unprompted_turn: Option<u64>) {
+        self.unprompted_turn = unprompted_turn;
+    }
+
+    /// [`Self::set_unprompted_turn`] for whether the page starts in imported history.
+    pub(crate) fn set_imported(&mut self, imported: Option<bool>) {
+        self.imported = imported;
+    }
+
+    /// Imported history runs from a replayed prompt to the next live one. An import assigns
+    /// the session after its replay, so a Turn the agent then starts by itself is live too.
+    /// The replay of a compacted conversation opens with the compaction.
+    fn observe_import(&mut self, event: &Event) {
+        match event {
+            Event::UserPromptSent { origin, .. } => {
+                self.imported = Some(*origin == crate::daemon::PromptOrigin::History)
+            }
+            Event::UserDiffCommentsPrompt { .. } | Event::AcpSessionAssigned { .. } => {
+                self.imported = Some(false)
+            }
+            Event::ConversationCompacted => {
+                self.imported.get_or_insert(true);
+            }
+            _ => {}
         }
     }
 
@@ -452,7 +521,8 @@ impl TranscriptModel {
             return;
         }
         self.last_seq = seq;
-        self.observe_turn(event);
+        self.observe_import(event);
+        self.observe_turn(seq, event);
         self.close_groups(event);
         match event {
             Event::ToolCallStarted { tool_call }
@@ -521,13 +591,22 @@ impl TranscriptModel {
     }
 
     /// The turn flags `apply_event` leaves, judged from tool lifecycles instead of rows.
-    fn observe_turn(&mut self, event: &Event) {
+    fn observe_turn(&mut self, seq: u64, event: &Event) {
         match event {
-            Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => {
-                self.begin_turn()
+            Event::UserPromptSent { synthesized, .. } => {
+                self.begin_turn();
+                self.unprompted_turn = synthesized.then_some(seq);
+            }
+            Event::UserDiffCommentsPrompt { .. } => {
+                self.begin_turn();
+                self.unprompted_turn = None;
             }
             Event::PromptCapabilities { steering, .. } => self.steering = *steering,
-            Event::Stopped { .. } | Event::IncompatibleAgent { .. } => self.turn_active = false,
+            Event::Stopped { .. } => {
+                self.turn_active = false;
+                self.unprompted_turn = Some(seq);
+            }
+            Event::IncompatibleAgent { .. } => self.turn_active = false,
             Event::AgentStartupError { .. } => {
                 self.turn_active = false;
                 self.turn_has_output = true;
@@ -561,12 +640,27 @@ impl TranscriptModel {
         }
     }
 
+    /// [`Self::apply_event`] for an event read back from the log: its rows carry
+    /// `recorded_at` rather than the time of the replay.
+    pub fn apply_recorded_event(
+        &mut self,
+        seq: u64,
+        event: &Event,
+        recorded_at: Option<Timestamp>,
+    ) -> Vec<TranscriptDelta> {
+        self.recorded_at = recorded_at;
+        let deltas = self.apply_event(seq, event);
+        self.recorded_at = None;
+        deltas
+    }
+
     /// Apply one event at `seq`, returning the row changes it produced.
     pub fn apply_event(&mut self, seq: u64, event: &Event) -> Vec<TranscriptDelta> {
         if seq <= self.last_seq {
             return Vec::new();
         }
         self.last_seq = seq;
+        self.observe_import(event);
         self.close_groups(event);
 
         match event {
@@ -607,6 +701,8 @@ impl TranscriptModel {
                 ..
             } => {
                 self.begin_turn();
+                // A resume has no prompt row, so its rows read as a Turn of their own.
+                self.unprompted_turn = synthesized.then_some(seq);
                 // A rate-limit resume continuation replays a prompt the user
                 // already saw once, before the park; render nothing so the
                 // transcript reads as an uninterrupted continuation instead
@@ -619,6 +715,7 @@ impl TranscriptModel {
                         _ => format!("user-seq-{seq}"),
                     };
                     let mut row = self.grouped_row(id, TranscriptRowKind::UserPrompt, text.clone());
+                    self.stamp(&mut row);
                     row.attachments = attachments.clone();
                     row.origin_plugin = origin_plugin.clone();
                     row.origin_session = origin_session.clone();
@@ -642,6 +739,7 @@ impl TranscriptModel {
                 assembled_markdown,
             } => {
                 self.begin_turn();
+                self.unprompted_turn = None;
                 let mut row = self.grouped_row(
                     format!("user-seq-{seq}"),
                     TranscriptRowKind::UserDiffComments,
@@ -748,6 +846,8 @@ impl TranscriptModel {
                     ));
                 }
                 self.turn_active = false;
+                // Rows after this belong to whatever Turn comes next, until a prompt opens one.
+                self.unprompted_turn = Some(seq);
                 deltas
             }
             // The failure itself is the turn's visible product, so no empty-output notice.
@@ -982,7 +1082,7 @@ impl TranscriptModel {
             title,
             args_preview,
             prompt,
-            started_at.unwrap_or_else(Timestamp::now),
+            started_at.unwrap_or_else(|| self.clock()),
             diffs,
         );
         if !synthesized.is_empty() {
@@ -1013,6 +1113,11 @@ impl TranscriptModel {
             }
         }
         vec![patch(row)]
+    }
+
+    /// When the event being folded happened: its recorded time on a rebuild, now when live.
+    fn clock(&self) -> Timestamp {
+        self.recorded_at.unwrap_or_else(Timestamp::now)
     }
 
     /// Synthesize a `tool_start` for a call first seen by a later frame, so a card renders.
@@ -1085,7 +1190,7 @@ impl TranscriptModel {
     /// Close every `tool_start` without a terminal row with a `tool_stopped`
     /// carrying any buffered output.
     fn sweep_open_tools(&mut self, seq: u64) -> Vec<TranscriptDelta> {
-        let now = Timestamp::now();
+        let now = self.clock();
         let mut deltas = Vec::new();
         for index in 0..self.tools.len() {
             let (id, tool) = self.tools.get_index_mut(index).expect("tool index");
@@ -1130,7 +1235,23 @@ impl TranscriptModel {
         removed
     }
 
-    fn append(&mut self, row: TranscriptRow) -> TranscriptDelta {
+    /// Tool rows keep the times their payload carries.
+    fn stamp(&self, row: &mut TranscriptRow) {
+        let carries_own_time = matches!(
+            row.kind,
+            TranscriptRowKind::ToolStart
+                | TranscriptRowKind::ToolComplete
+                | TranscriptRowKind::ToolError
+        );
+        if let Some(at) = self.recorded_at.filter(|_| !carries_own_time) {
+            row.at = at;
+        }
+    }
+
+    fn append(&mut self, mut row: TranscriptRow) -> TranscriptDelta {
+        self.stamp(&mut row);
+        row.unprompted_turn = self.unprompted_turn;
+        row.imported = self.imported == Some(true);
         self.row_ids.insert(row.id.clone());
         self.row_seq.insert(row.id.clone(), self.last_seq);
         self.rows.push(row.clone());
@@ -1246,6 +1367,8 @@ impl TranscriptRow {
             elicitation_answers: Vec::new(),
             async_subagent: false,
             message_start: false,
+            unprompted_turn: None,
+            imported: false,
         }
     }
 }
@@ -1525,6 +1648,85 @@ mod tests {
         }
     }
 
+    /// Rebuilt rows carry the logged time, except tool rows, which keep their payload's.
+    #[test]
+    fn replayed_rows_carry_the_time_the_event_was_recorded() {
+        let mut m = TranscriptModel::new();
+        m.apply_recorded_event(1, &prompt("hi"), Some(at(10)));
+        m.apply_recorded_event(2, &chunk("reply"), Some(at(20)));
+        m.apply_recorded_event(3, &started(tool("t", "Bash")), Some(at(30)));
+        m.apply_recorded_event(4, &chunk("more"), None);
+        let times: Vec<_> = m.rows().iter().map(|r| (r.kind, r.at)).collect();
+        assert_eq!(times[0], (TranscriptRowKind::UserPrompt, at(10)));
+        assert_eq!(times[1], (TranscriptRowKind::Message, at(20)));
+        assert_eq!(times[2], (TranscriptRowKind::ToolStart, at(100)));
+        assert!(
+            times[3].1 > at(1_000_000),
+            "a live event keeps its arrival time"
+        );
+        // A start synthesized for an update with no start time takes the recorded time.
+        m.apply_recorded_event(5, &updated("u", Some("Read"), None, None), Some(at(40)));
+        let start = m.rows().iter().find(|r| r.id == "start-u").unwrap();
+        assert_eq!(start.at, at(40));
+    }
+
+    /// A replayed conversation is marked until its load ends or a live prompt follows it.
+    #[test]
+    fn rows_of_a_replayed_conversation_are_marked_imported() {
+        let replayed = |text: &str| {
+            let mut event = prompt(text);
+            if let Event::UserPromptSent { origin, .. } = &mut event {
+                *origin = crate::daemon::PromptOrigin::History;
+            }
+            event
+        };
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "native".into(),
+        };
+        let log = [
+            (Event::ConversationCompacted, true),
+            (chunk("after compaction"), true),
+            (replayed("loaded"), true),
+            (chunk("loaded reply"), true),
+            (assigned, false),
+            (chunk("woke up"), false),
+            (Event::ConversationCompacted, false),
+            (replayed("forked"), true),
+            (chunk("forked reply"), true),
+            (prompt("live"), false),
+            (chunk("live reply"), false),
+        ];
+        let mut whole = TranscriptModel::new();
+        let mut prior = TranscriptModel::new();
+        for (seq, (event, imported)) in (1..).zip(&log) {
+            // A page folded from a stored state marks its rows as the whole log does.
+            let mut page = TranscriptModel::from_grouping(prior.grouping(), seq - 1);
+            whole.apply_event(seq, event);
+            page.apply_event(seq, event);
+            prior.observe_prior(seq, event);
+            assert_eq!(whole.imported, Some(*imported), "{event:?}");
+            for row in page.rows() {
+                assert_eq!(row.imported, *imported, "{row:?}");
+            }
+        }
+        let marked: Vec<_> = whole
+            .rows()
+            .iter()
+            .filter(|row| row.imported && row.kind != TranscriptRowKind::Compacted)
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                "after compaction",
+                "loaded",
+                "loaded reply",
+                "forked",
+                "forked reply"
+            ]
+        );
+    }
+
     /// A batch merge is the per-row upsert the snapshot path used, in the same
     /// order: repeats inside one batch and against rows already held land in
     /// their first position, and a repeated tool start still merges.
@@ -1754,6 +1956,8 @@ mod tests {
             message("y", None),
             message("z", Some("m-3")),
             stopped("end_turn"),
+            // A Turn no prompt opened, such as a finished background task.
+            message("later", Some("m-4")),
         ];
         for since in 0..=log.len() {
             let (expected, expected_deltas) = resume(TranscriptModel::new(), &log, 0, since);

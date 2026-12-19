@@ -87,7 +87,7 @@ describe("PluginSettingsSections", () => {
     const { rerender } = render(
       <PluginSettingsSections schema={SCHEMA} settings={{ plugins: {} }} onSaveField={async () => true} />,
     );
-    expect(screen.getByText("acme.kit")).toBeTruthy();
+    expect(screen.getByText("acme.kit settings")).toBeTruthy();
     expect(screen.queryByText("Idle Decay")).toBeNull();
     expect(screen.getByDisplayValue("3")).toBeTruthy();
     rerender(

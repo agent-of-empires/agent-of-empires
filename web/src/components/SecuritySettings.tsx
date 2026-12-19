@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CARD, CAPTION } from "../lib/surfaces";
+import { CARD } from "../lib/surfaces";
 
 import { fetchAbout, type ServerAbout } from "../lib/api";
 
@@ -39,8 +39,6 @@ export function SecuritySettings() {
 
   return (
     <div>
-      <h3 className={CAPTION}>Security</h3>
-
       {loadError && <p className="text-[13px] md:text-body text-status-error mb-3">Could not load server status.</p>}
 
       <div className={`${CARD} py-2`}>

@@ -21,7 +21,7 @@ pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
 pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
-pub(crate) use session::{submit_text, InputPane, SubmitText};
+pub(crate) use session::{InputPane, InputTargetChanged};
 pub use session::{
     PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
     VT_OWNER_TTL,
@@ -37,25 +37,11 @@ pub use utils::{attach_return_hint, first_pane_id, tmux_prefix_display};
 pub(crate) use session_kind::{append_session_kind_args, SessionKind};
 
 #[doc(hidden)]
-#[cfg(feature = "e2e-tests")]
+#[cfg(debug_assertions)]
 pub fn tmux_pipe_version_supported(version: &str) -> bool {
     #[cfg(unix)]
     {
         vt::parse_tmux_pipe_support(version) == Some(true)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = version;
-        false
-    }
-}
-
-#[doc(hidden)]
-#[cfg(feature = "e2e-tests")]
-pub fn tmux_pipe_input_version_supported(version: &str) -> bool {
-    #[cfg(unix)]
-    {
-        vt::parse_tmux_pipe_input_support(version) == Some(true)
     }
     #[cfg(not(unix))]
     {
@@ -246,6 +232,10 @@ pub(crate) fn tmux_command() -> Command {
             cmd.arg("-L").arg(name);
         }
         None => {}
+    }
+    // The first command starts the server, which gives its environment to every pane.
+    for name in env::SECRET_ENV {
+        cmd.env_remove(name);
     }
     // Attach runs while aoe ignores SIGINT/SIGQUIT, and SIG_IGN survives exec;
     // restore defaults so Ctrl+C still works in a hung tmux child.
@@ -521,6 +511,14 @@ impl TmuxCommandDeadline {
     }
 
     pub(crate) fn run(&self, cmd: &mut Command) -> std::io::Result<Output> {
+        self.run_with_stdin(cmd, Stdio::null())
+    }
+
+    pub(crate) fn run_with_stdin(
+        &self,
+        cmd: &mut Command,
+        stdin: Stdio,
+    ) -> std::io::Result<Output> {
         let remaining = self.remaining();
         if remaining.is_zero() {
             return Err(std::io::Error::new(
@@ -528,7 +526,7 @@ impl TmuxCommandDeadline {
                 "tmux operation deadline elapsed",
             ));
         }
-        run_tmux_command_with_timeout_inner(cmd, remaining)
+        run_tmux_command_with_timeout_inner(cmd.stdin(stdin), remaining)
     }
 }
 #[cfg(test)]
@@ -542,7 +540,6 @@ fn run_tmux_command_with_timeout_inner(
 ) -> std::io::Result<Output> {
     #[cfg(test)]
     TMUX_COMMAND_EXECUTIONS.with(|count| count.set(count.get() + 1));
-    cmd.stdin(Stdio::null());
     match crate::process::run_with_timeout(cmd, timeout)? {
         Some(output) => Ok(output),
         None => Err(std::io::Error::new(
@@ -2321,6 +2318,23 @@ pub(crate) fn session_exists_live(name: &str) -> bool {
     run_tmux_command_with_timeout(&mut command)
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// tmux answered that the named session, or the whole server, does not exist.
+pub(crate) fn tmux_session_absent(stderr: &[u8]) -> bool {
+    tmux_no_server_running(stderr)
+        || String::from_utf8_lossy(stderr)
+            .lines()
+            .any(|line| line.trim().starts_with("can't find "))
+}
+
+/// `true` only when tmux confirmed the session is absent; a timeout or spawn
+/// failure is not evidence of absence.
+pub(crate) fn session_confirmed_absent_live(name: &str) -> bool {
+    let mut command = tmux_query_command();
+    command.args(["has-session", "-t"]).arg(format!("={name}"));
+    run_tmux_command_with_timeout(&mut command)
+        .is_ok_and(|o| !o.status.success() && tmux_session_absent(&o.stderr))
 }
 
 /// Session liveness for a **render path**, answered from the shared snapshot

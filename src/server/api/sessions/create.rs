@@ -1006,6 +1006,7 @@ pub(crate) struct CreateHookPlan {
     pub(crate) hooks: Option<crate::session::config::repo_config::ResolvedHooks>,
     /// Approved hashes to persist before provisioning; absent when no new trust is needed.
     pub(crate) trust_write: Option<(Option<String>, Option<String>)>,
+    mcp_refresh_review: Option<crate::daemon::CreationTrustFingerprint>,
     /// Repo hooks replace global and profile ones per type, so this is per type too.
     pub(crate) on_create_from_repo: bool,
     /// The caller chose to create without setup: no `on_create` hook runs.
@@ -1042,8 +1043,8 @@ pub(crate) fn resolve_create_hook_plan(
     use crate::session::config::repo_config::{self, TrustSurface};
 
     let trust = read_creation_trust(project_path, scratch)?;
-    if expected_review.is_some_and(|expected| *expected != creation_trust_fingerprint(base, &trust))
-    {
+    let review = creation_trust_fingerprint(base, &trust);
+    if expected_review.is_some_and(|expected| *expected != review) {
         return Err(CreationTrustChanged.into());
     }
     if trust_hooks_requested == Some(true) && expected_review.is_none() {
@@ -1100,6 +1101,8 @@ pub(crate) fn resolve_create_hook_plan(
     Ok(CreateHookPlan {
         hooks,
         trust_write,
+        mcp_refresh_review: (!trust.mcp.needs_trust() || trust_hooks_requested == Some(true))
+            .then_some(review),
         on_create_from_repo,
         skip_on_create: false,
     })
@@ -1141,12 +1144,23 @@ pub(crate) fn run_create_hooks(
             )?;
         }
     } else {
-        repo_config::execute_hooks_streamed(
-            plan.on_create(),
-            instance.hook_workdir(plan.on_create_from_repo),
-            progress,
-            &hook_env,
-        )?;
+        let workdir = instance.hook_workdir(plan.on_create_from_repo);
+        let refresh = plan
+            .mcp_refresh_review
+            .as_ref()
+            .filter(|_| plan.on_create_from_repo)
+            .and_then(|review| {
+                repo_config::ProjectMcpRefresh::prepare(workdir, review)
+                    .inspect_err(|error| {
+                        tracing::warn!(path = %workdir.display(), %error, "could not check MCP trust before creation hooks");
+                    })
+                    .ok()
+                    .flatten()
+            });
+        repo_config::execute_hooks_streamed(plan.on_create(), workdir, progress, &hook_env)?;
+        if let Err(error) = refresh.map_or(Ok(()), repo_config::ProjectMcpRefresh::finish) {
+            tracing::warn!(path = %workdir.display(), %error, "could not refresh MCP trust after creation hooks");
+        }
     }
     Ok(())
 }
@@ -1522,6 +1536,8 @@ pub(crate) struct CreateOrigin {
     pub(crate) level_check: Option<LevelCheck>,
     /// The caller did not choose a sandbox, so the body's `false` gives way to the default.
     pub(crate) sandbox_omitted: bool,
+    /// When the create was requested; a batch shares one so its creates share one fetch.
+    pub(crate) requested: Option<std::time::Instant>,
 }
 
 pub(crate) type LevelCheck = Box<
@@ -1543,6 +1559,7 @@ impl CreateOrigin {
             level_elevated: true,
             level_check: None,
             sandbox_omitted: false,
+            requested: None,
         }
     }
 }
@@ -1566,6 +1583,7 @@ pub(crate) async fn create_session_with(
         level_elevated,
         level_check,
         sandbox_omitted,
+        requested,
     } = origin;
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
@@ -2429,6 +2447,7 @@ pub(crate) async fn create_session_with(
         fork_workspace,
         session_id: None,
         progress: Some(Arc::clone(&progress)),
+        requested,
     };
 
     // A suggestion has one primary Session: claim its link before provisioning

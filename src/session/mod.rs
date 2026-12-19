@@ -144,6 +144,8 @@ pub(crate) use move_journal::{
 };
 #[cfg(test)]
 pub(crate) use storage::observe_lock_contention_for_test;
+#[cfg(unix)]
+pub(crate) use storage::replace_file_no_follow_as;
 pub(crate) use storage::SessionsFileCache;
 pub(crate) use storage::{acquire_session_identity_lock, try_acquire_session_identity_lock};
 pub(crate) use storage::{
@@ -217,8 +219,8 @@ pub(crate) use storage::{
     read_file_no_follow_bytes, remove_file_no_follow_if, replace_file_no_follow,
     resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage, GroupMovePlan, LaunchConfig,
     LifecycleRelease, LockedDataFile, NativeStoreUnavailable, ProfileMoveRejected,
-    SessionCommitApplied, SessionMutation, SessionStore, StorageFlock, StorageTransition,
-    MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
+    RefusedLaunchRelease, SessionCommitApplied, SessionMutation, SessionStore, StorageFlock,
+    StorageTransition, MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
 };
 pub use storage::{
     load_recent_projects, load_workspace_ordering, recent_project_entry_for, record_recent_project,

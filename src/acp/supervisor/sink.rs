@@ -852,7 +852,7 @@ impl Persister {
                     .cloned()
             })
             .flatten();
-        let (event, persisted) = match blocking_io(|| {
+        let (event, persisted, recorded_at) = match blocking_io(|| {
             let inherited = match (&inherited, &provenance) {
                 (Some((_, source_window)), Some(provenance)) => {
                     Some((provenance.observed_at_ms, source_window.as_str()))
@@ -868,10 +868,10 @@ impl Persister {
                     account.as_deref(),
                 )
             } else {
-                self.event_store.record(session_id, seq, event)
+                self.event_store.record_stamped(session_id, seq, event)
             }
         }) {
-            Ok(()) => (event, true),
+            Ok(at) => (event, true, Some(at)),
             Err(e) => {
                 tracing::warn!(
                     target: "acp.event_store",
@@ -881,7 +881,7 @@ impl Persister {
                 );
                 failure =
                     Event::startup_error(format!("event store write failed at seq {seq}: {e}"));
-                (&failure, false)
+                (&failure, false, None)
             }
         };
 
@@ -905,6 +905,7 @@ impl Persister {
             event: Arc::new(event.clone()),
             worker_generation,
             sidebar_status,
+            recorded_at,
         });
         persisted
     }
@@ -914,6 +915,18 @@ impl Persister {
 mod tests {
     use super::super::test_support::channel_sink;
     use super::*;
+
+    /// A live frame carries the time the log stored, so a live fold and a replay agree.
+    #[test]
+    fn a_live_frame_carries_the_time_the_log_stored() {
+        use crate::acp::state::test_support::prompt;
+        let (sink, store, mut rx, _tmp) = channel_sink();
+        assert!(sink.publish_persisted("s-1", 1, &prompt("go")));
+        let frame = rx.try_recv().unwrap();
+        let page = store.replay_page("s-1", 0, None);
+        assert_eq!(frame.recorded_at, page.recorded_at.get(&1).copied());
+        assert!(frame.recorded_at.is_some());
+    }
 
     #[tokio::test]
     async fn drain_stores_worker_events_when_the_writer_could_not_start() {

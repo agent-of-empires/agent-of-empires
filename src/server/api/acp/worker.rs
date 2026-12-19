@@ -1780,6 +1780,7 @@ mod tests {
                     event: Arc::new(event),
                     worker_generation: Some(old_epoch),
                     sidebar_status: Some(Status::Idle),
+                    recorded_at: None,
                 })
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(5), gate.arrived)

@@ -1358,6 +1358,9 @@ pub fn extract_page_tickets(request: &axum::extract::Request) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use std::net::IpAddr;
 
     fn binding(byte: u8) -> Vec<u8> {
         vec![byte; BINDING_SECRET_BYTES]
@@ -1488,6 +1491,157 @@ mod tests {
         }
         mgr.cleanup_expired().await;
         assert!(!mgr.sessions.read().await.contains_key(&id));
+    }
+
+    const PEER_IP: [u8; 4] = [127, 0, 0, 1];
+
+    async fn post_json(
+        state: &Arc<AppState>,
+        path: &str,
+        session: Option<(&str, &[u8])>,
+        body: serde_json::Value,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header("content-type", "application/json");
+        if let Some((id, secret)) = session {
+            req = req
+                .header("cookie", format!("aoe_session={id}"))
+                .header("x-aoe-device-binding", URL_SAFE_NO_PAD.encode(secret));
+        }
+        let mut req = req.body(axum::body::Body::from(body.to_string())).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(crate::server::peer::ConnectionPeer::Tcp(
+                SocketAddr::from((PEER_IP, 5555)),
+            )));
+        crate::server::test_support::build_router_for_test(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+    }
+
+    fn login_state() -> Arc<AppState> {
+        crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".to_string()],
+            vec!["http://localhost".to_string()],
+            None,
+            |state| state.login_manager = Arc::new(LoginManager::new(Some("pw"))),
+        )
+    }
+
+    async fn error_code(res: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json["error"].as_str().unwrap().to_string()
+    }
+
+    fn retry_after(res: &axum::response::Response) -> u64 {
+        res.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn login_refuses_a_locked_ip_even_with_the_right_passphrase() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        use crate::server::rate_limit::AuthBudget;
+        let state = login_state();
+        let body = |pw: &str| {
+            serde_json::json!({
+                "passphrase": pw,
+                "device_binding_secret": URL_SAFE_NO_PAD.encode(binding(1)),
+            })
+        };
+
+        let res = post_json(&state, "/api/login", None, body("wrong")).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(error_code(res).await, "unauthorized");
+
+        let ip = IpAddr::from(PEER_IP);
+        state
+            .rate_limiter
+            .lock_for_test(ip, AuthBudget::Passphrase)
+            .await;
+        let res = post_json(&state, "/api/login", None, body("pw")).await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(retry_after(&res) > 0);
+        assert_eq!(error_code(res).await, "rate_limited");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn elevate_refuses_a_locked_ip_or_session_even_with_the_right_passphrase() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        use crate::server::rate_limit::AuthBudget;
+        let secret = binding(2);
+        let elevate = |state: Arc<AppState>, id: String, pw: &'static str| {
+            let secret = secret.clone();
+            async move {
+                let body = serde_json::json!({ "passphrase": pw });
+                post_json(&state, "/api/login/elevate", Some((&id, &secret)), body).await
+            }
+        };
+
+        let state = login_state();
+        let id = session(&state.login_manager, &secret).await;
+        let res = elevate(state, id, "wrong").await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(error_code(res).await, "unauthorized");
+
+        for session_lock in [false, true] {
+            let state = login_state();
+            let id = session(&state.login_manager, &secret).await;
+            if session_lock {
+                for _ in 0..MAX_ELEVATION_FAILURES {
+                    state.login_manager.record_elevation_failure(&id).await;
+                }
+            } else {
+                let ip = IpAddr::from(PEER_IP);
+                state
+                    .rate_limiter
+                    .lock_for_test(ip, AuthBudget::Passphrase)
+                    .await;
+            }
+            let res = elevate(state, id, "pw").await;
+            assert_eq!(
+                res.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "{session_lock}"
+            );
+            assert!(retry_after(&res) > 0, "{session_lock}");
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_sessions_and_page_tickets_are_not_valid() {
+        let mgr = LoginManager::new(Some("pass"));
+        let secret = binding(0x31);
+        let past = Instant::now() - Duration::from_secs(1);
+        let id = session(&mgr, &secret).await;
+        let ticket = mgr.mint_page_ticket(&id, "plug", "page").await;
+        assert!(mgr.page_ticket_valid(&ticket, &id, "plug", "page").await);
+
+        for t in mgr.page_tickets.write().await.values_mut() {
+            t.expires_at = past;
+        }
+        assert!(mgr.session_live(&id).await);
+        assert!(!mgr.page_ticket_valid(&ticket, &id, "plug", "page").await);
+
+        let fresh = mgr.mint_page_ticket(&id, "plug", "page").await;
+        mgr.sessions.write().await.get_mut(&id).unwrap().expires_at = past;
+        assert!(!mgr.page_ticket_valid(&fresh, &id, "plug", "page").await);
+        assert!(!mgr.session_live(&id).await);
+        assert!(!mgr.validate_session(&id, &secret).await);
     }
 
     #[tokio::test]

@@ -203,12 +203,15 @@ pub(super) async fn daemon_startup_recovery_mark(
         }
     };
 
-    crate::session::recovery::warm_tmux_server();
-    crate::tmux::refresh_session_cache();
+    let probe = tokio::task::spawn_blocking(|| {
+        crate::session::recovery::warm_tmux_server(&crate::tmux::TmuxCommandDeadline::new());
+        crate::tmux::refresh_session_cache();
+        crate::tmux::batch_pane_metadata()
+    });
     // On probe failure we cannot distinguish "all panes dead" from "tmux unreachable", and
     // treating the latter as the former would trigger spurious recovery cascades that kill
     // possibly-alive panes.
-    let pane_meta = match crate::tmux::batch_pane_metadata() {
+    let pane_meta = match probe.await.unwrap_or_else(|error| Err(error.into())) {
         Ok(map) => map,
         Err(e) => {
             tracing::warn!(
@@ -575,6 +578,7 @@ mod migrated_tui_ownership_tests {
                 op: LifecycleOperation::Launch,
                 generation: 1,
                 at,
+                owner: None,
             });
             source
                 .update(|rows, _| {

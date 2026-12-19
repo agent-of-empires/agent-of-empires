@@ -142,10 +142,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const push = useCallback(
-    (message: string, kind: ToastKind = "info") => {
+    (message: string, kind: ToastKind = "info", stay = false) => {
       const id = nextId.current++;
       setToasts((t) => [...t, { id, kind, message }]);
-      scheduleDismiss(id);
+      if (!stay) scheduleDismiss(id);
     },
     [scheduleDismiss],
   );
@@ -191,7 +191,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     () => ({
       push,
       error: (m: string) => push(m, "error"),
-      info: (m: string) => push(m, "info"),
+      info: (m: string, stay?: boolean) => push(m, "info", stay),
       openLink: pushWithHref,
       action: pushWithAction,
       infoAction: pushInfoAction,

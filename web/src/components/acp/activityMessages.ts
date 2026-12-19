@@ -35,6 +35,12 @@ function parseDate(iso: string): Date | undefined {
   return Number.isFinite(d.getTime()) ? d : undefined;
 }
 
+/** When a row's message was sent. Imported history has no such time, so it gets an invalid date:
+ *  assistant-ui fills a missing one with the current time. */
+function sentAt(row: ActivityRow): Date | undefined {
+  return row.imported ? new Date(NaN) : parseDate(row.at);
+}
+
 /** Rows rendered as an assistant blockquote callout, by kind. */
 const CALLOUTS: Partial<Record<ActivityRow["kind"], (text: string) => string>> = {
   session_cleared: (text) => `> ⚠️ **Conversation cleared**; ${text.replace(/^Conversation cleared,?\s*/, "")}`,
@@ -56,6 +62,7 @@ export function activityToThreadMessages(
   showClearedTurns = false,
   todosEnabled = true,
   profile: AgentProfile = DEFAULT_AGENT_PROFILE,
+  splitUnpromptedTurns = false,
 ): ThreadMessageLike[] {
   // Turns before the last /clear are forgotten by the model, so they fold by default.
   const start = showClearedTurns ? -1 : lastClearIndex(rows);
@@ -65,6 +72,7 @@ export function activityToThreadMessages(
   const messages: (ThreadMessageLike | AssistantBuilder)[] = [];
   let currentAssistant: AssistantBuilder | null = null;
   const builderByToolId = new Map<string, AssistantBuilder>();
+  let unpromptedTurn: number | undefined;
   const flushAssistant = () => {
     if (!currentAssistant) return;
     messages.push(currentAssistant);
@@ -76,7 +84,7 @@ export function activityToThreadMessages(
     extra: Partial<ThreadMessageLike> = {},
   ) => {
     flushAssistant();
-    messages.push({ id: row.id, role: "user", content, ...extra, createdAt: parseDate(row.at) });
+    messages.push({ id: row.id, role: "user", content, ...extra, createdAt: sentAt(row) });
   };
   const withCustom = (key: string, value: unknown) => ({ metadata: value ? { custom: { [key]: value } } : undefined });
 
@@ -88,7 +96,7 @@ export function activityToThreadMessages(
         id: `assistant-${row.id}`,
         role: "assistant",
         content: [{ type: "text", text: callout(row.text) }],
-        createdAt: parseDate(row.at),
+        createdAt: sentAt(row),
       });
       continue;
     }
@@ -101,7 +109,7 @@ export function activityToThreadMessages(
         id: `assistant-${row.id}`,
         role: "assistant",
         content: [{ type: "text", text: row.text }],
-        createdAt: parseDate(row.at),
+        createdAt: sentAt(row),
         ...withCustom("compactionSummary", true),
       });
       continue;
@@ -150,12 +158,17 @@ export function activityToThreadMessages(
       continue;
     }
 
+    // With message times on, a Turn no prompt opened starts its own message, so it gets its own time.
+    if (splitUnpromptedTurns && row.unpromptedTurn !== undefined && row.unpromptedTurn !== unpromptedTurn) {
+      unpromptedTurn = row.unpromptedTurn;
+      flushAssistant();
+    }
     if (row.kind === "tool_start" && row.tool) {
       const parentId = row.tool.parent_tool_call_id;
       const parentBuilder = parentId ? builderByToolId.get(parentId) : undefined;
       // A sub-agent call whose card is outside these rows is never a row of its own.
       if (parentId && !parentBuilder) continue;
-      const builder = parentBuilder ?? (currentAssistant ??= new AssistantBuilder(row.id, row.at));
+      const builder = parentBuilder ?? (currentAssistant ??= new AssistantBuilder(row));
       builder.appendToolCall(row.tool, !!parentBuilder);
       builderByToolId.set(row.tool.id, builder);
     } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
@@ -174,12 +187,12 @@ export function activityToThreadMessages(
       );
     } else if (row.kind === "empty_output") {
       // A turn with no output (interactive-only slash commands) gets a muted note.
-      (currentAssistant ??= new AssistantBuilder(row.id, row.at)).appendText(`_${row.text}_`);
+      (currentAssistant ??= new AssistantBuilder(row)).appendText(`_${row.text}_`);
     } else if (row.kind === "thinking") {
-      (currentAssistant ??= new AssistantBuilder(row.id, row.at)).appendReasoning(row.text, row.messageStart);
+      (currentAssistant ??= new AssistantBuilder(row)).appendReasoning(row.text, row.messageStart);
     } else {
       // Message and unknown kinds render as text.
-      (currentAssistant ??= new AssistantBuilder(row.id, row.at)).appendText(row.text, row.messageStart);
+      (currentAssistant ??= new AssistantBuilder(row)).appendText(row.text, row.messageStart);
     }
   }
   flushAssistant();
@@ -226,9 +239,9 @@ class AssistantBuilder {
   /** A new agent message opened, possibly on an empty row, so the next text starts a paragraph. */
   private paragraphBreak = false;
 
-  constructor(id: string, createdAtIso: string) {
-    this.id = `assistant-${id}`;
-    this.createdAt = parseDate(createdAtIso);
+  constructor(row: ActivityRow) {
+    this.id = `assistant-${row.id}`;
+    this.createdAt = sentAt(row);
   }
 
   appendText(text: string, messageStart = false) {
