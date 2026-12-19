@@ -13,7 +13,9 @@ use crate::events::{self, Order, Schema, SeqBound};
 use crate::plugin::phone_push::{PhonePush, PhonePushes, PushTarget};
 use crate::plugin::protocol::codes;
 use crate::plugin::suggestions;
-use crate::plugin::ui_state::{NotifyTarget, Tone, UiError, UiSnapshot, UiStore};
+use crate::plugin::ui_state::{
+    check_notification_text, NotifyTarget, Tone, UiError, UiSnapshot, UiStore,
+};
 use crate::session::Storage;
 
 /// File name of the plugin database under the app directory.
@@ -1167,6 +1169,12 @@ fn ui_notify(
         Some(v) => serde_json::from_value::<Tone>(v.clone())
             .map_err(|_| DispatchError::invalid_params(format!("unknown tone {v}")))?,
     };
+    let toast = match params.get("toast") {
+        None | Some(Value::Null) => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| DispatchError::invalid_params("toast must be a boolean"))?,
+    };
     let link = notify_link_path(ctx, params.get("link"))?;
     let push = push_tag(params.get("push"))?.map(|tag| {
         let target = match (&link, &session_id) {
@@ -1174,20 +1182,32 @@ fn ui_notify(
             (None, Some(id)) => PushTarget::Session(id.clone()),
             (None, None) => PushTarget::Dashboard,
         };
-        PhonePush::new(&ctx.plugin_id, tag, &title, body.as_deref(), target)
+        PhonePush {
+            toast,
+            ..PhonePush::new(&ctx.plugin_id, tag, &title, body.as_deref(), target)
+        }
     });
-    let seq = state
-        .ui
-        .notify(
-            &ctx.plugin_id,
-            tone,
-            title,
-            body,
-            session_id,
-            link.map(NotifyTarget::Link),
-        )
-        .map_err(ui_dispatch_error)?;
-    let mut reply = json!({ "seq": seq });
+    let mut reply = if toast {
+        let seq = state
+            .ui
+            .notify(
+                &ctx.plugin_id,
+                tone,
+                title,
+                body,
+                session_id,
+                link.map(NotifyTarget::Link),
+            )
+            .map_err(ui_dispatch_error)?;
+        json!({ "seq": seq })
+    } else if push.is_some() {
+        check_notification_text(&title, body.as_deref()).map_err(ui_dispatch_error)?;
+        json!({})
+    } else {
+        return Err(DispatchError::invalid_params(
+            "toast = false needs a push, or the message reaches nobody",
+        ));
+    };
     if let Some(push) = push {
         // This call may have outlived its worker, which must not reach a phone any more.
         if !state.ui.is_current(&ctx.plugin_id, ctx.ui_generation) {
@@ -2135,6 +2155,46 @@ mod tests {
             last["seq"].as_u64().unwrap(),
             "over the cap the message still shows in aoe"
         );
+    }
+
+    #[test]
+    fn ui_notify_without_a_toast_only_reaches_the_devices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ui_ctx(&state, &[CAP_NOTIFICATIONS], UiSlot::Notification, "n");
+        let mut sent = state.phone_pushes();
+        let notify = |params: Value| dispatch(&state, &c, "ui.notify", &params);
+        let push = json!({"tag": "c-1"});
+
+        for (params, toast) in [
+            (json!({"title": "Ship it?", "push": push}), true),
+            (
+                json!({"title": "Ship it?", "push": push, "toast": true}),
+                true,
+            ),
+            (
+                json!({"title": "Ship it?", "push": push, "toast": false}),
+                false,
+            ),
+        ] {
+            let before = state.ui_snapshot().notifications.len();
+            let reply = notify(params.clone()).unwrap();
+            assert_eq!(reply["push"], json!("queued"), "{params}");
+            assert_eq!(reply.get("seq").is_some(), toast, "{params}");
+            let shown = state.ui_snapshot().notifications.len() - before;
+            assert_eq!(shown, usize::from(toast), "{params}");
+            assert_eq!(sent.try_recv().unwrap().toast, toast, "{params}");
+        }
+
+        for bad in [
+            json!({"title": "Ship it?", "toast": false}),
+            json!({"title": "Ship it?", "push": push, "toast": "no"}),
+            json!({"title": "", "push": push, "toast": false}),
+        ] {
+            let err = notify(bad.clone()).unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+            assert!(sent.try_recv().is_err(), "{bad}");
+        }
     }
 
     #[test]

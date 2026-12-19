@@ -2364,10 +2364,8 @@ mod tests {
             let _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &tmux_name])
                 .output();
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(tmux_name);
             let outcome = inst.start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow);
-            let _ = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &tmux_name])
-                .output();
 
             assert_eq!(
                 outcome.unwrap(),

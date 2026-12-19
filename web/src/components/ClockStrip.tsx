@@ -3,7 +3,7 @@ import { useEffect } from "react";
 import { setPageSurface, type PageSurface } from "../lib/theme";
 
 /**
- * The strip under a phone's clock, which an installed app draws beneath: the page colour, never content. Fixed and
+ * The strip under a phone's clock, which an app added with a translucent bar draws beneath: the page colour, never content. Fixed and
  * opaque, so iOS 26 tints the status bar from it rather than blurring; under sheets and dialogs, and following the
  * visible viewport while the keyboard pans the page. A browser's own bar takes the same colour from `theme-color`.
  */

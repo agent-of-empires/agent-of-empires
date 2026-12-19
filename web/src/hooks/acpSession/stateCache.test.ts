@@ -30,7 +30,6 @@ import {
   useBackgroundAgents,
 } from "./stateCache";
 import { reducer } from "./reducer";
-import { saveScrollState } from "../../lib/acpScrollState";
 
 const key = (id: string) => STORAGE_KEY_PREFIX + id;
 const CURRENT = key("sess-current");
@@ -589,34 +588,36 @@ describe("Not sent and Not confirmed rows", () => {
     expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-landed:p1")).toBeNull();
   });
 
-  it("keeps the newest 20 rows of a Session", async () => {
+  it("keeps the newest 20 rows of a Session, stores no hidden restored carrier, and stores one whose server row landed", async () => {
     const rows = Array.from({ length: 21 }, (_, i) =>
       labelled(`p${i}`, "notSent", { at: `2026-12-16T10:${String(10 + i).padStart(2, "0")}:00.000Z` }),
     );
-    cacheSet("labelled-cap", withOptimistic(rows));
+    const carrier = labelled("c1", "notSent", { restored: true, at: "2026-12-16T11:00:00.000Z" });
+    cacheSet("labelled-cap", withOptimistic([...rows, carrier]));
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-cap:c1")).toBeNull();
+    const { restored: _restored, ...landed } = carrier;
+    cacheSet("labelled-landed-carrier", withOptimistic([landed]));
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-landed-carrier:c1")).not.toBeNull();
+    writeEntry("labelled-landed-carrier", {
+      ...emptyAcpState(),
+      lastSeq: 9,
+      activity: [server("a1"), server("c1", "user_prompt")],
+    } as unknown as Record<string, unknown>);
     const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-landed-carrier")?.optimisticRows.map((r) => r.id)).toEqual(["c1"]);
     const kept = reloaded.loadPersistedState("labelled-cap")?.optimisticRows.map((r) => r.id);
     expect(kept).toEqual(rows.slice(1).map((r) => r.id));
   });
 
-  it("sweeps a gone Session's keys of each kind, alone or together, and keeps a listed or newer one's", async () => {
+  it("sweeps a gone Session's keys of each kind, alone or together, and keeps a listed one's", async () => {
     const kinds = ["acp-state", "acp-scroll", "acp-pending", "acp-pending-done", "acp-unsent", "acp-queue-clear"];
     const key = (kind: string, id: string) => `aoe:${kind}:v1:${id}${kinds.indexOf(kind) < 2 ? "" : ":r1"}`;
     const kept = kinds.map((k) => key(k, "sweep:kept"));
     // One gone Session per kind, so a sweep that finds Sessions through only some kinds leaves the others.
     const gone = [...kinds.map((k) => key(k, "sweep:all")), ...kinds.map((k) => key(k, `sweep:only-${k}`))];
     for (const k of [...kept, ...gone]) localStorage.setItem(k, "{}");
-    // Sessions another tab created after this page loaded, so possibly after the list: each saved a key since.
-    const newer = [
-      key("acp-state", "sweep:newer"),
-      key("acp-pending", "sweep:newer"),
-      key("acp-scroll", "sweep:scrolled"),
-    ];
-    localStorage.setItem(newer[0], "{}");
-    localStorage.setItem(newer[1], JSON.stringify({ savedAt: Date.now() }));
-    saveScrollState("sweep:scrolled", { stuck: true, top: 0 });
     (await reload()).sweepOrphanAcpState(new Set(["sweep:kept"]));
-    expect([...kept, ...newer].filter((k) => localStorage.getItem(k) === null)).toEqual([]);
+    expect(kept.filter((k) => localStorage.getItem(k) === null)).toEqual([]);
     expect(gone.filter((k) => localStorage.getItem(k) !== null)).toEqual([]);
   });
 

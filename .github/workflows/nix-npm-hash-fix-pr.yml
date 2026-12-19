@@ -23,6 +23,7 @@ jobs:
   auto-fix:
     name: Compute and apply hash
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: github.event.pull_request.state == 'open'
 
     steps:
@@ -61,12 +62,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p pr-head/web
-          gh api -H "Accept: application/vnd.github.raw" \
-            "/repos/${HEAD_REPO}/contents/web/package-lock.json?ref=${HEAD_SHA}" \
-            > pr-head/web/package-lock.json
-          gh api -H "Accept: application/vnd.github.raw" \
-            "/repos/${HEAD_REPO}/contents/flake.nix?ref=${HEAD_SHA}" \
-            > pr-head/flake.nix
+          # A connection can stall without an error, so each try is short.
+          download() {
+            timeout 60 gh api -H "Accept: application/vnd.github.raw" \
+              "/repos/${HEAD_REPO}/contents/$1?ref=${HEAD_SHA}" > "pr-head/$1"
+          }
+          for file in web/package-lock.json flake.nix; do
+            download "$file" || download "$file" || download "$file"
+          done
 
       - name: Compute new npmDepsHash
         id: hash
@@ -102,7 +105,9 @@ jobs:
           WORKSPACE: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$HEAD_REF" -- \
+          # A stalled connection holds git for 300 s.
+          retry() { timeout 60 "$@" || timeout 60 "$@" || timeout 60 "$@"; }
+          retry git clone --depth 1 --branch "$HEAD_REF" -- \
             "https://x-access-token:${GH_TOKEN}@github.com/${BASE_REPO}.git" \
             pr-checkout
 

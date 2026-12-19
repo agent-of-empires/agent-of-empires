@@ -74,7 +74,7 @@ run() {
   local pr branch same_repo head
   pr="$(pr_number "$HEAD_REF")"
   IFS=$'\t' read -r branch same_repo head < <(
-    gh pr view "$pr" -R "$GITHUB_REPOSITORY" --json headRefName,headRefOid,isCrossRepository \
+    retry gh pr view "$pr" -R "$GITHUB_REPOSITORY" --json headRefName,headRefOid,isCrossRepository \
       --jq '[.headRefName, (.isCrossRepository | not | tostring), .headRefOid] | @tsv'
   )
   gate "$branch" "$same_repo" "$head" "$GROUP_HEAD"

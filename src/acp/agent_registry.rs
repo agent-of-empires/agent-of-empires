@@ -166,15 +166,17 @@ impl AgentRegistry {
                 "aoe's bundled multi-provider agent (Vercel AI SDK)",
             ),
         ];
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         let defaults = {
             let mut defaults = defaults;
-            defaults.push((
-                "fake-agent",
-                "claude-agent-acp",
-                &[],
-                "Test-only agent, served by the fake ACP adapter",
-            ));
+            if crate::agents::fake_agent_enabled() {
+                defaults.push((
+                    "fake-agent",
+                    "claude-agent-acp",
+                    &[],
+                    "Test-only agent, served by the fake ACP adapter",
+                ));
+            }
             defaults
         };
         let agents = defaults

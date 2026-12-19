@@ -855,6 +855,50 @@ async fn start_batch_answers_each_item_and_one_refusal_never_stops_the_rest() {
     }
 }
 
+/// Two non-worktree items of one batch for one Project run one after the other.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_batch_item_waits_for_the_project_another_item_holds() {
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    let repo = f.repo.to_string_lossy().into_owned();
+    f.call(
+        Method::PUT,
+        "/api/suggestions/mappings",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+    )
+    .await;
+    let batch = super::suggestions::BatchStart {
+        requested: std::time::Instant::now(),
+        locks: Default::default(),
+    };
+    let held = super::suggestions::project_dir_guard(&batch.locks, &repo).await;
+    let body = serde_json::from_value(json!({ "provider_id": PROVIDER, "id": "a" })).unwrap();
+    let (state, second) = (f.state.clone(), batch.clone());
+    let start = tokio::spawn(async move {
+        super::suggestions::start_suggestion_with(&state, Ok(axum::Json(body)), None, Some(second))
+            .await
+    });
+    // The map and the guard hold the lock; a third owner is the waiting item.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while Arc::strong_count(batch.locks.lock().unwrap().values().next().unwrap()) < 3 {
+        assert!(
+            !start.is_finished(),
+            "the item ran while the Project was held"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the item never waited"
+        );
+        tokio::task::yield_now().await;
+    }
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(10), start)
+        .await
+        .expect("the item runs once the Project is free")
+        .unwrap();
+}
+
 fn items_by_id(snapshot: &Value) -> std::collections::HashMap<String, Value> {
     snapshot["items"]
         .as_array()
@@ -1627,6 +1671,7 @@ async fn an_auto_start_refuses_a_suggestion_whose_project_moved() {
             criterion: "assigned".into(),
             project_path: "/somewhere/else".into(),
         }),
+        None,
     )
     .await;
     let (status, answer) = super::suggestions::response_json(response).await;
@@ -1684,6 +1729,7 @@ async fn an_auto_start_refuses_an_item_that_now_needs_the_user() {
             criterion: "assigned".into(),
             project_path: project,
         }),
+        None,
     )
     .await;
 

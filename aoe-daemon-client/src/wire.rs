@@ -1736,6 +1736,8 @@ pub enum PromptOrigin {
     Plugin,
     /// AoE itself: a wake-up, continuation or other daemon-generated turn.
     Aoe,
+    /// A past prompt the agent replayed while its conversation was imported or forked.
+    History,
     /// Missing, forged or pre-origin data. Also catches values a newer daemon wrote.
     #[default]
     #[serde(other)]
@@ -2000,8 +2002,8 @@ pub struct SessionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error: Option<String>,
     /// Machine-readable `initial_prompt_error` cause when one applies:
-    /// `agent_folder_not_trusted`, `agent_bypass_not_accepted`, `input_line_busy`
-    /// or `agent_blocked`.
+    /// `agent_folder_not_trusted`, `agent_folder_trust_refused`,
+    /// `agent_bypass_not_accepted`, `input_line_busy` or `agent_blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error_code: Option<String>,
     pub branch: Option<String>,
