@@ -160,6 +160,8 @@ fn creation_failure_discloses_only_the_public_contract_remotely() {
         assert!(rendered.contains(stage), "{rendered}");
         assert!(rendered.contains("creation-ref"), "{rendered}");
     }
+    let unavailable = r#"{"error":"agent_unavailable","message":"Agent 'x' needs its plugin. Install it with: aoe plugin install gh:o/x"}"#;
+    assert!(public_creation_failure(unavailable, false).contains("aoe plugin install gh:o/x"));
 }
 
 #[cfg(unix)]
