@@ -613,6 +613,8 @@ pub struct ScheduledPrompt {
     /// Persisted before dispatch. An interrupted dispatch requires manual review.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivery_started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_attempt: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

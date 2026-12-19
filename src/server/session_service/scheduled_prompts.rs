@@ -3,9 +3,10 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use super::{
-    evict_oldest_settled, prompt_receipt, prompt_receipt_key, PendingDrainGuard, PromptReceipt,
-    SendTurnRequest, SessionCaller, SessionService, Undo, MAX_QUEUED_PROMPTS_PER_SESSION,
-    MAX_QUEUED_TEXT_BYTES,
+    evict_oldest_settled, prompt_receipt_key, PendingDrainGuard, PendingPromptOutcome,
+    PromptReceipt, PromptReceiptScope, QueuePersistFailed, SendTurnContext, SendTurnRequest,
+    SessionCaller, SessionService, Undo, MAX_QUEUED_PROMPTS_PER_SESSION, MAX_QUEUED_TEXT_BYTES,
+    SCHEDULED_PROMPT_RECEIPT_PREFIX,
 };
 use crate::session::{Instance, ScheduledPrompt};
 use crate::time::Timestamp;
@@ -30,6 +31,7 @@ pub(crate) enum ScheduledPromptAction {
     /// Releases a prompt whose earlier delivery could not be confirmed.
     RetrySend {
         id: String,
+        delivery_attempt: Option<uuid::Uuid>,
     },
     Cancel {
         id: String,
@@ -82,11 +84,35 @@ impl SessionService {
             .prompt_submission_for_session(id)
             .await
             .ok_or(ScheduledPromptError::NotFound)?;
+        if matches!(
+            self.pending_prompt_outcome(id),
+            Some(PendingPromptOutcome::Scheduled { .. })
+        ) {
+            self.flush_prompt_outcome(id)
+                .await
+                .map_err(|_| ScheduledPromptError::NotPersisted)?;
+        }
         self.persist_scheduled_prompts(id, |inst| {
+            if !usable_session(inst) {
+                return Err(ScheduledPromptError::NotFound);
+            }
             apply_action(inst, action)?;
             Ok(inst.scheduled_prompts.clone())
         })
         .await
+    }
+
+    pub(super) async fn settle_scheduled_prompt(
+        self: &Arc<Self>,
+        id: &str,
+        prompt_id: &str,
+    ) -> Result<(), QueuePersistFailed> {
+        self.persist_scheduled_prompts(id, |inst| {
+            retire_prompt(inst, prompt_id, PromptReceipt::Delivered);
+            Ok(())
+        })
+        .await
+        .map_err(|_| QueuePersistFailed::Unconfirmed)
     }
 
     async fn persist_scheduled_prompts<T: Send + 'static>(
@@ -96,9 +122,6 @@ impl SessionService {
     ) -> Result<T, ScheduledPromptError> {
         let (result, persisted) = self
             .mutate_instance_persisted_with(id, false, |inst| {
-                if !usable_session(inst) {
-                    return (Err(ScheduledPromptError::NotFound), None);
-                }
                 let previous = inst.scheduled_prompts.clone();
                 let receipts = inst.prompt_receipts.clone();
                 let result = update(inst);
@@ -178,6 +201,7 @@ impl SessionService {
             .persist_scheduled_prompts(id, |inst| {
                 let entry = find_prompt(&mut inst.scheduled_prompts, &claim_id)?;
                 entry.delivery_started = true;
+                entry.delivery_attempt = Some(uuid::Uuid::new_v4());
                 Ok(())
             })
             .await
@@ -187,7 +211,7 @@ impl SessionService {
         }
 
         let delivery = self
-            .send_classified_turn(
+            .send_turn_inner(
                 &SessionCaller::User,
                 id,
                 SendTurnRequest {
@@ -195,34 +219,35 @@ impl SessionService {
                     text: &prompt.text,
                     attachments: &[],
                     woke_idle_dormant: false,
-                    prompt_ids: vec![prompt.id.clone()],
+                    // Ordinary queue clients settle optimistic prompts using transcript IDs.
+                    prompt_ids: Vec::new(),
                     synthesized: false,
                     origin: crate::daemon::PromptOrigin::Dashboard,
                     origin_session: None,
                     no_revive: true,
                 },
-                Some(classified),
+                SendTurnContext {
+                    classified_as: Some(classified),
+                    scheduled_prompt_id: Some(&prompt.id),
+                    ..Default::default()
+                },
             )
             .await;
 
-        let result = match delivery {
-            Ok(_) => {
-                self.persist_scheduled_prompts(id, |inst| {
-                    retire_prompt(inst, &prompt.id, PromptReceipt::Delivered)
-                })
-                .await
-            }
-            Err(error) if !error.published() => {
-                self.persist_scheduled_prompts(id, |inst| {
-                    find_prompt(&mut inst.scheduled_prompts, &prompt.id)?.delivery_started = false;
-                    Ok(())
-                })
-                .await
-            }
-            Err(_) => return,
-        };
-        if let Err(error) = result {
-            tracing::warn!(session = %id, prompt = %prompt.id, ?error, "could not settle scheduled prompt");
+        let Err(error) = delivery else { return };
+        if error.published() {
+            return;
+        }
+        if let Err(error) = self
+            .persist_scheduled_prompts(id, |inst| {
+                let entry = find_prompt(&mut inst.scheduled_prompts, &prompt.id)?;
+                entry.delivery_started = false;
+                entry.delivery_attempt = None;
+                Ok(())
+            })
+            .await
+        {
+            tracing::warn!(session = %id, prompt = %prompt.id, ?error, "could not release scheduled claim");
         }
     }
 }
@@ -260,25 +285,24 @@ fn validate_text(text: &str) -> Result<(), ScheduledPromptError> {
 }
 
 fn scheduled_receipt_key(id: &str) -> String {
-    // A dispatch outcome can replace or remove the receipt keyed by the prompt ID.
-    format!("scheduled:{}", prompt_receipt_key(id))
+    format!(
+        "{SCHEDULED_PROMPT_RECEIPT_PREFIX}{}",
+        prompt_receipt_key(id)
+    )
 }
 
-fn retire_prompt(
-    inst: &mut Instance,
-    id: &str,
-    receipt: PromptReceipt,
-) -> Result<(), ScheduledPromptError> {
-    let index = inst
-        .scheduled_prompts
-        .iter()
-        .position(|entry| entry.id == id)
-        .ok_or(ScheduledPromptError::NotFound)?;
-    inst.scheduled_prompts.remove(index);
+fn scheduled_receipt(inst: &Instance, id: &str) -> Option<PromptReceipt> {
+    inst.prompt_receipts
+        .as_ref()?
+        .get(&scheduled_receipt_key(id))
+        .copied()
+}
+
+fn retire_prompt(inst: &mut Instance, id: &str, receipt: PromptReceipt) {
+    inst.scheduled_prompts.retain(|entry| entry.id != id);
     let receipts = inst.prompt_receipts.get_or_insert_with(Default::default);
     receipts.insert(scheduled_receipt_key(id), receipt);
-    evict_oldest_settled(receipts);
-    Ok(())
+    evict_oldest_settled(receipts, PromptReceiptScope::Scheduled);
 }
 
 fn apply_action(
@@ -304,12 +328,7 @@ fn apply_action(
                     Err(ScheduledPromptError::Conflict)
                 };
             }
-            if inst
-                .prompt_receipts
-                .as_ref()
-                .is_some_and(|receipts| receipts.contains_key(&scheduled_receipt_key(&id)))
-                || prompt_receipt(inst, &id) == Some(PromptReceipt::Delivered)
-            {
+            if scheduled_receipt(inst, &id).is_some() {
                 return Ok(());
             }
             if inst.scheduled_prompts.len() >= MAX_QUEUED_PROMPTS_PER_SESSION {
@@ -320,6 +339,7 @@ fn apply_action(
                 text,
                 due_at,
                 delivery_started: false,
+                delivery_attempt: None,
             });
         }
         ScheduledPromptAction::Edit { id, text, due_at } => {
@@ -331,12 +351,25 @@ fn apply_action(
         ScheduledPromptAction::SendNow { id } => {
             find_with_delivery(prompts, &id, false)?.due_at = Some(Timestamp::now());
         }
-        ScheduledPromptAction::RetrySend { id } => {
-            let entry = find_with_delivery(prompts, &id, true)?;
+        ScheduledPromptAction::RetrySend {
+            id,
+            delivery_attempt,
+        } => {
+            if scheduled_receipt(inst, &id).is_some() {
+                return Err(ScheduledPromptError::Stale);
+            }
+            let entry = find_with_delivery(&mut inst.scheduled_prompts, &id, true)?;
+            if entry.delivery_attempt != delivery_attempt {
+                return Err(ScheduledPromptError::Stale);
+            }
             entry.due_at = Some(Timestamp::now());
             entry.delivery_started = false;
+            entry.delivery_attempt = None;
         }
-        ScheduledPromptAction::Cancel { id } => retire_prompt(inst, &id, PromptReceipt::Cleared)?,
+        ScheduledPromptAction::Cancel { id } => {
+            find_prompt(prompts, &id)?;
+            retire_prompt(inst, &id, PromptReceipt::Cleared);
+        }
     }
     Ok(())
 }
@@ -392,25 +425,35 @@ mod tests {
 
     #[test]
     fn actions_require_the_delivery_state_the_client_observed() {
-        let prompt = |delivery_started| ScheduledPrompt {
+        let attempt = uuid::Uuid::new_v4();
+        let prompt = |delivery_started: bool| ScheduledPrompt {
             id: "p".to_string(),
             text: "check".to_string(),
             due_at: None,
             delivery_started,
+            delivery_attempt: delivery_started.then_some(attempt),
         };
         let send_now = || ScheduledPromptAction::SendNow { id: "p".into() };
-        let retry = || ScheduledPromptAction::RetrySend { id: "p".into() };
+        let retry = |delivery_attempt| ScheduledPromptAction::RetrySend {
+            id: "p".into(),
+            delivery_attempt,
+        };
         let edit = || ScheduledPromptAction::Edit {
             id: "p".into(),
             text: "changed".into(),
             due_at: None,
         };
         let cases = [
-            (false, retry(), Err(ScheduledPromptError::Stale)),
+            (false, retry(None), Err(ScheduledPromptError::Stale)),
             (true, send_now(), Err(ScheduledPromptError::Stale)),
             (true, edit(), Err(ScheduledPromptError::Stale)),
+            (
+                true,
+                retry(Some(uuid::Uuid::new_v4())),
+                Err(ScheduledPromptError::Stale),
+            ),
             (false, send_now(), Ok(())),
-            (true, retry(), Ok(())),
+            (true, retry(Some(attempt)), Ok(())),
             (false, edit(), Ok(())),
         ];
         for (started, action, expected) in cases {

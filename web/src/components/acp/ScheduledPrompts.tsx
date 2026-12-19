@@ -253,7 +253,11 @@ export function ScheduledPromptRows({
                         disabled={pending}
                         title={prompt.delivery_started ? "Check the conversation before retrying delivery" : undefined}
                         onClick={() =>
-                          void update({ action: prompt.delivery_started ? "retry_send" : "send_now", id: prompt.id })
+                          void update(
+                            prompt.delivery_started
+                              ? { action: "retry_send", id: prompt.id, delivery_attempt: prompt.delivery_attempt }
+                              : { action: "send_now", id: prompt.id },
+                          )
                         }
                       >
                         {prompt.delivery_started ? "Retry send" : "Send now"}

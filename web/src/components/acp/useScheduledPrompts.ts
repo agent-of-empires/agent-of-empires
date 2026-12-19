@@ -6,13 +6,15 @@ interface ScheduledPrompt {
   text: string;
   due_at: string | null;
   delivery_started?: boolean;
+  delivery_attempt?: string;
 }
 
 type UpdateResult = "saved" | "refused" | "unknown";
 
 type ScheduledPromptAction =
   | { action: "create" | "edit"; id: string; text: string; due_at: string | null }
-  | { action: "send_now" | "retry_send" | "cancel"; id: string };
+  | { action: "retry_send"; id: string; delivery_attempt?: string }
+  | { action: "send_now" | "cancel"; id: string };
 
 export function useScheduledPrompts(sessionId: string, active: boolean) {
   const url = `/api/sessions/${encodeURIComponent(sessionId)}/acp/scheduled-prompts`;

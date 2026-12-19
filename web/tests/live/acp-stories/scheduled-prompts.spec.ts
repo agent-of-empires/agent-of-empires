@@ -57,8 +57,10 @@ test("a held message survives restart and Send now waits for the current turn", 
 test("an overdue message respects a durable Stop and sends after an explicit start", async ({ spawnServe }) => {
   const { serve, sessionId } = await startAcpSession(spawnServe, { title: "stopped-scheduled-follow-up" });
   const acp = `${serve.baseUrl}/api/sessions/${sessionId}/acp`;
-  expect((await fetch(acp, { method: "DELETE" })).status).toBe(204);
   const id = randomUUID();
+  const ordinary = await postAcp(serve.baseUrl, sessionId, "/prompt", { prompt_id: id, text: "Ordinary follow-up" });
+  expect(ordinary.ok).toBe(true);
+  expect((await fetch(acp, { method: "DELETE" })).status).toBe(204);
   const text = "Overdue follow-up";
   const create = {
     action: "create",
@@ -87,6 +89,12 @@ test("an overdue message respects a durable Stop and sends after an explicit sta
   const replayedSave = await postAcp(serve.baseUrl, sessionId, "/scheduled-prompts", create);
   expect(replayedSave.ok).toBe(true);
   expect(await replayedSave.json()).toEqual([]);
-  const frames = (await replayFrames(serve.baseUrl, sessionId)) as { event?: { UserPromptSent?: { text?: string } } }[];
-  expect(frames.filter((frame) => frame.event?.UserPromptSent?.text === text)).toHaveLength(1);
+  const frames = (await replayFrames(serve.baseUrl, sessionId)) as {
+    event?: { UserPromptSent?: { text?: string; prompt_id?: string } };
+  }[];
+  expect(frames.flatMap(({ event }) => (event?.UserPromptSent ? [event.UserPromptSent] : []))).toEqual([
+    expect.objectContaining({ text: "Ordinary follow-up", prompt_id: id }),
+    expect.objectContaining({ text }),
+  ]);
+  expect(frames.filter(({ event }) => event?.UserPromptSent?.prompt_id === id)).toHaveLength(1);
 });

@@ -1732,18 +1732,22 @@ If a write commits but canonical publication fails, the stop remains durable and
 `GET /api/sessions/{id}/acp/scheduled-prompts` lists a session's saved text prompts.
 Each row has an `id`, `text` and `due_at` (an RFC 3339 timestamp or `null` for a
 message held indefinitely). A row with `delivery_started: true` has an unconfirmed
-delivery and requires a manual decision before retrying.
+delivery and requires a manual decision before retrying. Its `delivery_attempt`
+identifies the specific handoff being reviewed.
 
 `POST` to the same path changes the list and returns the updated rows. Send
 `{"action":"create","id":"…","text":"…","due_at":null}` with a client-minted ID.
 Repeating a `create` with the same ID, text and `due_at` succeeds without adding a
 row. A recent receipt also acknowledges retries after delivery or cancellation
-has removed the row. `edit` takes the same fields. `cancel`, `send_now` and `retry_send` take only
-`action` and `id`. `send_now` makes the saved prompt due immediately; `retry_send`
-does the same for a row with `delivery_started: true`. Either still waits for an
-idle session and respects a durable Stop. `send_now` and `edit` on a row whose
-delivery started, or `retry_send` on one whose delivery did not, answer `409` with
-`aoe-error-code: stale_target` and change nothing.
+has removed the row. The Daemon retains the newest 1,000 settled scheduled IDs
+per session. `edit` takes the same fields. `cancel` and `send_now` take `action`
+and `id`. `retry_send` also takes the row's `delivery_attempt`, when present.
+Both send actions make the saved prompt due immediately, wait for an idle session
+and respect a durable Stop. A send or edit that conflicts with the current
+delivery state or attempt answers `409` with `aoe-error-code: stale_target`.
+
+Saved prompts live in the session store. Builds that predate the feature can
+drop them when rewriting that store. See [Downgrading](upgrading.md#downgrading).
 
 ## CLI Terminal session stop
 

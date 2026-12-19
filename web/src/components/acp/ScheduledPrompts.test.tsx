@@ -93,7 +93,15 @@ describe("ScheduledPromptRows", () => {
     const update = vi.fn(async () => "saved" as const);
     render(
       <ScheduledPromptRows
-        prompts={[{ id: "p", text: "check", due_at: null, delivery_started: deliveryStarted }]}
+        prompts={[
+          {
+            id: "p",
+            text: "check",
+            due_at: null,
+            delivery_started: deliveryStarted,
+            delivery_attempt: deliveryStarted ? "attempt-1" : undefined,
+          },
+        ]}
         readAt={START}
         pending={false}
         error=""
@@ -112,7 +120,11 @@ describe("ScheduledPromptRows", () => {
     ] as const) {
       const update = renderRows(started);
       fireEvent.click(screen.getByRole("button", { name: label }));
-      expect(update).toHaveBeenCalledWith({ action, id: "p" });
+      expect(update).toHaveBeenCalledWith({
+        action,
+        id: "p",
+        ...(started ? { delivery_attempt: "attempt-1" } : {}),
+      });
       cleanup();
     }
   });
