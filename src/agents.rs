@@ -1915,11 +1915,16 @@ mod tests {
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
     #[test]
     fn fake_agent_stays_hidden_without_the_e2e_harness() {
-        assert!(!builtin_tool_names().any(|name| name == "fake-agent"));
-        assert!(native_definition("fake-agent").is_none());
+        // A developer's shell may export the harness variable.
+        let harness = cfg!(debug_assertions) && std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
+        assert_eq!(
+            builtin_tool_names().any(|name| name == "fake-agent"),
+            harness
+        );
+        assert_eq!(native_definition("fake-agent").is_some(), harness);
         let plugins = crate::plugin::PluginRegistry::from_test_plugins(Vec::new());
         let registry = crate::acp::agent_registry::AgentRegistry::with_snapshot(&plugins);
-        assert!(registry.get("fake-agent").is_none());
+        assert_eq!(registry.get("fake-agent").is_some(), harness);
     }
 
     /// A Terminal-view Claude session is only typed into once its input box is
