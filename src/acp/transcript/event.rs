@@ -8,6 +8,7 @@ macro_rules! event_view {
     ($lifetime:lifetime, $backend:ident; $($variant:ident $({$($field:ident: $ty:ty),* $(,)?})?),* $(,)?) => {
         pub(crate) enum View<$lifetime, $backend: Backend> {
             $($variant $({$($field: $ty),*})?),*,
+            AcpSessionAssigned,
             Other,
         }
         const PAYLOAD_KINDS: &[&str] = &[$(stringify!($variant)),*];
@@ -18,7 +19,7 @@ macro_rules! event_view {
 event_view! { 'a, B;
     AgentMessageChunk { text: B::Input<'a>, message_id: Option<B::Input<'a>> },
     AgentThoughtChunk { text: B::Input<'a>, message_id: Option<B::Input<'a>> },
-    UserPromptSent { text: B::Input<'a>, attachments: B::AttachmentsInput<'a>, prompt_id: Option<B::Input<'a>>, merged_prompt_ids: B::PromptIdsInput<'a>, synthesized: bool, origin_plugin: Option<B::Input<'a>>, origin_session: Option<B::Input<'a>> },
+    UserPromptSent { text: B::Input<'a>, attachments: B::AttachmentsInput<'a>, prompt_id: Option<B::Input<'a>>, merged_prompt_ids: B::PromptIdsInput<'a>, synthesized: bool, imported: bool, origin_plugin: Option<B::Input<'a>>, origin_session: Option<B::Input<'a>> },
     UserDiffCommentsPrompt { intro: B::Input<'a>, outro: B::Input<'a>, is_multi_repo: bool, comments: B::CommentsInput<'a>, assembled_markdown: B::Input<'a> },
     ToolCallStarted { tool_call: InputTool<'a, B> },
     ToolCallCompleted { tool_call_id: B::Input<'a>, is_error: bool, content: B::Input<'a>, output: B::OutputInput<'a>, completed_at: Timestamp, async_subagent: bool },
@@ -67,7 +68,7 @@ pub(crate) fn has_retained_payload<S: pulldown_cmark::disk::ByteSource + ?Sized>
     }
 }
 
-fn matches_header<S: pulldown_cmark::disk::ByteSource + ?Sized>(
+pub(crate) fn matches_header<S: pulldown_cmark::disk::ByteSource + ?Sized>(
     source: &S,
     kinds: &[&str],
 ) -> std::io::Result<bool> {
@@ -217,6 +218,7 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
             prompt_id,
             merged_prompt_ids,
             synthesized,
+            origin,
             origin_plugin,
             origin_session,
             ..
@@ -226,6 +228,7 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
             prompt_id: prompt_id.as_deref(),
             merged_prompt_ids,
             synthesized: *synthesized,
+            imported: *origin == crate::daemon::PromptOrigin::History,
             origin_plugin: origin_plugin.as_deref(),
             origin_session: origin_session.as_deref(),
         },
@@ -298,6 +301,7 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
         Event::IncompatibleAgent { .. } => View::IncompatibleAgent,
         Event::AgentSwitched { from, to, reason } => View::AgentSwitched { from, to, reason },
         Event::SessionCleared => View::SessionCleared,
+        Event::AcpSessionAssigned { .. } => View::AcpSessionAssigned,
         Event::ConversationCompacted => View::ConversationCompacted,
         Event::ConversationCompactionSummary {
             compaction_id,

@@ -91,7 +91,7 @@ fn compare(events: &[Event], split: usize) -> TranscriptModel {
                     memory.observe_prior(seq, event);
                 } else {
                     let actual = disk
-                        .apply(seq, input)?
+                        .apply_recorded(seq, input, None)?
                         .into_iter()
                         .map(|delta| disk_delta(&context, &delta.unwrap()))
                         .collect::<Vec<_>>();

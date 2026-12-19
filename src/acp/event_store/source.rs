@@ -6,7 +6,7 @@ use rusqlite::{blob::Blob, OptionalExtension};
 use super::EventStore;
 use crate::acp::{
     protocol::{RetainedSourceMeta, RetainedSourceQuery, RETAINED_SOURCE_BLOCK_BYTES},
-    transcript::event::has_retained_payload,
+    transcript::event::{has_retained_payload, matches_header},
 };
 
 pub(crate) enum RetainedSourceRead {
@@ -57,9 +57,9 @@ impl EventStore {
             Some(seq) => ("=", seq),
             None => (">", query.after),
         };
-        let found: Option<(i64, i64)> = transaction.query_row(
-            &format!("SELECT rowid, seq FROM {table} WHERE session_id = ?1 AND seq {comparison} ?2 ORDER BY seq LIMIT 1"),
-            rusqlite::params![session, i64::try_from(sequence).unwrap_or(i64::MAX)], |row| Ok((row.get(0)?, row.get(1)?)),
+        let found: Option<(i64, i64, i64)> = transaction.query_row(
+            &format!("SELECT rowid, seq, created_at FROM {table} WHERE session_id = ?1 AND seq {comparison} ?2 ORDER BY seq LIMIT 1"),
+            rusqlite::params![session, i64::try_from(sequence).unwrap_or(i64::MAX)], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()?;
         let mut meta = RetainedSourceMeta {
             history_identity: identity,
@@ -70,10 +70,13 @@ impl EventStore {
             offset: query.offset,
             omitted: false,
             invalid: false,
+            recorded_at: None,
+            ends_import: false,
         };
         let bytes = match found {
-            Some((rowid, seq)) => {
+            Some((rowid, seq, created_at)) => {
                 meta.seq = Some(u64::try_from(seq)?);
+                meta.recorded_at = crate::time::Timestamp::from_millis(created_at);
                 let blob =
                     transaction.blob_open(rusqlite::MAIN_DB, table, "event_json", rowid, true)?;
                 let source = BlobSource {
@@ -104,6 +107,8 @@ impl EventStore {
                     blob.read_at_exact(&mut bytes, usize::try_from(query.offset)?)?;
                     bytes
                 } else {
+                    meta.ends_import =
+                        !meta.invalid && matches_header(&source, &["AcpSessionAssigned"])?;
                     if query.offset != 0 {
                         return Ok(RetainedSourceRead::InvalidCursor);
                     }

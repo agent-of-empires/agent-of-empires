@@ -15,6 +15,7 @@ pub mod hyperlink;
 mod image_pull;
 pub(crate) mod links;
 pub(crate) mod markdown;
+pub(crate) mod message_time;
 mod metrics_poller;
 pub(crate) mod plugin_ui;
 pub(crate) mod plugin_ui_poller;

@@ -337,6 +337,108 @@ async fn mounted_reader_acquires_backfilled_stop_and_same_bounds_replacement() {
 }
 
 #[tokio::test]
+async fn recorded_times_survive_retained_paint_and_copy_without_labeling_imports() {
+    use crate::acp::state::test_support::{chunk, prompt, stopped};
+    use crate::time::Timestamp;
+
+    let mut inst = crate::session::Instance::new("retained times", "/tmp");
+    inst.trashed_at = Some(Timestamp::now());
+    let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+    let mut imported = prompt("IMPORTED-PROMPT");
+    if let Event::UserPromptSent { origin, .. } = &mut imported {
+        *origin = crate::daemon::PromptOrigin::History;
+    }
+    let assigned = Event::AcpSessionAssigned {
+        acp_session_id: "PRIVATE-NATIVE-ID".into(),
+    };
+    let imported_at = Timestamp::parse_rfc3339("2001-02-03T04:05:00Z").unwrap();
+    let live_at = Timestamp::parse_rfc3339("2001-02-03T04:17:00Z").unwrap();
+    for (index, (event, at)) in [
+        (imported, imported_at),
+        (chunk("IMPORTED-REPLY"), imported_at),
+        (stopped("prompt_complete"), imported_at),
+        (assigned, imported_at),
+        (chunk("LIVE-REPLY"), live_at),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state
+            .acp_event_store
+            .record_at(&inst.id, index as u64 + 1, &event, at.as_millis())
+            .unwrap();
+    }
+    let (endpoint, server) = serve(
+        Router::new()
+            .route(
+                "/api/sessions/{id}/acp/retained-source",
+                get(crate::server::api::acp_retained_source),
+            )
+            .route(
+                "/api/about",
+                get(|| async { axum::Json(serde_json::json!({"acp_show_message_times": true})) }),
+            )
+            .with_state(state),
+    )
+    .await;
+    let http = crate::acp::client::HttpClient::new(endpoint.clone()).unwrap();
+    let (meta, response) = http
+        .retained_source(
+            &inst.id,
+            &crate::acp::protocol::RetainedSourceQuery {
+                after: 3,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(meta.ends_import && meta.omitted);
+    assert!(response.bytes().await.unwrap().is_empty());
+
+    let zone = crate::tui::message_time::MessageClock::default().zone();
+    let now = Timestamp::now();
+    let imported_label = crate::tui::message_time::label(&zone, imported_at, now);
+    let live_label = crate::tui::message_time::label(&zone, live_at, now);
+    let mut view = RetainedView::new(Some(endpoint), &inst);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 25)).unwrap();
+    wait_for(&mut view, &mut terminal, 0, |view, text| {
+        view.effective_offset().is_some() && text.contains(&live_label)
+    })
+    .await;
+    let screen = painted(&terminal);
+    assert!(screen.contains("IMPORTED-REPLY") && screen.contains("LIVE-REPLY"));
+    assert!(!screen.contains(&imported_label));
+
+    let identity = view
+        .result
+        .as_deref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .identity
+        .clone();
+    let mut copy = tokio::time::timeout(
+        Duration::from_secs(5),
+        view.worker
+            .as_ref()
+            .unwrap()
+            .copy(identity, super::super::retained::worker::CopyRange::All),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let mut copied = String::new();
+    copy.read_to_string(&mut copied).unwrap();
+    assert_eq!(copied.matches(&live_label).count(), 1);
+    assert!(copied.contains("IMPORTED-REPLY") && copied.contains("LIVE-REPLY"));
+    assert!(!copied.contains(&imported_label));
+    drop(view);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn obsolete_initial_read_is_cancelled_without_publishing_a_snapshot() {
     let started = Arc::new(tokio::sync::Notify::new());
     let app = Router::new().route(
@@ -1072,6 +1174,7 @@ async fn oversized_tool_output_copies_exactly_after_width_eviction() {
             epoch,
             document_epoch: 1,
             theme: Theme::default(),
+            message_day: None,
             width,
             height: 8,
             offset: 0,

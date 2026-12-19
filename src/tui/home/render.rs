@@ -1804,7 +1804,10 @@ impl HomeView {
         const SHELF_MIN_ROWS: usize = 2;
         let inner_h = inner.height as usize;
         let (list_region, divider_y, shelf_region) = if shelf_start.is_some() {
-            let shelf_len = self.flat_items.len() - list_len;
+            let shelf_len: usize = self
+                .row_heights(list_len..self.flat_items.len())
+                .iter()
+                .sum();
             let divider_rows = if show_divider { 1 } else { 0 };
             // Keep the shelf near 40% of the pane at most so an expanded Trash
             // can't crowd out the workspace list, but always leave room for the
@@ -1843,70 +1846,65 @@ impl HomeView {
         } else {
             list_region.height as usize
         };
-        // The cursor may be parked in the shelf; clamp it to the last list row
-        // for scroll purposes so the list keeps a stable offset instead of
-        // trying to scroll to a shelf index. No list row ends up selected in
-        // that case, because the real `self.cursor` never matches a list index.
-        let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let scroll = crate::tui::components::scroll::calculate_weighted_scroll(
-            &self.list_row_heights(list_len),
-            list_cursor,
-            list_visible_height,
-        );
-
-        let mut lines: Vec<Line> = Vec::new();
-        if scroll.has_more_above {
-            lines.push(Line::from(Span::styled(
-                format!("  [{} more above]", scroll.scroll_offset),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
-        for (i, item) in self.flat_items[..list_len]
-            .iter()
-            .skip(scroll.scroll_offset)
-            .take(scroll.list_visible)
-            .enumerate()
-        {
-            let abs_idx = i + scroll.scroll_offset;
-            let is_selected = self.is_sidebar_item_selected(item, abs_idx);
-            let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
-            let is_match =
-                !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-            let mut line = self.render_list_line(
-                item,
-                is_selected,
-                is_match,
-                theme,
-                inner.width,
-                pin_gutter,
-                &needs_you,
-            );
-            // Selection wins over hover, so the already-selected row under the
-            // mouse keeps the brighter selected background.
-            if is_selected || is_hovered {
-                let pad = (inner.width as usize).saturating_sub(line.width());
-                if pad > 0 {
-                    line.spans.push(Span::raw(" ".repeat(pad)));
+        let region_lines = |rows: std::ops::Range<usize>, height: usize| {
+            let (scroll, _) = self.region_scroll(rows.clone(), height);
+            let first = rows.start + scroll.scroll_offset;
+            let mut lines: Vec<Line> = Vec::new();
+            if scroll.has_more_above {
+                lines.push(Line::from(Span::styled(
+                    format!("  [{} more above]", scroll.scroll_offset),
+                    Style::default().fg(theme.dimmed),
+                )));
+            }
+            for (abs_idx, item) in self
+                .flat_items
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(scroll.list_visible)
+            {
+                let is_selected = self.is_sidebar_item_selected(item, abs_idx);
+                let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
+                let is_match =
+                    !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
+                let mut line = self.render_list_line(
+                    item,
+                    is_selected,
+                    is_match,
+                    theme,
+                    inner.width,
+                    pin_gutter,
+                    &needs_you,
+                );
+                // Selection wins over hover, so the already-selected row under the
+                // mouse keeps the brighter selected background.
+                if is_selected || is_hovered {
+                    let pad = (inner.width as usize).saturating_sub(line.width());
+                    if pad > 0 {
+                        line.spans.push(Span::raw(" ".repeat(pad)));
+                    }
+                    let bg = if is_selected {
+                        theme.session_selection
+                    } else {
+                        theme.selection
+                    };
+                    line = line.style(Style::default().bg(bg));
                 }
-                let bg = if is_selected {
-                    theme.session_selection
-                } else {
-                    theme.selection
-                };
-                line = line.style(Style::default().bg(bg));
+                lines.push(line);
+                if let Item::Session { id, depth } = item {
+                    lines.extend(self.subagent_lines(id, *depth, theme, inner.width, pin_gutter));
+                }
             }
-            lines.push(line);
-            if let Item::Session { id, depth } = item {
-                lines.extend(self.subagent_lines(id, *depth, theme, inner.width, pin_gutter));
+            if scroll.has_more_below {
+                let remaining = rows.end - first - scroll.list_visible;
+                lines.push(Line::from(Span::styled(
+                    format!("  [{remaining} more below]"),
+                    Style::default().fg(theme.dimmed),
+                )));
             }
-        }
-        if scroll.has_more_below {
-            let remaining = list_len - scroll.scroll_offset - scroll.list_visible;
-            lines.push(Line::from(Span::styled(
-                format!("  [{} more below]", remaining),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
+            lines
+        };
+        let lines = region_lines(0..list_len, list_visible_height);
         frame.render_widget(Paragraph::new(lines), list_region);
 
         // --- Divider between the workspace list and pinned shelf ---
@@ -1928,66 +1926,11 @@ impl HomeView {
 
         // --- Pinned shelf (Trash / Archived sections), scrolled on its own ---
         if shelf_start.is_some() && shelf_region.height > 0 {
-            let shelf_items = &self.flat_items[list_len..];
-            let shelf_visible = shelf_region.height as usize;
-            let shelf_cursor = self
-                .cursor
-                .saturating_sub(list_len)
-                .min(shelf_items.len().saturating_sub(1));
-            let sscroll = crate::tui::components::scroll::calculate_scroll(
-                shelf_items.len(),
-                shelf_cursor,
-                shelf_visible,
+            let lines = region_lines(
+                list_len..self.flat_items.len(),
+                shelf_region.height as usize,
             );
-            let mut slines: Vec<Line> = Vec::new();
-            if sscroll.has_more_above {
-                slines.push(Line::from(Span::styled(
-                    format!("  [{} more above]", sscroll.scroll_offset),
-                    Style::default().fg(theme.dimmed),
-                )));
-            }
-            for (i, item) in shelf_items
-                .iter()
-                .skip(sscroll.scroll_offset)
-                .take(sscroll.list_visible)
-                .enumerate()
-            {
-                let abs_idx = list_len + sscroll.scroll_offset + i;
-                let is_selected = self.is_sidebar_item_selected(item, abs_idx);
-                let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
-                let is_match =
-                    !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-                let mut line = self.render_list_line(
-                    item,
-                    is_selected,
-                    is_match,
-                    theme,
-                    inner.width,
-                    pin_gutter,
-                    &needs_you,
-                );
-                if is_selected || is_hovered {
-                    let pad = (inner.width as usize).saturating_sub(line.width());
-                    if pad > 0 {
-                        line.spans.push(Span::raw(" ".repeat(pad)));
-                    }
-                    let bg = if is_selected {
-                        theme.session_selection
-                    } else {
-                        theme.selection
-                    };
-                    line = line.style(Style::default().bg(bg));
-                }
-                slines.push(line);
-            }
-            if sscroll.has_more_below {
-                let remaining = shelf_items.len() - sscroll.scroll_offset - sscroll.list_visible;
-                slines.push(Line::from(Span::styled(
-                    format!("  [{} more below]", remaining),
-                    Style::default().fg(theme.dimmed),
-                )));
-            }
-            frame.render_widget(Paragraph::new(slines), shelf_region);
+            frame.render_widget(Paragraph::new(lines), shelf_region);
         }
 
         // Render the search bar while typing and while a committed search is live, so
@@ -2115,9 +2058,26 @@ impl HomeView {
         )
     }
 
-    /// Line count of each list row: a session row plus its display-only subagent lines.
-    pub(super) fn list_row_heights(&self, list_len: usize) -> Vec<usize> {
-        self.flat_items[..list_len]
+    /// The scroll window over `rows` of `flat_items` in a region `height` lines tall, and each
+    /// row's line count. A cursor outside `rows` is clamped into them.
+    pub(super) fn region_scroll(
+        &self,
+        rows: std::ops::Range<usize>,
+        height: usize,
+    ) -> (crate::tui::components::scroll::ScrollLayout, Vec<usize>) {
+        let cursor = self
+            .cursor
+            .saturating_sub(rows.start)
+            .min(rows.len().saturating_sub(1));
+        let heights = self.row_heights(rows);
+        let scroll =
+            crate::tui::components::scroll::calculate_weighted_scroll(&heights, cursor, height);
+        (scroll, heights)
+    }
+
+    /// Line count of each of `rows`: a session row plus its display-only subagent lines.
+    fn row_heights(&self, rows: std::ops::Range<usize>) -> Vec<usize> {
+        self.flat_items[rows]
             .iter()
             .map(|item| match item {
                 Item::Session { id, .. } => {

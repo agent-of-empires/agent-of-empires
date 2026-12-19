@@ -248,7 +248,7 @@ mod tests {
     fn fold(events: &[Event]) -> Vec<Entry> {
         let mut model = RetainedTranscriptBuilder::default();
         for (i, event) in events.iter().enumerate() {
-            model.apply(i as u64 + 1, event);
+            model.apply(i as u64 + 1, event, None);
         }
         entries(&model.finish())
     }

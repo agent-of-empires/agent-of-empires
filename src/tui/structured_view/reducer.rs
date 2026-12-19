@@ -747,9 +747,12 @@ mod tests {
             Event::WakeupScheduled {
                 at,
                 reason: Some("check ci".into()),
+                tool_call_id: None,
             },
             Event::MonitorArmed {
                 description: Some("tail logs".into()),
+                timeout_ms: None,
+                tool_call_id: None,
             },
         ]);
         let mut t = AcpTranscript::new("s-1");

@@ -46,7 +46,7 @@ Read on any update kind, and forbidden together with `ephemeral: true`. Replayed
 - `background_task: {id, state: started|ended, ttl_ms, status, exit_code}`: emits `BackgroundTaskStarted` or `BackgroundTaskFinished`. It is listed as a commandless row in the panel's shells group, labelled with its id, and keeps the session `Running` until it ends. On `ended`, the optional `status` (`completed`, `failed`, `stopped` or `killed`) and integer `exit_code` record how it finished; without a `status` it folds as `completed`.
 - `workflow_run: {id, state: started|ended, ttl_ms, progress: {label, completed, total}}`: emits `WorkflowRunStarted`, `WorkflowRunProgress` and `WorkflowRunFinished`. Open runs keep the session `Running` and clear on `ended`, a conversation reset or a clear.
 - `wakeup: {at, reason}`: emits `WakeupScheduled`. `at` is an absolute RFC 3339 time, never a delay.
-- `monitor: {description}`: emits `MonitorArmed`.
+- `monitor: {description}`: emits `MonitorArmed`. On a `tool_call` or `tool_call_update` it belongs to that `toolCallId`: a `background_task` `ended` with that id ends it, even on the same update, and so does the call failing. Until then, or with no call to name, it keeps an idle worker until the session has been quiet for 24 hours. Send a watch with a known end as a `background_task`, which holds the worker until it ends.
 
 `started` requires `ttl_ms` (1 to 3,600,000) and `ended` forbids it. `status` and `exit_code` are allowed on `ended` only, and any other `status` value is a malformed frame. `completed` may not exceed `total`. Ids must not be blank.
 

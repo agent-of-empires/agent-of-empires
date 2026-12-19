@@ -3349,7 +3349,7 @@ impl VtChannel {
     pub(crate) fn lifecycle(&self) -> VtLifecycle {
         VtLifecycle::load(&self.lifecycle)
     }
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     pub(crate) fn e2e_owner(&self) -> &str {
         &self.owner_id
     }

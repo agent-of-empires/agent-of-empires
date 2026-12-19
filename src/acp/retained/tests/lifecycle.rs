@@ -55,7 +55,10 @@ fn fold(
                 if index < split {
                     model.observe_prior(index as u64 + 1, event)?;
                 } else {
-                    for delta in model.apply(index as u64 + 1, event)?.into_iter() {
+                    for delta in model
+                        .apply_recorded(index as u64 + 1, event, None)?
+                        .into_iter()
+                    {
                         match delta? {
                             TranscriptDelta::Append(row) | TranscriptDelta::Patch { row, .. }
                                 if row.kind == TranscriptRowKind::ToolStopped =>

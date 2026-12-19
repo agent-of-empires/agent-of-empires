@@ -37,7 +37,7 @@ fn feed(context: &Context, model: &mut Replay, seq: u64, event: Event) {
     let input = writer.finish().unwrap();
     let value = context.parse(input).unwrap();
     let event = context.event(value).unwrap();
-    model.apply(seq, event).unwrap();
+    model.apply_recorded(seq, event, None).unwrap();
 }
 fn text(context: &Context, value: TextRef) -> String {
     let mut bytes = Vec::new();
@@ -144,7 +144,9 @@ fn retained_snapshots_survive_eviction_reuse_and_row_removal() {
     writer.write_all(br#"","message_id":"retained"}}"#).unwrap();
     let input = writer.finish().unwrap();
     let value = context.parse(input).unwrap();
-    model.apply(11, context.event(value).unwrap()).unwrap();
+    model
+        .apply_recorded(11, context.event(value).unwrap(), None)
+        .unwrap();
 
     let elicitation = Elicitation {
         nonce: Nonce("n".into()),
@@ -162,7 +164,9 @@ fn retained_snapshots_survive_eviction_reuse_and_row_removal() {
     let mut writer = context.spool.writer();
     serde_json::to_writer(&mut writer, &event).unwrap();
     let value = context.parse(writer.finish().unwrap()).unwrap();
-    model.apply(12, context.event(value).unwrap()).unwrap();
+    model
+        .apply_recorded(12, context.event(value).unwrap(), None)
+        .unwrap();
 
     let mut eviction = context.spool.writer();
     for _ in 0..128 {

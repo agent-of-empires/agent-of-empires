@@ -129,3 +129,58 @@ for (const [groupBy, compact] of [
     await expect(toggle(0)).toBeFocused();
   });
 }
+
+test("hiding, unhiding and pinning a Session from the keyboard keeps focus in the sidebar", async ({ page }) => {
+  const [only] = threeSessionsInOneRepo();
+  await installSidebarMocks(page, { sessions: [only!], view: { group_by: "group", sort: "custom" } });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/");
+
+  const row = page.getByTestId("sidebar-session-row");
+  const section = page.getByTestId("sidebar-hidden-section");
+  const hiddenToggle = page.getByTestId("sidebar-hidden-toggle");
+  const menu = page.getByTestId("sidebar-context-menu");
+  const pressItem = async (item: string) => {
+    const choice = page.getByTestId(`sidebar-context-menu-${item}`);
+    await expect(async () => {
+      await page.keyboard.press("Tab");
+      await expect(choice).toBeFocused({ timeout: 50 });
+    }).toPass({ intervals: [0], timeout: 10_000 });
+    await page.keyboard.press("Enter");
+  };
+  // The menu opens on Pin; Hide and Unhide are under More.
+  const pick = async (item: "hide" | "pin") => {
+    await page.keyboard.press("Shift+F10");
+    await expect(page.getByTestId("sidebar-context-menu-pin")).toBeFocused();
+    if (item === "pin") await page.keyboard.press("Enter");
+    else for (const step of ["more", "hide"]) await pressItem(step);
+    await expect(menu).toHaveCount(0);
+  };
+  const intoHidden = async () => {
+    await page.keyboard.press("ArrowRight");
+    await expect(hiddenToggle).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("ArrowRight");
+    await expect(section.getByTestId("sidebar-session-row")).toBeFocused();
+  };
+
+  // The only row of a headerless Ungrouped moves into the folded section.
+  await row.focus();
+  await pick("hide");
+  await expect(hiddenToggle).toBeFocused();
+
+  // The section goes with its last row, so focus follows the row back.
+  await intoHidden();
+  await pick("hide");
+  await expect(section).toHaveCount(0);
+  await expect(row).toBeFocused();
+
+  // A pin takes the row out too, and its menu with it.
+  await pick("hide");
+  await expect(row).toHaveCount(1);
+  await expect(section.getByTestId("sidebar-session-row")).toHaveCount(1);
+  await expect(hiddenToggle).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await pick("pin");
+  await expect(section).toHaveCount(0);
+  await expect(row).toBeFocused();
+});

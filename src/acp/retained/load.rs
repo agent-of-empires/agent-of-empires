@@ -77,9 +77,15 @@ pub(crate) fn read(
         incomplete |= meta.invalid || sequence != query.after.saturating_add(1);
         if meta.omitted {
             body(response, &mut io::sink(), 0, runtime, cancellation)?;
-            apply(&context, &mut model, sequence, View::Other)?;
+            let event = if meta.ends_import {
+                View::AcpSessionAssigned
+            } else {
+                View::Other
+            };
+            apply(&context, &mut model, sequence, event, meta.recorded_at)?;
         } else {
             let total = meta.total_bytes;
+            let recorded_at = meta.recorded_at;
             let mut writer = context.spool.writer();
             let mut offset = (total - meta.offset).min(RETAINED_SOURCE_BLOCK_BYTES as u64);
             body(response, &mut writer, offset, runtime, cancellation)?;
@@ -88,7 +94,11 @@ pub(crate) fn read(
                 query.offset = offset;
                 let (meta, response) = request(http, session, &query, runtime, cancellation)?;
                 verify(&meta, &query, cap)?;
-                if meta.omitted || meta.invalid || meta.total_bytes != total {
+                if meta.omitted
+                    || meta.invalid
+                    || meta.total_bytes != total
+                    || meta.recorded_at != recorded_at
+                {
                     return Err(invalid("retained event changed during read").into());
                 }
                 let count = (total - offset).min(RETAINED_SOURCE_BLOCK_BYTES as u64);
@@ -100,10 +110,10 @@ pub(crate) fn read(
                 .store
                 .with_transaction(|_| context.parse(input).and_then(|value| context.event(value)));
             match event {
-                Ok(event) => apply(&context, &mut model, sequence, event)?,
+                Ok(event) => apply(&context, &mut model, sequence, event, recorded_at)?,
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     incomplete = true;
-                    apply(&context, &mut model, sequence, View::Other)?;
+                    apply(&context, &mut model, sequence, View::Other, recorded_at)?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -154,9 +164,10 @@ fn apply(
     model: &mut Replay,
     sequence: u64,
     event: View<'_, Disk>,
+    recorded_at: Option<crate::time::Timestamp>,
 ) -> io::Result<()> {
     context.store.with_transaction(|_| {
-        model.apply(sequence, event)?;
+        model.apply_recorded(sequence, event, recorded_at)?;
         Ok(())
     })
 }

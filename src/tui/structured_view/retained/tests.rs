@@ -18,7 +18,7 @@ fn project(
                 let mut writer = context.spool.writer();
                 serde_json::to_writer(&mut writer, &event).unwrap();
                 let value = context.parse(writer.finish()?)?;
-                model.apply(position as u64 + 1, context.event(value)?)?;
+                model.apply_recorded(position as u64 + 1, context.event(value)?, None)?;
                 Ok(())
             })
             .unwrap();
@@ -96,6 +96,7 @@ fn rich_payloads_survive_reflow_and_full_copy_without_live_preview_limits() {
                         &invocations,
                         &theme,
                         Some(&roots),
+                        None,
                         || true,
                     )
                 })?;
@@ -208,6 +209,7 @@ fn retained_media_keeps_text_fallback_without_exposing_binary_payloads() {
                     &invocations,
                     &Theme::default(),
                     None,
+                    None,
                     || true,
                 )
             })
@@ -257,6 +259,7 @@ fn markdown_groups_and_complete_thoughts_keep_their_content() {
                 &projection,
                 &invocations,
                 &Theme::default(),
+                None,
                 None,
                 || true,
             )
@@ -326,6 +329,7 @@ fn reused_tool_ids_keep_invocations_but_replace_terminal_snapshots() {
                         &projection,
                         &invocations,
                         &Theme::default(),
+                        None,
                         None,
                         || true,
                     )
@@ -397,6 +401,7 @@ fn reused_tool_id_with_empty_metadata_does_not_inherit_prior_arguments_or_diffs(
                 &projection,
                 &invocations,
                 &Theme::default(),
+                None,
                 None,
                 || true,
             )

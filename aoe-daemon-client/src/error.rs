@@ -64,6 +64,9 @@ pub enum ApiErrorCode {
     WorkingDirMissing,
     /// A worktree checkout named a branch that exists neither locally nor on a remote.
     BranchNotFound,
+    AttachBranchExists,
+    AttachResumeBound,
+    AttachProjectRefused,
     /// A sandbox image request named an image no profile configures.
     UnknownImage,
     AgentHooksNotApproved,
@@ -130,6 +133,10 @@ pub enum ApiErrorCode {
     McpLoginInvalid,
     McpLoginRateLimited,
     McpAuthFailed,
+    ReplacedBinaryRejected,
+    ReportChanged,
+    DaemonRestartUnavailable,
+    DaemonRestartFailed,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -181,6 +188,9 @@ impl ApiErrorCode {
             Self::QueueClearNotSaved => "queue_clear_not_saved",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
+            Self::AttachBranchExists => "attach_branch_exists",
+            Self::AttachResumeBound => "attach_resume_bound",
+            Self::AttachProjectRefused => "attach_project_refused",
             Self::UnknownImage => "unknown_image",
             Self::AgentHooksNotApproved => "agent_hooks_not_approved",
             Self::SmartRenameSkipped => "smart_rename_skipped",
@@ -236,6 +246,10 @@ impl ApiErrorCode {
             Self::McpLoginInvalid => "mcp_login_invalid",
             Self::McpLoginRateLimited => "mcp_login_rate_limited",
             Self::McpAuthFailed => "mcp_auth_failed",
+            Self::ReplacedBinaryRejected => "replaced_binary_rejected",
+            Self::ReportChanged => "report_changed",
+            Self::DaemonRestartUnavailable => "daemon_restart_unavailable",
+            Self::DaemonRestartFailed => "daemon_restart_failed",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -286,8 +300,13 @@ impl ApiErrorCode {
             | Self::HostOnlyAgentWorkerStopped
             | Self::ModelPinned
             | Self::PullReplaced
+            | Self::ReplacedBinaryRejected
+            | Self::ReportChanged
+            | Self::DaemonRestartUnavailable
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
+            | Self::AttachBranchExists
+            | Self::AttachResumeBound
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
@@ -303,6 +322,7 @@ impl ApiErrorCode {
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::AttachProjectRefused
             | Self::UnknownImage
             | Self::WorktreeNotManaged
             | Self::WorktreeNameUnchanged
@@ -331,9 +351,10 @@ impl ApiErrorCode {
             | Self::BeforeStartHookFailed
             | Self::McpAuthFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
-            Self::StartFailed | Self::SandboxMigrationFailed | Self::QueueClearNotSaved => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::StartFailed
+            | Self::SandboxMigrationFailed
+            | Self::QueueClearNotSaved
+            | Self::DaemonRestartFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
@@ -419,6 +440,9 @@ impl ApiErrorCode {
             b"create_hook_failed" => Self::CreateHookFailed,
             b"working_dir_missing" => Self::WorkingDirMissing,
             b"branch_not_found" => Self::BranchNotFound,
+            b"attach_branch_exists" => Self::AttachBranchExists,
+            b"attach_resume_bound" => Self::AttachResumeBound,
+            b"attach_project_refused" => Self::AttachProjectRefused,
             b"unknown_image" => Self::UnknownImage,
             b"smart_rename_skipped" => Self::SmartRenameSkipped,
             b"smart_rename_failed" => Self::SmartRenameFailed,
@@ -473,6 +497,10 @@ impl ApiErrorCode {
             b"mcp_login_invalid" => Self::McpLoginInvalid,
             b"mcp_login_rate_limited" => Self::McpLoginRateLimited,
             b"mcp_auth_failed" => Self::McpAuthFailed,
+            b"replaced_binary_rejected" => Self::ReplacedBinaryRejected,
+            b"report_changed" => Self::ReportChanged,
+            b"daemon_restart_unavailable" => Self::DaemonRestartUnavailable,
+            b"daemon_restart_failed" => Self::DaemonRestartFailed,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -821,6 +849,9 @@ mod tests {
             QueueClearNotSaved,
             WorkingDirMissing,
             BranchNotFound,
+            AttachBranchExists,
+            AttachResumeBound,
+            AttachProjectRefused,
             UnknownImage,
             AgentHooksNotApproved,
             SmartRenameSkipped,
@@ -876,6 +907,10 @@ mod tests {
             McpLoginRateLimited,
             McpAuthFailed,
             McpServerNoLoginNeeded,
+            ReplacedBinaryRejected,
+            ReportChanged,
+            DaemonRestartUnavailable,
+            DaemonRestartFailed,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

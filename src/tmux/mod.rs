@@ -37,7 +37,7 @@ pub use utils::{attach_return_hint, first_pane_id, tmux_prefix_display};
 pub(crate) use session_kind::{append_session_kind_args, SessionKind};
 
 #[doc(hidden)]
-#[cfg(feature = "e2e-tests")]
+#[cfg(debug_assertions)]
 pub fn tmux_pipe_version_supported(version: &str) -> bool {
     #[cfg(unix)]
     {
@@ -119,16 +119,17 @@ fn tmux_socket() -> Option<TmuxSocket> {
     static SOCKET: OnceLock<Option<TmuxSocket>> = OnceLock::new();
     SOCKET
         .get_or_init(|| {
-            let env = std::env::var_os(TMUX_SOCKET_ENV);
+            let mut env = std::env::var_os(TMUX_SOCKET_ENV);
             // Per-process so concurrent test binaries never share a server.
-            #[cfg(test)]
-            let env = env.filter(|v| !v.is_empty()).or_else(|| {
-                Some(
-                    std::env::temp_dir()
-                        .join(format!("aoe-unit-test-tmux-{}.sock", std::process::id()))
-                        .into_os_string(),
-                )
-            });
+            if crate::test_mode::on() {
+                env = env.filter(|v| !v.is_empty()).or_else(|| {
+                    Some(
+                        std::env::temp_dir()
+                            .join(format!("aoe-unit-test-tmux-{}.sock", std::process::id()))
+                            .into_os_string(),
+                    )
+                });
+            }
             resolve_socket(env, BUILD_KIND, debug_app_dir, configured_socket_name)
         })
         .clone()
@@ -171,7 +172,7 @@ fn resolve_socket(
 /// The app directory a debug build isolates its tmux socket in. `None` for
 /// release and unit-test builds, or when the directory cannot be resolved.
 fn debug_app_dir() -> Option<PathBuf> {
-    if BUILD_KIND == BuildKind::Release || cfg!(test) {
+    if BUILD_KIND == BuildKind::Release || crate::test_mode::on() {
         return None;
     }
     match crate::session::get_app_dir() {
@@ -232,6 +233,10 @@ pub(crate) fn tmux_command() -> Command {
             cmd.arg("-L").arg(name);
         }
         None => {}
+    }
+    // The first command starts the server, which gives its environment to every pane.
+    for name in env::SECRET_ENV {
+        cmd.env_remove(name);
     }
     // Attach runs while aoe ignores SIGINT/SIGQUIT, and SIG_IGN survives exec;
     // restore defaults so Ctrl+C still works in a hung tmux child.
@@ -2314,6 +2319,23 @@ pub(crate) fn session_exists_live(name: &str) -> bool {
     run_tmux_command_with_timeout(&mut command)
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// tmux answered that the named session, or the whole server, does not exist.
+pub(crate) fn tmux_session_absent(stderr: &[u8]) -> bool {
+    tmux_no_server_running(stderr)
+        || String::from_utf8_lossy(stderr)
+            .lines()
+            .any(|line| line.trim().starts_with("can't find "))
+}
+
+/// `true` only when tmux confirmed the session is absent; a timeout or spawn
+/// failure is not evidence of absence.
+pub(crate) fn session_confirmed_absent_live(name: &str) -> bool {
+    let mut command = tmux_query_command();
+    command.args(["has-session", "-t"]).arg(format!("={name}"));
+    run_tmux_command_with_timeout(&mut command)
+        .is_ok_and(|o| !o.status.success() && tmux_session_absent(&o.stderr))
 }
 
 /// Session liveness for a **render path**, answered from the shared snapshot

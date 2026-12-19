@@ -42,7 +42,12 @@ impl Replay {
             },
         })
     }
-    pub fn apply(&mut self, sequence: u64, event: View<'_, Disk>) -> io::Result<()> {
+    pub fn apply_recorded(
+        &mut self,
+        sequence: u64,
+        event: View<'_, Disk>,
+        recorded_at: Option<crate::time::Timestamp>,
+    ) -> io::Result<()> {
         let reopening = match &event {
             View::ToolCallStarted { tool_call }
                 if self.invocations.terminal.contains(tool_call.id)? =>
@@ -51,7 +56,11 @@ impl Replay {
             }
             _ => None,
         };
-        for delta in self.model.apply(sequence, event)?.into_iter() {
+        for delta in self
+            .model
+            .apply_recorded(sequence, event, recorded_at)?
+            .into_iter()
+        {
             self.invocations.apply(delta?, reopening)?;
         }
         Ok(())

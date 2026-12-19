@@ -45,6 +45,7 @@ const DOUBLE_CLICK_THRESHOLD: std::time::Duration = std::time::Duration::from_mi
 /// resolve which one the cursor is on here instead of repeating the path checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarSection {
+    Hidden,
     Trash,
     Archived,
 }
@@ -4081,6 +4082,10 @@ impl HomeView {
                     self.info_dialog = Some(InfoDialog::new("Snooze not changed", &e.to_string()));
                 }
             }
+            ActionId::ToggleHidden => match self.hide_target_at_cursor() {
+                Some(target) => self.change_hidden(target),
+                None => self.flash_status("Only sessions and groups can be hidden"),
+            },
             ActionId::ToggleUnread => {
                 if let Err(e) = self.toggle_unread_at_cursor() {
                     self.info_dialog = Some(InfoDialog::new("Unread not changed", &e.to_string()));
@@ -5027,6 +5032,7 @@ impl HomeView {
                     // codebase disarms.
                     if crate::session::is_within_archived_section(path)
                         || crate::session::is_within_trash_section(path)
+                        || crate::session::is_hidden_section_path(path)
                     {
                         continue;
                     }
@@ -5330,6 +5336,7 @@ impl HomeView {
                     self.selected_session = None;
                     if crate::session::is_within_archived_section(path)
                         || crate::session::is_within_trash_section(path)
+                        || crate::session::is_hidden_section_path(path)
                     {
                         // The synthetic Archived section (and its Project-mode
                         // sub-folders) is not a real group and cannot be renamed, deleted,
@@ -5611,6 +5618,10 @@ impl HomeView {
         }
         if crate::session::is_trash_section_path(path) {
             self.toggle_trashed_section();
+            return;
+        }
+        if crate::session::is_hidden_section_path(path) {
+            self.toggle_hidden_section();
             return;
         }
         if self.group_by == GroupByMode::Project {
@@ -5984,73 +5995,37 @@ impl HomeView {
             return None;
         }
         // The list and the pinned shelf render in two rects with their own scroll
-        // windows, so hit-testing mirrors the render split: the shelf holds the
-        // `flat_items` suffix `[list_len..]`, the list `[..list_len]`. Both recompute the
-        // renderer's scroll math, so a click resolves to the row under the pointer.
+        // windows, so a click resolves within the region it lands in.
         let list_len = self.shelf_start().unwrap_or(self.flat_items.len());
+        let at = Position::from((col, row));
+        let (region, rows, height) =
+            if self.shelf_inner_area.height > 0 && self.shelf_inner_area.contains(at) {
+                let shelf = self.shelf_inner_area;
+                (
+                    shelf,
+                    list_len..self.flat_items.len(),
+                    shelf.height as usize,
+                )
+            } else {
+                let inner = self.list_inner_area;
+                let search_rows = u16::from(self.search_bar_visible());
+                if !inner.contains(at) || row + search_rows >= inner.bottom() {
+                    return None;
+                }
+                (inner, 0..list_len, (inner.height - search_rows) as usize)
+            };
 
-        let shelf = self.shelf_inner_area;
-        if shelf.height > 0 && shelf.contains(Position::from((col, row))) {
-            let shelf_len = self.flat_items.len() - list_len;
-            let shelf_visible = shelf.height as usize;
-            let shelf_cursor = self
-                .cursor
-                .saturating_sub(list_len)
-                .min(shelf_len.saturating_sub(1));
-            let scroll = crate::tui::components::scroll::calculate_scroll(
-                shelf_len,
-                shelf_cursor,
-                shelf_visible,
-            );
-            let row_in = row.saturating_sub(shelf.y) as usize;
-            let row_offset = if scroll.has_more_above { 1 } else { 0 };
-            if row_in < row_offset {
-                return None;
-            }
-            let item_row = row_in - row_offset;
-            if item_row >= scroll.list_visible {
-                return None;
-            }
-            let idx = list_len + scroll.scroll_offset + item_row;
-            return (idx < self.flat_items.len()).then_some(idx);
-        }
-
-        let inner = self.list_inner_area;
-        if !inner.contains(Position::from((col, row))) {
-            return None;
-        }
-        let visible_height = if self.search_bar_visible() {
-            (inner.height as usize).saturating_sub(1)
-        } else {
-            inner.height as usize
-        };
-        if visible_height == 0 {
-            return None;
-        }
-        let row_in_inner = row.saturating_sub(inner.y) as usize;
-        if self.search_bar_visible() && row_in_inner + 1 == inner.height as usize {
-            return None;
-        }
-
-        // Cursor may sit in the shelf; clamp it into the list range so the
-        // list's scroll offset matches what the renderer computed.
-        let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let heights = self.list_row_heights(list_len);
-        let scroll = crate::tui::components::scroll::calculate_weighted_scroll(
-            &heights,
-            list_cursor,
-            visible_height,
-        );
-        let row_offset = if scroll.has_more_above { 1 } else { 0 };
-        if row_in_inner < row_offset {
-            return None;
-        }
+        let (scroll, heights) = self.region_scroll(rows.clone(), height);
+        let mut line =
+            ((row - region.y) as usize).checked_sub(usize::from(scroll.has_more_above))?;
         // A click on a subagent line resolves to its session row.
-        let mut line = row_in_inner - row_offset;
-        let window = scroll.scroll_offset..scroll.scroll_offset + scroll.list_visible;
-        for (abs_idx, height) in window.zip(&heights[scroll.scroll_offset..]) {
-            if line < *height {
-                return Some(abs_idx);
+        for (idx, height) in rows
+            .zip(heights)
+            .skip(scroll.scroll_offset)
+            .take(scroll.list_visible)
+        {
+            if line < height {
+                return Some(idx);
             }
             line -= height;
         }
@@ -6122,6 +6097,11 @@ impl HomeView {
                         Some(ContextMenuDialog::for_archived_section(anchor, *collapsed));
                     return true;
                 }
+                if crate::session::is_hidden_section_path(path) {
+                    self.context_menu =
+                        Some(ContextMenuDialog::for_hidden_section(anchor, *collapsed));
+                    return true;
+                }
             }
             if let super::Item::Session { id, .. } = &self.flat_items[idx] {
                 if let Some(inst) = self.get_instance(id).filter(|inst| inst.is_trashed()) {
@@ -6146,7 +6126,7 @@ impl HomeView {
             // just moved onto this row, so `project_group_at_cursor` reflects it.
             // Manual and synthetic group rows keep Rename/Delete.
             let project_label = self.project_group_at_cursor();
-            self.context_menu = Some(if let Some(label) = project_label {
+            let menu = if let Some(label) = project_label {
                 ContextMenuDialog::for_project_group(anchor, self.is_project_label_pinned(&label))
             } else if is_group {
                 ContextMenuDialog::for_group(anchor)
@@ -6203,6 +6183,10 @@ impl HomeView {
                     },
                     _ => menu,
                 }
+            };
+            self.context_menu = Some(match self.hide_target_at_cursor() {
+                Some(target) => menu.with_hide(target),
+                None => menu,
             });
             return true;
         }
@@ -6385,11 +6369,17 @@ impl HomeView {
             ContextMenuAction::RestoreAll => match self.section_at_cursor() {
                 Some(SidebarSection::Trash) => self.restore_all_from_trash(),
                 Some(SidebarSection::Archived) => self.unarchive_all(),
-                None => {}
+                Some(SidebarSection::Hidden) | None => {}
             },
+            ContextMenuAction::ToggleHidden => {
+                if let Some(target) = menu.and_then(ContextMenuDialog::into_hide_target) {
+                    self.change_hidden(target);
+                }
+            }
             ContextMenuAction::Restore => self.restore_selected_from_trash(),
             ContextMenuAction::RetryTrash => self.retry_selected_trash(),
             ContextMenuAction::ToggleSectionCollapse => match self.section_at_cursor() {
+                Some(SidebarSection::Hidden) => self.toggle_hidden_section(),
                 Some(SidebarSection::Trash) => self.toggle_trashed_section(),
                 Some(SidebarSection::Archived) => self.toggle_archived_section(),
                 None => {}
@@ -6406,6 +6396,8 @@ impl HomeView {
                     Some(SidebarSection::Trash)
                 } else if crate::session::is_archived_section_path(path) {
                     Some(SidebarSection::Archived)
+                } else if crate::session::is_hidden_section_path(path) {
+                    Some(SidebarSection::Hidden)
                 } else {
                     None
                 }

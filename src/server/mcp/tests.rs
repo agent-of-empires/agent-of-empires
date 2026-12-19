@@ -2613,14 +2613,16 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     crate::session::Storage::new_unwatched("default")
         .unwrap()
         .update(|_instances, groups| {
-            groups.push(aoe_daemon_client::Group::new(
-                "seeded-group",
-                "seeded-group",
-            ));
+            for path in ["seeded-group", "seeded-group/inner"] {
+                let mut group = aoe_daemon_client::Group::new(path, path);
+                group.hidden_at = Some(crate::time::Timestamp::now());
+                groups.push(group);
+            }
             Ok(())
         })
         .unwrap();
-    let caller = session_in("caller", "work", None);
+    let mut caller = session_in("caller", "seeded-group/inner", None);
+    caller.source_profile = "default".into();
     let mut child = session_in("child", "work", Some(&caller.id));
     child.idempotency_key = Some("own-key".into());
     child.suggestion = Some(aoe_daemon_client::SuggestionOrigin {
@@ -2674,6 +2676,12 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     assert!(names.contains(&"create_session".to_string()), "{names:?}");
     assert!(!names.contains(&"suggest_session".to_string()), "{names:?}");
 
+    // Only the Group hides the caller, so both tools have to look it up.
+    let who = call("whoami", json!({})).await;
+    let who = &who["structuredContent"]["session"];
+    assert_eq!(who["hidden"], json!(true), "{who}");
+    assert_eq!(who["hidden_group"], json!("seeded-group"), "{who}");
+
     let listed = call("list_sessions", json!({})).await;
     let ids: Vec<String> = listed["structuredContent"]["sessions"]
         .as_array()
@@ -2700,6 +2708,7 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     assert_eq!(envelope["workspace_ordering"], json!([]), "{envelope}");
     assert_eq!(envelope["repository_order"], json!([]), "{envelope}");
     assert_eq!(envelope["group_order"], json!({}), "{envelope}");
+    assert_eq!(envelope["hidden_groups"], json!({}), "{envelope}");
     assert_eq!(envelope["trashed_count"], json!(0), "{envelope}");
 
     let (_, unconfined) = rpc(&app, Some(TOKEN), tools_call(9, "list_sessions", json!({}))).await;
@@ -2722,7 +2731,12 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
             .as_object()
             .is_some_and(|profiles| profiles
                 .values()
-                .any(|groups| groups == &json!(["seeded-group"]))),
+                .any(|groups| groups == &json!(["seeded-group", "seeded-group/inner"]))),
+        "{unconfined}"
+    );
+    assert_eq!(
+        unconfined["hidden_groups"],
+        json!({"default": ["seeded-group"]}),
         "{unconfined}"
     );
 

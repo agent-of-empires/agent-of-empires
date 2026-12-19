@@ -5,7 +5,6 @@ import { useMemo, useSyncExternalStore } from "react";
 import type { PromptAttachmentInput } from "./acpTypes";
 import {
   clearAttachments,
-  deleteAttachments,
   deleteAttachmentsUpTo,
   listAttachmentSessionIds,
   loadAttachments,
@@ -338,8 +337,15 @@ export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>): void {
 async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string>): Promise<void> {
   try {
     for (const sid of await listAttachmentSessionIds()) {
+      // Read before the marker check: a save whose marker lands after the check took its revision no earlier, and
+      // the delete leaves a record that new (a tie goes to its tab id). A clock set back leaves a gone Session's
+      // record for a later sweep, rather than risk a newer save whose revision the step put below it.
+      const upTo = [Date.now(), ""] as const;
       // A marker means a Session first stored after the keep set was built; a gone one's went just before.
-      if (!activeSessionIds.has(sid) && !readMarker(sid)) await chainAttachmentWrite(sid, () => deleteAttachments(sid));
+      if (activeSessionIds.has(sid) || readMarker(sid)) continue;
+      // Asked again inside the delete: a save writes its marker before its record, so this also keeps one that took
+      // its revision before the cutoff, as far as another tab's localStorage write has reached this one.
+      await chainAttachmentWrite(sid, () => deleteAttachmentsUpTo(sid, upTo, () => readMarker(sid) !== null));
     }
   } catch {
     // IndexedDB unavailable; the sweep is best-effort.

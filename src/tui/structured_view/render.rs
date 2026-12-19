@@ -33,6 +33,7 @@ use crate::acp::state::{
 };
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
 use crate::tui::components::hover::paint_hover_bg;
+use crate::tui::message_time::MessageClock;
 use crate::tui::plugin_ui;
 use crate::tui::styles::Theme;
 
@@ -1443,6 +1444,8 @@ pub(super) fn wrapped_transcript_rows(
     width: u16,
 ) -> (Text<'static>, Vec<Option<String>>) {
     let revision = state.transcript.projection_revision();
+    // Read before projecting, so a projection that crosses midnight is rebuilt next frame.
+    let day = message_day(state);
     {
         let cached = state.transcript_cache.borrow();
         if let Some(hit) = cached.as_ref().filter(|hit| {
@@ -1452,6 +1455,7 @@ pub(super) fn wrapped_transcript_rows(
                 theme,
                 state.path_roots.as_ref(),
                 state.show_full_thinking,
+                &day,
             )
         }) {
             return (hit.text.clone(), hit.groups.clone());
@@ -1466,6 +1470,7 @@ pub(super) fn wrapped_transcript_rows(
         theme: theme.clone(),
         roots: state.path_roots.clone(),
         full_thinking: state.show_full_thinking,
+        message_day: day,
         text: projected.0.clone(),
         groups: projected.1.clone(),
     });
@@ -1487,11 +1492,14 @@ fn project_transcript_rows(
     theme: &Theme,
     width: u16,
 ) -> (Text<'static>, Vec<Option<String>>) {
+    let now = crate::time::Timestamp::now();
+    let zone = state.message_times.as_ref().map(MessageClock::zone);
     let text = transcript_lines(
         &state.transcript,
         theme,
         state.path_roots.as_ref(),
         state.show_full_thinking,
+        zone.as_ref().map(|zone| (zone, now)),
         &state.tool_diffs,
     );
     let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(text.lines.len());
@@ -2229,6 +2237,84 @@ fn render_agent_message_lines(text: &str) -> Vec<Line<'static>> {
     body
 }
 
+/// The zone and day a cached projection's message times were built in.
+pub(super) fn message_day(
+    state: &StructuredViewState,
+) -> Option<(jiff::tz::TimeZone, jiff::civil::Date)> {
+    let zone = state.message_times.as_ref()?.zone();
+    let day = crate::tui::message_time::day(&zone, crate::time::Timestamp::now());
+    Some((zone, day))
+}
+
+/// A row the dashboard shows as the user's own message.
+fn is_user_turn_row(kind: TranscriptRowKind) -> bool {
+    matches!(
+        kind,
+        TranscriptRowKind::UserPrompt
+            | TranscriptRowKind::UserDiffComments
+            | TranscriptRowKind::ElicitationAnswered
+    )
+}
+
+pub(super) struct TurnTimes {
+    reply_due: bool,
+    unprompted_turn: Option<u64>,
+}
+
+impl TurnTimes {
+    pub(super) fn new() -> Self {
+        Self {
+            reply_due: true,
+            unprompted_turn: None,
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        kind: TranscriptRowKind,
+        unprompted_turn: Option<u64>,
+        agent_reply: bool,
+    ) -> bool {
+        if unprompted_turn.is_some() && unprompted_turn != self.unprompted_turn {
+            self.unprompted_turn = unprompted_turn;
+            self.reply_due = true;
+        }
+        if is_user_turn_row(kind) {
+            self.reply_due = true;
+            return true;
+        }
+        if agent_reply {
+            return std::mem::take(&mut self.reply_due);
+        }
+        false
+    }
+}
+
+/// A visible top-level agent reply row.
+fn is_agent_reply_row(row: &TranscriptRow, starts: &HashSet<&str>) -> bool {
+    match row.kind {
+        TranscriptRowKind::Message
+        | TranscriptRowKind::Thinking
+        | TranscriptRowKind::EmptyOutput => true,
+        TranscriptRowKind::ToolStart => in_window_parent(row, starts).is_none(),
+        _ => false,
+    }
+}
+
+/// The time line above a message, when message times are on. Imported history has none:
+/// the log only knows when it was loaded.
+fn message_time_line(
+    times: Option<(&jiff::tz::TimeZone, crate::time::Timestamp)>,
+    row: &TranscriptRow,
+    theme: &Theme,
+) -> Option<Line<'static>> {
+    let (zone, now) = times.filter(|_| !row.imported)?;
+    Some(Line::from(Span::styled(
+        format!("  {}", crate::tui::message_time::label(zone, row.at, now)),
+        Style::default().fg(theme.dimmed),
+    )))
+}
+
 /// Project the daemon's transcript rows to lines. Approvals are control state
 /// shown in the shelf, not here.
 fn transcript_lines(
@@ -2236,6 +2322,7 @@ fn transcript_lines(
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
     full_thinking: bool,
+    times: Option<(&jiff::tz::TimeZone, crate::time::Timestamp)>,
     tool_diffs: &RefCell<DiffMemo>,
 ) -> TranscriptText {
     let rows = transcript.rows();
@@ -2275,10 +2362,20 @@ fn transcript_lines(
     };
 
     let mut out = TranscriptText::new();
+    let mut turn_times = TurnTimes::new();
     let mut i = 0;
     while i < rows.len() {
         let row = &rows[i];
         out.row_of(group_key(row));
+        if times.is_some()
+            && turn_times.show(
+                row.kind,
+                row.unprompted_turn,
+                is_agent_reply_row(row, &starts),
+            )
+        {
+            out.extend(message_time_line(times, row, theme));
+        }
         match row.kind {
             TranscriptRowKind::Message => {
                 // Consecutive chunks of one group form one bubble.
@@ -3504,6 +3601,64 @@ mod tests {
         );
     }
 
+    /// A prompt, an answer to the agent's question, and each agent turn after them,
+    /// including one with no output and one the agent started, carry one time;
+    /// dates show when it isn't today.
+    #[test]
+    fn message_times_label_each_prompt_and_turn_once() {
+        use crate::acp::approvals::Nonce;
+        use crate::acp::elicitations::{ElicitationAnswer, ElicitationOutcome};
+        use crate::acp::state::test_support::{chunk, prompt, stopped};
+        let answered = Event::ElicitationResolved {
+            nonce: Nonce("e-1".into()),
+            outcome: ElicitationOutcome::Accepted,
+            answers: vec![ElicitationAnswer {
+                question: "Proceed?".into(),
+                answer: "Yes".into(),
+            }],
+        };
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        for (seq, event) in [
+            prompt("Hello."),
+            chunk("Looking."),
+            Event::ThinkingStarted,
+            chunk("Done."),
+            answered,
+            chunk("Continuing."),
+            stopped("prompt_complete"),
+            prompt("/usage"),
+            stopped("prompt_complete"),
+            chunk("The build failed."),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let at = format!("2001-02-03T04:{:02}:00Z", seq + 5);
+            let at = crate::time::Timestamp::parse_rfc3339(&at).ok();
+            model.apply_recorded_event(seq as u64 + 1, event, at);
+        }
+        let mut state = test_state();
+        let mut imported = model.into_rows();
+        state.transcript.set_rows(imported.clone());
+        state.message_times = Some(MessageClock::fixed(jiff::tz::TimeZone::UTC));
+        let rows = render_rows(&state, 80, 40, true);
+        let labels: Vec<_> = rows
+            .iter()
+            .filter_map(|r| r.trim().strip_prefix("Feb 3, 2001, "))
+            .collect();
+        assert_eq!(
+            labels,
+            ["04:05", "04:06", "04:09", "04:10", "04:12", "04:13", "04:14"],
+            "{rows:?}"
+        );
+
+        // Imported history has no send time to show.
+        imported.iter_mut().for_each(|row| row.imported = true);
+        state.transcript.set_rows(imported);
+        let rows = render_rows(&state, 80, 40, true);
+        assert!(!rows.iter().any(|r| r.contains("2001")), "{rows:?}");
+    }
+
     /// Two agent messages render as two bubbles; one streamed message
     /// stays whole.
     #[test]
@@ -3522,7 +3677,15 @@ mod tests {
             chunk("ing now", "m-c"),
         ]));
         let out = joined(
-            &transcript_lines(&t, &Theme::default(), None, false, &RefCell::default()).lines,
+            &transcript_lines(
+                &t,
+                &Theme::default(),
+                None,
+                false,
+                None,
+                &RefCell::default(),
+            )
+            .lines,
         );
         assert!(!out.contains("#4656.The waiter"), "{out:?}");
         assert!(
@@ -3546,13 +3709,19 @@ mod tests {
             thought("options\nsecond line", "t-a"),
             thought(&long, "t-b"),
         ]));
-        let lines: Vec<String> =
-            transcript_lines(&t, &Theme::default(), None, false, &RefCell::default())
-                .lines
-                .iter()
-                .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
-                .filter(|line: &String| !line.is_empty())
-                .collect();
+        let lines: Vec<String> = transcript_lines(
+            &t,
+            &Theme::default(),
+            None,
+            false,
+            None,
+            &RefCell::default(),
+        )
+        .lines
+        .iter()
+        .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+        .filter(|line: &String| !line.is_empty())
+        .collect();
         assert_eq!(
             lines,
             [
@@ -3563,7 +3732,7 @@ mod tests {
 
         // Expanded, the same thoughts render whole: every line, no elision.
         let expanded: Vec<String> =
-            transcript_lines(&t, &Theme::default(), None, true, &RefCell::default())
+            transcript_lines(&t, &Theme::default(), None, true, None, &RefCell::default())
                 .lines
                 .iter()
                 .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
@@ -3591,8 +3760,9 @@ mod tests {
             "<div>\nCompare both alternatives.\n</div>",
             "t-a",
         )]));
-        let body =
-            joined(&transcript_lines(&t, &Theme::default(), None, true, &RefCell::default()).lines);
+        let body = joined(
+            &transcript_lines(&t, &Theme::default(), None, true, None, &RefCell::default()).lines,
+        );
         assert!(body.contains("Compare both alternatives."), "{body:?}");
     }
 
@@ -3683,7 +3853,15 @@ mod tests {
             },
         ]));
         let out = joined(
-            &transcript_lines(&t, &Theme::default(), None, false, &RefCell::default()).lines,
+            &transcript_lines(
+                &t,
+                &Theme::default(),
+                None,
+                false,
+                None,
+                &RefCell::default(),
+            )
+            .lines,
         );
         assert_eq!(out.matches("Compaction summary").count(), 1, "{out:?}");
         for want in [
@@ -3902,6 +4080,8 @@ mod tests {
             elicitation_answers: Vec::new(),
             async_subagent: false,
             message_start: false,
+            unprompted_turn: None,
+            imported: false,
         }
     }
 

@@ -28,6 +28,7 @@ pub(crate) use crate::daemon::status::{daemon_status, DaemonStatus};
 use crate::server::exposure_auth::{
     host_is_localhost, validate_auth_combination, validate_remote_passphrase,
 };
+use crate::tmux::env::SECRET_ENV;
 use anyhow::{bail, Context, Result};
 use clap::builder::{EnumValueParser, TypedValueParser};
 use clap::{Args, ValueEnum};
@@ -269,6 +270,14 @@ pub struct ServeArgs {
         "tunnel_url", "funnel_port", "no_open", "allowed_host", "allowed_origin",
     ])]
     pub rollback: bool,
+
+    /// `AOE_SERVE_PASSPHRASE`, held by [`ServeArgs::take_env_secrets`].
+    #[arg(skip)]
+    env_passphrase: Option<String>,
+
+    /// [`BUNDLE_TOKEN_ENV`], held by [`ServeArgs::take_env_secrets`].
+    #[arg(skip)]
+    bundle_token: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -278,26 +287,27 @@ enum LaunchMode {
 }
 
 impl ServeArgs {
-    /// Move the daemon child's env passphrase into `self` and unset it, so
-    /// processes the daemon spawns do not inherit it.
+    /// In the process that will host the Daemon, unset `SECRET_ENV` so agents
+    /// do not inherit it, keeping the two values the Daemon itself uses. A
+    /// launching parent keeps its environment for the child to inherit.
     ///
     /// # Safety
     /// Call before any other thread reads the environment.
-    pub unsafe fn take_daemon_child_passphrase(&mut self) {
-        if self.daemon_child
-            && self.adopt_env_passphrase(std::env::var("AOE_SERVE_PASSPHRASE").ok())
-        {
+    pub unsafe fn take_env_secrets(&mut self) {
+        if !self.hosts_daemon(crate::process::supervisor()) {
+            return;
+        }
+        self.env_passphrase = std::env::var(PASSPHRASE_ENV).ok();
+        self.bundle_token = std::env::var(BUNDLE_TOKEN_ENV).ok();
+        for name in SECRET_ENV {
             // SAFETY: forwarded to the caller.
-            unsafe { std::env::remove_var("AOE_SERVE_PASSPHRASE") };
+            unsafe { std::env::remove_var(name) };
         }
     }
 
-    fn adopt_env_passphrase(&mut self, env: Option<String>) -> bool {
-        let present = env.is_some();
-        if self.passphrase.is_none() {
-            self.passphrase = env;
-        }
-        present
+    fn hosts_daemon(&self, supervisor: Option<&'static str>) -> bool {
+        let control = self.stop || self.status || self.restart || self.rollback;
+        !control && detaches(self, supervisor) != Ok(true)
     }
 
     /// Consume CLI-only secret inputs before any daemon lock is taken.
@@ -320,7 +330,7 @@ impl ServeArgs {
 
     /// Returns whether the passphrase came from argv and deserves a warning.
     fn take_cli_secrets_from(&mut self, input: impl std::io::BufRead) -> Result<bool> {
-        let from_argv = self.passphrase.is_some() && !self.daemon_child;
+        let from_argv = self.passphrase.is_some();
         if std::mem::take(&mut self.passphrase_stdin) {
             self.passphrase = Some(read_passphrase_line(input)?);
         }
@@ -342,14 +352,9 @@ impl ServeArgs {
         };
         self.core_only = matches!(mode, LaunchMode::CoreOnly);
         if !self.core_only {
-            // A daemon child gets its passphrase from `take_daemon_child_passphrase`.
-            let daemon_child = self.daemon_child;
+            let held = self.env_passphrase.take();
             self.passphrase = resolve_launch_passphrase(self.passphrase.take(), None, || {
-                if daemon_child {
-                    None
-                } else {
-                    std::env::var("AOE_SERVE_PASSPHRASE").ok()
-                }
+                held.or_else(|| std::env::var(PASSPHRASE_ENV).ok())
             });
             if requested.is_none() {
                 self.fill_tunnel(crate::session::config::ServeConfig::load()?);
@@ -770,6 +775,8 @@ impl ServeLaunch {
             rollback: false,
             allowed_host: self.allowed_host.clone(),
             allowed_origin: self.allowed_origin.clone(),
+            env_passphrase: None,
+            bundle_token: None,
         }
     }
 }
@@ -1143,6 +1150,40 @@ pub(crate) fn recorded_launch() -> Option<ServeLaunch> {
     managed_launch(daemon_pid()?).ok()
 }
 
+/// Detached from the Daemon that spawns it, so stopping that Daemon does not stop the restart.
+/// Its output stays out of the log: the restart announces the successor's URL, which can hold the token.
+pub(crate) fn restart_command(exe: &std::path::Path) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.args(["serve", "--restart"])
+        .env_remove(SERVE_INSTANCE_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    new_session(&mut cmd);
+    cmd
+}
+
+pub(crate) fn launch_is_replayable(pid: u32) -> bool {
+    replayable_launch(pid).is_ok_and(|launch| launch.is_some())
+}
+
+/// Create a new session so the child is not killed by SIGHUP when the parent terminal closes.
+fn new_session(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid() is async-signal-safe per POSIX, which is the
+        // only requirement for pre_exec closures.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid().map_err(std::io::Error::other)?;
+                Ok(())
+            });
+        }
+    }
+}
+
 /// The `serve.launch` record when it proves aoe launched `pid` and replay can use it. Replay
 /// reconciles older schemas first, so judge the record in that upgraded shape.
 fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
@@ -1163,7 +1204,7 @@ fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
 /// startup migration offer's rule, so `--no-autostart` only ever gets the command.
 pub(crate) fn outdated_daemon_remedy(pid: u32) -> crate::daemon::OutdatedDaemonRemedy {
     use crate::daemon::{DaemonIncarnation, OutdatedDaemonRemedy};
-    if !replayable_launch(pid).is_ok_and(|launch| launch.is_some()) {
+    if !launch_is_replayable(pid) {
         return OutdatedDaemonRemedy::External;
     }
     match DaemonIncarnation::of(pid) {
@@ -1419,7 +1460,9 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     let _serve_lock = serve_lock;
 
     let _lifetime = transaction.lifetime()?;
-    apply_cityhall_bundle().await?;
+    apply_cityhall_bundle(args.bundle_token.take()).await?;
+    // After the bundle, which can name the tmux server: the first tmux command settles it.
+    clear_tmux_secrets().await;
 
     tracing::info!(
         target: "serve.daemon",
@@ -1481,6 +1524,24 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
 const BUNDLE_URL_ENV: &str = "AOE_CITYHALL_BUNDLE_URL";
 /// Bearer token for [`BUNDLE_URL_ENV`]. CityHall issues one per workspace.
 const BUNDLE_TOKEN_ENV: &str = "AOE_CITYHALL_BUNDLE_TOKEN";
+const PASSPHRASE_ENV: &str = "AOE_SERVE_PASSPHRASE";
+
+/// A tmux server that outlived an older Daemon still hands [`SECRET_ENV`] to new panes.
+async fn clear_tmux_secrets() {
+    let error =
+        match tokio::task::spawn_blocking(|| crate::tmux::env::unset_global_env(&SECRET_ENV)).await
+        {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error,
+            Err(error) => error.into(),
+        };
+    eprintln!(
+        "Warning: could not remove {} from the running tmux server ({error}). If it holds them, \
+         new sessions can read them until that server restarts.",
+        SECRET_ENV.join(", ")
+    );
+}
+
 /// The bundle is small and the workspace cannot serve until it lands, so a short
 /// ceiling is better than a slow start behind an unresponsive CityHall.
 const BUNDLE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -1501,7 +1562,7 @@ const BUNDLE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// A bundle that arrives but is malformed or carries an unknown settings key is
 /// fatal either way: that is an admin error, and swallowing it would leave the
 /// admin believing a broken document had been applied.
-async fn apply_cityhall_bundle() -> Result<()> {
+async fn apply_cityhall_bundle(token: Option<String>) -> Result<()> {
     use crate::session::cityhall_bundle::{self, CityHallBundle};
 
     let Some(url) = std::env::var(BUNDLE_URL_ENV)
@@ -1511,7 +1572,7 @@ async fn apply_cityhall_bundle() -> Result<()> {
     else {
         return Ok(());
     };
-    let token = std::env::var(BUNDLE_TOKEN_ENV).unwrap_or_default();
+    let token = token.unwrap_or_default();
     let cache = cityhall_bundle::cache_path()?;
 
     let raw = match fetch_cityhall_bundle(&url, &token).await {
@@ -1884,20 +1945,7 @@ async fn start_daemon(
 
     cmd.stdin(transaction.handoff()?);
 
-    // Create a new session so the daemon is not killed by SIGHUP when the
-    // parent terminal closes. setsid() is async-signal-safe.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid() is async-signal-safe per POSIX, which is the
-        // only requirement for pre_exec closures.
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::other)?;
-                Ok(())
-            });
-        }
-    }
+    new_session(&mut cmd);
 
     // Route the child's stdout/stderr into the configured log file so panic
     // backtraces and stray prints land alongside structured tracing rather
@@ -2032,6 +2080,8 @@ async fn start_daemon(
     }
 
     if announce {
+        // The Daemon's own notice went to its log.
+        clear_tmux_secrets().await;
         println!("aoe is running in the background (PID {pid}).");
         let urls = read_serve_urls();
         let remote = args.remote || args.tailnet;
@@ -2849,7 +2899,9 @@ pub fn cached_serve_mode_label() -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn daemon_child_takes_passphrase_out_of_the_environment() {
+    #[serial_test::serial]
+    fn only_a_hosting_process_takes_the_secrets_out_of_the_environment() {
+        use super::{BUNDLE_TOKEN_ENV, PASSPHRASE_ENV, SECRET_ENV};
         use clap::Parser;
         let parse = |argv: &[&str]| match crate::cli::Cli::try_parse_from(
             ["aoe", "serve"].iter().chain(argv),
@@ -2860,26 +2912,52 @@ mod tests {
             Some(crate::cli::Commands::Serve(args)) => args,
             _ => panic!("not serve"),
         };
-        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_SERVE_PASSPHRASE", "env")]);
-        let mut foreground = parse(&[]);
-        // SAFETY: nextest runs each test in its own process.
-        unsafe { foreground.take_daemon_child_passphrase() };
-        assert!(foreground.passphrase.is_none());
-        assert!(std::env::var_os("AOE_SERVE_PASSPHRASE").is_some());
+        let systemd = Some("NOTIFY_SOCKET is set");
+        for (argv, supervisor, hosts) in [
+            (&["--foreground"][..], None, true),
+            (&["--daemon-child"], None, true),
+            (&[], systemd, true),
+            (&[], None, false),
+            (&["--stop"], systemd, false),
+            (&["--status"], systemd, false),
+            (&["--restart"], systemd, false),
+            (&["--rollback"], systemd, false),
+        ] {
+            assert_eq!(parse(argv).hosts_daemon(supervisor), hosts, "{argv:?}");
+        }
 
-        let mut child = parse(&["--daemon-child"]);
-        // SAFETY: nextest runs each test in its own process.
-        unsafe { child.take_daemon_child_passphrase() };
-        assert_eq!(child.passphrase.as_deref(), Some("env"));
-        assert!(std::env::var_os("AOE_SERVE_PASSPHRASE").is_none());
-        assert!(!child.take_cli_secrets_from(&b""[..]).unwrap());
-
-        let _env = _env.and_set("AOE_SERVE_PASSPHRASE", "env");
-        let mut with_argv = parse(&["--daemon-child", "--passphrase", "argv"]);
-        // SAFETY: nextest runs each test in its own process.
-        unsafe { with_argv.take_daemon_child_passphrase() };
-        assert_eq!(with_argv.passphrase.as_deref(), Some("argv"));
-        assert!(std::env::var_os("AOE_SERVE_PASSPHRASE").is_none());
+        let _home = crate::session::test_support::isolate_app_dir();
+        for (argv, passphrase) in [
+            (&["--foreground"][..], Some("from-env")),
+            (&["--daemon-child"], Some("from-env")),
+            (&["--foreground", "--passphrase", "argv"], Some("argv")),
+            (&["--foreground", "--core-only"], None),
+        ] {
+            let _env =
+                crate::session::test_support::EnvGuard::set(&SECRET_ENV.map(|n| (n, "unused")))
+                    .and_set(PASSPHRASE_ENV, "from-env")
+                    .and_set(BUNDLE_TOKEN_ENV, "bundle");
+            let mut args = parse(argv);
+            let from_argv = args.passphrase.is_some();
+            // SAFETY: serial, and nextest runs each test in its own process.
+            unsafe { args.take_env_secrets() };
+            for name in SECRET_ENV {
+                assert!(std::env::var_os(name).is_none(), "{argv:?} kept {name}");
+            }
+            assert_eq!(args.bundle_token.as_deref(), Some("bundle"), "{argv:?}");
+            assert_eq!(
+                args.take_cli_secrets_from(&b""[..]).unwrap(),
+                from_argv,
+                "{argv:?} warning"
+            );
+            let mode = if args.core_only {
+                super::LaunchMode::CoreOnly
+            } else {
+                super::LaunchMode::Tcp
+            };
+            args.resolve_launch(Some(mode)).unwrap();
+            assert_eq!(args.passphrase.as_deref(), passphrase, "{argv:?}");
+        }
     }
 
     #[test]
@@ -3162,9 +3240,8 @@ mod tests {
         let down = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let down_url = format!("http://{}/bundle", down.local_addr().unwrap());
         drop(down);
-        let _env = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, down_url)])
-            .and_set(BUNDLE_TOKEN_ENV, "t");
-        assert!(apply_cityhall_bundle().await.is_err());
+        let _env = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, down_url)]);
+        assert!(apply_cityhall_bundle(None).await.is_err());
         assert!(!cache.exists());
 
         // Boot 1: the bundle applies but its project cannot be cloned.
@@ -3187,7 +3264,7 @@ mod tests {
             stream.write_all(head.as_bytes()).await.unwrap();
         });
         let boot1 = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, url)]);
-        apply_cityhall_bundle().await.unwrap();
+        apply_cityhall_bundle(None).await.unwrap();
         server.await.unwrap();
         assert!(!crate::session::get_app_dir()
             .unwrap()
@@ -3203,7 +3280,7 @@ mod tests {
 
         // Boot 2: the service is down, the cache lets the workspace start.
         drop(boot1);
-        apply_cityhall_bundle().await.unwrap();
+        apply_cityhall_bundle(None).await.unwrap();
     }
 
     #[test]

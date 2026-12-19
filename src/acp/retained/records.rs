@@ -129,8 +129,9 @@ struct Head {
     at: Stamp,
     kind: Byte,
     flags: Byte,
+    unprompted_turn: Option<u64>,
 }
-record!(Head { id: TextRef, group: TextRef, text: TextRef, tool_id: Option<TextRef>, at: Stamp, kind: Byte, flags: Byte });
+record!(Head { id: TextRef, group: TextRef, text: TextRef, tool_id: Option<TextRef>, at: Stamp, kind: Byte, flags: Byte, unprompted_turn: Option<u64> });
 struct Detail {
     output: List,
     attachments: List,
@@ -205,7 +206,7 @@ impl RowArena {
         let store = &self.context.store;
         let head: Head = store.read(self.collections[0], index)?;
         let detail: Detail = store.read(self.collections[1], index)?;
-        if head.flags.0 & !31 != 0 {
+        if head.flags.0 & !63 != 0 {
             return Err(invalid("invalid retained row flags"));
         }
         let tool = if head.flags.0 & 1 != 0 {
@@ -263,6 +264,8 @@ impl RowArena {
             elicitation_answers: detail.answers,
             async_subagent: head.flags.0 & 4 != 0,
             message_start: head.flags.0 & 8 != 0,
+            unprompted_turn: head.unprompted_turn,
+            imported: head.flags.0 & 32 != 0,
         })
     }
     pub fn write(&self, index: u64, row: &RowOf<Disk>) -> io::Result<()> {
@@ -271,7 +274,8 @@ impl RowArena {
             | (u8::from(row.diff_comments.is_some()) << 1)
             | (u8::from(row.async_subagent) << 2)
             | (u8::from(row.message_start) << 3)
-            | (u8::from(row.origin_session.is_some()) << 4);
+            | (u8::from(row.origin_session.is_some()) << 4)
+            | (u8::from(row.imported) << 5);
         store.write(
             self.collections[0],
             index,
@@ -283,6 +287,7 @@ impl RowArena {
                 at: Stamp(row.at),
                 kind: Byte(encode_kind(row.kind)),
                 flags: Byte(flags),
+                unprompted_turn: row.unprompted_turn,
             },
         )?;
         store.write(

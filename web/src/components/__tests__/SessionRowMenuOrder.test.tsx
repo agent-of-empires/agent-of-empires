@@ -42,7 +42,7 @@ const open = (sessions: Partial<SessionResponse>[], options: object = {}) =>
 describe("Session menu tiers", () => {
   it("orders items by tier, with separators only between tiers that show something", () => {
     const quick = "pin archive snooze unread";
-    const tail = "notify | delete";
+    const tail = "hide | notify | delete";
     // More opens on the window entries, their own tier.
     const more = "more show-only own-window |";
     // (state, sessions, options, header line, order with More open)

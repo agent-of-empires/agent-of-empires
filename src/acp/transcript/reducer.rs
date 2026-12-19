@@ -62,6 +62,9 @@ pub(crate) struct Core<B: Backend> {
     turn_active: bool,
     turn_has_output: bool,
     steering: bool,
+    pub(super) unprompted_turn: Option<u64>,
+    pub(super) imported: Option<bool>,
+    recorded_at: Option<Timestamp>,
 }
 
 impl<B: Backend> Core<B> {
@@ -84,6 +87,9 @@ impl<B: Backend> Core<B> {
             turn_active: false,
             turn_has_output: false,
             steering: false,
+            unprompted_turn: None,
+            imported: None,
+            recorded_at: None,
             backend,
         })
     }
@@ -183,11 +189,35 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    fn observe_turn(&mut self, event: &View<'_, B>) -> Result<(), B::Error> {
+    fn observe_import(&mut self, event: &View<'_, B>) {
         match event {
-            View::UserPromptSent { .. } | View::UserDiffCommentsPrompt { .. } => self.begin_turn(),
+            View::UserPromptSent { imported, .. } => self.imported = Some(*imported),
+            View::UserDiffCommentsPrompt { .. } | View::AcpSessionAssigned => {
+                self.imported = Some(false);
+            }
+            View::ConversationCompacted => {
+                self.imported.get_or_insert(true);
+            }
+            _ => {}
+        }
+    }
+
+    fn observe_turn(&mut self, seq: u64, event: &View<'_, B>) -> Result<(), B::Error> {
+        match event {
+            View::UserPromptSent { synthesized, .. } => {
+                self.begin_turn();
+                self.unprompted_turn = synthesized.then_some(seq);
+            }
+            View::UserDiffCommentsPrompt { .. } => {
+                self.begin_turn();
+                self.unprompted_turn = None;
+            }
             View::PromptCapabilities { steering } => self.steering = *steering,
-            View::Stopped | View::IncompatibleAgent => self.turn_active = false,
+            View::Stopped => {
+                self.turn_active = false;
+                self.unprompted_turn = Some(seq);
+            }
+            View::IncompatibleAgent => self.turn_active = false,
             View::AgentStartupError { .. } => {
                 self.turn_active = false;
                 self.turn_has_output = true;
@@ -225,7 +255,8 @@ impl<B: Backend> Core<B> {
             return Ok(());
         }
         self.last_seq = seq;
-        self.observe_turn(&event)?;
+        self.observe_import(&event);
+        self.observe_turn(seq, &event)?;
         self.close_other_groups(&event);
         match event {
             View::ToolCallStarted { tool_call } => {
@@ -272,11 +303,24 @@ impl<B: Backend> Core<B> {
         Ok(())
     }
 
-    pub fn apply<'a>(&mut self, seq: u64, event: View<'a, B>) -> Result<B::Changes, B::Error> {
+    pub fn apply_recorded<'a>(
+        &mut self,
+        seq: u64,
+        event: View<'a, B>,
+        recorded_at: Option<Timestamp>,
+    ) -> Result<B::Changes, B::Error> {
+        self.recorded_at = recorded_at;
+        let result = self.apply(seq, event);
+        self.recorded_at = None;
+        result
+    }
+
+    fn apply<'a>(&mut self, seq: u64, event: View<'a, B>) -> Result<B::Changes, B::Error> {
         if seq <= self.last_seq {
             return Ok(self.backend.changes());
         }
         self.last_seq = seq;
+        self.observe_import(&event);
         self.close_other_groups(&event);
         match event {
             View::AgentMessageChunk { text, message_id } => {
@@ -319,8 +363,10 @@ impl<B: Backend> Core<B> {
                 synthesized,
                 origin_plugin,
                 origin_session,
+                ..
             } => {
                 self.begin_turn();
+                self.unprompted_turn = synthesized.then_some(seq);
                 if synthesized {
                     return Ok(self.backend.changes());
                 }
@@ -378,6 +424,7 @@ impl<B: Backend> Core<B> {
                 assembled_markdown,
             } => {
                 self.begin_turn();
+                self.unprompted_turn = None;
                 let id = self
                     .backend
                     .text(&[Part::Literal("user-seq-"), Part::Number(seq)])?;
@@ -478,6 +525,7 @@ impl<B: Backend> Core<B> {
                     changes.push(self.push(id, TranscriptRowKind::EmptyOutput, text)?)?;
                 }
                 self.turn_active = false;
+                self.unprompted_turn = Some(seq);
                 Ok(changes)
             }
             View::AgentStartupError { message } => {
@@ -670,7 +718,7 @@ impl<B: Backend> Core<B> {
                 self.steering = steering;
                 Ok(self.backend.changes())
             }
-            View::Other => Ok(self.backend.changes()),
+            View::Other | View::AcpSessionAssigned => Ok(self.backend.changes()),
         }
     }
 
@@ -815,7 +863,7 @@ impl<B: Backend> Core<B> {
             title,
             args,
             prompt,
-            started_at.unwrap_or_else(Timestamp::now),
+            started_at.unwrap_or_else(|| self.clock()),
             diffs,
         )?;
         if !synthesized.is_empty() {
@@ -944,7 +992,7 @@ impl<B: Backend> Core<B> {
     }
 
     fn sweep_open_tools(&mut self, seq: u64, emit_rows: bool) -> Result<B::Changes, B::Error> {
-        let now = emit_rows.then(Timestamp::now);
+        let now = emit_rows.then(|| self.clock());
         let mut changes = self.backend.changes();
         let mut after = None;
         loop {
@@ -1039,6 +1087,10 @@ impl<B: Backend> Core<B> {
         Ok(changes)
     }
 
+    fn clock(&self) -> Timestamp {
+        self.recorded_at.unwrap_or_else(Timestamp::now)
+    }
+
     fn row(
         &self,
         id: B::Text,
@@ -1050,7 +1102,7 @@ impl<B: Backend> Core<B> {
             id,
             group_id,
             kind,
-            at: Timestamp::now(),
+            at: self.clock(),
             text,
             tool_call_id: None,
             tool: None,
@@ -1063,6 +1115,8 @@ impl<B: Backend> Core<B> {
             elicitation_answers: B::Answers::default(),
             async_subagent: false,
             message_start: false,
+            unprompted_turn: self.unprompted_turn,
+            imported: self.imported == Some(true),
         }
     }
     fn tool_start_row(&self, tool: ToolOf<B>) -> Result<RowOf<B>, B::Error> {
@@ -1194,6 +1248,10 @@ pub struct TranscriptPrefixState {
     turn_active: bool,
     turn_has_output: bool,
     steering: bool,
+    #[serde(default)]
+    unprompted_turn: Option<u64>,
+    #[serde(default)]
+    imported: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1207,6 +1265,10 @@ pub struct TranscriptGrouping {
     turn_active: bool,
     turn_has_output: bool,
     steering: bool,
+    #[serde(default)]
+    unprompted_turn: Option<u64>,
+    #[serde(default)]
+    imported: Option<bool>,
 }
 
 impl TranscriptGrouping {
@@ -1230,6 +1292,8 @@ impl Core<Memory> {
             turn_active: self.turn_active,
             turn_has_output: self.turn_has_output,
             steering: self.steering,
+            unprompted_turn: self.unprompted_turn,
+            imported: self.imported,
         }
     }
 
@@ -1244,6 +1308,8 @@ impl Core<Memory> {
             turn_active: grouping.turn_active,
             turn_has_output: grouping.turn_has_output,
             steering: grouping.steering,
+            unprompted_turn: grouping.unprompted_turn,
+            imported: grouping.imported,
             last_seq,
             ..Self::default()
         }
@@ -1268,6 +1334,8 @@ impl Core<Memory> {
             turn_active: self.turn_active,
             turn_has_output: self.turn_has_output,
             steering: self.steering,
+            unprompted_turn: self.unprompted_turn,
+            imported: self.imported,
         }
     }
 
@@ -1286,6 +1354,8 @@ impl Core<Memory> {
             turn_active: prefix.turn_active,
             turn_has_output: prefix.turn_has_output,
             steering: prefix.steering,
+            unprompted_turn: prefix.unprompted_turn,
+            imported: prefix.imported,
             ..Self::default()
         }
     }
@@ -1320,6 +1390,9 @@ impl Clone for Core<Memory> {
             turn_active: self.turn_active,
             turn_has_output: self.turn_has_output,
             steering: self.steering,
+            unprompted_turn: self.unprompted_turn,
+            imported: self.imported,
+            recorded_at: None,
         }
     }
 }

@@ -49,6 +49,7 @@ pub struct RetainedView {
     request: Option<super::retained::worker::Request>,
     epoch: u64,
     document_epoch: u64,
+    show_message_times: Option<bool>,
     next_read: Instant,
     consecutive_failures: u32,
     message: String,
@@ -99,6 +100,7 @@ impl RetainedView {
             request: None,
             epoch: 0,
             document_epoch: 0,
+            show_message_times: None,
             next_read: Instant::now() + std::time::Duration::from_secs(2),
             consecutive_failures: 0,
             message: "Daemon unavailable; retained transcript could not be read.".into(),
@@ -124,6 +126,7 @@ impl RetainedView {
             http,
             self.session_id.clone(),
             self.session_info.paths.clone(),
+            self.show_message_times,
         );
         if let Some(request) = &self.request {
             worker
@@ -344,7 +347,21 @@ impl RetainedView {
     }
     pub fn tick(&mut self) -> bool {
         let source_changed = self.poll_source();
-        self.poll_copy() || source_changed
+        self.poll_copy()
+            || source_changed
+            || self
+                .request
+                .as_ref()
+                .is_some_and(|request| request.message_day != self.message_day())
+    }
+
+    fn message_day(&self) -> Option<(jiff::tz::TimeZone, jiff::civil::Date)> {
+        if self.show_message_times != Some(true) {
+            return None;
+        }
+        let zone = crate::tui::message_time::MessageClock::default().zone();
+        let day = crate::tui::message_time::day(&zone, crate::time::Timestamp::now());
+        Some((zone, day))
     }
 
     fn poll_source(&mut self) -> bool {
@@ -395,6 +412,7 @@ impl RetainedView {
         }
         match result.as_ref() {
             Ok(snapshot) => {
+                self.show_message_times = Some(snapshot.show_message_times);
                 if snapshot.window.is_some() {
                     self.consecutive_failures = 0;
                 }
@@ -520,26 +538,27 @@ impl RetainedView {
             chunks[1],
         );
         let text_area = chunks[2];
-        let reflow = self
+        let message_day = self.message_day();
+        let document_changed = self
             .request
             .as_ref()
-            .is_none_or(|request| request.width != text_area.width || request.theme != *theme);
+            .is_none_or(|request| request.theme != *theme || request.message_day != message_day);
+        let reflow = document_changed
+            || self
+                .request
+                .as_ref()
+                .is_some_and(|request| request.width != text_area.width);
         let changed = std::mem::take(&mut self.projection_changed) || reflow;
-        if self.request.as_ref().is_none_or(|request| {
-            request.width != text_area.width
-                || request.height != text_area.height
-                || request.theme != *theme
-                || request.offset != offset
-        }) {
+        if reflow
+            || self.request.as_ref().is_some_and(|request| {
+                request.height != text_area.height || request.offset != offset
+            })
+        {
             self.epoch = self
                 .epoch
                 .checked_add(1)
                 .expect("retained viewport epoch exhausted");
-            let theme_changed = self
-                .request
-                .as_ref()
-                .is_none_or(|request| request.theme != *theme);
-            if theme_changed {
+            if document_changed {
                 self.document_epoch = self
                     .document_epoch
                     .checked_add(1)
@@ -554,6 +573,7 @@ impl RetainedView {
                 epoch: self.epoch,
                 document_epoch: self.document_epoch,
                 theme: theme.clone(),
+                message_day,
                 width: text_area.width,
                 height: text_area.height,
                 offset,

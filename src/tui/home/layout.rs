@@ -135,8 +135,31 @@ impl HomeView {
         });
     }
 
+    pub(super) fn reveal_hidden_section(&mut self) {
+        if !self.hidden_section_collapsed {
+            return;
+        }
+        self.hidden_section_collapsed = false;
+        Self::persist_app_state("hidden section", |s| {
+            s.hidden_section_collapsed = Some(false)
+        });
+    }
+
     pub fn toggle_trashed_section(&mut self) {
         self.trashed_section_collapsed = !self.trashed_section_collapsed;
+        self.rebuild_and_clamp_cursor();
+    }
+
+    pub fn toggle_hidden_section(&mut self) {
+        if self.needs_you_only {
+            self.flash_status("Needs you keeps the Hidden section open");
+            return;
+        }
+        self.hidden_section_collapsed = !self.hidden_section_collapsed;
+        let collapsed = self.hidden_section_collapsed;
+        Self::persist_app_state("hidden section", |s| {
+            s.hidden_section_collapsed = Some(collapsed)
+        });
         self.rebuild_and_clamp_cursor();
     }
 

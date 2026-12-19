@@ -37,6 +37,7 @@ pub(super) fn document<'a>(
     invocations: &Invocations,
     theme: &Theme,
     roots: Option<&SessionPathRoots>,
+    message_zone: Option<&jiff::tz::TimeZone>,
     current: impl Fn() -> bool,
 ) -> io::Result<Document<'a>> {
     let source = DiskSource {
@@ -46,6 +47,8 @@ pub(super) fn document<'a>(
     let mut document = Document::new(source)?;
     let rows = &invocations.rows;
     let backend = Disk(Rc::clone(context));
+    let mut times = super::render::TurnTimes::new();
+    let now = crate::time::Timestamp::now();
     let mut index = 0;
     while index < rows.len() {
         check(&current)?;
@@ -54,6 +57,19 @@ pub(super) fn document<'a>(
             continue;
         }
         let row = rows.read(index)?;
+        if let Some(zone) = message_zone {
+            let agent_reply = matches!(
+                row.kind,
+                Kind::Message | Kind::Thinking | Kind::ToolStart | Kind::EmptyOutput
+            );
+            if times.show(row.kind, row.unprompted_turn, agent_reply) && !row.imported {
+                let label = crate::tui::message_time::label(zone, row.at, now);
+                let style = Style::default().fg(theme.dimmed);
+                document.literal("  ", style)?;
+                document.text(context.spool.append(label.as_bytes())?, style)?;
+                document.end_line()?;
+            }
+        }
         match row.kind {
             Kind::Message | Kind::Thinking => {
                 let mut end = index + 1;

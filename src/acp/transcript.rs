@@ -70,6 +70,10 @@ pub struct TranscriptRow<
     /// client keeps it apart from the previous one's text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unprompted_turn: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,9 +155,9 @@ pub(crate) struct RetainedTranscriptBuilder {
 }
 
 impl RetainedTranscriptBuilder {
-    pub(crate) fn apply(&mut self, seq: u64, event: &Event) {
+    pub(crate) fn apply(&mut self, seq: u64, event: &Event, recorded_at: Option<Timestamp>) {
         let explicit_start = matches!(event, Event::ToolCallStarted { .. });
-        for delta in self.model.apply_event(seq, event) {
+        for delta in self.model.apply_recorded_event(seq, event, recorded_at) {
             let row = match delta {
                 TranscriptDelta::Append(row) => {
                     self.transcript.row_seq.insert(row.id.clone(), seq);
@@ -182,7 +186,7 @@ impl RetainedTranscriptBuilder {
 pub use reducer::TranscriptPrefixState;
 
 /// Rebuild stored rungs when the prefix representation or fold changes.
-pub const TRANSCRIPT_FOLD_VERSION: u32 = 6;
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 7;
 
 pub use reducer::TranscriptGrouping;
 
@@ -249,8 +253,28 @@ impl TranscriptModel {
         reducer::infallible(self.inner.observe_prior(seq, event::memory(event)));
     }
 
+    pub(crate) fn set_unprompted_turn(&mut self, turn: Option<u64>) {
+        self.inner.unprompted_turn = turn;
+    }
+
+    pub(crate) fn set_imported(&mut self, imported: Option<bool>) {
+        self.inner.imported = imported;
+    }
+
     pub fn apply_event(&mut self, seq: u64, event: &Event) -> Vec<TranscriptDelta> {
-        reducer::infallible(self.inner.apply(seq, event::memory(event)))
+        self.apply_recorded_event(seq, event, None)
+    }
+
+    pub fn apply_recorded_event(
+        &mut self,
+        seq: u64,
+        event: &Event,
+        recorded_at: Option<Timestamp>,
+    ) -> Vec<TranscriptDelta> {
+        reducer::infallible(
+            self.inner
+                .apply_recorded(seq, event::memory(event), recorded_at),
+        )
     }
 }
 
@@ -274,6 +298,8 @@ fn tool_start_row(tool: ToolCall) -> TranscriptRow {
         elicitation_answers: Vec::new(),
         async_subagent: false,
         message_start: false,
+        unprompted_turn: None,
+        imported: false,
     }
 }
 
@@ -346,7 +372,7 @@ fn placeholder_start(row: &TranscriptRow) -> Option<TranscriptRow> {
         return None;
     }
     let id = row.tool_call_id.clone()?;
-    Some(tool_start_row(ToolCall {
+    let mut start = tool_start_row(ToolCall {
         prompt: None,
         id,
         name: PLACEHOLDER_TOOL_NAME.to_string(),
@@ -356,7 +382,10 @@ fn placeholder_start(row: &TranscriptRow) -> Option<TranscriptRow> {
         parent_tool_call_id: None,
         memory_recall: None,
         diffs: Vec::new(),
-    }))
+    });
+    start.unprompted_turn = row.unprompted_turn;
+    start.imported = row.imported;
+    Some(start)
 }
 
 /// Insert an older page's rows in front of `rows`, in page order. A held tool
@@ -491,6 +520,85 @@ mod tests {
         }
     }
 
+    /// Rebuilt rows carry the logged time, except tool rows, which keep their payload's.
+    #[test]
+    fn replayed_rows_carry_the_time_the_event_was_recorded() {
+        let mut m = TranscriptModel::new();
+        m.apply_recorded_event(1, &prompt("hi"), Some(at(10)));
+        m.apply_recorded_event(2, &chunk("reply"), Some(at(20)));
+        m.apply_recorded_event(3, &started(tool("t", "Bash")), Some(at(30)));
+        m.apply_recorded_event(4, &chunk("more"), None);
+        let times: Vec<_> = m.rows().iter().map(|r| (r.kind, r.at)).collect();
+        assert_eq!(times[0], (TranscriptRowKind::UserPrompt, at(10)));
+        assert_eq!(times[1], (TranscriptRowKind::Message, at(20)));
+        assert_eq!(times[2], (TranscriptRowKind::ToolStart, at(100)));
+        assert!(
+            times[3].1 > at(1_000_000),
+            "a live event keeps its arrival time"
+        );
+        // A start synthesized for an update with no start time takes the recorded time.
+        m.apply_recorded_event(5, &updated("u", Some("Read"), None, None), Some(at(40)));
+        let start = m.rows().iter().find(|r| r.id == "start-u").unwrap();
+        assert_eq!(start.at, at(40));
+    }
+
+    /// A replayed conversation is marked until its load ends or a live prompt follows it.
+    #[test]
+    fn rows_of_a_replayed_conversation_are_marked_imported() {
+        let replayed = |text: &str| {
+            let mut event = prompt(text);
+            if let Event::UserPromptSent { origin, .. } = &mut event {
+                *origin = crate::daemon::PromptOrigin::History;
+            }
+            event
+        };
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "native".into(),
+        };
+        let log = [
+            (Event::ConversationCompacted, true),
+            (chunk("after compaction"), true),
+            (replayed("loaded"), true),
+            (chunk("loaded reply"), true),
+            (assigned, false),
+            (chunk("woke up"), false),
+            (Event::ConversationCompacted, false),
+            (replayed("forked"), true),
+            (chunk("forked reply"), true),
+            (prompt("live"), false),
+            (chunk("live reply"), false),
+        ];
+        let mut whole = TranscriptModel::new();
+        let mut prior = TranscriptModel::new();
+        for (seq, (event, imported)) in (1..).zip(&log) {
+            // A page folded from a stored state marks its rows as the whole log does.
+            let mut page = TranscriptModel::from_grouping(prior.grouping(), seq - 1);
+            whole.apply_event(seq, event);
+            page.apply_event(seq, event);
+            prior.observe_prior(seq, event);
+            assert_eq!(whole.inner.imported, Some(*imported), "{event:?}");
+            for row in page.rows() {
+                assert_eq!(row.imported, *imported, "{row:?}");
+            }
+        }
+        let marked: Vec<_> = whole
+            .rows()
+            .iter()
+            .filter(|row| row.imported && row.kind != TranscriptRowKind::Compacted)
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                "after compaction",
+                "loaded",
+                "loaded reply",
+                "forked",
+                "forked reply"
+            ]
+        );
+    }
+
     /// A batch merge is the per-row upsert the snapshot path used, in the same
     /// order: repeats inside one batch and against rows already held land in
     /// their first position, and a repeated tool start still merges.
@@ -513,6 +621,8 @@ mod tests {
             elicitation_answers: Vec::new(),
             async_subagent: false,
             message_start: false,
+            unprompted_turn: None,
+            imported: false,
         };
         let start = |id: &str, prompt: Option<&str>| {
             let mut row = row(
@@ -716,6 +826,7 @@ mod tests {
             link,
             started(tool("oauth", "Authorize")),
             stopped("end_turn"),
+            chunk("unprompted reply"),
             prompt("two"),
             Event::ElicitationResolved {
                 nonce: Nonce("e-1".into()),

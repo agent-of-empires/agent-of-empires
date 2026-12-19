@@ -149,7 +149,7 @@ async fn run(
 ) -> Result<()> {
     let mut state = RemoteHomeState::new(endpoint)?;
     refresh(&mut state).await;
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     crate::tui::app::e2e_render_ack(true)?;
     draw(terminal, theme, &state)?;
 
@@ -169,7 +169,7 @@ async fn run(
         let CrosstermEvent::Key(key) = evt else {
             continue;
         };
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
             crate::tui::app::e2e_render_ack(false)?;
             draw(terminal, theme, &state)?;

@@ -240,6 +240,10 @@ impl Context {
                 prompt_id: object.optional_text("prompt_id")?,
                 merged_prompt_ids,
                 synthesized: object.boolean("synthesized", Some(false))?,
+                imported: match object.optional_text("origin")? {
+                    Some(origin) => self.text_is(origin, "history")?,
+                    None => false,
+                },
                 origin_plugin: object.optional_text("origin_plugin")?,
                 origin_session: object.optional_text("origin_session")?,
             });

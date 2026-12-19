@@ -18,10 +18,10 @@ static OUTPUT: LazyLock<io::Result<Mutex<State>>> = LazyLock::new(|| {
 const FRAME_REQUESTED: u8 = 1 << 0;
 const SCREEN_INVALID: u8 = 1 << 1;
 static RENDER_REQUESTS: AtomicU8 = AtomicU8::new(0);
-#[cfg(feature = "e2e-tests")]
+#[cfg(debug_assertions)]
 static ACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-#[cfg(feature = "e2e-tests")]
+#[cfg(debug_assertions)]
 pub(crate) fn acknowledge(sequence: u64) {
     ACK.store(sequence, Ordering::Release);
     request_frame();
@@ -102,7 +102,7 @@ struct PendingFrame {
     id: FrameId,
     bytes: Vec<u8>,
     offset: usize,
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     acknowledgement: u64,
 }
 
@@ -248,7 +248,7 @@ impl State {
             Ok(()) => {
                 let pending = self.pending.take().expect("completed frame");
                 self.completed = Some(pending.id);
-                #[cfg(feature = "e2e-tests")]
+                #[cfg(debug_assertions)]
                 let _ = ACK.compare_exchange(
                     pending.acknowledgement,
                     u64::MAX,
@@ -590,11 +590,11 @@ fn frame_in(
         .checked_add(1)
         .ok_or_else(|| io::Error::other("terminal frame identity overflow"))?;
     let id = FrameId(state.next_frame);
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     let mut bytes = bytes;
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     let acknowledgement = ACK.load(Ordering::Acquire);
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     if acknowledgement != u64::MAX {
         write!(&mut bytes, "\x1b]0;aoe-e2e-{acknowledgement}\x07")?;
     }
@@ -602,7 +602,7 @@ fn frame_in(
         id,
         bytes,
         offset: 0,
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         acknowledgement,
     });
     state.write_pending(Instant::now() + Duration::from_millis(20), None)?;

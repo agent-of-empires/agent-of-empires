@@ -40,6 +40,7 @@ pub(crate) struct Request {
     pub epoch: u64,
     pub document_epoch: u64,
     pub theme: Theme,
+    pub message_day: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     pub width: u16,
     pub height: u16,
     pub offset: usize,
@@ -60,6 +61,7 @@ pub(crate) struct Snapshot {
     pub identity: String,
     pub highest_seq: u64,
     pub incomplete: bool,
+    pub show_message_times: bool,
     pub window: Option<Window>,
 }
 pub(crate) type Update = Result<Snapshot, String>;
@@ -73,7 +75,12 @@ pub(crate) struct Worker {
     copy: Arc<Mutex<Option<CopyRequest>>>,
 }
 impl Worker {
-    pub fn new(http: HttpClient, session: String, roots: SessionPathRoots) -> Self {
+    pub fn new(
+        http: HttpClient,
+        session: String,
+        roots: SessionPathRoots,
+        show_message_times: Option<bool>,
+    ) -> Self {
         let (requests, receiver) = watch::channel(None);
         let (results, output) = watch::channel(None);
         let epoch = Arc::new(AtomicU64::new(0));
@@ -89,7 +96,7 @@ impl Worker {
             copy: Arc::clone(&copy),
         };
         let task = tokio::task::spawn_blocking(move || {
-            if let Err(error) = run(&control, &http, &session, &roots) {
+            if let Err(error) = run(&control, &http, &session, &roots, show_message_times) {
                 if !control.cancellation.is_cancelled() {
                     control
                         .results
@@ -142,13 +149,30 @@ fn run(
     http: &HttpClient,
     session: &str,
     roots: &SessionPathRoots,
+    mut show_message_times: Option<bool>,
 ) -> anyhow::Result<()> {
     let mut requests = control.requests.clone();
     loop {
         let loaded = load::read(http, session, &control.runtime, &control.cancellation)?;
-        control
-            .results
-            .send_replace(Some(Arc::new(Ok(snapshot(&loaded, None)))));
+        let show_message_times = *show_message_times.get_or_insert_with(|| {
+            control.runtime.block_on(async {
+                tokio::select! {
+                    _ = control.cancellation.cancelled() => false,
+                    result = http.show_message_times() => result.unwrap_or_else(|error| {
+                        tracing::warn!(target: "acp.tui", "message time setting fetch failed; times stay hidden: {error}");
+                        false
+                    }),
+                }
+            })
+        });
+        if control.cancellation.is_cancelled() {
+            return Ok(());
+        }
+        control.results.send_replace(Some(Arc::new(Ok(snapshot(
+            &loaded,
+            show_message_times,
+            None,
+        )))));
         let mut next_probe = Instant::now() + Duration::from_secs(2);
         loop {
             if control.cancellation.is_cancelled() {
@@ -183,6 +207,7 @@ fn run(
                         &loaded.invocations,
                         &request.theme,
                         Some(roots),
+                        request.message_day.as_ref().map(|(zone, _)| zone),
                         current_document,
                     )
                 })?;
@@ -282,6 +307,7 @@ fn run(
                                 };
                                 control.results.send_replace(Some(Arc::new(Ok(snapshot(
                                     &loaded,
+                                    show_message_times,
                                     Some(window),
                                 )))));
                                 rendered_epoch = Some(request.epoch);
@@ -377,11 +403,12 @@ fn run(
         }
     }
 }
-fn snapshot(loaded: &Loaded, window: Option<Window>) -> Snapshot {
+fn snapshot(loaded: &Loaded, show_message_times: bool, window: Option<Window>) -> Snapshot {
     Snapshot {
         identity: loaded.identity.clone(),
         highest_seq: loaded.highest_seq,
         incomplete: loaded.incomplete,
+        show_message_times,
         window,
     }
 }

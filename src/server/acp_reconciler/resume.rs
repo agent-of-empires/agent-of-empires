@@ -1071,7 +1071,11 @@ mod tests {
             let id = "sess-monitor";
             let (_home, state, _project) = test_state(id);
             if armed {
-                let event = crate::acp::state::Event::MonitorArmed { description };
+                let event = crate::acp::state::Event::MonitorArmed {
+                    description,
+                    timeout_ms: None,
+                    tool_call_id: None,
+                };
                 state.acp_event_store.record(id, 1, &event).unwrap();
             }
 

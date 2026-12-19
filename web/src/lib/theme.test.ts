@@ -73,6 +73,7 @@ describe("theme-color, which browsers tint their own bar from", () => {
 
     const strip = render(createElement(ClockStrip, { surface: "950" }));
     expect(themeColor()).toBe("#161721");
+    expect(document.documentElement.dataset.pageSurface).toBe("950");
     setResolvedTheme(surfaces("#eff1f5", "#dce0e8"));
     expect(themeColor()).toBe("#dce0e8");
     strip.rerender(createElement(ClockStrip, { surface: "900" }));
@@ -82,13 +83,15 @@ describe("theme-color, which browsers tint their own bar from", () => {
     // Sign-in has no strip.
     strip.unmount();
     expect(themeColor()).toBe("#eff1f5");
+    expect(document.documentElement.dataset.pageSurface).toBe("900");
   });
 
   const publicFile = (name: string) => readFileSync(resolve(import.meta.dirname, "../../public", name), "utf8");
   const bootstrap = () => new Function(publicFile("theme-bootstrap.js"))();
   const openOfflinePage = () => {
     const page = new Function("self", `${publicFile("sw.js")}; return OFFLINE_PAGE;`)({ addEventListener() {} });
-    const { head } = new DOMParser().parseFromString(page, "text/html");
+    const { head, body } = new DOMParser().parseFromString(page, "text/html");
+    expect(body.firstElementChild?.id).toBe("top-edge");
     document.head.innerHTML = head.innerHTML;
     new Function(head.querySelector("script")!.textContent!)();
   };

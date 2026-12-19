@@ -35,6 +35,8 @@ pub(crate) mod test_diag;
 #[cfg(any(test, debug_assertions))]
 pub(crate) mod test_env_lock;
 #[doc(hidden)]
+pub mod test_mode;
+#[doc(hidden)]
 pub mod test_require;
 pub(crate) mod theme;
 pub use aoe_daemon_client::time;

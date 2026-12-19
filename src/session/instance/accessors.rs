@@ -38,6 +38,7 @@ impl Instance {
             last_idle_at: None,
             archived_at: None,
             ignored_at: None,
+            hidden_at: None,
             snoozed_until: None,
             unread: false,
             idle_dormant_since: None,
@@ -1003,6 +1004,19 @@ impl Instance {
 
     pub fn is_sandboxed(&self) -> bool {
         self.sandbox_info.as_ref().is_some_and(|s| s.enabled)
+    }
+
+    /// Whether launch marks the folder trusted: always in a sandbox, and on the
+    /// host while the profile's `pre_trust_agent_folders` is on. Read when the
+    /// dialog shows, so pre-trust turned on after a host launch counts as a refused
+    /// write that the Daemon log has no reason for.
+    pub(crate) fn pre_trust_in_effect(&self) -> bool {
+        self.is_sandboxed()
+            || crate::session::config::profile_config::resolve_config_or_warn(
+                &self.effective_profile(),
+            )
+            .session
+            .pre_trust_agent_folders
     }
 
     /// The repo this session groups under: the worktree's main repo when
