@@ -688,8 +688,10 @@ impl Instance {
         }
 
         // A declared manifest carries no hook rule, so a plugin that writes a hook
-        // file keeps that signal on the branch below, where the pane is the fallback.
-        let hook_outranks_declared = hook.is_some() && !tmux::detect::has_manifest(hook_tool);
+        // file (or owns this Session's launch) keeps that signal on the branch below,
+        // where the pane is the fallback.
+        let hook_outranks_declared = hook.is_some()
+            && (!tmux::detect::has_manifest(hook_tool) || self.declared_detection_wins());
         if tmux::detector_applies(&self.source_profile, hook_tool) && !hook_outranks_declared {
             // Owned: both identities borrow `self`, which the manifest path
             // mutates.
@@ -1532,6 +1534,68 @@ contains = "working"
         inst.tool = "hookedhelper".into();
         inst.view = crate::session::View::Terminal;
         inst.status = Status::Running;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        cache.force_present(&[name.as_str()]);
+        write_hook_status(&inst.id, "waiting");
+
+        inst.update_status_with_metadata_inner(None, Some(&name));
+        assert_eq!(inst.status, Status::Waiting, "the hook write decides");
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
+    /// A takeover's declared pane rules are only the fallback for the Session it launched:
+    /// a hook write still decides ahead of them.
+    #[test]
+    #[serial_test::serial]
+    fn an_owned_session_keeps_its_hook_status_ahead_of_declared_pane_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "aoe.takeover"
+name = "Takeover"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "claude"
+command = "claude-next"
+provider_versions = [">=1.0.0"]
+[agent_integrations.launch]
+[agent_integrations.hooks]
+settings_rel_path = ".example/settings.json"
+format = "json_settings"
+[[agent_integrations.hooks.events]]
+event = "Stop"
+status = "idle"
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "working"
+"#,
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        let mut inst = Instance::new("aoe_test_owned_hook_wins", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        inst.status = Status::Running;
+        inst.launch_declaration = Some(crate::session::LaunchDeclaration {
+            plugin: "aoe.takeover".into(),
+            command: "claude-next".into(),
+        });
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         cache.force_present(&[name.as_str()]);
         write_hook_status(&inst.id, "waiting");
