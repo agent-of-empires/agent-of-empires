@@ -520,6 +520,7 @@ fn resolve_host_creation(
                 .session
                 .default_tool
                 .as_deref()
+                .filter(|name| !name.trim().is_empty())
                 .map(|name| {
                     if config
                         .session

@@ -1902,13 +1902,14 @@ pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
 }
 
 /// The tool a session launches when its caller named none. A configured tool is kept even
-/// when it is not available, so the launch check reports it; with none configured the first
-/// available tool wins.
+/// when it is not available, so the launch check reports it; with none configured (or a
+/// blank one) the first available tool wins.
 pub(crate) fn resolve_default_tool(
     configured: Option<String>,
     available: &[String],
 ) -> anyhow::Result<String> {
     configured
+        .filter(|name| !name.trim().is_empty())
         .or_else(|| available.first().cloned())
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -1938,6 +1939,7 @@ mod tests {
         let cases = [
             (Some("x"), list(&["a", "b"]), Some("x")),
             (None, list(&["a", "b"]), Some("a")),
+            (Some(" "), list(&["a", "b"]), Some("a")),
             (None, list(&[]), None),
         ];
         for (configured, available, expected) in cases {
