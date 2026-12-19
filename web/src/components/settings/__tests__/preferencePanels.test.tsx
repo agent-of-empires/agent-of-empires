@@ -19,8 +19,8 @@ beforeEach(() => {
 describe("PanelsSettings localStorage contract", () => {
   it("file editing defaults off and writes its own key", () => {
     const { container } = render(<PanelsSettings />);
-    const [editing] = boxes(container);
-    expect(boxes(container)).toHaveLength(1);
+    const [, editing] = boxes(container);
+    expect(boxes(container)).toHaveLength(2);
     expect(editing!.checked).toBe(false);
     fireEvent.click(editing!);
     expect(readStored().fileEditing).toBe(true);

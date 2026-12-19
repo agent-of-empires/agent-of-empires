@@ -11,6 +11,7 @@ import {
   workspaceErrorCount,
   workspaceWaitingCount,
 } from "../../lib/sidebarSort";
+import { useSidebarCountsShown } from "../../lib/sidebarCounts";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
 import { OFFLINE_TITLE } from "../../lib/connectionState";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ContextMenu";
@@ -71,6 +72,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
     openMenu({ x, y });
   });
   const compact = useSidebarCompact();
+  const countsShown = useSidebarCountsShown();
 
   const dotClass = STATUS_DOT_CLASS[group.status === "active" ? "Running" : "Idle"] ?? "bg-status-idle";
   // A straight edge: the header's rounding would curve the bar into a bracket.
@@ -211,7 +213,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             {group.displayName}
           </span>
           {/* The compact rail fits one badge's width, so there both stack and the amber one drops its dot. */}
-          {(otherAttention > 0 || waitingCount > 0) && (
+          {countsShown && (otherAttention > 0 || waitingCount > 0) && (
             <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>
               {otherAttention > 0 && (
                 <Tooltip text={attentionBadgeText(otherAttention, errorCount)}>
