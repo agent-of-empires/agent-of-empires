@@ -439,9 +439,11 @@ struct FixPlan {
 }
 
 /// What `--fix` does for each row. aoe installs the adapters it bundles; any other row
-/// with an `adapter` gets a manual hint, since aoe cannot install it yet.
-fn fix_plan(
-    rows: &[&ResolvedAcpAgent],
+/// whose command is missing gets a manual hint, since aoe cannot install it yet.
+/// `resolve` maps a requested name to its row, as `AgentRegistry::resolved` does.
+fn fix_plan<'a>(
+    rows: &[&'a ResolvedAcpAgent],
+    resolve: impl Fn(&str) -> Option<&'a ResolvedAcpAgent>,
     requested: &[String],
     all: bool,
 ) -> Result<FixPlan, Vec<String>> {
@@ -449,15 +451,19 @@ fn fix_plan(
     let everything = all || requested.is_empty();
     let unknown: Vec<String> = requested
         .iter()
-        .filter(|n| !adapters::is_bundled(n) && !rows.iter().any(|r| r.answers_to(n)))
+        .filter(|n| !adapters::is_bundled(n) && resolve(n).is_none())
         .cloned()
         .collect();
     if !unknown.is_empty() {
         return Err(unknown);
     }
-    let selected = rows
-        .iter()
-        .filter(|r| everything || requested.iter().any(|n| r.answers_to(n)));
+    let mut selected: Vec<&ResolvedAcpAgent> = if everything {
+        rows.to_vec()
+    } else {
+        requested.iter().filter_map(|n| resolve(n)).collect()
+    };
+    let mut ids = std::collections::HashSet::new();
+    selected.retain(|r| ids.insert(r.id.as_str()));
     let mut install: Vec<&'static str> = if all {
         adapters::BUNDLED_ADAPTERS
             .iter()
@@ -477,11 +483,15 @@ fn fix_plan(
             if !everything {
                 install.push(bundled.binary);
             }
-        } else if let (Some(a), false) = (&row.adapter, command_present(&row.spec.command)) {
-            hints.push(format!(
-                "{}: install {}@{} manually, built from {}. aoe does not install it yet.",
-                row.id, a.upstream_package, a.upstream_pin, a.package_dir
-            ));
+        } else if !command_present(&row.spec.command) {
+            hints.push(match (&row.adapter, install_hint_for(&row.spec.command)) {
+                (Some(a), _) => format!(
+                    "{}: install {}@{} manually, built from {}. aoe does not install it yet.",
+                    row.id, a.upstream_package, a.upstream_pin, a.package_dir
+                ),
+                (None, Some(hint)) => format!("{}: {hint}", row.id),
+                (None, None) => format!("aoe cannot install {}", row.id),
+            });
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -530,10 +540,14 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     let mut rows: Vec<&ResolvedAcpAgent> = registry.agents.values().collect();
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     if fix {
-        match fix_plan(&rows, &adapter, all_adapters) {
+        match fix_plan(&rows, |n| registry.resolved(n), &adapter, all_adapters) {
             Err(unknown) => anyhow::bail!(
-                "Unknown adapter(s): {}. Use an agent id or one of: {}.",
+                "Unknown adapter(s): {}. Use an agent id ({}) or one of: {}.",
                 unknown.join(", "),
+                rows.iter()
+                    .map(|r| r.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 crate::acp::adapters::BUNDLED_ADAPTERS
                     .iter()
                     .map(|a| a.binary)
@@ -642,7 +656,6 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     }
     println!();
     println!("Configured agents:");
-    let registry_for_hints = AgentRegistry::with_defaults();
     for entry in &report.agents {
         let mark = agent_mark(entry);
         println!(
@@ -656,7 +669,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
             println!("{}", crate::cli::lifecycle_notice_line("    ", &notice));
         }
         if !entry.command_present {
-            if let Some(spec) = registry_for_hints.get(&entry.name) {
+            if let Some(spec) = registry.get(&entry.name) {
                 let bin = spec.command.split('/').next_back().unwrap_or(&spec.command);
                 let config = crate::session::Config::load_or_warn();
                 if crate::acp::adapters::is_bundled(bin) {
@@ -1568,29 +1581,33 @@ mod tests {
     #[test]
     fn doctor_rows_report_unavailable_and_fix_by_ownership() {
         use aoe_plugin_api::agent_integration::AcpAdapter;
-        let base =
-            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]))
-                .resolved("claude-code")
-                .unwrap()
-                .clone();
+        let reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let base = reg.resolved("claude-code").unwrap().clone();
         let mut plugin = base.clone();
-        plugin.id = "pi".into();
-        plugin.spec.command = "acme-acp-nonexistent".into();
+        plugin.id = "acme".into();
+        plugin.spec.command = "acme-acp".into();
         plugin.adapter = Some(AcpAdapter {
-            upstream_package: "pi-acp".into(),
+            upstream_package: "@acme/acme-acp".into(),
             upstream_pin: "1.2.3".into(),
             package_dir: "adapter".into(),
             binary: None,
         });
+        let mut bare = plugin.clone();
+        bare.id = "bare".into();
+        bare.adapter = None;
         let mut unavailable = base.clone();
         unavailable.unavailable = Some("cannot launch".into());
         let cases = [
-            ("bundled", &base, 0, 1, 0),
-            ("plugin adapter not on PATH", &plugin, 0, 0, 1),
-            ("unavailable", &unavailable, 1, 1, 0),
+            ("bundled", &base, "claude-code", 0, 1, 0),
+            ("registry fallback name", &base, "claude", 0, 1, 0),
+            ("plugin adapter not on PATH", &plugin, "acme", 0, 0, 1),
+            ("no adapter, command missing", &bare, "bare", 0, 0, 1),
+            ("unavailable", &unavailable, "claude-code", 1, 1, 0),
         ];
-        for (label, row, problems, installs, hints) in cases {
-            let plan = fix_plan(&[row], std::slice::from_ref(&row.id), false).unwrap();
+        for (label, row, name, problems, installs, hints) in cases {
+            let resolve = |n: &str| reg.resolved(n).or(Some(row).filter(|r| r.answers_to(n)));
+            let plan = fix_plan(&[row], resolve, &[name.to_string()], false).unwrap();
             assert_eq!(row_problems(row).len(), problems, "{label}");
             assert_eq!(
                 (plan.install.len(), plan.hints.len()),
