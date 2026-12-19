@@ -1327,6 +1327,23 @@ PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 tex
 
 Read-only and CityHall modes return 403. Escaping paths, binary files, and unverified or separate Sandbox volumes cannot be edited. The browser's opt-in setting and workflow are described in [Editing project files](guides/web/dashboard.md#editing-project-files).
 
+## /api/sessions/{id}/files
+
+The dashboard's Files tree. Every path is relative to the session's project directory, and none may be absolute or contain `..`. Unlike `/file`, the transcript never widens what these routes reach.
+
+- `GET ?path=<folder>` lists one folder (`""` for the root) as `{ "entries": [{ "name", "kind": "dir" | "file" | "symlink" }], "truncated" }`, folders first and capped at 5,000 entries. Hidden and ignored entries are included; names that are not valid UTF-8 are left out.
+- `POST { "path", "kind": "file" | "dir" }` creates an empty file or folder and returns 201. An existing entry returns 409.
+- `POST /files/move { "from", "to" }` renames or moves an entry without replacing an existing target (409) and returns 204. Moving a folder into itself returns 400.
+- `DELETE ?path=<entry>` deletes a file, a symlink (not its target) or a folder with its contents, and returns 204.
+
+An empty write path, which names the session root, returns 400. Writes return 403 for:
+
+- a workspace's repo folders and the folders holding them;
+- git data: a path with a `.git` component in any letter case, a path inside or holding the repository's git directories (such as a `.bare` layout), and a folder with a `.git` file or folder anywhere below it, such as a nested clone or another session's worktree;
+- Sandbox folders the container does not share, folders holding a separate Sandbox mount, and a new name the Sandbox mounts separately.
+
+Folders are opened without following symlinks, and a write returns 409 when a folder on its path changed between the checks and the change. Read-only and CityHall modes return 403; CityHall also refuses the listing.
+
 ## GET /api/sessions/{id}/diff/files and /diff/file
 
 Both take `?scope=` for what the working tree is compared against: `branch` (the default) is the merge-base with the session's diff base branch, and `uncommitted` is HEAD. Any other value is a `400`. `/diff/file` also takes `?path=` and, for a workspace session, `?repo=`.
