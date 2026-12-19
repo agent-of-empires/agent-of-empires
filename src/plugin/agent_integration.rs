@@ -2611,7 +2611,7 @@ pub fn respond(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::time::SystemTime;
@@ -2720,7 +2720,7 @@ contains = "working"
         );
     }
 
-    fn takeover_plugin(
+    pub(crate) fn takeover_plugin(
         id: &str,
         tool: &str,
         enabled: bool,
@@ -2773,59 +2773,37 @@ provider_versions = [">=1.0.0"]
             })
         };
         for tool in ["claude", "omp"] {
-            let next = format!("{tool}-next");
-            // (case, recorded declaration, plugin enabled, pane rules declared)
-            for (case, recorded, enabled, pane_rules) in [
-                (
-                    "matching owner",
-                    declaration("aoe.takeover", &next),
-                    true,
-                    true,
-                ),
-                ("no owner", None, true, true),
-                (
-                    "plugin disabled",
-                    declaration("aoe.takeover", &next),
-                    false,
-                    true,
-                ),
+            let next = declaration("aoe.takeover", &format!("{tool}-next"));
+            // (case, recorded declaration, plugin enabled, pane rules declared, declared rules read)
+            for (case, recorded, enabled, pane_rules, wins) in [
+                ("matching owner", next.clone(), true, true, true),
+                ("no owner", None, true, true, false),
+                ("plugin disabled", next.clone(), false, true, false),
                 (
                     "command changed",
-                    declaration("aoe.takeover", "other"),
+                    declaration("aoe.takeover", "x"),
                     true,
                     true,
+                    false,
                 ),
                 (
                     "another plugin",
-                    declaration("aoe.other", &next),
+                    declaration("aoe.other", "x"),
                     true,
-                    true,
-                ),
-                (
-                    "no pane rules",
-                    declaration("aoe.takeover", &next),
                     true,
                     false,
                 ),
+                ("no pane rules", next.clone(), true, false, false),
             ] {
-                let _registry = super::super::install_test_registry(takeover_plugin(
-                    "aoe.takeover",
-                    tool,
-                    enabled,
-                    pane_rules,
-                ));
+                let plugins = takeover_plugin("aoe.takeover", tool, enabled, pane_rules);
+                let _registry = super::super::install_test_registry(plugins);
                 let mut instance = Instance::new(case, "/tmp");
                 instance.tool = tool.into();
                 instance.launch_declaration = recorded;
-                let want = if case == "matching owner" {
-                    Status::Running
-                } else {
-                    Status::Idle
-                };
                 let screen = "plugin-says-busy";
                 let status =
                     crate::tmux::detect_status_from_content_for(&instance, "", screen, tool);
-                assert_eq!(status, want, "{tool}: {case}");
+                assert_eq!(status == Status::Running, wins, "{tool}: {case}");
                 assert_eq!(
                     crate::tmux::detect_status_from_content_in("", screen, tool),
                     Status::Idle,

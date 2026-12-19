@@ -153,10 +153,6 @@ fn skip_capture(
         && observation == last_observation
 }
 
-/// How long a `running` hook write keeps its authority for an agent that is still on a hand-written
-/// detector.
-const LEGACY_RUNNING_HOOK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(900);
-
 impl Instance {
     // Local polling measures from finalization; the Daemon uses persisted pane birth.
     pub const STARTUP_GRACE_SECS: u64 = 3;
@@ -688,14 +684,8 @@ impl Instance {
         }
 
         // A declared manifest carries no hook rule, so a plugin that writes a hook
-        // file (or owns this Session's launch) keeps that signal on the branch below,
-        // where the pane is the fallback.
-        let owned_hook = hook.is_some()
-            && tmux::detect::has_manifest(hook_tool)
-            && self.declared_detection_wins();
-        let owned_tools = owned_hook.then(|| (hook_tool.to_string(), pane_tool.to_string()));
-        let hook_outranks_declared =
-            owned_hook || (hook.is_some() && !tmux::detect::has_manifest(hook_tool));
+        // file keeps that signal on the branch below, where the pane is the fallback.
+        let hook_outranks_declared = hook.is_some() && !tmux::detect::has_manifest(hook_tool);
         if tmux::detector_applies(&self.source_profile, hook_tool) && !hook_outranks_declared {
             // Owned: both identities borrow `self`, which the manifest path
             // mutates.
@@ -719,7 +709,7 @@ impl Instance {
             let stale_running = hook.status == Status::Running
                 && hook
                     .age
-                    .is_some_and(|age| age >= LEGACY_RUNNING_HOOK_MAX_AGE)
+                    .is_some_and(|age| age >= tmux::status_detection::LEGACY_RUNNING_HOOK_MAX_AGE)
                 && (tmux::has_pane_detector(&self.source_profile, &pane_tool)
                     || self.pane_is_stale_shell(metadata, &session));
             if !stale_running {
@@ -734,9 +724,6 @@ impl Instance {
                 } else {
                     self.last_error.clear();
                     self.last_error_evidence = None;
-                }
-                if let Some((agent, rules_tool)) = owned_tools {
-                    return self.owned_mode_evidence(&session, metadata, (&agent, &rules_tool));
                 }
                 return ModeEvidence::Unread;
             }
@@ -817,30 +804,6 @@ impl Instance {
             self.last_error_evidence = None;
         }
         ModeEvidence::Unread
-    }
-
-    /// The mode of an owned Session whose hook decided the status, read from the pane by core's
-    /// `[mode]` rule.
-    fn owned_mode_evidence(
-        &self,
-        session: &tmux::Session,
-        metadata: Option<&tmux::PaneMetadata>,
-        (agent, rules_tool): (&str, &str),
-    ) -> ModeEvidence {
-        let Some(plan) =
-            tmux::DetectionPlan::for_instance(self, &self.source_profile, rules_tool, agent)
-        else {
-            return ModeEvidence::Kept { pane: None };
-        };
-        let lines = plan.capture_policy().scope.lines();
-        let Some(content) = try_capture_for_status(session, metadata, lines) else {
-            return ModeEvidence::Kept { pane: None };
-        };
-        let label = plan
-            .mode_label(&tmux::utils::strip_ansi(&content))
-            .map(str::to_owned);
-        let pane = self.mode_pane(label.is_some(), metadata, session, false, None);
-        ModeEvidence::Read { label, pane }
     }
 
     /// Whether the pane is sitting on a bare shell rather than the agent it was launched with: the
@@ -1574,50 +1537,22 @@ contains = "working"
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 
-    /// A takeover's declared pane rules are only the fallback for the Session it launched:
-    /// a hook write still decides ahead of them.
+    /// A takeover's declared pane rules are only the fallback for the Session it launched: a
+    /// hook write decides ahead of them until a `running` one outlives its bound.
     #[test]
     #[serial_test::serial]
     fn an_owned_session_keeps_its_hook_status_ahead_of_declared_pane_rules() {
+        use crate::tmux::{detect::HookObservation, status_detection::LEGACY_RUNNING_HOOK_MAX_AGE};
         let temp = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
-            r#"
-id = "aoe.takeover"
-name = "Takeover"
-version = "1.0.0"
-api_version = 39
-capabilities = ["session.integration"]
-[[agent_integrations]]
-tool = "claude"
-command = "claude-next"
-provider_versions = [">=1.0.0"]
-[agent_integrations.launch]
-[agent_integrations.hooks]
-settings_rel_path = ".example/settings.json"
-format = "json_settings"
-[[agent_integrations.hooks.events]]
-event = "Stop"
-status = "idle"
-[agent_integrations.detection]
-mode = "native_or_pane"
-[[agent_integrations.detection.pane]]
-status = "running"
-contains = "working"
-"#,
-        )
-        .unwrap();
-        let _registry =
-            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            }]);
+        let _registry = crate::plugin::install_test_registry(
+            crate::plugin::agent_integration::tests::takeover_plugin(
+                "aoe.takeover",
+                "claude",
+                true,
+                true,
+            ),
+        );
         let cache = crate::tmux::SessionCacheGuard::capture();
         let mut inst = Instance::new("aoe_test_owned_hook_wins", "/tmp");
         inst.tool = "claude".into();
@@ -1631,23 +1566,42 @@ contains = "working"
         cache.force_present(&[name.as_str()]);
         write_hook_status(&inst.id, "waiting");
 
+        // The poller runs the owned plan, not core's hook and screen reconciliation.
         inst.update_status_with_metadata_inner(None, Some(&name));
-        assert_eq!(inst.status, Status::Waiting, "the hook write decides");
+        assert_eq!(
+            (inst.status, inst.detection.rule),
+            (Status::Waiting, Some("owned_hook"))
+        );
 
-        // A one-shot reader reads through the same plan: the hook, else the declared rules.
+        // One-shot readers use the same plan: the hook, else the declared rules.
         let plan =
             tmux::DetectionPlan::for_instance(&inst, &inst.source_profile, "claude", "claude")
                 .unwrap();
-        let hook = tmux::detect::HookObservation {
-            status: Status::Waiting,
-            age: None,
+        let hook = |status, age| {
+            Some(HookObservation {
+                status,
+                age: Some(age),
+            })
         };
-        let read = |hook| {
-            plan.detect("working", &tmux::Observation::new("", hook, true))
+        let read = |screen, hook| {
+            plan.detect(screen, &tmux::Observation::new("", hook, true))
                 .status
         };
-        assert_eq!(read(Some(hook)), Some(Status::Waiting));
-        assert_eq!(read(None), Some(Status::Running));
+        let stale = LEGACY_RUNNING_HOOK_MAX_AGE + Duration::from_secs(1);
+        let busy = "plugin-says-busy";
+        assert_eq!(
+            read(busy, hook(Status::Waiting, stale)),
+            Some(Status::Waiting)
+        );
+        assert_eq!(
+            read("quiet", hook(Status::Running, Duration::ZERO)),
+            Some(Status::Running)
+        );
+        assert_eq!(
+            read("quiet", hook(Status::Running, stale)),
+            Some(Status::Idle)
+        );
+        assert_eq!(read(busy, None), Some(Status::Running));
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 

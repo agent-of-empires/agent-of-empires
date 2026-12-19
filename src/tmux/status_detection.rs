@@ -7,6 +7,11 @@ use super::detect::{
 };
 use super::utils::strip_ansi;
 
+/// How long a `running` hook write keeps its authority over a pane read by hand-written or
+/// declared rules.
+pub(crate) const LEGACY_RUNNING_HOOK_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(900);
+
 /// Configured rules for `(profile, tool)` outrank the built-in detector. `tool` alone cannot
 /// prove a plugin launched the pane, so a declaration never outranks core here; see
 /// [`detect_status_from_content_for`].
@@ -157,6 +162,7 @@ impl<'a> DetectionPlan<'a> {
         self.detector
             .into_iter()
             .flat_map(|detector| detector.hook_age_bounds())
+            .chain(self.owned.then_some(LEGACY_RUNNING_HOOK_MAX_AGE))
     }
 
     pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
@@ -189,14 +195,22 @@ impl<'a> DetectionPlan<'a> {
                 if !self.owned {
                     return detection;
                 }
-                // A declaration carries no hook rule, so the hook decides here as it does
-                // for the poller, and the pane rules are the fallback.
-                Detection {
-                    status: observation
-                        .hook()
-                        .map_or(detection.status, |hook| Some(hook.status)),
-                    mode: self.mode_detector.mode_label(clean),
-                    ..detection
+                // A declaration carries no hook rule, so the hook decides here, unless it is
+                // a `running` write older than the bound, and the pane rules are the fallback.
+                let hook = observation.hook().filter(|hook| {
+                    hook.status != Status::Running
+                        || hook.age.is_none_or(|age| age < LEGACY_RUNNING_HOOK_MAX_AGE)
+                });
+                let mode = self.mode_detector.mode_label(clean);
+                match hook {
+                    Some(hook) => Detection {
+                        status: Some(hook.status),
+                        visible: false,
+                        rule: "owned_hook",
+                        diagnostic: None,
+                        mode,
+                    },
+                    None => Detection { mode, ..detection },
                 }
             },
         )
