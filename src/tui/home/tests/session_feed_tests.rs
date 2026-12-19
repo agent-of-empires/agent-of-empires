@@ -621,6 +621,7 @@ fn disconnected_runtime_hides_session_content_until_a_fresh_snapshot() {
 #[test]
 #[serial]
 fn active_profile_disappearance_requires_reselection() {
+    use crate::tui::dialogs::test_render::{draw, find};
     for rename in [true, false] {
         let (_temp, _guard) = test_home();
         seed_profile("keep", &[]);
@@ -630,7 +631,10 @@ fn active_profile_disappearance_requires_reselection() {
         let new_session = key(KeyCode::Char('n'));
         view.handle_key(new_session, None);
         assert!(view.new_dialog.is_some());
-        view.handle_key(key(KeyCode::Esc), None);
+        view.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            None,
+        );
 
         let path = crate::session::get_profile_dir_path("work").unwrap();
         if rename {
@@ -648,6 +652,17 @@ fn active_profile_disappearance_requires_reselection() {
             .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot)));
         view.apply_session_feed();
         assert!(view.session_feed.receipt_applied(&cursor));
+
+        view.handle_key(key(KeyCode::Enter), None);
+        let screen = draw(120, 42, |frame, theme| {
+            view.render(frame, frame.area(), theme, None)
+        });
+        find(&screen, "Profile Unavailable");
+        let (col, row) = find(&screen, "[OK]");
+        assert!(view.handle_dialog_click(col, row));
+        assert!(view.info_dialog.is_none());
+        assert!(view.new_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
 
         view.handle_key(new_session, None);
         assert!(view.new_dialog.is_none());

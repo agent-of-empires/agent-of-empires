@@ -1935,6 +1935,9 @@ impl HomeView {
             }
             return true;
         }
+        if self.new_dialog.is_some() && self.handle_info_dialog_click(col, row) {
+            return true;
+        }
         if let Some(dialog) = &mut self.new_dialog {
             if let Some(result) = dialog.handle_click(col, row) {
                 self.pending_dialog_click_action = self.apply_new_dialog_result(result);
@@ -2009,10 +2012,7 @@ impl HomeView {
             let _ = view.handle_click(col, row);
             return true;
         }
-        if let Some(dialog) = &self.info_dialog {
-            if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
-                self.dismiss_info_dialog();
-            }
+        if self.handle_info_dialog_click(col, row) {
             return true;
         }
         if let Some(view) = &mut self.connections_view {
@@ -2296,6 +2296,16 @@ impl HomeView {
                 Some(Action::Quit)
             }
         }
+    }
+
+    fn handle_info_dialog_click(&mut self, col: u16, row: u16) -> bool {
+        let Some(dialog) = &self.info_dialog else {
+            return false;
+        };
+        if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
+            self.dismiss_info_dialog();
+        }
+        true
     }
 
     /// Act on a new-session dialog result, from a key or a click.
