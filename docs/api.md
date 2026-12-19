@@ -1068,6 +1068,8 @@ its one-time Bypass Permissions screen stop the wait within about a second;
 nothing is typed and neither screen is ever accepted for the user. The row
 then also carries `initial_prompt_error_code`: `agent_folder_not_trusted`
 (turn on `session.pre_trust_agent_folders`, or trust the folder once),
+`agent_folder_trust_refused` (the same dialog with pre-trust in effect: AoE could not
+write the trust record, and the Daemon log says why; trust the folder in the session),
 `agent_bypass_not_accepted` (open the session once and accept it), or
 `agent_waiting` (a markerless agent is waiting on a dialog: answer it in the
 session). Text a
