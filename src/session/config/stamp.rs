@@ -165,6 +165,10 @@ mod tests {
             })
             .unwrap()
         };
+        get(0);
+        get(1);
+        get(0);
+        assert_eq!(loads.get(), 2, "each key keeps its own entry");
         for key in 0..=MAX_ENTRIES {
             get(key);
         }
