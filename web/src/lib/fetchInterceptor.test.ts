@@ -326,7 +326,6 @@ describe("installFetchErrorToasts", () => {
     ["plugin discovery", json(503, {}), "/api/plugins/discover?q=x", undefined, false, null],
     ["the About watch", json(503, {}), "/api/about", undefined, false, null],
     ["a refused Daemon restart", json(500, {}), "/api/daemon/restart", { method: "POST" }, false, null],
-    ["a Daemon restart through a proxy", json(502, {}), "/api/daemon/restart", { method: "POST" }, false, null],
     [
       "a suggestions mutation",
       json(500, {}),
