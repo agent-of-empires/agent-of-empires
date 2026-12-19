@@ -449,6 +449,8 @@ fn fix_plan<'a>(
 ) -> Result<FixPlan, Vec<String>> {
     use crate::acp::adapters;
     let everything = all || requested.is_empty();
+    let resolve =
+        |n: &str| resolve(n).or_else(|| rows.iter().copied().find(|r| r.spec.command == n));
     let unknown: Vec<String> = requested
         .iter()
         .filter(|n| !adapters::is_bundled(n) && resolve(n).is_none())
@@ -1606,6 +1608,7 @@ mod tests {
             ("named, no adapter, missing", &bare, vec!["bare"], 0, 0, 1),
             ("all rows, no adapter, missing", &bare, vec![], 0, 1, 0),
             ("unavailable", &unavailable, vec!["claude-code"], 1, 1, 0),
+            ("row command name", &bare, vec!["acme-acp"], 0, 0, 1),
         ];
         for (label, row, names, problems, installs, hints) in cases {
             let resolve = |n: &str| reg.resolved(n).or(Some(row).filter(|r| r.answers_to(n)));
