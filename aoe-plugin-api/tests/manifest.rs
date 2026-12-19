@@ -1991,15 +1991,15 @@ fn acp_declaration_rejects_bad_fields() {
 }
 
 #[test]
-fn acp_initial_mode_requires_api_57() {
+fn acp_initial_mode_requires_api_59() {
     let body = acp_body(&ACP.replace(
         "[[agent_integrations.acp.profile.modes]]",
         "[agent_integrations.acp.profile]\ninitial_mode = \"plan\"\n[[agent_integrations.acp.profile.modes]]",
     ));
-    let acp = parse(57, &body).agent_integrations[0].acp.clone().unwrap();
+    let acp = parse(59, &body).agent_integrations[0].acp.clone().unwrap();
     assert_eq!(acp.profile.initial_mode.as_deref(), Some("plan"));
-    let errors = invalid(56, &body);
-    let want = "acp.profile.initial_mode requires api_version >= 57";
+    let errors = invalid(58, &body);
+    let want = "acp.profile.initial_mode requires api_version >= 59";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
 }
 

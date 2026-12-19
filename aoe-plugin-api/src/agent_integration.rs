@@ -171,7 +171,7 @@ pub struct AcpProfile {
     #[serde(default)]
     pub modes: Vec<AcpMode>,
     /// The declared mode a plugin session is created in when its request sets no `mode_id`.
-    /// Requires API 57.
+    /// Requires API 59.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_mode: Option<String>,
 }
