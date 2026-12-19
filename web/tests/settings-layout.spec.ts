@@ -114,6 +114,20 @@ test("with a mouse a focused copy button shows whole where its line leaves under
     [b.x + b.width / 2, b.y + b.height / 2],
   );
   expect(hit).toBe("Copy config key");
+  // Its 4px focus ring (index.css) shows whole, within the gap before the control column.
+  const ring = await button.evaluate((btn) => {
+    const r = btn.getBoundingClientRect();
+    const column = btn.closest(".col-start-1")!.getBoundingClientRect();
+    let clippedBy = null;
+    for (let e = btn.parentElement; e && !clippedBy; e = e.parentElement) {
+      const q = e.getBoundingClientRect();
+      if (getComputedStyle(e).overflowX !== "visible" && (r.left - 4 < q.left || r.right + 4 > q.right))
+        clippedBy = e.className;
+    }
+    return { clippedBy, pastGap: r.right + 4 - (column.right + 16) };
+  });
+  expect(ring.clippedBy).toBeNull();
+  expect(ring.pastGap).toBeLessThanOrEqual(0);
   // Left of the button, where the box reaches back over the line's end, a click still goes to what is under it.
   const underEdge = await button.evaluate((btn) => {
     const r = btn.parentElement!.getBoundingClientRect();

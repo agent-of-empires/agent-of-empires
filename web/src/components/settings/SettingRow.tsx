@@ -23,7 +23,7 @@ const CONTROL_CLASS: Record<ControlPlacement, string> = {
 const KEY_SLOT =
   "order-2 basis-full sm:pointer-fine:order-none sm:pointer-fine:ml-1 sm:pointer-fine:relative sm:pointer-fine:basis-0 sm:pointer-fine:flex-1 sm:pointer-fine:self-stretch sm:pointer-fine:min-w-0";
 const KEY_OVER =
-  "sm:pointer-fine:absolute sm:pointer-fine:inset-y-0 sm:pointer-fine:right-0 sm:pointer-fine:w-full sm:pointer-fine:min-w-[1.875rem] sm:pointer-fine:pointer-events-none sm:pointer-fine:overflow-x-clip sm:pointer-fine:opacity-0 sm:pointer-fine:group-hover:opacity-100 sm:pointer-fine:group-focus-within:opacity-100";
+  "sm:pointer-fine:absolute sm:pointer-fine:inset-y-0 sm:pointer-fine:right-0 sm:pointer-fine:w-full sm:pointer-fine:min-w-[1.875rem] sm:pointer-fine:pointer-events-none sm:pointer-fine:opacity-0 sm:pointer-fine:group-hover:opacity-100 sm:pointer-fine:group-focus-within:opacity-100";
 
 /** A schema setting: label, tags and lock, its plain line, its copyable key, and the control. */
 export function SettingRow({
