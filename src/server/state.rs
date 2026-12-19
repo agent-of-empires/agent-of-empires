@@ -315,6 +315,9 @@ pub struct AppState {
     pub lifecycle: Arc<super::lifecycle_feed::LifecycleFeed>,
     /// Web Push state; absent when web notifications are disabled.
     pub push: Option<Arc<PushState>>,
+    /// Orders login sign-out against subscription registration, so a refresh authenticated
+    /// before logout cannot store a row after logout removes that login's subscriptions.
+    pub(crate) push_login_gate: tokio::sync::Mutex<()>,
     /// Cached value of `web.notifications_enabled` at startup. Changes
     /// to the config flag require a server restart to take effect; this
     /// is a documented limitation of the toggle for v1.

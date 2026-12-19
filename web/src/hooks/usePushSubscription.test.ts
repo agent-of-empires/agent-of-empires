@@ -426,6 +426,71 @@ describe("usePushSubscription health", () => {
     );
   });
 
+  it("re-registers a subscription stored before rows recorded their login session", async () => {
+    installFetch({
+      status: {
+        ok: true,
+        body: {
+          enabled: true,
+          public_key: SERVER_KEY,
+          login_required: true,
+          subscription: serverSub({ session_bound: false }),
+        },
+      },
+    });
+    const { result } = await mountAndSettle();
+    // Only a bound row gets notification buttons on a passphrase daemon.
+    expect(result.current.health).toBe("healthy");
+    expect(called("/api/push/subscribe")).toBe(true);
+  });
+
+  it.each<[string, () => void, string]>([
+    [
+      "keeps key-mismatch after an unbound rebind",
+      () => {
+        currentSub = makeSubscription(undefined, keyBytes("XYZ"));
+      },
+      "key-mismatch",
+    ],
+    [
+      "keeps delivery-failed after an unbound rebind",
+      () => {
+        installFetch({
+          status: {
+            ok: true,
+            body: {
+              enabled: true,
+              public_key: SERVER_KEY,
+              login_required: true,
+              subscription: serverSub({
+                session_bound: false,
+                last_failure: "rejected",
+                last_failure_at: "2026-09-01T10:00:00Z",
+              }),
+            },
+          },
+        });
+      },
+      "delivery-failed",
+    ],
+  ])("%s", async (_label, arrange, health) => {
+    installFetch({
+      status: {
+        ok: true,
+        body: {
+          enabled: true,
+          public_key: SERVER_KEY,
+          login_required: true,
+          subscription: serverSub({ session_bound: false }),
+        },
+      },
+    });
+    arrange();
+    const { result } = await mountAndSettle();
+    expect(result.current.health).toBe(health);
+    expect(called("/api/push/subscribe")).toBe(true);
+  });
+
   it("records intent on enable, clears it on disable, and treats an existing subscription as wanted", async () => {
     const { result } = await mountAndSettle();
     expect(localStorage.getItem("aoe.push.wanted")).toBe("1");

@@ -20,6 +20,8 @@ export type PushHealth =
 /** What `/api/push/status?endpoint=` reports about one subscription. */
 export interface ServerSubscriptionStatus {
   registered: boolean;
+  /** Whether the server bound this row to the login that registered it; older rows are not. */
+  session_bound?: boolean;
   owned: boolean;
   last_success_at: string | null;
   last_failure_at: string | null;

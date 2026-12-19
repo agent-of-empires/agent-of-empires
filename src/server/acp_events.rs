@@ -460,8 +460,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
         if let crate::acp::state::Event::ApprovalRequested { approval } = frame.event.as_ref() {
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
-            let approval_title = approval.tool_call.name.clone();
-            let destructive = approval.destructive;
+            let approval = approval.clone();
             let nonce = approval.nonce.clone();
             let seq = frame.seq;
             let wait = Duration::from_secs(state.web_config.notify_wait_for_response_secs);
@@ -479,15 +478,8 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                     if !deliver {
                         return;
                     }
-                    acp_ws::trigger_approval_push(
-                        &state_for_push,
-                        &session_id,
-                        &approval_title,
-                        destructive,
-                        &nonce.0,
-                        seq,
-                    )
-                    .await;
+                    acp_ws::trigger_approval_push(&state_for_push, &session_id, &approval, seq)
+                        .await;
                 });
         }
 
@@ -513,7 +505,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
         {
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
-            let question = elicitation.message.clone();
+            let elicitation = elicitation.clone();
             let nonce = elicitation.nonce.clone();
             let seq = frame.seq;
             let wait = Duration::from_secs(state.web_config.notify_wait_for_response_secs);
@@ -531,14 +523,8 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                     if !deliver {
                         return;
                     }
-                    acp_ws::trigger_question_push(
-                        &state_for_push,
-                        &session_id,
-                        &question,
-                        &nonce.0,
-                        seq,
-                    )
-                    .await;
+                    acp_ws::trigger_question_push(&state_for_push, &session_id, &elicitation, seq)
+                        .await;
                 });
         }
 
