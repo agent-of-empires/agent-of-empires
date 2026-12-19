@@ -79,7 +79,7 @@ pub struct AcpRunnerArgs {
     pub cwd: PathBuf,
     #[arg(long)]
     pub model: Option<String>,
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long)]
     pub additional_dirs: Vec<PathBuf>,
     /// Comma-separated keys of provider_env passed through at spawn.
     /// Recorded in the registry so `aoe acp ps` can show what

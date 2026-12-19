@@ -950,6 +950,44 @@ impl Instance {
         super::execution::AgentLaunchContext::resolved(generation)
     }
 
+    fn apply_external_worktree_env(&self, command: &mut String, sandboxed: bool) {
+        let Some(workspace) = &self.workspace_info else {
+            return;
+        };
+        let mut external = workspace.external_checkouts().peekable();
+        if external.peek().is_none() {
+            return;
+        }
+        let paths: Vec<_> = if sandboxed {
+            let Ok((volumes, _)) =
+                crate::session::config::container_config::compute_workspace_volume_paths(
+                    std::path::Path::new(&self.project_path),
+                    workspace,
+                )
+            else {
+                return;
+            };
+            external
+                .filter_map(|path| {
+                    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                    volumes
+                        .iter()
+                        .find(|volume| std::path::Path::new(&volume.host_path) == canonical)
+                        .map(|volume| volume.container_path.clone())
+                })
+                .collect()
+        } else {
+            external
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect()
+        };
+        *command = format_env_var_prefix(
+            "AOE_EXTERNAL_WORKTREES",
+            &serde_json::json!(paths).to_string(),
+            command,
+        );
+    }
+
     pub fn has_custom_command(&self) -> bool {
         if !self.extra_args.is_empty() {
             return true;
@@ -1731,6 +1769,7 @@ impl Instance {
                 tool_cmd = format_env_var_prefix(key, value, &tool_cmd);
             }
             apply_agent_launch_env(&mut tool_cmd, agent);
+            self.apply_external_worktree_env(&mut tool_cmd, true);
 
             let env_part = format!("{} ", env_info.docker_args);
             let exec_command = |cmd: &str, interactive: bool| {
@@ -2052,6 +2091,7 @@ impl Instance {
                     apply_first_launch_agent_name(&mut cmd, agent, self, execution, is_existing);
                     apply_no_daemon_flag(&mut cmd, agent, self, execution, unpinned);
                     apply_agent_launch_env(&mut cmd, agent);
+                    self.apply_external_worktree_env(&mut cmd, false);
                     let raw_command = format!(
                         "{}{}",
                         env_prefix,
@@ -2157,6 +2197,7 @@ impl Instance {
             apply_first_launch_agent_name(&mut cmd, agent, self, execution, is_existing);
             apply_no_daemon_flag(&mut cmd, agent, self, execution, unpinned);
             apply_agent_launch_env(&mut cmd, agent);
+            self.apply_external_worktree_env(&mut cmd, false);
             let raw_command = format!(
                 "{}{}",
                 env_prefix,

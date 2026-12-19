@@ -39,12 +39,41 @@ pub async fn acp_files(
     let Some(inst) = find_instance(&state, &id).await else {
         return session_not_found();
     };
-    let root = PathBuf::from(&inst.project_path);
-    match tokio::task::spawn_blocking(move || list_files(&root, MAX_LISTED_FILES)).await {
+    match tokio::task::spawn_blocking(move || list_session_files(&inst, MAX_LISTED_FILES)).await {
         Ok(Ok((files, truncated))) => Json(FilesResponse { files, truncated }).into_response(),
         Ok(Err(e)) => blocking_failed("file listing failed", e),
         Err(e) => blocking_failed("blocking task failed", e),
     }
+}
+
+fn list_session_files(
+    inst: &crate::session::Instance,
+    cap: usize,
+) -> std::io::Result<(Vec<String>, bool)> {
+    let mut files = Vec::new();
+    let mut truncated = false;
+    if let Some(workspace) = &inst.workspace_info {
+        for root in workspace.external_checkouts() {
+            if files.len() == cap {
+                truncated = true;
+                break;
+            }
+            let (external, root_truncated) = list_files(root, cap - files.len())?;
+            files.extend(
+                external
+                    .into_iter()
+                    .map(|file| root.join(file).to_string_lossy().into_owned()),
+            );
+            truncated |= root_truncated;
+        }
+    }
+    if files.len() == cap {
+        return Ok((files, true));
+    }
+    let (workspace, workspace_truncated) =
+        list_files(std::path::Path::new(&inst.project_path), cap - files.len())?;
+    files.extend(workspace);
+    Ok((files, truncated || workspace_truncated))
 }
 
 /// Relative file paths under `root`, skipping dotfiles and build/VCS dirs.
@@ -773,6 +802,46 @@ mod tests {
                 assert_eq!(lines.first().map(String::as_str), Some(first));
             }
         }
+    }
+
+    #[test]
+    fn file_index_exposes_external_checkout_without_listing_its_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let primary = temp.path().join("original");
+        for (root, file) in [(&workspace, "added.txt"), (&primary, "primary.txt")] {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(root.join(file), "content").unwrap();
+        }
+        std::fs::write(temp.path().join("unrelated.txt"), "keep").unwrap();
+        let mut instance = crate::session::Instance::new("Portable", workspace.to_str().unwrap());
+        instance.workspace_info = Some(crate::session::WorkspaceInfo {
+            branch: "feature".into(),
+            workspace_dir: workspace.to_string_lossy().into_owned(),
+            repos: vec![crate::session::WorkspaceRepo {
+                name: "primary".into(),
+                source_path: String::new(),
+                branch: "feature".into(),
+                worktree_path: primary.to_string_lossy().into_owned(),
+                main_repo_path: String::new(),
+                managed_by_aoe: true,
+                branch_preexisting: false,
+                base_branch: None,
+                base_branch_override: None,
+                diff_base_generation: 0,
+            }],
+            created_at: crate::time::Timestamp::now(),
+            cleanup_on_delete: true,
+        });
+        let (files, truncated) = list_session_files(&instance, 5).unwrap();
+        assert!(!truncated);
+        assert_eq!(
+            files,
+            [
+                primary.join("primary.txt").to_string_lossy(),
+                "added.txt".into()
+            ]
+        );
     }
 
     #[test]

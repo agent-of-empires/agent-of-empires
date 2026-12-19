@@ -733,6 +733,14 @@ impl<S: BroadcastSink> Supervisor<S> {
                 )
             };
 
+        let mut additional_dirs = req.additional_dirs.clone();
+        if let Some(workspace) = &req.workspace_info {
+            for path in workspace.external_checkouts() {
+                if !additional_dirs.iter().any(|directory| directory == path) {
+                    additional_dirs.push(path.to_path_buf());
+                }
+            }
+        }
         Ok((
             SpawnConfig {
                 launch_lease: None,
@@ -741,7 +749,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 spec,
                 cwd: req.cwd.clone(),
                 config_path: req.config_path.clone(),
-                additional_dirs: req.additional_dirs.clone(),
+                additional_dirs,
                 provider_env,
                 host_environment,
                 base_host_environment,

@@ -242,7 +242,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 let attach = state.acp_supervisor.attach_inner(
                     id.clone(),
                     PathBuf::from(&target.project_path),
-                    vec![],
+                    record.additional_dirs.clone(),
                     in_flight_turn,
                     sandbox,
                     reservation,

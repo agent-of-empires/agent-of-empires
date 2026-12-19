@@ -770,9 +770,8 @@ impl SessionFileScope {
             .iter()
             .find(|i| i.id == id)
             .ok_or_else(crate::server::api::session_not_found)?;
-        // The session root comes first because relative paths resolve against
-        // it: the Files pane lists them from there, and in a workspace it holds
-        // every repo.
+        // Relative paths resolve against the session root. Repositories outside
+        // it are admitted by absolute path.
         let roots = std::iter::once(inst.project_path.as_str())
             .chain(inst.all_repos().iter().map(|r| r.worktree_path.as_str()))
             .map(std::path::PathBuf::from)

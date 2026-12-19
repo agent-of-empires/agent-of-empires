@@ -541,18 +541,28 @@ impl Instance {
 
     pub(crate) fn hook_container_workdir(&self, from_repo: bool) -> String {
         let workdir = self.container_workdir();
-        let relative = self
-            .workspace_info
-            .as_ref()
-            .filter(|_| from_repo)
-            .and_then(|w| self.repo_config_path().strip_prefix(&w.workspace_dir).ok());
-        match relative {
-            Some(relative) => Path::new(&workdir)
+        let Some(workspace) = self.workspace_info.as_ref().filter(|_| from_repo) else {
+            return workdir;
+        };
+        let repo = self.repo_config_path();
+        if let Ok(relative) = repo.strip_prefix(&workspace.workspace_dir) {
+            return Path::new(&workdir)
                 .join(relative)
                 .to_string_lossy()
-                .into_owned(),
-            None => workdir,
+                .into_owned();
         }
+        let canonical = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        crate::session::config::container_config::compute_workspace_volume_paths(
+            Path::new(&self.project_path),
+            workspace,
+        )
+        .ok()
+        .and_then(|(volumes, _)| {
+            volumes
+                .into_iter()
+                .find(|volume| Path::new(&volume.host_path) == canonical)
+        })
+        .map_or(workdir, |volume| volume.container_path)
     }
 
     /// Trusted repository hooks can replace the selected global/profile hooks; the flag

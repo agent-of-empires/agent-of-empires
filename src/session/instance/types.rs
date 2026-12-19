@@ -94,6 +94,17 @@ pub struct WorkspaceInfo {
     pub cleanup_on_delete: bool,
 }
 
+impl WorkspaceInfo {
+    pub(crate) fn external_checkouts(&self) -> impl Iterator<Item = &std::path::Path> {
+        let root = std::path::Path::new(&self.workspace_dir);
+        self.repos.iter().filter_map(move |repo| {
+            let path = std::path::Path::new(&repo.worktree_path);
+            (path.is_absolute() && !path.starts_with(root) && !root.starts_with(path))
+                .then_some(path)
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SandboxStoreTransitionPath {
     pub(crate) source: PathBuf,

@@ -5412,6 +5412,16 @@ mod tests {
             .iter()
             .any(|volume| volume.host_path == "/home/u/original/repo"
                 && volume.container_path == "/workspace/home/u/original/repo"));
+        let mut session = crate::session::Instance::new("Portable", "/home/u/ws");
+        session.workspace_info = Some(workspace);
+        assert_eq!(
+            session.hook_container_workdir(true),
+            "/workspace/home/u/original/repo"
+        );
+        assert_eq!(
+            session.hook_container_workdir(false),
+            "/workspace/home/u/ws"
+        );
     }
 
     #[test]
