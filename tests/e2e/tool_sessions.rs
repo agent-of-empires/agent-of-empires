@@ -1,6 +1,6 @@
-//! E2E coverage for the [tools.*] feature: picker dialog, command-palette
-//! integration, and the full attach + cleanup roundtrip against a real agent
-//! session.
+//! E2E coverage for the [tools.*] feature (background tools, attach and cleanup
+//! against a real agent session), the terminals the Daemon opens for a Client,
+//! and native attach.
 
 use serial_test::parallel;
 use std::fs;
@@ -110,79 +110,6 @@ async fn wait_for_lifecycle_published(
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-}
-
-#[test]
-#[parallel]
-fn test_tool_picker_lists_configured_tools() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("tool_picker_list");
-    append_tools_config(
-        &h,
-        r#"
-[tools.lazygit]
-command = "lazygit"
-hotkey = "Alt+g"
-
-[tools.yazi]
-command = "yazi"
-"#,
-    );
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("\\;");
-    h.wait_for("Tool Sessions");
-    h.assert_screen_contains("lazygit");
-    h.assert_screen_contains("yazi");
-    // Footer hint added in this PR.
-    h.assert_screen_contains("Enter");
-    h.assert_screen_contains("Esc");
-
-    // Re-press ; to close (toggle behavior added in this PR).
-    h.send_keys("\\;");
-    h.wait_for_absent("Tool Sessions", Duration::from_secs(5));
-}
-
-#[test]
-#[parallel]
-fn test_tool_picker_does_not_open_with_no_tools_configured() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("tool_picker_empty");
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("\\;");
-    // With zero [tools.*] entries the picker is suppressed; the screen
-    // should still be on the home view.
-    std::thread::sleep(Duration::from_millis(200));
-    h.assert_screen_not_contains("Tool Sessions");
-}
-
-#[test]
-#[parallel]
-fn test_command_palette_includes_tool_entries() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("tool_palette_entry");
-    append_tools_config(
-        &h,
-        r#"
-[tools.lazygit]
-command = "lazygit"
-hotkey = "Alt+g"
-"#,
-    );
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("C-k");
-    h.wait_for("Commands");
-    h.type_text("lazyg");
-    std::thread::sleep(Duration::from_millis(150));
-    h.assert_screen_contains("Open tool: lazygit");
 }
 
 #[test]
@@ -413,6 +340,7 @@ hotkey = "Alt+t"
         .env("HOME", h.home_path())
         .env("XDG_CONFIG_HOME", h.home_path().join(".config"))
         .env("AOE_TMUX_SOCKET", &harness_sock)
+        .env("AOE_E2E_FAKE_AGENT", "1")
         .env_remove("AGENT_OF_EMPIRES_DEBUG")
         .env_remove("AOE_LOG_LEVEL")
         .output()

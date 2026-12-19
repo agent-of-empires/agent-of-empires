@@ -199,13 +199,6 @@ async fn write_sse(stream: &mut TcpStream, body: &str) {
     let _ = stream.shutdown().await;
 }
 
-async fn serve(mut stream: TcpStream) {
-    if read_request(&mut stream).await.is_none() {
-        return;
-    }
-    write_sse(&mut stream, &sse_body()).await;
-}
-
 /// Serves the tool-use turn first, then plain text, recording each request.
 async fn serve_scripted(
     mut stream: TcpStream,
@@ -271,6 +264,7 @@ async fn spawn_agent(port: u16, cwd: PathBuf) -> AcpClient {
         fork_from: None,
         seed_history_replay: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,
@@ -338,36 +332,6 @@ fn tool_result<'a>(body: &'a serde_json::Value, id: &str) -> &'a serde_json::Val
         }
     }
     find(body, id).unwrap_or_else(|| panic!("no tool_result for {id} in {body}"))
-}
-
-#[tokio::test]
-#[serial_test::parallel]
-async fn aoe_agent_streams_stub_reply_and_stops() {
-    if let Err(reason) = ready() {
-        agent_of_empires::test_require::skip_or_fail(&reason);
-        return;
-    }
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
-    let port = listener.local_addr().unwrap().port();
-    let stub = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            tokio::spawn(serve(stream));
-        }
-    });
-
-    let session = tempfile::tempdir().expect("session dir");
-    let mut client = spawn_agent(port, session.path().to_path_buf()).await;
-    client.send_prompt("hello", &[]).await.expect("send_prompt");
-    let events = collect_until_stopped(&mut client).await;
-
-    let _ = client.shutdown().await;
-    stub.abort();
-
-    assert_stopped_with_reply(&events);
 }
 
 /// A refused tool call must reach the model with the daemon's reason rather

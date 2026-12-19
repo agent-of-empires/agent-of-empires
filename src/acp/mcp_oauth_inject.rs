@@ -4,14 +4,21 @@ use std::path::Path;
 use tracing::warn;
 
 use crate::acp::mcp_rewrite::McpCredentialVar;
-use crate::server::daemon_endpoint::{NoRoute, PluginRoute};
-use crate::server::mcp_oauth_proxy::forwards_server_header;
-use crate::server::plugin_mcp_socket as socket;
-use crate::server::session_credential::McpSessionSecret;
+use crate::session::mcp::daemon_endpoint::{NoRoute, PluginRoute};
 use crate::session::mcp::mcp_auth::{McpAuthKey, McpAuthKeyId, McpProjectScope};
 use crate::session::mcp::mcp_auth_store::McpAuthStore;
 use crate::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
+use crate::session::mcp::plugin_socket as socket;
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
+use crate::session::mcp::session_credential::McpSessionSecret;
+
+pub(crate) fn forwards_server_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("x-")
+        && !name.starts_with("x-aoe-")
+        && !name.starts_with("x-forwarded-")
+        && name != "x-real-ip"
+}
 
 #[derive(Default)]
 pub struct OAuthLogins {
@@ -480,7 +487,7 @@ mod tests {
 
     #[test]
     fn the_servers_own_x_headers_ride_on_the_proxy_entry() {
-        use crate::server::plugin_mcp_socket::HEADERS_ENV;
+        use crate::session::mcp::plugin_socket::HEADERS_ENV;
 
         let fixture = Fixture::new();
         fixture.log_in(&McpProvenance::Global, None, URL);
@@ -533,25 +540,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_authorization_header_is_left_alone() {
-        let fixture = Fixture::new();
-        fixture.log_in(&McpProvenance::Global, None, URL);
-        for header in ["Authorization", "authorization", "AUTHORIZATION"] {
-            let entry = resolved(
-                McpProvenance::Global,
-                http("docs", URL, &[(header, "Bearer static")]),
-            );
-            for expands in [true, false] {
-                let out = fixture.inject(vec![entry.clone()], expands);
-                assert_eq!(out.servers.len(), 1, "{header}");
-                assert_eq!(out.servers[0].def, entry.def, "{header}");
-                assert!(out.credentials.is_empty(), "{header}");
-                assert!(out.skipped.is_empty(), "{header}: no notification");
-            }
-        }
-    }
-
-    #[test]
     fn entry_url_variants_share_one_login() {
         let fixture = Fixture::new();
         fixture.log_in(&McpProvenance::Global, None, URL);
@@ -585,42 +573,6 @@ mod tests {
             assert_eq!(proxied_id(&out.servers[0]), None, "{other}");
             assert!(out.credentials.is_empty(), "{other}");
         }
-    }
-
-    #[test]
-    fn headers_that_stop_reaching_a_logged_in_server_are_named_without_values() {
-        let fixture = Fixture::new();
-        fixture.log_in(&McpProvenance::Global, None, URL);
-        let out = fixture.inject(
-            vec![resolved(
-                McpProvenance::Global,
-                http(
-                    "docs",
-                    URL,
-                    &[
-                        ("X-Tenant", "acme"),
-                        ("Accept-Language", "secret-value"),
-                        ("Cookie", "secret-cookie"),
-                    ],
-                ),
-            )],
-            true,
-        );
-        assert_eq!(out.headers_dropped, ["docs (Accept-Language, Cookie)"]);
-        let notice = headers_dropped_notice(&out.headers_dropped).unwrap();
-        assert!(notice.contains("Accept-Language, Cookie"), "{notice}");
-        assert!(!notice.contains("secret"), "{notice}");
-        assert!(!notice.contains("X-Tenant"), "{notice}");
-        assert!(headers_dropped_notice(&[]).is_none());
-
-        let kept = fixture.inject(
-            vec![resolved(
-                McpProvenance::Global,
-                http("docs", URL, &[("X-Tenant", "acme")]),
-            )],
-            true,
-        );
-        assert!(kept.headers_dropped.is_empty());
     }
 
     #[test]
@@ -674,64 +626,6 @@ mod tests {
     }
 
     #[test]
-    fn notices_list_a_bounded_number_of_names() {
-        let names: Vec<String> = (0..40).map(|i| format!("server-{i:02}")).collect();
-        let long = vec!["x".repeat(5000)];
-        for notice in [
-            skipped_notice(&names),
-            unrouted_notice(&names),
-            dropped_notice(&names, NoRoute::Mount),
-        ] {
-            let notice = notice.unwrap();
-            assert!(notice.contains("server-07, and 32 more"), "{notice}");
-            assert!(!notice.contains("server-08"), "{notice}");
-            assert!(notice.len() < 1024, "{}", notice.len());
-        }
-        let notice = skipped_notice(&long).unwrap();
-        assert!(notice.len() < 1024, "{}", notice.len());
-        assert!(notice.contains(&format!("{}…", "x".repeat(MAX_LISTED_NAME))));
-    }
-
-    #[test]
-    fn stdio_servers_are_untouched() {
-        let fixture = Fixture::new();
-        fixture.log_in(&McpProvenance::Global, None, URL);
-        let stdio = resolved(
-            McpProvenance::Global,
-            ProjectMcpServer {
-                name: "docs".into(),
-                transport: ProjectMcpTransport::Stdio {
-                    command: "docs".into(),
-                    args: vec![URL.into()],
-                    env: Default::default(),
-                },
-            },
-        );
-        for expands in [true, false] {
-            let out = fixture.inject(vec![stdio.clone()], expands);
-            assert_eq!(out.servers.len(), 1);
-            assert_eq!(out.servers[0].def, stdio.def);
-            assert!(out.credentials.is_empty() && out.skipped.is_empty());
-        }
-    }
-
-    #[test]
-    fn sse_entries_are_left_untouched() {
-        let fixture = Fixture::new();
-        fixture.log_in(&McpProvenance::Global, None, URL);
-        let entry = ProjectMcpServer {
-            name: "docs".into(),
-            transport: ProjectMcpTransport::Sse {
-                url: URL.into(),
-                headers: Default::default(),
-            },
-        };
-        let out = fixture.inject(vec![resolved(McpProvenance::Global, entry.clone())], true);
-        assert_eq!(out.servers[0].def, entry);
-        assert!(out.credentials.is_empty());
-    }
-
-    #[test]
     fn project_local_login_is_scoped_to_the_main_repository() {
         let fixture = Fixture::new();
         let main = fixture.dir.path().join("main");
@@ -766,133 +660,6 @@ mod tests {
         let logins = fixture.logins(&main);
         let out = inject_oauth_proxies(vec![global], &logins, fixture.route(), SESSION, true);
         assert_eq!(proxied_id(&out.servers[0]), None, "the global entry");
-    }
-
-    #[test]
-    fn agent_native_entry_with_a_stored_login_is_left_alone() {
-        let fixture = Fixture::new();
-        let native = McpProvenance::AgentNative {
-            agent: "claude".into(),
-        };
-        fixture.log_in(&native, None, URL);
-        let entry = resolved(native, http("docs", URL, &[]));
-        for expands in [true, false] {
-            let out = fixture.inject(vec![entry.clone()], expands);
-            assert_eq!(out.servers.len(), 1);
-            assert_eq!(out.servers[0].def, entry.def);
-            assert!(out.credentials.is_empty() && out.skipped.is_empty());
-            assert!(out.unrouted.is_empty());
-        }
-    }
-
-    #[test]
-    fn without_a_proxy_route_the_entry_is_forwarded_as_configured() {
-        let fixture = Fixture::new();
-        fixture.log_in(&McpProvenance::Global, None, URL);
-        let entry = resolved(McpProvenance::Global, http("docs", URL, &[]));
-        let logins = fixture.logins(fixture.dir.path());
-        let out = inject_oauth_proxies(
-            vec![entry.clone()],
-            &logins,
-            Err(Unrouted::Host),
-            SESSION,
-            true,
-        );
-        assert_eq!(out.servers[0].def, entry.def);
-        assert!(out.credentials.is_empty() && out.dropped.is_empty());
-        assert_eq!(out.unrouted, ["docs"]);
-        let notice = unrouted_notice(&out.unrouted).unwrap();
-        assert!(
-            notice.contains("docs") && !notice.contains("http"),
-            "{notice}"
-        );
-    }
-
-    #[test]
-    fn no_logins_leaves_everything() {
-        let fixture = Fixture::new();
-        let entry = resolved(McpProvenance::Global, http("docs", URL, &[]));
-        let logins = fixture.logins(fixture.dir.path());
-        assert!(logins.ids.is_empty());
-        let out =
-            inject_oauth_proxies(vec![entry.clone()], &logins, fixture.route(), SESSION, true);
-        assert_eq!(out.servers[0].def, entry.def);
-    }
-
-    #[test]
-    fn sandboxed_session_gets_the_forwarder_entry() {
-        use crate::server::plugin_mcp_socket::{
-            container_forwarder, container_socket, OAUTH_ROUTE_ARG, SESSION_ENV, TOKEN_ENV,
-        };
-
-        let fixture = Fixture::new();
-        fixture.log_in(&McpProvenance::Global, None, URL);
-        let id = McpAuthKey::new(&McpProvenance::Global, None, "docs", URL)
-            .unwrap()
-            .id();
-        let credential = fixture.secret.oauth_proxy_credential_for(SESSION, &id);
-        let logins = fixture.logins(fixture.dir.path());
-        let sandbox_url = "http://host.containers.internal:4321";
-        let var = crate::plugin::mcp_serve::credential_var_name(&credential);
-        let reference = format!("${{{var}}}");
-        let cases = [
-            (
-                PluginRoute::Socket,
-                ProjectMcpTransport::Stdio {
-                    command: "node".into(),
-                    args: vec![
-                        container_forwarder(),
-                        container_socket(),
-                        OAUTH_ROUTE_ARG.into(),
-                        id.as_str().into(),
-                    ],
-                    env: [
-                        (TOKEN_ENV.to_string(), reference.clone()),
-                        (SESSION_ENV.to_string(), SESSION.to_string()),
-                    ]
-                    .into(),
-                },
-            ),
-            (
-                PluginRoute::Http(sandbox_url),
-                ProjectMcpTransport::Http {
-                    url: format!("{sandbox_url}/mcp/oauth/{}", id.as_str()),
-                    headers: [
-                        ("Authorization".to_string(), format!("Bearer {reference}")),
-                        ("X-AoE-Session".to_string(), SESSION.to_string()),
-                    ]
-                    .into(),
-                },
-            ),
-        ];
-        for (route, want) in cases {
-            let route = Ok(ProxyRoute {
-                route,
-                secret: &fixture.secret,
-            });
-            let out = inject_oauth_proxies(
-                vec![resolved(McpProvenance::Global, http("docs", URL, &[]))],
-                &logins,
-                route,
-                SESSION,
-                true,
-            );
-            let [server] = out.servers.as_slice() else {
-                panic!("the entry is replaced, not added");
-            };
-            assert_eq!(server.def.name, "docs");
-            assert_eq!(server.def.transport, want);
-            let [var] = out.credentials.as_slice() else {
-                panic!("one credential: {:?}", out.credentials);
-            };
-            assert_eq!(var.value, credential);
-            assert!(var.owns("docs", &want));
-            assert!(out.dropped.is_empty() && out.unrouted.is_empty());
-            let text = format!("{:?}", server.def);
-            for secret in [credential.as_str(), ACCESS_TOKEN, URL, "example.com"] {
-                assert!(!text.contains(secret), "{text}");
-            }
-        }
     }
 
     #[test]

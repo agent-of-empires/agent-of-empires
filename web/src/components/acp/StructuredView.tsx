@@ -12,7 +12,7 @@ import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
-import { isNewSessionStarting, notRunningCopy } from "./startupWait";
+import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
 import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
 import type { AgentProfile } from "../../lib/agentProfile";
 import { queuedReason } from "./queuedReason";
@@ -21,9 +21,10 @@ import type { FileRef, FileRefSession } from "../../lib/fileRef";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
-import type { AccessRequest, McpAccessChoice } from "../../lib/types";
+import type { AccessRequest, McpAccessChoice, PluginPrompt } from "../../lib/types";
 import type { SessionMutation } from "../../lib/api";
 import { AccessRequestCard } from "./AccessRequestCard";
+import { PluginPromptCard } from "./PluginPromptCard";
 import { ApprovalCard } from "./ApprovalCard";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
 import { UrlElicitationCard } from "./UrlElicitationCard";
@@ -38,7 +39,7 @@ import { ContainerGoneCard, type NewSessionLike } from "./ContainerGoneCard";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
-import { StartFailedLine, StoppedCard } from "./StateCard";
+import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
@@ -49,7 +50,8 @@ import { adapterFix } from "./adapterProtocol";
 import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
-import { AssistantMessage, UserMessage } from "./ThreadMessages";
+import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 import { NeedsYouBar } from "./NeedsYouBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
@@ -79,6 +81,10 @@ interface Props {
   accessPeerTitle?: string;
   /** The aoe tools reach of the session `accessRequest` links to or adopts. */
   accessPeerLevel?: McpAccessChoice;
+  /** `SessionResponse.plugin_prompts`: what plugin tools asked the session's user. */
+  pluginPrompts?: PluginPrompt[];
+  /** Title of a listed session, for sessions a plugin prompt names. */
+  sessionTitle?: (id: string) => string | undefined;
   /** Applies a session the Daemon returned for an answer given here. */
   onSessionMutation?: (mutation: SessionMutation) => void;
   /** The profile's Structured view settings; null where Settings can't be edited. */
@@ -273,6 +279,8 @@ function AcpChrome({
   // Held here, not in the Stopped card: Start unmounts that card, and a refusal can come after. A new Agent session
   // clears it, and so does a startup error arriving or clearing, as its card or banner reports that failure.
   const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
+  // Until the offline card says otherwise; it reports when its Reconnect leaves or enters the screen.
+  const [offlineCardInView, setOfflineCardInView] = useState(true);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
     incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
@@ -283,6 +291,8 @@ function AcpChrome({
         : null,
     readOnly: !!view.serverReadOnly,
     serverDown,
+    // The app's Daemon-down banner speaks for every Session while it shows.
+    offline: !serverDown && connectionRetriesExhausted(ctx),
     waitingFor: startingAgent,
     workerStarting,
     workerDown,
@@ -315,6 +325,8 @@ function AcpChrome({
     hasEverOpened: ctx.hasEverOpened,
     localInflight: state.inflightPromptIds.length > 0,
   });
+  const focusAfterLeaving = () =>
+    focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse);
 
   return (
     <StructuredViewRoot active={view.active}>
@@ -323,7 +335,7 @@ function AcpChrome({
         {view.selected !== false && (
           <AttentionChime
             sessionId={sessionId}
-            approvals={state.pendingApprovals.length + (view.accessRequest ? 1 : 0)}
+            approvals={state.pendingApprovals.length + (view.accessRequest ? 1 : 0) + (view.pluginPrompts?.length ?? 0)}
             elicitations={state.pendingElicitations.length}
           />
         )}
@@ -339,8 +351,9 @@ function AcpChrome({
             reconnecting={ctx.reconnecting}
             retryCount={ctx.retryCount}
             maxRetries={ctx.maxRetries}
-            manualReconnect={ctx.manualReconnect}
             newSessionStarting={startingAgent !== null}
+            reconnectHere={session.reconnectInStrip ? ctx.manualReconnect : null}
+            offlineCardInView={session.card === "offline" && offlineCardInView}
           />
         )}
 
@@ -413,11 +426,19 @@ function AcpChrome({
                 </div>
               )}
 
-              <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+              <DismissLabelledPromptContext.Provider value={ctx.dismissLabelledPrompt}>
+                <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+              </DismissLabelledPromptContext.Provider>
+              <SendResultStatus rows={state.optimisticRows} />
 
               <ThreadPrimitive.If running>
-                {/* A turn parked on an approval or question is waiting on the user, not stalled. */}
-                {state.pendingElicitations.length === 0 && state.pendingApprovals.length === 0 ? (
+                {/* A turn parked on an approval, question or prompt card is waiting on the user, not
+                    stalled; a stop in progress still shows, with its Force stop. */}
+                {state.cancelling ||
+                (state.pendingElicitations.length === 0 &&
+                  state.pendingApprovals.length === 0 &&
+                  !view.accessRequest &&
+                  !view.pluginPrompts?.length) ? (
                   <div className="mt-3 ml-1">
                     <WorkingSpinner
                       thinking={state.thinking}
@@ -442,6 +463,16 @@ function AcpChrome({
                   onSessionMutation={view.onSessionMutation}
                 />
               )}
+
+              {view.pluginPrompts?.map((prompt) => (
+                <PluginPromptCard
+                  key={prompt.id}
+                  sessionId={sessionId}
+                  prompt={prompt}
+                  sessionTitle={view.sessionTitle}
+                  onSessionMutation={view.onSessionMutation}
+                />
+              ))}
 
               {state.pendingApprovals.map((approval) => (
                 <ApprovalCard
@@ -480,13 +511,7 @@ function AcpChrome({
                   recreateContainer={view.recreateContainer}
                   onSwitchToTerminal={view.onSwitchToTerminal}
                   // The composer stays mounted through recovery, so nothing else takes focus when the card goes.
-                  onLeaveWithFocus={() =>
-                    focusAfterCard(
-                      document.getElementById(`conversation-composer-${sessionId}`),
-                      viewportRef.current,
-                      isCoarse,
-                    )
-                  }
+                  onLeaveWithFocus={focusAfterLeaving}
                 />
               )}
               {session.card === "container-gone" && state.startupError && (
@@ -499,6 +524,13 @@ function AcpChrome({
                   onRestore={view.onRestore}
                   // As a Retry does, so the startup line replaces the card until the Agent starts or fails again.
                   onRecreated={() => ctx.markRestartStarted(state.restartEpoch, state.startupError ?? "")}
+                />
+              )}
+              {session.card === "offline" && (
+                <OfflineCard
+                  hasEverOpened={ctx.hasEverOpened}
+                  reconnect={ctx.manualReconnect}
+                  onInView={setOfflineCardInView}
                 />
               )}
               {session.card === "stopped" && (
@@ -544,6 +576,7 @@ function AcpChrome({
               session={session}
               workerDown={workerDown}
               workerStarting={workerStarting}
+              onQueueEmptiedWithFocus={focusAfterLeaving}
             />
           )}
         </div>
@@ -568,6 +601,7 @@ function ComposerDock({
   session,
   workerDown,
   workerStarting,
+  onQueueEmptiedWithFocus,
 }: {
   view: Props;
   ctx: AcpContext;
@@ -584,6 +618,7 @@ function ComposerDock({
   session: SessionState;
   workerDown: boolean;
   workerStarting: boolean;
+  onQueueEmptiedWithFocus: () => void;
 }) {
   const { sessionId, acpWorkerState, acpAgent, acpProvider } = view;
   const { state, status } = ctx;
@@ -608,6 +643,8 @@ function ComposerDock({
   const serverDown = useServerDown();
   const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
+  // The composer's Send is off for an unconfirmed Clear, so the other ways to send are off too.
+  const clearPaused = ctx.queueClearState !== null && ctx.queueClearState !== "pending";
   // Keep planning hands the reply to the composer, opening it first when a phone has it folded away. It expands
   // rather than toggles: a late reply runs this from an older render, after the user may have opened it already.
   const focusComposer = () => {
@@ -661,6 +698,7 @@ function ComposerDock({
         blockedReason={blockedReason}
         soloAliases={soloAliases}
         agent={agent}
+        onEmptiedWithFocus={onQueueEmptiedWithFocus}
       />
 
       <RejectedPromptsStrip
@@ -691,7 +729,7 @@ function ComposerDock({
         onDismiss={ctx.dismissPrimer}
       />
 
-      {!blockedReason && (
+      {!blockedReason && !clearPaused && (
         <CompactionReminderBanner
           state={state}
           onCompact={() => ctx.sendPrompt("/compact")}
@@ -711,7 +749,9 @@ function ComposerDock({
               ? "This session is offline. Reconnect before using voice."
               : view.serverReadOnly
                 ? "This dashboard is read-only, so it cannot send a command."
-                : blockedReason
+                : clearPaused
+                  ? "Clear is unconfirmed. Sending is paused."
+                  : blockedReason
           }
           onSend={(text) => {
             // The banner on screen belongs to an earlier send, so a refusal of this one
@@ -779,6 +819,7 @@ function ComposerDock({
           resumeAfterClear={ctx.resumeAfterClear}
           promptCapabilities={state.promptCapabilities}
           pendingAttachments={ctx.pendingAttachments}
+          composerFieldRef={ctx.composerFieldRef}
           setPendingAttachments={ctx.setPendingAttachments}
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}

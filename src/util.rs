@@ -1,6 +1,8 @@
 //! Small crate-internal utilities shared across modules.
 
+pub(crate) mod binding_secret;
 pub(crate) mod open_url;
+pub(crate) mod secure_store;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -100,6 +102,13 @@ pub(crate) fn collapse_tilde(path: &str) -> String {
     }
 }
 
+pub(crate) fn truncate_id(id: &str, max_len: usize) -> &str {
+    match id.char_indices().nth(max_len) {
+        Some((byte_pos, _)) => &id[..byte_pos],
+        None => id,
+    }
+}
+
 /// Current Unix time in whole seconds, saturating to 0 if the clock is before
 /// the epoch (which should never happen on a sane system).
 pub(crate) fn now_secs() -> u64 {
@@ -124,6 +133,17 @@ pub(crate) fn now_ms() -> u64 {
     system_time_to_ms(SystemTime::now())
 }
 
+/// Constant-time string comparison to prevent timing attacks on token values.
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +165,23 @@ mod tests {
                 expect,
                 "{path} (trailing /)"
             );
+        }
+    }
+
+    #[test]
+    fn truncate_id_clamps_to_char_boundaries() {
+        let cases = [
+            ("abc", 8, "abc"),
+            ("abcdefgh", 8, "abcdefgh"),
+            ("abcdefghij", 8, "abcdefgh"),
+            ("café", 3, "caf"),
+            ("café", 4, "café"),
+            ("café", 10, "café"),
+            ("abc", 0, ""),
+            ("café", 0, ""),
+        ];
+        for (input, max, expected) in cases {
+            assert_eq!(truncate_id(input, max), expected, "{input:?}/{max}");
         }
     }
 
@@ -231,6 +268,23 @@ mod tests {
             "/\n/evil.com",
         ] {
             assert!(!is_allowed_href(url), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn constant_time_eq_compares_whole_strings() {
+        for (a, b) in [("abc123", "abc123"), ("", "")] {
+            assert!(constant_time_eq(a, b), "{a:?} == {b:?}");
+        }
+        for (a, b) in [
+            ("abc123", "abc124"),
+            ("abc123", "xyz789"),
+            ("short", "longer_string"),
+            ("abc", "ab"),
+            ("", "x"),
+            ("x", ""),
+        ] {
+            assert!(!constant_time_eq(a, b), "{a:?} != {b:?}");
         }
     }
 }

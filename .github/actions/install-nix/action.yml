@@ -26,7 +26,7 @@ runs:
         dir="$RUNNER_TEMP/nix-archives"
         file="$dir/nix-$NIX_VERSION-$sys.tar.zstd"
         mkdir -p "$dir"
-        curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+        curl --fail --silent --show-error --location --connect-timeout 20 --retry 5 --retry-all-errors \
           --output "$file" \
           "https://github.com/nixbuild/nix-quick-install-action/releases/download/$RELEASE/nix-$NIX_VERSION-$sys.tar.zstd"
         if ! echo "$sha  $file" | shasum -a 256 --check --status; then

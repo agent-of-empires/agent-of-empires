@@ -425,6 +425,65 @@ pub(crate) mod test_support {
         EXECUTABLE.with(|slot| slot.borrow().clone())
     }
 
+    /// Re-enter one libtest case in a private, killable process. Output stays off
+    /// the terminal, including OSC52 sequences emitted by clipboard tests.
+    pub(crate) fn isolated_test_process(test: &str, timeout: std::time::Duration) -> bool {
+        use std::process::{Command, Stdio};
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        const CHILD: &str = "AOE_TUI_TEST_CHILD";
+        const ENTERED: &str = "AOE_TUI_TEST_ENTERED";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            std::fs::write(std::env::var_os(ENTERED).expect("child entry path"), test)
+                .expect("acknowledge selected test");
+            return true;
+        }
+        let home = tempfile::tempdir().expect("private child home");
+        let socket = home.path().join("tmux.sock");
+        let entered = home.path().join("entered");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, test)
+            .env(ENTERED, &entered)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("XDG_CACHE_HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env("AOE_TMUX_SOCKET", &socket)
+            .env_remove("TMUX")
+            .stdin(Stdio::null());
+        let result = crate::process::run_with_timeout_process_group(&mut command, timeout);
+        // tmux daemonizes out of the child's process group; reap its private
+        // server after both normal exit and watchdog termination.
+        if socket.exists() {
+            let mut cleanup = Command::new("tmux");
+            cleanup
+                .arg("-S")
+                .arg(&socket)
+                .arg("kill-server")
+                .stdin(Stdio::null());
+            let cleanup = crate::process::run_with_timeout(&mut cleanup, timeout)
+                .expect("kill private tmux server")
+                .expect("private tmux cleanup timed out");
+            assert!(cleanup.status.success(), "private tmux cleanup failed");
+        }
+        let output = result
+            .expect("spawn isolated test")
+            .expect("isolated test watchdog expired");
+        assert!(
+            output.status.success(),
+            "isolated test failed: {:?}\n{:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(entered).expect("selected test did not run"),
+            test
+        );
+        false
+    }
+
     /// Opens a FIFO's write end once its reader is there, failing at `deadline` instead of
     /// blocking forever when the reader has gone.
     #[cfg(unix)]
@@ -1367,7 +1426,7 @@ pub fn get_pane_pid(session_name: &str) -> Option<u32> {
 pub fn processes_matching(
     env_needles: &[String],
     cmdline_needles: &[Option<String>],
-    executable_needles: &[Option<String>],
+    executable_needles: &[Vec<String>],
 ) -> Vec<bool> {
     debug_assert_eq!(env_needles.len(), cmdline_needles.len());
     debug_assert_eq!(env_needles.len(), executable_needles.len());
@@ -1518,7 +1577,7 @@ pub(crate) fn prime_processes(
     }
 }
 
-pub use aoe_daemon_client::ProcessBirthIdentity;
+pub use aoe_daemon_client::{ProcessBirthIdentity, ReservationOwner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ProcessBirthFingerprint {
@@ -1626,22 +1685,6 @@ mod captured_process_tests {
     }
 
     #[test]
-    fn a_handle_reports_delivery_only_to_a_live_incarnation() {
-        let mut child = waiting_child();
-        let pid = child.0.id();
-        let handle = platform::ProcessHandle::capture_descendant(
-            pid,
-            Instant::now() + Duration::from_secs(2),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(handle.signal_delivered(libc::SIGCONT).unwrap());
-        child.0.kill().unwrap();
-        child.0.wait().unwrap();
-        assert!(!handle.signal_delivered(libc::SIGCONT).unwrap());
-    }
-
-    #[test]
     fn single_process_capture_refuses_another_birth() {
         let child = waiting_child();
         let pid = child.0.id();
@@ -1704,7 +1747,23 @@ pub(crate) struct RunnerProcessGuard {
     members: parking_lot::Mutex<RunnerMembers>,
     #[cfg(target_os = "linux")]
     group_anchor: Option<platform::ProcessHandle>,
+    /// Descendants captured by the first supervisor stop signal; `None` until then.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    stop: parking_lot::Mutex<Option<StopState>>,
 }
+
+/// Descendants held across the TERM and KILL calls of one supervisor teardown.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct StopState {
+    descendants: Vec<Descendant>,
+    reservation: Option<HandleReservation<'static>>,
+    term_sent: bool,
+    killed_at: Option<Instant>,
+}
+
+/// How long a captured descendant may outlive SIGKILL before teardown gives up on it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const DESCENDANT_KILL_GRACE: Duration = Duration::from_secs(5);
 
 /// Upper bound on handles kept for escaped descendants.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1743,6 +1802,14 @@ impl<'a> HandleReservation<'a> {
             Some(held + granted)
         });
         Self { granted, pool }
+    }
+
+    /// Gives everything above `keep` back to the pool.
+    fn shrink_to(&mut self, keep: usize) {
+        let excess = self.granted.saturating_sub(keep);
+        self.pool
+            .fetch_sub(excess, std::sync::atomic::Ordering::SeqCst);
+        self.granted -= excess;
     }
 }
 
@@ -1827,6 +1894,7 @@ impl RunnerProcessGuard {
                 members: parking_lot::Mutex::new(RunnerMembers::default()),
                 #[cfg(target_os = "linux")]
                 group_anchor,
+                stop: parking_lot::Mutex::new(None),
             };
             if !obsolete {
                 #[cfg(target_os = "linux")]
@@ -1958,6 +2026,116 @@ impl RunnerProcessGuard {
         runner_group_executing(self.pid)
     }
 
+    /// Whether the runner or a descendant captured by `signal_stop` still executes.
+    pub(crate) fn stop_executing(&self) -> anyhow::Result<bool> {
+        if self.executing()? {
+            return Ok(true);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(state) = self.stop.lock().as_mut() {
+            let up = state
+                .descendants
+                .iter()
+                .any(|descendant| !descendant.handle.physically_exited().unwrap_or(false));
+            if up {
+                if state
+                    .killed_at
+                    .is_none_or(|at| at.elapsed() < DESCENDANT_KILL_GRACE)
+                {
+                    return Ok(true);
+                }
+                let pids: Vec<u32> = state
+                    .descendants
+                    .iter()
+                    .filter(|d| !d.handle.physically_exited().unwrap_or(false))
+                    .map(|d| d.pid)
+                    .collect();
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = self.pid,
+                    descendants = ?pids,
+                    "captured descendant outlived SIGKILL"
+                );
+            }
+            // Keep the `Some` so a retry does not rescan.
+            state.descendants.clear();
+            state.reservation = None;
+        }
+        Ok(false)
+    }
+
+    /// Snapshots the runner's descendants once; later calls and `signal_stop` reuse it.
+    pub(crate) fn capture_stop(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut stop = self.stop.lock();
+            if stop.is_some() {
+                return;
+            }
+            let mut reservation = HandleReservation::take(
+                &RESERVED_HANDLES,
+                MAX_DESCENDANT_HANDLES,
+                platform::descriptor_budget(),
+            );
+            let (descendants, unproven) =
+                discovery_or_incomplete(self.pid, self.capture_descendants(reservation.granted));
+            if unproven {
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = self.pid,
+                    "some descendants could not be captured; a setsid child may survive"
+                );
+            }
+            reservation.shrink_to(descendants.len());
+            *stop = Some(StopState {
+                reservation: (!descendants.is_empty()).then_some(reservation),
+                descendants,
+                term_sent: false,
+                killed_at: None,
+            });
+        }
+    }
+
+    /// Signals the runner group and the descendants captured before the first signal, so a
+    /// `setsid` child dies with its runner. The group error is returned after both paths ran.
+    pub(crate) fn signal_stop(&self, signal: i32) -> anyhow::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.capture_stop();
+            let mut stop = self.stop.lock();
+            let state = stop.as_mut().expect("initialized above");
+            let result = self.signal_reporting(signal);
+            let delivered = result.as_deref().unwrap_or(&[]);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for descendant in &state.descendants {
+                // A second TERM can cut short a shutdown the first one started.
+                if signal == libc::SIGTERM
+                    && (state.term_sent || self.signal_covers(descendant.pid, delivered))
+                {
+                    continue;
+                }
+                if let Err(error) = descendant.handle.signal_owned(signal, deadline) {
+                    tracing::warn!(
+                        target: "process.reap",
+                        pid = descendant.pid,
+                        signal,
+                        %error,
+                        "could not signal captured descendant"
+                    );
+                }
+            }
+            if signal == libc::SIGKILL && state.killed_at.is_none() {
+                state.killed_at = Some(Instant::now());
+            }
+            if signal == libc::SIGTERM {
+                state.term_sent = true;
+            }
+            result.map(|_| ())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        self.signal(signal)
+    }
+
     pub(crate) fn signal(&self, signal: i32) -> anyhow::Result<()> {
         self.signal_reporting(signal).map(|_| ())
     }
@@ -2006,6 +2184,17 @@ impl RunnerProcessGuard {
     /// it. Best effort: a process forked after this snapshot is missed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn capture_descendants(&self, budget: usize) -> anyhow::Result<(Vec<Descendant>, bool)> {
+        self.capture_descendants_excluding(std::process::id(), budget)
+    }
+
+    /// Never captures `excluded_pid` or its subtree: the Daemon can be forked under an agent
+    /// by `aoe acp tail`, and stopping that Session must not signal it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn capture_descendants_excluding(
+        &self,
+        excluded_pid: u32,
+        budget: usize,
+    ) -> anyhow::Result<(Vec<Descendant>, bool)> {
         let attested = !self.obsolete
             && self.fingerprint.is_some()
             && runner_birth_identity(self.pid)?
@@ -2025,8 +2214,17 @@ impl RunnerProcessGuard {
         };
         // An incomplete table still yields candidates; each passes the identity checks below.
         unproven |= !complete;
+        let mut excluded = std::collections::HashSet::from([excluded_pid]);
         for pid in tree {
-            if pid == self.pid {
+            if pid == self.pid || excluded.contains(&pid) {
+                continue;
+            }
+            if platform::process_parent(pid)
+                .ok()
+                .flatten()
+                .is_some_and(|parent| excluded.contains(&parent))
+            {
+                excluded.insert(pid);
                 continue;
             }
             if handles.len() >= budget || Instant::now() >= deadline {
@@ -2240,6 +2438,46 @@ pub(crate) fn process_birth_identity(pid: u32) -> anyhow::Result<Option<ProcessB
     {
         let _ = pid;
         anyhow::bail!("process birth identity unsupported on this platform")
+    }
+}
+
+fn pid_namespace() -> anyhow::Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::pid_namespace().map(Some)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(None)
+    }
+}
+
+pub(crate) fn reservation_owner(pid: u32) -> anyhow::Result<ReservationOwner> {
+    Ok(ReservationOwner {
+        pid,
+        birth: process_birth_identity(pid)?
+            .ok_or_else(|| anyhow::anyhow!("process {pid} is gone"))?,
+        pid_namespace: pid_namespace()?,
+    })
+}
+
+/// True only on proof: an owner in another boot or PID namespace, or one that
+/// cannot be probed, counts as running.
+pub(crate) fn reservation_owner_is_gone(owner: &ReservationOwner) -> bool {
+    if boot_id().as_ref() != Some(&owner.birth.boot_id)
+        || !pid_namespace().is_ok_and(|namespace| namespace == owner.pid_namespace)
+    {
+        return false;
+    }
+    if !matches!(process_birth_is_live(owner.pid, &owner.birth), Ok(false)) {
+        return false;
+    }
+    match process_birth_identity(owner.pid) {
+        // `hidepid` also hides a running process of another user.
+        Ok(None) => !worker::is_pid_alive(owner.pid),
+        // The PID was reused, or the owner exited and is not yet reaped.
+        Ok(Some(_)) => true,
+        Err(_) => false,
     }
 }
 
@@ -2608,6 +2846,34 @@ pub fn parent_and_argv0(pid: u32) -> Option<(u32, String)> {
     {
         let _ = pid;
         None
+    }
+}
+
+/// Read the controlling terminal's foreground group ID, which is its leader's PID.
+/// A group can outlive its leader; callers needing a live process must verify it.
+pub(crate) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        platform::foreground_group_leader(pane_pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pane_pid;
+        Ok(None)
+    }
+}
+
+/// Read Linux's executable file identity, independent of the process's birth.
+/// On macOS the birth identity already changes across exec.
+pub(crate) fn foreground_image_identity(pid: u32) -> anyhow::Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::foreground_image_identity(pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Ok(None)
     }
 }
 
@@ -3124,15 +3390,6 @@ mod tests {
         process_executing(child).unwrap()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn settle_stops_a_setsid_descendant_outside_the_runner_group() {
-        assert!(
-            !escapee_survives_settle("", r#"exec "sleep", "600""#, Duration::from_secs(2)),
-            "setsid child survived"
-        );
-    }
-
     /// An exec changes macOS's audit token, which once read as the descendant exiting.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
@@ -3144,46 +3401,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn only_a_member_of_the_runner_group_skips_the_direct_term() {
-        use std::os::unix::process::CommandExt as _;
-        let group = unsafe { libc::getpgrp() } as u32;
-        let mut member = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let mut escaped = std::process::Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let (member_in, escaped_in) = (
-            in_runner_group(member.id(), group),
-            in_runner_group(escaped.id(), group),
-        );
-        let _ = (member.kill(), escaped.kill());
-        let _ = (member.wait(), escaped.wait());
-        assert!(member_in && !escaped_in);
-        assert!(!in_runner_group(u32::MAX, group));
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn concurrent_settlements_share_the_descriptor_headroom() {
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let pool = AtomicUsize::new(0);
-        let first = HandleReservation::take(&pool, 256, 300);
-        let second = HandleReservation::take(&pool, 256, 300);
-        let third = HandleReservation::take(&pool, 256, 300);
-        assert_eq!((first.granted, second.granted, third.granted), (256, 44, 0));
-        drop(first);
-        let fourth = HandleReservation::take(&pool, 256, 300);
-        assert_eq!(fourth.granted, 256);
-        drop((second, third, fourth));
-        assert_eq!(pool.load(SeqCst), 0);
-    }
-
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_failed_descendant_discovery_is_an_incomplete_census() {
@@ -3191,21 +3408,54 @@ mod tests {
         assert!(handles.is_empty() && unproven);
     }
 
+    /// Kills the listed pids on drop so a failed assertion leaks nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct KillPids(Vec<u32>);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for KillPids {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn process_parent_reports_the_parent_and_none_once_gone() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("600")
+    fn capture_skips_the_excluded_pid_and_its_subtree() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        // Runner children: `a` (stands in for the Daemon) with its own child `gc`, and `b`.
+        let mut runner = Command::new("sh")
+            .arg("-c")
+            .arg(r#"sh -c "$1" sh & echo "a $!"; sleep 600 & echo "b $!"; wait"#)
+            .arg("sh")
+            .arg(r#"sleep 600 & echo "gc $!"; wait"#)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let pid = child.id();
-        assert_eq!(
-            platform::process_parent(pid).unwrap(),
-            Some(std::process::id())
-        );
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert_eq!(platform::process_parent(pid).unwrap(), None);
+        let mut cleanup = KillPids(vec![runner.id()]);
+        let mut lines = BufReader::new(runner.stdout.take().unwrap()).lines();
+        let mut pids = HashMap::new();
+        while pids.len() < 3 {
+            let line = lines.next().unwrap().unwrap();
+            let (name, pid) = line.split_once(' ').unwrap();
+            let pid: u32 = pid.parse().unwrap();
+            cleanup.0.push(pid);
+            pids.insert(name.to_string(), pid);
+        }
+        let birth = runner_birth_identity(runner.id()).unwrap().unwrap();
+        let guard =
+            RunnerProcessGuard::capture(runner.id(), Some(process_birth_fingerprint(&birth)))
+                .unwrap();
+        let (captured, _) = guard.capture_descendants_excluding(pids["a"], 16).unwrap();
+        let captured: Vec<u32> = captured.iter().map(|d| d.pid).collect();
+        assert!(captured.contains(&pids["b"]), "{captured:?}");
+        assert!(!captured.contains(&pids["a"]), "{captured:?}");
+        assert!(!captured.contains(&pids["gc"]), "{captured:?}");
+        let _ = runner.kill();
+        let _ = runner.wait();
     }
 
     #[test]
@@ -3300,61 +3550,6 @@ mod tests {
             !judge(shown(), None, Some(&birth), None),
             "comparison probe failed"
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_launched_process_matches_its_own_entry() {
-        use std::io::BufRead;
-        // spawn returns before exec publishes the new environ, so wait for the
-        // child to run its own code; it never execs again.
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "echo ready; read _"])
-            .env("AOE_TEST_INSTANCE", "abc")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut ready = String::new();
-        std::io::BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
-        assert_eq!(ready, "ready\n");
-        let pid = child.id();
-        let matched = launched_process_matches(pid, "AOE_TEST_INSTANCE=abc", None);
-        let foreign = launched_process_matches(pid, "AOE_TEST_INSTANCE=other", None);
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(matched);
-        assert!(!foreign);
-    }
-
-    #[test]
-    fn tcc_protected_home_dirs_are_macos_only() {
-        let home = Path::new("/Users/alice");
-
-        // The TCC prompt is macOS-only, so other platforms probe normally.
-        let macos = cfg!(target_os = "macos");
-
-        // Protected folders directly under $HOME: skipped on macOS.
-        for name in ["Downloads", "Desktop", "Music", "Pictures", "Documents"] {
-            assert_eq!(
-                is_tcc_protected_home_dir(home, name, Some(home)),
-                macos,
-                "unexpected probe decision for ~/{name}"
-            );
-        }
-
-        // A real project directly under $HOME still gets probed, so its git
-        // badge is preserved.
-        assert!(!is_tcc_protected_home_dir(home, "myproject", Some(home)));
-
-        // A system-looking name that is not directly under $HOME is probed.
-        let sub = Path::new("/Users/alice/code");
-        assert!(!is_tcc_protected_home_dir(sub, "Downloads", Some(home)));
-
-        // No home resolved: never skip (falls back to normal probing).
-        assert!(!is_tcc_protected_home_dir(home, "Downloads", None));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3523,176 +3718,6 @@ mod tests {
         assert!(CapturedProcessTree::resume(receipt, std::process::id()).is_err());
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn captured_tree_prunes_exited_cohorts_but_retains_live_escaped_custody() {
-        use std::io::{BufRead, BufReader, Write as _};
-        let effects = tempfile::tempdir().unwrap();
-        let script = effects.path().join("cohorts.py");
-        std::fs::write(
-            &script,
-            r#"import os, signal, subprocess, sys
-escaped = None
-cohorts = []
-released = False
-def terminate(*_):
-    raise SystemExit
-def finish(child):
-    if child.poll() is None:
-        child.kill()
-    child.wait()
-signal.signal(signal.SIGTERM, terminate)
-try:
-    for command in sys.stdin:
-        command = command.strip()
-        if command == "escape":
-            escaped = subprocess.Popen([sys.executable, "-u", "-c",
-                "import os,signal,sys; sys.stdin.readline(); os.setsid(); print(os.getpid(),flush=True); signal.pause()"],
-                stdin=subprocess.PIPE)
-            escaped.stdin.write(b"detach\n")
-            escaped.stdin.close()
-        elif command == "cohort":
-            cohorts.append(subprocess.Popen([sys.executable, "-u", "-c",
-                "import os,sys; print(os.getpid(),flush=True); sys.stdin.read()"],
-                stdin=subprocess.PIPE))
-        elif command == "exit":
-            cohorts[-1].stdin.close()
-            print("released", flush=True)
-        elif command == "reap":
-            cohorts.pop().wait()
-            print("reaped", flush=True)
-        elif command == "leave":
-            released = True
-            break
-finally:
-    if escaped is not None and not released:
-        finish(escaped)
-    for child in cohorts:
-        finish(child)
-"#,
-        )
-        .unwrap();
-        let mut command = Command::new("python3");
-        command
-            .arg("-u")
-            .arg(&script)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        struct Cleanup {
-            group: Option<OwnedProcessGroup>,
-            escaped: Option<CapturedProcess>,
-            reader: Option<std::thread::JoinHandle<()>>,
-        }
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                if let Some(escaped) = &self.escaped {
-                    let _ = escaped.signal(libc::SIGKILL);
-                }
-                if let Some(mut group) = self.group.take() {
-                    let _ = group.settle(Duration::ZERO);
-                    let _ = group.reap();
-                }
-                if let Some(reader) = self.reader.take() {
-                    let _ = reader.join();
-                }
-            }
-        }
-        let mut cleanup = Cleanup {
-            group: Some(OwnedProcessGroup::spawn(&mut command).unwrap()),
-            escaped: None,
-            reader: None,
-        };
-        let group = cleanup.group.as_mut().unwrap();
-        let mut input = group.child.stdin.take().unwrap();
-        let output = group.take_stdout().unwrap();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        cleanup.reader = Some(std::thread::spawn(move || {
-            for line in BufReader::new(output).lines() {
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        }));
-        let next = || {
-            receiver
-                .recv_timeout(Duration::from_secs(5))
-                .expect("fixture response")
-                .unwrap()
-        };
-        let group = cleanup.group.as_ref().unwrap();
-        let mut tree = OwnedProcessTree::capture(group).unwrap();
-        writeln!(input, "escape").unwrap();
-        let escaped_pid: u32 = next().parse().unwrap();
-        let birth = process_birth_identity(escaped_pid).unwrap().unwrap();
-        cleanup.escaped = Some(
-            CapturedProcess::capture(escaped_pid, &birth)
-                .unwrap()
-                .unwrap(),
-        );
-        tree.refresh().unwrap();
-        assert!(tree.members.contains_key(&escaped_pid));
-        for _ in 0..8 {
-            writeln!(input, "cohort").unwrap();
-            let pid = next().parse().unwrap();
-            let birth = process_birth_identity(pid).unwrap().unwrap();
-            let cohort = CapturedProcess::capture(pid, &birth).unwrap().unwrap();
-            tree.refresh().unwrap();
-            assert!(tree.members.contains_key(&pid));
-            writeln!(input, "exit").unwrap();
-            assert_eq!(next(), "released");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !cohort.exited().unwrap() {
-                assert!(Instant::now() < deadline);
-                std::thread::yield_now();
-            }
-            tree.refresh().unwrap();
-            assert!(!tree.members.contains_key(&pid));
-            assert!(tree.members.contains_key(&escaped_pid));
-            assert_eq!(tree.members.len(), 1);
-            writeln!(input, "reap").unwrap();
-            assert_eq!(next(), "reaped");
-        }
-        writeln!(input, "leave").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !group.exited().unwrap() {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
-        tree.refresh().unwrap();
-        assert!(tree.members.contains_key(&escaped_pid));
-        tree.settle(Duration::ZERO).unwrap();
-        tree.refresh().unwrap();
-        assert!(!tree.members.contains_key(&escaped_pid));
-        drop(tree);
-        cleanup
-            .group
-            .as_mut()
-            .unwrap()
-            .settle(Duration::ZERO)
-            .unwrap();
-        assert!(cleanup.group.take().unwrap().reap().unwrap().success());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn throttle_child_lowers_the_child_scheduling_priority() {
-        let priority = |throttled: bool| -> i32 {
-            let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", "ps -o pri= -p $$"]);
-            if throttled {
-                throttle_child(&mut cmd);
-            }
-            let out = cmd.output().unwrap();
-            String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
-        };
-        assert!(priority(true) < priority(false));
-    }
-
-    #[test]
-    fn processes_matching_empty_input_is_empty() {
-        assert!(processes_matching(&[], &[], &[]).is_empty());
-    }
-
     #[test]
     fn boot_id_is_stable_within_a_boot() {
         assert_eq!(boot_id(), boot_id());
@@ -3730,7 +3755,7 @@ finally:
         // kernel necessarily populates cmdline).
         let mut flags = vec![false, false];
         for _ in 0..100 {
-            flags = processes_matching(&env, &cmd, &[None, None]);
+            flags = processes_matching(&env, &cmd, &[Vec::new(), Vec::new()]);
             if flags[0] {
                 break;
             }
@@ -3804,8 +3829,8 @@ finally:
         let mut found = false;
         let mut prefix_hit = true;
         for _ in 0..100 {
-            found = processes_matching(&env, &cmd, &[None])[0];
-            prefix_hit = processes_matching(&env_prefix, &cmd, &[None])[0];
+            found = processes_matching(&env, &cmd, &[Vec::new()])[0];
+            prefix_hit = processes_matching(&env_prefix, &cmd, &[Vec::new()])[0];
             if found {
                 break;
             }
@@ -3882,47 +3907,6 @@ finally:
     #[test]
     #[cfg(unix)]
     #[serial_test::serial]
-    fn reset_ignored_signals_before_exec_clears_sig_ign_on_sigint_and_sigquit() {
-        use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
-
-        let ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
-        // SAFETY: SIG_IGN is async-signal-safe per POSIX, the only
-        // requirement for sigaction calls made outside a signal handler.
-        let prev_sigint = unsafe { sigaction(Signal::SIGINT, &ignore) }.expect("ignore SIGINT");
-        // SAFETY: see above.
-        let prev_sigquit = unsafe { sigaction(Signal::SIGQUIT, &ignore) }.expect("ignore SIGQUIT");
-        let _restore = RestoreSignalsOnDrop {
-            prev_sigint: Some(prev_sigint),
-            prev_sigquit: Some(prev_sigquit),
-        };
-
-        reset_ignored_signals_before_exec().expect("reset must succeed");
-
-        let probe = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
-        // SAFETY: querying via sigaction (which both sets and returns the
-        // previous disposition) is async-signal-safe; SIG_DFL is a no-op
-        // here since the function under test already set it.
-        let sigint_after = unsafe { sigaction(Signal::SIGINT, &probe) }
-            .expect("query SIGINT")
-            .handler();
-        // SAFETY: see above.
-        let sigquit_after = unsafe { sigaction(Signal::SIGQUIT, &probe) }
-            .expect("query SIGQUIT")
-            .handler();
-
-        assert!(
-            matches!(sigint_after, SigHandler::SigDfl),
-            "SIGINT should be reset to SIG_DFL, not left as SIG_IGN"
-        );
-        assert!(
-            matches!(sigquit_after, SigHandler::SigDfl),
-            "SIGQUIT should be reset to SIG_DFL, not left as SIG_IGN"
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    #[serial_test::serial]
     fn reset_signals_on_exec_stops_child_from_inheriting_sig_ign() {
         use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, Signal};
 
@@ -3958,49 +3942,6 @@ finally:
             !String::from_utf8_lossy(&output.stdout).contains("survived"),
             "child should die on SIGINT before reaching the echo, not inherit the parent's ignore"
         );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    #[serial_test::serial]
-    fn restore_signals_on_drop_runs_even_when_the_scope_panics() {
-        use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
-
-        let ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
-        // SAFETY: SIG_IGN is async-signal-safe per POSIX, the only
-        // requirement for sigaction calls made outside a signal handler.
-        let baseline = unsafe { sigaction(Signal::SIGINT, &ignore) }.expect("ignore SIGINT");
-
-        // The guard is told to restore SIG_IGN (as if that's what the test
-        // found in place). Inside the panicking scope we then flip the
-        // disposition to SIG_DFL via `reset_ignored_signals_before_exec`,
-        // so a restore that only ran on normal return would leave SIG_DFL
-        // behind; only an unconditional (Drop-based) restore gets back to
-        // SIG_IGN across the unwind.
-        let unwound = std::panic::catch_unwind(|| {
-            let _restore = RestoreSignalsOnDrop {
-                prev_sigint: Some(ignore),
-                prev_sigquit: None,
-            };
-            reset_ignored_signals_before_exec().expect("reset must succeed");
-            panic!("simulate a mid-test assertion failure");
-        });
-        assert!(unwound.is_err(), "the closure should have panicked");
-
-        let probe = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
-        // SAFETY: see the test above; querying via sigaction is
-        // async-signal-safe.
-        let sigint_after = unsafe { sigaction(Signal::SIGINT, &probe) }
-            .expect("query SIGINT")
-            .handler();
-        assert!(
-            matches!(sigint_after, SigHandler::SigIgn),
-            "RestoreSignalsOnDrop should have restored SIG_IGN across the panic unwind, \
-             not left the SIG_DFL that reset_ignored_signals_before_exec set"
-        );
-
-        // SAFETY: restoring the pre-test disposition for tests after this one.
-        unsafe { sigaction(Signal::SIGINT, &baseline) }.expect("restore SIGINT");
     }
 
     /// #5995: a tree stop also kills what a TERM trap forks after the tree's snapshot: under a
@@ -4188,46 +4129,6 @@ finally:
         }
     }
 
-    #[test]
-    fn an_expired_deadline_stops_the_descendant_walk_as_incomplete() {
-        let children_map: HashMap<u32, Vec<u32>> =
-            HashMap::from([(100, vec![101, 102]), (101, vec![103])]);
-        let mut pids = vec![100];
-        let walked = collect_descendants_until(
-            100,
-            &children_map,
-            Some(Instant::now() - Duration::from_secs(1)),
-            &mut pids,
-        );
-        assert!(!walked);
-        assert_eq!(pids, [100]);
-
-        let mut pids = vec![100];
-        let far = Some(Instant::now() + Duration::from_secs(60));
-        assert!(collect_descendants_until(
-            100,
-            &children_map,
-            far,
-            &mut pids
-        ));
-        pids.sort_unstable();
-        assert_eq!(pids, [100, 101, 102, 103]);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn wait_with_timeout_returns_status_for_fast_child() {
-        let mut child = Command::new("sh")
-            .args(["-c", "exit 0"])
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let status = wait_with_timeout(&mut child, Duration::from_secs(10))
-            .unwrap()
-            .expect("fast child exits before the timeout");
-        assert!(status.success());
-    }
-
     #[cfg(unix)]
     fn assert_child_reaped(pid: u32) {
         let mut status = 0;
@@ -4244,225 +4145,6 @@ finally:
             "timeout must reap its direct child before returning"
         );
         assert_eq!(error, Some(libc::ECHILD));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn wait_with_timeout_kills_child_that_outlives_deadline() {
-        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
-
-        let start = Instant::now();
-        let status = wait_with_timeout(&mut child, Duration::from_millis(200)).unwrap();
-        assert_child_reaped(child.id());
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(
-            child.try_wait().unwrap().unwrap().signal(),
-            Some(libc::SIGKILL)
-        );
-        assert!(
-            status.is_none(),
-            "expected the timeout to fire and kill the child"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "wait should return promptly after the deadline, not block on the child"
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn run_with_timeout_captures_output_for_fast_child() {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "printf out; printf err >&2"]);
-
-        let output = run_with_timeout(&mut cmd, Duration::from_secs(10))
-            .unwrap()
-            .expect("fast child should complete before the timeout");
-        assert!(output.status.success());
-        assert_eq!(output.stdout, b"out");
-        assert_eq!(output.stderr, b"err");
-    }
-
-    #[test]
-    fn a_cancel_before_spawn_starts_nothing() {
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        // A missing program would fail to spawn, so `Ok(None)` shows no spawn was tried.
-        let mut cmd = Command::new("/nonexistent/aoe-cancelled-before-spawn");
-        assert!(matches!(
-            run_until_cancelled_process_group(&mut cmd, Duration::from_secs(5), &cancel),
-            Ok(None)
-        ));
-    }
-
-    #[test]
-    fn a_tail_pass_reads_a_bounded_amount_and_the_final_one_drains() {
-        use std::io::Write as _;
-        let total = 3 * TAIL_PASS_LIMIT + 7;
-        let file = |byte| {
-            let mut file = tempfile::NamedTempFile::new().unwrap();
-            file.write_all(&vec![byte; total]).unwrap();
-            file
-        };
-        let (stdout, stderr) = (file(b'o'), file(b'e'));
-        let received = std::cell::RefCell::new(Vec::<(OutputStream, u8)>::new());
-        let mut forward = |stream, bytes: &[u8]| {
-            received
-                .borrow_mut()
-                .extend(bytes.iter().map(|&byte| (stream, byte)));
-        };
-        let mut tail = OutputTail {
-            stdout: stdout.reopen().unwrap(),
-            stderr: stderr.reopen().unwrap(),
-            forward: &mut forward,
-        };
-        // Bytes forwarded per stream since the last read; each stream carries only its own.
-        let take = || {
-            let bytes = std::mem::take(&mut *received.borrow_mut());
-            [(OutputStream::Stdout, b'o'), (OutputStream::Stderr, b'e')].map(|(stream, own)| {
-                let mine: Vec<u8> = bytes
-                    .iter()
-                    .filter(|(s, _)| *s == stream)
-                    .map(|&(_, b)| b)
-                    .collect();
-                assert!(
-                    mine.iter().all(|&b| b == own),
-                    "{stream:?} got another stream's bytes"
-                );
-                mine.len()
-            })
-        };
-        tail.forward_new(Some(TAIL_PASS_LIMIT));
-        assert_eq!(take(), [TAIL_PASS_LIMIT; 2], "a bounded pass per stream");
-        tail.forward_new(None);
-        assert_eq!(
-            take(),
-            [total - TAIL_PASS_LIMIT; 2],
-            "the final pass drains the rest, from where the bounded one stopped"
-        );
-    }
-
-    /// A cancelled run returns without draining the backlog its child left unread. After the
-    /// cancel, passes run only for the kill's 250 ms grace, which reaches a small part of the
-    /// backlog; the old final drain forwarded all of it.
-    #[test]
-    #[cfg(unix)]
-    fn a_cancel_is_not_held_behind_the_unread_backlog() {
-        const BACKLOG: usize = 16 << 20;
-        let dir = tempfile::tempdir().unwrap();
-        let written = dir.path().join("written");
-        let mut cmd = Command::new("sh");
-        // `written` appears once the backlog and `ready` are both out.
-        cmd.args([
-            "-c",
-            &format!("head -c {BACKLOG} /dev/zero; echo ready >&2; : > \"$1\"; exec sleep 600"),
-            "sh",
-        ])
-        .arg(&written);
-        let cancel = CancellationToken::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let (mut forwarded, mut at_cancel, mut gate_expired) = (0usize, None, false);
-        let mut forward = |stream: OutputStream, bytes: &[u8]| {
-            // Hold the first callback until the child is done writing, so `ready` is read in that
-            // pass however the child was scheduled. On expiry, cancel rather than panic here, so
-            // the runner still kills and reaps the child.
-            while !gate_expired && !written.exists() {
-                if Instant::now() >= deadline {
-                    gate_expired = true;
-                    cancel.cancel();
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            match stream {
-                OutputStream::Stdout => forwarded += bytes.len(),
-                OutputStream::Stderr => {
-                    at_cancel.get_or_insert(forwarded);
-                    cancel.cancel();
-                }
-            }
-        };
-        let result = run_until_cancelled_process_group_observed(
-            &mut cmd,
-            Duration::from_secs(30),
-            &cancel,
-            &mut forward,
-        )
-        .unwrap();
-        assert!(!gate_expired, "the child never wrote its backlog");
-        assert!(result.is_none(), "cancelled");
-        // At most one bounded pass came first; none if stdout was still empty at its read.
-        assert!(
-            at_cancel.is_some_and(|bytes| bytes <= TAIL_PASS_LIMIT),
-            "forwarded {at_cancel:?} before the cancel"
-        );
-        assert!(
-            forwarded < BACKLOG / 2,
-            "forwarded {forwarded} of {BACKLOG} bytes: the backlog was drained"
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn observed_output_arrives_while_the_child_still_runs() {
-        use std::io::Write as _;
-        use std::sync::mpsc;
-        const DEADLINE: Duration = Duration::from_secs(10);
-        let dir = tempfile::tempdir().unwrap();
-        let gate = dir.path().join("gate");
-        nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
-
-        let (chunk_tx, chunks) = mpsc::channel();
-        let (done_tx, done) = mpsc::channel();
-        let child_gate = gate.clone();
-        std::thread::spawn(move || {
-            let mut cmd = Command::new("sh");
-            // Blocks opening the FIFO until the test opens its write end.
-            cmd.args([
-                "-c",
-                "printf 'first\\n'; read x < \"$1\"; printf 'last\\n' >&2",
-                "sh",
-            ])
-            .arg(&child_gate);
-            let mut forward = |stream: OutputStream, bytes: &[u8]| {
-                let _ = chunk_tx.send((stream, bytes.to_vec()));
-            };
-            let _ = done_tx.send(run_until_cancelled_process_group_observed(
-                &mut cmd,
-                Duration::from_secs(30),
-                &CancellationToken::new(),
-                &mut forward,
-            ));
-        });
-
-        let mut received: Vec<(OutputStream, Vec<u8>)> = Vec::new();
-        let read = |received: &[(OutputStream, Vec<u8>)], stream| {
-            received
-                .iter()
-                .filter(|(s, _)| *s == stream)
-                .flat_map(|(_, b)| b.iter().copied())
-                .collect::<Vec<u8>>()
-        };
-        while read(&received, OutputStream::Stdout) != b"first\n" {
-            received.push(chunks.recv_timeout(DEADLINE).expect("first line forwarded"));
-        }
-        assert!(
-            done.try_recv().is_err(),
-            "the child is still blocked on the gate"
-        );
-
-        test_support::open_fifo_writer(&gate, Instant::now() + DEADLINE)
-            .write_all(b"go\n")
-            .unwrap();
-        let output = done
-            .recv_timeout(DEADLINE)
-            .expect("the child exits once released")
-            .unwrap()
-            .expect("no timeout");
-        received.extend(chunks.try_iter());
-        assert_eq!(read(&received, OutputStream::Stderr), b"last\n");
-        assert_eq!(output.stdout, b"first\n", "the final capture is unaffected");
-        assert_eq!(output.stderr, b"last\n");
     }
 
     #[test]

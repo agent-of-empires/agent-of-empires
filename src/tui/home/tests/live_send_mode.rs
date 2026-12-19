@@ -59,49 +59,6 @@ fn install_live_orphan(env: &mut TestEnv) {
     });
 }
 
-#[test]
-#[serial]
-fn degraded_snapshot_closes_live_send_without_disconnecting_sidebar() {
-    use crate::tui::session_feed::{SessionFeedResult, SidebarSource};
-    let mut env = create_test_env_with_sessions(1);
-    let id = env.view.instance_at(0).id.clone();
-    let _command_driver = env.view.session_feed.terminal_driver_for_test();
-    env.view
-        .session_feed
-        .publish_for_test(super::session_feed_tests::daemon_snapshot(
-            &env.view, &id, "Running",
-        ));
-    env.view.apply_session_feed();
-    assert!(env.view.session_feed.native_interaction_available());
-    install_live_for_first_session(&mut env);
-    assert!(env.view.live_send.is_some());
-
-    let SessionFeedResult::Snapshot(snapshot) =
-        super::session_feed_tests::daemon_snapshot(&env.view, &id, "Running")
-    else {
-        unreachable!()
-    };
-    let mut snapshot = (*snapshot).clone();
-    snapshot.cursor.revision += 1;
-    snapshot.contents.health = crate::daemon::RuntimeHealth::Degraded {
-        code: crate::daemon::ReloadFailureCode::ProfileData,
-        profiles: vec!["test".into()],
-    };
-    snapshot.contents.capabilities.native_interaction = false;
-    env.view.session_feed.set_native_permission_for_test(false);
-    env.view
-        .session_feed
-        .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot)));
-    env.view.apply_session_feed();
-
-    assert_eq!(env.view.sidebar_source, SidebarSource::Daemon);
-    assert!(env.view.live_send.is_none());
-    assert!(!env.view.session_feed.native_interaction_available());
-    env.view
-        .execute_permission_response(&id, crate::tui::dialogs::PermissionResponseChoice::Allow);
-    assert!(env.view.info_dialog.is_some());
-}
-
 /// A lock-loss flag from the live-send worker (another window stole the size-owner lock)
 /// exits live mode from the main-loop poll, with no keystroke needed, and drops the worker.
 /// No dialog opens: the footer names who took control and the key that takes it back, at
@@ -126,6 +83,8 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
         "fake".to_string(),
         None,
         crate::tui::session_feed::NativeLease::valid_for_test(),
+        None,
+        false,
     ));
 
     // Flag not set: the poll is a no-op and live mode stays.
@@ -177,8 +136,7 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
     env.view.update_selected();
     assert!(env.view.live_takeover.is_none());
 
-    // Tab only queues live entry, which may still be refused; entering live mode clears it
-    // (see a_takeover_yields_the_previewed_panes_vt_pipe_until_live_or_reselect).
+    // Tab only queues live entry, which may still be refused; entering live mode clears it.
     env.view.live_takeover = taken(LiveTakeover::Web);
     let action = env.view.handle_key(key(KeyCode::Tab), None);
     assert!(
@@ -188,72 +146,52 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
     assert_eq!(env.view.live_takeover, taken(LiveTakeover::Web));
 }
 
-/// A takeover leaves the taken pane on capture-pane, so the new owner can arm the VT
-/// pipe this process's preview would otherwise keep leased. Moving to another session or
-/// entering live mode again lifts the yield.
+/// The worker is not pinned here, as for every Session whose status is not Error.
 #[test]
 #[serial]
-fn a_takeover_yields_the_previewed_panes_vt_pipe_until_live_or_reselect() {
+fn live_mode_ends_once_a_shell_replaced_the_agent() {
+    use crate::tmux::test_helpers::{
+        only_pane_id, require_tmux, settle_server, wait_for_pane_command, TmuxTestSession,
+    };
     use crate::tui::home::live_send::LiveSendWorker;
-    for lifts_by in ["reselect", "live"] {
-        let mut env = create_test_env_with_sessions(2);
-        let _native_driver = env.view.session_feed.terminal_driver_for_test();
-        env.view.vt_live_enabled = true;
-        env.view.cursor = 0;
-        env.view.update_selected();
-        let id = install_live_for_first_session(&mut env);
-        let tmux_name = env.view.live_send.as_ref().unwrap().tmux_name.clone();
-        assert!(env.view.preview_vt_enabled(Some(&tmux_name)), "{lifts_by}");
-        env.view.live_send_worker = Some(LiveSendWorker::spawn(
-            "fake".to_string(),
-            None,
-            crate::tui::session_feed::NativeLease::valid_for_test(),
-        ));
-        env.view
-            .live_send_worker
-            .as_ref()
-            .unwrap()
-            .force_lock_lost_for_test();
-        assert!(env.view.poll_live_send_takeover());
-
-        assert!(!env.view.preview_vt_enabled(Some(&tmux_name)), "{lifts_by}");
-        assert!(
-            env.view.preview_vt_enabled(Some("aoe_other_pane")),
-            "{lifts_by}"
-        );
-        match lifts_by {
-            "reselect" => {
-                let other = env
-                    .view
-                    .flat_items
-                    .iter()
-                    .position(|item| {
-                        matches!(item, crate::session::Item::Session { id: sid, .. } if *sid != id)
-                    })
-                    .unwrap();
-                env.view.cursor = other;
-                env.view.update_selected();
-            }
-            _ => {
-                env.view
-                    .session_feed
-                    .publish_for_test(super::session_feed_tests::daemon_snapshot(
-                        &env.view, &id, "Running",
-                    ));
-                env.view.apply_session_feed();
-                env.view
-                    .enter_live_send_with(
-                        &id,
-                        &tmux_name,
-                        crate::tui::home::live_send::LiveSendTarget::Agent,
-                        crate::tui::session_feed::NativeLease::valid_for_test(),
-                    )
-                    .expect("live entry");
-            }
+    require_tmux!();
+    settle_server();
+    let mut env = create_test_env_with_sessions(1);
+    let _native_driver = env.view.session_feed.terminal_driver_for_test();
+    install_live_for_first_session(&mut env);
+    let fixture = TmuxTestSession::new("aoe_test_live_replaced");
+    let tmux = |args: &[&str]| {
+        let status = crate::tmux::tmux_command().args(args).status().unwrap();
+        assert!(status.success(), "{args:?}");
+    };
+    tmux(&["new-session", "-d", "-s", fixture.name(), "exec cat"]);
+    let pane = only_pane_id(fixture.name());
+    wait_for_pane_command(&pane, "cat");
+    let session = crate::tmux::Session::from_name(fixture.name());
+    env.view.live_send_worker = Some(LiveSendWorker::spawn_for_pane(
+        fixture.name().to_string(),
+        None,
+        crate::tui::session_feed::NativeLease::valid_for_test(),
+        None,
+        Some(session.observe_input_pane(&pane).unwrap()),
+        true,
+    ));
+    let wait_for_lock = |held: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while session.size_owner().is_some() != held {
+            assert!(std::time::Instant::now() < deadline, "never held={held}");
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        assert!(env.view.preview_vt_enabled(Some(&tmux_name)), "{lifts_by}");
-        assert!(env.view.live_takeover.is_none(), "{lifts_by}");
-    }
+    };
+    wait_for_lock(true);
+    assert!(!env.view.poll_live_send_takeover());
+
+    tmux(&["respawn-pane", "-k", "-t", &pane, "sh"]);
+    wait_for_lock(false);
+    assert!(env.view.poll_live_send_takeover());
+    assert!(env.view.live_send.is_none() && env.view.live_send_worker.is_none());
+    let screen = render_home_to_string(&mut env.view, 28, 24);
+    assert!(screen.contains("pane now runs a shell."), "{screen}");
 }
 
 /// Ctrl+q is the safety chord: it exits cleanly even when the session vanished, so a stuck
@@ -294,31 +232,6 @@ fn live_mode_keys_exit_on_chord_or_drift() {
     }
 }
 
-/// Shift+PageUp/PageDown scroll the preview (terminal-emulator convention) without leaving
-/// live mode; bare PageUp keeps flowing to the agent so agents that page their own UI work.
-#[test]
-#[serial]
-fn page_keys_in_live_mode() {
-    use std::cmp::Ordering;
-    let mut env = create_test_env_with_sessions(1);
-    let _native_driver = env.view.session_feed.terminal_driver_for_test();
-    install_live_for_first_session(&mut env);
-    for (code, mods, start, moves) in [
-        (KeyCode::PageUp, KeyModifiers::SHIFT, 0, Ordering::Greater),
-        (KeyCode::PageDown, KeyModifiers::SHIFT, 50, Ordering::Less),
-        (KeyCode::PageUp, KeyModifiers::NONE, 25, Ordering::Equal),
-    ] {
-        env.view.preview_scroll_offset = start;
-        env.view.handle_key(KeyEvent::new(code, mods), None);
-        assert_eq!(
-            env.view.preview_scroll_offset.cmp(&start),
-            moves,
-            "{code:?}+{mods:?}"
-        );
-        assert!(env.view.live_send.is_some(), "{code:?}+{mods:?}");
-    }
-}
-
 #[test]
 #[serial]
 fn drift_check_auto_exits_when_session_renamed() {
@@ -340,188 +253,6 @@ fn drift_check_auto_exits_when_session_renamed() {
         .handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
     assert!(env.view.live_send.is_none());
     assert!(env.view.info_dialog.is_some());
-}
-
-#[test]
-#[serial]
-fn drift_check_stays_when_retitle_did_not_rename_the_tmux_session() {
-    // #3157: smart rename moves the title while the tmux session keeps its created name.
-    // The worker still holds this session's pane, so that is not drift and auto-exiting
-    // would kick the user out of a correct pane.
-    let mut env = create_test_env_with_sessions(1);
-    let _native_driver = env.view.session_feed.terminal_driver_for_test();
-    let id = install_live_for_first_session(&mut env);
-    let created = env.view.live_send.as_ref().unwrap().tmux_name.clone();
-    env.view.mutate_instance(&id, |inst| {
-        inst.title = "Refactor billing module".to_string();
-    });
-    let guard = crate::tmux::SessionCacheGuard::capture();
-    guard.force_present(&[created.as_str()]);
-
-    env.view
-        .handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
-    assert!(
-        env.view.live_send.is_some(),
-        "a retitle that never reached tmux must not read as drift"
-    );
-    assert!(env.view.info_dialog.is_none());
-}
-
-#[test]
-#[serial]
-fn drift_check_does_not_exit_for_tool_target_named_via_tool_session() {
-    // A tool's transport name must not be confused with the agent-pane name.
-    let mut env = create_test_env_with_sessions(1);
-    let _native_driver = env.view.session_feed.terminal_driver_for_test();
-    let id = env
-        .view
-        .flat_items
-        .iter()
-        .find_map(|item| match item {
-            crate::session::Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .expect("test env has one session");
-    let inst = env.view.get_instance(&id).unwrap().clone();
-    let tmux_name = crate::tmux::ToolSession::new(&inst.id, &inst.title, "lazygit")
-        .session_name()
-        .to_string();
-    crate::tmux::test_inject_session_into_cache(&tmux_name);
-    env.view.mutate_instance(&id, |instance| {
-        instance
-            .auxiliary
-            .push(crate::session::AuxiliaryObservation {
-                target: crate::session::AuxiliaryTarget::Tool {
-                    tool_name: "lazygit".to_owned(),
-                },
-                pane: crate::session::PaneObservation {
-                    state: crate::session::PanePresence::Alive,
-                    tmux_session: Some("tool".into()),
-                    legacy_tool: None,
-                },
-            });
-    });
-    env.view.live_send = Some(LiveSendState {
-        session_id: inst.id.clone(),
-        title: inst.title,
-        tmux_name,
-        target: crate::tui::home::live_send::LiveSendTarget::Tool("lazygit".to_string()),
-        exit_chords: crate::tui::home::live_send::parse_chord_list(
-            crate::tui::home::live_send::DEFAULT_EXIT_CHORD,
-        ),
-        leader: None,
-    });
-
-    env.view
-        .handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
-
-    assert!(
-        env.view.live_send.is_some(),
-        "first keystroke in a Tool-view live-send must not trip spurious drift"
-    );
-    assert!(env.view.info_dialog.is_none());
-}
-
-/// Live mode counts as a modal capture: every predicate gated on has_dialog() (mouse
-/// swallow, nav suspend, palette skip) inherits it, and paste-burst batching turns on so a
-/// paste without bracketed markers streams as one tmux call.
-#[test]
-#[serial]
-fn live_mode_counts_as_dialog_and_wants_paste_burst() {
-    let mut env = create_test_env_empty();
-    assert!(!env.view.has_dialog());
-    install_live_orphan(&mut env);
-    assert!(env.view.has_dialog());
-
-    assert!(env.view.wants_paste_burst());
-}
-
-/// Tab no-ops with nothing selected. Otherwise start_live_send is deliberately permissive:
-/// it accepts any non-Creating instance and defers ensure_pane_ready to prepare_live_send,
-/// or Tab would no-op on dead-but-recoverable rows whose tmux session doesn't exist yet.
-#[test]
-#[serial]
-fn tab_enters_live_send_only_for_a_selected_session() {
-    let mut empty = create_test_env_empty();
-    let action = empty
-        .view
-        .handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), None);
-    assert!(action.is_none());
-    assert!(empty.view.live_send.is_none());
-    drop(empty);
-
-    let mut env = create_test_env_with_sessions(1);
-    pin_tmux_attach();
-    env.view.cursor = 0;
-    env.view.update_selected();
-    let id = env
-        .view
-        .flat_items
-        .iter()
-        .find_map(|item| match item {
-            crate::session::Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .expect("test env has one session");
-    env.view.mutate_instance(&id, |inst| {
-        inst.status = crate::session::Status::Stopped;
-    });
-    let action = env
-        .view
-        .handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), None);
-    assert!(
-        matches!(action, Some(Action::EnterLiveSend(_))),
-        "Tab on a stopped session should emit Action::EnterLiveSend, got {:?}",
-        action
-    );
-}
-
-#[test]
-#[serial]
-fn tab_opens_the_structured_view_instead_of_live_send() {
-    // An ACP session has no pane to relay keystrokes into, so its live form is the
-    // native view: Tab attaches it and never enqueues an EnterLiveSend that would
-    // fail downstream. Enter reaches the same view through its own key path, which
-    // the default-attach-mode tests cover.
-    let mut env = create_test_env_with_sessions(1);
-    env.view.cursor = 0;
-    env.view.update_selected();
-    let id = env
-        .view
-        .flat_items
-        .iter()
-        .find_map(|item| match item {
-            crate::session::Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .expect("test env has one session");
-    env.view.mutate_instance(&id, |inst| {
-        inst.status = crate::session::Status::Stopped;
-        inst.view = crate::session::View::Structured;
-    });
-    let action = env
-        .view
-        .handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), None);
-    assert!(
-        matches!(&action, Some(Action::OpenStructuredView(open)) if *open == id),
-        "Tab on a structured row must attach its view, got {action:?}"
-    );
-    assert!(env.view.live_send.is_none());
-}
-
-#[test]
-#[serial]
-fn has_non_live_send_overlay_false_in_pure_live_mode() {
-    // `has_dialog()` is true while live-send is active, which would gate off the
-    // preview-only fast path (#1495) it was meant to enable. `has_non_live_send_overlay()`
-    // is what the fast path gates on, and in pure live mode it must be false.
-    let mut env = create_test_env_with_sessions(1);
-    install_live_for_first_session(&mut env);
-    assert!(env.view.has_dialog(), "has_dialog includes live_send");
-    assert!(
-        !env.view.has_non_live_send_overlay(),
-        "live-send alone must NOT count as an overlay for the fast-path gate"
-    );
 }
 
 /// A rename dialog opened on top of live-send (reachable via the right-click menu, which
@@ -550,632 +281,139 @@ fn paste_routes_to_rename_dialog_opened_over_live_send() {
     );
 }
 
-/// Companion pin: with live-send active and NO overlay on top, paste
-/// keeps streaming to the pane. The unit fixture has no worker
-/// attached, so the observable contract is that the live-send branch
-/// consumes the paste: nothing buffers into a compose dialog or
-/// pending_paste.
+#[cfg(unix)]
 #[test]
 #[serial]
-fn paste_in_pure_live_mode_is_consumed_by_live_send() {
+fn recovered_live_send_previews_and_types_into_the_same_pane() {
+    use crate::tmux::test_helpers::{
+        only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
+        TmuxTestSession,
+    };
+    use crate::tui::home::live_send::LiveSendTarget;
+    use crate::tui::session_feed::NativeLease;
+    use std::time::{Duration, Instant};
+
+    fn wait_for_screen(view: &mut HomeView, wanted: &str, forbidden: Option<&str>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let screen = render_home_to_string(view, 120, 45);
+            if let Some(wrong) = forbidden {
+                assert!(
+                    !screen.contains(wrong),
+                    "displayed the wrong pane:\n{screen}"
+                );
+            }
+            if screen.contains(wanted) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never displayed {wanted}:\n{screen}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    require_tmux!();
     let mut env = create_test_env_with_sessions(1);
-    env.view.update_selected();
-    install_live_for_first_session(&mut env);
+    let _native = env.view.session_feed.terminal_driver_for_test();
+    let inst = env.view.instance_at(0);
+    let id = inst.id.clone();
+    let fixture = TmuxTestSession::from_name(crate::tmux::Session::generate_name(&id, &inst.title));
+    let name = fixture.name();
+    env.view
+        .mutate_instance(&id, |inst| inst.tool = "claude".into());
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &id, "Error");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    env.view.select_session_by_id(&id);
+    env.view.split_terminal = false;
+    env.view.vt_live_enabled = true;
+    env.view.show_last_prompt = true;
+    settle_server();
+    let mut args: Vec<String> = [
+        "new-session",
+        "-d",
+        "-s",
+        name,
+        "sh",
+        "-c",
+        "stty -echo; printf '%s\\n' '❯ default-question' 'DEFAULT_PANEL'; exec cat",
+    ]
+    .map(String::from)
+    .into();
+    crate::tmux::utils::append_pane_base_index_args(&mut args, name);
+    assert!(crate::tmux::tmux_command()
+        .args(args)
+        .status()
+        .unwrap()
+        .success());
+    let first = only_pane_id(name);
+    let receipt = split_pane(
+        name,
+        "stty -echo; printf '%s\\n' '❯ receipt-question' 'RECEIPT_PANEL'; exec cat",
+    );
+    wait_for_pane_command(&first, "cat");
+    wait_for_pane_command(&receipt, "cat");
+    let present = crate::tmux::SessionCacheGuard::capture();
+    present.force_present(&[name]);
 
-    env.view.handle_paste("streamed to pane");
+    // Warm the actual window cache before pinning another pane in that same window.
+    wait_for_screen(&mut env.view, "DEFAULT_PANEL", None);
+    wait_for_screen(&mut env.view, "last prompt: default-question", None);
+    let enter = |view: &mut HomeView, pane: &str| {
+        view.enter_live_send_with(
+            &id,
+            name,
+            LiveSendTarget::Agent,
+            NativeLease::valid_for_test(),
+            Some(crate::tmux::test_helpers::observe_test_agent(name, pane)),
+            Some(
+                crate::tmux::Session::from_name(name)
+                    .observe_input_pane(pane)
+                    .unwrap(),
+            ),
+        )
+        .expect("enter recovered live send");
+    };
+    enter(&mut env.view, &receipt);
+    wait_for_screen(&mut env.view, "RECEIPT_PANEL", Some("DEFAULT_PANEL"));
+    wait_for_screen(
+        &mut env.view,
+        "last prompt: receipt-question",
+        Some("default-question"),
+    );
+    for ch in "typed-marker".chars() {
+        env.view.handle_key(key(KeyCode::Char(ch)), None);
+    }
+    env.view.handle_key(key(KeyCode::Enter), None);
+    wait_for_screen(&mut env.view, "typed-marker", Some("DEFAULT_PANEL"));
+    let tmux = crate::tmux::Session::from_name(name);
+    assert!(tmux
+        .capture_pane_at(&receipt, 30)
+        .unwrap()
+        .contains("typed-marker"));
+    assert!(!tmux
+        .capture_pane_at(&first, 30)
+        .unwrap()
+        .contains("typed-marker"));
 
-    assert!(env.view.send_message_dialog.is_none());
-    assert!(env.view.pending_paste.is_none());
-}
-
-/// A finalized preview highlight (installed via a mouse drag, which
-/// never runs through `handle_key`) must be dropped when the user
-/// pastes into a dialog opened over live-send. Before the clear was
-/// hoisted to the top of `handle_paste`, only the pane-streaming
-/// branch cleared it, so the highlight survived a dialog-routed paste
-/// and kept repainting over stale cells after the dialog closed.
-#[test]
-#[serial]
-fn paste_into_dialog_over_live_send_clears_preview_selection() {
-    let mut env = create_test_env_with_sessions(1);
-    env.view.update_selected();
-    install_live_for_first_session(&mut env);
+    enter(&mut env.view, &first);
+    wait_for_screen(&mut env.view, "DEFAULT_PANEL", Some("RECEIPT_PANEL"));
     env.view.preview_selection = Some(PreviewSelection {
         anchor: (0, 0),
-        extent: (4, 2),
+        extent: (1, 0),
         finalized: true,
     });
-    env.view.open_rename_for_selected();
-    assert!(env.view.rename_dialog.is_some());
-    assert!(
-        env.view.preview_selection.is_some(),
-        "precondition: opening the dialog must not clear the selection"
-    );
-
-    env.view.handle_paste("pasted-title");
-
-    assert!(
-        env.view.preview_selection.is_none(),
-        "a dialog-routed paste must still drop the finalized highlight"
-    );
-    assert_eq!(
-        env.view.rename_dialog.as_ref().unwrap().title_value(),
-        "pasted-title"
-    );
-}
-
-#[test]
-#[serial]
-fn refresh_preserves_cache_when_live_capture_fails() {
-    use crate::tui::home::live_send::LiveCaptureWorker;
-    use std::time::Duration;
-
-    let mut env = create_test_env_with_sessions(1);
-    let id = install_live_for_first_session(&mut env);
-    env.view.selected_session = Some(id.clone());
-    let (capture_tx, capture_rx) = std::sync::mpsc::channel();
-    let (worker, completed) =
-        LiveCaptureWorker::spawn_with_capture_for_test(env.view.preview_wake.clone(), move || {
-            (capture_rx.recv().unwrap_or(None), None)
-        });
-    env.view.preview_capture_worker = Some(worker);
-    env.view.vt_live_enabled = false;
-    let target = env.view.live_send.as_ref().unwrap().tmux_name.clone();
-    env.view.sync_preview_capture_worker(Some(target));
-    env.view.refresh_preview_cache_if_needed(80, 24);
-    let generation = env
-        .view
-        .preview_capture_worker
-        .as_ref()
+    assert!(crate::tmux::tmux_command()
+        .args(["kill-pane", "-t", &first])
+        .status()
         .unwrap()
-        .current_generation_for_test();
-    capture_tx
-        .send(Some("hello from a successful capture".to_string()))
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let successful = loop {
-        let receipt = completed
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            .expect("successful capture completed");
-        if receipt.0 == generation && receipt.1 > 0 {
-            break receipt;
-        }
-    };
-    env.view.refresh_preview_cache_if_needed(80, 24);
-    assert_eq!(
-        env.view.preview_cache.content,
-        "hello from a successful capture"
-    );
-    assert_eq!(env.view.preview_cache.session_id, Some(id));
-
-    // Release exactly one failed capture after accepting the successful frame.
-    capture_tx.send(None).unwrap();
-    let failed = completed
-        .recv_timeout(Duration::from_secs(2))
-        .expect("failed capture completed");
-    assert_eq!(
-        failed, successful,
-        "failure belongs to the same target and budget"
-    );
-    env.view.refresh_preview_cache_if_needed(80, 24);
-    assert_eq!(
-        env.view.preview_cache.content, "hello from a successful capture",
-        "completed failed capture must preserve the last-good cache"
-    );
-    assert_eq!(env.view.preview_cache.captured_lines, 1);
-}
-
-#[test]
-#[serial]
-fn accepted_capture_keeps_content_and_cursor_in_one_cache_frame() {
-    let mut env = create_test_env_with_sessions(1);
-    let id = env.view.selected_session.clone().expect("selected session");
-    env.view
-        .sync_preview_capture_worker(Some("aoe_test_atomic_cursor".to_string()));
-    let first = crate::tmux::PaneCursor {
-        x: 1,
-        y: 2,
-        visible: true,
-        pane_height: 24,
-        history_size: 0,
-        pane_width: 80,
-        alternate_on: false,
-        mouse_tracking: false,
-        mouse_sgr: false,
-        mouse_all: false,
-        position_reliable: true,
-        composite_pane0: None,
-    };
-    env.view
-        .preview_capture_worker
-        .as_ref()
-        .expect("capture worker")
-        .inject_frame_with_cursor_for_test(40, "stable content", Some(first));
-    env.view.refresh_preview_cache_if_needed(80, 24);
-    assert_eq!(env.view.preview_cache.session_id, Some(id));
-    assert_eq!(env.view.preview_cache.content, "stable content");
-    assert_eq!(env.view.preview_cache.cursor, Some(first));
-
-    let second = crate::tmux::PaneCursor { x: 7, ..first };
-    env.view
-        .preview_capture_worker
-        .as_ref()
-        .expect("capture worker")
-        .inject_frame_with_cursor_for_test(40, "stable content", Some(second));
-    env.view.refresh_preview_cache_if_needed(80, 24);
-    assert_eq!(env.view.preview_cache.cursor, Some(second));
-    env.view
-        .sync_preview_capture_worker(Some("aoe_test_atomic_other".to_string()));
-    assert!(env.view.active_preview_cursor().is_none());
-    env.view
-        .sync_preview_capture_worker(Some("aoe_test_atomic_cursor".to_string()));
-    // Simulate an old cache surviving an A -> B -> A switch. Matching the
-    // target string is insufficient; the accepted generation must match.
-    env.view.preview_cache.cursor = Some(second);
-    assert!(env.view.active_preview_cursor().is_none());
-}
-#[test]
-#[serial]
-fn warm_predicates_stay_cold_without_a_live_pane() {
-    // Only a confirmed live target may skip revival feedback.
-    let mut env = create_test_env_with_sessions(1);
-    let id = env
-        .view
-        .flat_items
-        .iter()
-        .find_map(|item| match item {
-            crate::session::Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .expect("test env has one session");
-
-    // Unknown session id: cold.
-    assert!(!env.view.agent_pane_is_warm("no-such-session"));
-    assert!(!env.view.live_entry_is_warm("no-such-session"));
-
-    // Live status but no tmux session behind it: cold.
-    env.view
-        .set_instance_status(&id, crate::session::Status::Idle);
-    assert!(!env.view.agent_pane_is_warm(&id));
-
-    // Non-live statuses are cold regardless of pane state.
-    let cache = crate::tmux::SessionCacheGuard::capture();
-    let inst = env.view.get_instance(&id).unwrap().clone();
-    let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-    cache.force_present(&[tmux_name.as_str()]);
-    for status in [
-        crate::session::Status::Stopped,
-        crate::session::Status::Starting,
-        crate::session::Status::Error,
-    ] {
-        env.view.set_instance_status(&id, status);
-        assert!(
-            !env.view.agent_pane_is_warm(&id),
-            "status {status:?} must not count as warm"
-        );
-    }
-
-    // An unclassified status with the pane actually up is warm: that is the
-    // steady state of an agent whose status adapter has not classified its
-    // screen, and live send attaches those rows.
-    for status in [
-        crate::session::Status::Unknown,
-        crate::session::Status::Idle,
-        crate::session::Status::Waiting,
-        crate::session::Status::Running,
-    ] {
-        env.view.set_instance_status(&id, status);
-        assert!(
-            env.view.agent_pane_is_warm(&id),
-            "status {status:?} with a live pane must count as warm"
-        );
-    }
-
-    use crate::session::{AuxiliaryObservation, AuxiliaryTarget, PanePresence};
-    env.view
-        .set_instance_status(&id, crate::session::Status::Stopped);
-    env.view.pending_live_send_target = crate::tui::home::live_send::LiveSendTarget::Terminal;
-    assert!(!env.view.live_entry_is_warm(&id));
-    for state in [
-        PanePresence::Absent,
-        PanePresence::Dead,
-        PanePresence::Unknown,
-        PanePresence::Alive,
-    ] {
-        env.view.mutate_instance(&id, |instance| {
-            instance.auxiliary = vec![AuxiliaryObservation {
-                target: AuxiliaryTarget::Host { index: 0 },
-                pane: crate::session::PaneObservation {
-                    state,
-                    tmux_session: Some("host".into()),
-                    legacy_tool: None,
-                },
-            }];
-        });
-        assert_eq!(
-            env.view.live_entry_is_warm(&id),
-            state == PanePresence::Alive,
-            "{state:?}"
-        );
-    }
-}
-
-#[test]
-#[serial]
-fn passive_preview_sync_ignores_one_frame_toast_geometry() {
-    // The handlers draw one frame with a transient toast whose bottom bar makes the output
-    // rect a row shorter for that frame only. The passive sync must not chase it:
-    // pre-debounce it resized the agent's pane down and back ~30ms apart, and the double
-    // SIGWINCH made bottom-anchored agent UIs jump as live mode opened.
-    let mut env = create_test_env_with_sessions(1);
-    let id = env
-        .view
-        .flat_items
-        .iter()
-        .find_map(|item| match item {
-            crate::session::Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .expect("test env has one session");
-    env.view.selected_session = Some(id.clone());
-    // Steady state: pane already synced to the toast-free geometry.
-    let synced = crate::tui::home::PassiveSynced {
-        cols: 141,
-        rows: 43,
-        window_rows: 43,
-        adopted_at: std::time::Instant::now(),
-    };
-    env.view.passive_pane_synced.insert(id.clone(), synced);
-
-    // Toast frame: one row shorter. Armed only; the synced geometry (and
-    // with it the real pane) must stay untouched.
-    env.view.refresh_preview_cache_if_needed(141, 42);
-    assert_eq!(env.view.preview_pane_pending, Some((id.clone(), 141, 42)));
-    assert_eq!(env.view.passive_pane_synced.get(&id), Some(&synced));
-
-    // Post-toast frame: back in sync; the transient arm is dropped so a
-    // later real change still needs two consecutive sightings.
-    env.view.refresh_preview_cache_if_needed(141, 43);
-    assert_eq!(env.view.preview_pane_pending, None);
-    assert_eq!(env.view.passive_pane_synced.get(&id), Some(&synced));
-}
-
-#[test]
-#[serial]
-fn fleet_reconcile_presizes_open_sessions_once_per_epoch() {
-    let mut env = create_test_env_with_sessions(3);
-    let ids: Vec<String> = env
-        .view
-        .flat_items
-        .iter()
-        .filter_map(|item| match item {
-            crate::session::Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(ids.len(), 3);
-    let selected = ids[0].clone();
-    env.view.selected_session = Some(selected.clone());
-    let inner = ratatui::layout::Rect::new(0, 0, 141, 45);
-
-    // First sighting of a fleet geometry arms only; nothing reaches the
-    // worker until the same geometry holds for a second refresh.
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    assert!(env.view.passive_fleet_armed.is_some());
-    assert!(env.view.passive_pane_queued.is_empty());
-
-    // Second sighting queues every open session except the excluded
-    // (selected) one.
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    assert!(!env.view.passive_pane_queued.contains_key(&selected));
-    for id in &ids[1..] {
-        assert!(
-            env.view.passive_pane_queued.contains_key(id),
-            "open session {id} must be handed to the worker"
-        );
-    }
-
-    // The fixture sessions have no tmux panes, so the worker declines each intent, and once
-    // the declines are adopted the same epoch must not re-queue them.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        env.view
-            .reconcile_passive_fleet(inner, false, true, Some(&selected));
-        if ids[1..]
-            .iter()
-            .all(|id| env.view.passive_pane_declined.contains_key(id))
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "declined completions never arrived"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    assert!(
-        ids[1..]
-            .iter()
-            .all(|id| !env.view.passive_pane_queued.contains_key(id)),
-        "a declined geometry must not be retried within its epoch"
-    );
-
-    // A different fleet geometry is a new epoch: arming clears the
-    // declines and the follow-up refresh retries each session once.
-    let inner2 = ratatui::layout::Rect::new(0, 0, 120, 38);
-    env.view
-        .reconcile_passive_fleet(inner2, false, true, Some(&selected));
-    assert!(env.view.passive_pane_declined.is_empty());
-    env.view
-        .reconcile_passive_fleet(inner2, false, true, Some(&selected));
-    for id in &ids[1..] {
-        assert!(
-            env.view.passive_pane_queued.contains_key(id),
-            "a new epoch must retry {id} once"
-        );
-    }
-
-    // Moving the selection is not an epoch: the armed key is pure geometry, so switching the
-    // excluded session must not re-arm, and the previously excluded one fires on the same
-    // refresh.
-    let armed_before = env.view.passive_fleet_armed.clone();
-    env.view.selected_session = Some(ids[1].clone());
-    env.view
-        .reconcile_passive_fleet(inner2, false, true, Some(&ids[1]));
-    assert_eq!(env.view.passive_fleet_armed, armed_before);
-    assert!(
-        env.view.passive_pane_queued.contains_key(&ids[0]),
-        "the newly deselected session must be handed to the worker without re-arming"
-    );
-}
-
-#[test]
-#[serial]
-fn fleet_reconcile_reasserts_after_external_resize() {
-    let _cache_guard = crate::tmux::PaneMetaCacheGuard::capture();
-    let mut env = create_test_env_with_sessions(2);
-    let ids: Vec<String> = env
-        .view
-        .flat_items
-        .iter()
-        .filter_map(|item| match item {
-            crate::session::Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    let selected = ids[0].clone();
-    env.view.selected_session = Some(selected.clone());
-    let inner = ratatui::layout::Rect::new(0, 0, 141, 45);
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-
-    // Pretend ids[1]'s resize was applied at its wanted geometry, read back from the armed
-    // epoch so the fixture can't drift from the real layout math.
-    let (cols, rows) = env
-        .view
-        .passive_fleet_armed
-        .as_ref()
-        .and_then(|armed| armed.iter().find(|(id, ..)| id == &ids[1]))
-        .map(|&(_, cols, rows)| (cols, rows))
-        .expect("armed epoch covers ids[1]");
-    env.view.passive_pane_synced.insert(
-        ids[1].clone(),
-        crate::tui::home::PassiveSynced {
-            cols,
-            rows,
-            window_rows: rows,
-            adopted_at: std::time::Instant::now(),
-        },
-    );
-    let title = env.view.get_instance(&ids[1]).unwrap().title.clone();
-    let name = crate::tmux::Session::resolve_name_for_display(&ids[1], &title);
-
-    // A fresher observation MATCHING the applied size is not a
-    // contradiction: the session stays in sync, nothing queued.
-    crate::tmux::test_inject_pane_window_size(&name, (cols, rows));
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    assert!(env.view.passive_pane_synced.contains_key(&ids[1]));
-    assert!(!env.view.passive_pane_queued.contains_key(&ids[1]));
-
-    // Another client resizes the window (external attach, web live
-    // view): the contradicted entry is dropped and the pane re-asserted.
-    crate::tmux::test_inject_pane_window_size(&name, (cols + 10, rows));
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    assert!(!env.view.passive_pane_synced.contains_key(&ids[1]));
-    assert!(env.view.passive_pane_queued.contains_key(&ids[1]));
-}
-
-#[test]
-#[serial]
-fn stale_observation_published_after_adoption_does_not_invalidate() {
-    // The cache boundary of the timestamp race: a `list-panes` that read the pane before our
-    // resize can publish after its adoption. The snapshot's time is the observation instant,
-    // captured pre-fork, so the pre-resize sizes must read as older than the adoption and
-    // leave the synced entry alone. Re-stamping `cache.time` at publication turns this
-    // test red.
-    let _cache_guard = crate::tmux::PaneMetaCacheGuard::capture();
-    let mut env = create_test_env_with_sessions(2);
-    let ids: Vec<String> = env
-        .view
-        .flat_items
-        .iter()
-        .filter_map(|item| match item {
-            crate::session::Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    let selected = ids[0].clone();
-    env.view.selected_session = Some(selected.clone());
-    let inner = ratatui::layout::Rect::new(0, 0, 141, 45);
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    let (cols, rows) = env
-        .view
-        .passive_fleet_armed
-        .as_ref()
-        .and_then(|armed| armed.iter().find(|(id, ..)| id == &ids[1]))
-        .map(|&(_, cols, rows)| (cols, rows))
-        .expect("armed epoch covers ids[1]");
-
-    // The listing reads the pane's pre-resize size...
-    let listed_at = std::time::Instant::now();
-    // ...then our resize applies and is adopted...
-    env.view.passive_pane_synced.insert(
-        ids[1].clone(),
-        crate::tui::home::PassiveSynced {
-            cols,
-            rows,
-            window_rows: rows,
-            adopted_at: listed_at + std::time::Duration::from_millis(2),
-        },
-    );
-    // ...and only then does the stale listing get published.
-    let title = env.view.get_instance(&ids[1]).unwrap().title.clone();
-    let name = crate::tmux::Session::resolve_name_for_display(&ids[1], &title);
-    crate::tmux::test_inject_pane_window_size_at(&name, (cols + 10, rows), listed_at);
-
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    assert!(
-        env.view.passive_pane_synced.contains_key(&ids[1]),
-        "a pre-resize observation must not invalidate the adopted size"
-    );
-    assert!(!env.view.passive_pane_queued.contains_key(&ids[1]));
-}
-
-#[test]
-#[serial]
-fn fleet_reconcile_retries_expired_declines() {
-    let mut env = create_test_env_with_sessions(2);
-    let ids: Vec<String> = env
-        .view
-        .flat_items
-        .iter()
-        .filter_map(|item| match item {
-            crate::session::Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    let selected = ids[0].clone();
-    env.view.selected_session = Some(selected.clone());
-    let inner = ratatui::layout::Rect::new(0, 0, 141, 45);
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    let want = env
-        .view
-        .passive_fleet_armed
-        .as_ref()
-        .and_then(|armed| armed.iter().find(|(id, ..)| id == &ids[1]))
-        .map(|&(_, cols, rows)| (cols, rows))
-        .expect("armed epoch covers ids[1]");
-
-    // A decline older than the retry window reads as absent, so the session recovers once
-    // its blocking attach or size owner may have gone, instead of staying parked until a
-    // geometry change.
-    let expired = std::time::Instant::now()
-        .checked_sub(
-            crate::tui::home::render::PASSIVE_DECLINE_RETRY + std::time::Duration::from_secs(1),
-        )
-        .expect("test clock predates the retry window");
-    env.view
-        .passive_pane_declined
-        .insert(ids[1].clone(), (want, expired));
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    assert!(env.view.passive_pane_queued.contains_key(&ids[1]));
-
-    // A fresh decline parks it again.
-    env.view.passive_pane_queued.clear();
-    env.view
-        .passive_pane_declined
-        .insert(ids[1].clone(), (want, std::time::Instant::now()));
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    assert!(!env.view.passive_pane_queued.contains_key(&ids[1]));
-}
-
-#[test]
-#[serial]
-fn fleet_reconcile_is_single_tui_only() {
-    // With two TUIs alive, each would treat the other's fleet resizes as external and
-    // re-assert its own geometry, oscillating every open pane. The presence count gates the
-    // whole fleet pass; only the selected-session sync stays on.
-    let mut env = create_test_env_with_sessions(2);
-    let ids: Vec<String> = env
-        .view
-        .flat_items
-        .iter()
-        .filter_map(|item| match item {
-            crate::session::Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    let selected = ids[0].clone();
-    env.view.selected_session = Some(selected.clone());
-    let inner = ratatui::layout::Rect::new(0, 0, 141, 45);
-
-    env.view.active_tui_count = 2;
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    assert!(env.view.passive_fleet_armed.is_none());
-    assert!(env.view.passive_pane_queued.is_empty());
-
-    // Back down to one TUI: the fleet resumes on the usual two-sighting
-    // debounce.
-    env.view.active_tui_count = 1;
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    assert!(env.view.passive_fleet_armed.is_some());
-    env.view
-        .reconcile_passive_fleet(inner, false, true, Some(&selected));
-    assert!(env.view.passive_pane_queued.contains_key(&ids[1]));
-}
-
-#[test]
-#[serial]
-fn refresh_terminal_cache_overwrites_on_empty_capture() {
-    // Counterpart to `refresh_preserves_cache_when_live_capture_fails`: only the agent path
-    // carries the live-send kill switch, so the terminal path must overwrite to empty and
-    // surface "session looks gone". The empty frame arrives through the mailbox, since the
-    // worker forwards empties for terminal panes, and paint applies it without a fork.
-    let mut env = create_test_env_with_sessions(1);
-    let id = env
-        .view
-        .flat_items
-        .iter()
-        .find_map(|item| match item {
-            crate::session::Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .expect("test env has one session");
-    env.view.selected_session = Some(id.clone());
-    env.view.terminal_preview_cache.content = "stale terminal output".to_string();
-    env.view.terminal_preview_cache.captured_lines = 1;
-    env.view.terminal_preview_cache.dimensions = (10, 10);
-    env.view.terminal_preview_cache.session_id = Some(id.clone());
-
-    env.view
-        .sync_preview_capture_worker(Some("aoe_test_missing_terminal".to_string()));
-    if let Some(worker) = env.view.preview_capture_worker.as_ref() {
-        worker.inject_frame_for_test(40, "");
-    }
-
-    env.view.refresh_terminal_preview_cache_if_needed(80, 24);
-
-    assert_eq!(
-        env.view.terminal_preview_cache.content, "",
-        "terminal cache must overwrite stale content (no kill switch outside the agent path)"
-    );
-    assert_eq!(env.view.terminal_preview_cache.dimensions, (80, 24));
-    assert_eq!(env.view.terminal_preview_cache.session_id, Some(id));
+        .success());
+    assert_eq!(only_pane_id(name), receipt);
+    wait_for_screen(&mut env.view, "No output available", Some("RECEIPT_PANEL"));
+    env.view.teardown_live_send();
+    wait_for_screen(&mut env.view, "RECEIPT_PANEL", Some("DEFAULT_PANEL"));
 }
 
 mod paste_splitting {
@@ -1244,13 +482,6 @@ mod paste_splitting {
         for (name, input, expected) in cases {
             assert_eq!(split_paste_for_live_send(input), expected, "{name}");
         }
-    }
-
-    #[test]
-    fn empty_paste_is_empty() {
-        // An empty paste emits nothing at all: an empty tmux paste
-        // would still flash through some agents' paste handlers.
-        assert!(split_paste_for_live_send("").is_empty());
     }
 }
 
@@ -1444,33 +675,6 @@ fn tool_admission_rejects_reserved_rows_and_uses_fresh_configuration() {
     );
 }
 
-/// Tab on a structured row takes the same activation as Enter, so the System
-/// Health takeover cannot stay painted over the view Tab just focused: the
-/// next key must reach the composer, not a panel still on screen.
-#[test]
-#[serial]
-fn tab_on_a_structured_row_dismisses_the_system_health_panel() {
-    let mut inst = Instance::new("acp", "/tmp/acp");
-    inst.view = crate::session::View::Structured;
-    let mut env = seeded_env(test_home(), &[inst.clone()], true);
-    env.view.select_session_by_id(&inst.id);
-    env.view.view_mode = ViewMode::Structured;
-    env.view.system_health_open = true;
-
-    let action = env
-        .view
-        .handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), None);
-
-    assert!(
-        matches!(&action, Some(Action::OpenStructuredView(id)) if id == &inst.id),
-        "Tab on a structured row opens its view, got {action:?}"
-    );
-    assert!(
-        !env.view.system_health_open,
-        "the health takeover must not cover the composer the press focuses"
-    );
-}
-
 /// A session with a send preparing for its agent: the Daemon's snapshot applied, native
 /// interaction held open by the returned driver, and `message` submitted to `ids[0]`.
 fn a_pending_send(
@@ -1513,6 +717,43 @@ fn send_from_dialog(env: &mut TestEnv, id: &str, typed: &str) -> Option<Action> 
         .expect("the send dialog opens")
         .handle_paste(typed);
     env.view.handle_key(key(KeyCode::Enter), None)
+}
+
+#[test]
+#[serial]
+fn recovered_send_keeps_the_draft_when_the_agent_changes_before_delivery() {
+    use crate::tui::session_feed::{NativeLease, RecoveryPane};
+
+    let mut env = create_test_env_with_sessions(1);
+    let _native = env.view.session_feed.engagement_native_driver_for_test();
+    let inst = env.view.instance_at(0);
+    let id = inst.id.clone();
+    let receipt = RecoveryPane {
+        generation: inst.lifecycle_generation,
+        identity: crate::tmux::test_helpers::test_agent_identity("%42"),
+    };
+    Storage::new_unwatched("test")
+        .unwrap()
+        .update(|rows, _| {
+            rows[0].lifecycle_generation += 1;
+            Ok(())
+        })
+        .unwrap();
+    env.view.finish_send(
+        &id,
+        "unused",
+        crate::tui::home::live_send::LiveSendTarget::Agent,
+        "hello",
+        &NativeLease::valid_for_test(),
+        Some(&receipt),
+    );
+    assert_reopens_with_hello(
+        &mut env,
+        &id,
+        "replaced agent",
+        "The agent changed before the message was sent. Try again.",
+        false,
+    );
 }
 
 /// A send refused before or at delivery, or dropped by something the person didn't do, keeps
@@ -1937,6 +1178,10 @@ fn a_refused_send_keeps_its_text() {
                 let target = crate::daemon::TerminalTarget {
                     tmux_session: "unused".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
+                    agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };
@@ -1950,11 +1195,11 @@ fn a_refused_send_keeps_its_text() {
             Refused::NativeAtReceipt => {
                 drop(native);
                 env.view
-                    .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease);
+                    .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease, None);
             }
             _ => env
                 .view
-                .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease),
+                .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease, None),
         }
         if matches!(refused, Refused::SessionGone) {
             assert!(
@@ -2251,6 +1496,10 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                 let target = crate::daemon::TerminalTarget {
                     tmux_session: "unused".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
+                    agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };

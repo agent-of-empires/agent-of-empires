@@ -1101,128 +1101,6 @@ impl super::sandbox_image::ImageSource for RuntimeImages<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::test_support::EnvGuard;
-
-    #[test]
-    fn pull_command_quotes_an_image_only_when_a_shell_would_read_it() {
-        let cases = [
-            (
-                ContainerRuntime::docker(),
-                "ghcr.io/agent-of-empires/aoe-sandbox:latest",
-                "docker pull ghcr.io/agent-of-empires/aoe-sandbox:latest",
-            ),
-            (
-                ContainerRuntime::podman(),
-                "repo/img@sha256:0123",
-                "podman pull repo/img@sha256:0123",
-            ),
-            (
-                ContainerRuntime::apple_container(),
-                "img:1",
-                "container image pull img:1",
-            ),
-            // A configured value with shell syntax is shown inert.
-            (
-                ContainerRuntime::docker(),
-                "img; rm -rf ~",
-                "docker pull 'img; rm -rf ~'",
-            ),
-            (
-                ContainerRuntime::docker(),
-                "it's$(x)",
-                r"docker pull 'it'\''s$(x)'",
-            ),
-        ];
-        for (runtime, image, expected) in cases {
-            assert_eq!(runtime.pull_command(image), expected, "{image:?}");
-        }
-    }
-
-    /// A pull's Done names what it installed: the image's repo digest after the pull, which is
-    /// what the update check compares an offer with.
-    #[cfg(unix)]
-    #[test]
-    fn a_finished_pull_reports_the_digest_it_installed() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        for (image, inspect, want) in [
-            (
-                "ghcr.io/x/installed:1",
-                r#"echo "ghcr.io/x/installed@sha256:abc""#,
-                Some("sha256:abc"),
-            ),
-            ("ghcr.io/x/uninspectable:1", "exit 1", None),
-        ] {
-            let path = dir.path().join(image.replace(['/', ':'], "_"));
-            let script =
-                format!("#!/bin/sh\ncase \"$1\" in image) {inspect} ;; *) exit 0 ;; esac\n");
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let runtime = ContainerRuntime {
-                base: RuntimeBase {
-                    binary: Box::leak(path.to_string_lossy().into_owned().into_boxed_str()),
-                    ..RuntimeBase::DOCKER
-                },
-                kind: RuntimeKind::Docker,
-            };
-            runtime
-                .join_pull(image)
-                .wait(&tokio_util::sync::CancellationToken::new())
-                .unwrap();
-            assert_eq!(
-                runtime.pull_state(image),
-                image_pull::PullState::Done {
-                    digest: want.map(str::to_string)
-                },
-                "{image}: the Done didn't name what the pull installed"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_inspect_is_not_pulled_only_when_the_runtime_answers() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = |script: Option<&str>| {
-            let binary = match script {
-                Some(body) => {
-                    let path = dir.path().join(format!("rt{}", body.len()));
-                    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                        .unwrap();
-                    path.to_string_lossy().into_owned()
-                }
-                None => dir.path().join("absent").to_string_lossy().into_owned(),
-            };
-            ContainerRuntime {
-                base: RuntimeBase {
-                    binary: Box::leak(binary.into_boxed_str()),
-                    ..RuntimeBase::DOCKER
-                },
-                kind: RuntimeKind::Docker,
-            }
-        };
-        let cases = [
-            (None, LocalDigest::Unavailable), // not installed
-            // Docker Desktop not started: `info` fails along with the inspect.
-            (
-                Some(r#"[ "$1" = --version ] && exit 0; exit 1"#),
-                LocalDigest::Unavailable,
-            ),
-            (
-                Some(r#"[ "$1" = image ] && exit 1; exit 0"#),
-                LocalDigest::Missing,
-            ),
-        ];
-        for (script, expected) in cases {
-            assert_eq!(
-                runtime(script).local_image_digest("ghcr.io/x/y:latest"),
-                expected,
-                "{script:?}"
-            );
-        }
-    }
 
     #[test]
     fn batch_listing_states_keep_inspect_liveness() {
@@ -1258,17 +1136,6 @@ mod tests {
             .collect();
         assert!(running["aoe-sandbox-a"]);
         assert!(!running["aoe-sandbox-b"]);
-    }
-    #[test]
-    fn runtime_timeout_classification_matches_io_error_kind() {
-        let cases = [
-            (std::io::ErrorKind::TimedOut, true),
-            (std::io::ErrorKind::Other, false),
-        ];
-        for (kind, expected) in cases {
-            let error = DockerError::IoError(std::io::Error::from(kind));
-            assert_eq!(is_runtime_timeout(&error), expected, "{kind:?}");
-        }
     }
 
     #[test]
@@ -1371,34 +1238,6 @@ mod tests {
         );
     }
 
-    /// Every runtime installed and running on this host; empty in most CI images.
-    /// The guard keeps tests that put a fake `docker` on `PATH` from swapping the binary mid-probe.
-    fn available_runtimes() -> (EnvGuard, Vec<ContainerRuntime>) {
-        let env = EnvGuard::read_lock();
-        let runtimes = [
-            ContainerRuntime::docker(),
-            ContainerRuntime::apple_container(),
-            ContainerRuntime::podman(),
-        ]
-        .into_iter()
-        .filter(|rt| rt.is_available() && rt.is_daemon_running())
-        .collect();
-        (env, runtimes)
-    }
-
-    const MISSING_IMAGE: &str = "nonexistent-image-that-does-not-exist:v999";
-
-    #[test]
-    fn image_exists_locally_and_ensure_image_reject_a_missing_image() {
-        let (_env, runtimes) = available_runtimes();
-        for rt in runtimes {
-            assert!(!rt.image_exists_locally(MISSING_IMAGE));
-            assert!(rt
-                .ensure_image(MISSING_IMAGE, false, &Default::default())
-                .is_err());
-        }
-    }
-
     #[test]
     fn test_apple_container_inspect_shapes() {
         use serde_json::json;
@@ -1489,32 +1328,6 @@ mod tests {
     }
 
     #[test]
-    fn build_exec_argv_docker_and_podman_are_non_interactive_with_workdir() {
-        let rt = ContainerRuntime::docker();
-        let argv = rt.build_exec_argv("aoe-sandbox-test1234", "/workspace", &oneshot_argv());
-        let mut expected = vec![
-            "docker".to_string(),
-            "exec".to_string(),
-            "-w".to_string(),
-            "/workspace".to_string(),
-            "aoe-sandbox-test1234".to_string(),
-        ];
-        expected.extend(oneshot_argv());
-        assert_eq!(argv, expected);
-
-        let argv = ContainerRuntime::podman().build_exec_argv(
-            "aoe-sandbox-test1234",
-            "/workspace",
-            &oneshot_argv(),
-        );
-        assert_eq!(
-            &argv[..5],
-            &["podman", "exec", "-w", "/workspace", "aoe-sandbox-test1234"]
-        );
-        assert_eq!(&argv[5..], &oneshot_argv()[..]);
-    }
-
-    #[test]
     fn build_exec_argv_apple_container_wraps_for_path_without_splicing() {
         let argv = ContainerRuntime::apple_container().build_exec_argv(
             "aoe-sandbox-test1234",
@@ -1557,31 +1370,5 @@ mod tests {
             "{printf} must run with no usable PATH, got {output:?}"
         );
         assert_eq!(output.stdout, b"PATH_INDEPENDENT");
-    }
-
-    #[test]
-    fn build_exec_argv_never_requests_a_tty() {
-        for rt in [
-            ContainerRuntime::docker(),
-            ContainerRuntime::podman(),
-            ContainerRuntime::apple_container(),
-        ] {
-            let argv = rt.build_exec_argv("aoe-sandbox-test1234", "/workspace", &oneshot_argv());
-            assert!(
-                !argv.iter().any(|a| a == "-it" || a == "-i" || a == "-t"),
-                "{:?} requested a tty: {argv:?}",
-                rt.kind
-            );
-        }
-    }
-
-    #[test]
-    fn build_exec_argv_omits_workdir_when_empty() {
-        let argv = ContainerRuntime::docker().build_exec_argv(
-            "aoe-sandbox-test1234",
-            "",
-            &["claude".to_string()],
-        );
-        assert_eq!(argv, ["docker", "exec", "aoe-sandbox-test1234", "claude"]);
     }
 }

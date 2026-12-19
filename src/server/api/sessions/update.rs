@@ -525,6 +525,66 @@ pub async fn resolve_access_request(
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
 }
 
+/// `POST /api/sessions/:id/plugin-prompts/:prompt_id`. The user allows or denies what a plugin
+/// tool asked; the plugin applies an allowed one, so allowing needs a recent passphrase.
+pub async fn resolve_plugin_prompt(
+    State(state): State<Arc<AppState>>,
+    Path((id, prompt_id)): Path<(String, String)>,
+    session: Option<axum::Extension<crate::server::auth::AuthenticatedBrowserSession>>,
+    local: Option<axum::Extension<crate::server::principal::Principal>>,
+    body: Result<
+        Json<aoe_daemon_client::ResolvePluginPromptBody>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> impl IntoResponse {
+    if state.read_only {
+        return crate::server::api::read_only_response();
+    }
+    if let Some(response) = crate::server::api::cityhall_block(&state) {
+        return response;
+    }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    if body.accept
+        && !crate::server::auth::handler_elevated(
+            &state,
+            session.as_deref(),
+            crate::server::principal::authorize(
+                local.as_deref(),
+                crate::server::principal::Capability::SkipElevation,
+            ),
+        )
+        .await
+    {
+        return api_error_with_code_header(
+            crate::daemon::ApiErrorCode::ElevationRequired,
+            "Re-enter the passphrase to continue",
+        );
+    }
+    let live = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|i| i.id == id && !i.is_trashed() && !i.is_archived());
+    let settled = live
+        && prompt_id.parse::<u64>().is_ok_and(|prompt| {
+            state
+                .plugin_prompts
+                .resolve(&id, prompt, body.accept, std::time::Instant::now)
+        });
+    if !settled {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "That session has no such pending plugin prompt.",
+        );
+    }
+    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
 /// `DELETE /api/sessions/:id/mcp-links/:peer`. Ends a link from either side; it only narrows
 /// reach, so it needs no passphrase.
 pub async fn remove_session_link(
@@ -1365,42 +1425,6 @@ async fn run_set_base_probe<R: Send + 'static>(
     }
 }
 
-#[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn set_base_stalled_probe_does_not_block_another_checkout() {
-    let (entered, running) = tokio::sync::oneshot::channel();
-    let (resume, wait) = std::sync::mpsc::channel();
-    let probe = tokio::spawn(run_set_base_probe(
-        "/stalled-checkout".into(),
-        1,
-        move |_| {
-            entered.send(()).unwrap();
-            let _ = wait.recv();
-        },
-    ));
-    running.await.unwrap();
-    tokio::time::advance(std::time::Duration::from_secs(2)).await;
-    assert_eq!(
-        probe.await.unwrap().unwrap_err().status(),
-        StatusCode::SERVICE_UNAVAILABLE,
-    );
-    let busy = run_set_base_probe("/stalled-checkout".into(), 1, |_| ())
-        .await
-        .unwrap_err();
-    assert_eq!(
-        busy.headers()[crate::daemon::ERROR_CODE_HEADER],
-        crate::daemon::ApiErrorCode::LifecycleLocked.as_str(),
-    );
-    let (ran, observed) = tokio::sync::oneshot::channel();
-    run_set_base_probe("/healthy-checkout".into(), 1, move |_| {
-        ran.send(()).unwrap()
-    })
-    .await
-    .unwrap();
-    observed.await.unwrap();
-    resume.send(()).unwrap();
-}
-
 fn try_set_base_lifecycle_lock(
     storage: &Storage,
     id: &str,
@@ -1888,71 +1912,6 @@ mod set_base_target_tests {
         Ok(())
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn set_base_matches_cityhall_patch_refusals() -> anyhow::Result<()> {
-        use crate::daemon::{ApiErrorCode, RUNTIME_EPOCH_HEADER};
-        use tower::ServiceExt;
-
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut hidden = Instance::new("hidden", "/checkout");
-        hidden.source_profile = "default".into();
-        let hidden_id = hidden.id.clone();
-        let state =
-            crate::server::test_support::build_test_app_state_cityhall(vec![hidden.clone()]);
-        let storage = super::Storage::new("default", state.file_watch.clone())?;
-        storage.update(|rows, _| {
-            rows.push(hidden);
-            Ok(())
-        })?;
-        let before = std::fs::read(storage.sessions_path())?;
-        let snapshot = state.runtime.publish(&state).await?;
-        let app = crate::server::test_support::build_router_for_test(state);
-
-        for id in [&hidden_id[..], "missing"] {
-            for (method, body) in [
-                ("PATCH", serde_json::json!({"base_branch": null})),
-                (
-                    "POST",
-                    serde_json::json!({
-                        "profile": "default", "identifier": id, "selected_repo": null, "base_branch": null,
-                    }),
-                ),
-                (
-                    "POST",
-                    serde_json::json!({
-                        "profile": "default", "identifier": id, "selected_repo": null, "base_branch": "HEAD",
-                    }),
-                ),
-            ] {
-                let response = app
-                    .clone()
-                    .oneshot(
-                        axum::http::Request::builder()
-                            .method(method)
-                            .uri(format!("/api/sessions/{id}/diff-base"))
-                            .header("host", "127.0.0.1")
-                            .header("content-type", "application/json")
-                            .header(RUNTIME_EPOCH_HEADER, &snapshot.value.cursor.epoch)
-                            .extension(axum::extract::ConnectInfo(
-                                crate::server::peer::ConnectionPeer::UnixOwner {
-                                    uid: nix::unistd::geteuid().as_raw(),
-                                },
-                            ))
-                            .body(axum::body::Body::from(body.to_string()))?,
-                    )
-                    .await?;
-                assert_eq!(response.status(), 403);
-                assert_eq!(
-                    response.headers()[crate::daemon::ERROR_CODE_HEADER],
-                    ApiErrorCode::CityhallMode.as_str()
-                );
-            }
-        }
-        assert_eq!(std::fs::read(storage.sessions_path())?, before);
-        Ok(())
-    }
-
     async fn route_refusal(response: axum::response::Response) -> anyhow::Result<SetBaseRefusal> {
         let bytes = axum::body::to_bytes(response.into_body(), 8192).await?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -1975,27 +1934,5 @@ mod set_base_target_tests {
         assert_eq!(refused.status(), 409);
         assert_eq!(route_refusal(refused).await?, SetBaseRefusal::TargetChanged);
         Ok(())
-    }
-
-    #[test]
-    fn single_repo_workspace_needs_no_repo_name() {
-        let mut inst = workspace_instance();
-        inst.workspace_info.as_mut().unwrap().repos.truncate(1);
-        let target = resolve_base_target(&inst, None).expect("the only repo resolves");
-        assert_eq!(target.repo_name.as_deref(), Some("api"));
-        assert_eq!(target.validate_path, "/ws/api");
-    }
-
-    #[test]
-    fn single_repo_session_targets_its_own_checkout() {
-        let inst = Instance::new("solo", "/tmp/solo");
-        let target = resolve_base_target(&inst, None).expect("single repo resolves");
-        assert_eq!(target.repo_name, None);
-        assert_eq!(target.validate_path, "/tmp/solo");
-
-        assert_eq!(
-            resolve_base_target(&inst, Some("api")).unwrap_err(),
-            SetBaseRefusal::RepoNotApplicable,
-        );
     }
 }

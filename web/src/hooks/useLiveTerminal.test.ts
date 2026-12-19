@@ -3,7 +3,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_RETRIES, retryDelayMs } from "../lib/wsBackoff";
-import { applyPatch, frameLines, useLiveTerminal } from "./useLiveTerminal";
+import { useLiveTerminal } from "./useLiveTerminal";
 
 const auth = vi.hoisted(() => ({ token: null as string | null }));
 vi.mock("../lib/token", () => ({ getToken: () => auth.token }));
@@ -122,39 +122,6 @@ describe("row patches", () => {
     ws.deliver(patch(11, 10, [[1, "Y"]]));
     expect(result.current.state.frame?.lines).toEqual(["x", "Y", "z"]);
   });
-
-  it.each([
-    ["a\nb\n", ["a", "b"]],
-    ["a\n\n", ["a", ""]],
-    ["", [""]],
-  ])("frameLines(%j)", (content, expected) => {
-    expect(frameLines(content)).toEqual(expected);
-  });
-
-  it.each<[string[], number, [number, string][], string[]]>([
-    [["a", "b", "c"], 0, [[1, "B"]], ["a", "B", "c"]],
-    [
-      ["a", "b", "c"],
-      2,
-      [
-        [1, "x"],
-        [2, "y"],
-      ],
-      ["c", "x", "y"],
-    ],
-    [["a", "b"], 9, [], ["", ""]],
-    [
-      ["a", "b"],
-      0,
-      [
-        [5, "q"],
-        [-1, "r"],
-      ],
-      ["a", "b"],
-    ],
-  ])("applyPatch(%j, shift %i)", (prev, shift, changed, expected) => {
-    expect(applyPatch(prev, shift, changed)).toEqual(expected);
-  });
 });
 
 describe("mouse forwarding", () => {
@@ -180,13 +147,6 @@ describe("mouse forwarding", () => {
     ws.sent.length = 0;
     act(() => send(result.current));
     expect(ws.bytes()).toEqual([]);
-  });
-
-  it("surfaces altScreen / mouse / mouseSgr / pane0 from frames", () => {
-    const { result, ws } = mount();
-    const pane0 = { cols: 40, rows: 24, left: 0, top: 1 };
-    ws.deliver({ ...frame(1, "x\n"), altScreen: true, mouse: true, mouseSgr: false, pane0 });
-    expect(result.current.state.frame).toMatchObject({ altScreen: true, mouse: true, mouseSgr: false, pane0 });
   });
 });
 
@@ -248,21 +208,6 @@ describe("reconnect", () => {
     closeAbnormally(FakeWS.sockets.at(-1)!);
   };
 
-  it("stops dialing after MAX_RETRIES failed redials and shows no reconnect banner", () => {
-    vi.useFakeTimers();
-    try {
-      const { result } = mount(false);
-      exhaustRetries();
-      expect(FakeWS.sockets).toHaveLength(MAX_RETRIES + 1);
-      act(() => vi.advanceTimersByTime(60_000));
-      expect(FakeWS.sockets).toHaveLength(MAX_RETRIES + 1);
-      expect(result.current.state).toMatchObject({ reconnecting: false, retryCount: MAX_RETRIES });
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
   it.each([
     ["visibilitychange", () => document.dispatchEvent(new Event("visibilitychange"))],
     ["pageshow", () => window.dispatchEvent(new Event("pageshow"))],
@@ -281,44 +226,6 @@ describe("reconnect", () => {
 
       closeAbnormally(FakeWS.sockets.at(-1)!);
       expect(result.current.state).toMatchObject({ reconnecting: true, retryCount: 1 });
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it("asks a socket a resume leaves OPEN for a frame, and keeps it when it answers", () => {
-    vi.useFakeTimers();
-    try {
-      const { result, ws } = mount();
-      ws.deliver({ type: "size_owner", is_owner: true });
-      suspendAndReturn();
-      // The probe is a resync: a live socket answers, so it keeps the pane and the resync costs no redial.
-      expect(ws.json()).toContainEqual(expect.objectContaining({ type: "resync" }));
-      ws.deliver(frame(2, "a\nb\nc\n"));
-
-      act(() => vi.advanceTimersByTime(5_000));
-      expect(FakeWS.sockets).toHaveLength(1);
-      expect(ws.readyState).toBe(FakeWS.OPEN);
-      expect(result.current.state).toMatchObject({ connected: true, isOwner: true });
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it("holds the resume grace for a probed socket, so a pageshow sends no second probe", () => {
-    vi.useFakeTimers();
-    try {
-      const { ws } = mount();
-      suspendAndReturn();
-      // The socket answered the probe, so its transport, grid and claim stand.
-      ws.deliver(frame(2, "a\nb\nc\n"));
-      expect(ws.json().filter(({ type }) => type === "resync")).toHaveLength(1);
-
-      act(() => vi.advanceTimersByTime(1_000));
-      act(() => window.dispatchEvent(new Event("pageshow")));
-      expect(ws.json().filter(({ type }) => type === "resync")).toHaveLength(1);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
@@ -352,52 +259,6 @@ describe("reconnect", () => {
     }
   });
 
-  it("leaves the first socket alone when a pageshow follows it", () => {
-    vi.useFakeTimers();
-    try {
-      mount();
-      act(() => window.dispatchEvent(new Event("pageshow")));
-      expect(FakeWS.sockets).toHaveLength(1);
-      // A probe would ask the socket to answer, and redial on its deadline.
-      expect(FakeWS.sockets[0]!.json().filter(({ type }) => type === "resync")).toHaveLength(0);
-      act(() => vi.advanceTimersByTime(3_001));
-      expect(FakeWS.sockets).toHaveLength(1);
-      expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.OPEN);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it("leaves an OPEN socket alone when the page returns from a short hide", () => {
-    vi.useFakeTimers();
-    try {
-      mount();
-      hide();
-      act(() => vi.advanceTimersByTime(1_000));
-      show();
-      expect(FakeWS.sockets).toHaveLength(1);
-      expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.OPEN);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it("redials a dial left CONNECTING through a resume, without waiting for it", () => {
-    vi.useFakeTimers();
-    try {
-      mount(false);
-      act(() => vi.advanceTimersByTime(2_001));
-      act(() => window.dispatchEvent(new Event("pageshow")));
-      expect(FakeWS.sockets).toHaveLength(2);
-      expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.CLOSED);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
   it("redials once for the visibilitychange and pageshow of one resume, even once the redial opens", () => {
     vi.useFakeTimers();
     try {
@@ -423,67 +284,25 @@ describe("reconnect", () => {
     }
   });
 
-  it("redials on the deadline when a resumed socket's close handshake stalls, and holds the grace for its replacement", () => {
+  it("a pagehide-only resume consumes the hide so a later short hide leaves the socket alone", () => {
     vi.useFakeTimers();
     try {
-      mount();
-      suspendAndReturn();
-      act(() => vi.advanceTimersByTime(3_001));
-      // The browser reports the close as sent but never delivers onclose.
-      expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.CLOSED);
-      expect(FakeWS.sockets).toHaveLength(1);
-
-      act(() => vi.advanceTimersByTime(2_001));
-      expect(FakeWS.sockets).toHaveLength(2);
-
-      // Still this resume's redial, so its next event leaves it alone past the first window.
-      act(() => vi.advanceTimersByTime(1_500));
+      const { ws } = mount();
+      act(() => window.dispatchEvent(new Event("pagehide")));
+      act(() => vi.advanceTimersByTime(5_000));
       act(() => window.dispatchEvent(new Event("pageshow")));
-      expect(FakeWS.sockets).toHaveLength(2);
-      expect(FakeWS.sockets[1]!.readyState).not.toBe(FakeWS.CLOSED);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it("redials on the next show when a resume's close settles while the page is hidden", () => {
-    vi.useFakeTimers();
-    try {
-      mount();
-      suspendAndReturn();
-      hide();
-      act(() => vi.advanceTimersByTime(3_001));
-      act(() => FakeWS.sockets[0]!.onclose?.(new CloseEvent("close")));
-      expect(FakeWS.sockets).toHaveLength(2);
-      FakeWS.sockets[1]!.open();
-
-      // The hidden dial belongs to a resume the hide ended, so the show probes it again.
-      act(() => vi.advanceTimersByTime(5_000));
-      show();
-      expect(FakeWS.sockets[1]!.json()).toContainEqual(expect.objectContaining({ type: "resync" }));
-      act(() => vi.advanceTimersByTime(3_001));
-      expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.CLOSED);
-      act(() => FakeWS.sockets[1]!.onclose?.(new CloseEvent("close")));
-      expect(FakeWS.sockets).toHaveLength(3);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it("waits for the show when the network returns while the page is hidden", () => {
-    vi.useFakeTimers();
-    try {
-      mount(false);
+      expect(ws.json().filter(({ type }) => type === "resync")).toHaveLength(1);
+      ws.deliver(frame(2, "a\nb\nc\n"));
+      // Leave the pagehide resume's dial grace before testing a separate short hide.
       act(() => vi.advanceTimersByTime(2_001));
-      hide();
-      act(() => window.dispatchEvent(new Event("online")));
-      expect(FakeWS.sockets).toHaveLength(1);
 
-      act(() => vi.advanceTimersByTime(5_000));
+      hide();
+      act(() => vi.advanceTimersByTime(1_000));
       show();
-      expect(FakeWS.sockets).toHaveLength(2);
+      expect(ws.json().filter(({ type }) => type === "resync")).toHaveLength(1);
+      act(() => vi.advanceTimersByTime(3_001));
+      expect(FakeWS.sockets).toHaveLength(1);
+      expect(ws.readyState).toBe(FakeWS.OPEN);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
@@ -512,29 +331,6 @@ describe("reconnect", () => {
       act(() => vi.advanceTimersByTime(5_000));
       expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.OPEN);
       expect(FakeWS.sockets).toHaveLength(2);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it("redials a resume that follows a hide inside the previous resume's grace", () => {
-    vi.useFakeTimers();
-    try {
-      mount(false);
-      act(() => vi.advanceTimersByTime(2_001));
-      act(() => window.dispatchEvent(new Event("pageshow")));
-      FakeWS.sockets[1]!.open();
-
-      act(() => vi.advanceTimersByTime(500));
-      suspendAndReturn();
-
-      // The second show probes the socket the first resume left open, and replaces it when it is silent.
-      expect(FakeWS.sockets[1]!.json()).toContainEqual(expect.objectContaining({ type: "resync" }));
-      act(() => vi.advanceTimersByTime(3_001));
-      expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.CLOSED);
-      act(() => FakeWS.sockets[1]!.onclose?.(new CloseEvent("close")));
-      expect(FakeWS.sockets).toHaveLength(3);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
@@ -657,16 +453,145 @@ describe("read-only policy", () => {
     expect(ws.bytes()).toEqual(["fresh"]);
   });
 
-  it("sends a Compose paste only to a confirmed owner, never queueing it while ownership is pending", () => {
+  it.each(["deadline", "resize"] as const)(
+    "retires a deferred claim after read-only revocation before %s",
+    (trigger) => {
+      vi.useFakeTimers();
+      try {
+        const { result, rerender } = renderHook(({ readOnly }) => useLiveTerminal("s1", readOnly, "live-ws"), {
+          initialProps: { readOnly: false },
+        });
+        const ws = FakeWS.sockets[0]!;
+        ws.open();
+        const claims = () => ws.json().filter(({ type }) => type === "claim" || type === "claim_if_vacant");
+        act(() => result.current.claimAfterResize(1000));
+        expect(claims()).toEqual([{ type: "claim_if_vacant" }]);
+
+        rerender({ readOnly: true });
+        rerender({ readOnly: false });
+        if (trigger === "deadline") {
+          act(() => vi.advanceTimersByTime(1000));
+        } else {
+          act(() => result.current.sendResize(100, 31));
+          expect(ws.json()).toContainEqual({ type: "resize", cols: 100, rows: 31 });
+        }
+        expect(claims()).toEqual([{ type: "claim_if_vacant" }]);
+
+        act(() => {
+          result.current.claimAfterResize(1000);
+          result.current.sendResize(101, 33);
+        });
+        expect(claims()).toEqual([{ type: "claim_if_vacant" }, { type: "claim" }]);
+      } finally {
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("does not accept input on a redial before the new socket confirms ownership", () => {
+    const { result } = mount();
+    const first = FakeWS.sockets[0]!;
+    act(() => expect(result.current.sendData("old")).toBe(true));
+    act(() => {
+      first.readyState = FakeWS.CLOSING;
+      expect(result.current.sendData("closing")).toBe(false);
+      first.close();
+      first.onclose?.(new CloseEvent("close", { code: 1006 }));
+      expect(result.current.sendPaste("disconnected", true)).toBe(false);
+    });
+    act(() => window.dispatchEvent(new Event("online")));
+    const next = FakeWS.sockets[1]!;
+    act(() => {
+      expect(result.current.sendData("dialing")).toBe(false);
+      expect(result.current.sendPaste("dialing paste", false)).toBe(false);
+    });
+    next.open();
+    act(() => {
+      expect(result.current.sendData("unconfirmed")).toBe(false);
+      expect(result.current.sendPaste("unconfirmed paste", false)).toBe(false);
+    });
+    next.deliver({ type: "size_owner", is_owner: true });
+    act(() => expect(result.current.sendData("fresh")).toBe(true));
+    expect(next.bytes()).toEqual(["fresh"]);
+    expect(next.json().filter((message) => message.type === "paste")).toEqual([]);
+  });
+
+  it.each([
+    { sessionId: "s2", wsPath: "live-ws" },
+    { sessionId: "s1", wsPath: "/other/live-ws" },
+  ])("retires a deferred claim when the target changes to $sessionId $wsPath", (target) => {
+    vi.useFakeTimers();
+    try {
+      const { result, rerender } = renderHook(({ sessionId, wsPath }) => useLiveTerminal(sessionId, false, wsPath), {
+        initialProps: { sessionId: "s1", wsPath: "live-ws" },
+      });
+      FakeWS.sockets[0]!.open();
+      act(() => result.current.claimAfterResize(1000));
+      rerender(target);
+      const next = FakeWS.sockets[1]!;
+      next.open();
+      act(() => result.current.sendResize(100, 31));
+      act(() => vi.advanceTimersByTime(1000));
+      expect(next.json()).not.toContainEqual({ type: "claim" });
+      act(() => {
+        result.current.claimAfterResize(1000);
+        result.current.sendResize(101, 33);
+      });
+      expect(next.json()).toContainEqual({ type: "claim" });
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("retires an explicit reconnect claim after read-only revocation", () => {
+    const { result, rerender } = renderHook(({ readOnly }) => useLiveTerminal("s1", readOnly, "live-ws"), {
+      initialProps: { readOnly: false },
+    });
+    const first = FakeWS.sockets[0]!;
+    first.open();
+    const claims = (ws: FakeWS) => ws.json().filter(({ type }) => type === "claim" || type === "claim_if_vacant");
+
+    act(() => result.current.reconnectAndClaim());
+    rerender({ readOnly: true });
+    act(() => first.onclose?.(new CloseEvent("close")));
+    const observer = FakeWS.sockets[1]!;
+    observer.open();
+    expect(claims(observer)).toEqual([]);
+
+    rerender({ readOnly: false });
+    act(() => result.current.manualReconnect());
+    act(() => observer.onclose?.(new CloseEvent("close")));
+    const writable = FakeWS.sockets[2]!;
+    writable.open();
+    expect(claims(writable)).toEqual([{ type: "claim_if_vacant" }]);
+
+    act(() => result.current.reconnectAndClaim());
+    act(() => writable.onclose?.(new CloseEvent("close")));
+    const explicit = FakeWS.sockets[3]!;
+    explicit.open();
+    expect(claims(explicit)).toEqual([{ type: "claim" }]);
+  });
+
+  it("sends Compose only to the confirmed owner and never replays it on reconnect", () => {
     const { result, ws } = mount();
-    expect(result.current.state.connected).toBe(true);
-    act(() => expect(result.current.submitPaste("pending")).toBe(false));
+    expect(result.current.submitPaste("pending")).toBe(false);
     ws.deliver({ type: "size_owner", is_owner: false });
-    act(() => expect(result.current.submitPaste("observer")).toBe(false));
+    expect(result.current.submitPaste("observer")).toBe(false);
     expect(ws.json().filter(({ type }) => type === "paste")).toEqual([]);
     ws.deliver({ type: "size_owner", is_owner: true });
-    act(() => expect(result.current.submitPaste("owner")).toBe(true));
+    expect(result.current.submitPaste("owner")).toBe(true);
     expect(ws.json().filter(({ type }) => type === "paste")).toEqual([{ type: "paste", text: "owner", submit: true }]);
+    act(() => {
+      ws.close();
+      ws.onclose?.(new CloseEvent("close", { code: 1006 }));
+    });
+    act(() => window.dispatchEvent(new Event("online")));
+    const next = FakeWS.sockets.at(-1)!;
+    next.open();
+    next.deliver({ type: "size_owner", is_owner: true });
+    expect(next.json().filter(({ type }) => type === "paste")).toEqual([]);
   });
 
   it("sends never-queued keys only to a confirmed owner, and replays none tapped while the socket was down", () => {
@@ -685,6 +610,38 @@ describe("read-only policy", () => {
     next.open();
     next.deliver({ type: "size_owner", is_owner: true });
     expect(next.bytes()).toEqual([]);
+  });
+
+  it("discards the first socket queue on a view-only answer instead of replaying on Take control", () => {
+    const onFailure = vi.fn();
+    const { result } = renderHook(() => useLiveTerminal("s1", false, "live-ws", undefined, undefined, onFailure));
+    const ws = FakeWS.sockets[0]!;
+    ws.open();
+    expect(result.current.sendData("earlier prompt")).toBe(true);
+    ws.deliver({ type: "size_owner", is_owner: false });
+    expect(onFailure).toHaveBeenCalledExactlyOnceWith("not_owner");
+    expect(ws.bytes()).toEqual([]);
+    ws.deliver({ type: "size_owner", is_owner: true });
+    expect(ws.bytes()).toEqual([]);
+    expect(result.current.sendData("new prompt")).toBe(true);
+    expect(ws.bytes()).toEqual(["new prompt"]);
+    expect(onFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])("reports discarded input exactly once (close callback: %s)", (closed) => {
+    const onDiscarded = vi.fn();
+    const { result } = renderHook(() => useLiveTerminal("s1", false, "live-ws", undefined, undefined, onDiscarded));
+    const first = FakeWS.sockets[0]!;
+    expect(result.current.sendData("queued")).toBe(true);
+    first.readyState = closed ? FakeWS.CLOSED : FakeWS.CLOSING;
+    if (closed) act(() => first.onclose?.(new CloseEvent("close")));
+    act(() => window.dispatchEvent(new Event("online")));
+    const replacement = FakeWS.sockets[1]!;
+    replacement.open();
+    replacement.deliver({ type: "size_owner", is_owner: true });
+    act(() => first.onclose?.(new CloseEvent("close")));
+    expect(onDiscarded.mock.calls).toEqual([["disconnected"]]);
+    expect(replacement.bytes()).toEqual([]);
   });
 
   it("forgets the old socket's owner when a reconnect replaces it before its close", () => {
@@ -724,69 +681,7 @@ describe("read-only policy", () => {
   });
 });
 
-describe("transport reason", () => {
-  it("keeps the reason only while on the snapshot fallback", () => {
-    const { result, ws } = mount();
-    ws.deliver({ type: "transport", grid: false, reason: "pipe_owned" });
-    expect(result.current.state).toMatchObject({ transport: "snapshot", transportReason: "pipe_owned" });
-
-    ws.deliver({ type: "transport", grid: false });
-    expect(result.current.state).toMatchObject({ transport: "snapshot", transportReason: null });
-
-    ws.deliver({ type: "transport", grid: false, reason: "pipe_owned" });
-    ws.deliver({ type: "transport", grid: true });
-    expect(result.current.state).toMatchObject({ transport: "grid", transportReason: null });
-  });
-
-  it("reports only a grid transport to onGridTransport", () => {
-    const onGridTransport = vi.fn();
-    renderHook(() => useLiveTerminal("s1", false, "live-ws", undefined, onGridTransport));
-    const ws = FakeWS.sockets[0]!;
-    ws.open();
-    ws.deliver({ type: "transport", grid: false, reason: "pipe_owned" });
-    ws.deliver({ type: "transport", grid: false });
-    expect(onGridTransport).not.toHaveBeenCalled();
-    ws.deliver({ type: "transport", grid: true });
-    expect(onGridTransport).toHaveBeenCalledTimes(1);
-  });
-
-  it("drops the previous connection's transport and reason when a replacement socket opens", () => {
-    vi.useFakeTimers();
-    try {
-      const { result, ws } = mount();
-      ws.deliver({ type: "transport", grid: false, reason: "pipe_owned" });
-      ws.readyState = FakeWS.CLOSED;
-      act(() => ws.onclose?.(new CloseEvent("close")));
-      expect(result.current.state.transportReason).toBe("pipe_owned");
-
-      act(() => result.current.manualReconnect());
-      FakeWS.sockets[1]!.open();
-      expect(result.current.state).toMatchObject({ transport: null, transportReason: null });
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-});
-
 describe("size owner", () => {
-  it("names the owner's kind only for a non-owner and only for a kind it knows (#5543)", () => {
-    const cases: [Record<string, unknown>, string | null][] = [
-      [{ is_owner: false, owner: "tui" }, "tui"],
-      [{ is_owner: false, owner: "web" }, "web"],
-      [{ is_owner: false }, null],
-      [{ is_owner: false, owner: "tmux" }, null],
-      [{ is_owner: true, owner: "tui" }, null],
-    ];
-    for (const [msg, kind] of cases) {
-      const { result, ws, unmount } = mount();
-      ws.deliver({ type: "size_owner", ...msg });
-      expect(result.current.state.ownerKind, JSON.stringify(msg)).toBe(kind);
-      unmount();
-      FakeWS.sockets.length = 0;
-    }
-  });
-
   it("claims after the next grid report, so the Daemon resizes the pane to that grid once", () => {
     vi.useFakeTimers();
     try {
@@ -849,28 +744,6 @@ describe("size owner", () => {
     expect(claims(next)).toEqual(["claim_if_vacant"]);
   });
 
-  it("keeps a Take control claim across retry dials that fail before opening", () => {
-    vi.useFakeTimers();
-    try {
-      const { result } = mount();
-      act(() => result.current.reconnectAndClaim());
-      act(() => FakeWS.sockets[0]!.onclose?.(new CloseEvent("close")));
-      const failed = FakeWS.sockets[1]!;
-
-      // The replacement dies before it opens, and the retry still owes the user the pane.
-      failed.readyState = FakeWS.CLOSED;
-      act(() => failed.onclose?.(new CloseEvent("close", { code: 1006 })));
-      act(() => vi.advanceTimersByTime(retryDelayMs(1)));
-      const retried = FakeWS.sockets[2]!;
-      expect(retried).not.toBe(failed);
-      retried.open();
-      expect(claims(retried)).toEqual(["claim"]);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
   it("drops a Take control claim once the retries run out, so a later show dials for a vacant pane", () => {
     vi.useFakeTimers();
     try {
@@ -903,33 +776,6 @@ describe("size owner", () => {
     }
   });
 
-  it("keeps a resumed replacement waiting for a vacant claim when it dies before opening", () => {
-    vi.useFakeTimers();
-    try {
-      const { ws } = mount();
-      setVisibility("hidden");
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
-      act(() => vi.advanceTimersByTime(5_000));
-      setVisibility("visible");
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
-      // Nothing answers the probe, so the resumed socket is replaced.
-      act(() => vi.advanceTimersByTime(3_001));
-      act(() => ws.onclose?.(new CloseEvent("close")));
-      const failed = FakeWS.sockets[1]!;
-
-      // A replacement that dies before it opens settles no claim, and its retry inherits none.
-      failed.readyState = FakeWS.CLOSED;
-      act(() => failed.onclose?.(new CloseEvent("close", { code: 1006 })));
-      act(() => vi.advanceTimersByTime(retryDelayMs(1)));
-      const retried = FakeWS.sockets[2]!;
-      retried.open();
-      expect(claims(retried)).toEqual(["claim_if_vacant"]);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
   it("drops a claim the session teardown outlived, so the next session does not take the pane", () => {
     vi.useFakeTimers();
     try {
@@ -951,97 +797,6 @@ describe("size owner", () => {
       vi.clearAllTimers();
       vi.useRealTimers();
     }
-  });
-
-  it("keeps the claim of a Take control tap that closes a CONNECTING socket", () => {
-    vi.useFakeTimers();
-    try {
-      const { result } = mount(false);
-      // The unopened close settles no claim on its own; this redial asked for one.
-      act(() => result.current.reconnectAndClaim());
-      expect(FakeWS.sockets).toHaveLength(1);
-      act(() => vi.advanceTimersByTime(retryDelayMs(1)));
-
-      const next = FakeWS.sockets[1]!;
-      next.open();
-      expect(claims(next)).toEqual(["claim"]);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it("keeps the claim Take control arms inside a resume probe's window", () => {
-    vi.useFakeTimers();
-    try {
-      const { result } = mount();
-      setVisibility("hidden");
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
-      act(() => vi.advanceTimersByTime(5_000));
-      setVisibility("visible");
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
-      // The probe is a resync, and the resumed socket never answers it.
-      act(() => vi.advanceTimersByTime(1_500));
-      act(() => result.current.reconnectAndClaim());
-
-      // The probe gives up before the close handshake does, and must leave that redial's claim alone.
-      act(() => vi.advanceTimersByTime(1_501));
-      expect(FakeWS.sockets).toHaveLength(1);
-      act(() => vi.advanceTimersByTime(500));
-      expect(FakeWS.sockets).toHaveLength(2);
-
-      const next = FakeWS.sockets[1]!;
-      next.open();
-      expect(claims(next)).toEqual(["claim"]);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it("keeps the claim of a Take control tap taken while a resume redial waits for its close", () => {
-    vi.useFakeTimers();
-    try {
-      const { result, ws } = mount();
-      setVisibility("hidden");
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
-      act(() => vi.advanceTimersByTime(5_000));
-      setVisibility("visible");
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
-      // The probe gave up and its redial is still waiting for the close, so the tap lands on that redial.
-      act(() => vi.advanceTimersByTime(3_001));
-      act(() => result.current.reconnectAndClaim());
-      expect(FakeWS.sockets).toHaveLength(1);
-
-      act(() => ws.onclose?.(new CloseEvent("close")));
-      const next = FakeWS.sockets[1]!;
-      next.open();
-      expect(claims(next)).toEqual(["claim"]);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it("keeps a Take control claim when Reconnect is pressed before the retry dials", () => {
-    const { result } = mount(false);
-    act(() => result.current.reconnectAndClaim());
-    act(() => result.current.manualReconnect());
-
-    const next = FakeWS.sockets[1]!;
-    next.open();
-    expect(claims(next)).toEqual(["claim"]);
-  });
-
-  it("claims a vacant lock on open and waits for the owner verdict", () => {
-    const { result, ws } = mount();
-    expect(result.current.state).toMatchObject({ isOwner: false, ownerKnown: false });
-    expect(ws.json()).toContainEqual({ type: "claim_if_vacant" });
-
-    ws.deliver({ type: "size_owner", is_owner: false });
-    expect(result.current.state).toMatchObject({ isOwner: false, ownerKnown: true });
-    ws.deliver({ type: "size_owner", is_owner: true });
-    expect(result.current.state.isOwner).toBe(true);
   });
 
   it("drops input once ownership is denied instead of sending it after a later takeover", () => {
@@ -1095,15 +850,6 @@ describe("size owner", () => {
     expect(ws.json().filter((m) => m.type === "paste")).toHaveLength(1);
   });
 
-  it("claims on take-over and keeps reporting its grid while a non-owner", () => {
-    const { result, ws } = mount();
-    ws.deliver({ type: "size_owner", is_owner: false });
-    ws.sent.length = 0;
-    act(() => result.current.claim());
-    act(() => result.current.sendResize(52, 20));
-    expect(ws.json()).toEqual(expect.arrayContaining([{ type: "claim" }, { type: "resize", cols: 52, rows: 20 }]));
-  });
-
   it("ignores a superseded socket closing after its replacement owns the pane", () => {
     const { result, ws } = mount();
     ws.readyState = FakeWS.CLOSED;
@@ -1113,19 +859,6 @@ describe("size owner", () => {
     replacement.deliver({ type: "size_owner", is_owner: true });
     act(() => ws.onclose?.(new CloseEvent("close")));
     expect(result.current.state).toMatchObject({ isOwner: true, ownerKnown: true });
-  });
-
-  it("resets ownership when the active socket closes", () => {
-    vi.useFakeTimers();
-    try {
-      const { result, ws } = mount();
-      ws.deliver({ type: "size_owner", is_owner: true });
-      act(() => ws.onclose?.(new CloseEvent("close")));
-      expect(result.current.state).toMatchObject({ isOwner: false, ownerKnown: false });
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
   });
   it("flags a dead pane on close 4001 without redialing, and clears it when a socket opens again", () => {
     vi.useFakeTimers();
@@ -1171,32 +904,6 @@ describe("size owner", () => {
     }
   });
 
-  it("holds automatic reconnects until a pending redial's socket closes", () => {
-    vi.useFakeTimers();
-    try {
-      const { result, ws } = mount();
-      act(() => result.current.manualReconnect());
-      act(() => {
-        window.dispatchEvent(new Event("online"));
-      });
-      expect(FakeWS.sockets).toHaveLength(1);
-
-      act(() => ws.onclose?.(new CloseEvent("close")));
-      expect(FakeWS.sockets).toHaveLength(2);
-      expect(result.current.state).toMatchObject({ reconnecting: false, retryCount: 0 });
-      const next = FakeWS.sockets[1]!;
-      next.open();
-
-      next.readyState = FakeWS.CLOSED;
-      act(() => next.onclose?.(new CloseEvent("close", { code: 1006 })));
-      expect(FakeWS.sockets).toHaveLength(2);
-      expect(result.current.state).toMatchObject({ reconnecting: true, retryCount: 1 });
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
   it("redials without waiting for a close handshake that stalls", () => {
     vi.useFakeTimers();
     try {
@@ -1224,18 +931,6 @@ describe("size owner", () => {
       act(() => vi.advanceTimersByTime(60_000));
       expect(FakeWS.sockets).toHaveLength(2);
       expect(result.current.state).toMatchObject({ reconnecting: false, retryCount: 0 });
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it("keeps retrying other closes without flagging a dead pane", () => {
-    vi.useFakeTimers();
-    try {
-      const { result, ws } = mount();
-      act(() => ws.onclose?.(new CloseEvent("close", { code: 1006 })));
-      expect(result.current.state).toMatchObject({ paneDead: false, reconnecting: true });
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();

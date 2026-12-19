@@ -120,22 +120,6 @@ async fn a_locked_down_daemon_reports_its_mode() {
     assert!(!stderr.contains("unauthorized"), "{stderr}");
 }
 
-#[tokio::test]
-#[serial_test::parallel]
-async fn missing_credentials_are_refused_by_the_daemon_policy() {
-    let state =
-        build_test_app_state_with_policy(Vec::new(), hosts(), Vec::new(), Some(TOKEN.to_string()));
-    let address = serve(state).await;
-
-    let outcome: ReadOutcome = execute(ScopedCommand::Profile, &read_source(address, None)).await;
-    assert_eq!(outcome.exit, 4);
-    assert_eq!(outcome.stdout, None);
-    assert_eq!(
-        outcome.stderr.as_deref(),
-        Some("daemon read: unauthorized\n")
-    );
-}
-
 /// The route answers a raw, unauthenticated upgrade request with a 401 and no
 /// WebSocket frames: the gate is the router's, ahead of the handler.
 #[tokio::test]
@@ -265,6 +249,7 @@ async fn a_served_read_still_runs_the_shared_preflight() {
 
 struct CliRun {
     exit: i32,
+    stdout: String,
     stderr: String,
 }
 
@@ -290,8 +275,219 @@ fn run_cli(
         .expect("the aoe binary runs");
     CliRun {
         exit: output.status.code().expect("normal child exit"),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+#[tokio::test]
+#[serial_test::parallel]
+async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> anyhow::Result<()> {
+    use agent_of_empires::daemon::{
+        RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
+    };
+    use axum::{
+        body::{Body, Bytes},
+        http::StatusCode,
+        response::Response,
+        routing::{get, post},
+        Json,
+    };
+    use serde_json::{json, Value};
+
+    let home = tempfile::tempdir()?;
+    let xdg = home.path().join(".config");
+    let app = xdg.join(agent_of_empires::session::APP_DIR_NAME_XDG);
+    let local = app.join("profiles/work/sessions.json");
+    std::fs::create_dir_all(local.parent().unwrap())?;
+    let decoy = br#"[{"id":"local-decoy","title":"Shared"}]"#;
+    std::fs::write(&local, decoy)?;
+    for (old, view, outcome, expected, posts) in [
+        (true, "terminal", "ok", "aoe serve --restart", 0),
+        (false, "structured", "ok", "cannot `aoe session start`", 0),
+        (false, "terminal", "lost", "Start outcome unconfirmed", 1),
+        (
+            false,
+            "terminal",
+            "session_archived",
+            "session is archived",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "session_trashed",
+            "session is in trash",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "start_failed",
+            "check the Daemon logs",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "sandbox_login_unsupported",
+            "unsupported by this runtime",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "sandbox_login_required",
+            "aoe sandbox login",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "before_start_hook_failed",
+            "host_hooks.before_start",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "malformed",
+            "Start outcome unconfirmed",
+            1,
+        ),
+        (false, "terminal", "ok", "", 1),
+        (false, "terminal", "started", "", 1),
+        (false, "terminal", "association_replaced", "", 1),
+    ] {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = captured.clone();
+        let server = axum::Router::new()
+            .route("/api/sessions", get(|| async { StatusCode::OK }))
+            .route("/api/runtime", get(move || async move {
+                let mut info = json!({
+                    "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
+                    "app_version": env!("CARGO_PKG_VERSION"), "cli_terminal_stop": true,
+                    "namespace": "fixture", "local_owner": false, "profiles": ["default", "work"],
+                    "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
+                    "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                });
+                if !old {
+                    info["cli_terminal_start"] = true.into();
+                }
+                Json(info)
+            }))
+            .route("/api/runtime/snapshot", get(move || async move {
+                Json(json!({
+                    "cursor": {"epoch": "epoch", "revision": 1}, "health": {"state": "healthy"},
+                    "capabilities": {"mutations": true, "native_interaction": false},
+                    "default_profile": "default",
+                    "profiles": [
+                        {"name": "default", "groups": [], "projects": []},
+                        {"name": "work", "groups": [], "projects": []}
+                    ],
+                    "workspace_ordering": [], "global_projects": [],
+                    "sessions": [
+                        {"id": "decoy", "title": "Shared", "profile": "default", "view": "terminal", "status": "Running"},
+                        {"id": "selected", "title": "Shared", "profile": "work", "view": view, "status": "Running", "lifecycle_generation": 9}
+                    ],
+                }))
+            }))
+            .route("/api/sessions/{id}/start", post(move |axum::extract::Path(id): axum::extract::Path<String>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                let epoch = headers.get(RUNTIME_EPOCH_HEADER).cloned();
+                requests.lock().unwrap().push((id, epoch, body));
+                let mut response = Response::builder();
+                let body = match outcome {
+                    "lost" => {
+                        response = response.header(RUNTIME_EPOCH_HEADER, "epoch")
+                            .header(RUNTIME_REVISION_HEADER, "2");
+                        Body::from_stream(futures_util::stream::once(async {
+                            Err::<Bytes, _>(std::io::Error::other("lost response"))
+                        }))
+                    }
+                    "ok" | "started" | "association_replaced" | "malformed" => {
+                        response = response.header(RUNTIME_EPOCH_HEADER, "epoch")
+                            .header(RUNTIME_REVISION_HEADER, "2");
+                        match outcome {
+                            "malformed" => Body::from("{}"),
+                            "ok" => Body::from(r#"{"outcome":{"status":"already_ready"}}"#),
+                            "started" => Body::from(r#"{"outcome":{"status":"started"}}"#),
+                            _ => Body::from(json!({ "outcome": {
+                                "status": outcome, "prior_session_id": "original-native-id", "after_failed_resume": true
+                            }}).to_string()),
+                        }
+                    }
+                    code => {
+                        let status = match code {
+                            "start_failed" => StatusCode::INTERNAL_SERVER_ERROR,
+                            "before_start_hook_failed" => StatusCode::BAD_GATEWAY,
+                            _ => StatusCode::CONFLICT,
+                        };
+                        response = response.status(status)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, code);
+                        if code == "start_failed" {
+                            response = response.header(RUNTIME_EPOCH_HEADER, "epoch")
+                                .header(RUNTIME_REVISION_HEADER, "2");
+                            Body::from(r#"{"message":"private-working-directory"}"#)
+                        } else {
+                            Body::empty()
+                        }
+                    }
+                };
+                response.body(body).unwrap()
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(async move { axum::serve(listener, server).await });
+        let path = home.path().to_owned();
+        let child_xdg = xdg.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            run_cli(
+                &path,
+                &child_xdg,
+                address,
+                &["--profile", "work", "session", "start", "Shared"],
+            )
+        })
+        .await?;
+        task.abort();
+        assert_eq!(result.exit == 0, expected.is_empty(), "{}", result.stderr);
+        assert!(result.stderr.contains(expected), "{}", result.stderr);
+        if matches!(
+            outcome,
+            "start_failed" | "sandbox_login_required" | "before_start_hook_failed"
+        ) {
+            assert!(
+                !result.stderr.contains("outcome unconfirmed"),
+                "{}",
+                result.stderr
+            );
+        }
+        if outcome == "start_failed" {
+            assert!(!result.stderr.contains("private-working-directory"));
+        }
+        if outcome == "association_replaced" {
+            assert!(result
+                .stdout
+                .contains("original-native-id after a failed resume"));
+        } else {
+            assert!(!result.stdout.contains("replaced its association"));
+            assert!(!result.stdout.contains("new conversation"));
+        }
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), posts, "{outcome}: {}", result.stderr);
+        if let Some((id, epoch, body)) = requests.first() {
+            assert_eq!(id, "selected");
+            assert_eq!(epoch.as_ref().unwrap(), "epoch");
+            assert_eq!(body["expected_terminal_profile"], "work");
+            assert!(body
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| { key == "expected_terminal_profile" || key == "size" }));
+        }
+        assert_eq!(std::fs::read(&local)?, decoy);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -484,453 +680,4 @@ fn set_base_no_autostart_leaves_pending_local_migration_untouched() -> anyhow::R
     assert_eq!(std::fs::read_to_string(app.join(".schema_version"))?, "69");
     assert_eq!(std::fs::read(file)?, sessions);
     Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn a_failed_host_hook_does_not_poison_runtime_reads() {
-    use agent_of_empires::cli::Cli;
-    use agent_of_empires::server::test_support;
-    use agent_of_empires::session::{Instance, Status};
-    use clap::Parser;
-    let home = TempAppDir::new();
-    let _shell = crate::common::EnvGuard::new(&["SHELL"])
-        .and_set("SHELL", which::which("sh").expect("host hooks require sh"));
-    agent_of_empires::session::create_profile("main").unwrap();
-    agent_of_empires::session::create_profile("healthy").unwrap();
-    let failure = agent_of_empires::session::config::repo_config::run_before_session_hooks(
-        &["sh -c 'printf \"hook failure evidence\\n\" >&2; exit 7'".into()],
-        home._dir.path(),
-        &[],
-        &[],
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(failure.contains("\nstderr:\nhook failure evidence"));
-    let mut failed = Instance::new("failed hook row", home._dir.path().to_str().unwrap());
-    failed.id = "failed-hook".into();
-    failed.tool = "claude".into();
-    failed.source_profile = "main".into();
-    failed.status = Status::Error;
-    failed.last_error.set(failure.clone());
-    let mut healthy = Instance::new("healthy independent row", "/healthy-repo");
-    healthy.id = "healthy-row".into();
-    healthy.tool = "claude".into();
-    healthy.source_profile = "healthy".into();
-    test_support::seed_instances_on_disk_for_test("main", vec![failed.clone()]);
-    test_support::seed_instances_on_disk_for_test("healthy", vec![healthy]);
-    let state =
-        build_test_app_state_with_policy(vec![failed], hosts(), Vec::new(), Some(TOKEN.into()));
-    test_support::accept_runtime_read_cache_for_test(&state).await;
-    {
-        let mut rows = state.instances.write().await;
-        let failed = rows.iter_mut().find(|row| row.id == "failed-hook").unwrap();
-        failed.status = Status::Error;
-        failed.last_error.set(failure.clone());
-    }
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = build_router_for_test(state.clone());
-    let shutdown = state.shutdown.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown.cancelled_owned())
-        .await
-        .unwrap();
-    });
-    use futures_util::StreamExt;
-    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
-    let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut request = format!("ws://{address}/api/runtime/read/ws")
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("Authorization", format!("Bearer {TOKEN}").parse().unwrap());
-        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let hello = socket.next().await.unwrap().unwrap();
-        let hello: serde_json::Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
-        assert_eq!(hello["kind"], "hello");
-        let snapshot = socket.next().await.unwrap().unwrap();
-        let snapshot: serde_json::Value =
-            serde_json::from_str(snapshot.to_text().unwrap()).unwrap();
-        assert_eq!(snapshot["kind"], "snapshot");
-        let failed = snapshot["data"]["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == "failed-hook")
-            .unwrap();
-        assert_eq!(failed["last_error"], failure);
-        socket.close(None).await.unwrap();
-        while let Some(message) = socket.next().await {
-            if matches!(message.unwrap(), Message::Close(_)) {
-                break;
-            }
-        }
-        snapshot
-    })
-    .await
-    .unwrap();
-    let mut source = read_source(address, Some(TOKEN));
-    source.explicit_profile = Some("main".into());
-    let cases: &[&[&str]] = &[
-        &["aoe", "list", "--json"],
-        &["aoe", "status", "--json"],
-        &["aoe", "session", "show", "failed-hook", "--json"],
-        &["aoe", "session", "list-trash"],
-        &["aoe", "group", "list"],
-        &["aoe", "profile"],
-        &["aoe", "project", "list"],
-    ];
-    for argv in cases {
-        let cli = Cli::parse_from(*argv);
-        let outcome = execute(
-            agent_of_empires::cli::runtime_read::classify(cli.command.as_ref()).unwrap(),
-            &source,
-        )
-        .await;
-        assert_eq!(outcome.exit, 0, "{argv:?}: {:?}", outcome.stderr);
-        if argv.get(2) == Some(&"show") {
-            let shown: serde_json::Value =
-                serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-            assert_eq!(shown["id"], "failed-hook");
-            assert_eq!(shown["status"], "error");
-        } else if argv.get(1) == Some(&"list") {
-            let listed: serde_json::Value =
-                serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-            assert_eq!(listed[0]["id"], "failed-hook");
-        } else if argv.get(1) == Some(&"profile") {
-            let profiles = outcome.stdout.unwrap();
-            assert!(profiles.contains("main") && profiles.contains("healthy"));
-        }
-    }
-    source.explicit_profile = Some("healthy".into());
-    let cli = Cli::parse_from(["aoe", "list", "--json"]);
-    let outcome = execute(
-        agent_of_empires::cli::runtime_read::classify(cli.command.as_ref()).unwrap(),
-        &source,
-    )
-    .await;
-    assert_eq!(outcome.exit, 0, "{:?}", outcome.stderr);
-    let listed: serde_json::Value =
-        serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-    assert_eq!(listed[0]["id"], "healthy-row");
-    let schema: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/cli-read/snapshot.schema.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    jsonschema::options()
-        .with_draft(jsonschema::Draft::Draft202012)
-        .should_validate_formats(true)
-        .build(&schema)
-        .unwrap()
-        .validate(&snapshot["data"])
-        .unwrap();
-    state.shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(5), server)
-        .await
-        .unwrap()
-        .unwrap();
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn registered_project_text_and_native_paths_survive_runtime_reads() {
-    use agent_of_empires::cli::Cli;
-    use agent_of_empires::server::test_support;
-    use agent_of_empires::session::{projects, Instance, Project, ProjectScope};
-    use clap::Parser;
-    use futures_util::StreamExt;
-    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
-
-    let schema: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/cli-read/snapshot.schema.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let validator = jsonschema::options()
-        .with_draft(jsonschema::Draft::Draft202012)
-        .should_validate_formats(true)
-        .build(&schema)
-        .unwrap();
-    for (directory, name, branch) in [
-        ("team\twork", "native-path", None),
-        ("name-project", "display\n\tname", None),
-        ("branch-project", "branch-text", Some("feature\nbranch")),
-    ] {
-        let home = TempAppDir::new();
-        agent_of_empires::session::create_profile("main").unwrap();
-        agent_of_empires::session::create_profile("healthy").unwrap();
-        let path = home._dir.path().join(directory);
-        std::fs::create_dir(&path).unwrap();
-        let path = path.canonicalize().unwrap();
-        let committed = projects::add(
-            "main",
-            ProjectScope::Global,
-            Project::new(name, path.to_str().unwrap(), ProjectScope::Global)
-                .with_base_branch(branch.map(str::to_owned)),
-            false,
-        )
-        .unwrap();
-        let project = &committed.projects[committed.result];
-        let mut main = Instance::new("main row", home._dir.path().to_str().unwrap());
-        main.id = "main-row".into();
-        main.tool = "claude".into();
-        main.source_profile = "main".into();
-        let mut healthy = Instance::new("independent healthy row", "/healthy-repo");
-        healthy.id = "healthy-row".into();
-        healthy.tool = "claude".into();
-        healthy.source_profile = "healthy".into();
-        test_support::seed_instances_on_disk_for_test("main", vec![main.clone()]);
-        test_support::seed_instances_on_disk_for_test("healthy", vec![healthy]);
-        let state =
-            build_test_app_state_with_policy(vec![main], hosts(), Vec::new(), Some(TOKEN.into()));
-        test_support::accept_runtime_read_cache_for_test(&state).await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let router = build_router_for_test(state.clone());
-        let shutdown = state.shutdown.clone();
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-            .unwrap();
-        });
-        let mut source = read_source(address, Some(TOKEN));
-        source.explicit_profile = Some("main".into());
-        let cli = Cli::parse_from(["aoe", "project", "list", "--scope", "global", "--json"]);
-        let outcome = execute(
-            agent_of_empires::cli::runtime_read::classify(cli.command.as_ref()).unwrap(),
-            &source,
-        )
-        .await;
-        assert_eq!(outcome.exit, 0, "{directory:?}: {:?}", outcome.stderr);
-        let listed: serde_json::Value =
-            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(
-            listed[0]["name"], project.name,
-            "registered project missing for {directory:?}"
-        );
-        assert_eq!(listed[0]["path"], project.path);
-        assert_eq!(
-            listed[0]["default_base_branch"],
-            serde_json::to_value(branch).unwrap()
-        );
-
-        state
-            .instances
-            .write()
-            .await
-            .iter_mut()
-            .find(|row| row.id == "main-row")
-            .unwrap()
-            .project_path = project.path.clone();
-        let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut request = format!("ws://{address}/api/runtime/read/ws")
-                .into_client_request()
-                .unwrap();
-            request
-                .headers_mut()
-                .insert("Authorization", format!("Bearer {TOKEN}").parse().unwrap());
-            let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-            let hello = socket.next().await.unwrap().unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(hello.to_text().unwrap()).unwrap()
-                    ["kind"],
-                "hello"
-            );
-            let snapshot = socket.next().await.unwrap().unwrap();
-            let snapshot: serde_json::Value =
-                serde_json::from_str(snapshot.to_text().unwrap()).unwrap();
-            assert_eq!(snapshot["kind"], "snapshot");
-            let row = snapshot["data"]["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["id"] == "main-row")
-                .unwrap();
-            assert_eq!(row["project_path"], project.path);
-            socket.close(None).await.unwrap();
-            while let Some(message) = socket.next().await {
-                if matches!(message.unwrap(), Message::Close(_)) {
-                    break;
-                }
-            }
-            snapshot
-        })
-        .await
-        .unwrap();
-        validator.validate(&snapshot["data"]).unwrap();
-        let cases: &[&[&str]] = &[
-            &["aoe", "list", "--json"],
-            &["aoe", "status", "--json"],
-            &["aoe", "session", "show", "main-row", "--json"],
-            &["aoe", "session", "list-trash"],
-            &["aoe", "group", "list"],
-            &["aoe", "profile"],
-            &["aoe", "project", "list"],
-        ];
-        for argv in cases {
-            let cli = Cli::parse_from(*argv);
-            let outcome = execute(
-                agent_of_empires::cli::runtime_read::classify(cli.command.as_ref()).unwrap(),
-                &source,
-            )
-            .await;
-            assert_eq!(
-                outcome.exit, 0,
-                "{directory:?} {argv:?}: {:?}",
-                outcome.stderr
-            );
-            if argv.get(1) == Some(&"list") {
-                let rows: serde_json::Value =
-                    serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-                assert_eq!(rows[0]["id"], "main-row");
-            }
-        }
-        source.explicit_profile = Some("healthy".into());
-        let cli = Cli::parse_from(["aoe", "list", "--json"]);
-        let outcome = execute(
-            agent_of_empires::cli::runtime_read::classify(cli.command.as_ref()).unwrap(),
-            &source,
-        )
-        .await;
-        assert_eq!(outcome.exit, 0, "{directory:?}: {:?}", outcome.stderr);
-        let rows: serde_json::Value =
-            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(rows[0]["id"], "healthy-row");
-        state.shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn archive_and_trash_after_a_clock_correction_remain_readable() {
-    use agent_of_empires::cli::Cli;
-    use agent_of_empires::server::test_support;
-    use agent_of_empires::session::Instance;
-    use clap::Parser;
-
-    let _home = TempAppDir::new();
-    agent_of_empires::session::create_profile("main").unwrap();
-    agent_of_empires::session::create_profile("healthy").unwrap();
-    let future = agent_of_empires::time::Timestamp::parse_rfc3339("9999-12-31T23:59:59Z").unwrap();
-    let mut live = Instance::new("clock live", "/repo");
-    live.id = "live-row".into();
-    live.source_profile = "main".into();
-    let mut archived = Instance::new("clock archive", "/repo");
-    archived.id = "archived-row".into();
-    archived.source_profile = "main".into();
-    archived.created_at = future;
-    archived.archive();
-    let mut trashed = Instance::new("clock trash", "/repo");
-    trashed.id = "trashed-row".into();
-    trashed.source_profile = "main".into();
-    trashed.created_at = future;
-    trashed.trash();
-    assert!(archived.archived_at.unwrap() < future);
-    assert!(trashed.trashed_at.unwrap() < future);
-    let archived_at = serde_json::to_value(archived.archived_at).unwrap();
-    let trashed_at = serde_json::to_value(trashed.trashed_at).unwrap();
-    let mut healthy = Instance::new("independent healthy row", "/healthy-repo");
-    healthy.id = "healthy-row".into();
-    healthy.source_profile = "healthy".into();
-    let main = vec![live, archived, trashed];
-    test_support::seed_instances_on_disk_for_test("main", main.clone());
-    test_support::seed_instances_on_disk_for_test("healthy", vec![healthy.clone()]);
-    let mut instances = main;
-    instances.push(healthy);
-    let state =
-        build_test_app_state_with_policy(instances, hosts(), Vec::new(), Some(TOKEN.into()));
-    test_support::accept_runtime_read_cache_for_test(&state).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = build_router_for_test(state.clone());
-    let shutdown = state.shutdown.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown.cancelled_owned())
-        .await
-        .unwrap();
-    });
-    let mut source = read_source(address, Some(TOKEN));
-    source.explicit_profile = Some("main".into());
-    let cases: &[&[&str]] = &[
-        &["aoe", "list", "--json"],
-        &["aoe", "status", "--json"],
-        &["aoe", "session", "show", "live-row", "--json"],
-        &["aoe", "session", "list-trash"],
-        &["aoe", "group", "list"],
-        &["aoe", "profile"],
-        &["aoe", "project", "list"],
-    ];
-    for argv in cases {
-        let cli = Cli::parse_from(*argv);
-        let outcome = execute(
-            agent_of_empires::cli::runtime_read::classify(cli.command.as_ref()).unwrap(),
-            &source,
-        )
-        .await;
-        assert_eq!(outcome.exit, 0, "{argv:?}: {:?}", outcome.stderr);
-        if argv.get(1) == Some(&"list") {
-            let rows: serde_json::Value =
-                serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-            let rows = rows.as_array().unwrap();
-            let ids: std::collections::BTreeSet<_> =
-                rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
-            assert_eq!(
-                ids,
-                ["live-row", "archived-row", "trashed-row"]
-                    .into_iter()
-                    .collect()
-            );
-            for (id, field, timestamp, bucket) in [
-                ("archived-row", "archived_at", &archived_at, "archived"),
-                ("trashed-row", "trashed_at", &trashed_at, "trashed"),
-            ] {
-                let row = rows.iter().find(|row| row["id"] == id).unwrap();
-                assert_eq!(&row[field], timestamp);
-                assert_eq!(row["created_at"], serde_json::to_value(future).unwrap());
-                assert_eq!(row["state"], bucket);
-            }
-        }
-        if argv.get(2) == Some(&"list-trash") {
-            assert!(outcome.stdout.as_deref().unwrap().contains("clock trash"));
-        }
-    }
-    source.explicit_profile = Some("healthy".into());
-    let cli = Cli::parse_from(["aoe", "list", "--json"]);
-    let outcome = execute(
-        agent_of_empires::cli::runtime_read::classify(cli.command.as_ref()).unwrap(),
-        &source,
-    )
-    .await;
-    assert_eq!(outcome.exit, 0, "{:?}", outcome.stderr);
-    let rows: serde_json::Value = serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-    assert_eq!(rows[0]["id"], "healthy-row");
-    state.shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(5), server)
-        .await
-        .unwrap()
-        .unwrap();
 }

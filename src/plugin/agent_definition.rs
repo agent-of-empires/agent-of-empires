@@ -18,6 +18,7 @@ pub(super) struct DefinitionData<'a> {
     aliases: Vec<&'a str>,
     ready_markers: Vec<&'a str>,
     environment: Vec<(&'a str, &'a str)>,
+    launch_env: Vec<(&'a str, &'a str)>,
     allow: Vec<KeyToken<'a>>,
     always: Option<Vec<KeyToken<'a>>>,
     deny: Vec<KeyToken<'a>>,
@@ -69,6 +70,16 @@ impl<'a> DefinitionData<'a> {
                 .flat_map(|launch| {
                     launch
                         .container_env
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str()))
+                })
+                .collect(),
+            launch_env: entry
+                .launch
+                .iter()
+                .flat_map(|launch| {
+                    launch
+                        .env
                         .iter()
                         .map(|(key, value)| (key.as_str(), value.as_str()))
                 })
@@ -151,15 +162,18 @@ impl<'a> DefinitionData<'a> {
             name: &entry.tool,
             display_name: entry.display_name.as_deref().unwrap_or(&entry.tool),
             binary,
-            fallback_binaries: &[],
             launch_subcommand: None,
             aliases: &self.aliases,
+            retired_binaries: &[],
             detection: DetectionMethod::Which(binary),
             yolo,
             spans_agent_generations: false,
             instruction_flag: launch.instruction_flag.as_deref(),
             oneshot_flag: launch.oneshot_flag.as_deref(),
+            oneshot_flag_takes_prompt: launch.oneshot_flag_takes_prompt,
             model_flag: launch.model_flag.as_deref(),
+            session_name_flag: launch.session_name_flag.as_deref(),
+            oneshot_cheap_model: launch.oneshot_cheap_model.as_deref(),
             set_default_command: false,
             detect_status: if status || entry.detection.is_some() {
                 crate::tmux::status_detection::detect_native_only_status
@@ -167,6 +181,7 @@ impl<'a> DefinitionData<'a> {
                 crate::tmux::status_detection::detect_hook_only_status
             },
             container_env: &self.environment,
+            launch_env: &self.launch_env,
             hook_config: entry.hooks.as_ref().map(|hooks| AgentHookConfig {
                 settings_rel_path: &hooks.settings_rel_path,
                 config_dir_env_var: hooks.config_dir_env_var.as_deref(),
@@ -182,6 +197,7 @@ impl<'a> DefinitionData<'a> {
             fork_strategy: ForkStrategy::Unsupported,
             fork_host_only: false,
             host_only: launch.host_only,
+            mounts_hook_dir: false,
             send_keys_enter_delay_ms: launch.send_keys_enter_delay_ms.unwrap_or(0),
             ready_markers: &self.ready_markers,
             install_hint: launch.install_hint.as_deref().unwrap_or(&entry.tool),
@@ -199,7 +215,6 @@ impl<'a> DefinitionData<'a> {
 mod tests {
     use super::*;
 
-    /// Mirrors the built-in Claude table in `src/agents.rs`.
     const CLAUDE_SHAPED_HOOKS: &str = r#"
 [agent_integrations.hooks]
 settings_rel_path = ".claude/settings.json"

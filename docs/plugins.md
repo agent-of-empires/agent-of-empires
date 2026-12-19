@@ -46,7 +46,9 @@ The host keeps the five newest logs per plugin and removes older ones when a wor
 Featured plugins are first-party plugins whose release hashes are pinned in `plugins/featured.toml`, so `aoe plugin list` shows them as `featured`. Install any of them with `aoe plugin install gh:agent-of-empires/<repo>`. Set `suggestions = true` on a featured entry by hand when its pinned manifest declares `[suggestions]`; discover results then carry that flag. Until the TUI e2e harness dismisses the "New: suggested sessions" tips modal it now triggers, flagging any entry fails `wait_for_runtime_ready`, which is why no entry sets it yet.
 
 - **Board** (`agent-of-empires.kanban`): a kanban board of your sessions in the web dashboard. Install with `aoe plugin install gh:agent-of-empires/plugin-kanban`; it needs Node 22 or newer on the daemon's `PATH`.
+- **Desks** (`agent-of-empires.desks`): desks for GitHub work, each with an orchestrator session that asks you for decisions on its own page. Install with `aoe plugin install gh:agent-of-empires/plugin-desks`; it needs Python 3.11 or newer, and `git` and a signed-in [`gh`](https://cli.github.com) on the daemon's `PATH`. If you installed it as `dev.njbrake.desks`, run `aoe plugin uninstall dev.njbrake.desks` first.
 - **Reminders** (`agent-of-empires.reminders`): your open iOS/macOS Reminders as suggested sessions, so the ones already due show up where sessions start. Install with `aoe plugin install gh:agent-of-empires/plugin-reminders`; it needs [`remindctl`](https://github.com/steipete/remindctl) on the daemon's `PATH`, and publishes nothing off macOS.
+- **Grok Build** (`agent-of-empires.grok`): xAI's Grok Build as an agent, with status and resume. Install with `aoe plugin install gh:agent-of-empires/plugin-grok`; it needs the [`grok` CLI](https://x.ai/cli) installed and signed in (`grok login`) on the daemon's machine.
 
 ## Installing external plugins
 

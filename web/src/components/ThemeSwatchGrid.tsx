@@ -15,10 +15,11 @@ interface Props {
 /** Each theme's colors as they arrive; a swatch keeps its size while it waits. */
 function useSwatches(names: readonly string[]): ReadonlyMap<string, ThemeSwatch> {
   const [swatches, setSwatches] = useState<ReadonlyMap<string, ThemeSwatch>>(() => new Map());
-  const key = names.join("\n");
+  // A theme file's name may hold any character, a newline included, so the key round-trips through JSON.
+  const key = JSON.stringify(names);
   useEffect(() => {
     let live = true;
-    for (const name of key ? key.split("\n") : []) {
+    for (const name of JSON.parse(key) as string[]) {
       void loadThemeSwatch(name).then((swatch) => {
         if (live && swatch) setSwatches((prev) => (prev.get(name) === swatch ? prev : new Map(prev).set(name, swatch)));
       });

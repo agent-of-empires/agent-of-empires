@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { ChevronDown, PanelRight, SquareTerminal } from "lucide-react";
 
+import { CornerCount } from "./CornerCount";
 import type { PaneDisplay } from "./Dock";
 import { PaneIcon } from "./PaneIcon";
 import { DropdownMenu, MenuItem } from "./ContextMenu";
@@ -63,15 +64,7 @@ export function PanelControl({
       >
         <span className="relative">
           <PanelRight className="size-4" strokeWidth={1.5} aria-hidden />
-          {shown > 0 && (
-            <span
-              aria-hidden="true"
-              data-testid="right-dock-badge"
-              className="absolute -top-1.5 -right-2.5 min-w-[1rem] rounded-full border border-surface-600 bg-surface-800 px-1 text-[10px] md:text-meta font-semibold leading-[0.875rem] tabular-nums text-text-secondary text-center"
-            >
-              {shown > 99 ? "99+" : shown}
-            </span>
-          )}
+          <CornerCount count={shown} testId="right-dock-badge" />
         </span>
       </button>
       <button

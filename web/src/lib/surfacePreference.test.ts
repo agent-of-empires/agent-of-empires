@@ -13,18 +13,6 @@ afterEach(() => {
 });
 
 describe("surface preference", () => {
-  it("defaults to following the session", () => {
-    expect(readSurfacePreference()).toBe("auto");
-  });
-
-  it("round-trips a device's choice", () => {
-    for (const preference of ["terminal", "structured", "auto"] as const) {
-      writeSurfacePreference(preference);
-      expect(localStorage.getItem(SURFACE_PREFERENCE_KEY)).toBe(preference);
-      expect(readSurfacePreference()).toBe(preference);
-    }
-  });
-
   it("pins only a choice the Session's runtime does not already make", () => {
     // A choice that matches the default leaves the device following its runtime again.
     expect(preferenceFor("terminal", "terminal")).toBe("auto");

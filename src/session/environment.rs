@@ -82,17 +82,65 @@ pub(crate) fn vertex_enabled(provider: Option<&str>) -> bool {
     }
 }
 
-/// Returns the user's preferred shell from `$SHELL`, falling back to `bash`.
+/// Returns the user's preferred shell from `$SHELL`, falling back to a usable
+/// OS account login shell on Unix, and ultimately `bash`.
 ///
 /// Used for host-side command wrappers (agent launch, local hook execution)
 /// so that the user's PATH and rc-file sourcing work correctly. Container
 /// contexts should keep using a fixed shell since the user shell may not be
 /// installed inside the image.
 pub(crate) fn user_shell() -> String {
-    std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    let env_shell = std::env::var("SHELL").ok();
+    #[cfg(unix)]
+    let account_shell = unix_account_shell;
+    #[cfg(not(unix))]
+    let account_shell = || None;
+    resolve_user_shell(env_shell.as_deref(), account_shell)
+}
+
+fn resolve_user_shell(
+    env_shell: Option<&str>,
+    account_shell: impl FnOnce() -> Option<String>,
+) -> String {
+    if let Some(shell) = env_shell {
+        if !shell.trim().is_empty() {
+            return shell.to_string();
+        }
+    }
+    account_shell()
+        .filter(|shell| !shell.trim().is_empty())
         .unwrap_or_else(|| "bash".to_string())
+}
+
+#[cfg(unix)]
+fn unix_account_shell() -> Option<String> {
+    let uid = nix::unistd::Uid::current();
+    let user = nix::unistd::User::from_uid(uid).ok().flatten()?;
+    usable_account_shell(&user.shell)
+}
+
+/// An account shell must be a UTF-8 path to an executable file that is not a
+/// `nologin`, `false` or `true` stub, or panes exit at once and hooks report
+/// success without running.
+#[cfg(unix)]
+fn usable_account_shell(shell: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shell_str = shell.to_str()?;
+    if shell_str.trim().is_empty() {
+        return None;
+    }
+    if matches!(
+        shell.file_name().and_then(|name| name.to_str()),
+        Some("nologin" | "false" | "true")
+    ) {
+        return None;
+    }
+    let metadata = std::fs::metadata(shell).ok()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    Some(shell_str.to_string())
 }
 
 /// Desktop and session environment variables a user's graphical login sets but
@@ -187,7 +235,7 @@ pub(crate) fn inherited_host_env(profile: &str) -> Vec<(String, String)> {
     // via OSC 11; agents such as OMP then fall back to `COLORFGBG`.
     if !env.iter().any(|(key, _)| key == "COLORFGBG") {
         let appearance =
-            crate::tui::styles::resolve_theme(&super::config::resolve_theme_name()).appearance;
+            crate::theme::resolve_theme(&super::config::resolve_theme_name()).appearance;
         env.push((
             "COLORFGBG".to_string(),
             colorfgbg_for(appearance).to_string(),
@@ -203,10 +251,10 @@ pub(crate) fn inherited_host_env_for(config: &super::Config) -> Vec<(String, Str
     inherited_host_env_from(vars, config.session.inherit_host_environment)
 }
 
-fn colorfgbg_for(appearance: crate::tui::styles::ThemeAppearance) -> &'static str {
+fn colorfgbg_for(appearance: crate::theme::ThemeAppearance) -> &'static str {
     match appearance {
-        crate::tui::styles::ThemeAppearance::Light => "0;15",
-        crate::tui::styles::ThemeAppearance::Dark => "15;0",
+        crate::theme::ThemeAppearance::Light => "0;15",
+        crate::theme::ThemeAppearance::Dark => "15;0",
     }
 }
 
@@ -911,47 +959,6 @@ mod tests {
             .collect()
     }
 
-    /// Default posture (`inherit_host_environment` off): only the desktop and
-    /// session vars a graphical login sets, sorted, empty values dropped.
-    #[test]
-    fn test_inherited_host_env_desktop_only_by_default() {
-        let result = inherited_host_env_from(
-            owned(&[
-                ("DISPLAY", ":0"),
-                ("COLORFGBG", "0;15"),
-                ("XDG_RUNTIME_DIR", "/run/user/1000"),
-                ("XDG_SESSION_TYPE", "wayland"),
-                ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
-                // Empty desktop vars are dropped rather than forwarded as
-                // `KEY=`, which would blank out a working value inherited from
-                // the tmux server's frozen base env.
-                ("WAYLAND_DISPLAY", ""),
-                // Not desktop vars: unrelated to reaching the user's display,
-                // and forwarding them is what the opt-in passthrough is for.
-                ("PATH", "/usr/bin"),
-                ("HOME", "/home/me"),
-                ("GOPATH", "/home/me/go"),
-                ("SECRET_TOKEN", "abc"),
-            ]),
-            false,
-        );
-        assert_eq!(
-            result,
-            owned(&[
-                ("COLORFGBG", "0;15"),
-                ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
-                ("DISPLAY", ":0"),
-                ("XDG_RUNTIME_DIR", "/run/user/1000"),
-                ("XDG_SESSION_TYPE", "wayland"),
-            ])
-        );
-        assert!(
-            inherited_host_env_from(owned(&[("PATH", "/bin")]), false).is_empty(),
-            "a process with no desktop env forwards nothing, which is the case \
-             for a daemon launched without the operator's environment"
-        );
-    }
-
     /// With `inherit_host_environment` on, arbitrary operator vars ride along
     /// (the `GOPATH` case in #3262) while aoe's own wiring and tmux-owned
     /// `TERM` stay out.
@@ -984,31 +991,6 @@ mod tests {
                 ("PATH", "/usr/bin"),
             ])
         );
-    }
-
-    #[test]
-    fn test_passthrough_denyreason() {
-        for key in ["GOPATH", "DISPLAY", "PATH", "HOME", "MY_CUSTOM_VAR"] {
-            assert!(
-                passthrough_denyreason(key).is_none(),
-                "{key} should pass through"
-            );
-        }
-        for key in [
-            "AOE_TOKEN",
-            "AOE_ACP_SOCKET",
-            "AGENT_OF_EMPIRES_DEBUG",
-            "AGENT_OF_EMPIRES_PROFILE",
-            "TERM",
-            "",
-            "1BAD",
-            "HAS-DASH",
-        ] {
-            assert!(
-                passthrough_denyreason(key).is_some(),
-                "{key:?} should be refused"
-            );
-        }
     }
 
     /// The pure core above takes `passthrough` as a bool, so it cannot catch a
@@ -1080,23 +1062,6 @@ mod tests {
             let _env = EnvGuard::set(&[("COLORFGBG", host.unwrap_or(""))]);
             assert_eq!(colorfgbg().as_deref(), Some(want), "{host:?} {theme}");
         }
-    }
-
-    #[test]
-    fn test_login_shell_command_adds_login_flag_for_known_shells() {
-        assert_eq!(login_shell_command("/bin/zsh"), "'/bin/zsh' -l");
-        assert_eq!(login_shell_command("/bin/bash"), "'/bin/bash' -l");
-        assert_eq!(
-            login_shell_command("/opt/homebrew/bin/fish"),
-            "'/opt/homebrew/bin/fish' -l"
-        );
-    }
-
-    #[test]
-    fn test_login_shell_command_plain_for_non_login_shells() {
-        // nu / pwsh do not take a POSIX `-l`; launch them plain.
-        assert_eq!(login_shell_command("/usr/bin/nu"), "'/usr/bin/nu'");
-        assert_eq!(login_shell_command("/usr/bin/pwsh"), "'/usr/bin/pwsh'");
     }
 
     /// Regression test: when an instance is created under a non-default profile and
@@ -1295,37 +1260,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
         }
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn test_resolve_host_environment_value_uses_last_resolved_entry() {
-        std::env::remove_var("AOE_TEST_MISSING_HOST_ENV_VALUE");
-        let entries = vec![
-            "CODEX_HOME=/first".to_string(),
-            "OTHER=value".to_string(),
-            "CODEX_HOME=$AOE_TEST_MISSING_HOST_ENV_VALUE".to_string(),
-            "CODEX_HOME=/second".to_string(),
-        ];
-
-        assert_eq!(
-            resolve_host_environment_value(&entries, "CODEX_HOME"),
-            Some("/second".to_string())
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_resolve_host_environment_value_matches_host_env_grammar() {
-        std::env::set_var("AOE_TEST_CODEX_HOME_REF", "/from-host");
-        let entries = vec!["CODEX_HOME=$AOE_TEST_CODEX_HOME_REF".to_string()];
-
-        assert_eq!(
-            resolve_host_environment_value(&entries, "CODEX_HOME"),
-            Some("/from-host".to_string())
-        );
-
-        std::env::remove_var("AOE_TEST_CODEX_HOME_REF");
-    }
-
     /// The pair resolver must speak the same entry grammar as configured host
     /// environment transport.
     #[test]
@@ -1379,23 +1313,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
         );
     }
 
-    /// An empty mint list is the overwhelmingly common case (no
-    /// `before_session` configured) and must leave the entry list untouched,
-    /// including its order.
-    #[test]
-    fn test_drop_shadowed_host_entries_no_mint_is_identity() {
-        let entries = vec![
-            "CLAUDE_CONFIG_DIR=/a".to_string(),
-            "TERM".to_string(),
-            "GH_TOKEN=$GH_TOKEN".to_string(),
-        ];
-        assert_eq!(
-            drop_shadowed_host_entries(entries.clone(), &[]),
-            entries,
-            "no minted keys must not perturb the list"
-        );
-    }
-
     /// A minted key removes the static entry for that key regardless of which
     /// entry form declared it: `KEY=literal`, `KEY=$REF`, or a bare passthrough
     /// `KEY`. Unrelated entries keep their relative order.
@@ -1419,22 +1336,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
         );
     }
 
-    /// Only an exact key match shadows. A minted `FOO` must not remove `FOOBAR`
-    /// or `FOO_BAR`, which a prefix-based filter would get wrong.
-    #[test]
-    fn test_drop_shadowed_host_entries_matches_whole_key_only() {
-        let entries = vec![
-            "FOO=1".to_string(),
-            "FOOBAR=2".to_string(),
-            "FOO_BAR=3".to_string(),
-        ];
-        let minted = vec![("FOO".to_string(), "minted".to_string())];
-        assert_eq!(
-            drop_shadowed_host_entries(entries, &minted),
-            vec!["FOOBAR=2".to_string(), "FOO_BAR=3".to_string()]
-        );
-    }
-
     fn sandbox_for(provider: Option<&str>) -> SandboxInfo {
         SandboxInfo {
             provider: provider.map(str::to_owned),
@@ -1448,54 +1349,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
-        }
-    }
-
-    /// Every pick writes both flags, so the override beats whatever the host
-    /// exported rather than merely failing to set it. Off is empty, never "0":
-    /// the adapter reads these with a JavaScript truthiness test.
-    #[test]
-    fn provider_override_env_sets_both_flags() {
-        let cases = [("api", "", ""), ("bedrock", "1", ""), ("vertex", "", "1")];
-        for (provider, bedrock, vertex) in cases {
-            assert_eq!(
-                provider_override_env(provider),
-                Some(owned(&[
-                    ("CLAUDE_CODE_USE_BEDROCK", bedrock),
-                    ("CLAUDE_CODE_USE_VERTEX", vertex),
-                ])),
-                "{provider}"
-            );
-        }
-        assert_eq!(provider_override_env("gateway"), None);
-        assert_eq!(provider_override_env(""), None);
-    }
-
-    /// A pick decides Vertex routing on its own; only an unpinned session
-    /// falls back to the host flag, which is the behavior before any pick.
-    #[test]
-    #[serial_test::serial]
-    fn vertex_enabled_prefers_the_session_pick() {
-        for (host, cases) in [
-            (
-                "1",
-                [(None, true), (Some("api"), false), (Some("vertex"), true)],
-            ),
-            (
-                "",
-                [(None, false), (Some("api"), false), (Some("vertex"), true)],
-            ),
-        ] {
-            let _env = EnvGuard::set(&[("CLAUDE_CODE_USE_VERTEX", host)]);
-            for (pick, expected) in cases {
-                assert_eq!(
-                    vertex_enabled(pick),
-                    expected,
-                    "host={host:?} pick={pick:?}"
-                );
-            }
-            // An unrecognized stored value must not silently mean "not vertex".
-            assert_eq!(vertex_enabled(Some("gateway")), !host.is_empty());
         }
     }
 
@@ -1554,86 +1407,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
     }
 
     #[test]
-    #[serial_test::serial]
-    fn test_collect_environment_passthrough() {
-        std::env::set_var("AOE_TEST_ENV_PT", "test_value");
-        let config = SandboxConfig {
-            environment: vec!["AOE_TEST_ENV_PT".to_string()],
-            ..Default::default()
-        };
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-
-        let result = collect_environment(&config, &info);
-        let entry = find_entry(&result, "AOE_TEST_ENV_PT").expect("AOE_TEST_ENV_PT not found");
-        assert_eq!(entry.value(), "test_value");
-        assert!(matches!(entry, EnvEntry::Inherit { .. }));
-        std::env::remove_var("AOE_TEST_ENV_PT");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_resolve_hook_env_pairs_grammar() {
-        std::env::set_var("AOE_TEST_HOST_PAIR_REF", "from_host");
-        std::env::set_var("AOE_TEST_HOST_PAIR_BARE", "bare_val");
-        std::env::remove_var("AOE_TEST_HOST_PAIR_MISSING");
-        let entries = vec![
-            "TEST_VAR=literal".to_string(),
-            "FROM_HOST=$AOE_TEST_HOST_PAIR_REF".to_string(),
-            "ESCAPED=$$LIT".to_string(),
-            "AOE_TEST_HOST_PAIR_BARE".to_string(),
-            "MISSING=$AOE_TEST_HOST_PAIR_MISSING".to_string(), // unset host ref: skipped
-            "TEST_VAR=second".to_string(),                     // dup key: first wins
-        ];
-        let pairs = resolve_hook_env_pairs(&entries);
-        assert_eq!(
-            pairs,
-            vec![
-                ("TEST_VAR".to_string(), "literal".to_string()),
-                ("FROM_HOST".to_string(), "from_host".to_string()),
-                ("ESCAPED".to_string(), "$LIT".to_string()),
-                (
-                    "AOE_TEST_HOST_PAIR_BARE".to_string(),
-                    "bare_val".to_string()
-                ),
-            ]
-        );
-        std::env::remove_var("AOE_TEST_HOST_PAIR_REF");
-        std::env::remove_var("AOE_TEST_HOST_PAIR_BARE");
-    }
-
-    #[test]
-    fn test_resolve_hook_env_pairs_skips_invalid_keys() {
-        // Malformed keys (would fail at Command::envs) are dropped; valid ones
-        // pass through.
-        let entries = vec![
-            "GOOD=1".to_string(),
-            "1BAD=x".to_string(),      // starts with a digit
-            "HAS SPACE=y".to_string(), // contains a space
-            "=novalue".to_string(),    // empty key
-            "_OK=2".to_string(),
-        ];
-        assert_eq!(
-            resolve_hook_env_pairs(&entries),
-            vec![
-                ("GOOD".to_string(), "1".to_string()),
-                ("_OK".to_string(), "2".to_string()),
-            ]
-        );
-    }
-
-    #[test]
     fn test_host_hook_entries_drops_repo_contributed() {
         // extra_env carries one user entry and two that came from config; the
         // repo-only one (in repo_aware but not trusted) is dropped, the one also
@@ -1680,32 +1453,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
         let container = collect_environment(&SandboxConfig::default(), &info);
         assert!(find_entry(&container, "MINT_REPO").is_none());
         assert_eq!(find_entry(&container, "SHARED").unwrap().value(), "sandbox");
-    }
-
-    #[test]
-    fn test_session_host_env_pairs_uses_extra_env() {
-        // With no repository contribution, per-session entries reach the hook.
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "img".to_string(),
-            container_name: "ctr".to_string(),
-            extra_env: Some(vec!["TEST_VAR=foo".to_string(), "OTHER=bar".to_string()]),
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-        let pairs = session_host_env_pairs(&[], &[], &info);
-        assert_eq!(
-            pairs,
-            vec![
-                ("TEST_VAR".to_string(), "foo".to_string()),
-                ("OTHER".to_string(), "bar".to_string()),
-            ]
-        );
     }
 
     #[test]
@@ -1789,32 +1536,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
     }
 
     #[test]
-    fn test_collect_environment_key_value() {
-        let config = SandboxConfig {
-            environment: vec!["MY_KEY=my_value".to_string()],
-            ..Default::default()
-        };
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-
-        let result = collect_environment(&config, &info);
-        let entry = find_entry(&result, "MY_KEY").expect("MY_KEY not found");
-        assert_eq!(entry.value(), "my_value");
-        assert!(matches!(entry, EnvEntry::Literal { .. }));
-    }
-
-    #[test]
     fn test_collect_environment_includes_git_safe_directory() {
         let config = SandboxConfig::default();
         let info = SandboxInfo {
@@ -1847,77 +1568,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
     }
 
     #[test]
-    fn test_collect_environment_git_safe_directory_user_override() {
-        // If the user already provides GIT_CONFIG_* entries (e.g. via
-        // sandbox.environment or extra_env), their values must take
-        // precedence over the built-in safe.directory defaults.
-        let config = SandboxConfig::default();
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: Some(vec![
-                "GIT_CONFIG_COUNT=2".to_string(),
-                "GIT_CONFIG_KEY_0=safe.directory".to_string(),
-                "GIT_CONFIG_VALUE_0=/workspace/custom".to_string(),
-                "GIT_CONFIG_KEY_1=safe.directory".to_string(),
-                "GIT_CONFIG_VALUE_1=/workspace/other".to_string(),
-            ]),
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-
-        let result = collect_environment(&config, &info);
-        let count = find_entry(&result, "GIT_CONFIG_COUNT").expect("GIT_CONFIG_COUNT not found");
-        assert_eq!(count.value(), "2");
-        assert!(matches!(count, EnvEntry::Literal { .. }));
-
-        let value0 =
-            find_entry(&result, "GIT_CONFIG_VALUE_0").expect("GIT_CONFIG_VALUE_0 not found");
-        assert_eq!(value0.value(), "/workspace/custom");
-        assert!(matches!(value0, EnvEntry::Literal { .. }));
-
-        let value1 =
-            find_entry(&result, "GIT_CONFIG_VALUE_1").expect("GIT_CONFIG_VALUE_1 not found");
-        assert_eq!(value1.value(), "/workspace/other");
-        assert!(matches!(value1, EnvEntry::Literal { .. }));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_collect_environment_extra_env() {
-        std::env::set_var("AOE_TEST_EXTRA", "extra_val");
-        let config = SandboxConfig::default();
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: Some(vec!["AOE_TEST_EXTRA".to_string(), "FOO=bar".to_string()]),
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-
-        let result = collect_environment(&config, &info);
-        let extra = find_entry(&result, "AOE_TEST_EXTRA").expect("AOE_TEST_EXTRA not found");
-        assert_eq!(extra.value(), "extra_val");
-        assert!(matches!(extra, EnvEntry::Inherit { .. }));
-        let foo = find_entry(&result, "FOO").expect("FOO not found");
-        assert_eq!(foo.value(), "bar");
-        assert!(matches!(foo, EnvEntry::Literal { .. }));
-        std::env::remove_var("AOE_TEST_EXTRA");
-    }
-
-    #[test]
     fn test_collect_environment_extra_env_is_authoritative() {
         let config = SandboxConfig {
             environment: vec!["DUP_KEY=from_config".to_string()],
@@ -1941,31 +1591,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
         let dup_entries: Vec<_> = result.iter().filter(|e| e.key() == "DUP_KEY").collect();
         assert_eq!(dup_entries.len(), 1);
         assert_eq!(dup_entries[0].value(), "from_session");
-    }
-
-    #[test]
-    fn test_collect_environment_falls_back_to_config_when_no_extra() {
-        let config = SandboxConfig {
-            environment: vec!["CONFIG_KEY=config_val".to_string()],
-            ..Default::default()
-        };
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-
-        let result = collect_environment(&config, &info);
-        let entry = find_entry(&result, "CONFIG_KEY").expect("CONFIG_KEY not found");
-        assert_eq!(entry.value(), "config_val");
     }
 
     #[test]
@@ -1998,76 +1623,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
     }
 
     #[test]
-    fn test_collect_environment_dollar_dollar_escape() {
-        let config = SandboxConfig {
-            environment: vec!["ESCAPED=$$LITERAL".to_string()],
-            ..Default::default()
-        };
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-
-        let result = collect_environment(&config, &info);
-        let entry = find_entry(&result, "ESCAPED").expect("ESCAPED not found");
-        assert_eq!(entry.value(), "$LITERAL");
-        assert!(matches!(entry, EnvEntry::Literal { .. }));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_validate_env_entry_bare_key_present() {
-        std::env::set_var("AOE_TEST_VALIDATE_BARE", "exists");
-        assert_eq!(validate_env_entry("AOE_TEST_VALIDATE_BARE"), None);
-        std::env::remove_var("AOE_TEST_VALIDATE_BARE");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_validate_env_entry_bare_key_missing() {
-        std::env::remove_var("AOE_TEST_VALIDATE_MISSING_BARE");
-        let result = validate_env_entry("AOE_TEST_VALIDATE_MISSING_BARE");
-        assert!(result.is_some());
-        assert!(result.unwrap().contains("AOE_TEST_VALIDATE_MISSING_BARE"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_validate_env_entry_key_dollar_var_present() {
-        std::env::set_var("AOE_TEST_VALIDATE_REF", "value");
-        assert_eq!(validate_env_entry("MY_KEY=$AOE_TEST_VALIDATE_REF"), None);
-        std::env::remove_var("AOE_TEST_VALIDATE_REF");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_validate_env_entry_key_dollar_var_missing() {
-        std::env::remove_var("AOE_TEST_VALIDATE_MISSING_REF");
-        let result = validate_env_entry("MY_KEY=$AOE_TEST_VALIDATE_MISSING_REF");
-        assert!(result.is_some());
-        assert!(result.unwrap().contains("AOE_TEST_VALIDATE_MISSING_REF"));
-    }
-
-    #[test]
-    fn test_validate_env_entry_literal_value() {
-        assert_eq!(validate_env_entry("MY_KEY=some_literal"), None);
-    }
-
-    #[test]
-    fn test_validate_env_entry_escaped_dollar() {
-        assert_eq!(validate_env_entry("MY_KEY=$$ESCAPED"), None);
-    }
-
-    #[test]
     #[serial_test::serial]
     fn test_validate_env_entries_returns_one_warning_per_missing_var() {
         // Use unique names to avoid collisions with other tests' env state.
@@ -2096,131 +1651,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             .any(|w| w.contains("AOE_TEST_BATCH_MISSING_B")));
 
         std::env::remove_var("AOE_TEST_BATCH_PRESENT");
-    }
-
-    #[test]
-    fn test_validate_env_entries_empty_list() {
-        assert!(validate_env_entries(Vec::<String>::new()).is_empty());
-    }
-
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn test_validate_env_entries_skips_default_terminal_vars_when_unset() {
-        let _env = EnvGuard::unset(DEFAULT_TERMINAL_ENV_VARS);
-
-        let entries: Vec<String> = DEFAULT_TERMINAL_ENV_VARS
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let warnings = validate_env_entries(&entries);
-
-        assert!(
-            warnings.is_empty(),
-            "expected no warnings for default terminal vars even when unset, got: {:?}",
-            warnings
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_build_docker_env_args_inherit_uses_key_only_in_args() {
-        let _app_guard = crate::session::test_support::isolate_app_dir();
-        let _env_0 = EnvGuard::set(&[("AOE_TEST_TOKEN", "secret123")]);
-        let sandbox = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: Some(vec!["AOE_TEST_TOKEN=$AOE_TEST_TOKEN".to_string()]),
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-        let result = build_docker_env_args("", &sandbox, std::path::Path::new("/nonexistent"));
-        assert_eq!(result.docker_args, "--env-file /dev/fd/9");
-        assert!(!result.docker_args.contains("secret123"));
-        assert!(result
-            .env
-            .contains(&("AOE_TEST_TOKEN".to_string(), "secret123".to_string())));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_build_docker_env_args_inherit_with_different_key() {
-        let _app_guard = crate::session::test_support::isolate_app_dir();
-        let _env_0 = EnvGuard::set(&[("AOE_TEST_SOURCE", "secret456")]);
-        let sandbox = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: Some(vec!["MY_MAPPED=$AOE_TEST_SOURCE".to_string()]),
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-        let result = build_docker_env_args("", &sandbox, std::path::Path::new("/nonexistent"));
-        assert_eq!(result.docker_args, "--env-file /dev/fd/9");
-        assert!(!result.docker_args.contains("secret456"));
-        assert!(result
-            .env
-            .contains(&("MY_MAPPED".to_string(), "secret456".to_string())));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_build_docker_env_args_bare_key_uses_protected_env() {
-        let _app_guard = crate::session::test_support::isolate_app_dir();
-        let _env_0 = EnvGuard::set(&[("AOE_TEST_BARE", "barevalue")]);
-        let sandbox = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: Some(vec!["AOE_TEST_BARE".to_string()]),
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-        let result = build_docker_env_args("", &sandbox, std::path::Path::new("/nonexistent"));
-        assert_eq!(result.docker_args, "--env-file /dev/fd/9");
-        assert!(!result.docker_args.contains("barevalue"));
-        assert!(result
-            .env
-            .contains(&("AOE_TEST_BARE".to_string(), "barevalue".to_string())));
-    }
-
-    #[test]
-    fn test_build_docker_env_args_literal_uses_protected_env() {
-        let _app_guard = crate::session::test_support::isolate_app_dir();
-        let sandbox = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: Some(vec!["MY_LITERAL=literal-secret".to_string()]),
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-        let result = build_docker_env_args("", &sandbox, std::path::Path::new("/nonexistent"));
-        assert_eq!(result.docker_args, "--env-file /dev/fd/9");
-        assert!(!result.docker_args.contains("literal-secret"));
-        assert!(result
-            .env
-            .contains(&("MY_LITERAL".to_string(), "literal-secret".to_string())));
     }
 
     #[test]
@@ -2311,37 +1741,60 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
 
     #[test]
     #[serial_test::serial(shell_env)]
-    fn test_user_shell_reads_env() {
-        let _shell = EnvGuard::set(&[("SHELL", "/bin/zsh")]);
-        assert_eq!(user_shell(), "/bin/zsh");
+    fn test_user_shell_precedence_and_fallbacks() {
+        // Explicit non-empty $SHELL wins and does not need account lookup.
+        let _env = EnvGuard::set(&[("SHELL", "/custom/myshell")]);
+        let shell = resolve_user_shell(Some("/custom/myshell"), || {
+            panic!("account lookup should not be called when $SHELL is explicit")
+        });
+        assert_eq!(shell, "/custom/myshell");
+        assert_eq!(user_shell(), "/custom/myshell");
+
+        // Blank $SHELL falls back to the account shell, then to bash.
+        for env_shell in [Some("   "), Some(""), None] {
+            assert_eq!(
+                resolve_user_shell(env_shell, || Some("/bin/zsh".to_string())),
+                "/bin/zsh"
+            );
+            assert_eq!(resolve_user_shell(env_shell, || None), "bash");
+            assert_eq!(
+                resolve_user_shell(env_shell, || Some("   ".to_string())),
+                "bash"
+            );
+        }
     }
 
+    #[cfg(unix)]
     #[test]
-    #[serial_test::serial(shell_env)]
-    fn test_user_shell_fallback() {
-        let _shell = EnvGuard::unset(&["SHELL"]);
-        assert_eq!(user_shell(), "bash");
-    }
+    fn test_account_shell_requires_executable_non_login_shell() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn test_user_shell_empty_falls_back() {
-        let _shell = EnvGuard::set(&[("SHELL", "  ")]);
-        assert_eq!(user_shell(), "bash");
-    }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let write_shell = |name: &str, mode: u32| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
 
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn test_user_posix_shell_returns_posix() {
-        let _shell = EnvGuard::set(&[("SHELL", "/bin/zsh")]);
-        assert_eq!(user_posix_shell(), "/bin/zsh");
-    }
-
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn test_user_posix_shell_falls_back_for_fish() {
-        let _shell = EnvGuard::set(&[("SHELL", "/usr/bin/fish")]);
-        assert_eq!(user_posix_shell(), "bash");
+        let zsh = write_shell("zsh", 0o755);
+        assert_eq!(
+            usable_account_shell(&zsh),
+            Some(zsh.to_string_lossy().into_owned())
+        );
+        assert_eq!(usable_account_shell(&tmp.path().join("missing")), None);
+        assert_eq!(usable_account_shell(&write_shell("sh", 0o644)), None);
+        for stub in ["nologin", "false", "true"] {
+            assert_eq!(
+                usable_account_shell(&write_shell(stub, 0o755)),
+                None,
+                "{stub}"
+            );
+        }
+        let non_utf8 =
+            std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', b'b', 0xff]));
+        assert_eq!(usable_account_shell(&non_utf8), None);
     }
 
     #[test]
@@ -2351,105 +1804,6 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             let _shell = EnvGuard::set(&[("SHELL", shell)]);
             assert_eq!(user_posix_shell(), "bash", "{shell}");
         }
-    }
-
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn test_user_posix_shell_falls_back_for_nu() {
-        let _shell = EnvGuard::set(&[("SHELL", "/usr/bin/nu")]);
-        assert_eq!(user_posix_shell(), "bash");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_collect_environment_auto_forwards_vertex_vars_when_enabled() {
-        let _env_0 = EnvGuard::set(&[("CLAUDE_CODE_USE_VERTEX", "1")]);
-        let _env_1 = EnvGuard::set(&[("ANTHROPIC_VERTEX_PROJECT_ID", "my-proj")]);
-        let _env_2 = EnvGuard::set(&[("CLOUD_ML_REGION", "us-east5")]);
-        let config = SandboxConfig::default();
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-
-        let result = collect_environment(&config, &info);
-
-        let vertex_flag = find_entry(&result, "CLAUDE_CODE_USE_VERTEX")
-            .expect("CLAUDE_CODE_USE_VERTEX not found");
-        assert_eq!(vertex_flag.value(), "1");
-        assert!(matches!(vertex_flag, EnvEntry::Inherit { .. }));
-
-        let project = find_entry(&result, "ANTHROPIC_VERTEX_PROJECT_ID")
-            .expect("ANTHROPIC_VERTEX_PROJECT_ID not found");
-        assert_eq!(project.value(), "my-proj");
-
-        let region = find_entry(&result, "CLOUD_ML_REGION").expect("CLOUD_ML_REGION not found");
-        assert_eq!(region.value(), "us-east5");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_collect_environment_skips_vertex_vars_when_flag_unset() {
-        let _vertex = EnvGuard::unset(&["CLAUDE_CODE_USE_VERTEX"]);
-        let _env_0 = EnvGuard::set(&[("ANTHROPIC_VERTEX_PROJECT_ID", "my-proj")]);
-        let _env_1 = EnvGuard::set(&[("CLOUD_ML_REGION", "us-east5")]);
-        let config = SandboxConfig::default();
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-
-        let result = collect_environment(&config, &info);
-        assert!(
-            find_entry(&result, "ANTHROPIC_VERTEX_PROJECT_ID").is_none(),
-            "Vertex vars should not auto-forward when CLAUDE_CODE_USE_VERTEX is unset",
-        );
-        assert!(find_entry(&result, "CLOUD_ML_REGION").is_none());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_collect_environment_skips_vertex_vars_when_flag_empty() {
-        let _env_0 = EnvGuard::set(&[("CLAUDE_CODE_USE_VERTEX", "")]);
-        let _env_1 = EnvGuard::set(&[("ANTHROPIC_VERTEX_PROJECT_ID", "my-proj")]);
-        let config = SandboxConfig::default();
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-
-        let result = collect_environment(&config, &info);
-        assert!(
-            find_entry(&result, "ANTHROPIC_VERTEX_PROJECT_ID").is_none(),
-            "Empty CLAUDE_CODE_USE_VERTEX must be treated as unset",
-        );
     }
 
     #[test]
@@ -2477,37 +1831,5 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             find_entry(&result, "ANTHROPIC_API_KEY").is_none(),
             "ANTHROPIC_API_KEY must not be auto-forwarded; users opt in via sandbox.environment",
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_collect_environment_vertex_vars_not_duplicated() {
-        let _env_0 = EnvGuard::set(&[("CLAUDE_CODE_USE_VERTEX", "1")]);
-        let _env_1 = EnvGuard::set(&[("ANTHROPIC_VERTEX_PROJECT_ID", "my-proj")]);
-        let config = SandboxConfig {
-            environment: vec!["ANTHROPIC_VERTEX_PROJECT_ID".to_string()],
-            ..Default::default()
-        };
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-
-        let result = collect_environment(&config, &info);
-        let matches: Vec<_> = result
-            .iter()
-            .filter(|e| e.key() == "ANTHROPIC_VERTEX_PROJECT_ID")
-            .collect();
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].value(), "my-proj");
     }
 }

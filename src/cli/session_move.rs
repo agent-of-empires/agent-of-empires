@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 use clap::Args;
 
-use crate::acp::client::require_daemon;
+use crate::cli::daemon_start::require_daemon;
 use crate::daemon::{
     AcpWorkerState, RenameSessionBody, RuntimeHealth, SessionResponse, RUNTIME_PROTOCOL_VERSION,
 };

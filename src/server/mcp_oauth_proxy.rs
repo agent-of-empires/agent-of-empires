@@ -11,6 +11,7 @@ use reqwest::Url;
 use super::auth::AuthenticatedOauthCaller;
 use super::mcp_auth::TokenError;
 use super::state::AppState;
+use crate::acp::mcp_oauth_inject::forwards_server_header;
 use crate::session::mcp::mcp_auth::McpAuthKeyId;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -19,14 +20,6 @@ const RESPONSE_HEADER_TIMEOUT: Duration = super::mcp_plugins::MCP_SERVE_CALL_TIM
 const LOG_TARGET: &str = "server.mcp_oauth_proxy";
 const REFUSAL_HEADER: HeaderName = HeaderName::from_static("aoe-mcp-proxy-refusal");
 const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
-
-pub(crate) fn forwards_server_header(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.starts_with("x-")
-        && !name.starts_with("x-aoe-")
-        && !name.starts_with("x-forwarded-")
-        && name != "x-real-ip"
-}
 
 fn forwards_response_header(name: &HeaderName) -> bool {
     *name == CONTENT_TYPE || name.as_str().starts_with("mcp-")

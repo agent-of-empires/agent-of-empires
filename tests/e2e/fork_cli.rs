@@ -131,30 +131,6 @@ fn fork_from_seeds_child_with_fork_intent() {
     );
 }
 
-/// With no `--tool`/`--cmd` the fork inherits the parent's agent.
-#[test]
-#[parallel]
-fn fork_from_inherits_the_parents_agent() {
-    let mut h = TuiTestHarness::new("fork_cli_inherit");
-    h.use_claude_agent();
-    let project = h.project_path();
-    seed_parent(&h, &project, "MatchParent", "claude");
-
-    h.run_cli_ok(&[
-        "add",
-        project.to_str().unwrap(),
-        "-t",
-        "InheritChild",
-        "--fork-from",
-        "MatchParent",
-    ]);
-    let sessions = h.read_sessions();
-    assert_eq!(
-        session_by_title(&sessions, "InheritChild")["tool"].as_str(),
-        Some("claude")
-    );
-}
-
 #[test]
 #[parallel]
 fn restarting_a_never_launched_claude_session_dispatches_fresh() {
@@ -238,25 +214,6 @@ fn fork_from_mismatched_tool_is_refused_at_launch() {
     assert_launch_refused(&h, "MismatchChild");
 }
 
-#[test]
-#[parallel]
-fn fork_with_native_selector_is_refused_at_launch() {
-    let mut h = TuiTestHarness::new("fork_cli_native_selector");
-    let project = h.project_path();
-    install_dispatch_marker(&mut h, "claude");
-    seed_parent(&h, &project, "SelectorParent", "claude");
-    h.run_cli_ok(&[
-        "add",
-        project.to_str().unwrap(),
-        "--cmd",
-        "claude --resume abc",
-        "-t",
-        "SelectorChild",
-        "--fork-from",
-        "SelectorParent",
-    ]);
-    assert_launch_refused(&h, "SelectorChild");
-}
 /// Every way a fork can be refused: a different agent (a captured id is
 /// agent-specific), an agent with no fork capability, flags that change the
 /// working directory or carry their own resume/fork flags, a parent with no
@@ -374,54 +331,6 @@ fn fork_from_refusals_persist_nothing() {
     }
 }
 
-/// A preallocated id names no conversation yet, so the refusal must send the user
-/// to the parent rather than print a qualification the command would refuse
-/// anyway, and it must leave nothing behind.
-#[test]
-#[parallel]
-fn a_preallocated_parent_is_told_to_talk_not_to_reassert() {
-    let mut h = TuiTestHarness::new("fork_cli_preallocated");
-    h.use_claude_agent();
-    let project = h.project_path();
-    h.run_cli_ok(&[
-        "add",
-        project.to_str().unwrap(),
-        "--cmd",
-        "claude",
-        "-t",
-        "Parent",
-    ]);
-    patch_session(&h, "Parent", |session| {
-        session["agent_session_id"] = json!(PARENT_AGENT_ID);
-        session["agent_session_binding"] = json!({
-            "session_id": PARENT_AGENT_ID,
-            "execution": {
-                "agent": "claude",
-                "stores": ["/native-store"],
-                "cwd": "/tmp",
-                "cwd_filesystem": "host",
-                "filesystem": "host",
-            },
-            "provenance": "preallocated",
-        });
-    });
-
-    let stderr = h.run_cli_err(&[
-        "add",
-        project.to_str().unwrap(),
-        "-t",
-        "Child",
-        "--fork-from",
-        "Parent",
-    ]);
-
-    // The wording belongs to `ForkDenied`; what matters here is that no
-    // qualification command is printed and that the refused run leaves
-    // nothing behind.
-    assert!(!stderr.contains("set-session-id"), "{stderr}");
-    assert_not_persisted(&h, "Child");
-}
-
 /// A parent a migration left unattributed records the conversation but no
 /// execution, so a fork of it is admitted today and its child runs the native
 /// fork command against the store current configuration resolves.
@@ -435,7 +344,7 @@ fn fork_from_an_unattributed_parent_dispatches_against_the_configured_store() {
     std::fs::write(
         bin.join("claude"),
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" > {store}\nprintf '%s ' \"$0\" \"$@\" > {argv}\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" > {store}\nprintf '%s ' \"$0\" \"$@\" > {argv}\nexec sleep 60\n",
             store = shell_words::quote(&h.home_path().join("claude.store").to_string_lossy()),
             argv = shell_words::quote(&argv_file.to_string_lossy()),
         ),

@@ -1,8 +1,8 @@
-# Offline launch, reply, hook and trust contract; an approved plugin declaration supersedes it.
+# Offline launch, reply, hook, trust and sandbox mount contract; an approved plugin declaration supersedes it.
 id = "aoe.claude-fallback"
 name = "Claude offline fallback"
 version = "1.0.0"
-api_version = 33
+api_version = 55
 
 [[agent_integrations]]
 tool = "claude"
@@ -11,9 +11,13 @@ command = "claude"
 
 [agent_integrations.launch]
 oneshot_flag = "-p"
+model_flag = "--model"
+session_name_flag = "--name"
+oneshot_cheap_model = "haiku"
 instruction_flag = "--append-system-prompt {}"
 install_hint = "npm install -g @anthropic-ai/claude-code"
 send_keys_enter_delay_ms = 150
+ready_markers = ["shift+tab to cycle", "manual mode on", "for shortcuts", "for agents"]
 
 [agent_integrations.launch.yolo]
 kind = "flag"
@@ -22,14 +26,40 @@ flag = "--dangerously-skip-permissions"
 [agent_integrations.launch.container_env]
 CLAUDE_CONFIG_DIR = "/root/.claude"
 
+[[agent_integrations.sandbox_mounts]]
+host_dir = ".claude"
+container_dir = ".claude"
+config_dir_env_var = "CLAUDE_CONFIG_DIR"
+copy_files = ["settings.json", "CLAUDE.md", "keybindings.json"]
+copy_dirs = ["plugins", "skills", "hooks", "agents", "commands"]
+preserve_files = ["settings.json"]
+native_state = [
+    "projects",
+    "history.jsonl",
+    "file-history",
+    "session-env",
+    "todos",
+    "debug",
+    "statsig",
+    "paste-cache",
+    "shell-snapshots",
+    "tasks",
+]
+host_process_markers = [".in_use", ".last_inuse_sweep"]
+follow_imports_in = ["CLAUDE.md"]
+retains_native_resume = true
+# Onboarding is home-level. IS_SANDBOX makes Claude use the separately mounted
+# gitconfig; its helper forwards GH_TOKEN only for github.com get.
+home_seed_files = [
+    { name = ".claude.json", seed = "claude_onboarding" },
+    { name = ".sandbox-gitconfig", seed = "github_credential_gitconfig" },
+]
+
 [agent_integrations.reply_fallback]
 allow = [{ kind = "literal", value = "1" }]
 allow_always = [{ kind = "literal", value = "2" }]
 deny = [{ kind = "literal", value = "3" }]
 
-# Declared contract, pinned by the bundle parity test and mirrored by a takeover
-# plugin. The fallback itself is never read through it: its folder trust is still
-# written by the native name-based path.
 [agent_integrations.trust]
 file = ".claude.json"
 location = "config_dir_or_home"

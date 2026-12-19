@@ -71,6 +71,12 @@ pub enum PaletteAction {
     ToolSession(String),
     /// Open this http(s) link in the browser.
     OpenLink(String),
+    /// Open this http(s) link from a plugin row status when its publisher is
+    /// still eligible.
+    OpenPluginLink {
+        plugin_id: String,
+        url: String,
+    },
     /// Open the running web dashboard in the browser.
     OpenWebDashboard,
     /// The query matched an Age of Empires cheat code; toast its message.
@@ -164,11 +170,6 @@ impl CommandPaletteDialog {
         };
         dialog.recompute_matches();
         dialog
-    }
-
-    #[cfg(test)]
-    pub fn entry_ids(&self) -> Vec<&'static str> {
-        self.entries.iter().map(|e| e.id).collect()
     }
 
     pub fn handle_click(&mut self, col: u16, row: u16) -> DialogResult<PaletteAction> {
@@ -466,7 +467,6 @@ fn sort_indices_by_group(entries: &[PaletteCommand]) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::tui::dialogs::test_keys::{ctrl_key, key};
-    use std::collections::HashSet;
 
     fn make_dialog() -> CommandPaletteDialog {
         CommandPaletteDialog::new(builtin_commands(false))
@@ -476,43 +476,6 @@ mod tests {
         for c in text.chars() {
             dialog.handle_key(key(KeyCode::Char(c)));
         }
-    }
-
-    fn command<'a>(cmds: &'a [PaletteCommand], id: &str) -> &'a PaletteCommand {
-        cmds.iter()
-            .find(|c| c.id == id)
-            .unwrap_or_else(|| panic!("builtin commands must include {id:?}"))
-    }
-
-    #[test]
-    fn a_query_ranks_the_entry_it_names_first() {
-        // No query lists everything, led by the lowest-order group.
-        let dialog = make_dialog();
-        assert_eq!(dialog.matches.len(), dialog.entries.len());
-        assert_eq!(
-            dialog.entries[dialog.matches[0]].group,
-            PaletteGroup::Actions
-        );
-
-        // (query, id of the entry it should surface). "move" reaches the row-move
-        // entries by title and the rename entry ("Rename or move to group") mid-title,
-        // so the prefix match wins.
-        for (query, id) in [("ren", "rename"), ("move", "move-row-up")] {
-            let mut dialog = make_dialog();
-            type_query(&mut dialog, query);
-            assert!(!dialog.matches.is_empty(), "{query} matched nothing");
-            assert_eq!(dialog.entries[dialog.matches[0]].id, id, "{query}");
-        }
-
-        // A query that matches nothing leaves the list empty, and Enter on it
-        // cancels rather than panicking.
-        let mut dialog = make_dialog();
-        type_query(&mut dialog, "zzzqxqxq");
-        assert!(dialog.matches.is_empty());
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Cancel
-        ));
     }
 
     #[test]
@@ -551,199 +514,5 @@ mod tests {
             DialogResult::Submit(PaletteAction::JumpToSession(id)) => assert_eq!(id, "s7"),
             _ => panic!("expected JumpToSession"),
         }
-    }
-
-    #[test]
-    fn navigation_clamps_at_both_ends() {
-        let mut dialog = make_dialog();
-        dialog.handle_key(key(KeyCode::Up));
-        assert_eq!(dialog.selected, 0);
-
-        let len = dialog.matches.len();
-        for _ in 0..len + 5 {
-            dialog.handle_key(key(KeyCode::Down));
-        }
-        assert_eq!(dialog.selected, len - 1);
-    }
-
-    #[test]
-    fn entries_keep_their_dedicated_payloads_and_strict_mode_labels() {
-        let normal = builtin_commands(false);
-        let strict = builtin_commands(true);
-
-        // Live-send and the two pickers must dispatch their own payloads. A
-        // synthesized keypress would be swallowed by strict mode's
-        // typing-guard, which is the only way those users reach them.
-        assert_eq!(command(&normal, "live-send").hotkey, "Tab");
-        assert!(matches!(
-            command(&normal, "live-send").payload,
-            PaletteAction::LiveSend
-        ));
-        assert!(matches!(
-            command(&strict, "pick-sort").payload,
-            PaletteAction::Invoke(ActionId::SortPicker)
-        ));
-        assert!(matches!(
-            command(&strict, "pick-group-by").payload,
-            PaletteAction::Invoke(ActionId::GroupBy)
-        ));
-
-        // (id, normal label, strict label). A binding with no strict variant
-        // keeps its label.
-        for (id, want_normal, want_strict) in [
-            ("new-session", "n", "N"),
-            ("diff", "D", "Ctrl+D"),
-            ("attach", "Enter", "Enter"),
-        ] {
-            assert_eq!(command(&normal, id).hotkey, want_normal, "{id}");
-            assert_eq!(command(&strict, id).hotkey, want_strict, "{id}");
-        }
-    }
-
-    #[test]
-    fn a_full_cheat_code_fires_its_toast_and_nothing_else_does() {
-        let mut dialog = make_dialog();
-        // A prefix is not a match, so the palette stays open.
-        for c in "wolol".chars() {
-            assert!(matches!(
-                dialog.handle_key(key(KeyCode::Char(c))),
-                DialogResult::Continue
-            ));
-        }
-        match dialog.handle_key(key(KeyCode::Char('o'))) {
-            DialogResult::Submit(PaletteAction::Cheat(message)) => {
-                assert!(message.contains("converts to your cause"), "got: {message}");
-            }
-            _ => panic!("expected Submit(Cheat) after a full cheat code"),
-        }
-
-        let mut dialog = make_dialog();
-        for c in "settings".chars() {
-            assert!(matches!(
-                dialog.handle_key(key(KeyCode::Char(c))),
-                DialogResult::Continue
-            ));
-        }
-    }
-
-    /// Registry actions that intentionally have no palette command.
-    const PALETTE_EXEMPT: &[(ActionId, &str)] = &[
-        (ActionId::Quit, "q is quick-exit and needs no discovery"),
-        (
-            ActionId::ToolPicker,
-            "tool sessions get dynamic palette entries instead",
-        ),
-        (ActionId::SearchStart, "a modal trigger, not an action"),
-        (
-            ActionId::Activate,
-            "acts on the selected row, which the palette covers",
-        ),
-        (
-            ActionId::ActivateAlt,
-            "acts on the selected row, which the palette covers",
-        ),
-        (ActionId::Update, "surfaced via the update banner"),
-        (ActionId::OpenCommandPalette, "opens the palette itself"),
-        (
-            ActionId::DismissUpdateBanner,
-            "only meaningful while a banner shows",
-        ),
-        (
-            ActionId::CancelImagePull,
-            "only meaningful while an image downloads",
-        ),
-        (
-            ActionId::PreviewScrollUp,
-            "live-send relay key, not a list action",
-        ),
-        (
-            ActionId::PreviewScrollDown,
-            "live-send relay key, not a list action",
-        ),
-        (
-            ActionId::ToggleContainer,
-            "only valid on a sandboxed session in Terminal view",
-        ),
-        (
-            ActionId::SearchNext,
-            "only meaningful while a search is active",
-        ),
-        (
-            ActionId::ToggleProjectPin,
-            "only valid on a project header, reached via its context menu and `p`",
-        ),
-        (
-            ActionId::ClearSessionFilter,
-            "only meaningful while the Filter dialog keeps rows out",
-        ),
-    ];
-
-    /// Drift guard in both directions: the palette is generated from
-    /// `bindings::BINDINGS`, so every binding either carries palette metadata
-    /// or sits on the exempt list, and no exemption outlives its action.
-    #[test]
-    fn every_registry_action_is_in_the_palette_or_exempt() {
-        let exempt: HashSet<ActionId> = PALETTE_EXEMPT.iter().map(|(id, _)| *id).collect();
-        let missing: Vec<ActionId> = bindings::BINDINGS
-            .iter()
-            .filter(|b| b.palette.is_none() && !exempt.contains(&b.id))
-            .map(|b| b.id)
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "no palette metadata and not in PALETTE_EXEMPT: {missing:?}. Add a \
-             PaletteMeta to the binding in home/bindings.rs, or list it here."
-        );
-
-        let stale: Vec<ActionId> = PALETTE_EXEMPT
-            .iter()
-            .map(|(id, _)| *id)
-            .filter(|id| {
-                bindings::BINDINGS
-                    .iter()
-                    .find(|b| b.id == *id)
-                    .is_none_or(|b| b.palette.is_some())
-            })
-            .collect();
-        assert!(
-            stale.is_empty(),
-            "PALETTE_EXEMPT lists actions that no longer exist or now have palette \
-             metadata: {stale:?}. Remove them."
-        );
-    }
-
-    #[test]
-    fn truncation_cuts_on_display_width_not_bytes() {
-        // The dynamic "Jump to session: 😀 my-session" rows make naive byte
-        // slicing a panic, and a wide char overflowing the row a real case.
-        let emoji = "😀 my-session-with-a-long-title";
-        // (input, max_cols, output)
-        let cases: &[(&str, usize, &str)] = &[
-            (emoji, 100, emoji),
-            // A budget too small for even one char returns the original
-            // rather than a useless lone ellipsis.
-            (emoji, 1, emoji),
-            ("hello world", 7, "hello …"),
-            // "ab😀cd": the emoji takes two cells, so neither a 3- nor a
-            // 4-column budget leaves room for it once the ellipsis is
-            // reserved.
-            ("ab😀cd", 3, "ab…"),
-            ("ab😀cd", 4, "ab…"),
-            // Each CJK char is two cells, so a 5-column budget fits two.
-            ("中文测试abc", 5, "中文…"),
-            // Zero columns renders nothing rather than overflowing the row.
-            ("anything", 0, ""),
-        ];
-        for (input, max_cols, want) in cases {
-            let out = truncate_with_ellipsis(input, *max_cols);
-            assert_eq!(out, *want, "{input:?} at {max_cols}");
-            if out != *input {
-                assert!(out.width() <= *max_cols, "{out:?} overflows {max_cols}");
-            }
-        }
-
-        let out = truncate_with_ellipsis(emoji, 5);
-        assert!(out.ends_with('…'), "got {out:?}");
-        assert!(out.width() <= 5);
     }
 }

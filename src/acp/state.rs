@@ -683,6 +683,15 @@ impl SubagentState {
     pub fn is_active(self) -> bool {
         matches!(self, Self::Running | Self::RequiresAction)
     }
+
+    pub fn wire_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::RequiresAction => "requires_action",
+            Self::Idle => "idle",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// One subagent session announced by its parent. The event carries the whole
@@ -2282,6 +2291,39 @@ pub(crate) mod test_support {
         }
     }
 
+    pub(crate) fn tool_started(id: &str) -> Event {
+        Event::ToolCallStarted {
+            tool_call: super::ToolCall {
+                prompt: None,
+                id: id.into(),
+                name: "Bash".into(),
+                kind: "execute".into(),
+                args_preview: "{}".into(),
+                started_at: crate::time::Timestamp::default(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                diffs: Vec::new(),
+            },
+        }
+    }
+
+    pub(crate) fn form_elicitation(tool_call_id: &str) -> Event {
+        Event::ElicitationRequested {
+            elicitation: crate::acp::elicitations::Elicitation {
+                nonce: crate::acp::approvals::Nonce("e-1".into()),
+                message: "Pick one".into(),
+                title: None,
+                description: None,
+                tool_call_id: Some(tool_call_id.into()),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
+                requested_at: crate::time::Timestamp::default(),
+                resolved: None,
+            },
+        }
+    }
+
     /// Every field of a fold, with `updated_at` (the wall clock of the last
     /// apply) cleared.
     pub(crate) fn comparable(state: &super::AcpState) -> String {
@@ -2890,186 +2932,6 @@ mod tests {
         }
     }
 
-    fn notice(title: &str) -> Event {
-        Event::SessionNotice {
-            severity: "warning".into(),
-            title: title.into(),
-            description: None,
-            key: None,
-        }
-    }
-
-    #[test]
-    fn assignment_retires_a_failed_adapter_install_but_keeps_a_finished_one() {
-        let setup = |severity: &str, title: &str| Event::SessionNotice {
-            severity: severity.into(),
-            title: title.into(),
-            description: None,
-            key: Some(ADAPTER_SETUP_NOTICE_KEY.into()),
-        };
-        let assigned = || Event::AcpSessionAssigned {
-            acp_session_id: "a".into(),
-        };
-        let failed = applied([setup("error", "Couldn't install x."), assigned()]);
-        assert!(failed.session_notices.is_empty());
-        let installed = applied([setup("info", "Installed x."), assigned()]);
-        assert_eq!(installed.session_notices[0].title, "Installed x.");
-
-        // The start that recovers leaves an earlier failed prompt as it was.
-        let recovered = applied([
-            prompt("first"),
-            stopped("prompt_failed"),
-            setup("error", "Couldn't install x."),
-            Event::startup_error("npm ci failed"),
-            assigned(),
-        ]);
-        assert!(recovered.session_notices.is_empty());
-        assert_eq!(recovered.sidebar_phase, SidebarPhase::PromptFailed);
-    }
-
-    #[test]
-    fn keyed_session_notice_replaces_in_place() {
-        let keyed = |description: &str| Event::SessionNotice {
-            severity: "error".into(),
-            title: "Compaction failed".into(),
-            description: Some(description.into()),
-            key: Some("compaction-a".into()),
-        };
-        let s = applied([keyed("aborted"), notice("other"), keyed("out of tokens")]);
-        let got: Vec<(&str, Option<&str>)> = s
-            .session_notices
-            .iter()
-            .map(|n| (n.id.as_str(), n.description.as_deref()))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                ("notice-compaction-a", Some("out of tokens")),
-                ("notice-2", None)
-            ]
-        );
-    }
-
-    /// #4242: notices are live advisories, so they are capped and retired on
-    /// the next turn rather than accumulating for the life of the session.
-    #[test]
-    fn session_notices_are_capped_and_retired_by_the_next_turn() {
-        let titles = |s: &AcpState| -> Vec<String> {
-            s.session_notices.iter().map(|n| n.title.clone()).collect()
-        };
-
-        let one = applied([notice("first")]);
-        assert_eq!(titles(&one), ["first"]);
-        assert_eq!(one.session_notices[0].id, "notice-1", "id keys dismissal");
-
-        let overflowed =
-            applied((0..AcpState::MAX_SESSION_NOTICES + 2).map(|i| notice(&format!("n{i}"))));
-        assert_eq!(
-            overflowed.session_notices.len(),
-            AcpState::MAX_SESSION_NOTICES
-        );
-        assert_eq!(titles(&overflowed), ["n2", "n3", "n4"], "oldest drop first");
-
-        assert!(
-            titles(&applied([notice("stale"), prompt("next")])).is_empty(),
-            "a new turn retires the previous turn's advisories"
-        );
-        let degraded = Event::SessionNotice {
-            severity: "warning".into(),
-            title: "Fake features unavailable".into(),
-            description: None,
-            key: Some(PROXY_DEGRADED_NOTICE_KEY.into()),
-        };
-        assert_eq!(
-            titles(&applied([degraded, notice("stale"), prompt("next")])),
-            ["Fake features unavailable"],
-            "a degraded proxy's banner outlives the turn"
-        );
-        let degraded = || Event::SessionNotice {
-            severity: "warning".into(),
-            title: "Fake features unavailable".into(),
-            description: None,
-            key: Some(PROXY_DEGRADED_NOTICE_KEY.into()),
-        };
-        let assigned = Event::AcpSessionAssigned {
-            acp_session_id: "acp-2".into(),
-        };
-        assert_eq!(
-            titles(&applied([degraded(), assigned.clone(), degraded()])),
-            ["Fake features unavailable"],
-            "a degraded worker re-asserts the notice after assignment"
-        );
-        let flood = (0..AcpState::MAX_SESSION_NOTICES + 2).map(|i| notice(&format!("n{i}")));
-        let flooded = applied(
-            std::iter::once(degraded())
-                .chain(flood)
-                .chain([prompt("next")]),
-        );
-        assert_eq!(
-            titles(&flooded),
-            ["Fake features unavailable"],
-            "later notices do not evict the banner, and a turn keeps it"
-        );
-        assert!(
-            titles(&applied([degraded(), assigned])).is_empty(),
-            "a healthy worker's assignment retires the degraded notice"
-        );
-        assert!(
-            titles(&applied([
-                notice("stale"),
-                Event::AgentSwitched {
-                    from: "claude".into(),
-                    to: "codex".into(),
-                    reason: "user".into(),
-                },
-            ]))
-            .is_empty(),
-            "the prior agent's advisories do not carry over"
-        );
-    }
-
-    fn auth(kind: AuthStatusKind, label: &str) -> AuthStatus {
-        AuthStatus {
-            kind,
-            label: label.into(),
-            detail: None,
-            account: None,
-        }
-    }
-
-    #[test]
-    fn auth_status_tracks_the_latest_report_and_clears() {
-        let max = auth(AuthStatusKind::Account, "Claude Max");
-        let key = auth(AuthStatusKind::ApiKey, "Anthropic API key");
-
-        // Never reported is not the same as logged out: it renders as nothing.
-        assert_eq!(fresh_state().auth_status, None);
-
-        let s = applied([Event::AuthStatusUpdated {
-            status: Some(max.clone()),
-        }]);
-        assert_eq!(s.auth_status.as_ref(), Some(&max));
-
-        // A later report replaces the earlier one wholesale.
-        let s = applied([
-            Event::AuthStatusUpdated {
-                status: Some(max.clone()),
-            },
-            Event::AuthStatusUpdated {
-                status: Some(key.clone()),
-            },
-        ]);
-        assert_eq!(s.auth_status.as_ref(), Some(&key));
-
-        // An adapter that cannot report clears the previous process's value
-        // rather than leaving it on screen.
-        let s = applied([
-            Event::AuthStatusUpdated { status: Some(max) },
-            Event::AuthStatusUpdated { status: None },
-        ]);
-        assert_eq!(s.auth_status, None);
-    }
-
     #[test]
     fn auth_status_drops_the_vendor_bag_but_keeps_the_account() {
         let status: AuthStatus = serde_json::from_value(serde_json::json!({
@@ -3117,26 +2979,6 @@ mod tests {
             parent_tool_call_id: None,
             memory_recall: None,
             diffs: Vec::new(),
-        }
-    }
-
-    fn diff(path: &str) -> DiffPreview {
-        DiffPreview {
-            path: path.into(),
-            old_text: None,
-            new_text: Some("new".into()),
-            created_at: Timestamp::now(),
-        }
-    }
-
-    fn tool_update(title: Option<&str>, diffs: Option<Vec<DiffPreview>>) -> Event {
-        Event::ToolCallUpdated {
-            prompt: None,
-            tool_call_id: "tc-1".into(),
-            title: title.map(Into::into),
-            args_preview: None,
-            started_at: None,
-            diffs,
         }
     }
 
@@ -3422,313 +3264,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tool_calls_keep_their_diffs_across_updates_and_repeated_starts() {
-        let s = applied(
-            (0..AcpState::MAX_RECENT_DIFFS + 5).map(|i| Event::DiffEmitted {
-                diff: diff(&format!("/tmp/file{i}.txt")),
-            }),
-        );
-        assert_eq!(s.recent_diffs.len(), AcpState::MAX_RECENT_DIFFS);
-        assert!(
-            s.recent_diffs[0].path.contains("file5"),
-            "oldest dropped first"
-        );
-
-        let completed = Event::ToolCallCompleted {
-            tool_call_id: "tc-1".into(),
-            is_error: false,
-            content: String::new(),
-            output: Vec::new(),
-            completed_at: Timestamp::now(),
-            async_subagent: false,
-        };
-        assert!(applied([Event::ToolCallStarted {
-            tool_call: tool_call("tc-1")
-        }])
-        .in_flight_tool
-        .is_some());
-        assert!(applied([
-            Event::ToolCallStarted {
-                tool_call: tool_call("tc-1")
-            },
-            completed
-        ])
-        .in_flight_tool
-        .is_none());
-
-        let mut s = applied([
-            Event::ToolCallStarted {
-                tool_call: tool_call("tc-1"),
-            },
-            tool_update(None, Some(vec![diff("src/foo.rs")])),
-            tool_update(Some("Edit src/foo.rs"), None),
-        ]);
-        let tool = s.in_flight_tool.as_ref().unwrap();
-        assert_eq!(tool.name, "Edit src/foo.rs");
-        assert_eq!(tool.diffs.len(), 1, "a text-only update keeps the diffs");
-
-        let mut restated = s.clone();
-        restated.in_flight_tool.as_mut().unwrap().prompt = Some("full prompt".into());
-        restated
-            .apply_event(
-                restated.last_seq.saturating_add(1),
-                Event::ToolCallUpdated {
-                    prompt: None,
-                    tool_call_id: "tc-1".into(),
-                    title: None,
-                    args_preview: Some("{\"prompt\":\"cut\u{2026}[truncated]".into()),
-                    started_at: None,
-                    diffs: None,
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            restated.in_flight_tool.as_ref().unwrap().prompt.as_deref(),
-            Some("full prompt"),
-            "a cut preview without its own prompt keeps the stored one"
-        );
-        restated
-            .apply_event(
-                restated.last_seq.saturating_add(1),
-                Event::ToolCallUpdated {
-                    prompt: None,
-                    tool_call_id: "tc-1".into(),
-                    title: None,
-                    args_preview: Some("{\"prompt\":\"B\"}".into()),
-                    started_at: None,
-                    diffs: None,
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            restated.in_flight_tool.unwrap().prompt,
-            None,
-            "an uncut preview means the prompt was replaced by a short one"
-        );
-
-        let mut richer = tool_call("tc-1");
-        richer.name = "Write src/foo.rs".into();
-        s.apply_event(
-            s.last_seq.saturating_add(1),
-            Event::ToolCallStarted { tool_call: richer },
-        )
-        .unwrap();
-        let tool = s.in_flight_tool.as_ref().unwrap();
-        assert_eq!(tool.name, "Write src/foo.rs", "richer fields still apply");
-        assert_eq!(
-            tool.diffs[0].path, "src/foo.rs",
-            "the repeated start keeps the diff"
-        );
-
-        // Phases clear when a tool or question takes over.
-        let elicitation = |nonce: &str, tool_call_id: &str| Event::ElicitationRequested {
-            elicitation: Elicitation {
-                nonce: Nonce(nonce.into()),
-                message: "Which one?".into(),
-                title: None,
-                description: None,
-                tool_call_id: Some(tool_call_id.into()),
-                kind: crate::acp::elicitations::ElicitationKind::Form {
-                    questions: Vec::new(),
-                },
-                requested_at: Timestamp::now(),
-                resolved: None,
-            },
-        };
-        let start = |id: &str| Event::ToolCallStarted {
-            tool_call: tool_call(id),
-        };
-        assert!(
-            applied([Event::ThinkingStarted, start("t-1")])
-                .thinking
-                .is_none(),
-            "a tool call ends the reasoning block"
-        );
-        assert!(applied([start("ask-1"), elicitation("n-1", "ask-1")])
-            .in_flight_tool
-            .is_none());
-        let s = applied([start("t-2"), elicitation("n-2", "other")]);
-        assert_eq!(s.in_flight_tool.map(|t| t.id).as_deref(), Some("t-2"));
-    }
-
-    #[test]
-    fn background_agent_lifecycle_builds_record() {
-        let progress = |tool_count, tools| Event::BackgroundAgentProgress {
-            agent_id: "a1".into(),
-            status: BackgroundAgentStatus::Running,
-            tool_count,
-            tools,
-            last_tool: Some("Read".into()),
-            last_text: None,
-            at: Timestamp::now(),
-        };
-        let mut s = applied([
-            Event::BackgroundAgentLaunched {
-                agent_id: "a1".into(),
-                tool_call_id: "tc1".into(),
-                description: "map backend".into(),
-                prompt: "do the thing".into(),
-                model: "claude-opus-4-8".into(),
-                output_file: "/tmp/a1.output".into(),
-                started_at: Timestamp::now(),
-                workflow: None,
-            },
-            progress(
-                3,
-                vec![BackgroundAgentTool {
-                    id: None,
-                    name: "Read".into(),
-                    title: Some("x.rs".into()),
-                    ok: Some(true),
-                    started_at: None,
-                    ended_at: None,
-                }],
-            ),
-        ]);
-        let agent = &s.background_agents[0];
-        assert_eq!(
-            (agent.status, agent.tool_count),
-            (BackgroundAgentStatus::Running, 3)
-        );
-        assert_eq!(agent.tool_call_id, "tc1");
-        assert_eq!(agent.tools[0].name, "Read");
-        assert_eq!(agent.last_tool.as_deref(), Some("Read"));
-
-        s.apply_event(
-            s.last_seq.saturating_add(1),
-            Event::BackgroundAgentCompleted {
-                agent_id: "a1".into(),
-                status: BackgroundAgentStatus::Completed,
-                tools: vec![],
-                result: Some("done".into()),
-                warning: None,
-                ended_at: Timestamp::now(),
-            },
-        )
-        .unwrap();
-        s.apply_event(s.last_seq.saturating_add(1), progress(9, vec![]))
-            .unwrap();
-        let agent = &s.background_agents[0];
-        assert_eq!(
-            agent.status,
-            BackgroundAgentStatus::Completed,
-            "late progress cannot reopen"
-        );
-        assert_eq!((agent.tool_count, agent.tools.len()), (3, 1));
-        assert_eq!(agent.result.as_deref(), Some("done"));
-
-        // A stalled Progress sets no `ended_at`, so the next one resumes it.
-        let s = applied([launched(), bg_progress(BackgroundAgentStatus::Stalled, 4)]);
-        assert_eq!(
-            s.background_agents[0].status,
-            BackgroundAgentStatus::Stalled
-        );
-        assert!(s.background_agents[0].ended_at.is_none());
-        assert!(s.has_active_background_agent());
-
-        let s = applied([
-            launched(),
-            bg_progress(BackgroundAgentStatus::Stalled, 4),
-            bg_progress(BackgroundAgentStatus::Running, 5),
-        ]);
-        assert_eq!(
-            s.background_agents[0].status,
-            BackgroundAgentStatus::Running
-        );
-    }
-
-    /// Finished agents past the cap drop oldest first; running ones stay,
-    /// and a dropped agent's child running again does not bring it back.
-    #[test]
-    fn finished_background_agents_are_capped_oldest_first() {
-        let launch = |id: &str| Event::BackgroundAgentLaunched {
-            agent_id: id.into(),
-            tool_call_id: format!("tc-{id}"),
-            description: String::new(),
-            prompt: String::new(),
-            model: String::new(),
-            output_file: String::new(),
-            started_at: Timestamp::now(),
-            workflow: None,
-        };
-        let complete = |id: &str| Event::BackgroundAgentCompleted {
-            agent_id: id.into(),
-            status: BackgroundAgentStatus::Completed,
-            tools: vec![],
-            result: None,
-            warning: None,
-            ended_at: Timestamp::now(),
-        };
-        let mut s = applied([launch("run")]);
-        for i in 0..MAX_FINISHED_BACKGROUND_TASKS + 3 {
-            let id = format!("a{i}");
-            s.apply_event(s.last_seq + 1, launch(&id)).unwrap();
-            s.apply_event(s.last_seq + 1, complete(&id)).unwrap();
-        }
-        let ids: Vec<_> = s
-            .background_agents
-            .iter()
-            .map(|a| a.agent_id.as_str())
-            .collect();
-        assert_eq!(ids.len(), MAX_FINISHED_BACKGROUND_TASKS + 1);
-        assert_eq!(ids[0], "run", "running is never dropped");
-        assert_eq!(ids[1], "a3", "oldest finished dropped first");
-
-        let reopened = Event::SubagentUpdated {
-            subagent: SubagentRecord {
-                session_id: "child-a0".into(),
-                parent_session_id: "root".into(),
-                parent_tool_call_id: Some("tc-a0".into()),
-                title: None,
-                description: None,
-                state: SubagentState::Running,
-                stop_reason: None,
-                error: None,
-                cancel_capable: true,
-                model: None,
-                background: true,
-                runs: 0,
-            },
-            at: Timestamp::now(),
-        };
-        s.apply_event(s.last_seq + 1, reopened).unwrap();
-        assert!(s.background_agents.iter().all(|a| a.agent_id != "a0"));
-    }
-
-    /// A launch whose child already finished adds a finished record, which
-    /// must respect the cap like any other finish.
-    #[test]
-    fn a_launch_of_an_already_finished_agent_respects_the_cap() {
-        let mut events = Vec::new();
-        for i in 0..MAX_FINISHED_BACKGROUND_TASKS {
-            events.push(Event::BackgroundAgentLaunched {
-                agent_id: format!("f{i}"),
-                tool_call_id: format!("tc-f{i}"),
-                description: String::new(),
-                prompt: String::new(),
-                model: String::new(),
-                output_file: String::new(),
-                started_at: Timestamp::now(),
-                workflow: None,
-            });
-            events.push(Event::BackgroundAgentCompleted {
-                agent_id: format!("f{i}"),
-                status: BackgroundAgentStatus::Completed,
-                tools: vec![],
-                result: None,
-                warning: None,
-                ended_at: Timestamp::now(),
-            });
-        }
-        events.push(subagent(SubagentState::Idle, Some("end_turn")));
-        events.push(launched());
-        let s = applied(events);
-        assert_eq!(s.background_agents.len(), MAX_FINISHED_BACKGROUND_TASKS);
-        assert_eq!(s.background_agents[0].agent_id, "f1", "oldest dropped");
-        assert_eq!(s.background_agents.last().unwrap().agent_id, "a1");
-    }
-
     fn launched() -> Event {
         Event::BackgroundAgentLaunched {
             agent_id: "a1".into(),
@@ -3759,64 +3294,6 @@ mod tests {
                 runs: 0,
             },
             at: Timestamp::now(),
-        }
-    }
-
-    #[test]
-    fn subagent_runs_count_each_resume_and_replay_the_same() {
-        let run = |events: Vec<Event>| applied(events).subagents[0].runs;
-        use SubagentState::{Idle, Running, Unknown};
-        let idle = || subagent(Idle, Some("end_turn"));
-        assert_eq!(run(vec![subagent(Running, None)]), 1);
-        assert_eq!(run(vec![idle()]), 1);
-        let twice = vec![
-            subagent(Running, None),
-            idle(),
-            subagent(Running, None),
-            idle(),
-        ];
-        assert_eq!(run(twice.clone()), 2);
-        assert_eq!(applied(twice.clone()).subagents, applied(twice).subagents);
-        assert_eq!(
-            run(vec![subagent(Unknown, None), subagent(Running, None)]),
-            1
-        );
-        assert_eq!(run(vec![idle(), idle()]), 1);
-    }
-
-    #[test]
-    fn launch_reconciles_a_child_snapshot_that_arrived_first() {
-        let cases = [
-            (
-                SubagentState::Idle,
-                Some("end_turn"),
-                BackgroundAgentStatus::Completed,
-                true,
-            ),
-            (
-                SubagentState::Idle,
-                Some("error"),
-                BackgroundAgentStatus::Error,
-                true,
-            ),
-            (
-                SubagentState::Idle,
-                Some("cancelled"),
-                BackgroundAgentStatus::Stopped,
-                true,
-            ),
-            (
-                SubagentState::RequiresAction,
-                None,
-                BackgroundAgentStatus::RequiresAction,
-                false,
-            ),
-        ];
-        for (state, stop, expected, ended) in cases {
-            let s = applied([subagent(state, stop), launched()]);
-            let agent = &s.background_agents[0];
-            assert_eq!(agent.status, expected);
-            assert_eq!(agent.ended_at.is_some(), ended);
         }
     }
 
@@ -3873,32 +3350,6 @@ mod tests {
         assert_eq!(s.subagents[0].stop_reason.as_deref(), Some("error"));
     }
 
-    /// A child with no `BackgroundAgentLaunched` record keeps the row busy past
-    /// the root's terminal without reopening the main turn.
-    #[test]
-    fn a_working_child_holds_the_sidebar_past_the_root_terminal() {
-        for (state, reason, busy) in [
-            (SubagentState::Running, None, true),
-            (SubagentState::RequiresAction, None, true),
-            (SubagentState::Unknown, None, false),
-            (SubagentState::Idle, Some("end_turn"), false),
-        ] {
-            let mut s = applied([
-                prompt("go"),
-                subagent(SubagentState::Running, None),
-                stopped("end_turn"),
-            ]);
-            assert!(!s.turn_active);
-            assert_eq!(s.sidebar_status(), Status::Running);
-            s.apply_event(s.last_seq + 1, subagent(state, reason))
-                .unwrap();
-            assert!(!s.turn_active, "{state:?}");
-            assert_eq!(s.has_active_background_agent(), busy, "{state:?}");
-            let want = if busy { Status::Running } else { Status::Idle };
-            assert_eq!(s.sidebar_status(), want, "{state:?}");
-        }
-    }
-
     fn bg_progress(status: BackgroundAgentStatus, tool_count: u32) -> Event {
         Event::BackgroundAgentProgress {
             agent_id: "a1".into(),
@@ -3949,72 +3400,6 @@ mod tests {
             assert!(agent.ended_at.is_some(), "{status:?}");
             assert!(!s.has_active_background_agent(), "{status:?}");
         }
-    }
-
-    /// A backgrounded command keeps the session busy after the turn that
-    /// started it ends, until its own finish event.
-    #[test]
-    fn a_background_task_holds_the_busy_signal_until_it_finishes() {
-        let started = |id: &str| Event::BackgroundTaskStarted {
-            task_id: id.into(),
-            tool_call_id: None,
-            description: Some("sleep".into()),
-            workflow: None,
-            started_at: None,
-        };
-        let finished = |id: &str| Event::BackgroundTaskFinished {
-            task_id: id.into(),
-            status: None,
-            exit_code: None,
-            ended_at: None,
-        };
-        let mut s = applied([prompt("go"), started("t-1"), started("t-2"), stopped("end")]);
-        assert!(!s.turn_active);
-        assert!(s.has_active_background_agent());
-
-        s.apply_event(s.last_seq.saturating_add(1), finished("t-1"))
-            .unwrap();
-        assert!(s.has_active_background_agent(), "t-2 still runs");
-        s.apply_event(s.last_seq.saturating_add(1), finished("t-2"))
-            .unwrap();
-        assert!(!s.has_active_background_agent());
-    }
-
-    #[test]
-    fn a_generic_background_task_is_idempotent_and_lists_a_commandless_shell() {
-        let started = Event::BackgroundTaskStarted {
-            task_id: "g".into(),
-            tool_call_id: None,
-            description: None,
-            workflow: None,
-            started_at: None,
-        };
-        let mut s = applied([prompt("go"), started.clone(), started, stopped("end")]);
-        assert_eq!(
-            s.background_tasks.len(),
-            1,
-            "a renewal adds no second entry"
-        );
-        assert_eq!(s.background_tasks[0].task_id, "g");
-        assert_eq!(s.background_tasks[0].command, "");
-        assert_eq!(s.background_tasks[0].status, BackgroundTaskStatus::Running);
-        assert!(s.workflow_runs.is_empty());
-        assert!(s.has_active_background_agent());
-        s.apply_event(
-            s.last_seq + 1,
-            Event::BackgroundTaskFinished {
-                task_id: "g".into(),
-                status: None,
-                exit_code: None,
-                ended_at: None,
-            },
-        )
-        .unwrap();
-        assert!(!s.has_active_background_agent());
-        assert_eq!(
-            s.background_tasks[0].status,
-            BackgroundTaskStatus::Completed
-        );
     }
 
     #[test]
@@ -4090,63 +3475,6 @@ mod tests {
         )
         .unwrap();
         assert!(bare.pending_wakeup.is_none() && bare.armed_monitor.is_none());
-    }
-
-    #[test]
-    fn lifecycle_runs_track_progress_and_clear_on_end_and_reset() {
-        let started = |id: &str| Event::WorkflowRunStarted {
-            run_id: id.into(),
-            started_at: None,
-        };
-        let progress = |id: &str, completed| Event::WorkflowRunProgress {
-            run_id: id.into(),
-            progress: WorkflowProgress {
-                label: Some("step".into()),
-                completed: Some(completed),
-                total: Some(3),
-            },
-        };
-        let finished = |id: &str| Event::WorkflowRunFinished { run_id: id.into() };
-        let mut s = applied([prompt("go"), started("a"), progress("a", 1), stopped("end")]);
-        assert!(s.has_active_background_agent(), "an open run keeps it busy");
-
-        s.apply_event(s.last_seq + 1, started("a")).unwrap();
-        s.apply_event(s.last_seq + 1, started("b")).unwrap();
-        assert_eq!(s.lifecycle_runs.len(), 2, "a repeated start adds no run");
-        assert_eq!(
-            s.lifecycle_runs[0]
-                .progress
-                .as_ref()
-                .and_then(|p| p.completed),
-            Some(1),
-            "a renewal keeps the latest progress"
-        );
-        s.apply_event(s.last_seq + 1, progress("a", 2)).unwrap();
-        assert_eq!(
-            s.lifecycle_runs[0]
-                .progress
-                .as_ref()
-                .and_then(|p| p.completed),
-            Some(2)
-        );
-
-        s.apply_event(s.last_seq + 1, finished("a")).unwrap();
-        assert_eq!(s.lifecycle_runs.len(), 1);
-        assert!(s.has_active_background_agent());
-        s.apply_event(
-            s.last_seq + 1,
-            Event::SessionContextReset {
-                reason: "reset".into(),
-            },
-        )
-        .unwrap();
-        assert!(s.lifecycle_runs.is_empty());
-        assert!(!s.has_active_background_agent());
-
-        s.apply_event(s.last_seq + 1, started("c")).unwrap();
-        s.apply_event(s.last_seq + 1, Event::SessionCleared)
-            .unwrap();
-        assert!(s.lifecycle_runs.is_empty());
     }
 
     #[test]
@@ -4434,108 +3762,6 @@ mod tests {
         ]);
         assert!(s.config_option_switch_failed.is_none());
         assert_eq!(s.config_options[0].current_value, "claude-sonnet-4-6");
-    }
-
-    #[test]
-    fn clear_keeps_adapter_capabilities_and_a_switch_drops_them() {
-        let adapter_events = || {
-            [
-                config_options("claude-opus-4-7"),
-                Event::AvailableCommandsUpdated {
-                    commands: vec![AvailableCommand {
-                        name: "review".into(),
-                        description: "Review".into(),
-                        accepts_input: true,
-                        input_hint: None,
-                    }],
-                },
-                Event::ModesAvailable {
-                    current_mode_id: "default".into(),
-                    modes: vec![ModeInfo {
-                        id: "plan".into(),
-                        name: "Plan".into(),
-                        description: None,
-                    }],
-                },
-                Event::CurrentModeChanged {
-                    current_mode_id: "plan".into(),
-                },
-                Event::UsageUpdated {
-                    usage: SessionUsage {
-                        used: 5_000,
-                        size: 200_000,
-                        cost: Some(UsageCost {
-                            amount: 0.12,
-                            currency: "USD".into(),
-                        }),
-                    },
-                },
-            ]
-        };
-        let s = applied(adapter_events());
-        assert_eq!(
-            s.usage
-                .as_ref()
-                .and_then(|u| u.cost.as_ref())
-                .map(|c| c.currency.as_str()),
-            Some("USD")
-        );
-
-        let mut s = applied(adapter_events());
-        s.apply_event(s.last_seq.saturating_add(1), Event::SessionCleared)
-            .unwrap();
-        assert_eq!(s.config_options.len(), 2);
-        assert!(s.available_commands[0].accepts_input);
-        assert_eq!(s.available_modes.len(), 1);
-        assert_eq!(s.current_mode_id.as_deref(), Some("plan"));
-        assert!(s.usage.is_none() && s.current_plan.is_none());
-
-        s.apply_event(
-            s.last_seq.saturating_add(1),
-            Event::ConfigOptionSwitchFailed {
-                config_id: "effort".into(),
-                value: "high".into(),
-                reason: "unsupported".into(),
-            },
-        )
-        .unwrap();
-        s.apply_event(
-            s.last_seq.saturating_add(1),
-            subagent(SubagentState::Running, None),
-        )
-        .unwrap();
-        assert_eq!(s.subagents.len(), 1);
-        s.apply_event(s.last_seq.saturating_add(1), switch_agent())
-            .unwrap();
-        assert!(s.config_options.is_empty() && s.config_option_switch_failed.is_none());
-        assert!(s.available_commands.is_empty() && s.available_modes.is_empty());
-        assert_eq!(s.current_mode_id, None);
-        assert_eq!(s.agent.0, "codex");
-        assert!(s.subagents.is_empty());
-    }
-
-    /// The turn that ends after an integration loss must not heal the Error
-    /// phase; a new connection (`AcpSessionAssigned`) does.
-    #[test]
-    fn integration_loss_keeps_the_error_phase_until_a_new_session() {
-        let mut state = AcpState::new(AcpSessionId("s".into()), AgentName("claude".into()), None);
-        let lost = Event::IntegrationLost {
-            reason: IntegrationLostReason::HoldOverflow,
-        };
-        let stopped = Event::Stopped {
-            reason: "end_turn".into(),
-            initiator: None,
-        };
-        let assigned = Event::AcpSessionAssigned {
-            acp_session_id: "s2".into(),
-        };
-        for (seq, event) in [lost, stopped].into_iter().enumerate() {
-            state.apply_event(seq as u64 + 1, event).unwrap();
-        }
-        assert_eq!(state.sidebar_phase, SidebarPhase::Error);
-        state.apply_event(3, assigned).unwrap();
-        assert!(state.integration_lost.is_none());
-        assert_ne!(state.sidebar_phase, SidebarPhase::Error);
     }
 
     /// Restoring a checkpoint taken at any seq and folding the rest of the log

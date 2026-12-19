@@ -1,71 +1,91 @@
 // @vitest-environment jsdom
+//
+// Which installed iPhone apps are told to re-add themselves, and that a new one never is.
 
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 vi.mock("./logger", () => ({ reportError: vi.fn() }));
-vi.mock("./toastBus", () => ({ reportInfo: vi.fn() }));
+vi.mock("./toastBus", () => ({ reportInfo: vi.fn(), reportStayingInfo: vi.fn() }));
 
-import { reportError } from "./logger";
-import { CHECK_DELAY_MS, REINSTALL_NOTICE, hasTranslucentBand, warnOfStaleIosInstall } from "./staleIosInstall";
-import { reportInfo } from "./toastBus";
+import { CHECK_DELAY_MS, INSTALL_KEY, REINSTALL_NOTICE, STRIP_NOTICE, warnOfStaleIosInstall } from "./staleIosInstall";
+import { setResolvedTheme, type ResolvedTheme } from "./theme";
+import { reportInfo, reportStayingInfo } from "./toastBus";
 
-// iPhone 16 Pro: a 402x874 screen with a 62pt status bar.
-const screen = { screenWidth: 402, screenHeight: 874 };
+// iPhone 16 Pro: a 402x874 screen with a 62pt status bar, which an opaque bar keeps out of the insets.
+const opaque = { safeTop: 0, innerWidth: 402, innerHeight: 812, screenWidth: 402, screenHeight: 874 };
+const translucent = { ...opaque, safeTop: 62 };
 
-test.each([
-  ["translucent install, window short by the bar", { safeTop: 62, innerWidth: 402, innerHeight: 812 }, true],
-  ["translucent install, full window", { safeTop: 62, innerWidth: 402, innerHeight: 874 }, false],
-  ["black status bar, window below the bar", { safeTop: 0, innerWidth: 402, innerHeight: 812 }, false],
-  ["landscape", { safeTop: 0, innerWidth: 874, innerHeight: 402 }, false],
-])("%s", (_, reading, expected) => {
-  expect(hasTranslucentBand({ ...reading, ...screen })).toBe(expected);
-});
+const useTheme = (appearance: ResolvedTheme["appearance"]) =>
+  setResolvedTheme({
+    name: appearance,
+    source: "builtin",
+    appearance,
+    web: { cssVars: {} },
+    terminal: { cssVars: {} },
+    syntax: { shikiTheme: "" },
+  });
+
+/** The notices one launch shows. */
+function launch(iPhoneApp = true, reading = opaque, inApp = () => {}): unknown[] {
+  vi.clearAllMocks();
+  const stop = warnOfStaleIosInstall(iPhoneApp, () => reading);
+  inApp();
+  vi.advanceTimersByTime(CHECK_DELAY_MS);
+  stop();
+  return [reportInfo, reportStayingInfo].flatMap((report) => vi.mocked(report).mock.calls.flat());
+}
+
+/** The CSS support of iOS 26, or of an older one. */
+const useIOS = (version: 18 | 26) =>
+  vi.stubGlobal("CSS", { supports: (property: string) => version >= 26 || property !== "anchor-name" });
 
 beforeEach(() => {
   vi.useFakeTimers();
-  vi.mocked(reportInfo).mockClear();
-  vi.mocked(reportError).mockClear();
+  localStorage.clear();
+  useIOS(26);
 });
-afterEach(() => vi.useRealTimers());
-
-test("an iPhone app with the band is told once, after launch settles, to re-add itself", () => {
-  const read = vi.fn(() => ({ safeTop: 62, innerWidth: 402, innerHeight: 812, ...screen }));
-  warnOfStaleIosInstall(true, read);
-  vi.advanceTimersByTime(CHECK_DELAY_MS - 1);
-  expect(read).not.toHaveBeenCalled();
-  vi.advanceTimersByTime(1);
-  expect(reportInfo).toHaveBeenCalledExactlyOnceWith(REINSTALL_NOTICE);
-  expect(reportError).toHaveBeenCalledWith(expect.stringContaining("window 402x812, screen 402x874, safe top 62"), {
-    level: "warn",
-    target: "viewport.install",
-  });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
-test("a landscape launch is read again once the app is upright", () => {
-  let reading = { safeTop: 0, innerWidth: 874, innerHeight: 402, ...screen };
-  const read = vi.fn(() => reading);
-  warnOfStaleIosInstall(true, read);
-  vi.advanceTimersByTime(CHECK_DELAY_MS);
-  expect(reportInfo).not.toHaveBeenCalled();
-  reading = { safeTop: 62, innerWidth: 402, innerHeight: 812, ...screen };
-  window.dispatchEvent(new Event("resize"));
-  vi.advanceTimersByTime(CHECK_DELAY_MS);
-  expect(reportInfo).toHaveBeenCalledExactlyOnceWith(REINSTALL_NOTICE);
-  window.dispatchEvent(new Event("resize"));
-  vi.advanceTimersByTime(CHECK_DELAY_MS);
-  expect(read).toHaveBeenCalledTimes(2);
+it("tells an app added before the strip followed the theme once, from its first launch in a light theme", () => {
+  useTheme("dark");
+  expect(launch()).toEqual([]);
+  useTheme("light");
+  expect(launch()).toEqual([STRIP_NOTICE]);
+  expect(reportStayingInfo).toHaveBeenCalledWith(STRIP_NOTICE);
+  expect(launch()).toEqual([]);
 });
 
-test("nothing is shown below an opaque bar, outside an iPhone app, or once uninstalled", () => {
-  warnOfStaleIosInstall(true, () => ({ safeTop: 0, innerWidth: 402, innerHeight: 812, ...screen }));
-  const band = vi.fn(() => ({ safeTop: 62, innerWidth: 402, innerHeight: 812, ...screen }));
-  warnOfStaleIosInstall(false, band);
-  warnOfStaleIosInstall(true, band)();
-  vi.advanceTimersByTime(CHECK_DELAY_MS);
-  expect(band).not.toHaveBeenCalled();
-  expect(reportInfo).not.toHaveBeenCalled();
-  expect(reportError).toHaveBeenCalledExactlyOnceWith("launch: window 402x812, screen 402x874, safe top 0", {
-    level: "info",
-    target: "viewport.install",
-  });
+it("never tells an app added since, whose storage starts empty or as a copy of Safari's", () => {
+  expect(
+    launch(true, opaque, () => useTheme("light")),
+    "empty",
+  ).toEqual([]);
+  expect(launch(), "its next launch").toEqual([]);
+
+  localStorage.removeItem(INSTALL_KEY);
+  expect(launch(false), "the Safari tab it is added from").toEqual([]);
+  expect(launch(), "a copy of that tab's storage").toEqual([]);
+});
+
+it("says nothing of the strip where iOS can't colour it, until an update to iOS 26", () => {
+  useTheme("light");
+  useIOS(18);
+  expect(launch()).toEqual([]);
+  expect(launch(true, translucent), "the gap is there on any iOS").toEqual([REINSTALL_NOTICE]);
+
+  localStorage.removeItem(INSTALL_KEY);
+  vi.stubGlobal("CSS", undefined);
+  expect(launch(), "can't be told").toEqual([]);
+  useIOS(26);
+  expect(launch()).toEqual([STRIP_NOTICE]);
+});
+
+it("keeps telling a translucent install about its gap, and then not about the strip", () => {
+  useTheme("light");
+  expect(launch(true, translucent)).toEqual([REINSTALL_NOTICE]);
+  expect(launch(true, translucent)).toEqual([REINSTALL_NOTICE]);
+  expect(launch(), "re-added, should iOS keep its storage").toEqual([]);
 });

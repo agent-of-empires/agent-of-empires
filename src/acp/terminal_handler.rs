@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::info;
@@ -101,7 +102,7 @@ impl TerminalManager {
             "terminal/create"
         );
 
-        let child = match sandbox {
+        let mut child = match sandbox {
             Some(s) => {
                 let runtime = crate::containers::get_container_runtime();
                 let binary = runtime.base.binary;
@@ -112,6 +113,8 @@ impl TerminalManager {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
+                #[cfg(unix)]
+                cmd.process_group(0);
                 for (k, v) in &env.inherit {
                     cmd.env(k, v);
                 }
@@ -120,24 +123,49 @@ impl TerminalManager {
                 }
                 cmd.spawn()?
             }
-            None => Command::new(command)
-                .args(&args)
-                .current_dir(&cwd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                // Kill the child if the prompt task is dropped on a
-                // force-stop / cancel-escalation worker teardown.
-                .kill_on_drop(true)
-                .spawn()?,
+            None => {
+                let mut cmd = Command::new(command);
+                cmd.args(&args)
+                    .current_dir(&cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                #[cfg(unix)]
+                cmd.process_group(0);
+                cmd.spawn()?
+            }
         };
 
-        // Drain stdout, stderr, and wait() concurrently; sequential reads deadlock on a full pipe.
-        let raw = child.wait_with_output().await?;
+        // A dropped future (force-stop / cancel-escalation) must take the
+        // child's descendants down too; `kill_on_drop` only reaches the child.
+        let mut group = GroupKillGuard(child.id());
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let (mut out_pipe, mut err_pipe) = (child.stdout.take(), child.stderr.take());
+        // Drain both pipes concurrently; sequential reads deadlock on a full pipe.
+        tokio::try_join!(
+            async {
+                match out_pipe.as_mut() {
+                    Some(p) => p.read_to_end(&mut stdout).await.map(drop),
+                    None => Ok(()),
+                }
+            },
+            async {
+                match err_pipe.as_mut() {
+                    Some(p) => p.read_to_end(&mut stderr).await.map(drop),
+                    None => Ok(()),
+                }
+            },
+        )?;
+        // An unreaped leader keeps its pgid reserved, so the guard stays safe until wait() returns.
+        let status = child.wait().await;
+        // Reaped: the pid may be recycled, so do not killpg it.
+        group.disarm();
+        let status = status?;
         let output = TerminalOutput {
-            stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
-            exit_code: raw.status.code(),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            exit_code: status.code(),
         };
 
         self.inner.lock().await.outputs.insert(id.clone(), output);
@@ -160,30 +188,116 @@ impl TerminalManager {
     }
 }
 
+/// SIGKILLs the child's process group on drop unless disarmed.
+struct GroupKillGuard(Option<u32>);
+
+impl GroupKillGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupKillGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            crate::process::worker::kill_process_group(pgid);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Dropping `create_and_run` must kill the command's descendants, not
+    /// only the command itself.
     #[tokio::test]
-    async fn create_captures_output_and_release_is_idempotent() {
+    async fn dropped_run_kills_descendants() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = r#"sleep 600 & echo $! > "$1"; wait"#.to_string();
         let mgr = TerminalManager::new();
-        let cwd = std::env::temp_dir();
-        let id = mgr
-            .create_and_run("s-1", "echo", vec!["hello".into()], cwd, None)
+        let cwd = dir.path().to_path_buf();
+        let path = pidfile.display().to_string();
+        let task = tokio::spawn(async move {
+            mgr.create_and_run(
+                "s-orphan",
+                "sh",
+                vec!["-c".into(), script, "sh".into(), path],
+                cwd,
+                None,
+            )
             .await
-            .unwrap();
-        let out = mgr.output(&id).await.unwrap();
-        assert!(out.stdout.contains("hello"));
-        assert_eq!(out.exit_code, Some(0));
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no pid file");
+            tokio::task::yield_now().await;
+        };
+        task.abort();
+        let _ = task.await;
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while crate::process::process_executing(pid).unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        if !gone {
+            let _ = std::process::Command::new("kill")
+                .arg("-9")
+                .arg(pid.to_string())
+                .status();
+        }
+        assert!(gone, "descendant {pid} survived the dropped run");
+    }
 
-        mgr.release(&id).await;
-        mgr.release(&id).await;
-        mgr.release("never-existed").await;
-        assert!(matches!(
-            mgr.output(&id).await,
-            Err(TerminalError::UnknownTerminal(_))
-        ));
+    /// A run that finishes normally must not signal the group: the leader is
+    /// reaped and a background job outside the pipes may outlive it.
+    #[tokio::test]
+    async fn completed_run_leaves_group_alone() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = r#"sleep 600 >/dev/null 2>&1 & echo $! > "$1""#.to_string();
+        let mgr = TerminalManager::new();
+        mgr.create_and_run(
+            "s-completed",
+            "sh",
+            vec![
+                "-c".into(),
+                script,
+                "sh".into(),
+                pidfile.display().to_string(),
+            ],
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
+        let pid: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut alive = true;
+        let window = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+        while alive && tokio::time::Instant::now() < window {
+            alive = crate::process::process_executing(pid).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let _ = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status();
+        assert!(alive, "completed run killed the group");
     }
 
     /// Both pipes must be drained concurrently or a writer fills its buffer

@@ -379,6 +379,21 @@ async fn submit_prompt_locked(
             validate_new_prompt_id(prompt_id).map_err(PromptSubmitError::InvalidPromptId)?;
         }
     }
+    // Validated before the wake, so a rejected prompt leaves no trace in the transcript,
+    // spawns no worker and moves no account.
+    // A named queue row is delivered with its stored bytes, so request uploads are not read.
+    let uploads: &[_] = if req.queued_prompt_id.is_some() {
+        &[]
+    } else {
+        req.uploads
+    };
+    let attachments = validate_attachments(state, id, uploads)
+        .map_err(|(code, msg)| PromptSubmitError::Attachments(code, msg))?;
+    if let Some(row) = &queued_row {
+        if row.text != req.text {
+            return Err(PromptSubmitError::QueuedPromptChanged);
+        }
+    }
     let touch = if req.refuse_if_ignored {
         state
             .session_service
@@ -397,21 +412,6 @@ async fn submit_prompt_locked(
         PromptTouch::Blocked(blocked) => return Err(PromptSubmitError::Blocked(blocked)),
         PromptTouch::Ignored => return Err(PromptSubmitError::Ignored),
     };
-    // Validated before publishing or resuming, so a rejected prompt leaves no
-    // trace in the transcript and spawns no worker.
-    // A named queue row is delivered with its stored bytes, so request uploads are not read.
-    let uploads: &[_] = if req.queued_prompt_id.is_some() {
-        &[]
-    } else {
-        req.uploads
-    };
-    let attachments = validate_attachments(state, id, uploads)
-        .map_err(|(code, msg)| PromptSubmitError::Attachments(code, msg))?;
-    if let Some(row) = &queued_row {
-        if row.text != req.text {
-            return Err(PromptSubmitError::QueuedPromptChanged);
-        }
-    }
     let origin_plugin = queued_row.as_ref().and_then(|r| r.origin_plugin.clone());
     let origin_session = match &queued_row {
         Some(row) => row.origin_session.clone(),

@@ -629,6 +629,43 @@ pub(crate) fn session_tool_identity(
     }
 }
 
+/// The first free pool account for a structured host session on `tool`, `tool` itself
+/// included. `None` when `tool` is not in the pool or no account is free.
+pub(crate) async fn first_free_pool_account(
+    state: &Arc<AppState>,
+    tool: &str,
+    profile: &str,
+    project_path: &str,
+) -> Option<String> {
+    let mut probe = crate::session::Instance::new("", project_path);
+    probe.tool = tool.to_owned();
+    probe.source_profile = profile.to_owned();
+    probe.view = crate::session::View::Structured;
+    let store = Arc::clone(&state.acp_event_store);
+    tokio::task::spawn_blocking(move || {
+        crate::server::acp_reconciler::first_free_account_blocking(&store, &probe)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Whether a create naming `tool` pins the session to that failover account. A fork or import,
+/// or a session with its own launch command (`keeps`), stays on whichever pool account it names.
+async fn pins_account(tool: &str, profile: &str, keeps: bool) -> bool {
+    let (tool, profile) = (tool.to_owned(), profile.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
+        if keeps {
+            crate::session::account_pool::is_pooled(&config, &tool)
+        } else {
+            crate::session::account_pool::pins(&config, &tool)
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 pub(crate) fn validate_session_tool_identity(
     tool: &str,
     profile: &str,
@@ -969,6 +1006,7 @@ pub(crate) struct CreateHookPlan {
     pub(crate) hooks: Option<crate::session::config::repo_config::ResolvedHooks>,
     /// Approved hashes to persist before provisioning; absent when no new trust is needed.
     pub(crate) trust_write: Option<(Option<String>, Option<String>)>,
+    mcp_refresh_review: Option<crate::daemon::CreationTrustFingerprint>,
     /// Repo hooks replace global and profile ones per type, so this is per type too.
     pub(crate) on_create_from_repo: bool,
     /// The caller chose to create without setup: no `on_create` hook runs.
@@ -1005,8 +1043,8 @@ pub(crate) fn resolve_create_hook_plan(
     use crate::session::config::repo_config::{self, TrustSurface};
 
     let trust = read_creation_trust(project_path, scratch)?;
-    if expected_review.is_some_and(|expected| *expected != creation_trust_fingerprint(base, &trust))
-    {
+    let review = creation_trust_fingerprint(base, &trust);
+    if expected_review.is_some_and(|expected| *expected != review) {
         return Err(CreationTrustChanged.into());
     }
     if trust_hooks_requested == Some(true) && expected_review.is_none() {
@@ -1063,6 +1101,8 @@ pub(crate) fn resolve_create_hook_plan(
     Ok(CreateHookPlan {
         hooks,
         trust_write,
+        mcp_refresh_review: (!trust.mcp.needs_trust() || trust_hooks_requested == Some(true))
+            .then_some(review),
         on_create_from_repo,
         skip_on_create: false,
     })
@@ -1104,12 +1144,23 @@ pub(crate) fn run_create_hooks(
             )?;
         }
     } else {
-        repo_config::execute_hooks_streamed(
-            plan.on_create(),
-            instance.hook_workdir(plan.on_create_from_repo),
-            progress,
-            &hook_env,
-        )?;
+        let workdir = instance.hook_workdir(plan.on_create_from_repo);
+        let refresh = plan
+            .mcp_refresh_review
+            .as_ref()
+            .filter(|_| plan.on_create_from_repo)
+            .and_then(|review| {
+                repo_config::ProjectMcpRefresh::prepare(workdir, review)
+                    .inspect_err(|error| {
+                        tracing::warn!(path = %workdir.display(), %error, "could not check MCP trust before creation hooks");
+                    })
+                    .ok()
+                    .flatten()
+            });
+        repo_config::execute_hooks_streamed(plan.on_create(), workdir, progress, &hook_env)?;
+        if let Err(error) = refresh.map_or(Ok(()), repo_config::ProjectMcpRefresh::finish) {
+            tracing::warn!(path = %workdir.display(), %error, "could not refresh MCP trust after creation hooks");
+        }
     }
     Ok(())
 }
@@ -1485,6 +1536,8 @@ pub(crate) struct CreateOrigin {
     pub(crate) level_check: Option<LevelCheck>,
     /// The caller did not choose a sandbox, so the body's `false` gives way to the default.
     pub(crate) sandbox_omitted: bool,
+    /// When the create was requested; a batch shares one so its creates share one fetch.
+    pub(crate) requested: Option<std::time::Instant>,
 }
 
 pub(crate) type LevelCheck = Box<
@@ -1506,6 +1559,7 @@ impl CreateOrigin {
             level_elevated: true,
             level_check: None,
             sandbox_omitted: false,
+            requested: None,
         }
     }
 }
@@ -1529,6 +1583,7 @@ pub(crate) async fn create_session_with(
         level_elevated,
         level_check,
         sandbox_omitted,
+        requested,
     } = origin;
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
@@ -1948,6 +2003,13 @@ pub(crate) async fn create_session_with(
     }
 
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
+    // A fork or import keeps the account its conversation was recorded on.
+    let derived = body.fork_from.is_some()
+        || body.import_acp_session_id.is_some()
+        || body
+            .fork_session_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
     let Some(identity) = session_tool_identity(
         &body.tool,
         validation_profile,
@@ -1993,6 +2055,27 @@ pub(crate) async fn create_session_with(
             format!("{} runs only in Structured view", body.tool),
         );
     }
+    let account_pinned = body.view == Some(crate::session::View::Structured)
+        && pins_account(
+            acp_agent_key(&body.tool, body.agent_name.as_deref()),
+            validation_profile,
+            derived || !body.command_override.trim().is_empty(),
+        )
+        .await;
+    let requested_tool = body.tool.clone();
+    if !derived
+        && !account_pinned
+        && body.view == Some(crate::session::View::Structured)
+        && !body.sandbox
+        && body.command_override.trim().is_empty()
+        && body.agent_name.as_deref().is_none_or(str::is_empty)
+    {
+        if let Some(tool) =
+            first_free_pool_account(&state, &body.tool, validation_profile, &body.path).await
+        {
+            body.tool = tool;
+        }
+    }
 
     // A structured fork runs the agent that recorded the conversation, so the
     // policy and capability checks below judge that agent.
@@ -2031,6 +2114,8 @@ pub(crate) async fn create_session_with(
         if let Some(msg) = missing_structured_adapter(&body, validation_profile).await {
             resolution_warnings.push(format!("{msg}; using terminal view"));
             body.view = Some(crate::session::View::Terminal);
+            // The pool order places structured sessions only.
+            body.tool = requested_tool;
             // An effort is an ACP setting, and a terminal Session would keep it without
             // ever applying it.
             if body.agent_effort.take().is_some() {
@@ -2354,6 +2439,7 @@ pub(crate) async fn create_session_with(
         agent_name: body.agent_name,
         agent_model: body.agent_model,
         agent_effort: body.agent_effort,
+        account_pinned,
         import_acp_session_id: body.import_acp_session_id,
         import_binding,
         fork_seed,
@@ -2361,6 +2447,7 @@ pub(crate) async fn create_session_with(
         fork_workspace,
         session_id: None,
         progress: Some(Arc::clone(&progress)),
+        requested,
     };
 
     // A suggestion has one primary Session: claim its link before provisioning

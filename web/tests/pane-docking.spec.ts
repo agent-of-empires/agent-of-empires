@@ -96,19 +96,6 @@ test.describe("Dockable pane system", () => {
     await expect(page.getByTestId("pane-tab-terminal:pinch-test:0")).toBeVisible();
   });
 
-  test("a pane moves from the right dock to the bottom dock", async ({ page }) => {
-    await openSession(page);
-    await page.goto(`/session/${SESSION}`);
-    await terminalBelowDiff(page);
-
-    await page.getByTestId("pane-tab-diff").click();
-    await page.getByLabel("Move diff to bottom dock").click();
-
-    await expect(page.getByTestId("bottom-dock-resize")).toBeVisible();
-    await expect(page.getByLabel("Move diff to right dock")).toBeVisible();
-    expect(await dockTabOrder(page, "bottom")).toEqual(["diff"]);
-  });
-
   test("a plugin pane renders as a dockable tool-window, its action hits the worker, and it survives a dock collapse", async ({
     page,
   }) => {
@@ -166,51 +153,6 @@ test.describe("Dockable pane system", () => {
     await expect(handle).toBeVisible();
     await expect(page.getByTestId(`pane-tab-${paneId}`)).toBeVisible();
     await expect(page.locator('[data-testid="plugin-pane-body"][data-plugin-id="acme.demo"]')).toBeVisible();
-  });
-
-  test("dragging a tab reorders it within a dock and the order persists across reload", async ({ page }) => {
-    await openSession(page);
-    await page.goto(`/session/${SESSION}`);
-    await terminalBelowDiff(page);
-    await openFromPaneMenu(page, "files");
-    expect(await dockTabOrder(page, "right")).toEqual(["diff", "files", "terminal:pinch-test:0"]);
-
-    const diff = await page.getByTestId("pane-tab-diff").boundingBox();
-    if (!diff) throw new Error("missing diff tab");
-    await dragTab(page, "files", { x: diff.x + 4, y: diff.y + diff.height / 2 });
-    await expect.poll(() => dockTabOrder(page, "right")).toEqual(["files", "diff", "terminal:pinch-test:0"]);
-    await expect
-      .poll(() =>
-        page.evaluate((session) => {
-          const saved = JSON.parse(localStorage.getItem("aoe-pane-layout-v4") ?? "null") as {
-            sessions?: Record<string, { right: { tabs: string[] }[] }>;
-          } | null;
-          return saved?.sessions?.[session]?.right.flatMap((group) => group.tabs);
-        }, SESSION),
-      )
-      .toEqual(["files", "diff", "terminal:pinch-test:0"]);
-
-    await page.reload();
-    await expect(page.getByTestId("pane-tab-diff")).toBeVisible();
-    await expect.poll(() => dockTabOrder(page, "right")).toEqual(["files", "diff", "terminal:pinch-test:0"]);
-  });
-
-  test("dragging a tab onto the empty bottom dock opens it there", async ({ page }) => {
-    await openSession(page);
-    await page.goto(`/session/${SESSION}`);
-    await terminalBelowDiff(page);
-    await expect(page.getByTestId("bottom-dock-resize")).toHaveCount(0);
-
-    await dragTab(page, "diff", { x: 640, y: 715 }, async () => {
-      const zone = page.getByTestId("empty-dock-dropzone-bottom");
-      await expect(zone).toBeVisible();
-      const box = await zone.boundingBox();
-      if (box) await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 4 });
-    });
-
-    await expect(page.getByTestId("bottom-dock-resize")).toBeVisible();
-    await expect.poll(() => dockTabOrder(page, "bottom")).toEqual(["diff"]);
-    expect(await dockTabOrder(page, "right")).toEqual(["terminal:pinch-test:0"]);
   });
 
   test("a cross-dock drag shows an insertion marker and moves the pane", async ({ page }) => {

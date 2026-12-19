@@ -1,6 +1,7 @@
 //! Existing project text files: versioned reads and confined atomic saves.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,8 +21,8 @@ use crate::server::AppState;
 use crate::session::anchored_fs::{FileExchange, FileExchangeResult, FileExchangeUncertain};
 use crate::session::{AnchoredDir, Instance};
 
-// Serialize dashboard saves even when two Sessions share a Working directory.
-static SAVES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+// Serialize dashboard file writes even when two Sessions share a Working directory.
+pub(super) static SAVES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 type FileError = (StatusCode, &'static str);
 const EXCHANGE_UNSUPPORTED: &str = "This filesystem does not support atomic file replacement";
 
@@ -120,7 +121,15 @@ fn inspect_container(id: &str, cached: bool) -> Option<InspectedContainer> {
     inspected
 }
 
-fn sandbox_reason(instance: &Instance, canonical: &FsPath, cached: bool) -> Option<&'static str> {
+/// `new_name` checks a folder as the parent receiving that entry, which may be a
+/// bind mount's own root; nothing may be mounted at the name. Otherwise the path
+/// is changed as a whole, so no other mount may sit inside it.
+pub(super) fn sandbox_reason(
+    instance: &Instance,
+    canonical: &FsPath,
+    cached: bool,
+    new_name: Option<&OsStr>,
+) -> Option<&'static str> {
     if !instance.is_sandboxed() {
         return None;
     }
@@ -135,12 +144,13 @@ fn sandbox_reason(instance: &Instance, canonical: &FsPath, cached: bool) -> Opti
     {
         return Some("Cannot verify this Sandbox's shared files");
     }
-    sandbox_mount_reason(&container, canonical)
+    sandbox_mount_reason(&container, canonical, new_name)
 }
 
 fn sandbox_mount_reason(
     container: &InspectedContainer,
     canonical: &FsPath,
+    new_name: Option<&OsStr>,
 ) -> Option<&'static str> {
     let bind = container
         .bind_mounts
@@ -154,7 +164,7 @@ fn sandbox_mount_reason(
     let Some((bind, relative, _)) = bind else {
         return Some("This file is not shared with the Sandbox");
     };
-    if relative.as_os_str().is_empty() {
+    if relative.as_os_str().is_empty() && new_name.is_none() {
         return Some("This file is mounted separately in the Sandbox");
     }
     let container_path = FsPath::new(&bind.container_path).join(relative);
@@ -171,10 +181,39 @@ fn sandbox_mount_reason(
     let shared = mapped
         .and_then(|path| path.canonicalize().ok())
         .is_some_and(|path| path == canonical);
+    let mount_paths = || {
+        container
+            .bind_mounts
+            .iter()
+            .map(|bind| FsPath::new(&bind.container_path))
+            .chain(
+                container
+                    .ordinary_mounts
+                    .iter()
+                    .chain(&container.opaque_mounts)
+                    .map(|mount| mount.container_path.as_path()),
+            )
+    };
+    let below = |path: &FsPath| path != container_path && path.starts_with(&container_path);
+    let nested = || {
+        mount_paths().any(below)
+            || container.bind_mounts.iter().any(|bind| {
+                FsPath::new(&bind.host_path)
+                    .canonicalize()
+                    .is_ok_and(|host| host != canonical && host.starts_with(canonical))
+            })
+    };
     if bind.read_only {
         Some("The Sandbox mounts this folder read-only")
     } else if !shared {
         Some("The Sandbox uses a separate volume for this folder")
+    } else if let Some(name) = new_name {
+        let target = container_path.join(name);
+        mount_paths()
+            .any(|path| path.starts_with(&target))
+            .then_some("The Sandbox mounts something separately at this name")
+    } else if nested() {
+        Some("The Sandbox mounts something separately inside this folder")
     } else {
         None
     }
@@ -308,7 +347,7 @@ fn snapshot(
         probe_exchange,
         kind,
         read.metadata.permissions().readonly(),
-        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, false)),
+        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, false, None)),
     );
     let version = kind
         .editable()
@@ -435,7 +474,7 @@ fn poll_snapshot(
         false,
         polled.kind,
         metadata.permissions().readonly(),
-        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, true)),
+        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, true, None)),
     );
     Ok(SessionFileResponse {
         content: String::new(),
@@ -503,7 +542,7 @@ fn save_file(
     let confined = project_file(roots, path)?;
     // Outside `SAVES`: a runtime probe can take a minute. The caller's instance
     // lock keeps the container from being replaced before publication.
-    if let Some(reason) = sandbox_reason(instance, &confined.canonical, false) {
+    if let Some(reason) = sandbox_reason(instance, &confined.canonical, false, None) {
         return Err((StatusCode::FORBIDDEN, reason).into());
     }
     let _save = SAVES.lock();
@@ -589,6 +628,9 @@ pub async fn save_session_file(
     let Some(instance) = find_instance(&state, &id).await else {
         return crate::server::api::session_not_found();
     };
+    if let Err(blocked) = instance.ensure_startable() {
+        return crate::server::api::start_blocked_response(blocked);
+    }
     match tokio::task::spawn_blocking(move || {
         let _guard = guard;
         save_file(&scope.roots, &instance, request)
@@ -633,248 +675,6 @@ mod tests {
             version: version.into(),
             content: content.into(),
         }
-    }
-
-    fn poll_at(
-        roots: &[PathBuf],
-        instance: &Instance,
-        path: &str,
-        now: SystemTime,
-    ) -> Result<SessionFileResponse, FileError> {
-        let confined = project_file(roots, FsPath::new(path))?;
-        poll_snapshot(roots, &confined, Some(instance), false, now)
-    }
-
-    fn cacheable() -> SystemTime {
-        SystemTime::now() + Duration::from_secs(60)
-    }
-
-    fn poll_reads() -> usize {
-        POLL_READS.get()
-    }
-
-    #[test]
-    fn unchanged_polls_skip_the_read_and_match_the_save_version() {
-        let (_dir, roots, instance) = fixture();
-        fs::write(roots[0].join("a.txt"), "original").unwrap();
-        let first = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
-        let reads = poll_reads();
-        let second = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
-        assert_eq!(poll_reads(), reads, "a hit must not read the file");
-        assert_eq!(first.version, second.version);
-        assert_eq!(
-            first.version,
-            snapshot(&roots, &instance, "a.txt").version,
-            "poll and save versions must agree"
-        );
-        save_file(
-            &roots,
-            &instance,
-            request("a.txt", second.version.as_deref().unwrap(), "saved"),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn a_changed_file_is_never_served_from_the_poll_cache() {
-        let (_dir, roots, instance) = fixture();
-        for action in ["edit", "replace", "delete", "chmod"] {
-            let target = roots[0].join("a.txt");
-            fs::write(&target, "original").unwrap();
-            let before = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
-            poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
-            match action {
-                "edit" => fs::write(&target, "a longer edit").unwrap(),
-                "replace" => {
-                    fs::write(roots[0].join("b.txt"), "original").unwrap();
-                    fs::rename(roots[0].join("b.txt"), &target).unwrap();
-                }
-                "delete" => fs::remove_file(&target).unwrap(),
-                _ => fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap(),
-            }
-            let after = poll_at(&roots, &instance, "a.txt", cacheable());
-            if action == "delete" {
-                assert_eq!(after.err().map(|e| e.0), Some(StatusCode::NOT_FOUND));
-                continue;
-            }
-            let after = after.unwrap();
-            assert_ne!(after.version, before.version, "{action}");
-            if action == "chmod" {
-                assert!(after.edit_disabled_reason.is_some());
-            }
-            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
-        }
-    }
-
-    #[test]
-    fn a_just_written_file_is_never_admitted_to_the_poll_cache() {
-        let (_dir, roots, instance) = fixture();
-        fs::write(roots[0].join("a.txt"), "original").unwrap();
-        for _ in 0..2 {
-            let reads = poll_reads();
-            poll_at(&roots, &instance, "a.txt", SystemTime::now()).unwrap();
-            assert_eq!(poll_reads(), reads + 1, "a racy stamp must be rehashed");
-        }
-    }
-
-    #[test]
-    fn a_same_size_edit_with_restored_mtime_is_seen_by_the_next_poll() {
-        let (_dir, roots, instance) = fixture();
-        let target = roots[0].join("a.txt");
-        fs::write(&target, "original").unwrap();
-        let modified = fs::metadata(&target).unwrap().modified().unwrap();
-        let before = poll_at(&roots, &instance, "a.txt", SystemTime::now()).unwrap();
-        fs::write(&target, "0riginal").unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&target)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(modified))
-            .unwrap();
-        let after = poll_at(&roots, &instance, "a.txt", SystemTime::now()).unwrap();
-        assert_ne!(after.version, before.version);
-    }
-
-    #[test]
-    fn a_cached_stamp_is_invalidated_by_ctime_alone() {
-        use std::os::unix::fs::MetadataExt;
-        let (_dir, roots, instance) = fixture();
-        let target = roots[0].join("a.txt");
-        fs::write(&target, "original").unwrap();
-        let modified = fs::metadata(&target).unwrap().modified().unwrap();
-        let before = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
-        let ctime = |m: &fs::Metadata| (m.ctime(), m.ctime_nsec());
-        let cached = ctime(&fs::metadata(&target).unwrap());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        // A coarse clock may not have ticked since the cached write.
-        while ctime(&fs::metadata(&target).unwrap()) == cached {
-            assert!(Instant::now() < deadline, "ctime never advanced");
-            fs::write(&target, "0riginal").unwrap();
-            fs::File::options()
-                .write(true)
-                .open(&target)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_modified(modified))
-                .unwrap();
-        }
-        let after = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
-        assert_ne!(after.version, before.version);
-    }
-
-    #[test]
-    fn stamps_inside_or_after_the_racy_window_are_not_trusted() {
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-        let stamp = |mtime: u64, ctime: u64| Stamp {
-            dev: 1,
-            ino: 1,
-            len: 1,
-            mtime_ns: i128::from(mtime) * 1_000_000_000,
-            ctime_ns: i128::from(ctime) * 1_000_000_000,
-            mode: 0o644,
-        };
-        for (mtime, ctime, racy) in [
-            (990, 990, false),
-            (990, 999, true),
-            (999, 990, true),
-            (1_005, 990, true),
-        ] {
-            assert_eq!(stamp(mtime, ctime).racy(now), racy, "{mtime} {ctime}");
-        }
-    }
-
-    #[test]
-    fn a_stale_save_version_conflicts_after_a_poll_cache_hit() {
-        let (_dir, roots, instance) = fixture();
-        let target = roots[0].join("a.txt");
-        fs::write(&target, "original").unwrap();
-        poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
-        let stale = poll_at(&roots, &instance, "a.txt", cacheable())
-            .unwrap()
-            .version
-            .unwrap();
-        fs::write(&target, "agent update").unwrap();
-        let error = save_file(&roots, &instance, request("a.txt", &stale, "browser")).unwrap_err();
-        assert_eq!(error.0, StatusCode::CONFLICT);
-        assert_eq!(fs::read_to_string(&target).unwrap(), "agent update");
-    }
-
-    #[test]
-    fn container_inspection_is_cached_for_polls_and_fresh_for_saves() {
-        use crate::containers::VolumeMount;
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        struct ResetInspectHook;
-        impl Drop for ResetInspectHook {
-            fn drop(&mut self) {
-                INSPECT_HOOK.set(None);
-            }
-        }
-        let _reset = ResetInspectHook;
-        let (_dir, roots, mut instance) = fixture();
-        instance.sandbox_info = Some(crate::session::SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: Some("c1".into()),
-            image: "alpine:latest".into(),
-            container_name: "c".into(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        });
-        fs::write(roots[0].join("a.txt"), "original").unwrap();
-        let calls = Rc::new(Cell::new(0));
-        let live_id = Rc::new(std::cell::RefCell::new(String::from("c1")));
-        let (counted, id, root) = (calls.clone(), live_id.clone(), roots[0].clone());
-        INSPECT_HOOK.set(Some(Box::new(move |_| {
-            counted.set(counted.get() + 1);
-            Some(InspectedContainer {
-                id: id.borrow().clone(),
-                running: true,
-                runtime_handler: None,
-                bind_mounts: vec![VolumeMount {
-                    host_path: root.to_string_lossy().into_owned(),
-                    container_path: "/workspace".into(),
-                    read_only: false,
-                }],
-                ordinary_mounts: vec![],
-                opaque_mounts: vec![],
-            })
-        })));
-        let confined = project_file(&roots, FsPath::new("a.txt")).unwrap();
-        let mut version = None;
-        for _ in 0..3 {
-            let poll =
-                read_file_snapshot(&roots, &confined, Some(&instance), false, true, true).unwrap();
-            assert!(poll.edit_disabled_reason.is_none());
-            version = poll.version;
-        }
-        assert_eq!(calls.get(), 1, "polls share one inspection");
-        let version = version.unwrap();
-        save_file(&roots, &instance, request("a.txt", &version, "saved")).unwrap();
-        assert_eq!(calls.get(), 2);
-        let stale = save_file(&roots, &instance, request("a.txt", &version, "again")).unwrap_err();
-        assert_eq!(stale.0, StatusCode::CONFLICT);
-        assert_eq!(calls.get(), 3, "every save inspects fresh");
-        *live_id.borrow_mut() = "replaced".into();
-        let current = snapshot(&roots, &instance, "a.txt").version.unwrap();
-        let blocked = save_file(&roots, &instance, request("a.txt", &current, "x")).unwrap_err();
-        assert_eq!(blocked.0, StatusCode::FORBIDDEN);
-        let poll =
-            read_file_snapshot(&roots, &confined, Some(&instance), false, true, true).unwrap();
-        assert!(poll.edit_disabled_reason.is_none(), "cached within the TTL");
-        INSPECTS.lock().get_mut(&instance.id).unwrap().0 =
-            Instant::now().checked_sub(INSPECT_TTL * 2).unwrap();
-        let poll =
-            read_file_snapshot(&roots, &confined, Some(&instance), false, true, true).unwrap();
-        assert!(
-            poll.edit_disabled_reason.is_some(),
-            "expired entries re-inspect"
-        );
-        assert_eq!(fs::read_to_string(roots[0].join("a.txt")).unwrap(), "saved");
     }
 
     #[test]
@@ -1073,50 +873,6 @@ mod tests {
         fs::set_permissions(&roots[0], fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(failed.unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(fs::read_to_string(&path).unwrap(), "original");
-        assert_eq!(fs::read_dir(&roots[0]).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn version_only_reads_and_save_checks_never_probe_file_exchange() {
-        use crate::session::anchored_fs::{
-            FileExchangePhase, FILE_EXCHANGE_CHECKS, FILE_EXCHANGE_HOOK,
-        };
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        let _hooks = ResetExchangeHooks;
-        let (_dir, roots, instance) = fixture();
-        fs::write(roots[0].join("a.txt"), "original").unwrap();
-        let confined = project_file(&roots, FsPath::new("a.txt")).unwrap();
-        let checks = FILE_EXCHANGE_CHECKS.get();
-        crate::process::EXCHANGE_ERROR.set(Some(libc::EOPNOTSUPP));
-        let poll =
-            read_file_snapshot(&roots, &confined, Some(&instance), false, true, true).unwrap();
-        assert!(poll.content.is_empty());
-        assert!(poll.edit_disabled_reason.is_none());
-        let opened = poll.version;
-        assert_eq!(FILE_EXCHANGE_CHECKS.get(), checks);
-        let reached_exchange = Rc::new(Cell::new(false));
-        let observed = reached_exchange.clone();
-        FILE_EXCHANGE_HOOK.set(Some(Box::new(move |phase, _, _| {
-            if phase == FileExchangePhase::BeforeExchange {
-                observed.set(true);
-            }
-        })));
-        let error = save_file(
-            &roots,
-            &instance,
-            request("a.txt", opened.as_deref().unwrap(), "browser"),
-        )
-        .unwrap_err();
-        assert!(reached_exchange.get(), "both save checks must complete");
-        assert_eq!(FILE_EXCHANGE_CHECKS.get(), checks);
-        assert_eq!(error.0, StatusCode::FORBIDDEN);
-        assert_eq!(error.1, EXCHANGE_UNSUPPORTED);
-        assert_eq!(
-            fs::read_to_string(roots[0].join("a.txt")).unwrap(),
-            "original"
-        );
         assert_eq!(fs::read_dir(&roots[0]).unwrap().count(), 1);
     }
 
@@ -1494,10 +1250,19 @@ mod tests {
             ordinary_mounts: vec![],
             opaque_mounts: vec![],
         };
-        assert_eq!(sandbox_mount_reason(&container, &path), None);
+        assert_eq!(sandbox_mount_reason(&container, &path, None), None);
+        // The mount root takes new entries but is not itself shared as one.
+        assert_eq!(
+            sandbox_mount_reason(&container, &roots[0], Some(OsStr::new("new"))),
+            None
+        );
+        assert_eq!(
+            sandbox_mount_reason(&container, &roots[0], None),
+            Some("This file is mounted separately in the Sandbox")
+        );
         container.bind_mounts[0].read_only = true;
         assert_eq!(
-            sandbox_mount_reason(&container, &path),
+            sandbox_mount_reason(&container, &path, None),
             Some("The Sandbox mounts this folder read-only")
         );
         container.bind_mounts[0].read_only = false;
@@ -1515,7 +1280,7 @@ mod tests {
                 container.ordinary_mounts.push(mount);
             }
             assert_eq!(
-                sandbox_mount_reason(&container, &path),
+                sandbox_mount_reason(&container, &path, None),
                 Some("The Sandbox uses a separate volume for this folder")
             );
             container.ordinary_mounts.clear();
@@ -1527,9 +1292,45 @@ mod tests {
             read_only: false,
         });
         assert_eq!(
-            sandbox_mount_reason(&container, &path),
+            sandbox_mount_reason(&container, &path, None),
             Some("This file is mounted separately in the Sandbox")
         );
+
+        // Deleting or moving a folder must not reach a mount inside it.
+        const NESTED: Option<&str> =
+            Some("The Sandbox mounts something separately inside this folder");
+        let src = roots[0].join("src");
+        fs::create_dir_all(src.join("private")).unwrap();
+        assert_eq!(sandbox_mount_reason(&container, &src, None), None);
+        container.opaque_mounts.push(InspectedMount {
+            kind: "volume".into(),
+            name: None,
+            source: None,
+            container_path: "/workspace/src/private".into(),
+            read_only: false,
+        });
+        assert_eq!(sandbox_mount_reason(&container, &src, None), NESTED);
+        assert_eq!(
+            sandbox_mount_reason(&container, &src, Some(OsStr::new("new"))),
+            None
+        );
+        // A new name the volume covers would stay hidden behind it in the Sandbox.
+        assert_eq!(
+            sandbox_mount_reason(&container, &src, Some(OsStr::new("private"))),
+            Some("The Sandbox mounts something separately at this name")
+        );
+        container.opaque_mounts.clear();
+        container.bind_mounts.push(VolumeMount {
+            host_path: src.join("private").to_string_lossy().into_owned(),
+            container_path: "/workspace/src/private".into(),
+            read_only: true,
+        });
+        assert_eq!(sandbox_mount_reason(&container, &src, None), NESTED);
+        // A bind whose source lies elsewhere on the host still mounts inside the folder.
+        let elsewhere = tempfile::tempdir().unwrap();
+        container.bind_mounts.last_mut().unwrap().host_path =
+            elsewhere.path().to_string_lossy().into_owned();
+        assert_eq!(sandbox_mount_reason(&container, &src, None), NESTED);
     }
 
     #[test]

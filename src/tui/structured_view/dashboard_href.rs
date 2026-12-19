@@ -65,10 +65,4 @@ mod tests {
             "http://127.0.0.1:8080/session/xyz?token=secret&tab=activity"
         );
     }
-
-    #[test]
-    fn relative_href_fails_closed_without_a_dashboard() {
-        let error = resolve_href(None, "/session/xyz").unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-    }
 }

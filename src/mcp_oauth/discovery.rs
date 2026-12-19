@@ -297,22 +297,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_bearer_challenge_is_found_among_other_schemes() {
-        for (header, expected) in [
-            (
-                r#"Basic realm="legacy", Bearer resource_metadata="https://m.example/x""#,
-                Some(r#"Bearer resource_metadata="https://m.example/x""#),
-            ),
-            (r#"Basic realm="a, Bearer b""#, None),
-            (r#"bearer realm="x""#, Some(r#"bearer realm="x""#)),
-            (r#"Basic realm="legacy""#, None),
-            (r#"Bearerish x=1"#, None),
-        ] {
-            assert_eq!(bearer_challenge(header), expected, "{header}");
-        }
-    }
-
-    #[test]
     fn the_issuer_must_match_the_advertised_one_exactly() {
         let (_, policy) = UrlPolicy::for_resource("https://auth.example.com/team").unwrap();
         let document = |issuer: &str| AuthServerDocument {

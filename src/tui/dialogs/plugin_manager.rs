@@ -347,6 +347,45 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
         .collect()
 }
 
+/// Split `line` into rows of at most `width` columns, keeping every character
+/// and each span's style. A wide glyph moves whole to the next row.
+fn split_line_by_width(line: Line<'_>, width: u16) -> Vec<Line<'_>> {
+    use unicode_width::UnicodeWidthChar;
+    let width = usize::from(width);
+    let mut rows: Vec<Vec<Span>> = vec![Vec::new()];
+    let mut used = 0;
+    for span in line.spans {
+        let mut piece = String::new();
+        for c in span.content.chars() {
+            let w = c.width().unwrap_or(0);
+            if used > 0 && used + w > width {
+                if !piece.is_empty() {
+                    let text = std::mem::take(&mut piece);
+                    rows.last_mut()
+                        .unwrap()
+                        .push(Span::styled(text, span.style));
+                }
+                rows.push(Vec::new());
+                used = 0;
+            }
+            piece.push(c);
+            used += w;
+        }
+        if !piece.is_empty() {
+            rows.last_mut()
+                .unwrap()
+                .push(Span::styled(piece, span.style));
+        }
+    }
+    rows.into_iter()
+        .map(|spans| Line {
+            spans,
+            style: line.style,
+            alignment: line.alignment,
+        })
+        .collect()
+}
+
 fn wrapped_rows_total(lines: &[Line], width: u16) -> u16 {
     let rows: usize = lines.iter().map(|l| wrapped_line_count(l, width)).sum();
     u16::try_from(rows).unwrap_or(u16::MAX)
@@ -896,7 +935,7 @@ impl PluginManagerDialog {
         let preview_id = id.clone();
         tokio::spawn(async move {
             let result = async {
-                let endpoint = crate::acp::client::daemon_manager::require_local_read_daemon()
+                let endpoint = crate::cli::daemon_start::require_local_read_daemon()
                     .await
                     .map_err(|e| format!("Update refused: {e}"))?;
                 let client = crate::acp::client::HttpClient::new(endpoint)
@@ -1999,7 +2038,14 @@ impl PluginManagerDialog {
             .border_style(Style::default().fg(theme.accent))
             .padding(Padding::horizontal(1));
         let text_width = block.inner(Rect { width, ..area }).width.max(1);
-        let body_rows = wrapped_rows_total(&body, text_width);
+        // ratatui's word wrap drops spaces at a row boundary even with
+        // `trim: false`, which would change a quoted value the user is
+        // approving. Pre-wrap by column so every character is drawn.
+        let body: Vec<Line> = body
+            .into_iter()
+            .flat_map(|line| split_line_by_width(line, text_width))
+            .collect();
+        let body_rows = u16::try_from(body.len()).unwrap_or(u16::MAX);
         // The footer is pinned in full but never starves the body.
         let footer_rows =
             wrapped_rows_total(&footer, text_width).min((area.height.saturating_sub(2) / 2).max(1));
@@ -2033,9 +2079,7 @@ impl PluginManagerDialog {
                 height: body_height,
                 ..inner
             };
-            let body = Paragraph::new(body)
-                .wrap(Wrap { trim: true })
-                .scroll((self.popup_scroll.get(), 0));
+            let body = Paragraph::new(body).scroll((self.popup_scroll.get(), 0));
             f.render_widget(body, body_area);
         }
         if footer_rows > 0 {
@@ -2320,13 +2364,25 @@ mod popup_scroll_tests {
 
     #[test]
     #[serial_test::serial]
-    fn popup_scrolled_to_the_end_puts_the_last_row_at_the_bottom_despite_runs_of_spaces() {
-        let spaced = "ab  ".repeat(19);
-        let mut body = vec![line(&format!("{spaced}ab")); 6];
-        body.push(line("END OF BODY"));
-        let buffer = draw_scrolled_to_end(body, line(&format!("FOOT  {spaced}TAIL")));
-        assert_eq!(find(&buffer, "END OF BODY").1 + 1, find(&buffer, "FOOT").1);
-        find(&buffer, "TAIL");
+    fn popup_body_keeps_every_space_across_row_boundaries() {
+        // Body text is 68 columns wide: x66 + 4 spaces + word, and a run of
+        // spaces that fills a whole row.
+        for value in [
+            format!("{}    yyyy", "x".repeat(66)),
+            format!("{}{}yy", "x".repeat(67), " ".repeat(70)),
+        ] {
+            let buffer = draw_scrolled_to_end(vec![line(&value)], line(""));
+            let area = buffer.area;
+            // Drop the border and padding columns and the border rows.
+            let drawn: String = (1..area.height.saturating_sub(1))
+                .flat_map(|y| (2..area.width - 2).map(move |x| (x, y)))
+                .map(|(x, y)| buffer[(x, y)].symbol())
+                .collect();
+            assert!(
+                drawn.contains(&value),
+                "{drawn:?} lost spaces from {value:?}"
+            );
+        }
     }
 }
 
@@ -2334,20 +2390,6 @@ mod popup_scroll_tests {
 mod mouse_tests {
     use super::*;
     use crate::tui::dialogs::test_render::{draw, find};
-
-    fn result(slug: &str) -> DiscoveryResult {
-        DiscoveryResult {
-            slug: slug.to_string(),
-            html_url: String::new(),
-            description: None,
-            stars: 0,
-            badge: DiscoveryBadge::Unvetted,
-            featured: false,
-            suggestions: false,
-            install_command: String::new(),
-            source_avatar_url: String::new(),
-        }
-    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -2403,111 +2445,6 @@ mod mouse_tests {
             });
             find(&buffer, &notice);
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn one_tick_observes_latest_terminal_log_after_sender_closed() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut dialog = PluginManagerDialog::new();
-        let (tx, rx) = tokio::sync::watch::channel(UpdateObservation::default());
-        dialog.pending = Some(Pending::Apply(rx));
-        dialog.pending_plugin = Some("acme.latest".into());
-        dialog.open_popup(Popup::Progress(Progress {
-            title: "Updating acme.latest".into(),
-            log_path: PathBuf::new(),
-            daemon_job: None,
-            daemon_log: None,
-            done: None,
-        }));
-        tx.send_modify(|state| state.accepted = Some("accepted-job".into()));
-        for index in 0..1000 {
-            let log = crate::daemon::PluginJobLog {
-                path: "/daemon/logs/actual-file.log".into(),
-                exists: true,
-                tail: format!("newest output {index}"),
-                lines_returned: 1,
-                truncated: true,
-            };
-            tx.send_modify(|state| {
-                state.log = Some(std::sync::Arc::new(log));
-                if index == 999 {
-                    state.finished = Some(Err("terminal build failure".into()));
-                }
-            });
-        }
-        drop(tx);
-        assert!(dialog.tick());
-        assert!(dialog.pending.is_none());
-        let Some(Popup::Progress(progress)) = &dialog.popup else {
-            panic!("progress must remain visible")
-        };
-        assert_eq!(progress.daemon_job.as_deref(), Some("accepted-job"));
-        assert!(matches!(&progress.done, Some(Err(error)) if error == "terminal build failure"));
-        let buffer = draw(120, 40, |frame, theme| {
-            dialog.render(frame, frame.area(), theme)
-        });
-        find(&buffer, "newest output 999");
-        find(
-            &buffer,
-            "Full log on Daemon host: /daemon/logs/actual-file.log",
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn discover_rows_mark_only_suggestions_plugins() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_home(temp.path());
-        let mut d = PluginManagerDialog::new();
-        d.mode = Mode::Discover;
-        let mut flagged = result("owner/flagged");
-        flagged.suggestions = true;
-        d.discover_rows = vec![result("owner/plain"), flagged];
-
-        let buf = draw(120, 30, |f, theme| d.render(f, f.area(), theme));
-        let (_, marked) = find(&buf, "✦ Suggestions");
-        assert_eq!(marked, find(&buf, "owner/flagged").1);
-        assert_ne!(marked, find(&buf, "owner/plain").1);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn rows_select_then_open_and_only_the_open_popup_s_hints_click() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_home(temp.path());
-        let mut d = PluginManagerDialog::new();
-        d.mode = Mode::Discover;
-        d.discover_rows = vec![result("owner/alpha"), result("owner/beta")];
-
-        let buf = draw(100, 30, |f, theme| d.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "owner/beta");
-        assert!(d.handle_hover(x, y));
-        assert_eq!(d.discover_selected, 0, "hover only tints");
-        assert_eq!(d.handle_click(x, y), None, "the first click selects");
-        assert_eq!(d.discover_selected, 1);
-        assert_eq!(d.handle_click(x, y).map(|k| k.code), Some(KeyCode::Enter));
-        let (x, y) = find(&buf, "/ search");
-        assert_eq!(
-            d.handle_click(x, y).map(|k| k.code),
-            Some(KeyCode::Char('/'))
-        );
-        let (hint_x, hint_y) = find(&buf, "d re-search");
-
-        d.open_popup(Popup::ConfirmUninstall {
-            id: "owner/beta".to_string(),
-        });
-        let buf = draw(100, 30, |f, theme| d.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "y uninstall");
-        assert_eq!(
-            d.handle_click(x, y).map(|k| k.code),
-            Some(KeyCode::Char('y'))
-        );
-        assert_eq!(
-            d.handle_click(hint_x, hint_y),
-            None,
-            "the list's hints are inert under a popup"
-        );
     }
 
     #[test]

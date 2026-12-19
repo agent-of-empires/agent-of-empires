@@ -2,7 +2,7 @@
 
 import { safeGetItem, safeSetItem } from "./safeStorage";
 
-const KEY_PREFIX = "aoe:acp-scroll:v1:";
+export const SCROLL_KEY_PREFIX = "aoe:acp-scroll:v1:";
 
 export interface AcpScrollState {
   stuck: boolean;
@@ -21,12 +21,13 @@ export function restoredScrollTop(
 
 export function saveScrollState(sessionId: string, state: AcpScrollState): void {
   if (!sessionId) return;
-  safeSetItem(KEY_PREFIX + sessionId, JSON.stringify(state));
+  // `savedAt` keeps an older dashboard's sweep, open in another tab, from taking this Session for gone.
+  safeSetItem(SCROLL_KEY_PREFIX + sessionId, JSON.stringify({ ...state, savedAt: Date.now() }));
 }
 
 export function loadScrollState(sessionId: string): AcpScrollState | null {
   if (!sessionId) return null;
-  const raw = safeGetItem(KEY_PREFIX + sessionId);
+  const raw = safeGetItem(SCROLL_KEY_PREFIX + sessionId);
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<AcpScrollState>;

@@ -1,0 +1,58 @@
+name: Removed tests
+
+# Comments on a PR with the existing tests it deleted or turned off.
+# It informs and blocks nothing. The script comes from the default branch; the PR
+# is fetched as git objects, and none of its files is checked out or run.
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+# An edit counts only if it changes the base branch. Any other one gets a group
+# of its own, so that it can't cancel the run of a push.
+concurrency:
+  group: removed-tests-${{ github.event.action == 'edited' && !github.event.changes.base && github.run_id || github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  comment:
+    name: Removed tests
+    if: github.event.action != 'edited' || github.event.changes.base
+    runs-on: ubuntu-latest
+    # Three reads with three tries of 60 s each, plus the comment.
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_API: repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments
+    steps:
+      - name: List the removed tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          # A stalled connection holds git for 300 s.
+          retry() { timeout 60 "$@" || timeout 60 "$@" || timeout 60 "$@"; }
+          script() {
+            timeout 60 gh api -H "Accept: application/vnd.github.raw" \
+              "repos/$GITHUB_REPOSITORY/contents/.github/scripts/removed-tests.cjs" > removed-tests.cjs
+          }
+          script || script || script
+          merge_base=$(retry gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq .merge_base_commit.sha)
+          git init --quiet
+          retry git fetch --quiet --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$merge_base" "$HEAD_SHA"
+          node removed-tests.cjs "$merge_base" "$HEAD_SHA" "$PR_URL" > comment.md
+      - name: Update the comment
+        run: |
+          id=$(gh api --paginate "$PR_API?per_page=100" --jq '.[]
+            | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- removed-tests -->"))) | .id' | head -n 1)
+          comment="repos/$GITHUB_REPOSITORY/issues/comments/$id"
+          if [ -s comment.md ]; then
+            if [ -n "$id" ]; then gh api -X PATCH "$comment" -F body=@comment.md --silent
+            else gh api -X POST "$PR_API" -F body=@comment.md --silent; fi
+          elif [ -n "$id" ]; then gh api -X DELETE "$comment"; fi

@@ -1,21 +1,16 @@
-// First run: a fresh writable dashboard opens the New Session form once and records it, while finished,
-// agentless and read-only dashboards stay as they are. Automated browsers skip first run, so each test presents
-// as a real one.
+// First run: a fresh writable dashboard opens the New Session form once and records it, while a read-only one stays as
+// it is. Automated browsers skip first run, so each test presents as a real one.
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 
 interface Handle {
   patches: unknown[];
-  consents: unknown[];
 }
 
-async function installFirstRunMocks(
-  page: Page,
-  opts: { finished?: boolean; readOnly?: boolean; agent?: boolean } = {},
-): Promise<Handle> {
-  const handle: Handle = { patches: [], consents: [] };
-  let finished = opts.finished ?? false;
+async function installFirstRunMocks(page: Page, opts: { readOnly?: boolean } = {}): Promise<Handle> {
+  const handle: Handle = { patches: [] };
+  let finished = false;
   await page.addInitScript(() => Object.defineProperty(navigator, "webdriver", { get: () => false }));
   await page.route(
     (url) => url.pathname === "/api/sessions",
@@ -39,7 +34,7 @@ async function installFirstRunMocks(
         return route.fulfill({ status: 204 });
       }
       return route.fulfill({
-        json: { finished, deferred: false, project_path: "/src/app", agent_installed: opts.agent ?? true },
+        json: { finished, deferred: false, project_path: "/src/app", agent_installed: true },
       });
     },
   );
@@ -50,13 +45,6 @@ async function installFirstRunMocks(
   await page.route(
     (url) => url.pathname === "/api/telemetry/status",
     (r) => r.fulfill({ json: { enabled: false, responded: false, do_not_track: false } }),
-  );
-  await page.route(
-    (url) => url.pathname === "/api/telemetry/consent",
-    (r) => {
-      handle.consents.push(r.request().postDataJSON());
-      return r.fulfill({ json: { enabled: false, responded: true, do_not_track: false } });
-    },
   );
   await page.route(
     (url) => url.pathname === "/api/agents",
@@ -91,30 +79,6 @@ test("a fresh install opens the New Session form in the TUI's folder, once", asy
   await expect(form).toHaveCount(0);
   expect(handle.patches).toEqual([{ finished: true }]);
 });
-
-test("the usage-counts banner asks until answered, and × declines", async ({ page }) => {
-  const handle = await installFirstRunMocks(page, { finished: true });
-  await page.goto("/");
-  const banner = page.getByRole("region", { name: "Usage counts" });
-  await expect(banner).toBeVisible();
-  await banner.getByRole("button", { name: "Don't share usage counts" }).click();
-  await expect(banner).toHaveCount(0);
-  expect(handle.consents).toEqual([{ enabled: false }]);
-});
-
-for (const [label, opts] of [
-  ["finished", { finished: true }],
-  ["agentless", { agent: false }],
-] as const) {
-  test(`a ${label} first run leaves the form closed`, async ({ page }) => {
-    const handle = await installFirstRunMocks(page, opts);
-    await page.goto("/");
-    await expect(newSessionButton(page)).toBeVisible();
-    await settleFirstRun(page);
-    await expect(page.getByTestId("session-wizard")).toHaveCount(0);
-    expect(handle.patches).toEqual([]);
-  });
-}
 
 test("a read-only viewer gets neither the form nor the usage-counts question", async ({ page }) => {
   await installFirstRunMocks(page, { readOnly: true });

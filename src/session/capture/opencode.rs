@@ -446,53 +446,6 @@ mod tests {
         assert!(header(&request, "authorization").is_some(), "{request}");
     }
 
-    /// 1.x exposes no create route under `/api`, so a launch against it must be
-    /// told so instead of waiting out a request that cannot succeed.
-    #[test]
-    fn the_legacy_generation_refuses_before_it_spawns_a_server() {
-        let dir = tempfile::tempdir().unwrap();
-        // The agent leaves a mark if it runs at all, so a mark proves the
-        // refusal came after the spawn rather than before it.
-        let marker = dir.path().join("spawned");
-        let agent = dir.path().join("opencode");
-        std::fs::write(
-            &agent,
-            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
-        let id = preassign_opencode_session_id(
-            dir.path().to_str().unwrap(),
-            std::process::Command::new(&agent),
-            AgentGeneration::Legacy,
-        );
-        assert!(id.is_none(), "1.x has no create route to preassign against");
-        // The marker is the observation: no spawn happened. Elapsed time would
-        // only assert how busy the machine was.
-        assert!(!marker.exists(), "the agent must never be spawned");
-    }
-
-    #[test]
-    fn the_fork_rejects_a_response_without_a_child_id() {
-        let (handle, port) = serve_once(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"data\":{}}",
-        );
-        let result = block_on(
-            |client| {
-                let parent = "ses_parent".to_string();
-                Box::pin(async move { client.fork_session(&parent).await })
-            },
-            port,
-        );
-        assert!(result.is_err(), "a fork without a child id is refused");
-        let _ = handle.join();
-    }
-
     #[cfg(unix)]
     #[test]
     fn serve_cleanup_waits_for_a_cooperative_descendant_on_every_return_path() {

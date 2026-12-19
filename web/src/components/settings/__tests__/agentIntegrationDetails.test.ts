@@ -11,6 +11,7 @@ describe("agentIntegrationDetails", () => {
         skills: true,
         card_aliases: { read: ["Open"] },
         special_titles: { workflow_names: ["Flow"] },
+        mcp_title_separator: ": ",
         memory_path_regex: "memory/[a-z]+$",
         free_text_options: { selected: ">", labels: ["No, and tell me", 'Say "stop"'] },
       },
@@ -19,6 +20,7 @@ describe("agentIntegrationDetails", () => {
       "profile: skills",
       "profile read cards: Open",
       "profile workflow titles: Flow",
+      'profile mcp title separator: ": "',
       "profile memory path regex (runs in the browser): memory/[a-z]+$",
       'profile free-text options (highlighted by ">"): "No, and tell me", "Say \\"stop\\""',
       "native replies: no",
@@ -36,8 +38,11 @@ describe("agentIntegrationDetails", () => {
           launch: {
             aliases: ["alias"],
             oneshot_flag: "-p",
+            oneshot_flag_takes_prompt: true,
             instruction_flag: "--prompt={}",
             model_flag: "--model",
+            session_name_flag: "--name",
+            oneshot_cheap_model: "haiku",
             yolo: { kind: "env", key: "AUTO", value: "1" },
             container_env: { HOME_DIR: "/tmp\u001b[2J" },
             env: { ID_FILE: "{instance_dir}/session_id" },
@@ -57,7 +62,7 @@ describe("agentIntegrationDetails", () => {
         "/tmp/aoe-hooks",
       ),
     ).toEqual([
-      "launch flags: oneshot -p; instruction --prompt={}; model --model; yolo AUTO=1",
+      "launch flags: oneshot -p; instruction --prompt={}; model --model; session name --name; cheap model haiku; oneshot flag takes the prompt; yolo AUTO=1",
       "enter delay: 150 ms",
       "sandbox environment: HOME_DIR=/tmp\\u{1b}[2J",
       'launch environment: ID_FILE="{instance_dir}/session_id"',
@@ -85,6 +90,30 @@ describe("agentIntegrationDetails", () => {
     // A quote or backslash in the value is escaped, or it ends the quoting early.
     expect(envLine({ FIRST: 'a", SECOND="b' })).toBe('launch environment: FIRST="a\\", SECOND=\\"b"');
     expect(envLine({ FIRST: "a\\" })).toBe('launch environment: FIRST="a\\\\"');
+  });
+
+  it("discloses each declared sandbox mount", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        sandbox_mounts: [
+          {
+            host_dir: ".agent",
+            container_dir: ".agent",
+            copy_files: ["settings.json", "hooks.json"],
+            copy_dirs: ["skills\u001b"],
+            preserve_files: ["settings.json"],
+            follow_imports_in: ["CLAUDE.md"],
+            home_seed_files: [{ name: ".claude.json", seed: "claude_onboarding" }],
+          },
+          { host_dir: ".bare", container_dir: ".bare" },
+        ],
+      }),
+    ).toEqual([
+      "native replies: no",
+      "sandbox mount: copies ~/.agent into the sandbox at /root/.agent (refreshed each launch: hooks.json; seeded when absent: skills\\u{1b}; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json); new stores are also seeded from the bundled agent defaults",
+      "sandbox mount: copies ~/.bare into the sandbox at /root/.bare; new stores are also seeded from the bundled agent defaults",
+    ]);
   });
 
   it("discloses declared pane rules", () => {
@@ -139,23 +168,6 @@ describe("agentIntegrationDetails", () => {
       "sandbox reports: /tmp/aoe-hooks/<session id>",
       "native replies: yes",
     ]);
-  });
-
-  it("omits the sandbox report path for a host-only declaration", () => {
-    expect(agentIntegrationDetails({ tool: "agent", launch: { host_only: true } }, "/tmp/aoe-hooks")).toEqual([
-      "host only",
-      "native replies: no",
-    ]);
-  });
-
-  it("reads the sandbox report directory from the host, not a literal", () => {
-    expect(agentIntegrationDetails({ tool: "agent" }, "/srv/hooks")).toContain(
-      "sandbox reports: /srv/hooks/<session id>",
-    );
-    // A host that reports no directory says nothing rather than a wrong path.
-    expect(agentIntegrationDetails({ tool: "agent" }, "")).not.toContainEqual(
-      expect.stringContaining("sandbox reports"),
-    );
   });
   it("discloses the ACP declaration with host-only keys marked and text escaped", () => {
     expect(

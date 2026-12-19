@@ -281,6 +281,7 @@ impl HomeView {
             bundled_ready: false,
             detection: crate::acp::quickstart::Detection::default(),
             plugin_ui: crate::tui::plugin_ui_poller::PluginUiState::default(),
+            suggestion_provider_names: HashMap::new(),
             show_diagnostics: resolved.session.show_diagnostics_pane,
             show_shortcut_bar: resolved.session.show_shortcut_bar,
             preview_link_prefixes: resolved.session.preview_link_prefixes.clone(),
@@ -300,6 +301,7 @@ impl HomeView {
                 .is_some_and(|config| config.app_state.used_system_health),
             structured_pending_approvals: HashMap::new(),
             integration_pending_approvals: HashMap::new(),
+            structured_subagents: HashMap::new(),
             structured_approval_poller: crate::tui::approval_poller::StructuredApprovalPoller::new(
             ),
             session_feed: crate::tui::session_feed::SessionFeed::new(),

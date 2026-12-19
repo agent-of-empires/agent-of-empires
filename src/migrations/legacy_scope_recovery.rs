@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn run_under_exclusion(
     transaction: &crate::daemon::lifecycle::Transaction,
-    serve: &crate::cli::serve::ServeLock,
+    serve: &crate::daemon::serve_lock::ServeLock,
 ) -> Result<()> {
-    crate::cli::serve::with_inactive_serve_state(transaction, Some(serve), |_| recover_components())
+    crate::daemon::serve_lock::with_inactive_serve_state(transaction, Some(serve), |_| {
+        recover_components()
+    })
 }
 
 struct SessionPlan {
@@ -477,8 +479,8 @@ mod tests {
             let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
                 std::time::Duration::from_secs(1),
             )?;
-            let serve = crate::cli::serve::try_lock_serve()?.unwrap();
-            assert!(crate::cli::serve::with_inactive_serve_state(
+            let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
+            assert!(crate::daemon::serve_lock::with_inactive_serve_state(
                 &transaction,
                 Some(&serve),
                 |_| recover_components()

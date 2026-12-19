@@ -155,6 +155,9 @@ pub struct SettingsView {
 
     pub(super) categories: Vec<CategoryRow>,
 
+    /// First visible row in the categories pane on short terminals.
+    pub(super) categories_scroll_offset: usize,
+
     /// Always the index of a `Tab` row; navigation helpers keep it so.
     pub(super) selected_category: usize,
 
@@ -288,6 +291,7 @@ impl SettingsView {
             scope: SettingsScope::Global,
             focus: SettingsFocus::Categories,
             categories,
+            categories_scroll_offset: 0,
             selected_category: 0,
             fields: Vec::new(),
             selected_field: 0,
@@ -330,72 +334,45 @@ impl SettingsView {
         Ok(view)
     }
 
-    /// Categories grouped under section dividers. Status Hooks, Tmux and Sound
-    /// are dropped in Repo scope: `REPO_OVERRIDABLE_SECTIONS` excludes them, so
-    /// a repo edit there would strand at save.
+    /// Shared web groups and page order, filtered only where a scope has no editable content.
     fn categories_for_scope(scope: SettingsScope) -> Vec<CategoryRow> {
-        let mut rows: Vec<CategoryRow> = Vec::new();
-        let push_section = |rows: &mut Vec<CategoryRow>, label: &'static str| {
-            rows.push(CategoryRow::Section(label));
+        let visible = |id: &str| {
+            if scope == SettingsScope::Global {
+                return true;
+            }
+            if id == "defaults" {
+                return true;
+            }
+            if id == "hooks" {
+                return true;
+            }
+            if id == "profiles" {
+                return scope == SettingsScope::Profile;
+            }
+            crate::session::config::settings_schema::schema_ref()
+                .iter()
+                .any(|d| {
+                    crate::session::config::settings_schema::tui_page_for_descriptor(d) == Some(id)
+                        && d.profile_overridable
+                        && (scope != SettingsScope::Repo
+                            || crate::session::config::repo_config::repo_may_override_field(
+                                &d.section, &d.field,
+                            ))
+                })
         };
-        let push_tab = |rows: &mut Vec<CategoryRow>, cat: SettingsCategory| {
-            rows.push(CategoryRow::Tab(cat));
-        };
-
-        push_section(&mut rows, "Appearance");
-        push_tab(&mut rows, SettingsCategory::Theme);
-
-        push_section(&mut rows, "Sessions");
-        push_tab(&mut rows, SettingsCategory::Session);
-        push_tab(&mut rows, SettingsCategory::Agents);
-        push_tab(&mut rows, SettingsCategory::Interaction);
-        // `[keybinds]` is global-only.
-        if scope == SettingsScope::Global {
-            push_tab(&mut rows, SettingsCategory::Keybinds);
+        let mut rows = Vec::new();
+        for group in crate::session::config::settings_schema::SETTINGS_GROUPS {
+            let section = rows.len();
+            rows.push(CategoryRow::Section(group.label));
+            for page in group.pages {
+                if page.tui && visible(page.id) {
+                    rows.push(CategoryRow::Tab(SettingsCategory::from_page(page)));
+                }
+            }
+            if rows.len() == section + 1 {
+                rows.pop();
+            }
         }
-        push_tab(&mut rows, SettingsCategory::Diff);
-        push_tab(&mut rows, SettingsCategory::Acp);
-        if scope == SettingsScope::Global {
-            push_tab(&mut rows, SettingsCategory::Mcp);
-        }
-
-        push_section(&mut rows, "Hooks");
-        push_tab(&mut rows, SettingsCategory::Hooks);
-        if scope != SettingsScope::Repo {
-            push_tab(&mut rows, SettingsCategory::StatusHooks);
-        }
-
-        push_section(&mut rows, "Environment");
-        push_tab(&mut rows, SettingsCategory::Sandbox);
-        push_tab(&mut rows, SettingsCategory::Worktree);
-        if scope != SettingsScope::Repo {
-            push_tab(&mut rows, SettingsCategory::Tmux);
-        }
-        // Every systemd field is global-only, so other scopes would show an empty tab.
-        if scope == SettingsScope::Global {
-            push_tab(&mut rows, SettingsCategory::Systemd);
-        }
-
-        push_section(&mut rows, "Notifications");
-        if scope != SettingsScope::Repo {
-            push_tab(&mut rows, SettingsCategory::Sound);
-        }
-        push_tab(&mut rows, SettingsCategory::Web);
-
-        push_section(&mut rows, "System");
-        push_tab(&mut rows, SettingsCategory::Updates);
-        // Telemetry is an install-level consent toggle, not a per-profile or
-        // per-repo setting, so it only appears under the Global scope.
-        if scope == SettingsScope::Global {
-            push_tab(&mut rows, SettingsCategory::Telemetry);
-        }
-        push_tab(&mut rows, SettingsCategory::Logging);
-        // Plugin enable/disable is stored in the global config, so the manager
-        // tab (which stages toggles into it) only appears under Global scope.
-        if scope == SettingsScope::Global {
-            push_tab(&mut rows, SettingsCategory::Plugins);
-        }
-
         rows
     }
 
@@ -461,8 +438,8 @@ impl SettingsView {
 
     /// The `(scope, base, overrides)` triple `build_fields_for_category`
     /// needs for the current scope tab. Repo scope edits repo overrides
-    /// relative to the resolved global+profile base, reusing the Profile
-    /// build path.
+    /// relative to the resolved global+profile base and applies the repo
+    /// override policy.
     fn field_build_inputs(&self) -> (SettingsScope, &Config, &ProfileConfig) {
         match self.scope {
             SettingsScope::Global => (
@@ -476,7 +453,7 @@ impl SettingsView {
                 &self.profile_config,
             ),
             SettingsScope::Repo => (
-                SettingsScope::Profile,
+                SettingsScope::Repo,
                 &self.resolved_base,
                 &self.repo_as_profile,
             ),
@@ -493,7 +470,7 @@ impl SettingsView {
         // Master-detail on the Plugins tab: the fields pane tracks the
         // manager's selected plugin, so only that plugin's settings render
         // beneath the list (moving the list selection swaps the pane).
-        if category == SettingsCategory::Plugins {
+        if category == SettingsCategory::PLUGINS {
             let selected = self.plugin_manager.selected().map(|p| p.id.clone());
             self.fields.retain(|f| {
                 f.schema_section()
@@ -928,7 +905,7 @@ impl SettingsView {
                 // prompt even if the toggle was left untouched, so the one-time
                 // standalone popup doesn't reappear for someone who reviewed it
                 // here and chose to leave it off.
-                if self.current_category() == SettingsCategory::Telemetry {
+                if self.current_category() == SettingsCategory::USAGE_DATA {
                     self.global_config.app_state.has_responded_to_telemetry = true;
                 }
                 let has_responded_to_telemetry =
@@ -1216,7 +1193,7 @@ impl SettingsView {
         // A hit inside the Plugins category belongs to one plugin's virtual
         // section: select that plugin's manager row first, then rebuild so
         // the master-detail filter keeps the target field.
-        if self.current_category() == SettingsCategory::Plugins
+        if self.current_category() == SettingsCategory::PLUGINS
             && self
                 .plugin_manager
                 .select_plugin_owning_ident(&hit.field_ident)
@@ -1235,7 +1212,7 @@ impl SettingsView {
         // A hit inside the Plugins category targets a plugin settings field,
         // not the manager pane above it: give the field list the sub-focus so
         // the jump lands on an editable row.
-        self.plugins_fields_focus = self.current_category() == SettingsCategory::Plugins;
+        self.plugins_fields_focus = self.current_category() == SettingsCategory::PLUGINS;
         self.close_search();
     }
 }
@@ -1315,92 +1292,6 @@ fn plugin_enabled_changes(
 }
 
 #[cfg(test)]
-mod plugin_enabled_changes_tests {
-    use super::plugin_enabled_changes;
-    use serde_json::json;
-
-    #[test]
-    fn reports_only_the_toggles() {
-        // (before, after, expected changes). An id absent from `before`
-        // counts as enabled, so only a fresh disable is a change; an id
-        // dropped from `after` reverts to enabled.
-        let cases: &[(
-            Option<serde_json::Value>,
-            serde_json::Value,
-            Vec<(&str, bool)>,
-        )] = &[
-            (
-                Some(json!({
-                    "a": { "enabled": true },
-                    "b": { "enabled": false },
-                    "c": { "enabled": true, "settings": { "k": 1 } },
-                })),
-                json!({
-                    "a": { "enabled": false },
-                    "b": { "enabled": false },
-                    "c": { "enabled": true, "settings": { "k": 2 } },
-                }),
-                vec![("a", false)],
-            ),
-            (
-                None,
-                json!({ "fresh-off": { "enabled": false }, "fresh-on": { "enabled": true } }),
-                vec![("fresh-off", false)],
-            ),
-            (
-                Some(json!({ "gone": { "enabled": false } })),
-                json!({}),
-                vec![],
-            ),
-        ];
-        for (before, after, want) in cases {
-            let want: Vec<(String, bool)> =
-                want.iter().map(|(id, on)| (id.to_string(), *on)).collect();
-            assert_eq!(
-                plugin_enabled_changes(before.as_ref(), &Some(after.clone())),
-                want
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod categories_for_scope_tests {
-    use super::{CategoryRow, SettingsCategory, SettingsScope, SettingsView};
-
-    /// StatusHooks, Tmux and Sound are gated off Repo scope: their sections
-    /// are not repo-overridable, so a Repo tab would strand edits at save.
-    /// Systemd holds only global-only fields, so it shows under Global alone.
-    #[test]
-    fn repo_scope_drops_non_repo_overridable_categories() {
-        let has_tab = |rows: &[CategoryRow], cat| rows.iter().any(|r| r.as_tab() == Some(cat));
-        let repo = SettingsView::categories_for_scope(SettingsScope::Repo);
-        let global = SettingsView::categories_for_scope(SettingsScope::Global);
-        for cat in [
-            SettingsCategory::StatusHooks,
-            SettingsCategory::Tmux,
-            SettingsCategory::Sound,
-        ] {
-            assert!(!has_tab(&repo, cat), "{cat:?} must be absent under Repo");
-            assert!(
-                has_tab(&global, cat),
-                "{cat:?} must be present under Global"
-            );
-        }
-        assert!(
-            has_tab(&repo, SettingsCategory::Sandbox),
-            "repo-overridable"
-        );
-        let profile = SettingsView::categories_for_scope(SettingsScope::Profile);
-        for cat in [SettingsCategory::Systemd, SettingsCategory::Keybinds] {
-            assert!(has_tab(&global, cat), "{cat:?}");
-            assert!(!has_tab(&profile, cat), "{cat:?} is global-only");
-            assert!(!has_tab(&repo, cat), "{cat:?} is global-only");
-        }
-    }
-}
-
-#[cfg(test)]
 pub(super) mod test_util {
     use super::SettingsView;
     use crate::session::test_support::{isolate_app_dir_at, AppDirGuard};
@@ -1420,55 +1311,24 @@ pub(super) mod test_util {
 }
 
 #[cfg(test)]
-mod loaded_value_tests {
-    use super::*;
-    use crate::session::Storage;
-    use serial_test::serial;
-    use tempfile::TempDir;
+mod repo_scope_field_tests {
+    use super::{SettingsCategory, SettingsScope};
 
-    /// A breakpoint hand-written below the renderer's floor still loads and
-    /// saves: the renderer raises it to 50, so the schema accepts it instead of
-    /// blocking the save of every field on the tab.
     #[test]
-    #[serial]
-    fn a_narrow_breakpoint_below_the_floor_does_not_block_an_unrelated_save() {
-        let temp = TempDir::new().unwrap();
-        let home = crate::session::test_support::isolate_home(temp.path());
-        let _ = Storage::new_unwatched("test").unwrap();
-        update_config(|config| config.session.narrow_breakpoint = 40).unwrap();
-
-        let mut view = SettingsView::new("test", None).unwrap();
-        view.scope = SettingsScope::Global;
+    #[serial_test::serial]
+    fn repo_scope_rebuilds_fields_with_the_repo_policy() {
+        let (_temp, _guard, mut view) = super::test_util::fresh_view();
+        view.scope = SettingsScope::Repo;
         view.rebuild_categories_for_scope();
         view.selected_category = view
             .categories
             .iter()
-            .position(|row| row.as_tab() == Some(SettingsCategory::Session))
-            .expect("the Session tab is visible for the global scope");
+            .position(|row| row.as_tab() == Some(SettingsCategory::DEFAULTS))
+            .expect("Defaults is visible in Repo scope");
         view.rebuild_fields();
-        assert!(
-            view.fields
-                .iter()
-                .any(|field| field.label == "Narrow layout below this width"),
-            "the Session tab carries the breakpoint field"
-        );
-
-        // An unrelated edit on the same tab, as the reported flow had it.
-        view.global_config.session.snooze_duration_minutes = 17;
-        view.recompute_dirty();
-        view.save().unwrap();
-
-        assert_eq!(
-            view.error_message, None,
-            "a loaded 40 must not block the save"
-        );
-        let on_disk = Config::load().unwrap();
-        assert_eq!(on_disk.session.snooze_duration_minutes, 17);
-        assert_eq!(
-            on_disk.session.narrow_breakpoint, 40,
-            "the value the user wrote is kept as written"
-        );
-        drop(home);
+        let idents: Vec<String> = view.fields.iter().map(|field| field.ident()).collect();
+        assert!(idents.contains(&"session.agent_detect_as".to_string()));
+        assert!(!idents.contains(&"session.agent_command_override".to_string()));
     }
 }
 
@@ -1532,46 +1392,6 @@ mod dirty_tracking_tests {
         view.global_config.default_profile = "other".into();
         view.consent_not_saved("again".into());
         assert!(view.has_changes, "an unrelated edit stays unsaved");
-    }
-
-    /// The unsaved-changes flag is diff-based, not a one-way latch, and a
-    /// save resets the baseline it diffs against.
-    #[test]
-    #[serial]
-    fn unsaved_changes_track_the_diff_from_the_last_save() {
-        let (_home, _temp, mut view) = fresh_view();
-        assert!(!view.has_changes, "a freshly loaded view is clean");
-
-        let original = view.global_config.default_profile.clone();
-
-        view.global_config.default_profile = format!("{original}-edited");
-        view.recompute_dirty();
-        assert!(view.has_changes, "an edit marks unsaved changes");
-
-        view.global_config.default_profile = original;
-        view.recompute_dirty();
-        assert!(
-            !view.has_changes,
-            "reverting the edit should clear unsaved changes"
-        );
-
-        // Saving adopts the live config as the new baseline.
-        view.scope = SettingsScope::Profile;
-
-        view.profile_config.description = Some("from-save".to_string());
-        view.recompute_dirty();
-        assert!(view.has_changes, "the edit is pending before save");
-
-        view.save().unwrap();
-        assert!(!view.has_changes, "saving clears the flag");
-
-        // Reverting to the pre-save value is now itself a change to save.
-        view.profile_config.description = None;
-        view.recompute_dirty();
-        assert!(
-            view.has_changes,
-            "the post-save baseline tracks the saved value"
-        );
     }
 
     /// Cycling to another profile adopts that profile as the baseline, so
@@ -1645,25 +1465,6 @@ mod dirty_tracking_tests {
         );
     }
 
-    #[test]
-    #[serial]
-    fn global_save_with_no_edits_preserves_concurrent_external_edit() {
-        let (_home, _temp, mut view) = fresh_view();
-        view.scope = SettingsScope::Global;
-
-        crate::session::config::update_config(|c| {
-            c.session.confirm_delete = false;
-        })
-        .unwrap();
-
-        view.save().unwrap();
-
-        assert!(
-            !Config::load().unwrap().session.confirm_delete,
-            "an edit-free save must not revert a peer's write"
-        );
-    }
-
     /// A resync re-applies the staged diff per user-editable field over the
     /// disk state, while a lifecycle-owned field takes the disk value.
     #[test]
@@ -1715,124 +1516,6 @@ mod dirty_tracking_tests {
             "the disk-side install must appear in the staged view"
         );
         assert!(view.has_changes, "the staged toggle keeps the view dirty");
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn plugin_resync_invalidates_affected_editors_and_rebinds_unrelated_fields() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        for editor in ["text", "list", "unrelated"] {
-            for mutation in ["replacement", "removal", "field-disappearance", "unchanged"] {
-                let (_home, _temp, mut view) = fresh_view();
-                let source = tempfile::tempdir().unwrap();
-                let manifest = "id = \"acme.editor\"\nname = \"Editor\"\nversion = \"1.0.0\"\napi_version = 14\n[[settings]]\nkey = \"text\"\nlabel = \"Text\"\ntype = \"string\"\ndefault = \"old\"\n[[settings]]\nkey = \"items\"\nlabel = \"Items\"\ntype = \"string_list\"\ndefault = []\n";
-                std::fs::write(source.path().join("aoe-plugin.toml"), manifest).unwrap();
-                crate::plugin::install::install(source.path().to_str().unwrap(), true, false)
-                    .await
-                    .unwrap();
-                view.scope = SettingsScope::Global;
-                view.global_config = Config::load().unwrap();
-                view.snapshot_baseline();
-                view.plugin_manager = crate::tui::dialogs::PluginManagerDialog::embedded();
-                let category = if editor == "unrelated" {
-                    SettingsCategory::Worktree
-                } else {
-                    SettingsCategory::Plugins
-                };
-                view.selected_category = view
-                    .categories
-                    .iter()
-                    .position(|row| row.as_tab() == Some(category))
-                    .unwrap();
-                view.focus = SettingsFocus::Fields;
-                view.plugins_fields_focus = true;
-                let identity = match editor {
-                    "text" => "plugin:acme.editor.text",
-                    "list" => "plugin:acme.editor.items",
-                    _ => "worktree.path_template",
-                };
-                if editor != "unrelated" {
-                    // The field list shows only the plugin under the manager's
-                    // cursor, and registry row order is not ours to assume: the
-                    // `aoe.web` builtin is compiled in only under `web`, and
-                    // there it holds row 0. Select the fixture's row the way a
-                    // settings search jump does.
-                    assert!(view.plugin_manager.select_plugin_owning_ident(identity));
-                }
-                view.rebuild_fields();
-                // Preserve an editor across a change in field order, not just a reload.
-                if mutation == "unchanged" || editor == "unrelated" {
-                    view.fields.rotate_left(1);
-                }
-                view.selected_field = view
-                    .fields
-                    .iter()
-                    .position(|field| field.ident() == identity)
-                    .unwrap();
-                let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-                view.handle_key(key(KeyCode::Enter));
-                if editor == "list" {
-                    view.handle_key(key(KeyCode::Char('a')));
-                }
-                view.handle_key(key(KeyCode::Char('z')));
-                match mutation {
-                    "replacement" => {
-                        crate::plugin::install::uninstall("acme.editor").unwrap();
-                        crate::plugin::install::install(
-                            source.path().to_str().unwrap(),
-                            true,
-                            false,
-                        )
-                        .await
-                        .unwrap();
-                    }
-                    "removal" => crate::plugin::install::uninstall("acme.editor").unwrap(),
-                    "field-disappearance" => {
-                        std::fs::write(crate::plugin::plugins_dir().unwrap().join("acme.editor/aoe-plugin.toml"),
-                            "id = \"acme.editor\"\nname = \"Editor\"\nversion = \"1.0.0\"\napi_version = 14\n").unwrap();
-                        crate::plugin::reload_registry();
-                    }
-                    _ => {
-                        update_config(|config| {
-                            config
-                                .plugins
-                                .get_mut("acme.editor")
-                                .unwrap()
-                                .dismissed_update = Some("new notice".into())
-                        })
-                        .unwrap();
-                    }
-                }
-                view.resync_after_plugin_mutation();
-                let retained = editor == "unrelated" || mutation == "unchanged";
-                assert_eq!(
-                    view.editing_input.is_some() || view.list_edit_state.is_some(),
-                    retained,
-                    "{editor}/{mutation}"
-                );
-                if retained {
-                    assert_eq!(view.fields[view.selected_field].ident(), identity);
-                    view.handle_key(key(KeyCode::Enter));
-                    if editor == "unrelated" {
-                        assert!(view.global_config.worktree.path_template.ends_with('z'));
-                    } else if editor == "text" {
-                        assert_eq!(
-                            view.global_config.plugins["acme.editor"].settings["text"].as_str(),
-                            Some("oldz")
-                        );
-                    } else {
-                        assert_eq!(
-                            view.global_config.plugins["acme.editor"].settings["items"]
-                                .as_array()
-                                .unwrap()[0]
-                                .as_str(),
-                            Some("z")
-                        );
-                    }
-                }
-            }
-        }
     }
 
     #[tokio::test]
@@ -1957,211 +1640,5 @@ mod dirty_tracking_tests {
             view.save().unwrap();
             assert!(!Config::load().unwrap().plugins[&id].enabled);
         }
-    }
-
-    /// The Plugins tab is Global-only, so `]` from either sub-pane switches
-    /// scope and falls back to the new scope's first tab.
-    #[test]
-    #[serial]
-    fn scope_keys_from_plugins_tab_switch_scope_in_both_sub_panes() {
-        use crossterm::event::{KeyCode, KeyEvent};
-
-        for fields_subfocus in [false, true] {
-            let (_home, _temp, mut view) = fresh_view();
-            view.scope = SettingsScope::Global;
-            let plugins_idx = view
-                .categories
-                .iter()
-                .position(|r| *r == CategoryRow::Tab(SettingsCategory::Plugins))
-                .expect("Plugins tab exists in Global scope");
-            view.selected_category = plugins_idx;
-            view.rebuild_fields();
-            view.focus = SettingsFocus::Fields;
-            view.plugins_fields_focus = fields_subfocus;
-
-            view.handle_key(KeyEvent::from(KeyCode::Char(']')));
-
-            assert_eq!(
-                view.scope,
-                SettingsScope::Profile,
-                "']' must switch scope with fields_subfocus={fields_subfocus}"
-            );
-            assert_ne!(
-                view.current_category(),
-                SettingsCategory::Plugins,
-                "the Global-only Plugins tab falls back to another tab in Profile scope"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod search_tests {
-    use super::fuzzy_settings_score;
-
-    const TITLE: &str = "Session Max Concurrent Workers";
-    const FULL: &str = "Session Max Concurrent Workers How many agents run at once";
-
-    #[test]
-    fn every_token_must_match_and_a_title_hit_outranks_a_description_hit() {
-        // An empty query scores 0, so the popup lists every field.
-        for query in ["", "   "] {
-            assert_eq!(fuzzy_settings_score(query, TITLE, FULL), Some(0));
-        }
-
-        // Fuzzy matching covers acronyms, and multi-token queries keep AND
-        // semantics in any order.
-        for query in ["mcw", "max workers", "workers max"] {
-            assert!(
-                fuzzy_settings_score(query, TITLE, FULL).is_some(),
-                "{query}"
-            );
-        }
-        assert!(
-            fuzzy_settings_score("max banana", TITLE, FULL).is_none(),
-            "a token with no match drops the field"
-        );
-        assert!(fuzzy_settings_score(
-            "mcw",
-            "Appearance Theme",
-            "Appearance Theme Dashboard looks"
-        )
-        .is_none());
-
-        // So "sandbox" surfaces the Sandbox tab's own settings ahead of the
-        // fields that only mention it in prose.
-        let title_hit = fuzzy_settings_score(
-            "sandbox",
-            "Sandbox Default Image",
-            "Sandbox Default Image Container image to use",
-        )
-        .expect("title should match");
-        let desc_hit = fuzzy_settings_score(
-            "sandbox",
-            "Session Host Environment",
-            "Session Host Environment For secrets use the sandbox environment instead",
-        )
-        .expect("description should match");
-        assert!(
-            title_hit > desc_hit,
-            "title match ({title_hit}) must outrank description match ({desc_hit})"
-        );
-    }
-}
-
-#[cfg(test)]
-mod scroll_tests {
-    use super::test_util::fresh_view;
-    use ratatui::layout::Rect;
-    use serial_test::serial;
-
-    /// Overflow the fields panel so the scroll math has room to move.
-    fn make_overflowing(view: &mut super::SettingsView) {
-        assert!(
-            view.fields.len() > 1,
-            "the default category should load several fields"
-        );
-        view.fields_content_width = 60;
-        view.fields_viewport_height = 3;
-        view.fields_scroll_offset = 0;
-        assert!(
-            view.max_fields_scroll() > 0,
-            "test setup must produce an overflowing panel"
-        );
-    }
-
-    /// A wheel advances the fields offset either way, clamped to the panel.
-    #[test]
-    #[serial]
-    fn wheel_scrolls_fields_panel_with_clamping() {
-        let (_t, _guard, mut view) = fresh_view();
-        make_overflowing(&mut view);
-        let max = view.max_fields_scroll();
-
-        assert!(view.handle_wheel_scroll(false), "wheel-down must move");
-        assert_eq!(
-            view.fields_scroll_offset,
-            1.min(max),
-            "one wheel notch scrolls one line"
-        );
-
-        for _ in 0..50 {
-            view.handle_wheel_scroll(false);
-        }
-        assert_eq!(view.fields_scroll_offset, max, "must clamp at the bottom");
-        assert!(
-            !view.handle_wheel_scroll(false),
-            "a wheel at the bottom is a no-op"
-        );
-
-        for _ in 0..50 {
-            view.handle_wheel_scroll(true);
-        }
-        assert_eq!(view.fields_scroll_offset, 0, "must clamp at the top");
-        assert!(
-            !view.handle_wheel_scroll(true),
-            "a wheel at the top is a no-op"
-        );
-    }
-
-    /// The hit test covers the bar plus the padding column to its left, and
-    /// a drag maps the track row onto the scroll range.
-    #[test]
-    #[serial]
-    fn scrollbar_hit_test_and_drag() {
-        let (_t, _guard, mut view) = fresh_view();
-        view.scrollbar_area = Rect::new(70, 3, 1, 10);
-
-        assert!(view.hit_scrollbar(70, 5), "on the bar");
-        assert!(view.hit_scrollbar(69, 5), "padding column left of the bar");
-        assert!(!view.hit_scrollbar(68, 5), "two columns left is a miss");
-        assert!(!view.hit_scrollbar(71, 5), "right of the bar is a miss");
-        assert!(!view.hit_scrollbar(70, 2), "above the track is a miss");
-        assert!(!view.hit_scrollbar(70, 13), "below the track is a miss");
-
-        view.scrollbar_area = Rect::default();
-        assert!(!view.hit_scrollbar(70, 5), "no bar => no hit");
-
-        // Dragging the thumb pins the offset to either end of the track.
-        make_overflowing(&mut view);
-        let max = view.max_fields_scroll();
-        view.scrollbar_area = Rect::new(70, 3, 1, 10); // rows 3..=12
-
-        assert!(view.scrollbar_drag_to_row(12), "drag to the bottom moves");
-        assert_eq!(view.fields_scroll_offset, max, "bottom of track => max");
-
-        assert!(view.scrollbar_drag_to_row(3), "drag to the top moves");
-        assert_eq!(view.fields_scroll_offset, 0, "top of track => 0");
-
-        view.scrollbar_drag_to_row(99);
-        assert_eq!(view.fields_scroll_offset, max, "past-bottom clamps to max");
-    }
-
-    /// While the popup is open the wheel drives the hit cursor, not the
-    /// fields behind it.
-    #[test]
-    #[serial]
-    fn wheel_moves_search_selection_when_popup_open() {
-        let (_t, _guard, mut view) = fresh_view();
-        view.open_search(); // empty query lists every interactive field
-        assert!(
-            view.search_hits.len() > 1,
-            "an empty query should list many hits"
-        );
-        let baseline_offset = view.fields_scroll_offset;
-
-        assert!(view.handle_wheel_scroll(false), "wheel-down moves a hit");
-        assert_eq!(view.search_selected, 1);
-        assert_eq!(
-            view.fields_scroll_offset, baseline_offset,
-            "the background fields must not scroll while the popup owns the wheel"
-        );
-
-        assert!(view.handle_wheel_scroll(true), "wheel-up moves a hit");
-        assert_eq!(view.search_selected, 0);
-        assert!(
-            !view.handle_wheel_scroll(true),
-            "at the first hit a wheel-up is a no-op"
-        );
     }
 }

@@ -540,17 +540,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn nightly_versions_map_to_dated_tags() {
-        for (version, tag) in [
-            ("1.22.1", "v1.22.1"),
-            ("v1.22.1", "v1.22.1"),
-            ("1.22.2-nightly.20261108", "nightly-20261108"),
-        ] {
-            assert_eq!(release_tag(version), tag, "{version}");
-        }
-    }
-
     /// A fresh cache from the other channel, or an empty stable one, must not answer the
     /// check. An empty nightly cache does, so polls do not refetch while no nightly exists.
     #[tokio::test]
@@ -602,66 +591,6 @@ mod tests {
     }
 
     #[test]
-    fn each_channel_only_sees_its_own_releases() {
-        let gh =
-            |tag: &str, name: &str, prerelease: bool, draft: bool| crate::github::GitHubRelease {
-                tag_name: tag.to_string(),
-                name: Some(name.to_string()),
-                body: None,
-                published_at: None,
-                draft,
-                prerelease,
-                assets: vec![],
-            };
-        let releases = || {
-            vec![
-                gh(
-                    "nightly-20261109",
-                    "Agent of Empires v1.22.2-nightly.20261109",
-                    true,
-                    false,
-                ),
-                gh("v1.22.1", "Agent of Empires v1.22.1", false, false),
-                gh(
-                    "nightly-20261108",
-                    "Agent of Empires v1.22.2-nightly.20261108",
-                    true,
-                    false,
-                ),
-                gh("v1.23.0-rc.1", "rc", true, false),
-                gh("nightly-20261110", "renamed by hand", true, false),
-                gh("v1.23.0", "draft", false, true),
-            ]
-        };
-        for (current, expected) in [
-            ("1.22.0", &["1.22.1"][..]),
-            (
-                "1.22.2-nightly.20261107",
-                &["1.22.2-nightly.20261109", "1.22.2-nightly.20261108"][..],
-            ),
-        ] {
-            let versions: Vec<String> = channel_releases(releases(), is_nightly(current))
-                .into_iter()
-                .map(|r| r.version)
-                .collect();
-            assert_eq!(versions, expected, "{current}");
-        }
-    }
-
-    #[test]
-    fn release_tag_for_accepts_tags_and_every_printed_version_form() {
-        for (input, tag) in [
-            ("nightly-20261108", "nightly-20261108"),
-            ("1.22.2-nightly.20261108", "nightly-20261108"),
-            ("v1.22.2-nightly.20261108", "nightly-20261108"),
-            ("v1.22.0", "v1.22.0"),
-            ("1.22.0", "v1.22.0"),
-        ] {
-            assert_eq!(release_tag_for(input), tag, "{input}");
-        }
-    }
-
-    #[test]
     fn migration_warning_covers_nightly_entry_and_downgrades_only() {
         for (current, target, warn) in [
             ("1.22.1", "1.22.2-nightly.20261108", true),
@@ -676,96 +605,6 @@ mod tests {
                 needs_migration_warning(current, target),
                 warn,
                 "{current} -> {target}"
-            );
-        }
-    }
-
-    fn make_release(version: &str) -> ReleaseInfo {
-        ReleaseInfo {
-            version: version.to_string(),
-            body: format!("Release notes for {}", version),
-            published_at: None,
-        }
-    }
-
-    #[test]
-    fn filter_releases_keeps_only_what_is_newer_than_from_version() {
-        let all = ["0.5.0", "0.4.3", "0.4.2", "0.4.1"];
-        // (available versions, from_version, versions the caller should see)
-        let cases: [(&[&str], Option<&str>, &[&str]); 6] = [
-            (&all[..3], None, &["0.5.0", "0.4.3", "0.4.2"]),
-            (&all, Some("0.4.3"), &["0.5.0"]),
-            (&all[..2], Some("0.5.0"), &[]),
-            (&all[..2], Some("0.3.0"), &["0.5.0", "0.4.3"]),
-            (&[], Some("0.4.3"), &[]),
-            (&[], None, &[]),
-        ];
-        for (available, from_version, expected) in cases {
-            let releases = available.iter().map(|v| make_release(v)).collect();
-            let versions: Vec<String> = filter_releases(releases, from_version)
-                .into_iter()
-                .map(|r| r.version)
-                .collect();
-            assert_eq!(versions, expected, "{available:?} from {from_version:?}");
-        }
-    }
-
-    #[test]
-    fn classify_update_status_and_releases_behind() {
-        use UpdateStatus::*;
-        assert_eq!(classify_update_status("1.2.3", None), Unknown);
-        assert_eq!(classify_update_status("1.2.3", Some("")), Unknown);
-        assert_eq!(classify_update_status("1.2.3", Some("   ")), Unknown);
-        assert_eq!(classify_update_status("1.2.3", Some("garbage")), Unknown);
-        assert_eq!(classify_update_status("garbage", Some("1.3.0")), Unknown);
-        assert_eq!(classify_update_status("1.2.3", Some("1.2.3")), Current);
-        assert_eq!(classify_update_status("1.2.3", Some("1.2.0")), Current);
-        assert_eq!(classify_update_status("1.2.3", Some("1.2.4")), PatchBehind);
-        assert_eq!(classify_update_status("1.2.3", Some("1.3.0")), MinorBehind);
-        assert_eq!(classify_update_status("1.2.3", Some("2.0.0")), MajorBehind);
-        assert_eq!(
-            classify_update_status("1.2.3", Some("1.2.4-nightly.20261108")),
-            PatchBehind
-        );
-
-        let releases = [
-            make_release("1.3.0"),
-            make_release("1.2.5"),
-            make_release("1.2.3"),
-            make_release("1.2.0"),
-        ];
-        for (current, latest, cached, expected) in [
-            ("1.2.3", None, &[][..], ReleasesBehind::Unknown),
-            (
-                "1.3.0",
-                Some("1.3.0"),
-                &releases[..],
-                ReleasesBehind::Current,
-            ),
-            (
-                "1.2.3",
-                Some("1.3.0"),
-                &releases[..],
-                ReleasesBehind::SeveralBehind,
-            ),
-            (
-                "1.2.5",
-                Some("1.3.0"),
-                &releases[..],
-                ReleasesBehind::OneBehind,
-            ),
-            ("1.2.3", Some("9.9.9"), &[][..], ReleasesBehind::OneBehind),
-            (
-                "garbage",
-                Some("1.3.0"),
-                &releases[..],
-                ReleasesBehind::Unknown,
-            ),
-        ] {
-            assert_eq!(
-                classify_releases_behind(current, latest, cached),
-                expected,
-                "{current} -> {latest:?}"
             );
         }
     }

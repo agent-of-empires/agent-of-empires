@@ -53,7 +53,7 @@ A workspace can hold just one repo. Starting that way puts the session in the wo
 aoe add /path/to/backend -w feat/auth-rewrite -b --workspace
 ```
 
-TUI: in the worktree configuration (`Ctrl+P` on **Worktree**), tick **Workspace**. Web: turn on **Workspace directory** in the wizard's Worktree panel. Either way it is on and locked whenever extra repos are listed. To make this the default for new worktree sessions, set `workspace_by_default = true` under `[worktree]` (Settings, Worktree tab); `aoe add --no-workspace` opts one session out. The default only applies when the session creates its branch: attaching to an existing branch stays a plain worktree.
+TUI: in the worktree configuration (`Ctrl+P` on **Worktree**), tick **Workspace**. Web: turn on **Workspace directory** in the wizard's Worktree panel. Either way it is on and locked whenever extra repos are listed. To make this the default for new worktree sessions, set `workspace_by_default = true` under `[worktree]` (Settings, Worktrees); `aoe add --no-workspace` opts one session out. The default only applies when the session creates its branch: attaching to an existing branch stays a plain worktree.
 
 ### Adding a repo to an existing session
 
@@ -82,6 +82,10 @@ Unless the session is already a workspace, its directory moves, so it is stopped
 Scratch sessions cannot accept attached repositories; they have no repository of their own.
 
 A sandboxed session has its container recreated, since bind mounts are fixed at creation and the container mounts the common ancestor of the workspace and every repo. Build caches go with the container under the default [volume ignores strategy](sandbox.md#volume-ignores-strategy); under `"named"` they are keyed on their container path and survive an attach that leaves that path alone. Attaching a repo from outside the current common ancestor moves every mount, so those caches start cold and the volumes they leave behind need removing by hand.
+
+### Kept workspace directories
+
+Deleting a workspace session removes its worktrees and then the workspace directory. The directory stays when it still holds something AoE did not create (for example a file you wrote at the workspace root), or a worktree that purge preserved (a default branch, or one another session uses). The session is still purged. So the path is not lost, AoE writes `<app_dir>/kept-workspaces/<session-id>.json` with `version`, `session_id`, `workspace_dir` and `kept_at`. It is written only when the purge finishes without errors (a refused purge keeps the session, so nothing is recorded), and deleted when a later purge removes the directory. Nothing else reads it. The purge message names the file, but an automatic purge (the trash retention sweep) discards that message, so look in `kept-workspaces/` for leftovers. See [File Locations](configuration.md#file-locations) for `<app_dir>`.
 
 ## The project registry
 

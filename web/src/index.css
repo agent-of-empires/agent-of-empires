@@ -167,9 +167,9 @@
   --color-status-error: #ef4444;
   /* Text on a solid status-error fill: black or white, whichever reads (see resolved.rs). */
   --color-text-on-status-error: #000000;
-  /* Error as body text: projected as the theme error lifted until it clears
-     4.5:1 on surface-900, -850 and the error banner's tint (see resolved.rs). This default is zinc's. */
+  /* Error and warning as text, lifted to 4.5:1 on the surfaces and their banner tint (resolved.rs); zinc's defaults. */
   --color-status-error-text: #f26262;
+  --color-status-warning-text: var(--color-status-warning);
   --color-status-starting: #f59e0b;
   --color-status-stopped: #525252;
   /* Dormant: a structured-view worker auto-stopped for inactivity
@@ -181,7 +181,7 @@
   --color-status-dormant: #b38742;
 
   /* Extended semantic tokens populated by the resolved theme
-     projection (see src/tui/styles/resolved.rs). These build-time
+     projection (see src/theme/resolved.rs). These build-time
      defaults match the `zinc` builtin theme so cold-load paint
      matches the post-fetch paint when no localStorage cache exists. */
   --color-selection: #404040;
@@ -200,7 +200,7 @@
   --color-diff-header: #0d9488;
 
   /* Terminal cold-load defaults, the `zinc` builtin's projection in
-     src/tui/styles/resolved.rs; the resolved theme overrides them. */
+     src/theme/resolved.rs; the resolved theme overrides them. */
   --term-bg: #1f1f1f;
   --term-fg: #e5e5e5;
   --term-cursor: #f59e0b;
@@ -310,6 +310,33 @@ html[data-ios-standalone] {
     width: 100%;
     overflow: hidden;
     background-color: var(--color-surface-900);
+  }
+}
+
+/* iOS 26 and later colour the strip behind an installed app's clock from the topmost full-width fixed box at the top
+   edge, if it is over 10px tall. #root fills the screen, and iOS keeps the first colour such a box had, so this one
+   declares the page's top surface, over everything. Clipped to text it has none of, it paints nothing. */
+#top-edge {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 2147483647;
+  height: 12px;
+  pointer-events: none;
+  --top-surface: var(--color-surface-900);
+  background-color: var(--top-surface);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+html[data-page-surface="950"] #top-edge {
+  --top-surface: var(--color-surface-950);
+}
+/* Under a dialog's dim the page's top is darker too. The compose sheet's starts below the header. */
+@media (width < 48rem) {
+  html:has(.page-dim:not(.invisible, .invisible *, [hidden] > *, [data-compose-backdrop])) #top-edge {
+    background-color: color-mix(in srgb, #000 60%, var(--top-surface));
+  }
+  html:has(.page-dim-image) #top-edge {
+    background-color: color-mix(in srgb, #000 85%, var(--top-surface));
   }
 }
 
