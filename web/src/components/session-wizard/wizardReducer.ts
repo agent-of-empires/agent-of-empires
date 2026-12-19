@@ -376,11 +376,14 @@ function isLaunchable(agent: AgentInfo): boolean {
 }
 
 /** The agent a session runs when none is chosen: the Daemon's default, else the first selectable one, else the first
- *  launchable one, as the Daemon falls back to the first listed agent. */
+ *  launchable one, as the Daemon falls back to the first listed agent. A Structured-only agent is a fallback of last
+ *  resort, since the Daemon picks it only when named. */
 export function launchableDefault(agents: AgentInfo[]): string | undefined {
+  const terminal = agents.filter((a) => !a.structured_only);
   return (
     agents.find((a) => a.default && isLaunchable(a)) ??
-    agents.find(isSelectableAgent) ??
+    terminal.find(isSelectableAgent) ??
+    terminal.find(isLaunchable) ??
     agents.find(isLaunchable)
   )?.name;
 }

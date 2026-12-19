@@ -383,6 +383,13 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
       ],
       ["nothing installed", {}, [row("claude"), row("codex")], { tool: "claude" }],
       [
+        "only the Structured-only agent installed",
+        {},
+        [row("claude"), row("aoe-agent", { installed: true, structured_only: true })],
+        { tool: "claude" },
+      ],
+      ["only a Structured-only agent", {}, [row("aoe-agent", { structured_only: true })], { tool: "aoe-agent" }],
+      [
         "nothing launchable",
         { tool: "ghost", baseTool: "ghost" },
         [row("ghost", { unavailable: missing })],
