@@ -5,7 +5,7 @@ import { act, renderHook } from "@testing-library/react";
 
 import { useAboutWatch } from "../useAboutWatch";
 import * as api from "../../lib/api";
-import { setServerDown } from "../../lib/connectionState";
+import { noteDaemonChanged, setServerDown } from "../../lib/connectionState";
 import type { ReplacedBinaryStatus, ServerAbout } from "../../lib/api";
 
 function reportWith(overrides: Partial<ReplacedBinaryStatus> = {}): ReplacedBinaryStatus {
@@ -129,6 +129,30 @@ describe("useAboutWatch restart state", () => {
     act(() => setServerDown(false));
     expect(result.current.restartRequested).toBe(false);
     expect(result.current.replaced).toBeNull();
+  });
+
+  it("clears restartRequested and re-reads when only the Daemon epoch changes", async () => {
+    const fetchAbout = vi.spyOn(api, "fetchAbout").mockResolvedValue(aboutWith(reportWith({ restarting: true })));
+    const { result } = renderHook(() => useAboutWatch());
+    act(() => result.current.restartAccepted());
+    await advance(0);
+    const reads = fetchAbout.mock.calls.length;
+    act(() => noteDaemonChanged());
+    expect(result.current.restartRequested).toBe(false);
+    expect(fetchAbout).toHaveBeenCalledTimes(reads + 1);
+  });
+
+  it("applies a restart failure when every About read takes longer than the 2 s poll", async () => {
+    const slow = (about: ServerAbout) => new Promise<ServerAbout>((resolve) => setTimeout(() => resolve(about), 2_500));
+    vi.spyOn(api, "fetchAbout")
+      .mockResolvedValueOnce(aboutWith(reportWith()))
+      .mockImplementation(() => slow(aboutWith(reportWith({ restart_failure: "exec failed" }))));
+    const { result } = renderHook(() => useAboutWatch());
+    await advance(0);
+    act(() => result.current.restartAccepted());
+    await advance(10_000);
+    expect(result.current.restartRequested).toBe(false);
+    expect(result.current.replaced?.status.restart_failure).toBe("exec failed");
   });
 
   it("reads every 2 s after the accept, before the Daemon reports restarting", async () => {

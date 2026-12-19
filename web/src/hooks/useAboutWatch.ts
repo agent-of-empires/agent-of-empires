@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchAbout, type ReplacedBinaryStatus, type ServerAbout } from "../lib/api";
-import { onServerDownChange } from "../lib/connectionState";
+import { onDaemonChanged } from "../lib/connectionState";
 import { currentWebBuildId, isWebUpdateAvailable } from "../lib/webBuildId";
 
 // Re-check cadence floor. Visibility flips can arrive in bursts (iOS
@@ -8,6 +8,7 @@ import { currentWebBuildId, isWebUpdateAvailable } from "../lib/webBuildId";
 const CHECK_THROTTLE_MS = 30_000;
 const POLL_MS = 60_000;
 const RESTART_POLL_MS = 2_000;
+const READ_DEADLINE_MS = 10_000;
 
 export interface AboutWatch {
   /** The Daemon's version once it serves a newer dashboard bundle than this page loaded, else null. */
@@ -47,7 +48,7 @@ export function useAboutWatch(): AboutWatch {
       if (!force && now - lastCheckRef.current < CHECK_THROTTLE_MS) return null;
       lastCheckRef.current = now;
       const id = ++newestReadRef.current;
-      const answer = await fetchAbout();
+      const answer = await fetchAbout(AbortSignal.timeout(READ_DEADLINE_MS));
       if (cancelled || id !== newestReadRef.current || !answer) return null;
       setAbout(answer);
       if (restartRequestedRef.current && !answer.replaced_binary?.restarting) setRestartRequested(false);
@@ -71,9 +72,8 @@ export function useAboutWatch(): AboutWatch {
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("online", onOnline);
     window.addEventListener("vite:preloadError", onPreloadError);
-    // A restarted Daemon may serve a new bundle, and the reconnect can land inside the throttle window.
-    const offServerDown = onServerDownChange((down) => {
-      if (down) return;
+    // A reconnect or a new Daemon epoch: the Daemon may have restarted and serve a new bundle.
+    const offDaemonChanged = onDaemonChanged(() => {
       if (restartRequestedRef.current) {
         setRestartRequested(false);
         setAbout(null);
@@ -86,7 +86,7 @@ export function useAboutWatch(): AboutWatch {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("online", onOnline);
       window.removeEventListener("vite:preloadError", onPreloadError);
-      offServerDown();
+      offDaemonChanged();
       window.clearInterval(poll);
     };
   }, [setRestartRequested]);
@@ -94,8 +94,17 @@ export function useAboutWatch(): AboutWatch {
   const restarting = restartRequested || about?.replaced_binary?.restarting === true;
   useEffect(() => {
     if (!restarting) return;
-    const timer = window.setInterval(() => readIfVisible(readRef.current), RESTART_POLL_MS);
-    return () => window.clearInterval(timer);
+    let stopped = false;
+    let timer = 0;
+    const poll = async () => {
+      if (document.visibilityState === "visible") await readRef.current(true);
+      if (!stopped) timer = window.setTimeout(poll, RESTART_POLL_MS);
+    };
+    timer = window.setTimeout(poll, RESTART_POLL_MS);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
   }, [restarting]);
 
   const restartAccepted = useCallback(() => {
