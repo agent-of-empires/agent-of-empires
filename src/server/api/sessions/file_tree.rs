@@ -18,6 +18,7 @@ use super::file_edit::{sandbox_reason, SAVES};
 use crate::server::api::file_provenance::{confine_path, Confined};
 use crate::server::api::{
     api_error, cityhall_block, find_instance, read_only_block, session_not_found,
+    start_blocked_response,
 };
 use crate::server::AppState;
 use crate::session::{AnchoredDir, Instance};
@@ -98,10 +99,18 @@ fn relative(path: &str) -> Result<&FsPath, TreeError> {
 struct Folder {
     dir: Dir,
     canonical: PathBuf,
-    identity: Identity,
+    /// The handle's own folders up to its session root, read from the handle
+    /// itself, so a rename during the request cannot hide one.
+    ancestry: Vec<Identity>,
+    in_git: bool,
 }
 
 type Identity = (u64, u64);
+
+const CHANGED: TreeError = (
+    StatusCode::CONFLICT,
+    "The folder changed on disk; try again",
+);
 
 fn path_identity(path: &FsPath) -> Option<Identity> {
     use std::os::unix::fs::MetadataExt;
@@ -110,9 +119,52 @@ fn path_identity(path: &FsPath) -> Option<Identity> {
         .map(|meta| (meta.dev(), meta.ino()))
 }
 
+fn fd_identity(fd: &OwnedFd) -> Result<Identity, TreeError> {
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::File::from(fd.try_clone().map_err(io_error)?);
+    let meta = file.metadata().map_err(io_error)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
 /// Compared ignoring ASCII case, because macOS volumes usually do.
 fn is_git_name(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().eq_ignore_ascii_case(b".git")
+}
+
+/// The layout git itself looks for, so a `.bare` or any other git dir counts
+/// whatever its name and whether or not a repository library can open it.
+fn is_git_dir(dir: &Dir) -> bool {
+    ["HEAD", "objects", "refs"]
+        .iter()
+        .all(|name| dir.symlink_metadata(name).is_ok())
+}
+
+/// Walks up from `fd` through `..` until the folder with identity `root`.
+fn ancestry(fd: OwnedFd, root: Identity) -> Result<(Vec<Identity>, bool), TreeError> {
+    use nix::fcntl::{openat, OFlag};
+    let mut ids = Vec::new();
+    let mut in_git = false;
+    let mut current = fd;
+    loop {
+        let id = fd_identity(&current)?;
+        if ids.contains(&id) {
+            // Reached `/` without passing the root: the folder moved out.
+            return Err(CHANGED);
+        }
+        let dir = Dir::from_std_file(current.into());
+        in_git |= is_git_dir(&dir);
+        ids.push(id);
+        if id == root {
+            return Ok((ids, in_git));
+        }
+        current = openat(
+            &dir,
+            "..",
+            OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_RDONLY,
+            nix::sys::stat::Mode::empty(),
+        )
+        .map_err(|_| CHANGED)?;
+    }
 }
 
 /// `roots` must be canonical. No provenance fallback: the tree only reaches
@@ -136,74 +188,49 @@ fn open_folder(roots: &[PathBuf], path: &FsPath) -> Result<Folder, TreeError> {
         .canonical
         .strip_prefix(&confined.root)
         .map_err(|_| (StatusCode::FORBIDDEN, "Path escapes project"))?;
-    let unavailable = |_| {
-        (
-            StatusCode::CONFLICT,
-            "The folder changed on disk; try again",
-        )
-    };
-    let anchored = AnchoredDir::open(&confined.root).map_err(unavailable)?;
+    let root = AnchoredDir::open(&confined.root).map_err(|_| CHANGED)?;
+    let root_id = fd_identity(&root.descriptor().try_clone_to_owned().map_err(io_error)?)?;
     let anchored = if inner.as_os_str().is_empty() {
-        anchored
+        root
     } else {
-        anchored.child(inner).map_err(unavailable)?
+        root.child(inner).map_err(|_| CHANGED)?
     };
-    let file = std::fs::File::from(
-        anchored
-            .descriptor()
-            .try_clone_to_owned()
-            .map_err(io_error)?,
-    );
-    use std::os::unix::fs::MetadataExt;
-    let meta = file.metadata().map_err(io_error)?;
+    let fd = anchored
+        .descriptor()
+        .try_clone_to_owned()
+        .map_err(io_error)?;
+    let (ancestry, in_git) = ancestry(fd.try_clone().map_err(io_error)?, root_id)?;
+    let in_git = in_git || inner.components().any(|c| is_git_name(c.as_os_str()));
     Ok(Folder {
-        dir: Dir::from_std_file(file),
+        dir: Dir::from_std_file(fd.into()),
         canonical: confined.canonical,
-        identity: (meta.dev(), meta.ino()),
+        ancestry,
+        in_git,
     })
 }
 
 /// What the tree never changes, found once per request.
 struct Protected {
     roots: Vec<PathBuf>,
-    /// Session roots and the folders holding them.
+    /// Session roots and the folders holding them within any root.
     root_holders: HashSet<Identity>,
-    /// Each repository's git dirs: its own admin dir and the shared one.
-    git_dirs: HashSet<Identity>,
-    /// Git dirs and the folders holding them.
-    git_holders: HashSet<Identity>,
 }
 
 impl Protected {
     /// `roots` must be canonical.
     fn new(roots: &[PathBuf]) -> Self {
-        let project = roots.first().cloned().unwrap_or_default();
-        let holders = |path: &FsPath| {
-            path.ancestors()
-                .take_while(|dir| dir.starts_with(&project))
-                .filter_map(path_identity)
-                .collect::<Vec<_>>()
-        };
-        let mut protected = Self {
+        let root_holders = roots
+            .iter()
+            .flat_map(|root| {
+                root.ancestors()
+                    .take_while(|dir| roots.iter().any(|r| dir.starts_with(r)))
+            })
+            .filter_map(path_identity)
+            .collect();
+        Self {
             roots: roots.to_vec(),
-            root_holders: HashSet::new(),
-            git_dirs: HashSet::new(),
-            git_holders: HashSet::new(),
-        };
-        for root in roots {
-            protected.root_holders.extend(holders(root));
-            let Ok(repo) = crate::git::open_repo_at(root) else {
-                continue;
-            };
-            for dir in [repo.path(), repo.commondir()] {
-                let Ok(dir) = dir.canonicalize() else {
-                    continue;
-                };
-                protected.git_dirs.extend(path_identity(&dir));
-                protected.git_holders.extend(holders(&dir));
-            }
+            root_holders,
         }
-        protected
     }
 
     /// Opens `path` and refuses it when changing it could reach git data or a session root.
@@ -222,17 +249,7 @@ impl Protected {
             .ok_or((StatusCode::BAD_REQUEST, "Choose a file or folder name"))?
             .to_owned();
         let folder = open_folder(&self.roots, path.parent().unwrap_or(FsPath::new("")))?;
-        // The resolved folder, so a symlink or another spelling cannot alias a git dir.
-        let project = self.roots.first().cloned().unwrap_or_default();
-        let in_git = folder
-            .canonical
-            .ancestors()
-            .take_while(|dir| dir.starts_with(&project))
-            .any(|dir| {
-                dir.file_name().is_some_and(is_git_name)
-                    || path_identity(dir).is_some_and(|id| self.git_dirs.contains(&id))
-            });
-        if in_git {
+        if folder.in_git {
             return Err(GIT);
         }
         let entry = Entry { folder, leaf };
@@ -244,15 +261,11 @@ impl Protected {
             return Ok(entry);
         }
         use cap_std::fs::MetadataExt;
-        let id = (meta.dev(), meta.ino());
         // Compared by identity, so `REPO` on a case-insensitive volume is still `repo`.
-        if self.root_holders.contains(&id) {
+        if self.root_holders.contains(&(meta.dev(), meta.ino())) {
             return Err((StatusCode::FORBIDDEN, "Cannot change a session root folder"));
         }
-        if self.git_holders.contains(&id) {
-            return Err(GIT);
-        }
-        // A nested clone, or another session's worktree inside the project.
+        // A git dir, a nested clone, or another session's worktree inside the project.
         if meta.is_dir() && holds_git(&entry.folder.dir, &entry.leaf).map_err(io_error)? {
             return Err((StatusCode::FORBIDDEN, "This folder holds a git repository"));
         }
@@ -262,30 +275,33 @@ impl Protected {
     /// Opens `path` again under `SAVES` and checks it still names the folder the checks approved.
     fn recheck(&self, path: &str, approved: &Entry) -> Result<Entry, TreeError> {
         let entry = self.entry(path)?;
-        if entry.folder.identity != approved.folder.identity
+        if entry.folder.ancestry != approved.folder.ancestry
             || entry.folder.canonical != approved.folder.canonical
         {
-            return Err((
-                StatusCode::CONFLICT,
-                "The folder changed on disk; try again",
-            ));
+            return Err(CHANGED);
         }
         Ok(entry)
     }
 }
 
-/// Whether the folder `name` in `dir` has a `.git` file or folder anywhere below it.
+/// Whether the folder `name` in `dir` is a git dir or has one, or a `.git`
+/// file, anywhere below it. Entries removed meanwhile are skipped.
 fn holds_git(dir: &Dir, name: &std::ffi::OsStr) -> std::io::Result<bool> {
     use cap_std::fs::OpenOptionsExt;
-    let dir = Dir::from_std_file(
-        dir.open_with(
-            name,
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY),
-        )?
-        .into_std(),
-    );
+    use std::io::ErrorKind::NotFound;
+    let dir = match dir.open_with(
+        name,
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY),
+    ) {
+        Ok(file) => Dir::from_std_file(file.into_std()),
+        Err(error) if error.kind() == NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if is_git_dir(&dir) {
+        return Ok(true);
+    }
     for entry in dir.entries()? {
         let entry = entry?;
         let name = entry.file_name();
@@ -294,12 +310,15 @@ fn holds_git(dir: &Dir, name: &std::ffi::OsStr) -> std::io::Result<bool> {
         }
         let kind = match entry.file_type() {
             Ok(kind) if !kind.is_dir() && !kind.is_file() && !kind.is_symlink() => {
-                dir.symlink_metadata(&name)?.file_type()
+                dir.symlink_metadata(&name).map(|meta| meta.file_type())
             }
-            kind => kind?,
+            kind => kind,
         };
-        if kind.is_dir() && holds_git(&dir, &name)? {
-            return Ok(true);
+        match kind {
+            Ok(kind) if kind.is_dir() && holds_git(&dir, &name)? => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == NotFound => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(false)
@@ -418,7 +437,8 @@ fn move_entry(
     let from = protected.entry(&request.from)?;
     let to = protected.entry(&request.to)?;
     let meta = from.metadata()?;
-    if meta.is_dir() && to.path().starts_with(from.path()) {
+    use cap_std::fs::MetadataExt;
+    if meta.is_dir() && to.folder.ancestry.contains(&(meta.dev(), meta.ino())) {
         return Err((StatusCode::BAD_REQUEST, "Cannot move a folder into itself"));
     }
     from.sandbox_check(instance, Some(&meta))?;
@@ -486,6 +506,9 @@ async fn write(
     let Some(instance) = find_instance(&state, &id).await else {
         return session_not_found();
     };
+    if let Err(blocked) = instance.ensure_startable() {
+        return start_blocked_response(blocked);
+    }
     match tokio::task::spawn_blocking(move || {
         let _guard = guard;
         op(&canonical_roots(&scope.roots), &instance)
@@ -625,8 +648,19 @@ mod tests {
         fs::create_dir(roots[0].join("wt")).unwrap();
         fs::write(roots[0].join("wt/.git"), "gitdir: /elsewhere\n").unwrap();
         fs::create_dir_all(roots[0].join("vendor/lib/.git")).unwrap();
+        // A git dir no `.git` name marks and git2 cannot open.
+        for sub in ["objects", "refs"] {
+            fs::create_dir_all(roots[0].join("nested/.bare").join(sub)).unwrap();
+        }
+        fs::write(roots[0].join("nested/.bare/HEAD"), "garbage").unwrap();
+        // A workspace repo outside the project, reached through an alias to its `.git`.
+        let external = tempfile::tempdir().unwrap();
+        let external = external.path().canonicalize().unwrap();
+        fs::create_dir_all(external.join(".git/objects")).unwrap();
+        std::os::unix::fs::symlink(external.join(".git"), roots[0].join("ext-git")).unwrap();
+        let with_external = [roots[0].clone(), external.clone()];
 
-        let cases: [(&str, Result<(), TreeError>, StatusCode); 14] = [
+        let cases: [(&str, Result<(), TreeError>, StatusCode); 17] = [
             (
                 "parent dir",
                 create(&roots, &inst, &new("../x")),
@@ -688,6 +722,21 @@ mod tests {
                 StatusCode::FORBIDDEN,
             ),
             (
+                "delete a nested git dir",
+                delete(&roots, &inst, "nested/.bare"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "delete inside a nested git dir",
+                delete(&roots, &inst, "nested/.bare/objects"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "delete through an external repo's .git alias",
+                delete(&with_external, &inst, "ext-git/objects"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
                 "move into .git",
                 move_entry(&roots, &inst, &mv("a", ".git/a")),
                 StatusCode::FORBIDDEN,
@@ -705,5 +754,34 @@ mod tests {
         assert_eq!(fs::read_to_string(roots[0].join("b")).unwrap(), "b");
         assert!(roots[0].join(".git/objects").is_dir());
         assert!(bare[0].join(".bare").is_dir() && roots[0].join("vendor/lib/.git").is_dir());
+        assert!(roots[0].join("nested/.bare/objects").is_dir());
+        assert!(external.join(".git/objects").is_dir());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn archived_sessions_refuse_file_writes() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (_dir, roots, mut inst) = fixture();
+        fs::write(roots[0].join("a"), "a").unwrap();
+        inst.archived_at = Some(crate::time::Timestamp::now());
+        let id = inst.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let path = || TreePathQuery { path: "a".into() };
+        let delete = delete_session_entry(State(state.clone()), Path(id.clone()), Query(path()));
+        let save = super::super::file_edit::save_session_file(
+            State(state),
+            Path(id),
+            Ok(Json(super::super::file_edit::SaveSessionFileRequest {
+                path: "a".into(),
+                version: String::new(),
+                content: "b".into(),
+            })),
+        );
+        let (name, code) = crate::daemon::ApiErrorCode::SessionArchived.header()[0];
+        for response in [delete.await, save.await] {
+            assert_eq!(response.headers()[name], code);
+        }
+        assert_eq!(fs::read_to_string(roots[0].join("a")).unwrap(), "a");
     }
 }

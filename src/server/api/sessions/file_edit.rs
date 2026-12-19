@@ -628,6 +628,9 @@ pub async fn save_session_file(
     let Some(instance) = find_instance(&state, &id).await else {
         return crate::server::api::session_not_found();
     };
+    if let Err(blocked) = instance.ensure_startable() {
+        return crate::server::api::start_blocked_response(blocked);
+    }
     match tokio::task::spawn_blocking(move || {
         let _guard = guard;
         save_file(&scope.roots, &instance, request)

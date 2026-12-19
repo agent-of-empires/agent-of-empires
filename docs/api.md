@@ -1319,7 +1319,7 @@ PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 tex
 - A writer holding an old open file handle can still write after final verification. Path-level exchange does not cover that case.
 - A failure after publication, such as a directory-sync error, returns 500 with an uncertain-save message. The write may already be applied; check the disk file before retrying.
 
-Read-only and CityHall modes return 403. Escaping paths, binary files, and unverified or separate Sandbox volumes cannot be edited. The browser's opt-in setting and workflow are described in [Editing project files](guides/web/dashboard.md#editing-project-files).
+Read-only and CityHall modes return 403, and archived or trashed sessions return 409 `session_archived` or `session_trashed`. Escaping paths, binary files, and unverified or separate Sandbox volumes cannot be edited. The browser's opt-in setting and workflow are described in [Editing project files](guides/web/dashboard.md#editing-project-files).
 
 ## /api/sessions/{id}/files
 
@@ -1333,10 +1333,10 @@ The dashboard's Files tree. Every path is relative to the session's project dire
 An empty write path, which names the session root, returns 400. Writes return 403 for:
 
 - a workspace's repo folders and the folders holding them;
-- git data: a path with a `.git` component in any letter case, a path inside or holding the repository's git directories (such as a `.bare` layout), and a folder with a `.git` file or folder anywhere below it, such as a nested clone or another session's worktree;
+- git data: a path with a `.git` component in any letter case, a path inside a git directory (any folder holding `HEAD`, `objects` and `refs`, such as a `.bare` layout), and a folder that is or holds a git directory or a `.git` file anywhere below it, such as a nested clone or another session's worktree;
 - Sandbox folders the container does not share, folders holding a separate Sandbox mount, and a new name the Sandbox mounts separately.
 
-Folders are opened without following symlinks, and a write returns 409 when a folder on its path changed between the checks and the change. Read-only and CityHall modes return 403; CityHall also refuses the listing.
+Folders are opened without following symlinks and checked through the opened handles, and a write returns 409 when a folder on its path changed between the checks and the change. Archived and trashed sessions return 409 `session_archived` or `session_trashed`, as `PUT /file` does. Read-only and CityHall modes return 403; CityHall also refuses the listing.
 
 ## GET /api/sessions/{id}/diff/files and /diff/file
 
