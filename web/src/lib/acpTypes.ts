@@ -537,6 +537,8 @@ export type AcpEvent =
 export interface PromptHandoffFailure {
   outcome: "refused" | "unknown";
   reason: string;
+  /** The seq the prompt was stored at; a retry under the same id has its own. */
+  attempt: number;
 }
 
 export interface PromptAttachmentRefWire {
@@ -830,8 +832,8 @@ export interface AcpState {
   sessionNotices: SessionNotice[];
   /** Ids dismissed in this tab. Local, so it never clears another client. */
   dismissedNoticeIds: string[];
-  /** Server prompt rows whose label was dismissed in this browser. */
-  dismissedLabelIds: string[];
+  /** Failed handoffs (`handoffKey`) whose label was dismissed in this browser. */
+  dismissedLabels: string[];
 }
 
 /** Progress an agent reports for a `_meta.aoe` workflow run. */
@@ -1056,6 +1058,8 @@ export interface ActivityRow {
   notSent?: true;
   /** A server `user_prompt` row the agent may have acted on, says the Daemon. */
   outcomeUnknown?: true;
+  /** On a server `user_prompt` row: the seq it was stored at. */
+  promptSeq?: number;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;
@@ -1099,6 +1103,7 @@ export interface TranscriptRow {
   origin_plugin?: string;
   origin_session?: string;
   merged_prompt_ids?: string[];
+  prompt_seq?: number;
   handoff_failure?: PromptHandoffFailure;
   diff_comments?: {
     intro: string;
@@ -1140,6 +1145,22 @@ export function storedAttachment(a: PromptAttachmentRefWire, sessionId: string):
   };
 }
 
+const handoffLabel = (failure: PromptHandoffFailure): Partial<ActivityRow> => ({
+  [failure.outcome === "refused" ? "notSent" : "outcomeUnknown"]: true,
+  sendFailure: failure.reason,
+});
+
+/** Names a server prompt row's attempt, so a retry under the same id is another one. */
+export const handoffKey = (row: ActivityRow) => `${row.id}@${row.promptSeq}`;
+
+/** Labels a held prompt whose failed handoff no row update brought: its row lay outside the replayed page. */
+export function labelFailedHandoff(rows: ActivityRow[], event: AcpEvent): ActivityRow[] {
+  if (typeof event !== "object" || !("PromptHandoffFailed" in event)) return rows;
+  const { row_id, failure } = event.PromptHandoffFailed;
+  const at = rows.findIndex((r) => r.id === row_id && r.promptSeq === failure.attempt);
+  return at === -1 ? rows : rows.with(at, { ...rows[at]!, ...handoffLabel(failure) });
+}
+
 export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): ActivityRow {
   const tool: ToolCall | undefined = row.tool
     ? { ...row.tool, raw_name: row.tool.raw_name ?? row.tool.name }
@@ -1160,12 +1181,8 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
     ...(row.origin_plugin ? { originPlugin: row.origin_plugin } : {}),
     ...(row.origin_session ? { originSession: row.origin_session } : {}),
     ...(row.merged_prompt_ids && row.merged_prompt_ids.length > 0 ? { mergedPromptIds: row.merged_prompt_ids } : {}),
-    ...(row.handoff_failure
-      ? {
-          [row.handoff_failure.outcome === "refused" ? "notSent" : "outcomeUnknown"]: true,
-          sendFailure: row.handoff_failure.reason,
-        }
-      : {}),
+    ...(row.prompt_seq != null ? { promptSeq: row.prompt_seq } : {}),
+    ...(row.handoff_failure ? handoffLabel(row.handoff_failure) : {}),
     ...(row.diff_comments
       ? {
           diffComments: {
@@ -1381,7 +1398,7 @@ export function emptyAcpState(): AcpState {
     pendingConfigOption: null,
     sessionNotices: [],
     dismissedNoticeIds: [],
-    dismissedLabelIds: [],
+    dismissedLabels: [],
   };
 }
 

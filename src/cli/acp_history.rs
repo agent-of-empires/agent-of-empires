@@ -285,6 +285,7 @@ mod tests {
                 failure: crate::acp::state::PromptHandoffFailure {
                     outcome: PromptHandoffOutcome::Refused,
                     reason: "worker gone".into(),
+                    attempt: 10,
                 },
             },
         ]);

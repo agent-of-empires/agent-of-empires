@@ -15,6 +15,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::acp::dispatch::PromptReceipt;
+use crate::acp::state::PromptHandoffFailure;
 use crate::daemon::{CreationPhase, CreationProgress, QueuedPromptEntry};
 use crate::server::session_spawn::{spawn_structured_session, SpawnOutcome, StructuredSessionSpec};
 use crate::session::{Instance, PluginCreateIdempotency};
@@ -413,6 +414,8 @@ pub struct SessionService {
     active_prompt_handoffs: parking_lot::Mutex<HashMap<String, Arc<[String]>>>,
     /// Known handoff outcomes awaiting a write, at most one per Session.
     pending_prompt_outcomes: std::sync::Mutex<HashMap<String, PendingPromptOutcome>>,
+    /// Failed handoffs, as (Session id, row id, failure), whose event the store refused.
+    unstored_handoffs: parking_lot::Mutex<Vec<(String, String, PromptHandoffFailure)>>,
     /// Sessions whose consumed `default_instructions_sent` is not on disk yet.
     unpersisted_instruction_claims: std::sync::Mutex<std::collections::HashSet<String>>,
     /// `(session id, PendingInitialTurn::key)` of consumed initial turns whose clear never
@@ -666,6 +669,7 @@ impl SessionService {
             pending_drains: std::sync::Mutex::new(std::collections::HashSet::new()),
             active_prompt_handoffs: parking_lot::Mutex::default(),
             pending_prompt_outcomes: std::sync::Mutex::new(HashMap::new()),
+            unstored_handoffs: Default::default(),
             unpersisted_instruction_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
             unpersisted_clears: std::sync::Mutex::new(std::collections::HashSet::new()),
             persist_locks: RwLock::new(HashMap::new()),
@@ -1735,8 +1739,8 @@ impl SessionService {
         );
         // After the stop above, which lands only while the prompt is the latest event.
         if let (Err(error), Some(seq)) = (&outcome, published.seq) {
-            use crate::acp::state::{PromptHandoffFailure, PromptHandoffOutcome};
-            self.acp_supervisor.publish_prompt_handoff_failed(
+            use crate::acp::state::PromptHandoffOutcome;
+            self.record_failed_handoff(
                 id,
                 crate::acp::transcript::prompt_row_id(receipt_ids.first().map(String::as_str), seq),
                 PromptHandoffFailure {
@@ -1746,6 +1750,7 @@ impl SessionService {
                         PromptHandoffOutcome::Refused
                     },
                     reason: error.to_string(),
+                    attempt: seq,
                 },
             );
         }
@@ -2907,8 +2912,28 @@ impl SessionService {
         Ok(())
     }
 
+    /// Store the failure, or keep it for [`Self::retry_prompt_outcomes`].
+    fn record_failed_handoff(&self, id: &str, row_id: String, failure: PromptHandoffFailure) {
+        let supervisor = &self.acp_supervisor;
+        if !supervisor.publish_prompt_handoff_failed(id, row_id.clone(), failure.clone()) {
+            let unstored = (id.to_string(), row_id, failure);
+            self.unstored_handoffs.lock().push(unstored);
+        }
+    }
+
+    async fn retry_failed_handoffs(&self) {
+        let unstored = std::mem::take(&mut *self.unstored_handoffs.lock());
+        for (id, row_id, failure) in unstored {
+            // A write must not bring back a removed Session's log.
+            if self.instances.read().await.iter().any(|i| i.id == id) {
+                self.record_failed_handoff(&id, row_id, failure);
+            }
+        }
+    }
+
     /// Persist known outcomes even if their workers are now busy or stopped.
     pub(super) async fn retry_prompt_outcomes(self: &Arc<Self>) {
+        self.retry_failed_handoffs().await;
         let ids: Vec<_> = self
             .pending_prompt_outcomes
             .lock()
@@ -5399,7 +5424,7 @@ mod tests {
     async fn queue_handoffs_recover_when_the_outcome_write_fails() {
         use std::time::Duration;
 
-        for confirmed_reset in [true, false] {
+        for (confirmed_reset, events_fail) in [(true, false), (false, false), (false, true)] {
             let _home = crate::session::test_support::isolate_app_dir();
             let id = "queue-outcome-write";
             let mut row = structured_idle_row(id, "claude");
@@ -5464,6 +5489,9 @@ mod tests {
                 service.acp_supervisor.test_remove_worker(id).await;
             }
             let failure = stored.fail_writes_for_test();
+            if events_fail {
+                service.acp_event_store.test_set_writes_failing(true);
+            }
             tokio::time::timeout(Duration::from_secs(5), gate.wait())
                 .await
                 .unwrap();
@@ -5474,13 +5502,23 @@ mod tests {
                 Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
             ));
 
-            assert_eq!(
-                handoff_outcome(&service, id, "first"),
-                (!confirmed_reset).then_some(crate::acp::state::PromptHandoffOutcome::Refused)
-            );
+            let refused =
+                (!confirmed_reset).then_some(crate::acp::state::PromptHandoffOutcome::Refused);
+            if events_fail {
+                service.retry_prompt_outcomes().await;
+                assert_eq!(handoff_outcome(&service, id, "first"), None, "not stored");
+                service.acp_event_store.test_set_writes_failing(false);
+                // The turn's stop was refused too, and would keep holding the queue.
+                service
+                    .acp_supervisor
+                    .synthesize_stopped_for_orphan(id, "delivery_failed");
+            } else {
+                assert_eq!(handoff_outcome(&service, id, "first"), refused);
+            }
 
             drop(failure);
             service.retry_prompt_outcomes().await;
+            assert_eq!(handoff_outcome(&service, id, "first"), refused);
             let commands = if confirmed_reset {
                 assert!(matches!(
                     service.prompt_admission(id, "first").await,

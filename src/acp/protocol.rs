@@ -201,6 +201,9 @@ pub struct ReplayQuery {
     /// Required retained snapshot identity after the first page.
     #[serde(default)]
     pub history_identity: Option<String>,
+    /// Set `handoffs=1` to get `PromptHandoffFailed` among the raw frames.
+    #[serde(default)]
+    pub handoffs: Option<u8>,
 }
 
 /// `GET /api/sessions/{id}/acp/replay` response.

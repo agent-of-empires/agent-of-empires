@@ -275,34 +275,39 @@ impl EventStore {
         )
     }
 
-    /// The failed handoffs after `seq`, and the prompts sent again after failing, in order.
+    /// The failed handoffs and repeated sends after `seq` of the prompts in `row_ids`, in order.
     /// `None` when the read failed.
-    pub fn handoffs_after(&self, session_id: &str, seq: u64) -> Option<Vec<Event>> {
+    pub fn handoffs_after(
+        &self,
+        session_id: &str,
+        seq: u64,
+        row_ids: &[&str],
+    ) -> Option<Vec<(u64, Event)>> {
         let what = "handoffs_after";
-        let sql = format!(
-            "SELECT event_json, seq FROM acp_events
-             WHERE session_id = ?1 AND discriminant = 'PromptHandoffFailed' AND seq > {seq}
-             UNION ALL
-             SELECT event_json, seq FROM acp_events
-             WHERE session_id = ?1 AND discriminant = 'UserPromptSent' AND seq > {seq}
-               AND json_extract(event_json, '$.UserPromptSent.prompt_id') IN (
-                   SELECT json_extract(event_json, '$.PromptHandoffFailed.row_id') FROM acp_events
-                   WHERE session_id = ?1 AND discriminant = 'PromptHandoffFailed')
-             ORDER BY seq"
-        );
+        let sql = "SELECT seq, event_json FROM acp_events
+             WHERE session_id = ?1 AND seq > ?2
+               AND discriminant IN ('PromptHandoffFailed', 'UserPromptSent')
+               AND coalesce(json_extract(event_json, '$.PromptHandoffFailed.row_id'),
+                            json_extract(event_json, '$.UserPromptSent.prompt_id'))
+                   IN (SELECT value FROM json_each(?3))
+             ORDER BY seq";
         #[cfg(test)]
         let sql = if self.handoffs_fail.load(std::sync::atomic::Ordering::SeqCst) {
-            "SELECT injected".into()
+            "SELECT injected"
         } else {
             sql
         };
-        let rows = self.reader().prepare(&sql).and_then(|mut statement| {
+        let row_ids = serde_json::json!(row_ids).to_string();
+        let rows = self.reader().prepare(sql).and_then(|mut statement| {
             statement
-                .query_map(params![session_id], |row| row.get::<_, String>(0))?
+                .query_map(params![session_id, seq as i64, row_ids], |row| {
+                    Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()
         });
         let events = logged(rows, what, session_id)?;
-        let decode = |json: &String| decode_logged(json, session_id, what);
+        let decode =
+            |(seq, json): &(u64, String)| Some((*seq, decode_logged(json, session_id, what)?));
         Some(events.iter().filter_map(decode).collect())
     }
 

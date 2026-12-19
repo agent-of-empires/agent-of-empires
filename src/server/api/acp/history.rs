@@ -549,16 +549,23 @@ pub async fn acp_replay(
         for (seq, event) in &page.events {
             model.apply_recorded_event(*seq, event, recorded.get(seq).copied());
         }
-        if let Some((last, _)) = page.events.last().filter(|(seq, _)| *seq < highest_seq) {
-            let Some(later) = state.acp_event_store.handoffs_after(&id, *last) else {
+        let sent = model.rows().iter().filter(|r| r.prompt_seq.is_some());
+        let prompts: Vec<_> = sent.map(|r| r.id.as_str()).collect();
+        let last = page.events.last().map_or(0, |(seq, _)| *seq);
+        if last < highest_seq && !prompts.is_empty() {
+            let store = &state.acp_event_store;
+            let Some(later) = store.handoffs_after(&id, last, &prompts) else {
                 return blocking_failed("replay read failed", "later handoffs");
             };
-            for event in later {
-                model.observe_later_handoff(&event);
+            for (seq, event) in later {
+                model.observe_later_handoff(seq, &event);
             }
         }
         (Vec::new(), Some(model.rows().to_vec()), Default::default())
     } else {
+        let handoffs = q.handoffs == Some(1);
+        page.events
+            .retain(|(_, event)| event.in_raw_stream(true, handoffs));
         // Only the retained reader folds frames, so only it gets their times, and
         // only the frames sent: a scan also reads rows past the page and rows it can't decode.
         let times = match history_identity {
@@ -1029,6 +1036,7 @@ done
                 before: None,
                 view: Some("rows".into()),
                 history_identity: None,
+                handoffs: None,
             };
             let resp = acp_replay(State(state), Path(id), axum::extract::Query(q))
                 .await
@@ -1117,6 +1125,7 @@ done
             before,
             view: Some("rows".into()),
             history_identity: None,
+            handoffs: None,
         };
         let resp = acp_replay(
             State(Arc::clone(state)),
@@ -1210,21 +1219,24 @@ done
             }
             event
         };
-        let failed = |id: &str| Event::PromptHandoffFailed {
+        let failed = |id: &str, attempt| Event::PromptHandoffFailed {
             row_id: id.into(),
             failure: PromptHandoffFailure {
                 outcome: PromptHandoffOutcome::Refused,
                 reason: "worker gone".into(),
+                attempt,
             },
         };
         let log = numbered(vec![
             sent("retried"),
-            failed("retried"),
+            failed("retried", 1),
             sent("retried"),
             sent("lost"),
             agent_message("x", None),
-            failed("lost"),
+            failed("lost", 4),
             sent("delivered"),
+            // Its first write was refused.
+            failed("retried", 1),
         ]);
         let fold = folded(&log);
         let labelled = |rows: &[TranscriptRow]| {
@@ -1292,6 +1304,7 @@ done
                 before: None,
                 view: view.map(str::to_string),
                 history_identity: None,
+                handoffs: None,
             };
             async move {
                 let resp = acp_replay(State(state), Path(id), axum::extract::Query(q))
@@ -1352,6 +1365,7 @@ done
                 before: None,
                 view: None,
                 history_identity: None,
+                handoffs: None,
             };
             let resp = acp_replay(
                 State(Arc::clone(&state)),
@@ -1383,6 +1397,7 @@ done
             before: None,
             view: None,
             history_identity: None,
+            handoffs: None,
         };
         let resp = acp_replay(
             State(Arc::clone(&state)),
@@ -1409,6 +1424,7 @@ done
                 before: None,
                 view: Some("rows".into()),
                 history_identity: None,
+                handoffs: None,
             };
             let resp = acp_replay(
                 State(Arc::clone(&state)),
@@ -1418,6 +1434,36 @@ done
             .await
             .into_response();
             assert_eq!(resp.status(), status, "limit {limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_frames_carry_failed_handoffs_only_when_asked() {
+        use crate::acp::state::test_support::handoff_failed;
+        let (state, id) =
+            state_with_log(&numbered(vec![prompt("a"), handoff_failed(1), prompt("b")]));
+        for view in [None, Some("retained")] {
+            for (handoffs, want) in [(None, vec![1, 3]), (Some(1), vec![1, 2, 3])] {
+                let q = ReplayQuery {
+                    view: view.map(Into::into),
+                    handoffs,
+                    ..Default::default()
+                };
+                let resp = acp_replay(
+                    State(Arc::clone(&state)),
+                    Path(id.clone()),
+                    axum::extract::Query(q),
+                )
+                .await
+                .into_response();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let page: ReplayResponse = serde_json::from_slice(&bytes).unwrap();
+                let seqs: Vec<_> = page.frames.iter().map(|f| f.seq).collect();
+                assert_eq!(seqs, want, "{view:?} {handoffs:?}");
+                assert_eq!((page.highest_seq, page.next_cursor), (3, Some(3)));
+            }
         }
     }
 
@@ -1436,6 +1482,7 @@ done
             before: None,
             view: None,
             history_identity: None,
+            handoffs: None,
         };
         let resp = acp_replay(
             State(Arc::clone(&state)),

@@ -110,6 +110,7 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
       kind: "user_prompt",
       at: now,
       text: String(ev.UserPromptSent.text ?? ""),
+      prompt_seq: seq,
       attachments: ev.UserPromptSent.attachments ?? [],
     };
   }
@@ -159,11 +160,13 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   const pushEvents = (events: unknown[]) => {
     for (const event of events) {
       const at = ++seq;
+      const failed = (event as { PromptHandoffFailed?: { row_id: string; failure: Record<string, unknown> } })
+        .PromptHandoffFailed;
+      const prompt = failed && rowLog.find((r) => r.row.id === failed.row_id)?.row;
+      if (failed) failed.failure.attempt = prompt?.prompt_seq;
       const frame = JSON.stringify({ session_id: sessionId, seq: at, event });
       frameLog.push(frame);
       ws?.send(frame);
-      const failed = (event as { PromptHandoffFailed?: { row_id: string; failure: unknown } }).PromptHandoffFailed;
-      const prompt = failed && rowLog.find((r) => r.row.id === failed.row_id)?.row;
       if (prompt) {
         prompt.handoff_failure = failed.failure;
         ws?.send(JSON.stringify({ kind: "transcript_delta", delta: { Patch: { id: prompt.id, row: prompt } } }));

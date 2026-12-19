@@ -330,7 +330,7 @@ interface LabelledEntry {
   row: ActivityRow;
 }
 
-// A dismissed server label has its entry under the same key, without a row, so it is cleared with them.
+// A dismissed server label has its entry under its `handoffKey` with them, so it is cleared with them.
 const labelledPrefix = (sessionId: string) => `${UNSENT_KEY_PREFIX}${sessionId}:`;
 const isDismissal = (key: string) =>
   parseEntry<{ savedAt: number; dismissed?: true }>(window.localStorage.getItem(key))?.dismissed === true;
@@ -382,8 +382,7 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
     for (const [id, label] of stored ?? []) {
       if (live.has(id)) continue;
       try {
-        const key = labelledPrefix(sessionId) + id;
-        if (!isDismissal(key)) window.localStorage.removeItem(key);
+        window.localStorage.removeItem(labelledPrefix(sessionId) + id);
       } catch {
         labels.set(id, label);
       }
@@ -418,23 +417,21 @@ const storedDismissals = new Map<string, readonly string[]>();
 
 const storeDismissal = (key: string) => safeSetItem(key, JSON.stringify({ savedAt: Date.now(), dismissed: true }));
 
-function syncDismissedLabels(sessionId: string, ids: readonly string[]): void {
+function syncDismissedLabels(sessionId: string, labels: readonly string[]): void {
   const before = storedDismissals.get(sessionId) ?? [];
-  if (ids === before) return;
-  const key = (id: string) => labelledPrefix(sessionId) + id;
-  removePersisted(() => before.filter((id) => !ids.includes(id)).map(key));
+  if (labels === before) return;
   // Left untracked when the write fails, so the next sync retries it.
-  const failed = ids.filter((id) => !before.includes(id) && !storeDismissal(key(id)));
-  storedDismissals.set(sessionId, failed.length === 0 ? ids : ids.filter((id) => !failed.includes(id)));
+  const stored = labels.filter((l) => before.includes(l) || storeDismissal(labelledPrefix(sessionId) + l));
+  storedDismissals.set(sessionId, stored.length === labels.length ? labels : stored);
 }
 
 /** Reading renews the entries, so they expire only with a Session nobody opens. */
 function readDismissedLabels(sessionId: string): string[] {
   const keys = keysWithPrefix(labelledPrefix(sessionId)).filter(isDismissal);
   keys.forEach(storeDismissal);
-  const ids = keys.map((k) => k.slice(labelledPrefix(sessionId).length));
-  storedDismissals.set(sessionId, ids);
-  return ids;
+  const labels = keys.map((k) => k.slice(labelledPrefix(sessionId).length));
+  storedDismissals.set(sessionId, labels);
+  return labels;
 }
 
 /** The Sessions with Structured view state stored in this browser. */
@@ -528,15 +525,12 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
       }
     }
     // Unconfirmed rows and dismissed labels outlive a missing or evicted transcript.
-    const dismissedLabelIds = readDismissedLabels(sessionId);
+    const dismissedLabels = readDismissedLabels(sessionId);
     const loaded = withStoredLabelledRows(
       sessionId,
-      adoptPendingRows(
-        sessionId,
-        withStoredPendingRows(sessionId, { ...(base ?? emptyAcpState()), dismissedLabelIds }),
-      ),
+      adoptPendingRows(sessionId, withStoredPendingRows(sessionId, { ...(base ?? emptyAcpState()), dismissedLabels })),
     );
-    const kept = loaded.queuedPrompts.length + loaded.optimisticRows.length + dismissedLabelIds.length;
+    const kept = loaded.queuedPrompts.length + loaded.optimisticRows.length + dismissedLabels.length;
     if (!base && kept === 0) return undefined;
     return reopenState(normaliseTurnState(loaded));
   } catch {
@@ -658,7 +652,7 @@ export function cacheSet(sessionId: string, value: AcpState): void {
   lruInsert(sessionId, value);
   syncPendingRows(sessionId, value);
   syncLabelledRows(sessionId, value);
-  syncDismissedLabels(sessionId, value.dismissedLabelIds);
+  syncDismissedLabels(sessionId, value.dismissedLabels);
   schedulePersist(sessionId, value);
   notifyStateListeners(sessionId);
 }

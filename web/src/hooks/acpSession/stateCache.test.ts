@@ -599,25 +599,22 @@ describe("Not sent and Not confirmed rows", () => {
   });
 
   it("keeps a dismissed label away across a reload after another tab saved over the state, or once it is evicted", async () => {
-    const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), notSent: true }]);
+    const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
     const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1" });
     for (const other of [true, false]) {
       cacheSet("dismissed", before);
       cacheSet("dismissed", dismissed);
       if (other) writeEntry("dismissed", before as unknown as Record<string, unknown>);
       const reloaded = await reload();
-      expect(reloaded.loadPersistedState("dismissed")?.dismissedLabelIds).toEqual(["p1"]);
+      expect(reloaded.loadPersistedState("dismissed")?.dismissedLabels).toEqual(["p1@4"]);
       reloaded.clearAcpCache("dismissed");
       expect(reloaded.loadPersistedState("dismissed")).toBeUndefined();
       clearAcpCache("dismissed");
     }
-    cacheSet("dismissed", dismissed);
-    cacheSet("dismissed", { ...dismissed, dismissedLabelIds: [] });
-    expect((await reload()).loadPersistedState("dismissed")?.dismissedLabelIds ?? []).toEqual([]);
   });
 
   it("stores a dismissal on the next sync when the first write finds storage full", async () => {
-    const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), notSent: true }]);
+    const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
     const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1" });
     cacheSet("dismissed-full", before);
     const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
@@ -625,20 +622,20 @@ describe("Not sent and Not confirmed rows", () => {
     });
     cacheSet("dismissed-full", dismissed);
     spy.mockRestore();
-    expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabelIds ?? []).toEqual([]);
+    expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabels ?? []).toEqual([]);
     cacheSet("dismissed-full", { ...dismissed, lastSeq: 1 });
-    expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabelIds).toEqual(["p1"]);
+    expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabels).toEqual(["p1@4"]);
   });
 
   it("keeps a dismissal when another tab drops its Not sent row later", async () => {
-    const landed = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), notSent: true }]);
+    const landed = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
     cacheSet("two-tabs", withOptimistic([labelled("p1", "notSent")]));
     const otherTab = await reload();
     expect(otherTab.loadPersistedState("two-tabs")?.optimisticRows).toHaveLength(1);
     cacheSet("two-tabs", landed);
     cacheSet("two-tabs", reducer(landed, { kind: "dismiss_labelled_prompt", id: "p1" }));
     otherTab.cacheSet("two-tabs", landed);
-    expect((await reload()).loadPersistedState("two-tabs")?.dismissedLabelIds).toEqual(["p1"]);
+    expect((await reload()).loadPersistedState("two-tabs")?.dismissedLabels).toEqual(["p1@4"]);
     otherTab.clearAcpCache();
   });
 

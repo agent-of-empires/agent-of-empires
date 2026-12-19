@@ -420,16 +420,18 @@ describe("withOptimisticRows", () => {
     ]);
   });
 
-  it("hides only a dismissed label of a server row", () => {
+  it("hides only the label of the dismissed attempt", () => {
     const rows = [
-      { ...row("a", "user_prompt", "a"), notSent: true as const },
-      { ...row("b", "user_prompt", "b"), outcomeUnknown: true as const },
-      { ...row("c", "user_prompt", "c"), notSent: true as const },
+      { ...row("a", "user_prompt", "a"), promptSeq: 1, notSent: true as const },
+      { ...row("b", "user_prompt", "b"), promptSeq: 2, outcomeUnknown: true as const },
+      { ...row("c", "user_prompt", "c"), promptSeq: 3, notSent: true as const },
     ];
     const labels = (dismissed: string[]) =>
       withoutDismissedLabels(rows, dismissed).map((r) => !!(r.notSent || r.outcomeUnknown));
     expect(labels([])).toEqual([true, true, true]);
-    expect(labels(["a", "b"])).toEqual([false, false, true]);
+    expect(labels(["a@1", "b@2"])).toEqual([false, false, true]);
+    // `c` failed again after its dismissed attempt.
+    expect(labels(["c@1"])).toEqual([true, true, true]);
   });
 
   it.each([

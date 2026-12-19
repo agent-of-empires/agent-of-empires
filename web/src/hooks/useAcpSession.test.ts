@@ -605,7 +605,7 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     lastSocket().drop();
     await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
     await flushAsync();
-    expect(lastSocket().url).toContain("/acp/ws?since=50&");
+    expect(lastSocket().url).toContain("/acp/ws?since=50&handoffs=1&");
   });
 
   it("drops an older page still in flight when the cursor reset reloads the tail", async () => {

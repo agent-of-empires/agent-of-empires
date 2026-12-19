@@ -34,8 +34,8 @@ use crate::acp::state::{
     PendingWakeup, PlanStepStatus, SessionNotice, SessionUsage, SubagentRecord, SubagentState,
 };
 use crate::acp::transcript::{
-    merge_transcript_rows, patch_transcript_row, prepend_transcript_rows, upsert_transcript_row,
-    TranscriptDelta, TranscriptRow, TranscriptRowKind,
+    label_handoff, merge_transcript_rows, patch_transcript_row, prepend_transcript_rows,
+    upsert_transcript_row, TranscriptDelta, TranscriptRow, TranscriptRowKind,
 };
 
 #[derive(Debug, Clone)]
@@ -292,6 +292,16 @@ impl AcpTranscript {
     pub fn prepend_older_rows(&mut self, rows: Vec<TranscriptRow>) {
         prepend_transcript_rows(&mut self.server_rows, rows);
         self.projection_revision += 1;
+    }
+
+    /// Label a held prompt whose failed handoff no row update brought: its row
+    /// lay below the socket's replay.
+    pub fn label_failed_handoff(&mut self, event: &crate::acp::state::Event) {
+        if let crate::acp::state::Event::PromptHandoffFailed { row_id, failure } = event {
+            if label_handoff(&mut self.server_rows, row_id, failure).is_some() {
+                self.projection_revision += 1;
+            }
+        }
     }
 
     /// The ordered transcript rows, as the daemon folded them.

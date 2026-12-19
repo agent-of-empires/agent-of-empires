@@ -214,11 +214,11 @@ export function AcpRuntime({
     () =>
       withOptimisticRows(
         acp.state.activity,
-        withoutDismissedLabels(windowedActivity, acp.state.dismissedLabelIds),
+        withoutDismissedLabels(windowedActivity, acp.state.dismissedLabels),
         acp.state.optimisticRows,
         hasMoreOlder,
       ),
-    [windowedActivity, acp.state.dismissedLabelIds, acp.state.optimisticRows, acp.state.activity, hasMoreOlder],
+    [windowedActivity, acp.state.dismissedLabels, acp.state.optimisticRows, acp.state.activity, hasMoreOlder],
   );
 
   // A send nothing kept goes back in the Session's composer on screen when it settles (after a reopen, another

@@ -302,7 +302,7 @@ impl HttpClient {
         limit: u64,
     ) -> Result<ReplayResponse, HttpError> {
         let url = format!(
-            "{}/api/sessions/{}/acp/replay?since={}&limit={}",
+            "{}/api/sessions/{}/acp/replay?since={}&limit={}&handoffs=1",
             self.endpoint.base_url,
             path_segment(session_id)?,
             since,
@@ -321,7 +321,7 @@ impl HttpClient {
         identity: Option<&str>,
     ) -> Result<ReplayResponse, HttpError> {
         let url = format!(
-            "{}/api/sessions/{}/acp/replay?since={since}&limit={limit}&view=retained",
+            "{}/api/sessions/{}/acp/replay?since={since}&limit={limit}&view=retained&handoffs=1",
             self.endpoint.base_url,
             path_segment(session_id)?,
         );

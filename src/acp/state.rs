@@ -447,6 +447,16 @@ impl Event {
             cause: None,
         }
     }
+
+    /// Whether a client that asked for raw `frames`, failed `handoffs` or both gets this event
+    /// raw. Failed handoffs need `handoffs=1`: older clients of the same protocol version
+    /// can't decode them.
+    pub(crate) fn in_raw_stream(&self, frames: bool, handoffs: bool) -> bool {
+        match self {
+            Self::PromptHandoffFailed { .. } => handoffs,
+            _ => frames,
+        }
+    }
 }
 
 /// Why aoe refused a session whose adapter failed the compatibility check
@@ -1052,6 +1062,8 @@ pub enum PromptHandoffOutcome {
 pub struct PromptHandoffFailure {
     pub outcome: PromptHandoffOutcome,
     pub reason: String,
+    /// The seq the prompt was stored at. A retry under the same id has its own.
+    pub attempt: u64,
 }
 
 /// A state mutation, persisted verbatim in the event log.
@@ -2316,6 +2328,18 @@ pub(crate) mod test_support {
             origin_plugin: None,
             origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
+        }
+    }
+
+    /// The failed handoff of the prompt stored at `attempt` without an id.
+    pub(crate) fn handoff_failed(attempt: u64) -> Event {
+        Event::PromptHandoffFailed {
+            row_id: format!("user-seq-{attempt}"),
+            failure: super::PromptHandoffFailure {
+                outcome: super::PromptHandoffOutcome::Refused,
+                reason: "worker gone".into(),
+                attempt,
+            },
         }
     }
 

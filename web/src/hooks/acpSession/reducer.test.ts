@@ -244,7 +244,7 @@ describe("a labelled prompt whose row is gone", () => {
   const land: Action = { kind: "transcript_append", row: row("p1", { text: "lost" }) };
   const label = (outcome: "notSent" | "outcomeUnknown"): Action => ({
     kind: "transcript_patch",
-    row: row("p1", { text: "lost", [outcome]: true, sendFailure: "worker gone" }),
+    row: row("p1", { text: "lost", promptSeq: 4, [outcome]: true, sendFailure: "worker gone" }),
   });
   const labels = (s: AcpState) =>
     s.optimisticRows
@@ -287,11 +287,25 @@ describe("a labelled prompt whose row is gone", () => {
     },
   );
 
-  it("remembers a dismissed server label through a reset, until a retry replaces the row", () => {
-    const dismissed = sent(land, label("notSent"), { kind: "dismiss_labelled_prompt", id: "p1" }, { kind: "reset" });
-    expect(dismissed.dismissedLabelIds).toEqual(["p1"]);
-    expect(run(dismissed, label("notSent")).dismissedLabelIds).toEqual(["p1"]);
-    expect(run(dismissed, land, label("notSent")).dismissedLabelIds).toEqual([]);
+  it("remembers the dismissed label's attempt through a reset", () => {
+    const dismiss: Action = { kind: "dismiss_labelled_prompt", id: "p1" };
+    expect(sent(land, label("notSent"), dismiss, { kind: "reset" }).dismissedLabels).toEqual(["p1@4"]);
+    expect(sent(land, dismiss).dismissedLabels).toEqual([]);
+  });
+
+  it("labels a held prompt from a raw failure, whose row the replayed page lacks, for its own attempt only", () => {
+    const held = sent({ kind: "transcript_append", row: row("p1", { text: "lost", promptSeq: 4 }) });
+    const failed = (seq: number, attempt: number): AcpFrame => ({
+      session_id: "s",
+      seq,
+      event: { PromptHandoffFailed: { row_id: "p1", failure: { outcome: "refused", reason: "worker gone", attempt } } },
+    });
+    const later = row("later", { text: "next" });
+    expect(labels(run(held, { kind: "frames", frames: [failed(90, 4)], rows: [later] }))).toEqual([["p1", "notSent"]]);
+    expect(labels(run(held, { kind: "frame", frame: failed(90, 4) }))).toEqual([["p1", "notSent"]]);
+    expect(labels(run(held, { kind: "frame", frame: failed(90, 3) }))).toEqual([]);
+    const retried = row("p1", { text: "lost", promptSeq: 95 });
+    expect(labels(run(held, { kind: "frames", frames: [failed(90, 4)], rows: [retried] }))).toEqual([]);
   });
 
   it("is added back after the last row, with its text", () => {

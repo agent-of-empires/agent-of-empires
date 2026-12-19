@@ -107,13 +107,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
     }
 
+    /// Returns whether the event was stored.
     pub(crate) fn publish_prompt_handoff_failed(
         &self,
         session_id: &str,
         row_id: String,
         failure: PromptHandoffFailure,
-    ) {
-        self.publish_next(session_id, &Event::PromptHandoffFailed { row_id, failure });
+    ) -> bool {
+        let event = Event::PromptHandoffFailed { row_id, failure };
+        publish_next_persisted(self.sink.as_ref(), &self.next_seqs, session_id, &event).1
     }
 
     /// Publish `Stopped { reason }` only if `expected_seq` is still the

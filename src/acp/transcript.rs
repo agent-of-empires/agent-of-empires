@@ -47,6 +47,9 @@ pub struct TranscriptRow {
     /// only sees this row (snapshot or replay) still settles their optimistic rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged_prompt_ids: Vec<String>,
+    /// The seq a `user_prompt` row's prompt was stored at; a retry under the same id moves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_seq: Option<u64>,
     /// Set on a `user_prompt` row the Daemon could not confirm handing to the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_failure: Option<PromptHandoffFailure>,
@@ -515,14 +518,22 @@ impl TranscriptModel {
 
     /// Settle a page's prompt by an event past the page: a failed handoff labels it, a retry
     /// under the same id clears that.
-    pub(crate) fn observe_later_handoff(&mut self, event: &Event) {
-        let (id, failure) = match event {
-            Event::PromptHandoffFailed { row_id, failure } => (Some(row_id), Some(failure)),
-            Event::UserPromptSent { prompt_id, .. } => (prompt_id.as_ref(), None),
-            _ => return,
-        };
-        if let Some(row) = self.rows.iter_mut().find(|r| Some(&r.id) == id) {
-            row.handoff_failure = failure.cloned();
+    pub(crate) fn observe_later_handoff(&mut self, seq: u64, event: &Event) {
+        match event {
+            Event::PromptHandoffFailed { row_id, failure } => {
+                label_handoff(&mut self.rows, row_id, failure);
+            }
+            Event::UserPromptSent { prompt_id, .. } => {
+                let row = self
+                    .rows
+                    .iter_mut()
+                    .find(|r| Some(&r.id) == prompt_id.as_ref());
+                if let Some(row) = row {
+                    row.prompt_seq = Some(seq);
+                    row.handoff_failure = None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -733,6 +744,7 @@ impl TranscriptModel {
                     row.origin_plugin = origin_plugin.clone();
                     row.origin_session = origin_session.clone();
                     row.merged_prompt_ids = merged_prompt_ids.clone();
+                    row.prompt_seq = Some(seq);
                     // A queue drain that failed after publishing retries with the same ids.
                     match self.rows.iter_mut().find(|r| r.id == row.id) {
                         Some(existing) => {
@@ -745,13 +757,8 @@ impl TranscriptModel {
                 }
             }
             Event::PromptHandoffFailed { row_id, failure } => {
-                match self.rows.iter_mut().find(|r| r.id == *row_id) {
-                    Some(row) => {
-                        row.handoff_failure = Some(failure.clone());
-                        vec![patch(row)]
-                    }
-                    None => Vec::new(),
-                }
+                let row = label_handoff(&mut self.rows, row_id, failure);
+                row.map(|row| patch(row)).into_iter().collect()
             }
             Event::UserDiffCommentsPrompt {
                 intro,
@@ -1385,6 +1392,7 @@ impl TranscriptRow {
             origin_plugin: None,
             origin_session: None,
             merged_prompt_ids: Vec::new(),
+            prompt_seq: None,
             handoff_failure: None,
             diff_comments: None,
             elicitation_answers: Vec::new(),
@@ -1643,6 +1651,20 @@ fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
         }
     }
     incoming
+}
+
+/// Label the prompt if its row still shows the attempt that failed.
+pub(crate) fn label_handoff<'a>(
+    rows: &'a mut [TranscriptRow],
+    row_id: &str,
+    failure: &PromptHandoffFailure,
+) -> Option<&'a mut TranscriptRow> {
+    let attempt = Some(failure.attempt);
+    let row = rows
+        .iter_mut()
+        .find(|r| r.id == row_id && r.prompt_seq == attempt)?;
+    row.handoff_failure = Some(failure.clone());
+    Some(row)
 }
 
 /// Replace the row with `row.id` by the server's full row, appending when absent.
@@ -2557,21 +2579,25 @@ mod tests {
         assert_eq!(m.rows().len(), 1);
 
         // A failed handoff labels its own prompt until a retry replaces the row.
-        let failed = |row_id: &str| Event::PromptHandoffFailed {
+        let failed = |row_id: &str, attempt| Event::PromptHandoffFailed {
             row_id: row_id.into(),
             failure: PromptHandoffFailure {
                 outcome: crate::acp::state::PromptHandoffOutcome::Refused,
                 reason: "worker gone".into(),
+                attempt,
             },
         };
-        assert!(m.apply_event(10, &failed("another page's")).is_empty());
-        let deltas = m.apply_event(11, &failed("q1"));
+        assert!(m.apply_event(10, &failed("another page's", 9)).is_empty());
+        let deltas = m.apply_event(11, &failed("q1", 9));
         assert!(matches!(
             deltas.as_slice(),
             [TranscriptDelta::Patch { row, .. }]
                 if row.handoff_failure.as_ref().is_some_and(|f| f.reason == "worker gone")
         ));
         m.apply_event(12, &retry);
+        assert_eq!(m.rows()[0].handoff_failure, None);
+        // Stored late, the first attempt's failure says nothing about the retry.
+        assert!(m.apply_event(13, &failed("q1", 9)).is_empty());
         assert_eq!(m.rows()[0].handoff_failure, None);
 
         let m = fold([Event::UserDiffCommentsPrompt {

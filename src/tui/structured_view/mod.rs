@@ -213,7 +213,7 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
     let http = HttpClient::new(endpoint.clone()).context("build structured view HTTP client")?;
 
     // `frames=0`: this view renders the server's folded projections, so the
-    // daemon skips forwarding the session's whole event history on open.
+    // daemon forwards none of its event history raw, failed handoffs aside.
     let ws_result = ws_connect_projections_only(&endpoint, session_id, 0).await;
 
     let (ws, ws_err) = match ws_result {
@@ -506,9 +506,9 @@ async fn apply_ws_message(
 ) -> bool {
     let mut turn_ended = false;
     match msg {
-        // Raw frames still stream (they feed `aoe acp tail`); the view renders
-        // the two server-folded projections instead.
-        Ok(WsMessage::Frame(_)) => {}
+        // The view renders the two server-folded projections, so the only raw
+        // frames it asks for are failed handoffs.
+        Ok(WsMessage::Frame(frame)) => state.transcript.label_failed_handoff(&frame.event),
         Ok(WsMessage::ReducedState {
             seq,
             state: reduced,
@@ -2356,7 +2356,7 @@ async fn clear_queue(state: &mut StructuredViewState, toast_deadline: &mut Optio
 }
 
 /// Open the session WebSocket for a view that reads only the folded
-/// projections, so the daemon skips forwarding the raw event frames.
+/// projections, so the daemon forwards only failed handoffs raw.
 async fn ws_connect_projections_only(
     endpoint: &DaemonEndpoint,
     session_id: &str,
@@ -3585,6 +3585,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(queries.lock().unwrap().len(), 3);
+        server.abort();
+    }
+
+    /// After a reconnect the snapshot starts past a prompt already on screen.
+    #[tokio::test]
+    async fn a_raw_failed_handoff_labels_a_held_prompt_for_its_own_attempt() {
+        use crate::acp::state::test_support::{handoff_failed, prompt};
+        let (mut state, _, server) = history_server(1).await;
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        model.apply_event(1, &prompt("lost"));
+        state.transcript.merge_server_rows(model.rows().to_vec());
+        state.transcript.oldest_seq = 1;
+        let failed = |attempt, seq| {
+            let mut event = handoff_failed(attempt);
+            if let crate::acp::state::Event::PromptHandoffFailed { row_id, .. } = &mut event {
+                *row_id = "user-seq-1".into();
+            }
+            Ok(WsMessage::Frame(std::sync::Arc::new(
+                crate::acp::protocol::AcpBroadcastFrame {
+                    session_id: "s-1".into(),
+                    seq,
+                    event: std::sync::Arc::new(event),
+                    worker_generation: None,
+                    sidebar_status: None,
+                    recorded_at: None,
+                },
+            )))
+        };
+        let labelled =
+            |state: &StructuredViewState| state.transcript.rows()[0].handoff_failure.is_some();
+        let revision = state.transcript.projection_revision();
+
+        apply_ws_message(&mut state, &mut None, failed(9, 90)).await;
+        assert!(!labelled(&state), "another attempt's failure");
+        assert_eq!(state.transcript.projection_revision(), revision);
+
+        apply_ws_message(&mut state, &mut None, failed(1, 91)).await;
+        assert!(state.transcript.projection_revision() > revision);
+        let snapshot = WsMessage::TranscriptSnapshot {
+            rows: vec![chunk_row(92)],
+            seq: 92,
+            base_seq: 89,
+            has_more_history: false,
+        };
+        apply_ws_message(&mut state, &mut None, Ok(snapshot)).await;
+        assert_eq!(row_ids(&state), ["user-seq-1", "msg-92"]);
+        assert!(labelled(&state));
         server.abort();
     }
 

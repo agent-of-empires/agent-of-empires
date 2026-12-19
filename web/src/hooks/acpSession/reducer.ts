@@ -9,6 +9,8 @@ import {
   mergePrependedActivity,
   mergeServerRows,
   mergeSnapshotRows,
+  handoffKey,
+  labelFailedHandoff,
   patchServerRow,
   reduceFrames,
   summarizeAnswers,
@@ -176,19 +178,12 @@ function receiptError(state: AcpState, o: ActivityRow): AcpState["interactionErr
 
 const isLabelled = (r: ActivityRow) => r.notSent === true || r.outcomeUnknown === true;
 
-/** Drops a strip error its prompt's server row now says as a label, and a dismissal whose row a retry replaced. */
+/** Drops a strip error its prompt's server row now says as a label. */
 function settleLabels(state: AcpState): AcpState {
-  const { interactionError, dismissedLabelIds, activity } = state;
-  const id = interactionError?.promptId;
-  let next = state;
-  if (id && activity.some((r) => isLabelled(r) && (r.id === id || r.mergedPromptIds?.includes(id))))
-    next = { ...next, interactionError: null };
-  if (dismissedLabelIds.some((d) => activity.some((r) => r.id === d && !isLabelled(r))))
-    next = {
-      ...next,
-      dismissedLabelIds: dismissedLabelIds.filter((d) => !activity.some((r) => r.id === d && !isLabelled(r))),
-    };
-  return next;
+  const id = state.interactionError?.promptId;
+  return id && state.activity.some((r) => isLabelled(r) && (r.id === id || r.mergedPromptIds?.includes(id)))
+    ? { ...state, interactionError: null }
+    : state;
 }
 
 /**
@@ -309,10 +304,15 @@ function labelledPrompt(
   };
 }
 
+function labelFailedHandoffs(state: AcpState, frames: readonly AcpFrame[]): AcpState {
+  const activity = frames.reduce((rows, frame) => labelFailedHandoff(rows, frame.event), state.activity);
+  return activity === state.activity ? state : settleLabels({ ...state, activity });
+}
+
 export function reducer(state: AcpState, action: Action): AcpState {
   switch (action.kind) {
     case "frame":
-      return applyEvent(state, action.frame);
+      return labelFailedHandoffs(applyEvent(state, action.frame), [action.frame]);
     case "reduced_state":
       return applyReducedState(state, action.state, action.unchanged, action.seq);
     case "frames": {
@@ -320,6 +320,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
       let next = action.frames.reduce(applyEvent, state);
       if (action.rows && action.rows.length > 0)
         next = withServerRows(next, mergeServerRows(next.activity, action.rows));
+      next = labelFailedHandoffs(next, action.frames);
       if (action.oldestSeq != null && state.oldestSeq === 0) return { ...next, oldestSeq: action.oldestSeq };
       return next;
     }
@@ -334,7 +335,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return {
         ...emptyAcpState(),
         optimisticRows: state.optimisticRows.filter((r) => r.notSent || r.unconfirmed),
-        dismissedLabelIds: state.dismissedLabelIds,
+        dismissedLabels: state.dismissedLabels,
       };
     case "drop_rows":
       return { ...state, activity: [], oldestSeq: 0 };
@@ -477,9 +478,9 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return {
         ...state,
         optimisticRows: state.optimisticRows.filter((r) => r.id !== action.id || (!r.notSent && !r.unconfirmed)),
-        dismissedLabelIds: state.activity.some((r) => r.id === action.id && isLabelled(r))
-          ? state.dismissedLabelIds.concat(action.id)
-          : state.dismissedLabelIds,
+        dismissedLabels: state.dismissedLabels.concat(
+          state.activity.filter((r) => r.id === action.id && isLabelled(r)).map(handoffKey),
+        ),
       };
     case "mark_prompt_not_sent":
     case "mark_prompt_unconfirmed": {

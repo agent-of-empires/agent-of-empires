@@ -1,9 +1,9 @@
-import type { ActivityRow } from "../../lib/acpTypes";
+import { handoffKey, type ActivityRow } from "../../lib/acpTypes";
 
 export function withoutDismissedLabels(rows: ActivityRow[], dismissed: readonly string[]): ActivityRow[] {
   if (dismissed.length === 0) return rows;
   return rows.map((r) => {
-    if (!dismissed.includes(r.id)) return r;
+    if (!dismissed.includes(handoffKey(r))) return r;
     const { notSent: _notSent, outcomeUnknown: _unknown, ...row } = r;
     return row;
   });
