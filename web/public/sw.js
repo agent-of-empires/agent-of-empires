@@ -102,7 +102,8 @@ self.addEventListener("fetch", (e) => {
 // payload goes to it as an in-app toast instead of an OS notification. Not on
 // Apple's push service: WebKit revokes the subscription after a few pushes that
 // show no notification, so those always show one. The server likewise never
-// sends silent "clear" pushes to Apple endpoints.
+// sends silent "clear" pushes to Apple endpoints. A plugin can also ask for no
+// toast (`toast: false`), which shows the OS notification instead.
 // Per-tag high-water mark of the latest seq we've shown or cleared. Lets an
 // out-of-order older notify (delivered AFTER a newer clear) be dropped instead
 // of resurrecting a handled request's notification: getNotifications only sees
@@ -249,7 +250,7 @@ self.addEventListener("push", (event) => {
       const focusSession = focused ? focusSessionOf(focused) : null;
       const inScope = !focusSession || focusSession === payload.session_id;
       const apple = await mustShowNotification();
-      const toast = focused && inScope && !apple;
+      const toast = focused && inScope && !apple && payload.toast !== false;
       // Drop a notify older than a clear or notify seen for this tag. Checked last: the newer one may come in while
       // this one waits above.
       if (isStaleSeq(tag, payload.seq)) return handleStale(tag, title);

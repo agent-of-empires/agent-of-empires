@@ -85,6 +85,20 @@ describe("service worker push handler (#2491)", () => {
     expect(postMessage.mock.calls).toEqual(shows ? [] : [[{ type: "aoe-push", payload }]]);
   });
 
+  it.each<[string, boolean | undefined, boolean]>([
+    ["asks for no toast", false, true],
+    ["allows a toast", true, false],
+    ["says nothing about toasts", undefined, false],
+  ])("with a focused client, a push that %s", async (_label, toast, shows) => {
+    const { handlers, showNotification, matchAll } = loadSw();
+    const postMessage = vi.fn();
+    matchAll.mockResolvedValue([{ visibilityState: "visible", focused: true, postMessage }]);
+    const tag = "plugin:acme.desks:c-1";
+    await dispatchPush(handlers, { title: "Ship it?", tag, session_id: "", seq: 1, toast });
+    expect(showNotification).toHaveBeenCalledTimes(shows ? 1 : 0);
+    expect(postMessage).toHaveBeenCalledTimes(shows ? 0 : 1);
+  });
+
   it.each<[string, string, string, boolean]>([
     ["its own session", "/session/s1?focus=1", "s1", false],
     ["another session", "/session/s1?focus=1", "s2", true],

@@ -29,6 +29,8 @@ pub(crate) struct PhonePush {
     /// Names the plugin, so one plugin's tag never replaces another's or a Session's notification.
     pub tag: String,
     pub target: PushTarget,
+    /// Whether aoe's own screens show the message too; only then does their use hold the push back.
+    pub toast: bool,
 }
 
 /// What a tap opens.
@@ -56,6 +58,7 @@ impl PhonePush {
             // A plugin id has no colon, and no other tag starts with `plugin:`.
             tag: format!("plugin:{plugin_id}:{tag}"),
             target,
+            toast: true,
         }
     }
 
