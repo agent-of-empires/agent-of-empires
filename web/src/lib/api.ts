@@ -256,6 +256,8 @@ export interface SessionsEnvelope {
   group_order?: Record<string, string[]>;
   /** Trashed rows in the whole snapshot; the list itself omits them. */
   trashed_count?: number;
+  /** The Daemon couldn't read everything, so a Session missing here may still exist. */
+  incomplete?: boolean;
   cursor: RuntimeCursor;
 }
 
@@ -1033,8 +1035,11 @@ export interface PluginAgentKey {
 export interface PluginAgentLaunch {
   aliases?: string[];
   oneshot_flag?: string;
+  oneshot_flag_takes_prompt?: boolean;
   instruction_flag?: string;
   model_flag?: string;
+  session_name_flag?: string;
+  oneshot_cheap_model?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
@@ -1065,6 +1070,7 @@ export interface PluginAgentProfile {
   skills?: boolean;
   subagent_tool_names?: string[];
   mcp_prefixes?: string[];
+  mcp_title_separator?: string | null;
   card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
   special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
@@ -1096,6 +1102,16 @@ export interface PluginAgentPaneRule {
   regex?: string;
 }
 
+export interface PluginAgentSandboxMount {
+  host_dir: string;
+  container_dir: string;
+  copy_files?: string[];
+  copy_dirs?: string[];
+  preserve_files?: string[];
+  follow_imports_in?: string[];
+  home_seed_files?: { name: string; seed: string }[];
+}
+
 export interface PluginAgentIntegration {
   tool: string;
   acp?: PluginAcpDeclaration;
@@ -1106,6 +1122,7 @@ export interface PluginAgentIntegration {
   detection?: { mode: "native_only" | "native_or_pane"; pane?: PluginAgentPaneRule[] };
   profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
+  sandbox_mounts?: PluginAgentSandboxMount[];
 }
 
 /** Structured disclosure for a capability-expanding plugin update, mirroring the
@@ -1342,6 +1359,8 @@ export type PluginUiSlot =
  *  `slot`; the dashboard renders it (no plugin code runs here). */
 export interface PluginUiEntry {
   plugin_id: string;
+  /** The plugin's manifest display name, resolved by the Daemon when present. */
+  plugin_name?: string;
   slot: PluginUiSlot;
   id: string;
   session_id?: string;
@@ -1380,8 +1399,10 @@ export interface PluginPage {
   deep_link?: boolean;
   /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
   placement?: "header" | "sidebar";
-  /** The page offers split view, showing the session it opens below itself. Absent on older daemons. */
+  /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
   split_view?: boolean;
+  /** The page's `visible_when` setting is off: no list shows it, and its URL still opens it. Absent on older daemons. */
+  hidden?: boolean;
 }
 
 export interface PluginUiState {
@@ -1391,6 +1412,10 @@ export interface PluginUiState {
   pages?: PluginPage[];
   /** Mutation counter per plugin, then per scope (session id, or `""` for global). Absent on older daemons. */
   revisions?: Record<string, Record<string, number>>;
+  /** Changes when the active plugin registry changes, even without new entries. Absent on older daemons. */
+  registry_revision?: number;
+  /** Changes when the effective configuration changes, even without new entries. Absent on older daemons. */
+  config_revision?: number;
 }
 
 /** A plugin's sessions in its worker's `sessions.list` row shape; null unless it declares `session.read`. */
@@ -1474,6 +1499,28 @@ export async function invokePluginAction(
     return { baselineRevision: typeof revision === "number" ? revision : null };
   } catch {
     return null;
+  }
+}
+
+/** A declared call may run for 60 s; the rest is for moving up to 16 MiB each way. */
+const PLUGIN_WORKER_CALL_TIMEOUT_MS = 180_000;
+
+/** Calls a worker method the plugin's manifest lists in `provider_calls` and returns its reply. A failure carries
+ *  the Daemon's reason, or none when the Daemon gave no readable answer. */
+export async function callPluginWorker(
+  pluginId: string,
+  name: string,
+  params: Record<string, unknown>,
+): Promise<{ ok: true; result: unknown } | { ok: false; message?: string }> {
+  try {
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/provider-calls/${encodeURIComponent(name)}`, {
+      ...jsonInit("POST", params),
+      signal: AbortSignal.timeout(PLUGIN_WORKER_CALL_TIMEOUT_MS),
+    });
+    if (res.ok) return { ok: true, result: await res.json() };
+    return { ok: false, message: stringField((await res.json()) as Payload | null, "message") };
+  } catch {
+    return { ok: false };
   }
 }
 
@@ -1673,12 +1720,22 @@ export async function markVolumeIgnoresGlobsAcknowledged(): Promise<boolean> {
 
 // --- Profile management ---
 
-export async function createProfile(name: string): Promise<boolean> {
+/** A Profile Create or rename: taken, or why not, as the Daemon said it (trimmed), its bare status, or no answer. */
+export type ProfileWrite = { ok: true } | { ok: false; message?: string; status?: number };
+
+async function profileWrite(url: string, init: RequestInit): Promise<ProfileWrite> {
   try {
-    return await fetchOk("/api/profiles", jsonInit("POST", { name }));
+    const reply = await send(url, init);
+    if (reply.ok) return { ok: true };
+    const message = stringField(reply.payload, "message")?.trim().slice(0, 200);
+    return { ok: false, message: message || undefined, status: reply.status };
   } catch {
-    return false;
+    return { ok: false };
   }
+}
+
+export function createProfile(name: string): Promise<ProfileWrite> {
+  return profileWrite("/api/profiles", jsonInit("POST", { name }));
 }
 
 export async function deleteProfile(name: string): Promise<boolean> {
@@ -1689,12 +1746,8 @@ export async function deleteProfile(name: string): Promise<boolean> {
   }
 }
 
-export async function renameProfile(name: string, newName: string): Promise<boolean> {
-  try {
-    return await fetchOk(`/api/profiles/${encodeURIComponent(name)}/rename`, jsonInit("PATCH", { new_name: newName }));
-  } catch {
-    return false;
-  }
+export function renameProfile(name: string, newName: string): Promise<ProfileWrite> {
+  return profileWrite(`/api/profiles/${encodeURIComponent(name)}/rename`, jsonInit("PATCH", { new_name: newName }));
 }
 
 export function setDefaultProfile(name: string): Promise<boolean> {
@@ -1802,6 +1855,8 @@ export interface ServerAbout {
    *  web UI; cross-device since it lives in config.toml. */
   acp_show_tool_durations: boolean;
   acp_wrap_tool_output: boolean;
+  /** Resolved `acp.show_message_times`: whether the Structured view shows when each message was sent. */
+  acp_show_message_times: boolean;
   /** Active-profile event retention cap; 0 is unlimited. Also bounds client activity. */
   acp_replay_events: number;
   /** Resolved `acp.compaction_reminder` from the active profile's
@@ -1844,9 +1899,10 @@ export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {
   return fetchJson<ServerAbout>("/api/about", { signal });
 }
 
-/** The current daemon run's id, read fresh right before a create's first send. */
-export async function fetchCreateBootId(): Promise<string | null> {
-  return (await fetchAbout())?.create_boot_id ?? null;
+/** The current daemon run and the Profile it serves, read fresh right before a create's first send. */
+export async function fetchCreateOrigin(): Promise<{ bootId: string | null; profile?: string }> {
+  const about = await fetchAbout();
+  return { bootId: about?.create_boot_id ?? null, profile: about?.profile };
 }
 
 export interface TelemetryStatus {
@@ -2924,7 +2980,11 @@ export async function fetchAgentExtensionOffer(query: {
 export async function decideAgentExtension(
   decision: AgentExtensionDecision,
 ): Promise<{ ok: boolean; code?: string; message?: string }> {
-  const result = await okWithMessage("/api/plugins/agent-extensions/decision", jsonInit("POST", decision));
+  // The create waits on this answer, so one that never comes must count as failed.
+  const result = await okWithMessage("/api/plugins/agent-extensions/decision", {
+    ...jsonInit("POST", decision),
+    signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+  });
   return { ok: result.ok, code: result.code, message: result.message };
 }
 
@@ -3484,6 +3544,35 @@ export async function answerAccessRequest(
     return { ok: false, code: res.headers.get("AoE-Error-Code") ?? body?.error, message: body?.message };
   } catch {
     return { ok: false };
+  }
+}
+
+/** How an answer to a plugin prompt ended. `gone`: no longer open (answered elsewhere, expired
+ *  or withdrawn). `elevation`: Allow needs the passphrase, which the fetch interceptor asks for.
+ *  `refused`: the daemon refused it, the prompt is still open. `unconfirmed`: no receipt came
+ *  back, so the daemon may have passed the answer on. */
+export type PluginPromptAnswer =
+  | { outcome: "answered"; mutation: SessionMutation | null }
+  | { outcome: "gone" | "elevation" | "refused" | "unconfirmed" };
+
+export async function answerPluginPrompt(id: string, promptId: number, accept: boolean): Promise<PluginPromptAnswer> {
+  let res: Response;
+  try {
+    res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/plugin-prompts/${encodeURIComponent(String(promptId))}`,
+      jsonInit("POST", { accept }),
+    );
+  } catch {
+    return { outcome: "unconfirmed" };
+  }
+  if (res.status === 404) return { outcome: "gone" };
+  if (res.status === 403 && res.headers.get("AoE-Error-Code") === "elevation_required") return { outcome: "elevation" };
+  if (res.status >= 500) return { outcome: "unconfirmed" };
+  if (!res.ok) return { outcome: "refused" };
+  try {
+    return { outcome: "answered", mutation: await sessionMutation(res) };
+  } catch {
+    return { outcome: "answered", mutation: null };
   }
 }
 

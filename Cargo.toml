@@ -3,7 +3,7 @@ members = [".", "xtask", "aoe-settings-derive", "aoe-plugin-api", "aoe-daemon-cl
 
 [package]
 name = "agent-of-empires"
-version = "1.28.0"
+version = "1.30.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Agent of Empires Contributors"]
@@ -70,15 +70,15 @@ nucleo-matcher = "0.3"
 # Shell-style splitting of custom-agent ACP command strings into argv
 shell-words = "1.1"
 
-# Insertion-ordered id → Instance map for HomeView.instances.
-indexmap = "2"
+# Insertion-ordered maps: HomeView.instances and prompt receipts (stored order needs serde_json's preserve_order).
+indexmap = { version = "2", features = ["serde"] }
 
 # Error handling
 thiserror = "2.0"
 anyhow = "1.0"
 
-# Resolves the IANA zone a usage-limit message names; the bundled database keeps it host-independent.
-jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# Resolves named zones from the bundled database, and the host's own zone for message times.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 
 # UUID generation
 uuid = { version = "1.23", features = ["v4", "serde"] }
@@ -222,13 +222,6 @@ default = ["default-plugins", "vendored"]
 vendored = ["git2/vendored-openssl", "rusqlite/bundled", "xz2/static"]
 # Compatibility flag for default plugin selection.
 default-plugins = []
-# Gates the `e2e` test target (tests/e2e/main.rs). Off by default so CI can run
-# the suite as two parallel shards without enumerating every non-e2e test
-# binary: `cargo test` runs everything except e2e (the target is skipped when
-# the feature is off), and `cargo test --features e2e-tests --test e2e` runs
-# e2e only. Naming the target explicitly (`cargo test --test e2e`) without the
-# feature errors loudly rather than skipping silently.
-e2e-tests = []
 # Embedded web dashboard. Builds `web/dist` in build.rs (needs Node and npm),
 # serves it from `src/server/assets.rs`, and registers the `aoe.web` builtin.
 # Without it the daemon still runs and answers `/api/*`; only the dashboard
@@ -292,14 +285,12 @@ codegen-units = 16
 debug-assertions = false
 
 [[test]]
-# Explicit target so the `e2e-tests` feature gate applies. Without this entry
-# Cargo auto-discovers tests/e2e/main.rs unconditionally; the gate lets CI split
-# the suite into "everything except e2e" and "e2e only" shards. The other
-# test targets (the consolidated `integration` harness and the standalone
-# `branch_exists_spawn_failure`) stay auto-discovered.
+# `test = false` keeps e2e out of `cargo test`, `cargo nextest run` and
+# `--all-targets`; name it with `--test e2e`. A feature would do the same but build
+# the library a second time (#7397). Other test targets stay auto-discovered.
 name = "e2e"
 path = "tests/e2e/main.rs"
-required-features = ["e2e-tests"]
+test = false
 
 [[bin]]
 name = "aoe"

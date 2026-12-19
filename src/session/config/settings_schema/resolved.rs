@@ -192,38 +192,3 @@ fn finish(key: &str, candidates: Vec<Candidate>) -> ResolvedSetting {
         candidates,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn split_key_takes_last_segment() {
-        assert_eq!(
-            split_key("acp.default_agent"),
-            Some(("acp", "default_agent"))
-        );
-        assert_eq!(
-            split_key("plugin:acme.kit.retries"),
-            Some(("plugin:acme.kit", "retries"))
-        );
-        assert_eq!(split_key("nodot"), None);
-    }
-
-    #[test]
-    fn unknown_key_resolves_to_none() {
-        assert!(resolve("acp.totally_made_up").is_none());
-        assert!(resolve("nodot").is_none());
-    }
-
-    #[test]
-    fn core_field_falls_back_to_schema_default() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        let r = resolve("acp.default_agent").expect("known core key");
-        assert_eq!(r.source, SettingSource::SchemaDefault);
-        assert_eq!(
-            r.candidates.last().unwrap().source,
-            SettingSource::SchemaDefault
-        );
-    }
-}

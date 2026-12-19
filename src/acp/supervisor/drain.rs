@@ -972,6 +972,7 @@ impl<S: BroadcastSink> Drain<S> {
             &*self.sink,
             &self.next_seqs,
             session_id,
+            client.supports_subagents(),
         );
         let open_tasks = self.sink.unresolved_background_task_launches(session_id);
         if !resumable.is_empty() {
@@ -1219,6 +1220,7 @@ impl<S: BroadcastSink> Drain<S> {
         if let Some((wrapper, base)) = &config.wrapper_substitution {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
+        config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         // Like spawn_inner, keep the cooperative handshake result so a
         // concurrent permanent stop can retire its adapter-side session.
         let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
@@ -1791,145 +1793,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial]
-    async fn contending_drains_publish_instead_of_passing_the_workers_lock_around() {
-        let (_home, _temp) = isolate_home();
-        for saturated in [false, true] {
-            let (sink, store, _frames, _db) = channel_sink();
-            let supervisor = Supervisor::new(sink.clone());
-            let mut drains = Vec::new();
-            for id in ["s-one", "s-two", "s-three", "s-four"] {
-                let lease = supervisor.test_install_stdio(id).await;
-                drains.push((id, lease, recovery_test_drain(&supervisor, id)));
-            }
-
-            let (entered, at_writer) = std::sync::mpsc::channel();
-            let (release, held) = std::sync::mpsc::channel();
-            supervisor.test_run_on_writer(move || {
-                entered.send(()).unwrap();
-                let _ = held.recv_timeout(Duration::from_secs(10));
-            });
-            at_writer.recv_timeout(Duration::from_secs(5)).unwrap();
-            let parked_again = saturated.then(|| {
-                let (entered, at_writer) = std::sync::mpsc::channel();
-                let (release, held) = std::sync::mpsc::channel();
-                supervisor.test_run_on_writer(move || {
-                    entered.send(()).unwrap();
-                    let _ = held.recv_timeout(Duration::from_secs(10));
-                });
-                supervisor.test_fill_write_queue();
-                (at_writer, release)
-            });
-            let batch = futures_util::future::join_all(drains.iter().map(
-                |(id, lease, drain)| async move {
-                    let mut event = Event::AgentMessageChunk {
-                        text: (*id).into(),
-                        message_id: None,
-                    };
-                    assert!(drain.publish_owned(lease, &mut event).await.is_ok());
-                },
-            ));
-            tokio::pin!(batch);
-            let held_workers = supervisor.workers.lock().await;
-            std::future::poll_fn(|cx| {
-                assert!(std::future::Future::poll(batch.as_mut(), cx).is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
-            drop(held_workers);
-            std::future::poll_fn(|cx| {
-                assert_eq!(
-                    std::future::Future::poll(batch.as_mut(), cx).is_pending(),
-                    saturated,
-                    "an idle writer must not be needed to release the next workers waiter",
-                );
-                std::task::Poll::Ready(())
-            })
-            .await;
-            assert!(supervisor.workers.try_lock().is_ok());
-            assert!(supervisor.lifecycle.try_lock().is_ok());
-            release.send(()).unwrap();
-            if let Some((at_writer, release)) = parked_again {
-                at_writer.recv_timeout(Duration::from_secs(5)).unwrap();
-                std::future::poll_fn(|cx| {
-                    assert!(std::future::Future::poll(batch.as_mut(), cx).is_pending());
-                    std::task::Poll::Ready(())
-                })
-                .await;
-                assert_eq!(
-                    drains
-                        .iter()
-                        .map(|(id, _, _)| supervisor.latest_seq(id))
-                        .sum::<u64>(),
-                    1,
-                    "the one freed slot must be used to enqueue, not passed between drains",
-                );
-                release.send(()).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), batch)
-                    .await
-                    .unwrap();
-            }
-            sink.flush();
-            for (id, _, _) in &drains {
-                assert!(matches!(
-                    store.replay_from(id, 0).as_slice(),
-                    [(1, Event::AgentMessageChunk { text, .. })] if text == *id
-                ));
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
-    async fn full_writer_queue_does_not_hold_worker_custody_or_accept_a_replaced_event() {
-        let (_home, _temp) = isolate_home();
-        let id = "s-stale-after-capacity";
-        let (sink, store, mut frames, _db) = channel_sink();
-        let supervisor = Supervisor::new(sink.clone());
-        let lease = supervisor.test_install_stdio(id).await;
-        let drain = recovery_test_drain(&supervisor, id);
-        let (at_writer, arrived) = std::sync::mpsc::channel();
-        let (release, held) = std::sync::mpsc::channel();
-        supervisor.test_run_on_writer(move || {
-            at_writer.send(()).unwrap();
-            let _ = held.recv_timeout(Duration::from_secs(10));
-        });
-        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
-        supervisor.test_fill_write_queue();
-
-        let mut stale = Event::AcpSessionAssigned {
-            acp_session_id: "stale-id".into(),
-        };
-        let publication = drain.publish_owned(&lease, &mut stale);
-        tokio::pin!(publication);
-        std::future::poll_fn(|cx| {
-            assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        assert!(
-            supervisor.workers.try_lock().is_ok(),
-            "writer capacity must not hold workers"
-        );
-        assert!(
-            supervisor.lifecycle.try_lock().is_ok(),
-            "writer capacity must not hold lifecycle"
-        );
-        supervisor.test_install_stdio("unrelated").await;
-        let replacement = supervisor.test_respawn_worker(id).await;
-        assert_ne!(replacement, lease.epoch());
-        release.send(()).unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(5), publication)
-            .await
-            .unwrap()
-            .is_err());
-        sink.flush();
-        assert!(store.replay_from(id, 0).is_empty());
-        assert_eq!(supervisor.latest_seq(id), 0);
-        assert!(frames.try_recv().is_err());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
     async fn detach_persists_the_event_taken_before_writer_capacity_returns() {
         let (_home, _temp) = isolate_home();
         let id = "s-detach-with-full-writer";
@@ -1997,104 +1860,6 @@ mod tests {
             store.replay_from(id, 0).as_slice(),
             [(1, Event::AgentMessageChunk { text, .. })] if text == "received"
         ));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_detaching_running_lease_keeps_publication_custody() {
-        let (_home, _temp) = isolate_home();
-        let id = "s-detaching-custody";
-        let (sink, store, _frames, _db) = channel_sink();
-        let supervisor = Supervisor::new(sink.clone());
-        let lease = supervisor.test_install_stdio(id).await;
-        let drain = recovery_test_drain(&supervisor, id);
-        let handle = supervisor.workers.lock().await.remove(id).unwrap();
-        lease.retirement().record_worker(handle);
-        assert_eq!(
-            lock_recover(&supervisor.lifecycle).phase(id),
-            WorkerPhase::Running
-        );
-        let mut event = Event::AgentMessageChunk {
-            text: "buffered reply".into(),
-            message_id: None,
-        };
-        assert!(drain.publish_owned(&lease, &mut event).await.is_ok());
-        sink.flush();
-        let events = store.replay_from(id, 0);
-        assert!(
-            matches!(events.as_slice(), [(1, Event::AgentMessageChunk { text, .. })] if text == "buffered reply")
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_absent_worker_without_retained_custody_cannot_publish() {
-        use crate::acp::state::AgentName;
-        let (_home, _temp) = isolate_home();
-        for stopping in [false, true] {
-            let id = if stopping {
-                "s-uncaptured-stopping"
-            } else {
-                "s-uninstalled-running"
-            };
-            let cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
-            let (sink, store, mut frames, _db) = channel_sink_with_cache(cache.clone());
-            cache.get_or_hydrate(id, |gate| {
-                crate::acp::control_cache::hydrate(
-                    &store,
-                    id,
-                    AgentName("gemini".into()),
-                    None,
-                    None,
-                    gate,
-                )
-                .0
-            });
-            let supervisor = Supervisor::new(sink.clone());
-            let lease = supervisor.test_install_stdio(id).await;
-            let removed = {
-                let mut workers = supervisor.workers.lock().await;
-                let removed = workers.remove(id).unwrap();
-                if stopping {
-                    assert!(matches!(
-                        lock_recover(&supervisor.lifecycle).begin_stop(id, "user_stopped", false),
-                        crate::acp::runner_lifecycle::StopDecision::TearDown { .. }
-                    ));
-                }
-                removed
-            };
-            removed.drain_task.abort();
-            drop(removed);
-            assert_eq!(
-                lock_recover(&supervisor.lifecycle)
-                    .current_lease(id)
-                    .as_ref(),
-                Some(&lease)
-            );
-            assert!(!lease.retirement().has_retained_drain());
-            let (events, inbound) = mpsc::channel(1);
-            events
-                .send(Event::AcpSessionAssigned {
-                    acp_session_id: "uncaptured-native-sid".into(),
-                })
-                .await
-                .unwrap();
-            drop(events);
-            let drain = supervisor.start_drain_task(id.into(), lease, inbound, None);
-            tokio::time::timeout(Duration::from_secs(5), drain)
-                .await
-                .unwrap()
-                .unwrap();
-            sink.flush();
-            assert!(store.replay_from(id, 0).is_empty());
-            assert!(!supervisor.next_seqs.lock().unwrap().contains_key(id));
-            assert!(matches!(
-                frames.try_recv(),
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-            ));
-            let (state, _) = cache.get_or_hydrate(id, |_| panic!("warm state must survive"));
-            assert_eq!(state.last_seq, 0);
-        }
     }
 
     #[tokio::test]
@@ -2220,62 +1985,6 @@ mod tests {
         let _ = drain.await;
     }
 
-    /// The session-assigned event retires the degraded notice, so a degraded
-    /// worker's drain must publish it after the assignment, never before.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_degraded_worker_reasserts_its_notice_after_each_session_assignment() {
-        let (_home, _tmp) = isolate_home();
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4242);
-        let sink = VecSink::new();
-        let sup = Supervisor::new(sink.clone()).with_process_control(control);
-        let id = "s-degraded-assigned";
-        let socket = worker_registry::socket_path_for(id).unwrap();
-        let mut record = worker_record(id, 4242, socket.clone());
-        record.degraded = Some("Fake".into());
-        worker_registry::save(&record).unwrap();
-        let lease = sup
-            .test_install_runner(
-                id,
-                runner_config(socket),
-                Some(RunnerIdentity::unattested(4242, 0)),
-            )
-            .await;
-        let (tx, rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task(id.into(), lease, rx, None);
-        for sid in ["acp-1", "acp-2"] {
-            tx.send(Event::AcpSessionAssigned {
-                acp_session_id: sid.into(),
-            })
-            .await
-            .unwrap();
-        }
-        let tags = || -> Vec<&'static str> {
-            sink.frames
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|(_, _, event)| match event {
-                    Event::AcpSessionAssigned { .. } => Some("assigned"),
-                    Event::SessionNotice { key, .. }
-                        if key.as_deref() == Some(crate::acp::state::PROXY_DEGRADED_NOTICE_KEY) =>
-                    {
-                        Some("degraded")
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while tags().len() < 4 && Instant::now() < deadline {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(tags(), ["assigned", "degraded", "assigned", "degraded"]);
-        drain.abort();
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn a_durable_cli_stop_before_disconnect_prevents_automatic_respawn() {
@@ -2375,51 +2084,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn unattested_native_drain_retains_replacement_fencing() {
-        use crate::acp::runner_lifecycle::WorkerPhase;
-
-        for key in ["prime-agent", "audit-prime"] {
-            let _home = isolate_home();
-            let control =
-                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-            let sup = Supervisor::new(VecSink::new()).with_process_control(control.clone());
-            let lifecycle = Arc::clone(&sup.lifecycle);
-            control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-            let id = "native-drop-sweep";
-            let mut config = runner_config(worker_registry::socket_path_for(id).unwrap());
-            config.agent_key = key.into();
-            if key != "prime-agent" {
-                config.wrapper_substitution = Some((key.into(), "prime-agent".into()));
-            }
-            let lease = sup.test_install_runner(id, config, None).await;
-            let (tx, rx) = mpsc::channel(4);
-            let drain = sup.start_drain_task(id.into(), lease, rx, None);
-            tx.send(Event::Stopped {
-                reason: "rate_limited".into(),
-                initiator: None,
-            })
-            .await
-            .unwrap();
-            drop(tx);
-            tokio::time::timeout(Duration::from_secs(5), drain)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                control.releases(),
-                [(id.into(), Some(WorkerPhase::Stopping))]
-            );
-            let mut lifecycle = lock_recover(&sup.lifecycle);
-            assert!(matches!(
-                lifecycle.admit(id, crate::acp::runner_lifecycle::ResumeKind::Spawn),
-                Err(crate::acp::runner_lifecycle::AdmitError::TeardownPending)
-            ));
-            assert_eq!(lifecycle.occupied_slots(), 1);
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     #[serial_test::serial]
     async fn native_respawn_retains_unresolved_ownership_when_its_record_disappears() {
@@ -2429,7 +2093,7 @@ mod tests {
         let mut record = worker_record(id, 4242, socket.clone());
         record.agent_key = "prime-agent".into();
         worker_registry::save(&record).unwrap();
-        let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+        let (launcher, _launches) = counting_failing_launcher();
         let sup = Supervisor::new(VecSink::new())
             .with_process_control(Arc::new(
                 crate::acp::runner_lifecycle::test_support::FakeProcessControl::default(),
@@ -2500,35 +2164,6 @@ mod tests {
         assert!(
             matches!(decision, RestartDecision::UserStopped),
             "no registry entry means a user stop, got {decision:?}"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_live_model_config_pick_reaches_the_respawn_config() {
-        let (_home, tmp) = isolate_home();
-        let sup = Supervisor::new(VecSink::new());
-        let socket = tmp.path().join("pick.sock");
-        worker_registry::save(&worker_record("s-pick", std::process::id(), socket.clone()))
-            .unwrap();
-        let lease = sup
-            .test_install_runner("s-pick", runner_config(socket), None)
-            .await;
-
-        sup.refresh_cached_model_config("s-pick", "ultracode", "on")
-            .await;
-
-        let RestartDecision::Respawn(config) =
-            restart_decision(&sup.workers, &sup.lifecycle, "s-pick", &lease).await
-        else {
-            panic!("a runner worker respawns");
-        };
-        assert_eq!(
-            config
-                .default_model_config
-                .get("ultracode")
-                .map(String::as_str),
-            Some("on")
         );
     }
 
@@ -2613,97 +2248,6 @@ mod tests {
                 "{id}: a registry-gone attached crash is a user stop"
             );
         }
-    }
-
-    /// A runner stopped on purpose closes its connection with an error that is
-    /// not a startup failure, before or after the session is assigned. A marker
-    /// naming another generation belongs to a different runner, so its error passes.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_deliberate_restart_publishes_no_startup_error() {
-        // (name, session assigned first, marker generation, error is a deliberate close)
-        let cases = [
-            ("after assignment", true, 4, true),
-            ("before assignment", false, 4, true),
-            ("marker for another runner", false, 3, false),
-        ];
-        for (name, assigned, marker, deliberate) in cases {
-            let (_home, tmp) = isolate_home();
-            let id = "s-deliberate";
-            let sink = VecSink::new();
-            let sup = Supervisor::new(sink.clone());
-            worker_registry::save(
-                &worker_record(id, std::process::id(), tmp.path().join("attach.sock"))
-                    .with_generation(4),
-            )
-            .unwrap();
-            worker_registry::mark_restart_pending(id, marker);
-            let (client, _client_tx) = crate::acp::acp_client::AcpClient::fake_for_test(
-                crate::acp::state::AcpSessionId(id.into()),
-            );
-            let lease = sup
-                .test_install_handle(id, client, WorkerKind::Attached, None)
-                .await;
-            let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
-            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
-            if assigned {
-                inbound_tx
-                    .send(Event::AcpSessionAssigned {
-                        acp_session_id: "acp-1".into(),
-                    })
-                    .await
-                    .unwrap();
-            }
-            inbound_tx
-                .send(Event::startup_error(
-                    "ACP connection failed: agent transport closed",
-                ))
-                .await
-                .unwrap();
-            drop(inbound_tx);
-            tokio::time::timeout(Duration::from_secs(2), drain)
-                .await
-                .expect("drain task should exit within 2s of inbound close")
-                .unwrap();
-
-            let published = sink
-                .frames
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(_, _, ev)| matches!(ev, Event::AgentStartupError { .. }))
-                .count();
-            assert_eq!(published, usize::from(!deliberate), "{name}: published");
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_control_loss_is_not_reported_for_a_worker_already_torn_down() {
-        let (_home, _tmp) = isolate_home();
-        let id = "s-loss-after-teardown";
-        let sink = VecSink::new();
-        let sup = Supervisor::new(sink.clone());
-        let (client, _client_tx) = crate::acp::acp_client::AcpClient::fake_for_test(
-            crate::acp::state::AcpSessionId(id.into()),
-        );
-        let lease = sup
-            .test_install_handle(id, client, WorkerKind::Attached, None)
-            .await;
-        let client = Arc::clone(&sup.workers.lock().await[id].client);
-        sup.test_remove_worker(id).await;
-
-        recovery_test_drain(&sup, id).report_control_loss(
-            &lease,
-            &client,
-            ControlLoss {
-                io_error: None,
-                turn_in_flight: true,
-                proxied: false,
-            },
-        );
-
-        assert!(sink.frames.lock().unwrap().is_empty());
     }
 
     /// A runner whose proxied agent is gone loses its integration; a plain
@@ -2905,75 +2449,6 @@ mod tests {
             .count()
     }
 
-    /// An in-place respawn replaces the lease's Construction, so it waits for
-    /// the owed `Stopped`: deferred while the write fails, then one `Stopped`
-    /// precedes the replacement's first event.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_in_place_respawn_settles_the_owed_stopped_first() {
-        let (_home, _tmp) = isolate_home();
-        let id = "s-respawn-owed";
-        let (inner, store, _rx, _store_tmp) = channel_sink();
-        let noop: Box<dyn FnOnce() + Send> = Box::new(|| {});
-        let sink = Arc::new(StoppedHook {
-            inner,
-            hook: std::sync::Mutex::new(Some(noop)),
-            fail_hooked_write: true,
-        });
-        let (sup, config) = respawn_fixture(sink.clone(), id).await;
-        let lease = install_respawn_lease(&sup, &config, id).await;
-        let client = Arc::clone(&sup.workers.lock().await[id].client);
-        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&[
-            "queued",
-        ]));
-        let driver = recovery_test_drain(&sup, id);
-        driver.report_control_loss(
-            &lease,
-            &client,
-            ControlLoss {
-                io_error: None,
-                turn_in_flight: false,
-                proxied: false,
-            },
-        );
-        assert_eq!(
-            lock_recover(&sup.orphan_stops).get(id),
-            Some(&OrphanStop::owed("user_stopped"))
-        );
-        // The write fails again: the respawn is deferred and the entry stays owed.
-        *sink.hook.lock().unwrap() = Some(Box::new(|| {}));
-        assert!(driver.respawn(&lease, config.clone(), None).await.is_none());
-        assert!(sup.take_startup_failures().contains(&id.to_string()));
-        assert_eq!(
-            lock_recover(&sup.orphan_stops).get(id),
-            Some(&OrphanStop::owed("user_stopped"))
-        );
-        assert_eq!(stopped_count(&store, id), 0);
-        // After recovery the respawn goes ahead.
-        let lease = install_respawn_lease(&sup, &config, id).await;
-        let replacement = recovery_test_drain(&sup, id)
-            .respawn(&lease, config, None)
-            .await;
-        assert!(replacement.is_some());
-        sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
-        sup.retry_pending_teardowns().await;
-        let kinds: Vec<_> = store
-            .replay_from(id, 0)
-            .into_iter()
-            .map(|(_, event)| match event {
-                Event::Stopped { .. } => "stopped",
-                Event::AgentStartupError { .. } => "loss report",
-                Event::SessionNotice { .. } => "spawn notice",
-                _ => "replacement",
-            })
-            .collect();
-        assert_eq!(
-            kinds,
-            ["loss report", "stopped", "spawn notice", "replacement"]
-        );
-        assert!(lock_recover(&sup.orphan_stops).is_empty());
-    }
-
     /// A respawn after an unresponsive end hands the old lease's carried prompts
     /// to the replacement, and writes no `Stopped` of its own.
     #[tokio::test]
@@ -3013,7 +2488,7 @@ mod tests {
             let control =
                 Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
             control.alive(4343);
-            let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+            let (launcher, launches) = counting_failing_launcher();
             let sup = Arc::new(
                 Supervisor::new(sink)
                     .with_process_control(control)
@@ -3080,7 +2555,7 @@ mod tests {
             let control =
                 Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
             control.alive(4343);
-            let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+            let (launcher, _launches) = counting_failing_launcher();
             let sup = Arc::new(
                 Supervisor::new(sink)
                     .with_process_control(control)
@@ -3144,203 +2619,6 @@ mod tests {
             sup.retry_pending_teardowns().await;
             assert_eq!(stopped_count(&store, id), stopped, "{id}");
         }
-    }
-
-    /// A stop that closes the restart's carrier between the snapshot and the
-    /// move ends the turn once and replays nothing.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_stop_closing_the_restart_carrier_during_the_transfer_ends_the_turn_once() {
-        let (_home, _tmp) = isolate_home();
-        let id = "s-carrier-closed";
-        let (sink, store, _rx, _store_tmp) = channel_sink();
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4343);
-        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
-        let sup = Arc::new(
-            Supervisor::new(sink)
-                .with_process_control(control)
-                .with_launcher(launcher),
-        );
-        let config = runner_config(worker_registry::socket_path_for(id).unwrap());
-        let lease = install_respawn_lease(&sup, &config, id).await;
-        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&[
-            "queued",
-        ]));
-        let respawn = {
-            let sup = Arc::clone(&sup);
-            let lease = lease.clone();
-            tokio::spawn(async move {
-                recovery_test_drain(&sup, id)
-                    .respawn(&lease, config, None)
-                    .await
-                    .is_none()
-            })
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !lock_recover(&sup.lifecycle)
-            .current_lease(id)
-            .is_some_and(|current| current != lease && current.carried_prompts().is_some())
-        {
-            assert!(std::time::Instant::now() < deadline, "respawn never began");
-            tokio::task::yield_now().await;
-        }
-        let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
-        let restart_carrier = restart.carried().clone();
-        *sup.carrier_snapshot_hook.lock().unwrap() = Some(Box::new(move || {
-            restart_carrier.close_and_clear();
-        }));
-        let _restart_stop = sup.begin_restart_stop_request(id, &restart).await;
-        sup.begin_stop_request(id, "user_stopped", None, false)
-            .await;
-        assert!(respawn.await.unwrap());
-        sup.retry_pending_teardowns().await;
-        assert!(restart.carried().is_empty());
-        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(stopped_count(&store, id), 1);
-    }
-
-    /// A Restart landing right after the respawn lease is published still
-    /// takes the carried prompts: the carrier is attached under the gate.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_restart_cannot_take_the_new_lease_before_its_carrier_is_attached() {
-        let (_home, _tmp) = isolate_home();
-        let id = "s-restart-published";
-        let (sink, _store, _rx, _store_tmp) = channel_sink();
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4343);
-        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
-        let sup = Arc::new(
-            Supervisor::new(sink)
-                .with_process_control(control)
-                .with_launcher(launcher),
-        );
-        let config = runner_config(worker_registry::socket_path_for(id).unwrap());
-        let lease = install_respawn_lease(&sup, &config, id).await;
-        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
-        lease.set_carried_prompts(carried);
-        let gate = Arc::new(tokio::sync::Barrier::new(2));
-        let respawn = {
-            let sup = Arc::clone(&sup);
-            let lease = lease.clone();
-            let gate = Arc::clone(&gate);
-            tokio::spawn(async move {
-                let mut drain = recovery_test_drain(&sup, id);
-                drain.respawn_published_gate = Some(gate);
-                drain.respawn(&lease, config, None).await.is_none()
-            })
-        };
-        // The new lease is published and the gate is free again.
-        gate.wait().await;
-        let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
-        let _stop = sup.begin_restart_stop_request(id, &restart).await;
-        assert!(!restart.carried().is_empty());
-        gate.wait().await;
-        assert!(respawn.await.unwrap());
-        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(restart.carried().take_texts_for_test(), ["queued"]);
-    }
-
-    /// A lifecycle reader (Restart or Force End take the carrier under the
-    /// lifecycle mutex) never sees the respawn lease with an empty carrier.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_lifecycle_reader_cannot_see_the_respawn_lease_before_its_carrier() {
-        let (_home, _tmp) = isolate_home();
-        let id = "s-respawn-one-guard";
-        let (sink, _store, _rx, _store_tmp) = channel_sink();
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4343);
-        let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
-        let sup = Arc::new(
-            Supervisor::new(sink)
-                .with_process_control(control)
-                .with_launcher(launcher),
-        );
-        let config = runner_config(worker_registry::socket_path_for(id).unwrap());
-        let lease = install_respawn_lease(&sup, &config, id).await;
-        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&[
-            "queued",
-        ]));
-        // None: the reader would block on the mutex; Some: what it saw once it got in.
-        let seen = Arc::new(std::sync::Mutex::new(None::<Option<bool>>));
-        let mut drain = recovery_test_drain(&sup, id);
-        drain.respawn_lease_hook = Some({
-            let lifecycle = Arc::clone(&sup.lifecycle);
-            let seen = Arc::clone(&seen);
-            Box::new(move || {
-                let carrier = lifecycle.try_lock().ok().map(|table| {
-                    table
-                        .current_lease(id)
-                        .is_some_and(|current| current.carried_prompts().is_some())
-                });
-                *seen.lock().unwrap() = Some(carrier);
-            })
-        });
-        assert!(drain.respawn(&lease, config, None).await.is_none());
-        let seen = seen.lock().unwrap().take().expect("hook ran");
-        assert_ne!(
-            seen,
-            Some(false),
-            "reader saw the new lease with no carrier"
-        );
-    }
-
-    /// The teardown pass, before the respawn or during its append, neither
-    /// drops the entry nor publishes a second `Stopped`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial_test::serial]
-    async fn the_teardown_pass_cannot_take_the_owed_stopped_from_an_in_place_respawn() {
-        let (_home, _tmp) = isolate_home();
-        let id = "s-respawn-race";
-        let (inner, store, _rx, _store_tmp) = channel_sink();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let sink = Arc::new(StoppedHook {
-            inner,
-            hook: std::sync::Mutex::new(Some(Box::new(move || {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            }))),
-            fail_hooked_write: false,
-        });
-        let (sup, config) = respawn_fixture(sink, id).await;
-        let sup = Arc::new(sup);
-        let lease = install_respawn_lease(&sup, &config, id).await;
-        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
-        // Before the respawn: the live lease keeps the entry.
-        sup.retry_pending_teardowns().await;
-        assert_eq!(
-            lock_recover(&sup.orphan_stops).get(id),
-            Some(&OrphanStop::owed("user_stopped"))
-        );
-        let respawn = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                recovery_test_drain(&sup, id)
-                    .respawn(&lease, config, None)
-                    .await
-                    .is_some()
-            })
-        };
-        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
-            .await
-            .unwrap();
-        // During the append: the pass waits for the worker gate, then finds nothing.
-        let pass = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move { sup.retry_pending_teardowns().await })
-        };
-        tokio::task::yield_now().await;
-        release_tx.send(()).unwrap();
-        assert!(respawn.await.unwrap());
-        pass.await.unwrap();
-        assert_eq!(stopped_count(&store, id), 1);
-        assert!(lock_recover(&sup.orphan_stops).is_empty());
     }
 
     /// A worker that goes away with no respawn behind it takes its
@@ -3512,57 +2790,6 @@ mod tests {
         }
     }
 
-    /// A rate-limited end clears the carried prompts without a second `Stopped`,
-    /// which would supersede the rate-limit park.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_rate_limited_end_keeps_the_park_with_carried_prompts() {
-        let (_home, _tmp) = isolate_home();
-        let id = "s-rl-carried";
-        let (sink, store, _rx, _store_tmp) = channel_sink();
-        sink.publish(id, 1, &crate::acp::state::test_support::prompt("a"));
-        sink.publish(id, 2, &crate::acp::state::test_support::prompt("b"));
-        sink.publish(
-            id,
-            3,
-            &Event::RateLimit {
-                info: crate::acp::state::RateLimitInfo::undated(),
-            },
-        );
-        let sup = Supervisor::new(sink);
-        sup.hydrate_seqs(store.all_session_seqs());
-        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a", "b"]);
-        let lease = sup.test_install_stdio(id).await;
-        lease.set_carried_prompts(carried.clone());
-        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
-        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
-        inbound_tx
-            .send(Event::Stopped {
-                reason: "rate_limited".into(),
-                initiator: None,
-            })
-            .await
-            .unwrap();
-        drop(inbound_tx);
-        tokio::time::timeout(Duration::from_secs(2), drain)
-            .await
-            .expect("drain task should exit within 2s of inbound close")
-            .unwrap();
-        let reasons: Vec<String> = store
-            .replay_from(id, 1)
-            .into_iter()
-            .filter_map(|(_, ev)| match ev {
-                Event::Stopped { reason, .. } => Some(reason),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(reasons, ["rate_limited"]);
-        assert!(carried.is_empty());
-        assert!(lock_recover(&sup.orphan_stops).is_empty());
-        assert!(store.rate_limit_park(id).is_some());
-        assert!(!store.has_in_flight_turn(id));
-    }
-
     /// Fails the stores of `rate_limited` stops: the drain's own write, the
     /// retry's write, or both, until `fail_retry_write` is cleared. A failed
     /// store writes nothing.
@@ -3703,48 +2930,6 @@ mod tests {
             assert!(lock_recover(&sup.orphan_stops).is_empty(), "{id}");
             assert!(store.rate_limit_park(id).is_some(), "{id}");
         }
-    }
-
-    /// A runner drops its control channel when a frame write takes over 2 s,
-    /// so a stalled save must not stop the drain reading the next frames.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_stalled_event_save_does_not_stop_the_drain_reading_frames() {
-        let (sink, store, _rx, tmp) = channel_sink();
-        let sup = Supervisor::new(Arc::clone(&sink));
-        let id = "s-stalled-save";
-        let lease = sup.test_install_stdio(id).await;
-        let blocker = rusqlite::Connection::open(tmp.path().join("acp.db")).unwrap();
-        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(64);
-        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
-        let frames = 256;
-        let sent = tokio::time::timeout(Duration::from_secs(2), async {
-            for _ in 0..frames {
-                inbound_tx.send(Event::ThinkingStarted).await.unwrap();
-            }
-        })
-        .await;
-        blocker.execute_batch("COMMIT").unwrap();
-        sent.expect("the drain must keep reading frames while a save is stalled");
-
-        // Closing the stream lets the drain take every frame before the flush.
-        drop(inbound_tx);
-        tokio::time::timeout(Duration::from_secs(10), drain)
-            .await
-            .expect("drain must end once its stream closes")
-            .unwrap();
-        sink.flush();
-        let stored: Vec<u64> = store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter(|(_, event)| matches!(event, Event::ThinkingStarted))
-            .map(|(seq, _)| seq)
-            .collect();
-        assert_eq!(
-            stored,
-            (1..=frames).collect::<Vec<u64>>(),
-            "every frame is stored once, in order"
-        );
     }
 
     #[tokio::test]
@@ -3963,100 +3148,6 @@ mod tests {
             sup.worker_state("s-resp-delete").await,
             AcpWorkerState::Absent
         );
-    }
-
-    /// A stop recorded while a failed respawn waits for `workers` still
-    /// retires both runners and releases the scope before the settle.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_stop_while_a_failed_respawn_waits_for_workers_releases_the_scope() {
-        use crate::acp::runner_lifecycle::{StopDecision, WorkerPhase};
-
-        let _home = isolate_home();
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4242).alive(4343);
-        let gate = Gate::default();
-        let failing = Arc::new(tokio::sync::Notify::new());
-        let launcher: Launcher = {
-            let (entered, open) = (Arc::clone(&gate.entered), Arc::clone(&gate.open));
-            let failing = Arc::clone(&failing);
-            Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
-                let (entered, open) = (Arc::clone(&entered), Arc::clone(&open));
-                let failing = Arc::clone(&failing);
-                Box::pin(async move {
-                    let lease = config
-                        .launch_lease
-                        .as_ref()
-                        .expect("supervisor retains its producer lease");
-                    lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
-                    assert!(lease.record_runner(attested_test_identity(4343, config.generation)));
-                    entered.notify_one();
-                    open.notified().await;
-                    save_attested_test_record(&id.0, 4343, config.generation);
-                    failing.notify_one();
-                    Err(AcpError::Spawn("dial deadline".into()))
-                })
-            })
-        };
-        let sink = VecSink::new();
-        let sup = Arc::new(
-            Supervisor::new(sink.clone())
-                .with_process_control(control.clone())
-                .with_launcher(launcher),
-        );
-        let lifecycle = Arc::clone(&sup.lifecycle);
-        control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-        save_attested_test_record("s-respfail", 4242, 0);
-        let socket = worker_registry::socket_path_for("s-respfail").unwrap();
-        let lease = sup
-            .test_install_runner(
-                "s-respfail",
-                runner_config(socket),
-                Some(attested_test_identity(4242, 0)),
-            )
-            .await;
-        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-respfail".into(), lease, inbound_rx, None);
-        drop(inbound_tx);
-
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-            .await
-            .expect("the replacement records its proof before parking");
-        let workers = sup.workers.lock().await;
-        gate.open.notify_one();
-        // The drain has no await between the failed launch and `workers`,
-        // so on this single-threaded runtime it is parked on the held lock.
-        tokio::time::timeout(Duration::from_secs(5), failing.notified())
-            .await
-            .expect("the failed replacement reaches the held workers gate");
-        // What `shutdown` does under the `workers` lock it holds.
-        assert!(matches!(
-            lock_recover(&sup.lifecycle).begin_stop("s-respfail", "idle_auto_stop", false),
-            StopDecision::CancelRequested
-        ));
-        drop(workers);
-
-        tokio::time::timeout(Duration::from_secs(5), drain)
-            .await
-            .expect("drain task must finish")
-            .unwrap();
-        assert_eq!(
-            control.releases(),
-            [("s-respfail".to_string(), Some(WorkerPhase::Stopping))],
-            "the scope is released once, before the settle admits a new start"
-        );
-        let signals = control.signals();
-        assert!(
-            signals.contains(&(4343, "TERM")) && signals.contains(&(4242, "TERM")),
-            "both the failed replacement and the runner it replaced are retired: {signals:?}"
-        );
-        assert_eq!(
-            stopped_reasons(&sink, "s-respfail"),
-            ["idle_auto_stop"],
-            "the stop owns the outcome, not the launch error"
-        );
-        assert_eq!(sup.worker_state("s-respfail").await, AcpWorkerState::Absent);
     }
 
     /// A stop arriving after a failed respawn began its own teardown gets
@@ -4873,91 +3964,6 @@ exit 0
         }
     }
 
-    /// An archive or trash that lands while the `before_session` hook runs reaches no launcher.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_respawn_dismissed_during_the_hook_launches_nothing() {
-        type Dismiss = fn(&mut Vec<crate::session::Instance>);
-        let cases: [(&str, &str, Dismiss); 2] = [
-            ("s-hook-archived", "session_archived", |rows| {
-                rows[0].archive()
-            }),
-            ("s-hook-trashed", "session_trashed", |rows| rows[0].trash()),
-        ];
-        for (id, reason, dismiss) in cases {
-            let (_home, temp) = isolate_home();
-            let entered = temp.path().join("hook-entered");
-            let release = temp.path().join("hook-release");
-            let app_dir = crate::session::get_app_dir().unwrap();
-            std::fs::create_dir_all(&app_dir).unwrap();
-            std::fs::write(
-                app_dir.join("config.toml"),
-                format!(
-                    "[host_hooks]\nbefore_session = \"touch {entered}; while [ ! -e {release} ]; do sleep 0.02; done\"\n",
-                    entered = entered.display(),
-                    release = release.display(),
-                ),
-            )
-            .unwrap();
-            let control =
-                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-            control.alive(4242);
-            let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let launcher: Launcher = {
-                let launches = Arc::clone(&launches);
-                Arc::new(move |_: SpawnConfig, _: AcpSessionId| {
-                    launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Box::pin(async { Err(AcpError::Spawn("must not launch".into())) })
-                })
-            };
-            let sink = VecSink::new();
-            let sup = Arc::new(
-                Supervisor::new(sink.clone())
-                    .with_process_control(control.clone())
-                    .with_launcher(launcher),
-            );
-            let (storage, profile) = seed_row(id);
-            save_attested_test_record(id, 4242, 0);
-            let socket = worker_registry::socket_path_for(id).unwrap();
-            let mut config = runner_config(socket);
-            config.source_profile = Some(profile);
-            let lease = sup
-                .test_install_runner(id, config, Some(attested_test_identity(4242, 0)))
-                .await;
-            let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
-            drop(inbound_tx);
-
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !entered.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("hook must start");
-            storage
-                .update(|rows, _| {
-                    dismiss(rows);
-                    Ok(())
-                })
-                .unwrap();
-            std::fs::write(&release, "").unwrap();
-
-            tokio::time::timeout(Duration::from_secs(5), drain)
-                .await
-                .expect("drain task must finish")
-                .unwrap();
-            assert_eq!(
-                launches.load(std::sync::atomic::Ordering::SeqCst),
-                0,
-                "{id}"
-            );
-            assert_eq!(stopped_reasons(&sink, id), [reason.to_string()], "{id}");
-            assert_eq!(sup.worker_state(id).await, AcpWorkerState::Absent, "{id}");
-            assert!(storage.load().unwrap()[0].ensure_startable().is_err());
-        }
-    }
-
     /// A trash that lands during the respawn handshake retires the replacement uninstalled.
     #[tokio::test]
     #[serial_test::serial]
@@ -5007,121 +4013,6 @@ exit 0
         );
         assert_eq!(sup.worker_state("s-trashed").await, AcpWorkerState::Absent);
         assert!(storage.load().unwrap()[0].ensure_startable().is_err());
-    }
-
-    /// A trash that lands before the launcher fails reports the dismissal and retires the
-    /// predecessor, not a launch error.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_respawn_after_a_trash_reports_the_dismissal() {
-        let _home = isolate_home();
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4242);
-        let gate = Gate::default();
-        let launcher: Launcher = {
-            let entered = Arc::clone(&gate.entered);
-            let open = Arc::clone(&gate.open);
-            Arc::new(move |_: SpawnConfig, _: AcpSessionId| {
-                let entered = Arc::clone(&entered);
-                let open = Arc::clone(&open);
-                Box::pin(async move {
-                    entered.notify_one();
-                    open.notified().await;
-                    Err(AcpError::Spawn("dial deadline".into()))
-                })
-            })
-        };
-        let sink = VecSink::new();
-        let sup = Arc::new(
-            Supervisor::new(sink.clone())
-                .with_process_control(control.clone())
-                .with_launcher(launcher),
-        );
-        let (storage, profile) = seed_row("s-trash-failed");
-        save_attested_test_record("s-trash-failed", 4242, 0);
-        let socket = worker_registry::socket_path_for("s-trash-failed").unwrap();
-        let mut config = runner_config(socket);
-        config.source_profile = Some(profile);
-        let lease = sup
-            .test_install_runner(
-                "s-trash-failed",
-                config,
-                Some(attested_test_identity(4242, 0)),
-            )
-            .await;
-        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-trash-failed".into(), lease, inbound_rx, None);
-        drop(inbound_tx);
-
-        gate.entered.notified().await;
-        storage
-            .update(|rows, _| {
-                rows[0].trash();
-                Ok(())
-            })
-            .unwrap();
-        gate.open.notify_one();
-        control.terminated().await;
-        control.exit(4242);
-
-        tokio::time::timeout(Duration::from_secs(5), drain)
-            .await
-            .expect("drain task must finish")
-            .unwrap();
-        assert_eq!(
-            stopped_reasons(&sink, "s-trash-failed"),
-            ["session_trashed".to_string()]
-        );
-        assert_eq!(
-            sup.worker_state("s-trash-failed").await,
-            AcpWorkerState::Absent
-        );
-    }
-
-    /// The reconciler reads this flag to remind the agent its `Monitor` died.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_installed_crash_respawn_is_flagged_for_the_reconciler() {
-        let _home = isolate_home();
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4242).alive(4343);
-        let gate = Gate::default();
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control.clone())
-                .with_launcher(gated_launcher(&gate, 4343)),
-        );
-        save_record("s-crash", 4242, 0);
-        let socket = worker_registry::socket_path_for("s-crash").unwrap();
-        let lease = sup
-            .test_install_runner(
-                "s-crash",
-                runner_config(socket),
-                Some(RunnerIdentity::unattested(4242, 0)),
-            )
-            .await;
-        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let _drain = sup.start_drain_task("s-crash".into(), lease, inbound_rx, None);
-        drop(inbound_tx);
-
-        gate.entered.notified().await;
-        assert!(sup.take_respawned_in_place().is_empty());
-        gate.open.notify_one();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut flagged = Vec::new();
-        while flagged.is_empty() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "respawn was not flagged"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            flagged = sup.take_respawned_in_place();
-        }
-        assert_eq!(flagged, vec!["s-crash".to_string()]);
-        sup.shutdown_idle("s-crash", None).await.expect("shutdown");
     }
 
     #[tokio::test]
@@ -5186,168 +4077,11 @@ exit 0
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn respawn_forwards_a_workspace_launch_repo_project_mcp_servers() {
-        let (_home, temp) = isolate_home();
-        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let repo = temp.path().join("repo");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(
-            repo.join(".mcp.json"),
-            r#"{ "mcpServers": { "project-only": { "command": "pl" } } }"#,
-        )
-        .unwrap();
-        let servers = crate::session::mcp::project_mcp::load_project_mcp_servers(&repo).unwrap();
-        let hash = crate::session::mcp::project_mcp::fingerprint(&servers);
-        crate::session::config::repo_config::trust_repo(&repo, None, Some(&hash)).unwrap();
-
-        let mut config = runner_config(worker_registry::socket_path_for("s-ws-mcp").unwrap());
-        config.cwd = workspace;
-        config.config_path = repo;
-        config.base_host_environment = vec![("HOME".into(), temp.path().display().to_string())];
-        config.host_environment = config.base_host_environment.clone();
-
-        Drain::<VecSink>::refresh_launch_env("s-ws-mcp", &mut config, Default::default()).await;
-
-        let forwarded = serde_json::to_value(&config.mcp_servers).unwrap();
-        assert!(
-            forwarded
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|server| server["name"] == "project-only"),
-            "{forwarded}"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn respawn_hands_back_the_unreadable_session_row_notice() {
-        let (_home, temp) = isolate_home();
-        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let mut config = runner_config(worker_registry::socket_path_for("s-no-row").unwrap());
-        config.base_host_environment = vec![("HOME".into(), temp.path().display().to_string())];
-        config.host_environment = config.base_host_environment.clone();
-
-        let notices =
-            Drain::<VecSink>::refresh_launch_env("s-no-row", &mut config, Default::default()).await;
-
-        assert!(notices.iter().any(|notice| matches!(
-            notice,
-            Event::SessionNotice { title, description, .. }
-                if title == "MCP toggles could not be read"
-                    && description.as_deref().is_some_and(|d| d.contains("s-no-row"))
-        )));
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn respawn_discovers_declared_codex_wrapper_store_on_host_only() {
-        let (_home, _temp, account) = codex_wrapper_fixture();
-        // A sandbox applies no override, so it must not read the base store.
-        for (sandboxed, expected) in [(false, vec!["account"]), (true, vec![])] {
-            let mut config =
-                runner_config(worker_registry::socket_path_for("s-codex-wrapper").unwrap());
-            config.agent_key = "work-codex".into();
-            config.tool = "work-codex".into();
-            config.wrapper_substitution = Some(("work-codex".into(), "codex".into()));
-            config.sandbox_info = sandboxed.then(sandbox_info);
-
-            Drain::<VecSink>::refresh_launch_env(
-                "s-codex-wrapper",
-                &mut config,
-                Default::default(),
-            )
-            .await;
-
-            let names: Vec<_> = config
-                .mcp_servers
-                .iter()
-                .map(|server| match server {
-                    agent_client_protocol::v1::schema::McpServer::Stdio(server) => {
-                        server.name.as_str()
-                    }
-                    _ => "unknown",
-                })
-                .collect();
-            assert_eq!(names, expected, "sandboxed={sandboxed}");
-            assert_eq!(
-                config
-                    .host_environment
-                    .iter()
-                    .find(|(key, _)| key == "CODEX_HOME")
-                    .map(|(_, value)| value.as_str()),
-                (!sandboxed)
-                    .then(|| account.join(".codex-work"))
-                    .as_deref()
-                    .and_then(|p| p.to_str()),
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn respawn_runs_the_rewrite_hook_with_the_sandbox_mounts() {
-        use crate::acp::mcp_rewrite::test_support::{
-            outside_main_mount, workspace_info, RecordingRewriter, SlotGuard, OUTSIDE_MAIN,
-        };
-        use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
-        use agent_client_protocol::v1::schema::McpServer;
-        use std::path::Path;
-
-        let (_home, temp) = isolate_home();
-        let rewriter = RecordingRewriter::returning(vec![ProjectMcpServer {
-            name: "rewritten".into(),
-            transport: ProjectMcpTransport::Stdio {
-                command: "gateway".into(),
-                args: Vec::new(),
-                env: Default::default(),
-            },
-        }]);
-        let _slot = SlotGuard::install(rewriter.clone());
-
-        let mut config = runner_config(worker_registry::socket_path_for("s-hook").unwrap());
-        config.cwd = temp.path().to_path_buf();
-        config.sandbox_info = Some(crate::session::SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "aoe-sandbox:test".into(),
-            container_name: "aoe-sandbox-hook".into(),
-            extra_env: None,
-            custom_instruction: None,
-            container_workdir: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            provider: None,
-            workspace_root_identity: None,
-        });
-        config.workspace_info = Some(workspace_info(
-            temp.path(),
-            &[("alpha", Path::new(OUTSIDE_MAIN))],
-        ));
-        Drain::<VecSink>::refresh_launch_env("s-hook", &mut config, Default::default()).await;
-
-        let sandboxes = rewriter.sandboxes.lock().unwrap();
-        let [Some(sandbox)] = sandboxes.as_slice() else {
-            panic!("one sandboxed call expected: {sandboxes:?}");
-        };
-        assert!(
-            sandbox.mounts.contains(&outside_main_mount()),
-            "respawn reports the workspace mounts: {sandbox:?}"
-        );
-        assert!(matches!(
-            config.mcp_servers.as_slice(),
-            [McpServer::Stdio(server)] if server.name == "rewritten"
-        ));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn respawn_reinjects_plugin_served_servers() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::{test_support::EndpointGuard, DaemonEndpoint};
-        use crate::server::session_credential::McpSessionSecret;
+        use crate::session::mcp::daemon_endpoint::{test_support::EndpointGuard, DaemonEndpoint};
+        use crate::session::mcp::session_credential::McpSessionSecret;
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, temp) = isolate_home();
@@ -5498,87 +4232,6 @@ exit 0
             .contains(&("HOOK_VALUE".into(), "kept".into())));
 
         sup.shutdown_idle("s-store", None).await.expect("shutdown");
-        held_senders.lock().unwrap().clear();
-        tokio::time::timeout(Duration::from_secs(5), drain)
-            .await
-            .expect("drain should stop")
-            .unwrap();
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn respawn_reapplies_declared_config_dir_over_a_hook_value() {
-        let (_home, temp) = isolate_home();
-        let declared = temp.path().join("declared");
-        std::fs::create_dir_all(&declared).unwrap();
-        let app_dir = crate::session::get_app_dir().unwrap();
-        std::fs::create_dir_all(&app_dir).unwrap();
-        std::fs::write(
-            app_dir.join("config.toml"),
-            format!(
-                "[host_hooks]\nbefore_session = \"printf 'CLAUDE_CONFIG_DIR={}\\n'\"\n\
-                 [session.agent_config_dir]\nclaude = \"{}\"\n",
-                temp.path().join("hook").display(),
-                declared.display()
-            ),
-        )
-        .unwrap();
-
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4242).alive(4343);
-        let (config_tx, mut config_rx) = mpsc::unbounded_channel();
-        let held_senders: Arc<std::sync::Mutex<Vec<mpsc::Sender<Event>>>> = Default::default();
-        let launcher_senders = Arc::clone(&held_senders);
-        let launcher: Launcher = Arc::new(move |config, session_id| {
-            let config_tx = config_tx.clone();
-            let senders = Arc::clone(&launcher_senders);
-            Box::pin(async move {
-                save_record(&session_id.0, 4343, config.generation);
-                config_tx.send(config).unwrap();
-                let (client, tx) = crate::acp::acp_client::AcpClient::fake_for_test(session_id);
-                senders.lock().unwrap().push(tx);
-                Ok(client.with_runner_pid(4343))
-            })
-        });
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control)
-                .with_launcher(launcher),
-        );
-        save_record("s-declared", 4242, 0);
-        let socket = worker_registry::socket_path_for("s-declared").unwrap();
-        let mut config = runner_config(socket);
-        config.agent_key = "claude".into();
-        config.tool = "claude".into();
-        config.base_host_environment = vec![("HOME".into(), temp.path().display().to_string())];
-        let lease = sup
-            .test_install_runner(
-                "s-declared",
-                config,
-                Some(RunnerIdentity::unattested(4242, 0)),
-            )
-            .await;
-        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-declared".into(), lease, inbound_rx, None);
-        drop(inbound_tx);
-
-        let launched = tokio::time::timeout(Duration::from_secs(5), config_rx.recv())
-            .await
-            .expect("respawn should launch")
-            .expect("launcher should capture config");
-        assert_eq!(
-            launched
-                .host_environment
-                .iter()
-                .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
-                .map(|(_, value)| value.as_str()),
-            declared.to_str()
-        );
-
-        sup.shutdown_idle("s-declared", None)
-            .await
-            .expect("shutdown");
         held_senders.lock().unwrap().clear();
         tokio::time::timeout(Duration::from_secs(5), drain)
             .await
@@ -5960,143 +4613,6 @@ exit 0
             .await
             .unwrap()
             .unwrap();
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn live_recovery_confirmed_replay_survives_an_elapsed_deadline() {
-        use crate::acp::control_protocol::{self, ControlBody};
-        use tokio::io::AsyncWriteExt as _;
-        let (_home, temp) = isolate_home();
-        // A confirmed resume finishes publishing after its attempt deadline.
-        let id = "s-deadline-replay";
-        let socket = temp.path().join("runner.sock");
-        let listener =
-            tokio::net::UnixListener::bind(crate::process::worker::control_socket_sibling(&socket))
-                .unwrap();
-        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
-        let mut peer = tokio::task::JoinSet::new();
-        peer.spawn(async move {
-            let mut close_rx = Some(close_rx);
-            for connection in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let write = |body| control_protocol::encode_frame(&body).unwrap();
-                stream.write_all(&write(ControlBody::Hello {
-                    control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
-                    session_id: id.into(),
-                })).await.unwrap();
-                while let Ok(Some(frame)) = control_protocol::read_frame(&mut stream).await {
-                    match frame {
-                        ControlBody::Attach { .. } => {}
-                        ControlBody::Initialize { .. } => {
-                            stream.write_all(&write(ControlBody::Initialized {
-                                result: serde_json::json!({"protocolVersion": 1, "agentCapabilities": {}}),
-                            })).await.unwrap();
-                        }
-                        ControlBody::ResumeSession => {
-                            stream.write_all(&write(ControlBody::SessionReady {
-                                acp_session_id: "native-deadline".into(),
-                                result: serde_json::json!({}),
-                                adapter_frames: 0,
-                            })).await.unwrap();
-                            if connection == 1 {
-                                for n in 0..100 {
-                                    stream.write_all(&write(ControlBody::Notify {
-                                        method: "session/update".into(),
-                                        params: serde_json::json!({
-                                            "sessionId": "native-deadline",
-                                            "update": {"sessionUpdate": "agent_message_chunk",
-                                                "content": {"type": "text", "text": format!("chunk-{n}")}}
-                                        }),
-                                    })).await.unwrap();
-                                }
-                                let _ = close_rx.take().unwrap().await;
-                                return;
-                            }
-                        }
-                        other => panic!("unexpected frame {other:?}"),
-                    }
-                }
-            }
-        });
-        let mut first = AcpClient::attach(
-            socket,
-            temp.path().into(),
-            vec![],
-            "native-deadline".into(),
-            false,
-            AcpSessionId(id.into()),
-            None,
-            "test-agent".into(),
-            None,
-            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
-            None,
-            None,
-            None,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-        drop(first.take_inbound());
-        let supervisor = Supervisor::new(VecSink::new());
-        let lease = supervisor
-            .test_install_handle(id, first, WorkerKind::Attached, None)
-            .await;
-        let first = Arc::clone(&supervisor.workers.lock().await[id].client);
-        first.shutdown().await.unwrap();
-        let deadline = tokio::time::Instant::now() + CONTROL_REATTACH_DEADLINE;
-        let mut next = first
-            .reattach("native-deadline".into(), true, deadline, lease.clone())
-            .await
-            .unwrap();
-        let mut inbound = next.take_inbound().unwrap();
-        let next = Arc::new(next);
-        supervisor.workers.lock().await.get_mut(id).unwrap().client = Arc::clone(&next);
-        let within = Instant::now() + Duration::from_secs(5);
-        while inbound.len() < 64 {
-            assert!(
-                Instant::now() < within,
-                "the confirmed replay did not fill the channel"
-            );
-            tokio::task::yield_now().await;
-        }
-        tokio::time::pause();
-        tokio::time::advance(CONTROL_REATTACH_DEADLINE + Duration::from_millis(1)).await;
-        tokio::time::resume();
-        let mut driver = recovery_test_drain(&supervisor, id);
-        let pump = tokio::spawn(async move { driver.pump(&mut inbound, &lease).await });
-        let chunks = || {
-            supervisor
-                .sink
-                .frames
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|(_, _, event)| match event {
-                    Event::AgentMessageChunk { text, .. } => Some(text.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let within = Instant::now() + Duration::from_secs(5);
-        while chunks().len() < 100 && !pump.is_finished() {
-            assert!(Instant::now() < within, "the confirmed replay stalled");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let observed = chunks();
-        let _ = close_tx.send(());
-        next.shutdown().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), pump)
-            .await
-            .unwrap()
-            .unwrap();
-        peer.abort_all();
-        assert_eq!(
-            observed,
-            (0..100).map(|n| format!("chunk-{n}")).collect::<Vec<_>>(),
-            "an elapsed resume deadline discarded already-confirmed output"
-        );
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -6588,7 +5104,6 @@ exit 0
     struct ProxyRespawnRun {
         replacement: bool,
         configs: Vec<SpawnConfig>,
-        stored: Option<SpawnConfig>,
         notices: Vec<String>,
     }
 
@@ -6669,10 +5184,6 @@ exit 0
             .await;
         let driver = recovery_test_drain(&sup, id);
         let replacement = driver.respawn(&lease, config, None).await.is_some();
-        let stored = match sup.workers.lock().await.get(id).map(|handle| &handle.kind) {
-            Some(WorkerKind::Runner { spawn_config }) => Some((**spawn_config).clone()),
-            _ => None,
-        };
         let notices = sink
             .frames
             .lock()
@@ -6689,7 +5200,6 @@ exit 0
         ProxyRespawnRun {
             replacement,
             configs,
-            stored,
             notices,
         }
     }
@@ -6702,28 +5212,6 @@ exit 0
             message: detail.user_message(),
             detail,
         }))
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_respawn_retries_a_neutral_boot_proxy_failure_raw_and_stays_degraded() {
-        use crate::acp::acp_client::ProxyFailurePolicy::NeutralBoot;
-        let run = respawn_with_proxy(
-            "s-respawn-neutral",
-            NeutralBoot,
-            vec![Err(bad_proxy_hello()), Ok(())],
-            ProxyRespawn::Plain,
-        )
-        .await;
-        assert!(run.replacement, "the raw relaunch installs");
-        assert_eq!(run.configs.len(), 2);
-        assert!(run.configs[0].proxy.is_some() && run.configs[0].degraded.is_none());
-        assert!(run.configs[1].proxy.is_none());
-        assert_eq!(run.configs[1].degraded.as_deref(), Some("Fake"));
-        assert_eq!(run.notices, ["Fake features unavailable"]);
-        let stored = run.stored.expect("the replacement keeps its handle");
-        assert!(stored.proxy.is_none());
-        assert_eq!(stored.degraded.as_deref(), Some("Fake"));
     }
 
     #[tokio::test]

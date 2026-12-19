@@ -379,6 +379,21 @@ async fn submit_prompt_locked(
             validate_new_prompt_id(prompt_id).map_err(PromptSubmitError::InvalidPromptId)?;
         }
     }
+    // Validated before the wake, so a rejected prompt leaves no trace in the transcript,
+    // spawns no worker and moves no account.
+    // A named queue row is delivered with its stored bytes, so request uploads are not read.
+    let uploads: &[_] = if req.queued_prompt_id.is_some() {
+        &[]
+    } else {
+        req.uploads
+    };
+    let attachments = validate_attachments(state, id, uploads)
+        .map_err(|(code, msg)| PromptSubmitError::Attachments(code, msg))?;
+    if let Some(row) = &queued_row {
+        if row.text != req.text {
+            return Err(PromptSubmitError::QueuedPromptChanged);
+        }
+    }
     let touch = if req.refuse_if_ignored {
         state
             .session_service
@@ -397,21 +412,6 @@ async fn submit_prompt_locked(
         PromptTouch::Blocked(blocked) => return Err(PromptSubmitError::Blocked(blocked)),
         PromptTouch::Ignored => return Err(PromptSubmitError::Ignored),
     };
-    // Validated before publishing or resuming, so a rejected prompt leaves no
-    // trace in the transcript and spawns no worker.
-    // A named queue row is delivered with its stored bytes, so request uploads are not read.
-    let uploads: &[_] = if req.queued_prompt_id.is_some() {
-        &[]
-    } else {
-        req.uploads
-    };
-    let attachments = validate_attachments(state, id, uploads)
-        .map_err(|(code, msg)| PromptSubmitError::Attachments(code, msg))?;
-    if let Some(row) = &queued_row {
-        if row.text != req.text {
-            return Err(PromptSubmitError::QueuedPromptChanged);
-        }
-    }
     let origin_plugin = queued_row.as_ref().and_then(|r| r.origin_plugin.clone());
     let origin_session = match &queued_row {
         Some(row) => row.origin_session.clone(),
@@ -1106,76 +1106,82 @@ pub async fn resolve_approval(
         Err(rej) => return rej.into_response(),
     };
     // A pane runtime answers through its plugin transport, so the nonce's
-    // prefix decides which broker owns the answer.
-    if let Some(instance) = crate::server::api::find_instance(&state, &id).await {
-        if !instance.is_structured() {
-            let approvals = state.pane_approvals.clone();
-            let nonce_for_pane = nonce_str.clone();
-            let decision = req.decision;
-            let option_id = req.option_id.clone();
-            let answered = tokio::task::spawn_blocking(move || {
-                super::pane_answer(&instance, &approvals, &nonce_for_pane, decision, option_id)
-            })
-            .await;
-            match answered {
-                Ok(super::PaneAnswer::NotPane) => {}
-                Ok(super::PaneAnswer::Answered) => {
-                    // The prompt is answered, so the row stops publishing it now
-                    // rather than when the plugin's report moves past it.
-                    state.runtime.bump_projection();
-                    return StatusCode::NO_CONTENT.into_response();
-                }
-                Ok(super::PaneAnswer::Gone(message)) => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        crate::daemon::ApiErrorCode::PendingTargetGone.header(),
-                        message.to_string(),
-                    )
-                        .into_response()
-                }
-                Ok(super::PaneAnswer::Unverifiable(message)) => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        crate::daemon::ApiErrorCode::ApprovalUnverifiable.header(),
-                        axum::Json(serde_json::json!({
-                            "error": "approval_unverifiable",
-                            "message": message,
-                        })),
-                    )
-                        .into_response()
-                }
-                Ok(super::PaneAnswer::WakeFailed(message)) => {
-                    // The decision is accepted but the pane still awaits its keys, so
-                    // the row now carries the accepted choice and its retry state.
-                    state.runtime.bump_projection();
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        crate::daemon::ApiErrorCode::ApprovalWakeFailed.header(),
-                        axum::Json(serde_json::json!({
-                            "error": "approval_wake_failed",
-                            "message": format!(
-                                "the decision is recorded but the pane was not woken: {message}"
-                            ),
-                        })),
-                    )
-                        .into_response();
-                }
-                Ok(super::PaneAnswer::Refused(message)) => {
-                    return (
-                        StatusCode::CONFLICT,
-                        crate::daemon::ApiErrorCode::ApprovalRefused.header(),
-                        axum::Json(serde_json::json!({
-                            "error": "approval_refused",
-                            "message": message,
-                        })),
-                    )
-                        .into_response()
-                }
-                Err(error) => {
-                    tracing::error!(target: "http.api.acp", session = %id, %error,
-                        "pane approval task failed");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "pane approval failed")
-                        .into_response();
+    // prefix decides which broker owns the answer. Hold the instance lock from
+    // before the row is read so a restart cannot swap the launch during the answer.
+    {
+        let lock = state.instance_lock(&id).await;
+        let instance_guard = lock.lock_owned().await;
+        if let Some(instance) = crate::server::api::find_instance(&state, &id).await {
+            if !instance.is_structured() {
+                let approvals = state.pane_approvals.clone();
+                let nonce_for_pane = nonce_str.clone();
+                let decision = req.decision;
+                let option_id = req.option_id.clone();
+                let answered = tokio::task::spawn_blocking(move || {
+                    let _instance_guard = instance_guard;
+                    super::pane_answer(&instance, &approvals, &nonce_for_pane, decision, option_id)
+                })
+                .await;
+                match answered {
+                    Ok(super::PaneAnswer::NotPane) => {}
+                    Ok(super::PaneAnswer::Answered) => {
+                        // The prompt is answered, so the row stops publishing it now
+                        // rather than when the plugin's report moves past it.
+                        state.runtime.bump_projection();
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    Ok(super::PaneAnswer::Gone(message)) => {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            crate::daemon::ApiErrorCode::PendingTargetGone.header(),
+                            message.to_string(),
+                        )
+                            .into_response()
+                    }
+                    Ok(super::PaneAnswer::Unverifiable(message)) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            crate::daemon::ApiErrorCode::ApprovalUnverifiable.header(),
+                            axum::Json(serde_json::json!({
+                                "error": "approval_unverifiable",
+                                "message": message,
+                            })),
+                        )
+                            .into_response()
+                    }
+                    Ok(super::PaneAnswer::WakeFailed(message)) => {
+                        // The decision is accepted but the pane still awaits its keys, so
+                        // the row now carries the accepted choice and its retry state.
+                        state.runtime.bump_projection();
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            crate::daemon::ApiErrorCode::ApprovalWakeFailed.header(),
+                            axum::Json(serde_json::json!({
+                                "error": "approval_wake_failed",
+                                "message": format!(
+                                    "the decision is recorded but the pane was not woken: {message}"
+                                ),
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Ok(super::PaneAnswer::Refused(message)) => {
+                        return (
+                            StatusCode::CONFLICT,
+                            crate::daemon::ApiErrorCode::ApprovalRefused.header(),
+                            axum::Json(serde_json::json!({
+                                "error": "approval_refused",
+                                "message": message,
+                            })),
+                        )
+                            .into_response()
+                    }
+                    Err(error) => {
+                        tracing::error!(target: "http.api.acp", session = %id, %error,
+                            "pane approval task failed");
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "pane approval failed")
+                            .into_response();
+                    }
                 }
             }
         }

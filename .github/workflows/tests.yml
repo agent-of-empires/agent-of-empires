@@ -12,9 +12,10 @@ on:
 # The event keeps a queue run and the push of its fast-forwarded commit apart.
 # Queue generations have distinct refs; cancel-obsolete-queue-runs handles them.
 concurrency:
-  group: tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  # A push to main runs to completion so macOS results and kache seeds land;
-  # a newer push waits as the single pending run.
+  # One group per commit on main: GitHub keeps only one pending run in a group, so
+  # a shared one drops runs when merges come close together. An admin merge skips
+  # the queue, which makes this its only full run.
+  group: tests-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -37,7 +38,7 @@ jobs:
     name: Change gate
     if: github.event_name == 'pull_request'
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-changes-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -49,7 +50,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
       - id: decide
         uses: actions/github-script@v9.0.0
         env:
@@ -93,7 +93,11 @@ jobs:
           # (zizmor artipacked). Matches the hardened convention in ci.yml and
           # release.yml.
           persist-credentials: false
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -108,18 +112,25 @@ jobs:
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: test-${{ matrix.leg }}
       - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
+      # Both runner images ship these. Installing only what is missing keeps the
+      # job independent of the package servers.
       - name: Install runtime test prerequisites
-        run: sudo apt-get update && sudo apt-get install -y tmux jq python3
+        run: |
+          dpkg -s tmux jq python3 >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo apt-get install -y tmux jq python3; }
       - name: Check tmux
         run: tmux -V
       - name: Install isolated namespace test prerequisites
         if: matrix.leg == 'core-rest' || matrix.leg == 'web-e2e'
-        run: sudo apt-get install -y bubblewrap iproute2 apparmor
+        run: |
+          dpkg -s bubblewrap iproute2 apparmor >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo apt-get install -y bubblewrap iproute2 apparmor; }
       # RunsOn appends `. /etc/environment` to /etc/profile, so every login shell
       # resets PATH and aoe's login-shell launches lose the e2e stub dirs.
       - name: Keep inherited PATH in login shells
@@ -155,6 +166,19 @@ jobs:
         if: matrix.leg == 'core-rest'
         working-directory: acp-worker/aoe-agent
         run: npm ci
+      # GitHub-hosted runners have 16 GB of memory and 3 GB of swap. rustc takes
+      # about 15 GB for the lib tests alone, and a runner that runs out of memory
+      # hangs until the job times out. /mnt is a separate disk on some runners and
+      # on the root disk on the rest; both have room.
+      - name: Add swap (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo fallocate -l 8G /mnt/aoe-swapfile
+          sudo chmod 600 /mnt/aoe-swapfile
+          sudo mkswap /mnt/aoe-swapfile
+          sudo swapon /mnt/aoe-swapfile
+          free -m
+          df -h / /mnt
       # Built before the 10 minute suite so a bad download fails fast.
       - name: Cache tmux 3.8
         id: tmux-vt-cache
@@ -166,9 +190,10 @@ jobs:
       - name: Install tmux 3.8 for VT revocation
         if: matrix.leg == 'web-e2e' && steps.tmux-vt-cache.outputs.cache-hit != 'true'
         run: |
+          sudo apt-get update
           sudo apt-get install -y build-essential bison libevent-dev libncurses-dev pkg-config
           cd "$RUNNER_TEMP"
-          curl -fsSLO --retry 5 --retry-all-errors --retry-delay 3 https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz
+          curl -fsSLO --connect-timeout 20 --retry 5 --retry-all-errors --retry-delay 3 https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz
           echo 'e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e  tmux-3.8.tar.gz' | sha256sum -c -
           tar -xzf tmux-3.8.tar.gz
           cd tmux-3.8
@@ -176,8 +201,8 @@ jobs:
           make -j2
           make install
       # web-e2e: just the e2e binary, and the only leg that builds the
-      # dashboard bundle. The e2e target is gated behind the `e2e-tests`
-      # feature so the core-rest leg below can skip it; this leg opts in.
+      # dashboard bundle. `test = false` keeps e2e out of the core-rest leg
+      # below; this leg names it.
       #
       # Test threads: about 0.75 per vCPU (6 on the 8 vCPU RunsOn runner, 3 on
       # 4 vCPU GitHub-hosted fallbacks). Only tests that mutate process-global
@@ -186,30 +211,36 @@ jobs:
       # trade wall time for flake risk on tests that wait on an ACP handshake.
       - name: Build tests (web, e2e)
         if: matrix.leg == 'web-e2e'
-        run: cargo test --features web,e2e-tests --test e2e --test integration --lib --no-run
+        run: |
+          # The lib and its tests do not fit in a GitHub-hosted runner's memory
+          # together, so the tests compile first there.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            cargo test --features web --lib --no-run
+          fi
+          cargo test --features web --test e2e --test integration --lib --no-run
       - name: Cargo test (web, e2e only)
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         env:
           AOE_REQUIRE_LOCAL_NETWORK_TESTS: '1'
           E2E_THREADS: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && '3' || '6' }}
         run: |
-          cargo test --features web,e2e-tests --test e2e -- \
+          cargo test --features web --test e2e -- \
             --test-threads="$E2E_THREADS" --skip live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect
       - name: Test VT revocation with tmux 3.8
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         run: |
           export PATH="$RUNNER_TEMP/tmux-vt/bin:$PATH"
           test "$(tmux -V)" = 'tmux 3.8'
-          cargo nextest run --features web,e2e-tests --test e2e --no-tests=fail \
+          cargo nextest run --features web --test e2e --no-tests=fail \
             -E 'test(=live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect)'
-      # Run Web-only regressions omitted by core-rest. Keep e2e-tests to reuse
-      # this leg's artifacts. Each term runs alone: no-tests=fail only trips on
-      # an empty union, so a renamed term in an `|` filter would pass silently.
+      # Run Web-only regressions omitted by core-rest. Each term runs alone:
+      # no-tests=fail only trips on an empty union, so a renamed term in an `|`
+      # filter would pass silently.
       - name: Cargo test (web-gated integration blocks)
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         run: |
           for term in daemon_core_web_optional plugin_install; do
-            cargo nextest run --features web,e2e-tests --test integration --no-tests=fail \
+            cargo nextest run --features web --test integration --no-tests=fail \
               -E "test($term)"
           done
       # Pull requests run the web-gated lib tests that core-rest cannot build.
@@ -222,13 +253,13 @@ jobs:
             '=session::config::tests::web_plugin_changes_do_not_cross_lifecycle_transactions' \
             '=tui::dialogs::serve::render::tests::a_withdrawn_funnel_shows_why_instead_of_a_qr_code' \
             '=tui::dialogs::serve::render::tests::a_half_published_read_opens_active_with_the_unknown_notice'; do
-            cargo nextest run --features web,e2e-tests --lib --no-tests=fail -E "test($term)"
+            cargo nextest run --features web --lib --no-tests=fail -E "test($term)"
           done
       # The merge queue runs the whole web-featured lib suite, so a test gated
       # behind `web` cannot be dropped by a stale hand-written list.
       - name: Cargo test (web lib, full suite)
         if: matrix.leg == 'web-e2e' && github.event_name == 'merge_group'
-        run: cargo nextest run --features web,e2e-tests --lib --no-tests=fail --no-fail-fast
+        run: cargo nextest run --features web --lib --no-tests=fail --no-fail-fast
       # macOS reaches its per-user temp root through a symlink, so a test that
       # compares `TempDir::path()` against a path that has been through
       # `canonicalize()` or a reported cwd passes on Linux and fails there.
@@ -251,7 +282,7 @@ jobs:
       # core-rest: the full default-feature suite minus e2e (lib + bins +
       # the consolidated integration binary). The daemon is core, so this
       # leg covers it end to end with no dashboard bundle and no npm in the
-      # build. Without `e2e-tests` the e2e target is gated off, so it is
+      # build. The e2e target has `test = false`, so it is
       # skipped here while every non-e2e test binary stays auto-discovered.
       # nextest runs one process per test and the test binaries concurrently,
       # so no test can pass on state an earlier one left behind.
@@ -268,7 +299,13 @@ jobs:
               > "$RUNNER_TEMP/no-node/$stub"
             chmod +x "$RUNNER_TEMP/no-node/$stub"
           done
-          PATH="$RUNNER_TEMP/no-node:$PATH" cargo nextest run --no-run
+          export PATH="$RUNNER_TEMP/no-node:$PATH"
+          # Lib tests first, as in the web-e2e build. It stays in this step so
+          # build.rs never runs without the stubs.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            cargo nextest run --lib --no-run
+          fi
+          cargo nextest run --no-run
       - name: Cargo test (default features, everything except e2e)
         if: matrix.leg == 'core-rest' && github.event_name != 'push'
         # Echo the temp root so a silently-dropped TMPDIR is visible in the log
@@ -340,7 +377,7 @@ jobs:
       # bin tests here would repeat core-rest.
       - name: Build tests (bare core)
         if: matrix.leg == 'bare-core'
-        run: cargo test --no-default-features --features vendored,e2e-tests --test e2e --no-run
+        run: cargo test --no-default-features --features vendored --test e2e --no-run
       # nextest runs one process per test, and the e2e harness only de-duplicates
       # ports within one process, so this stays on `cargo test`. The list check
       # fails a renamed term instead of letting it run zero tests.
@@ -348,7 +385,7 @@ jobs:
         if: matrix.leg == 'bare-core' && github.event_name != 'push'
         run: |
           set -euo pipefail
-          e2e=(cargo test --no-default-features --features 'vendored,e2e-tests' --test e2e)
+          e2e=(cargo test --no-default-features --features vendored --test e2e)
           for term in 'cli::' 'new_session::'; do
             "${e2e[@]}" -- --list "$term" | grep ': test$' >/dev/null \
               || { echo "no e2e tests match '$term'"; exit 1; }
@@ -403,6 +440,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && ((needs.changes.result == 'success' && needs.changes.outputs.skipped_legs != '[]') || (needs.changes.result != 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-plz-'))) }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-cargo-skip-{1}-{2}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, matrix.leg, github.run_attempt) }}
+    timeout-minutes: 5
     permissions: {}
     strategy:
       matrix:
@@ -418,6 +456,7 @@ jobs:
     name: macOS gate
     if: github.event_name != 'push'
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-macos-gate-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     permissions:
       checks: read
       contents: read
@@ -428,7 +467,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
       - id: decide
         uses: actions/github-script@v9.0.0
         env:
@@ -443,7 +481,7 @@ jobs:
     name: macOS runner
     if: github.event_name == 'merge_group' && vars.AOE_MINI_DISABLED != 'true'
     runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-macos-runner-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -453,7 +491,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
       - id: pick
         uses: actions/github-script@v9.0.0
         with:
@@ -461,15 +498,39 @@ jobs:
             const pick = require('./.github/scripts/macos-runner.cjs');
             await pick({ github, context, core });
 
+  macos-turn:
+    # On main only the newest commit waits for the Mac; see macos-turn.cjs.
+    name: macOS turn
+    needs: cargo-linux
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-macos-turn-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
+    # The script stops waiting after 60.
+    timeout-minutes: 75
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - id: decide
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const turn = require('./.github/scripts/macos-turn.cjs');
+            await turn({ github, context, core, attempt: Number(process.env.GITHUB_RUN_ATTEMPT) });
+
   cargo-macos:
     # Push runs once the Linux legs finish, whatever they report; a failed
-    # gate also runs it rather than pass unchecked. PR and queue runs need
+    # gate or turn also runs it rather than pass unchecked. PR and queue runs need
     # Linux to pass, so a run that fails or is superseded there never holds
     # one of the few macOS runners.
-    # Both Cargo steps share e2e-tests; no frontend build is needed on macOS.
+    # No frontend build is needed on macOS.
     name: Cargo Test (macos)
-    needs: [macos-gate, macos-runner, cargo-linux]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.macos-gate.result != 'success' || needs.macos-gate.outputs.run == 'true') && (github.event_name == 'push' || needs.cargo-linux.result == 'success' || needs.cargo-linux.result == 'skipped') }}
+    needs: [macos-gate, macos-runner, macos-turn, cargo-linux]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.macos-gate.result != 'success' || needs.macos-gate.outputs.run == 'true') && (needs.macos-turn.result != 'success' || needs.macos-turn.outputs.run == 'true') && (github.event_name == 'push' || needs.cargo-linux.result == 'success' || needs.cargo-linux.result == 'skipped') }}
     # Fork and Dependabot code stays off the self-hosted Mac minis: PRs by
     # head repo, actor and author (re-runs), queue runs by macos-runner.
     # Queue runs read this file and that script from the group commit, so the
@@ -479,7 +540,7 @@ jobs:
     permissions:
       contents: read
     # Allow cold compilation and both test stages within a bounded job.
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       # A missing required tool (tmux, node, jq, python3, curl, perl) fails its
       # test instead of skipping it.
@@ -504,6 +565,7 @@ jobs:
         run: echo "CARGO_TARGET_DIR=$HOME/cargo-target/$RUNNER_NAME" >> "$GITHUB_ENV"
       - if: runner.environment != 'self-hosted'
         uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: test-macos
       - name: Install tmux
@@ -517,25 +579,37 @@ jobs:
       - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
-      # Two steps so the two crate compiles (lib, then lib tests) never run at
-      # once: together they overflow the hosted runner's 7 GB and swap.
+      - name: Machine (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        run: sysctl machdep.cpu.brand_string hw.ncpu hw.memsize
       - name: Build lib and bins (macOS)
-        run: cargo nextest run --features e2e-tests --bins --no-run
+        run: cargo nextest run --bins --no-run
+      # On the hosted 3-core, 7 GB Mac the one rustc building the lib tests
+      # swaps with parallel codegen; alone with one job it takes half as long.
+      - name: Build lib tests alone (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        env:
+          CARGO_BUILD_JOBS: '1'
+        run: cargo nextest run --lib --no-run
       - name: Build tests (macOS)
         run: |
-          cargo nextest run --features e2e-tests --lib --bins --test integration --no-run
-          cargo test --features e2e-tests --test e2e --no-run
+          cargo nextest run --lib --bins --test integration --no-run
+          cargo test --test e2e --no-run
       - name: Cargo test (macOS, lib + bins)
-        run: cargo nextest run --features e2e-tests --lib --bins --no-fail-fast
+        run: cargo nextest run --lib --bins --no-fail-fast
       - name: Cargo test (macOS, Daemon client)
         run: cargo test --locked -p aoe-daemon-client
       - name: Cargo test (macOS, daemon reads, storage locks, plugin install, migrations)
-        run: cargo nextest run --features e2e-tests --test integration -E 'test(cli_read_daemon::) | test(storage_concurrency::) | test(plugin_install::) | test(migration_pipeline::) | test(update_command::)' --no-fail-fast
+        run: cargo nextest run --test integration -E 'test(cli_read_daemon::) | test(storage_concurrency::) | test(plugin_install::) | test(migration_pipeline::) | test(update_command::)' --no-fail-fast
       - name: Cargo test (macOS, acp live-daemon e2e)
-        run: cargo nextest run --features e2e-tests --test e2e --no-tests=fail --no-capture -E 'test(acp_)'
+        run: cargo nextest run --test e2e --no-tests=fail --no-capture -E 'test(acp_)'
 
   vitest:
     name: Vitest
@@ -554,7 +628,11 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: $/.github/actions/debug-rerun
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -630,6 +708,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.changes.result != 'success' || needs.changes.outputs.web == 'true') }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-bundle-analysis-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
       - uses: runs-on/action@v2.7.1
@@ -640,7 +719,11 @@ jobs:
           # (zizmor artipacked). Matches the hardened convention in ci.yml and
           # release.yml.
           persist-credentials: false
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -677,7 +760,11 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: $/.github/actions/debug-rerun
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -776,7 +863,11 @@ jobs:
           # (zizmor artipacked). Matches the hardened convention in ci.yml and
           # release.yml.
           persist-credentials: false
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -784,10 +875,11 @@ jobs:
       - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: playwright-live
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        run: dpkg -s tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
       # Debug build instead of --release: --release with LTO and
       # codegen-units=1 cost ~6 min on the GitHub runner; debug builds
       # the same binary in ~2 min with no relevant runtime difference

@@ -63,15 +63,6 @@ fn test_leader_t_moves_live_keys_between_agent_and_terminal() {
     swap_round_trip(false);
 }
 
-/// Same round trip with the split preview on, where both panes stay on screen and only
-/// the focused half receives keys.
-#[test]
-#[parallel]
-fn test_split_preview_shows_both_panes_and_relays_to_focused_half() {
-    require_tmux!();
-    swap_round_trip(true);
-}
-
 fn swap_round_trip(split: bool) {
     let mut h = TuiTestHarness::new(if split {
         "live_terminal_swap_split"

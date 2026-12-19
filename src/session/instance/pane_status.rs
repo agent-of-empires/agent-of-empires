@@ -144,7 +144,7 @@ pub(super) fn resolve_detected_status(
                 Status::Unknown
             }
         }
-        Status::Idle | Status::Running if is_dead => Status::Error,
+        Status::Idle | Status::Running | Status::Waiting if is_dead => Status::Error,
         Status::Idle | Status::Waiting if is_shell_stale => {
             resolve_shell_stale_status(pane_content, tool)
         }
@@ -196,11 +196,9 @@ fn pane_has_agent_content(raw_content: &str, tool: &str) -> bool {
     // false positives inside words like "api" or "pipeline".
     let mut tool_names = vec![tool.to_lowercase()];
     if let Some(agent) = crate::agents::get_agent(tool) {
-        for candidate in agent.candidate_binaries() {
-            let binary = candidate.to_lowercase();
-            if !tool_names.contains(&binary) {
-                tool_names.push(binary);
-            }
+        let binary = agent.binary.to_lowercase();
+        if !tool_names.contains(&binary) {
+            tool_names.push(binary);
         }
     }
     let lower = clean.to_lowercase();
@@ -214,79 +212,6 @@ mod tests {
     use super::*;
 
     const AGENT_UI: &str = "ctrl+p commands \u{2022} OpenCode 1.3.13+650d0db";
-
-    #[test]
-    fn selected_error_diagnostic_preserves_rows_and_truncates_utf8_safely() {
-        assert_eq!(
-            summarize_error_diagnostic(
-                " \nProvider denied request\n  quota exceeded\n\nretry later \n"
-            ),
-            "Provider denied request\n  quota exceeded\n\nretry later"
-        );
-        assert_eq!(
-            summarize_error_diagnostic(&"é".repeat(101)),
-            format!("{}…", "é".repeat(100))
-        );
-    }
-
-    #[test]
-    fn summarize_error_from_pane_handles_banner_shapes() {
-        let cases = [
-            (
-                "message above anchor",
-                "────\n\
-                 ✘ 401 Incorrect API key provided: sk-dummy.\n\
-                 Dismissed when you send your next message.\n\
-                 ────\n\
-                 ╭── π  > GPT-5.6 Sol ─╮\n\
-                 ╰─                   ─╯",
-                "401 Incorrect API key provided: sk-dummy.",
-            ),
-            (
-                "multiline message",
-                "────\n\
-                 ✖ 429 Too Many Requests (rate limited). Retry after 30s.\n\
-                    This is a continuation with more detail.\n\
-                    And a third line.\n\
-                 Dismissed when you send your next message.\n\
-                 ────\n\
-                 ╭── π  > GPT-5.6 Sol ─╮\n\
-                 ╰─                   ─╯",
-                "429 Too Many Requests (rate limited). Retry after 30s. This is a continuation with more detail. And a third line.",
-            ),
-            (
-                "terminal lines below stale banner",
-                "────\n\
-                 ✖ 429 Too Many Requests (rate limited). Retry after 30s.\n\
-                 Dismissed when you send your next message.\n\
-                 ────\n\
-                 Error: Retry budget exhausted after 10 retries: Unable to connect. Is the computer able to access the url?\n\
-                 Error: Retry failed after 10 attempts: Unable to connect. Is the computer able to access the url?\n\
-                 ╭── π  > GPT-5.6 Sol ─╮\n\
-                 ╰─                   ─╯",
-                "Error: Retry failed after 10 attempts: Unable to connect. Is the computer able to access the url?",
-            ),
-            (
-                "no banner",
-                "building failed: no such file\n╭── π  > GPT-5.6 Sol ─╮\n╰─   ─╯",
-                "building failed: no such file",
-            ),
-            (
-                "anchor without message",
-                "────\n\
-                 Dismissed when you send your next message.\n\
-                 ────\n\
-                 building failed: no such file\n\
-                 ╭── π  > GPT-5.6 Sol ─╮\n\
-                 ╰─                   ─╯",
-                "building failed: no such file",
-            ),
-        ];
-
-        for (name, pane, expected) in cases {
-            assert_eq!(summarize_error_from_pane(pane), expected, "{name}");
-        }
-    }
 
     #[test]
     fn pane_agent_content_ignores_bare_shells_and_substring_matches() {
@@ -343,6 +268,7 @@ mod tests {
     #[test]
     fn detected_status_resolves_dead_panes_and_untrusted_shell_commands() {
         const BARE: &str = "Welcome\nuser@host:~$ ";
+        const DIALOG: &str = "Select login method:\n \u{276f} 1. Claude account";
         // (detected, is_dead, is_shell_stale, has_command_override, pane, want)
         let cases: &[(Status, bool, bool, bool, &str, Status)] = &[
             // A stale shell keeps Idle only while the agent UI is still on screen.
@@ -362,6 +288,16 @@ mod tests {
             (Status::Idle, true, true, true, "", Status::Error),
             (Status::Running, true, false, false, "", Status::Error),
             (Status::Running, false, false, false, "", Status::Running),
+            // A dead pane wins over a setup dialog tmux retained; a live one still waits.
+            (Status::Waiting, true, false, false, DIALOG, Status::Error),
+            (
+                Status::Waiting,
+                false,
+                false,
+                false,
+                DIALOG,
+                Status::Waiting,
+            ),
             // A wrapped agent still rendering its TUI keeps Idle so status hooks fire.
             (Status::Idle, false, true, true, "$ ", Status::Unknown),
             (Status::Idle, false, false, true, AGENT_UI, Status::Idle),

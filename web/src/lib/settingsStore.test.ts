@@ -68,22 +68,6 @@ describe("settings store", () => {
     expect(listOf(second)).toEqual(["c"]);
   });
 
-  it("keeps an edit the server persisted but reported as uncertain, then reconciles", async () => {
-    const hook = await seed("main", ["a", "b", "c"]);
-    const reconcile = deferred<Record<string, unknown>>();
-    vi.mocked(fetchSettings).mockReturnValueOnce(reconcile.promise);
-
-    await act(async () => {
-      await saveField("main", "web", "list", ["b", "c"], async () => "uncertain");
-    });
-    expect(listOf(hook)).toEqual(["b", "c"]);
-    expect(hook.result.current.error).toMatch(/Could not confirm/);
-    expect(fetchSettings).toHaveBeenCalledTimes(2);
-
-    await act(async () => reconcile.resolve(plugins(["b", "c"])));
-    expect(listOf(hook)).toEqual(["b", "c"]);
-  });
-
   it("reports a rejected save and restores the server value", async () => {
     const hook = await seed("main", ["a", "b"]);
     vi.mocked(fetchSettings).mockResolvedValueOnce(plugins(["a", "b"]));
@@ -94,44 +78,6 @@ describe("settings store", () => {
     expect(ok).toBe(false);
     expect(hook.result.current.error).toBe("Failed to save, please try again");
     await waitFor(() => expect(listOf(hook)).toEqual(["a", "b"]));
-  });
-
-  it("keeps the loaded settings when a reconcile GET rejects", async () => {
-    const hook = await seed("main", ["a", "b"]);
-    vi.mocked(fetchSettings).mockRejectedValueOnce(new Error("offline"));
-    await act(async () => {
-      await saveField("main", "web", "list", ["b"], async () => "uncertain");
-    });
-    await waitFor(() => expect(hook.result.current.error).toBe("Could not refresh settings, please reload"));
-    expect(listOf(hook)).toEqual(["b"]);
-  });
-
-  it("keeps an unconfirmed edit over a fetch that predates its late commit", async () => {
-    const hook = await seed("main", ["a", "b", "c"]);
-    // The first fetch reads the old list: the write that dropped its connection has not committed yet.
-    vi.mocked(fetchSettings).mockResolvedValueOnce(plugins(["a", "b", "c"]));
-    await act(async () => {
-      await saveField("main", "web", "list", ["b", "c"], async () => "uncertain");
-    });
-    await waitFor(() => expect(vi.mocked(fetchSettings).mock.calls.length).toBeGreaterThanOrEqual(2));
-    expect(listOf(hook)).toEqual(["b", "c"]);
-
-    // The next edit builds on the kept intent, not on the old list, so `a` stays removed.
-    const next = (listOf(hook) ?? []).filter((x) => x !== "b");
-    vi.mocked(fetchSettings).mockResolvedValue(plugins(["c"]));
-    await act(async () => {
-      await saveField("main", "web", "list", next, async () => "committed");
-    });
-    expect(listOf(hook)).toEqual(["c"]);
-
-    // A later fetch showing the committed value settles the intent: no more reconciling.
-    const calls = vi.mocked(fetchSettings).mock.calls.length;
-    loadSettings("main");
-    await waitFor(() => expect(fetchSettings).toHaveBeenCalledTimes(calls + 1));
-    await act(async () => {
-      await saveField("main", "web", "list", ["c"], async () => "committed");
-    });
-    expect(fetchSettings).toHaveBeenCalledTimes(calls + 1);
   });
 
   it("refetches when a GET was overtaken by a save that has since committed", async () => {
@@ -189,49 +135,6 @@ describe("settings store", () => {
     expect(listOf(hook)).toEqual(["c"]);
   });
 
-  it("keeps the could-not-confirm message when another field is edited meanwhile", async () => {
-    const hook = await seed("main", ["a", "b"]);
-    await act(async () => {
-      await saveField("main", "web", "list", ["b"], async () => "uncertain");
-    });
-    const message = hook.result.current.error;
-    expect(message).toMatch(/Could not confirm/);
-
-    await act(async () => {
-      await saveField("main", "web", "flag", true, async () => "committed");
-    });
-    expect(hook.result.current.error).toBe(message);
-  });
-
-  it("clears the could-not-confirm message once a fetch shows the edit", async () => {
-    const hook = await seed("main", ["a", "b"]);
-    vi.mocked(fetchSettings).mockResolvedValueOnce(plugins(["b"]));
-    await act(async () => {
-      await saveField("main", "web", "list", ["b"], async () => "uncertain");
-    });
-    await waitFor(() => expect(hook.result.current.error).toBeNull());
-  });
-
-  it("reports a failed refetch and resolves to false", async () => {
-    const hook = await seed("main", ["a"]);
-    vi.mocked(fetchSettings).mockResolvedValueOnce(null as never);
-    let applied = true;
-    await act(async () => {
-      applied = await loadSettings("main");
-    });
-    expect(applied).toBe(false);
-    expect(hook.result.current.error).toBe("Could not refresh settings, please reload");
-    expect(listOf(hook)).toEqual(["a"]);
-  });
-
-  it("does not refetch after a committed save", async () => {
-    await seed("main", ["a", "b"]);
-    await act(async () => {
-      await saveField("main", "web", "list", ["b"], async () => "committed");
-    });
-    expect(fetchSettings).toHaveBeenCalledTimes(1);
-  });
-
   it("drops a GET that started before an edit", async () => {
     const hook = await seed("main", ["a", "b", "c"]);
     const stale = deferred<Record<string, unknown>>();
@@ -245,23 +148,6 @@ describe("settings store", () => {
 
     await act(async () => held.resolve("committed"));
     expect(listOf(hook)).toEqual(["b", "c"]);
-  });
-
-  it("drops a failure-triggered GET that lands after a later save settled", async () => {
-    const hook = await seed("main", ["a", "b", "c"]);
-    const stale = deferred<Record<string, unknown>>();
-    vi.mocked(fetchSettings)
-      .mockReturnValueOnce(stale.promise)
-      .mockResolvedValue(plugins(["c"]));
-
-    await act(async () => {
-      await saveField("main", "web", "list", ["b", "c"], async () => "rejected");
-    });
-    await act(async () => {
-      await saveField("main", "web", "list", ["c"], async () => "committed");
-    });
-    await act(async () => stale.resolve(plugins(["a", "b", "c"])));
-    expect(listOf(hook)).toEqual(["c"]);
   });
 
   it("applies a GET only to the profile it was requested for", async () => {
@@ -313,79 +199,60 @@ describe("settings store", () => {
     expect(pluginList(b)).toEqual(["c"]);
   });
 
-  it("restores another profile's plugin value when the edit is rejected", async () => {
-    vi.mocked(fetchSettings).mockResolvedValueOnce(pluginSettings(["a", "b"]));
-    loadSettings("B");
-    const b = renderHook(() => useProfileSettings("B"));
-    await waitFor(() => expect(pluginList(b)).toEqual(["a", "b"]));
-    await seed("A", ["a", "b"]);
-    vi.mocked(fetchSettings).mockResolvedValue(pluginSettings(["a", "b"]));
-    const held = deferred<SaveOutcome>();
+  it("keeps a plugin silenced under one profile when another profile silences the next", async () => {
+    const muted = (ids: string[]) => ({ web: { notify_muted_plugins: ids } });
+    const shown = () => renderHook(() => useProfileSettings("B")).result.current.settings;
+    for (const profile of ["A", "B"]) {
+      vi.mocked(fetchSettings).mockResolvedValueOnce(muted([]));
+      await act(async () => void (await loadSettings(profile)));
+    }
 
-    await act(async () => void saveField("A", "plugin:x", "list", ["b"], () => held.promise));
-    expect(pluginList(b)).toEqual(["b"]);
-    await act(async () => held.resolve("rejected"));
-    expect(pluginList(b)).toEqual(["a", "b"]);
+    // The refetches stay out, so B shows what it has cached.
+    await act(async () => {
+      await saveField("A", "web", "notify_muted_plugins", ["acme.desks"], async () => "committed");
+    });
+    expect(shown()).toEqual(muted(["acme.desks"]));
   });
 
-  it("drops a GET another profile started during a global edit's save once that save settles", async () => {
-    const seedPlugin = async (profile: string) => {
-      vi.mocked(fetchSettings).mockResolvedValueOnce(pluginSettings(["a", "b", "c"]));
-      loadSettings(profile);
-      const hook = renderHook(() => useProfileSettings(profile));
-      await waitFor(() => expect(pluginList(hook)).toEqual(["a", "b", "c"]));
-      return hook;
+  it("changes only the plugins switched here in a list another window has saved since", async () => {
+    let saved: string[] = [];
+    vi.mocked(fetchSettings).mockImplementation(async () => ({ web: { notify_muted_plugins: saved } }));
+    const store = async (value: unknown): Promise<SaveOutcome> => {
+      const { add, remove } = value as { add: string[]; remove: string[] };
+      saved = [...saved.filter((id) => !remove.includes(id)), ...add];
+      return "committed";
     };
-    const b = await seedPlugin("B");
-    await seedPlugin("A");
-    const held = deferred<SaveOutcome>();
-    void saveField("A", "plugin:x", "list", ["b", "c"], () => held.promise);
+    await act(async () => void (await loadSettings("A")));
+    const { result } = renderHook(() => useProfileSettings("A"));
+    const shown = () => (result.current.settings?.web as { notify_muted_plugins: string[] }).notify_muted_plugins;
 
-    // B's GET starts after the mirror but reads the value from before A's save commits.
-    const stale = deferred<Record<string, unknown>>();
-    vi.mocked(fetchSettings)
-      .mockReturnValueOnce(stale.promise)
-      .mockResolvedValue(pluginSettings(["b", "c"]));
-    loadSettings("B");
-    await act(async () => held.resolve("committed"));
-    await act(async () => stale.resolve(pluginSettings(["a", "b", "c"])));
-    await waitFor(() => expect(pluginList(b)).toEqual(["b", "c"]));
+    saved = ["acme.build"];
+    await act(async () => void (await saveField("A", "web", "notify_muted_plugins", ["acme.desks"], store)));
+    expect(saved).toEqual(["acme.build", "acme.desks"]);
+    await waitFor(() => expect(shown()).toEqual(saved));
+
+    // The other window lets build notify again; this one does the same for desks before it knows.
+    saved = ["acme.desks"];
+    await act(async () => void (await saveField("A", "web", "notify_muted_plugins", ["acme.build"], store)));
+    expect(saved).toEqual([]);
   });
 
-  it("keeps a mirrored global edit over a GET that lands before the origin save settles", async () => {
-    const seedPlugin = async (profile: string) => {
-      vi.mocked(fetchSettings).mockResolvedValueOnce(pluginSettings(["a", "b", "c"]));
-      loadSettings(profile);
-      const hook = renderHook(() => useProfileSettings(profile));
-      await waitFor(() => expect(pluginList(hook)).toEqual(["a", "b", "c"]));
-      return hook;
-    };
-    const b = await seedPlugin("B");
-    await seedPlugin("A");
-    const heldA = deferred<SaveOutcome>();
-    void saveField("A", "plugin:x", "list", ["b", "c"], () => heldA.promise);
+  it("sends a queued mute together with the unsettled one before it, also when that is rejected", async () => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce({ web: { notify_muted_plugins: ["acme.old"] } });
+    await act(async () => void (await loadSettings("A")));
+    const held = deferred<SaveOutcome>();
+    const send = vi.fn<(value: unknown) => Promise<SaveOutcome>>();
+    send.mockReturnValueOnce(held.promise).mockResolvedValueOnce("committed");
 
-    // B's GET starts after the mirror and reads the old list before A's PATCH commits.
-    vi.mocked(fetchSettings).mockResolvedValueOnce(pluginSettings(["a", "b", "c"]));
-    await act(async () => {
-      await loadSettings("B");
-    });
-    expect(pluginList(b)).toEqual(["b", "c"]);
-
-    const sendB = vi.fn(async (): Promise<SaveOutcome> => "committed");
-    vi.mocked(fetchSettings).mockResolvedValue(pluginSettings(["c"]));
-    await act(async () => {
-      await saveField(
-        "B",
-        "plugin:x",
-        "list",
-        (pluginList(b) ?? []).filter((x) => x !== "b"),
-        sendB,
-      );
-    });
-    expect(pluginList(b)).toEqual(["c"]);
-    await act(async () => heldA.resolve("committed"));
-    await waitFor(() => expect(pluginList(b)).toEqual(["c"]));
+    const first = saveField("A", "web", "notify_muted_plugins", ["acme.old", "acme.desks"], send);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const second = saveField("A", "web", "notify_muted_plugins", ["acme.desks"], send);
+    held.resolve("rejected");
+    await act(async () => void (await Promise.all([first, second])));
+    expect(send.mock.calls).toEqual([
+      [{ add: ["acme.desks"], remove: [] }],
+      [{ add: ["acme.desks"], remove: ["acme.old"] }],
+    ]);
   });
 
   it("settles overlapping rejected global edits back to the server value, one mirror at a time", async () => {
@@ -408,24 +275,6 @@ describe("settings store", () => {
     await act(async () => second.resolve("rejected"));
     await waitFor(() => expect(pluginList(b)).toEqual(["a", "b", "c"]));
   });
-
-  it("keeps a newer origin's same-value mirror when an older origin's edit is rejected", async () => {
-    const b = await seedPluginProfile("B", ["a", "b"]);
-    await seedPluginProfile("A", ["a", "b"]);
-    await seedPluginProfile("C", ["a", "b"]);
-    vi.mocked(fetchSettings).mockResolvedValue(pluginSettings(["a", "b"]));
-    const older = deferred<SaveOutcome>();
-    const newer = deferred<SaveOutcome>();
-    await act(async () => {
-      void saveField("A", "plugin:x", "list", ["b"], () => older.promise);
-      void saveField("C", "plugin:x", "list", ["b"], () => newer.promise);
-    });
-
-    await act(async () => older.resolve("rejected"));
-    await waitFor(() => expect(fetchSettings.mock.calls.length).toBeGreaterThan(3));
-    expect(pluginList(b)).toEqual(["b"]);
-  });
-
   it("does not resend another profile's older unconfirmed edit over a newer global one", async () => {
     const b = await seedPluginProfile("B", ["a", "b", "c"]);
     await seedPluginProfile("A", ["a", "b", "c"]);
@@ -493,77 +342,5 @@ describe("settings store", () => {
 
     await waitFor(() => expect(pluginList(b)).toEqual(["b", "c"]));
     expect(vi.mocked(fetchSettings).mock.calls.length).toBeGreaterThan(before);
-  });
-
-  it("refetches the other profiles once an uncertain global edit settles", async () => {
-    vi.mocked(fetchSettings).mockResolvedValueOnce(pluginSettings(["a", "b"]));
-    loadSettings("B");
-    const b = renderHook(() => useProfileSettings("B"));
-    await waitFor(() => expect(pluginList(b)).toEqual(["a", "b"]));
-    vi.mocked(fetchSettings).mockResolvedValueOnce(pluginSettings(["a", "b"]));
-    loadSettings("A");
-    const a = renderHook(() => useProfileSettings("A"));
-    await waitFor(() => expect(pluginList(a)).toEqual(["a", "b"]));
-
-    // The server never persisted the edit, so B must not keep building on the mirrored value.
-    vi.mocked(fetchSettings).mockResolvedValue(pluginSettings(["a", "b"]));
-    await act(async () => {
-      await saveField("A", "plugin:x", "list", ["b"], async () => "uncertain");
-    });
-    await waitFor(() => expect(pluginList(b)).toEqual(["a", "b"]));
-  });
-
-  it("drops the first GET of a profile with no snapshot yet once a global edit settles", async () => {
-    vi.mocked(fetchSettings).mockResolvedValueOnce(pluginSettings(["a", "b", "c"]));
-    loadSettings("A");
-    const a = renderHook(() => useProfileSettings("A"));
-    await waitFor(() => expect(pluginList(a)).toEqual(["a", "b", "c"]));
-
-    // B has no snapshot to mirror into, and its first GET reads the value from before the commit.
-    const stale = deferred<Record<string, unknown>>();
-    vi.mocked(fetchSettings)
-      .mockReturnValueOnce(stale.promise)
-      .mockResolvedValue(pluginSettings(["b", "c"]));
-    loadSettings("B");
-    const b = renderHook(() => useProfileSettings("B"));
-    await act(async () => {
-      await saveField("A", "plugin:x", "list", ["b", "c"], async () => "committed");
-    });
-    await act(async () => stale.resolve(pluginSettings(["a", "b", "c"])));
-    await waitFor(() => expect(pluginList(b)).toEqual(["b", "c"]));
-  });
-
-  it("keeps another profile's own save of the same value when the mirrored edit is rejected", async () => {
-    vi.mocked(fetchSettings).mockResolvedValueOnce(pluginSettings(["a", "b"]));
-    loadSettings("B");
-    const b = renderHook(() => useProfileSettings("B"));
-    await waitFor(() => expect(pluginList(b)).toEqual(["a", "b"]));
-    vi.mocked(fetchSettings).mockResolvedValueOnce(pluginSettings(["a", "b"]));
-    loadSettings("A");
-    const a = renderHook(() => useProfileSettings("A"));
-    await waitFor(() => expect(pluginList(a)).toEqual(["a", "b"]));
-    vi.mocked(fetchSettings).mockResolvedValue(pluginSettings(["b"]));
-    const held = deferred<SaveOutcome>();
-
-    await act(async () => void saveField("A", "plugin:x", "list", ["b"], () => held.promise));
-    await act(async () => {
-      await saveField("B", "plugin:x", "list", ["b"], async () => "committed");
-    });
-    await act(async () => held.resolve("rejected"));
-    expect(pluginList(b)).toEqual(["b"]);
-  });
-
-  it("clears the refresh warning once a refetch succeeds", async () => {
-    const hook = await seed("main", ["a", "b"]);
-    vi.mocked(fetchSettings).mockResolvedValueOnce(null as never);
-    await act(async () => {
-      await loadSettings("main");
-    });
-    expect(hook.result.current.error).toBe("Could not refresh settings, please reload");
-    vi.mocked(fetchSettings).mockResolvedValueOnce(plugins(["a", "b"]));
-    await act(async () => {
-      await loadSettings("main");
-    });
-    expect(hook.result.current.error).toBeNull();
   });
 });

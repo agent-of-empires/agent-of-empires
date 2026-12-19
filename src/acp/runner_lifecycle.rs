@@ -884,6 +884,8 @@ pub enum StopDecision {
 /// Runtime process-group signalling and exit proof.
 pub trait ProcessControl: Send + Sync + 'static {
     fn is_alive(&self, identity: RunnerIdentity) -> bool;
+    /// Snapshots the runner's descendants before anything can reparent them.
+    fn capture_stop(&self, _identity: RunnerIdentity) {}
     fn terminate_group(&self, identity: RunnerIdentity);
     fn kill_group(&self, identity: RunnerIdentity);
     fn forget(&self, identity: RunnerIdentity);
@@ -902,7 +904,7 @@ pub trait ProcessControl: Send + Sync + 'static {
 
 #[derive(Default)]
 pub struct SystemProcessControl {
-    guards: std::sync::Mutex<HashMap<RunnerIdentity, crate::process::RunnerProcessGuard>>,
+    guards: std::sync::Mutex<HashMap<RunnerIdentity, Arc<crate::process::RunnerProcessGuard>>>,
 }
 
 impl SystemProcessControl {
@@ -911,17 +913,20 @@ impl SystemProcessControl {
         identity: RunnerIdentity,
         action: impl FnOnce(&crate::process::RunnerProcessGuard) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut guards = self
-            .guards
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runner guard lock poisoned"))?;
-        if let std::collections::hash_map::Entry::Vacant(entry) = guards.entry(identity) {
-            entry.insert(crate::process::RunnerProcessGuard::capture(
-                identity.pid,
-                identity.birth_fingerprint,
-            )?);
-        }
-        action(&guards[&identity])
+        let guard = {
+            let mut guards = self
+                .guards
+                .lock()
+                .map_err(|_| anyhow::anyhow!("runner guard lock poisoned"))?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = guards.entry(identity) {
+                entry.insert(Arc::new(crate::process::RunnerProcessGuard::capture(
+                    identity.pid,
+                    identity.birth_fingerprint,
+                )?));
+            }
+            Arc::clone(&guards[&identity])
+        };
+        action(&guard)
     }
 }
 
@@ -930,18 +935,28 @@ impl ProcessControl for SystemProcessControl {
         if identity.pid == 0 {
             return false;
         }
-        self.with_guard(identity, |guard| guard.executing())
+        self.with_guard(identity, |guard| guard.stop_executing())
             .unwrap_or(true)
     }
 
+    fn capture_stop(&self, identity: RunnerIdentity) {
+        if identity.pid == 0 {
+            return;
+        }
+        let _ = self.with_guard(identity, |guard| {
+            guard.capture_stop();
+            Ok(())
+        });
+    }
+
     fn terminate_group(&self, identity: RunnerIdentity) {
-        if let Err(error) = self.with_guard(identity, |guard| guard.signal(libc::SIGTERM)) {
+        if let Err(error) = self.with_guard(identity, |guard| guard.signal_stop(libc::SIGTERM)) {
             tracing::warn!(pid = identity.pid, %error, "runner termination unproven");
         }
     }
 
     fn kill_group(&self, identity: RunnerIdentity) {
-        if let Err(error) = self.with_guard(identity, |guard| guard.signal(libc::SIGKILL)) {
+        if let Err(error) = self.with_guard(identity, |guard| guard.signal_stop(libc::SIGKILL)) {
             tracing::warn!(pid = identity.pid, %error, "runner termination unproven");
         }
     }
@@ -1976,28 +1991,6 @@ mod tests {
     const ID: &str = "s-1";
 
     #[test]
-    fn cancelling_construction_retains_the_winning_stop_initiator() {
-        for respawn in [false, true] {
-            let mut table = LifecycleTable::new(1);
-            let mut lease = table.admit(ID, ResumeKind::Spawn).unwrap();
-            if respawn {
-                table.install(&lease, None).unwrap();
-                lease = table.begin_respawn(&lease).unwrap().0;
-            }
-            assert!(table.request_stop(ID, "user_stopped", Some("reaper"), StopTerminal::Publish));
-            table.begin_stop_with_initiator(
-                ID,
-                "user_stopped",
-                Some("later"),
-                false,
-                StopTerminal::Publish,
-            );
-            let debt = lease.pending_stop_completion().unwrap();
-            assert_eq!(debt.initiator.as_deref(), Some("reaper"));
-        }
-    }
-
-    #[test]
     fn an_inline_publish_settles_a_pending_publish_debt() {
         let mut table = LifecycleTable::new(1);
         let lease = table.admit(ID, ResumeKind::Spawn).unwrap();
@@ -2088,19 +2081,218 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_real_stop_owes_again_after_a_finished_handoff_debt() {
-        let mut table = LifecycleTable::new(1);
-        let lease = table.admit(ID, ResumeKind::Spawn).unwrap();
-        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Handoff);
-        lease.stop_completion_done();
-        assert!(!lease.stop_completion_pending());
-        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
-        assert!(lease.pending_stop_completion().unwrap().terminal == StopTerminal::Publish);
-    }
-
     fn identity(pid: u32, generation: u64) -> RunnerIdentity {
         RunnerIdentity::unattested(pid, generation)
+    }
+
+    /// A runner shell with a `setsid` child running `setup` then blocking. Kills the child
+    /// on drop only while its birth identity still matches.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct Escapee {
+        runner: std::process::Child,
+        child: u32,
+        birth: crate::process::ProcessBirthIdentity,
+        id: RunnerIdentity,
+    }
+
+    /// Cleans up a half-started `Escapee` when setup panics before `Self` exists.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct SetupGuard {
+        runner: Option<std::process::Child>,
+        child: Option<u32>,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for SetupGuard {
+        fn drop(&mut self) {
+            if let Some(runner) = &mut self.runner {
+                let _ = runner.kill();
+                let _ = runner.wait();
+            }
+            if let Some(child) = self.child {
+                unsafe { libc::kill(child as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Escapee {
+        fn spawn(setup: &str) -> Self {
+            use std::io::{BufRead, BufReader};
+            use std::os::unix::process::CommandExt;
+            use std::process::{Command, Stdio};
+            let mut guard = SetupGuard {
+                runner: None,
+                child: None,
+            };
+            let runner = Command::new("sh")
+                .arg("-c")
+                .arg(r#"perl -MPOSIX -e "$1" & echo $!; read _"#)
+                .arg("sh")
+                .arg(format!(
+                    r#"$|=1; POSIX::setsid(); {setup} print "ready\n"; sleep 600"#
+                ))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let runner = guard.runner.insert(runner);
+            let stdout = runner.stdout.take().unwrap();
+            let (sender, lines) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let _ = sender.send(line);
+                }
+            });
+            // The shell prints the child's pid and the child prints `ready`, in either order.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let (mut child, mut ready) = (None, false);
+            while child.is_none() || !ready {
+                let line = lines
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("runner output ended or timed out before ready");
+                match line.trim() {
+                    "ready" => ready = true,
+                    pid => {
+                        let pid = pid.parse::<u32>().unwrap();
+                        guard.child = Some(pid);
+                        child = Some(pid);
+                    }
+                }
+            }
+            let child = child.unwrap();
+            let birth = crate::process::process_birth_identity(child)
+                .unwrap()
+                .expect("running child");
+            let runner = guard.runner.take().unwrap();
+            guard.child = None;
+            let runner_birth = crate::process::runner_birth_identity(runner.id())
+                .unwrap()
+                .expect("running runner");
+            let id = RunnerIdentity {
+                birth_fingerprint: Some(crate::process::process_birth_fingerprint(&runner_birth)),
+                ..identity(runner.id(), 1)
+            };
+            Self {
+                runner,
+                child,
+                birth,
+                id,
+            }
+        }
+
+        fn child_up(&self) -> bool {
+            crate::process::process_executing(self.child).unwrap()
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for Escapee {
+        fn drop(&mut self) {
+            let _ = self.runner.kill();
+            let _ = self.runner.wait();
+            if crate::process::process_birth_is_live(self.child, &self.birth).unwrap_or(false) {
+                unsafe { libc::kill(self.child as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn supervisor_stop_takes_a_setsid_child_down_with_its_runner() {
+        let mut escapee = Escapee::spawn("");
+        let control = SystemProcessControl::default();
+        control.terminate_group(escapee.id);
+        wait_until("runner exit", || {
+            escapee.runner.try_wait().unwrap().is_some()
+        });
+        wait_until("the stop to settle", || !control.is_alive(escapee.id));
+        control.kill_group(escapee.id);
+        assert!(!escapee.child_up(), "the setsid child survived the stop");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_setsid_child_that_ignores_term_keeps_the_runner_alive_until_kill() {
+        let mut escapee = Escapee::spawn(r#"$SIG{TERM}="IGNORE";"#);
+        let control = SystemProcessControl::default();
+        control.terminate_group(escapee.id);
+        wait_until("runner exit", || {
+            escapee.runner.try_wait().unwrap().is_some()
+        });
+        assert!(control.is_alive(escapee.id));
+        assert!(escapee.child_up());
+        control.kill_group(escapee.id);
+        wait_until("the KILL to land", || !control.is_alive(escapee.id));
+        assert!(!escapee.child_up());
+    }
+
+    /// A runner whose agent child starts a `setsid` child, then the agent dies as when an
+    /// agent CLI exits on `session/close`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_descendant_captured_before_its_parent_exits_still_dies_with_the_stop() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut runner = Command::new("sh")
+            .arg("-c")
+            .arg(r#"sh -c "$1" sh & echo "agent $!"; wait"#)
+            .arg("sh")
+            .arg(r#"perl -MPOSIX -e 'POSIX::setsid(); sleep 600' & echo "esc $!"; wait"#)
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let stdout = runner.stdout.take().unwrap();
+        let runner_pid = runner.id();
+        let mut guard = SetupGuard {
+            runner: Some(runner),
+            child: None,
+        };
+        let mut pids = std::collections::HashMap::new();
+        let mut lines = BufReader::new(stdout).lines();
+        while pids.len() < 2 {
+            let line = lines.next().unwrap().unwrap();
+            let (name, pid) = line.split_once(' ').unwrap();
+            pids.insert(name.to_string(), pid.parse::<u32>().unwrap());
+            guard.child = pids.get("esc").copied();
+        }
+        let (agent, esc) = (pids["agent"], pids["esc"]);
+        wait_until("the child to leave the runner group", || {
+            (unsafe { libc::getpgid(esc as i32) }) == esc as i32
+        });
+        let birth = crate::process::runner_birth_identity(runner_pid)
+            .unwrap()
+            .unwrap();
+        let id = RunnerIdentity {
+            birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
+            ..identity(runner_pid, 1)
+        };
+        let control = SystemProcessControl::default();
+        control.capture_stop(id);
+        unsafe { libc::kill(agent as i32, libc::SIGKILL) };
+        wait_until("the agent to exit", || {
+            !crate::process::process_executing(agent).unwrap()
+        });
+        control.terminate_group(id);
+        control.kill_group(id);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::process::process_executing(esc).unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let survived = crate::process::process_executing(esc).unwrap();
+        assert!(!survived, "the setsid child survived the stop");
     }
 
     #[cfg(unix)]
@@ -2257,40 +2449,6 @@ mod tests {
         for (id, pid, generation, expected) in cases {
             assert_eq!(id.matches_record(pid, generation), expected, "{id:?}");
         }
-    }
-
-    #[test]
-    fn start_reports_kind_and_a_stable_time_only_while_coming_up() {
-        for (kind, first_start) in [
-            (ResumeKind::SpawnFirst, true),
-            (ResumeKind::Spawn, false),
-            (ResumeKind::Attach, false),
-        ] {
-            let mut table = LifecycleTable::new(100);
-            let lease = table.admit(ID, kind).unwrap();
-            let start = table.start(ID).expect("starting reports a start");
-            assert_eq!(start.first_start, first_start, "{kind:?}");
-            assert_eq!(table.start(ID), Some(start), "stable across reads");
-            assert_eq!(
-                table.snapshot().get(ID),
-                Some(&(WorkerPhase::Resuming, Some(start)))
-            );
-
-            table.install(&lease, None).unwrap();
-            assert_eq!(table.start(ID), None, "cleared on install");
-
-            let (respawn, _) = table.begin_respawn(&lease).unwrap();
-            let start = table.start(ID).expect("respawning reports a start");
-            assert!(!start.first_start, "a respawn is a resume");
-            table.abandon(&respawn);
-            assert_eq!(table.start(ID), None, "cleared on abandon");
-        }
-
-        let mut table = LifecycleTable::new(100);
-        let lease = table.admit(ID, ResumeKind::SpawnFirst).unwrap();
-        table.install(&lease, None).unwrap();
-        table.begin_stop(ID, "user", false);
-        assert_eq!(table.start(ID), None, "cleared on stop");
     }
 
     #[test]

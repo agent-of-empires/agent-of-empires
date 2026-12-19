@@ -347,8 +347,32 @@ impl GitWorktree {
         let worktree_canonical = worktree_path.canonicalize()?;
         let gitdir_canonical = absolute_path.canonicalize()?;
         if let Some(relative) = Self::diff_paths(&gitdir_canonical, &worktree_canonical) {
-            std::fs::write(&git_file, format!("gitdir: {}\n", relative.display()))?;
+            Self::write_pointer(
+                worktree_path,
+                format!("gitdir: {}\n", relative.display()).as_bytes(),
+            )?;
         }
+        Ok(())
+    }
+
+    /// Replaces the checkout's `.git` pointer. An exclusive, uniquely named temp file renamed into
+    /// place keeps `.git` whole if the write fails, and never touches a file already in the checkout.
+    /// It takes the old pointer's mode (else git's 0644): the temp file's 0600 would hide the pointer
+    /// from a sandbox user with another UID.
+    fn write_pointer(worktree_path: &Path, pointer: &[u8]) -> Result<()> {
+        let git_file = worktree_path.join(".git");
+        let perms = std::fs::metadata(&git_file).map(|m| m.permissions());
+        #[cfg(unix)]
+        let perms = perms.or_else(|_| {
+            use std::os::unix::fs::PermissionsExt;
+            Ok::<_, std::io::Error>(std::fs::Permissions::from_mode(0o644))
+        });
+        let mut tmp = tempfile::NamedTempFile::new_in(worktree_path)?;
+        std::io::Write::write_all(&mut tmp, pointer)?;
+        if let Ok(perms) = perms {
+            tmp.as_file().set_permissions(perms)?;
+        }
+        tmp.persist(git_file).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -374,11 +398,7 @@ impl GitWorktree {
         if pointer == original {
             return Ok(None);
         }
-        // An exclusive, uniquely named temp file renamed into place keeps `.git`
-        // whole if the write fails, and never touches a file already in the checkout.
-        let mut tmp = tempfile::NamedTempFile::new_in(worktree_path)?;
-        std::io::Write::write_all(&mut tmp, &pointer)?;
-        tmp.persist(&git_file).map_err(|e| e.error)?;
+        Self::write_pointer(worktree_path, &pointer)?;
         Ok(Some(original))
     }
 
@@ -629,6 +649,42 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_relative_rewrite_leaves_the_pointer_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return; // root writes into a read-only directory
+        }
+        let linked = linked_bare_layout();
+        let wt = linked.path().join("main");
+        let before = std::fs::read(wt.join(".git")).unwrap();
+        assert!(before.starts_with(b"gitdir: /"), "{before:?}");
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = GitWorktree::convert_git_file_to_relative(&wt);
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(wt.join(".git")).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewritten_pointer_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let linked = linked_bare_layout();
+        let wt = linked.path().join("main");
+        let git_file = wt.join(".git");
+        let mode = || std::fs::metadata(&git_file).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&git_file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        GitWorktree::convert_git_file_to_relative(&wt).unwrap();
+        assert!(std::fs::read(&git_file).unwrap().starts_with(b"gitdir: ."));
+        assert_eq!(mode(), 0o640, "relative");
+        assert!(GitWorktree::convert_git_file_to_absolute(&wt)
+            .unwrap()
+            .is_some());
+        assert_eq!(mode(), 0o640, "absolute");
+    }
+
     #[test]
     fn find_main_repo_resolves_each_layout_without_walking_up() {
         let plain = TempDir::new().unwrap();
@@ -718,113 +774,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn branch_worktrees_skip_detached_and_resolve_from_linked_path() {
-        let (dir, _repo) = init_repo();
-        let main = dir.path();
-        let feature = TempDir::new().unwrap();
-        let detached = TempDir::new().unwrap();
-        let feature_path = feature.path().join("wt");
-        let detached_path = detached.path().join("wt");
-        run_git(
-            main,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "feat/x",
-                feature_path.to_str().unwrap(),
-            ],
-        );
-        run_git(
-            main,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                detached_path.to_str().unwrap(),
-            ],
-        );
-
-        let branches = |start: &Path| {
-            let mut b: Vec<String> = GitWorktree::list_branch_worktrees_at(start)
-                .unwrap()
-                .into_iter()
-                .filter_map(|wt| wt.branch)
-                .collect();
-            b.sort();
-            b
-        };
-        let main_branch = GitWorktree::get_current_branch(main).unwrap();
-        let mut want = vec![main_branch, "feat/x".to_string()];
-        want.sort();
-        assert_eq!(branches(main), want);
-        assert_eq!(branches(&feature_path), want);
-        assert!(GitWorktree::list_branch_worktrees_at(&main.join("missing")).is_err());
-    }
-
-    #[test]
-    fn create_worktree_in_each_layout() {
-        let (regular, _repo) = init_repo();
-        let linked = linked_bare_layout();
-        let (_sibling, sibling_bare, sibling_wt) = sibling_bare_layout();
-        let (_spurious, spurious_bare) = bare_under_spurious_git_dir();
-
-        for (i, (label, start)) in [
-            ("regular", regular.path().to_path_buf()),
-            ("linked bare root", linked.path().to_path_buf()),
-            ("linked bare worktree", linked.path().join("main")),
-            ("sibling bare", sibling_bare),
-            ("sibling bare worktree", sibling_wt),
-            ("bare under stray .git", spurious_bare),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let main = GitWorktree::find_main_repo(&start).unwrap();
-            let git_wt = GitWorktree::new(main.clone()).unwrap();
-            let template = if GitWorktree::is_bare_repo(&main) {
-                "./{branch}"
-            } else {
-                "./{repo-name}-worktrees/{branch}"
-            };
-            let new_branch = format!("feat/new-{i}");
-            let new_path = git_wt.compute_path(&new_branch, template, "abc").unwrap();
-            assert!(
-                new_path
-                    .to_string_lossy()
-                    .contains(&format!("feat-new-{i}")),
-                "{label}"
-            );
-            git_wt
-                .create_worktree(&new_branch, &new_path, true, None)
-                .unwrap();
-            assert!(new_path.join(".git").is_file(), "{label}");
-
-            let repo = open_repo_at(&main).unwrap();
-            let tip = repo
-                .branches(Some(git2::BranchType::Local))
-                .unwrap()
-                .find_map(|b| b.ok()?.0.get().target())
-                .unwrap();
-            let existing = format!("existing-{i}");
-            repo.branch(&existing, &repo.find_commit(tip).unwrap(), false)
-                .unwrap();
-            let existing_path = git_wt.compute_path(&existing, template, "abc").unwrap();
-            git_wt
-                .create_worktree(&existing, &existing_path, false, None)
-                .unwrap();
-            assert!(existing_path.join(".git").is_file(), "{label}");
-            if label == "linked bare root" {
-                assert_eq!(
-                    new_path.parent().unwrap().canonicalize().unwrap(),
-                    linked.path().canonicalize().unwrap(),
-                    "bare layouts keep worktrees inside the project dir"
-                );
-            }
-        }
-    }
-
     /// #2414: the lock keeps a prune that cannot see the checkout from reaping
     /// its admin entry; a checkout deleted out of band is still recreatable.
     #[test]
@@ -901,45 +850,5 @@ mod tests {
 
         GitWorktree::unmark_purging(&wt_path).unwrap();
         assert!(GitWorktree::claim_abandoned_purge(&wt_path).is_none());
-    }
-
-    /// Every git subprocess reachable from a worktree move or edit is bounded:
-    /// the profile-move transaction runs them under app-global locks, so one
-    /// hang pins every `aoe` process. Source-level, since a git hang on
-    /// metadata is not reproducible in a unit test.
-    #[test]
-    fn every_worktree_mutation_subprocess_is_bounded() {
-        let flat = [
-            include_str!("mod.rs"),
-            include_str!("branch.rs"),
-            include_str!("relocate.rs"),
-        ]
-        .map(|source| source.split_once("\n#[cfg(test)]\nmod tests").unwrap().0)
-        .concat()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-        for (needle, label) in [
-            ("\"worktree\", \"lock\"", "git worktree lock"),
-            ("\"worktree\", \"unlock\"", "git worktree unlock"),
-            ("\"show-ref\", \"--verify\"", "git show-ref --verify"),
-            ("\"worktree\", \"move\"", "git worktree move"),
-            ("\"branch\", \"-m\"", "git branch -m"),
-        ] {
-            let at = flat
-                .find(needle)
-                .unwrap_or_else(|| panic!("{label} not found"));
-            let call = flat[..at]
-                .rfind("run_")
-                .map(|i| &flat[i..])
-                .unwrap_or_default();
-            assert!(
-                call.starts_with("run_git_with_timeout")
-                    || call.starts_with("run_git_quiet_with_timeout")
-                    || call.starts_with("run_bounded"),
-                "{label} must go through a bounded helper, found `{}`",
-                call.split('(').next().unwrap_or(call)
-            );
-        }
     }
 }

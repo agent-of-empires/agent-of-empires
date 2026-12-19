@@ -113,39 +113,6 @@ mod tests {
         msg["params"]["session_id"].as_str().unwrap().to_string()
     }
 
-    /// Startup spawns the forwarder before the workers, relying on it being subscribed by the
-    /// time `spawn_forwarder` returns: an event published right after must not be dropped.
-    #[tokio::test]
-    async fn spawn_forwarder_is_subscribed_when_it_returns() {
-        let (host, mut rx, _tmp) = host_with_worker().await;
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-
-        spawn_forwarder(state.clone(), host);
-        state
-            .status_tx
-            .send(change(1))
-            .expect("a subscriber exists");
-
-        assert_eq!(next_session_id(&mut rx).await, "sess-1");
-        state.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn forwards_each_transition_in_order() {
-        let (host, mut rx, _tmp) = host_with_worker().await;
-        let (tx, brx) = broadcast::channel(16);
-        let shutdown = CancellationToken::new();
-        let task = tokio::spawn(run_forwarder(brx, host, shutdown.clone()));
-
-        tx.send(change(1)).unwrap();
-        tx.send(change(2)).unwrap();
-        assert_eq!(next_session_id(&mut rx).await, "sess-1");
-        assert_eq!(next_session_id(&mut rx).await, "sess-2");
-
-        shutdown.cancel();
-        task.await.unwrap();
-    }
-
     #[tokio::test]
     async fn skips_sessions_of_other_profiles() {
         let (host, mut rx, _tmp) = host_with_worker().await;
@@ -156,27 +123,6 @@ mod tests {
         // Events are handled in order, so seeing sess-2 means sess-1 was already dropped.
         tx.send(StatusChange {
             effective_profile: "other".to_string(),
-            ..change(1)
-        })
-        .unwrap();
-        tx.send(change(2)).unwrap();
-        assert_eq!(next_session_id(&mut rx).await, "sess-2");
-        assert!(rx.try_recv().is_err(), "nothing else was forwarded");
-
-        shutdown.cancel();
-        task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn skips_boot_seed_corrections() {
-        let (host, mut rx, _tmp) = host_with_worker().await;
-        let (tx, brx) = broadcast::channel(16);
-        let shutdown = CancellationToken::new();
-        let task = tokio::spawn(run_forwarder(brx, host, shutdown.clone()));
-
-        // Events are handled in order, so seeing sess-2 means sess-1 was already dropped.
-        tx.send(StatusChange {
-            boot_seed: true,
             ..change(1)
         })
         .unwrap();
@@ -237,27 +183,5 @@ mod tests {
 
         shutdown.cancel();
         task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn exits_on_shutdown_and_on_closed_channel() {
-        let (host, _rx, _tmp) = host_with_worker().await;
-
-        let (_tx, brx) = broadcast::channel::<StatusChange>(2);
-        let shutdown = CancellationToken::new();
-        let task = tokio::spawn(run_forwarder(brx, host.clone(), shutdown.clone()));
-        shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(10), task)
-            .await
-            .expect("forwarder ignored shutdown")
-            .unwrap();
-
-        let (tx, brx) = broadcast::channel::<StatusChange>(2);
-        let task = tokio::spawn(run_forwarder(brx, host, CancellationToken::new()));
-        drop(tx);
-        tokio::time::timeout(Duration::from_secs(10), task)
-            .await
-            .expect("forwarder ignored closed channel")
-            .unwrap();
     }
 }

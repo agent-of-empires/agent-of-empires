@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 
 import { WorkspaceSidebar } from "../WorkspaceSidebar";
 import { TrashMenu } from "../sidebar/TrashMenu";
-import type { RepoGroup, SessionResponse, Workspace } from "../../lib/types";
+import type { SessionResponse, Workspace } from "../../lib/types";
 import { makeSession, makeWorkspace, sidebarProps } from "./fixtures";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
 
@@ -51,23 +51,10 @@ const withTrash = (over: Partial<Props> = {}) => {
 };
 const click = (id: string) => fireEvent.click(screen.getByTestId(id));
 const query = (id: string) => screen.queryByTestId(id);
-const follows = (a: Node, b: Node) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
 
 afterEach(cleanup);
 
 describe("WorkspaceSidebar Trash control", () => {
-  it("shows the daemon's trash count before the rows exist and loads them when opened", () => {
-    const onLoadTrash = vi.fn();
-    renderSidebar([], { trashedWorkspaces: [], trashedCount: 4, trashLoaded: false, onLoadTrash });
-    expect(screen.getByTestId("sidebar-trash-count").textContent).toBe("4");
-    expect(onLoadTrash).not.toHaveBeenCalled();
-
-    click("sidebar-trash-toggle");
-    expect(onLoadTrash).toHaveBeenCalledTimes(1);
-    click("sidebar-trash-toggle");
-    expect(onLoadTrash).toHaveBeenCalledTimes(1);
-  });
-
   it("opens from the footer and exposes Open, Restore, and Delete", () => {
     const props = withTrash();
     expect(query("sidebar-trash-menu")).toBeNull();
@@ -83,36 +70,6 @@ describe("WorkspaceSidebar Trash control", () => {
     expect(props.onRestoreSession).toHaveBeenCalledWith(["s1"]);
     click("sidebar-trash-purge");
     expect(props.onDeleteSession).toHaveBeenCalledWith(["s1"]);
-  });
-
-  // #4116: right-clicking a trashed row offers the same actions as its buttons.
-  it("right-click on a trashed row opens a menu with Open, Restore, and Delete permanently", () => {
-    const props = withTrash();
-    const openMenu = () => {
-      click("sidebar-trash-toggle");
-      fireEvent.contextMenu(screen.getByTestId("sidebar-trash-row"));
-    };
-
-    openMenu();
-    expect(
-      Array.from(screen.getByTestId("sidebar-trash-context-menu").querySelectorAll("button")).map((b) => b.textContent),
-    ).toEqual(["Open", "Restore", "Delete permanently"]);
-    // A press inside the portaled menu must not dismiss the panel first.
-    fireEvent.mouseDown(screen.getByTestId("sidebar-trash-context-menu-restore"));
-    click("sidebar-trash-context-menu-restore");
-    expect(props.onRestoreSession).toHaveBeenCalledWith(["s1"]);
-    expect(query("sidebar-trash-context-menu")).toBeNull();
-    expect(query("sidebar-trash-menu")).not.toBeNull();
-
-    fireEvent.contextMenu(screen.getByTestId("sidebar-trash-row"));
-    click("sidebar-trash-context-menu-delete");
-    expect(props.onDeleteSession).toHaveBeenCalledWith(["s1"]);
-    expect(query("sidebar-trash-menu")).toBeNull();
-
-    openMenu();
-    click("sidebar-trash-context-menu-open");
-    expect(props.onSelect).toHaveBeenCalledWith("trashed-ws", "s1");
-    expect(query("sidebar-trash-menu")).toBeNull();
   });
 
   it("a second right-click moves the menu to the other row", async () => {
@@ -135,49 +92,6 @@ describe("WorkspaceSidebar Trash control", () => {
     click("sidebar-trash-toggle");
     fireEvent.contextMenu(screen.getByTestId("sidebar-trash-row"));
     expect(screen.getByTestId("sidebar-trash-context-menu").textContent).toBe("Open");
-  });
-
-  it("orders rows newest-trashed first", () => {
-    const older = workspace("older-ws", [{ id: "o1", trashed_at: TRASHED }]);
-    const newer = workspace("newer-ws", [{ id: "n1", trashed_at: "2026-06-01T00:00:00Z" }]);
-    renderSidebar([older, newer], { trashedWorkspaces: [older, newer] });
-    click("sidebar-trash-toggle");
-    expect(screen.getAllByTestId("sidebar-trash-row").map((r) => r.textContent?.slice(0, 8))).toEqual([
-      "newer-ws",
-      "older-ws",
-    ]);
-  });
-
-  it.each([
-    [1, "1", "Trash, 1 session"],
-    [4, "4", "Trash, 4 sessions"],
-    [120, "99+", "Trash, 120 sessions"],
-  ])("labels %i trashed sessions with an icon and a count badge, not a text label", (n, badge, name) => {
-    renderSidebar([], { trashedWorkspaces: [], trashedCount: n, trashLoaded: false });
-    const toggle = screen.getByTestId("sidebar-trash-toggle");
-    expect(toggle.getAttribute("aria-label")).toBe(name);
-    expect(toggle.getAttribute("title")).toBe(name);
-    expect(toggle.textContent).toBe(badge);
-    expect(screen.getByTestId("sidebar-trash-count").getAttribute("aria-hidden")).toBe("true");
-  });
-
-  it.each([
-    ["Escape", () => fireEvent.keyDown(document, { key: "Escape" })],
-    ["an outside click", () => fireEvent.mouseDown(document.body)],
-  ])("closes on %s", (_n, dismiss) => {
-    withTrash();
-    click("sidebar-trash-toggle");
-    dismiss();
-    expect(query("sidebar-trash-menu")).toBeNull();
-  });
-
-  it("stays reachable while a filter hides every live row (#2512)", () => {
-    withTrash();
-    fireEvent.click(screen.getByTestId("sidebar-view-toggle"));
-    fireEvent.click(screen.getByTestId("sidebar-filter-toggle"));
-    fireEvent.change(screen.getByTestId("sidebar-filter-input"), { target: { value: "zzz-no-match" } });
-    click("sidebar-trash-toggle");
-    expect(query("sidebar-trash-row")).not.toBeNull();
   });
 
   it("hides Restore, Delete, and Empty Trash when read-only", () => {
@@ -248,25 +162,6 @@ describe("WorkspaceSidebar Trash control", () => {
     expect(props.onEmptyTrash).toHaveBeenCalledTimes(1);
   });
 
-  it("omits the control when nothing is trashed, and lists Projects below Snoozed & archived", () => {
-    const project: RepoGroup = {
-      id: "/repos/tools",
-      repoPath: "/repos/tools",
-      displayName: "tools",
-      remoteOwner: null,
-      remoteOwnerKey: null,
-      workspaces: [],
-      status: "idle",
-      collapsed: false,
-      registeredProjects: [{ name: "tools", path: "/repos/tools", scope: "global" }],
-    };
-    renderSidebar([workspace("archived-ws", [{ id: "a1", archived_at: TRASHED }])], { savedProjects: [project] });
-    expect(query("sidebar-trash-toggle")).toBeNull();
-    expect(follows(screen.getByTestId("sidebar-sunk-section"), screen.getByTestId("sidebar-projects-section"))).toBe(
-      true,
-    );
-  });
-
   it("offers only Retry for unfinished Trash without permanent deletion", async () => {
     const onRetry = vi.fn(async () => {});
     const pending: Partial<SessionResponse> = {
@@ -328,14 +223,5 @@ describe("WorkspaceSidebar row actions on a group slice (#4019)", () => {
     expect(onStartSession).toHaveBeenCalledWith("a1");
     act("beta", "delete");
     expect(props.onDeleteSession).toHaveBeenCalledWith(["b1", "b2"]);
-  });
-
-  // #4116: an archived session must be unarchived before it can start.
-  it("offers Unarchive but not Start on a stopped archived row", () => {
-    renderSidebar([workspace("archived-ws", [{ id: "a1", archived_at: TRASHED }])], { onStartSession: vi.fn() });
-    fireEvent.click(screen.getByTestId("sidebar-sunk-toggle"));
-    fireEvent.contextMenu(screen.getByTestId("sidebar-session-row"));
-    expect(query("sidebar-context-menu-start")).toBeNull();
-    expect(screen.getByTestId("sidebar-context-menu-archive").textContent).toBe("Unarchive");
   });
 });

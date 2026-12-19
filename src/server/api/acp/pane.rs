@@ -48,10 +48,10 @@ pub(crate) enum PaneAnswer {
 #[derive(Clone, Default)]
 pub(crate) struct PaneApprovals {
     settled: Arc<Mutex<HashMap<String, Settled>>>,
-    /// Held while one answer is published, so two Clients cannot both find the prompt
-    /// unsettled and then each write its reply. Separate from `settled`, which the
-    /// projection reads while an answer is publishing.
-    answering: Arc<Mutex<()>>,
+    /// One lane per Session, held from before the snapshot read through the wake so
+    /// two Clients cannot both find the prompt unsettled and then each write its reply.
+    /// Separate from `settled`, which the projection reads while an answer is publishing.
+    answering: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// Where the accepted decisions outlive the process, so a Daemon restart while the
     /// provider still awaits the reply cannot let the other answer replace it.
     store: Option<Arc<PathBuf>>,
@@ -85,12 +85,15 @@ impl PaneApprovals {
         }
     }
 
-    /// Take the answer lane. Hold it across the settled check, the reply write and the
-    /// record, then release it before waking the pane.
-    fn answering(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.answering
+    /// Take this Session's answer lane. Hold it across the snapshot read, the settled
+    /// check, the reply write and the wake, so one Session's stuck tmux call does not
+    /// block another Session's approvals.
+    fn answering(&self, session: &str) -> Arc<Mutex<()>> {
+        let mut lanes = self
+            .answering
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(lanes.entry(session.to_string()).or_default())
     }
 
     /// The accepted decision under `nonce`, if this broker holds it. The nonce is the
@@ -144,6 +147,7 @@ impl PaneApprovals {
                 at_ms,
             },
         );
+        trim_settled(&mut settled);
         self.save(&settled);
     }
 
@@ -172,6 +176,7 @@ impl PaneApprovals {
             at_ms,
         };
         settled.insert(session.to_string(), entry.clone());
+        trim_settled(&mut settled);
         Some(entry)
     }
 
@@ -204,6 +209,7 @@ impl PaneApprovals {
                 at_ms,
             },
         );
+        trim_settled(&mut settled);
         self.save(&settled);
     }
 
@@ -237,17 +243,23 @@ fn load_settled(path: &Path) -> HashMap<String, Settled> {
         );
         return HashMap::new();
     };
-    if settled.len() > MAX_SETTLED {
-        let mut newest: Vec<(String, u64)> = settled
-            .iter()
-            .map(|(session, entry)| (session.clone(), entry.at_ms))
-            .collect();
-        newest.sort_by_key(|(_, at_ms)| std::cmp::Reverse(*at_ms));
-        for (session, _) in newest.into_iter().skip(MAX_SETTLED) {
-            settled.remove(&session);
-        }
-    }
+    trim_settled(&mut settled);
     settled
+}
+
+/// Keep the newest `MAX_SETTLED` decisions, both on load and after each insert.
+fn trim_settled(settled: &mut HashMap<String, Settled>) {
+    if settled.len() <= MAX_SETTLED {
+        return;
+    }
+    let mut newest: Vec<(String, u64)> = settled
+        .iter()
+        .map(|(session, entry)| (session.clone(), entry.at_ms))
+        .collect();
+    newest.sort_by_key(|(_, at_ms)| std::cmp::Reverse(*at_ms));
+    for (session, _) in newest.into_iter().skip(MAX_SETTLED) {
+        settled.remove(&session);
+    }
 }
 
 fn save_settled(path: &Path, settled: &HashMap<String, Settled>) -> anyhow::Result<()> {
@@ -352,6 +364,12 @@ pub(crate) fn resolve(
     if option_id.is_some() {
         return PaneAnswer::Refused("a pane prompt offers no option list".to_string());
     }
+    // Take the Session's lane before reading the report, so a retry that waited
+    // cannot wake a prompt that moved on or a pane that was replaced.
+    let lane = approvals.answering(&instance.id);
+    let answering = lane
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // A settled prompt leaves a readable report whose `prompt` is gone, so an
     // unreadable report says nothing about settlement: it stays answerable.
     let Some(snapshot) = agent_integration::snapshot(instance) else {
@@ -370,7 +388,6 @@ pub(crate) fn resolve(
     }
     // One answer at a time: two Clients must not both find this prompt unsettled and
     // then each write its reply.
-    let answering = approvals.answering();
     let settled = match approvals.entry(&instance.id, nonce) {
         Some(settled) => Some(settled),
         None => agent_integration::published_reply_choice(instance, &snapshot, &prompt).map(

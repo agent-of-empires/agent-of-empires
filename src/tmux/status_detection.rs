@@ -268,7 +268,11 @@ mod tests {
         let manifest = super::super::detect::detector("claude").expect("claude has a manifest");
         let mut expected: Vec<_> = manifest.hook_age_bounds().collect();
         expected.sort();
-        assert_eq!(expected, [secs(30), secs(900)], "fixture invariant");
+        assert_eq!(
+            expected,
+            [secs(30), secs(900), secs(1800)],
+            "fixture invariant"
+        );
 
         let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
         let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
@@ -1393,6 +1397,177 @@ path: /workspace/secrets.env
         }
     }
 
+    fn claude_parked(status_slot: &str) -> String {
+        let rule = "─".repeat(60);
+        format!(
+            "● Earlier prose.\n\n{status_slot}\n\n{rule}\n❯ \n{rule}\n  \
+             ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n"
+        )
+    }
+
+    /// #6910: a finished turn holds Running for a shell that may resume it. #3738: a shell that
+    /// never ends (a dev server) must still settle on Idle.
+    #[test]
+    fn claude_background_shell_holds_running_for_a_bounded_time() {
+        let limit = super::super::detect::rule_max_age("claude", "background_shell")
+            .expect("background_shell declares a bound")
+            .as_secs();
+        for slot in [
+            "✻ Worked for 21m 25s · 1 shell still running",
+            "✻ Brewed for 17s · done 1:08 PM · 1 shell still running",
+            "✻ Worked for 25s · 2 shells still running",
+            "✻ Worked for 25s · 12 shells still running · 3 messages hidden (/focus to show)",
+            "✻ Worked for 25s · 1 shell, 1 monitor still running",
+        ] {
+            let pane = claude_parked(slot);
+            for (age, expected) in [
+                (5, Status::Running),
+                (limit - 1, Status::Running),
+                (limit, Status::Idle),
+                (24 * 3600, Status::Idle),
+            ] {
+                assert_eq!(
+                    detect_via_manifest("claude", &pane, "", hook(Status::Idle, secs(age))),
+                    expected,
+                    "{age}s after the idle write: {slot}"
+                );
+            }
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", None),
+                Status::Idle,
+                "no write to measure from: {slot}"
+            );
+        }
+        let ended =
+            "✻ Worked for 25s · 1 shell still running\n\n● Build passed.\n\n✻ Worked for 4s";
+        let footer_only = claude_parked("✻ Worked for 25s")
+            .replace("· ← for agents", "· 5 shells · ← for agents");
+        assert!(footer_only.contains("5 shells"), "fixture invariant");
+        for pane in [claude_parked(ended), footer_only] {
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", hook(Status::Idle, secs(5))),
+                Status::Idle,
+                "{pane}"
+            );
+        }
+    }
+
+    /// #6910: the wait line also names workflows, alone or next to agents.
+    #[test]
+    fn claude_waiting_for_a_background_workflow_is_running() {
+        for slot in [
+            "✻ Waiting for 1 dynamic workflow to finish",
+            "✻ Waiting for 3 dynamic workflows to finish",
+            "✻ Waiting for 1 background dynamic workflow to finish",
+            "✻ Waiting for 1 background agent and 1 dynamic workflow to finish",
+            "✻ Waiting for 2 background agents and 3 dynamic workflows to finish",
+            "✻ Waiting for 1 dynamic workflow to finish · 1 message hidden (/focus to show)",
+            "✻ Waiting for background work to finish",
+        ] {
+            assert_eq!(
+                detect_via_manifest(
+                    "claude",
+                    &claude_parked(slot),
+                    "",
+                    hook(Status::Idle, secs(5))
+                ),
+                Status::Running,
+                "{slot}"
+            );
+        }
+        for prose in [
+            "● Waiting for 2 dynamic workflows to finish before merging",
+            "● Waiting for background work to finish before merging",
+            "Waiting for 1 dynamic workflow to finish",
+        ] {
+            assert!(
+                !claude_rule_matches("background_agent_wait", &claude_parked(prose)),
+                "{prose}"
+            );
+        }
+    }
+
+    /// #6910: long after the last hook write, with the title a host session keeps while it works,
+    /// the spinner line is the only evidence of work.
+    #[test]
+    fn claude_task_labelled_spinner_is_running_without_a_busy_title() {
+        let detect = |slot: &str| {
+            detect_via_manifest(
+                "claude",
+                &claude_parked(slot),
+                "✳ Brief.md task in /aoe/artifacts",
+                hook(Status::Running, secs(60)),
+            )
+        };
+        for label in [
+            "Clauding",
+            "Reviewing the status rules",
+            "fix #6910: hold it",
+        ] {
+            for counter in [
+                "1m 14s · ↓ 7.7k tokens · thinking with high effort",
+                "1m 18s · ↓ 8.6k tokens · still thinking with high effort",
+                "1m 19s · ↓ 8.1k tokens · thought for 4s",
+                "1m 3s · ↓ 2.1k tokens · deep in thought",
+                "1h 2m 3s · ↑ 431 tokens · wording (not seen yet)",
+                "1m 23s · ↓ 8.5k tokens",
+                "1m 3s ·\n↓ 2.1k tokens · still\nthinking",
+            ] {
+                let slot = format!("✽ {label}… ({counter})");
+                assert_eq!(detect(&slot), Status::Running, "{slot}");
+            }
+        }
+        for finished in [
+            "✻ Worked for 21m 25s",
+            "✻ Worked for 21m 25s · done 1:08 PM",
+            "✻ Worked for 21m 25s · ↓ 9.5k tokens · thought for 4s",
+            "✻ Worked for 21m 25s (21m 25s · ↓ 9.5k tokens · thought for 4s)",
+        ] {
+            assert_eq!(detect(finished), Status::Idle, "{finished}");
+        }
+        // Not a spinner line: a quoted one has text before the glyph.
+        assert!(!claude_rule_matches(
+            "labelled_spinner",
+            "912a running | ✽ Reviewing the rules… (1m 3s · ↓ 2.1k tokens · thinking)"
+        ));
+    }
+
+    /// An answer can quote a spinner line on a row of its own. A completion line under it ends the
+    /// turn; rows under a live spinner do not.
+    #[test]
+    fn claude_spinner_quoted_above_a_completion_line_is_idle() {
+        let quote = "✽ Reviewing the status rules… (1m 3s · ↓ 2.1k tokens · thinking)";
+        for quoted in [quote.to_string(), format!("● It shows:\n\n  {quote}")] {
+            for completion in ["✻ Worked for 25s", "✻ Worked for 21m 25s · done 1:08 PM"] {
+                let pane = claude_parked(&format!("{quoted}\n\n{completion}"));
+                for hook in [
+                    None,
+                    hook(Status::Idle, secs(5)),
+                    hook(Status::Running, secs(60)),
+                ] {
+                    assert_eq!(
+                        detect_via_manifest("claude", &pane, "✳ Status rules", hook),
+                        Status::Idle,
+                        "{hook:?}: {pane}"
+                    );
+                }
+            }
+        }
+        for live in [
+            quote.to_string(),
+            quote.replace("Reviewing the status rules", "Wait for 30s timers"),
+            format!("{quote}\n\n  ⎿  ◼ Review the status rules\n     ◻ Write results"),
+            format!("{quote}\n  ⎿  Tip: Use /memory to view and manage Claude memory"),
+        ] {
+            let pane = claude_parked(&format!("✻ Worked for 25s\n\n❯ next\n\n{live}"));
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", hook(Status::Running, secs(60))),
+                Status::Running,
+                "{pane}"
+            );
+        }
+    }
+
     /// Pane shape against the hook's last word, for Claude Code.
     #[test]
     fn claude_hook_reconciliation_table() {
@@ -2074,6 +2249,88 @@ report the issue.
    2. No, exit
 ";
 
+    /// Claude Code 2.1.349's first-run screens, 44 columns.
+    const CLAUDE_THEME_SETUP: &str = "\
+Welcome to Claude Code v2.1.349
+
+ Let's get started.
+
+ Choose the text style that looks best with
+ your terminal
+ To change this later, run /theme
+
+ \u{276f} \u{2714} Auto (match terminal)
+     Dark mode
+     Light mode
+
+ \u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}
+  1  function greet() {
+  2 -  console.log(\"Hello, World!\");
+  2 +  console.log(\"Hello, Claude!\");
+  3  }
+ \u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}
+
+ enter to continue \u{b7} ctrl+t to disable
+ highlighting
+";
+
+    const CLAUDE_LOGIN_SETUP: &str = "\
+ Select login method:
+
+ \u{276f} 1. Claude account with subscription \u{b7}
+      Individual, Team, or Enterprise
+   2. Anthropic Console account \u{b7} API usage
+      billing
+";
+
+    const CLAUDE_SECURITY_NOTES: &str = "\
+ Security notes:
+
+ 1. Claude can make mistakes.
+    You're responsible for Claude's actions and should always
+    review them, especially when running code.
+
+ 2. Due to prompt injection risks, only use it with code you trust
+    Learn more: https://code.claude.com/docs/en/security
+
+ Press Enter to continue
+";
+
+    const CLAUDE_BYPASS_WARNING: &str = "\
+  WARNING: Claude Code running in Bypass Permissions mode
+
+  By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.
+
+  \u{276f} No, exit
+    Yes, I accept
+
+  enter to confirm \u{b7} esc to cancel
+";
+
+    /// Claude Code 2.1.349's folder trust question, which starts on the refusal.
+    const CLAUDE_FOLDER_TRUST_UNNUMBERED: &str = "\
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ \u{276f} No, exit
+   Yes, I trust this folder
+
+ enter to confirm \u{b7} esc to cancel
+";
+
+    const CLAUDE_CONFIG_PICKER: &str = "\
+\u{276f} /config
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+  Settings  Status   Config   Usage   Stats
+
+  \u{2315} Search settings\u{2026}
+
+  \u{276f} Auto-compact                                on
+    Auto-compact window                         auto \u{203a}
+
+  \u{2193} to navigate \u{b7} \u{2191} to switch tabs \u{b7} esc to go back
+";
+
     const CLAUDE_ASSISTANT_QUOTING_THE_TRUST_OPTION: &str = "\
  I found the folder-trust handling in src/tmux/status_detection.rs. The two
  menu options Claude renders are:
@@ -2514,6 +2771,121 @@ Allow once
             );
             assert_eq!(detect_claude_status(content), Status::Running, "{content}");
         }
+    }
+
+    #[test]
+    fn claude_setup_screens_are_not_its_prompt() {
+        let box_ = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}";
+        let boxed = |above: &str, typed: &str| {
+            format!("{above}\n{box_}\n\u{276f} {typed}\n{box_}\n  ? for shortcuts")
+        };
+        let quoted =
+            "\u{25cf} First run: Select login method: comes next, then Press Enter to continue.";
+        let question = "Do you want to proceed?\n  \u{276f} 1. Yes\n    2. No\n\n  Esc to cancel";
+        let pasted = boxed("", "why does this fail?\n  \u{276f} npm test");
+        // (screen, deciding rule, status)
+        let cases = [
+            (
+                CLAUDE_THEME_SETUP.to_string(),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            (
+                CLAUDE_LOGIN_SETUP.to_string(),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            (
+                CLAUDE_SECURITY_NOTES.to_string(),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            (
+                CLAUDE_BYPASS_WARNING.to_string(),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            (
+                CLAUDE_FOLDER_TRUST_UNNUMBERED.to_string(),
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            (
+                CLAUDE_FOLDER_TRUST_PROMPT.to_string(),
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            // Text below a live menu with `1.` or `\u{276f}` inside is not a new dialog.
+            (
+                format!("{CLAUDE_LOGIN_SETUP}\n claude v2.1.349 \u{b7} $1.23\n"),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            // A stale menu above the live one: the live heading decides.
+            (
+                format!("{CLAUDE_LOGIN_SETUP}\n\u{276f} /login\n{box_}\n{CLAUDE_LOGIN_SETUP}"),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            // The submitted command stays at column 0 above its menu.
+            (
+                format!("\u{276f} /login\n{box_}\n{CLAUDE_LOGIN_SETUP}"),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            (
+                CLAUDE_LOGIN_SETUP
+                    .replace("\u{276f} 1.", "  1.")
+                    .replace("  2.", "\u{276f} 2."),
+                "setup_screen",
+                Status::Waiting,
+            ),
+            (question.to_string(), "approval_prompt", Status::Waiting),
+            (CLAUDE_CONFIG_PICKER.to_string(), "no_rule", Status::Idle),
+            // A whole login menu left in the capture above a later picker.
+            (
+                format!("{CLAUDE_LOGIN_SETUP}\n{CLAUDE_CONFIG_PICKER}"),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                format!("{CLAUDE_BYPASS_WARNING}\n{CLAUDE_CONFIG_PICKER}"),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                format!("{quoted}\n{CLAUDE_CONFIG_PICKER}"),
+                "no_rule",
+                Status::Idle,
+            ),
+            (boxed(quoted, ""), "ready_prompt", Status::Idle),
+            (
+                boxed(quoted, "half typed, enter to continue"),
+                "live_prompt_box",
+                Status::Idle,
+            ),
+            (
+                boxed("", &format!("why does it stop here?\n{CLAUDE_LOGIN_SETUP}")),
+                "live_prompt_box",
+                Status::Idle,
+            ),
+            (pasted.clone(), "live_prompt_box", Status::Idle),
+        ];
+        for (screen, rule, status) in cases {
+            assert_eq!(claude_rule(&screen), rule, "{screen}");
+            assert_eq!(detect_claude_status(&screen), status, "{screen}");
+        }
+        // A menu left above another numbered picker is not the active dialog.
+        for picked in ["\u{276f} 1. Foo\n   2. Bar", "1. Foo\n \u{276f} 2. Bar"] {
+            let stale_menu = format!("{CLAUDE_LOGIN_SETUP}\n Pick one\n {picked}\n");
+            assert_ne!(claude_rule(&stale_menu), "setup_screen", "{stale_menu}");
+            assert_ne!(
+                detect_claude_status(&stale_menu),
+                Status::Waiting,
+                "{stale_menu}"
+            );
+        }
+        assert_hook_all("claude", stale_wait(), Status::Idle, &[&pasted]);
     }
 
     #[test]
@@ -3284,5 +3656,60 @@ Final prose line.\n";
         }
         let pane = "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m";
         assert_eq!(detect_claude_status(pane), Status::Running);
+    }
+
+    #[test]
+    fn antigravity_reads_dialogs_and_the_running_footer_over_quoted_prose() {
+        let rule = "\u{2500}".repeat(8);
+        let quoted = "Also: \u{2191}/\u{2193} Navigate \u{b7} enter Confirm, approval required, ctrl+k approve, esc to cancel, (y/n)";
+        let detect_agy = |screen: &str| {
+            let clean = strip_ansi(screen);
+            let d = super::super::detect::detect(
+                "antigravity",
+                &clean,
+                &Observation::new("", None, true),
+            )
+            .expect("antigravity has a manifest");
+            (d.rule, d.status, d.mode.map(str::to_owned))
+        };
+        let composer = |footer: &str| {
+            format!("{quoted}\n{rule}\n>\n{rule} ctx 54% \u{2500}\u{2500}\n{footer}")
+        };
+        let run_command = "\
+Run this command?
+> 1. Yes, run command
+  4. No, cancel
+  \u{2191}/\u{2193} Navigate \u{b7} tab Amend \u{b7} ctrl+g edit/expand command
+esc to cancel                    Gemini 3.1 Pro \u{b7} low";
+        let subagent_approval = format!(
+            " \u{2503} writer needs approval for Bash\n \u{2503} ctrl+k approve \u{b7} alt+j manage\n{rule}\n>\n{rule}\n  \u{25cf} Agent(writer: File Writer)  Blocked \u{b7} Bash \u{b7} 1s\n{rule}\n? for shortcuts"
+        );
+
+        for (screen, want) in [
+            (
+                run_command.to_string(),
+                ("dialog_hint", Some(Status::Waiting), None),
+            ),
+            (
+                subagent_approval,
+                ("approval_required", Some(Status::Waiting), None),
+            ),
+            (
+                composer(
+                    "esc to cancel   auto \u{b7} Orchestrator \u{b7} Gemini 4 Carbon \u{b7} high",
+                ),
+                (
+                    "composer_cancel_hint",
+                    Some(Status::Running),
+                    Some("auto".to_string()),
+                ),
+            ),
+            (
+                composer("? for shortcuts   plan \u{b7} Gemini 4 Neon \u{b7} high"),
+                ("no_rule", Some(Status::Idle), Some("plan".to_string())),
+            ),
+        ] {
+            assert_eq!(detect_agy(&screen), want, "{screen}");
+        }
     }
 }

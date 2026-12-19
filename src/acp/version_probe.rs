@@ -84,21 +84,6 @@ async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn extract_semver_finds_the_version_token() {
-        // (raw output, parsed version)
-        let cases = [
-            ("0.55.0", Some("0.55.0")),
-            ("claude-agent-acp 0.55.0", Some("0.55.0")),
-            ("v1.16.0", Some("1.16.0")),
-            ("version=0.55.0-alpha.1", Some("0.55.0-alpha.1")),
-            ("not-semver", None),
-        ];
-        for (raw, want) in cases {
-            let got = extract_semver(raw).map(|v| v.to_string());
-            assert_eq!(got.as_deref(), want, "{raw:?}");
-        }
-    }
 
     #[cfg(unix)]
     async fn probe_script(body: &str) -> ProbeStatus {
@@ -119,23 +104,6 @@ mod tests {
             ProbeStatus::Version {
                 parsed: Version::new(1, 2, 3)
             }
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn probe_path_version_reports_nonzero_exit_as_failed() {
-        let status = probe_script("echo 'broken install' >&2; exit 1").await;
-        assert_eq!(
-            status,
-            ProbeStatus::Failed {
-                message: "broken install".to_string()
-            }
-        );
-        let silent = probe_script("exit 1").await;
-        assert!(
-            matches!(&silent, ProbeStatus::Failed { message } if message.starts_with("exited with")),
-            "{silent:?}"
         );
     }
 

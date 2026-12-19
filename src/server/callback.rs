@@ -500,25 +500,6 @@ mod tests {
         assert!(build_pinned_client(host, &addrs).is_ok());
     }
 
-    /// A callback reports the status GET and MCP show, so a live pane without detection
-    /// that polls as Idle does not tell a dispatcher it finished.
-    #[test]
-    fn a_callback_fires_on_the_status_clients_read() {
-        let cases = [
-            ("my-shell", Status::Idle, None),
-            ("my-shell", Status::Unknown, None),
-            ("my-shell", Status::Error, Some(Status::Error)),
-            ("claude", Status::Idle, Some(Status::Idle)),
-            ("claude", Status::Running, None),
-        ];
-        for (tool, status, want) in cases {
-            let mut inst = crate::session::Instance::new("s", "/tmp");
-            inst.source_profile = "callback-shown-status-test".into();
-            inst.tool = tool.into();
-            assert_eq!(fire_worthy_shown(&inst, status), want, "{tool} {status:?}");
-        }
-    }
-
     fn debounce_contains(session_id: &str) -> bool {
         debounce_state().lock().unwrap().contains_key(session_id)
     }

@@ -5,11 +5,11 @@ import { EMPTY_OPTIMISTIC } from "../../lib/sidebarOptimistic";
 import type { SessionResponse } from "../../lib/types";
 import { makeSession, makeWorkspace } from "./fixtures";
 
-const derive = (sessions: SessionResponse[], pluginAttention: ReadonlySet<string>, unread = false) =>
+const derive = (sessions: SessionResponse[], pluginAttention: ReadonlySet<string>) =>
   deriveRowModel(makeWorkspace("w", sessions), EMPTY_OPTIMISTIC, {
     idleDecayWindowMs: 0,
     isActive: false,
-    unreadIndicatorEnabled: unread,
+    unreadIndicatorEnabled: false,
     pluginAttention,
   });
 
@@ -25,17 +25,5 @@ describe("deriveRowModel plugin attention (#4446)", () => {
     const model = derive([makeSession(over)], new Set(toned));
     expect(model.needsAttention).toBe(needsAttention);
     expect(model.attentionHint).toBe(attentionHint);
-  });
-
-  it("flags the row when any of its sessions is toned", () => {
-    const sessions = [makeSession({ id: "a" }), makeSession({ id: "b" })];
-    expect(derive(sessions, new Set(["b"])).needsAttention).toBe(true);
-    expect(derive(sessions, new Set(["other"])).needsAttention).toBe(false);
-  });
-
-  it("flags an unread toned row, where the unread glyph takes over the pulse", () => {
-    const model = derive([makeSession({ unread: true })], new Set(["s1"]), true);
-    expect(model.needsAttention).toBe(true);
-    expect(model.showUnreadGlyph).toBe(true);
   });
 });

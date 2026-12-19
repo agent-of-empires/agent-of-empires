@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { makeSession } from "../../components/__tests__/fixtures";
-import { liveShellIndices, pairedShellGroups } from "../pairedShells";
+import { pairedShellGroups } from "../pairedShells";
 import type { AuxiliaryObservation } from "../types";
 
 const host = (index: number, state: AuxiliaryObservation["state"] = "alive"): AuxiliaryObservation => ({
@@ -32,13 +32,5 @@ describe("pairedShellGroups", () => {
       // A just-opened tab shows before the Daemon reports its shell.
       ["a", ["2:host:false", "5:host:true"]],
     ]);
-  });
-
-  it("skips dead, absent and tool panes, and container shells of an unsandboxed Session", () => {
-    expect(pairedShellGroups([c, d], [], () => "host", null)).toEqual([]);
-  });
-
-  it("liveShellIndices reads alive shells of either mode", () => {
-    expect([liveShellIndices(a), liveShellIndices(b), liveShellIndices(undefined)]).toEqual([[2], [0, 0], []]);
   });
 });

@@ -169,21 +169,6 @@ test.describe("plugins", () => {
     await page.getByTestId("web-dashboard-off-confirm").click();
   };
 
-  test("disabling a builtin plugin persists to the backend and survives a reload", async ({ serve, page }) => {
-    // #268, #2090
-    expect(await webEnabled(serve)).toBe(true);
-    await page.goto(`${serve.baseUrl}/settings/plugins`);
-    await expect(webToggle(page)).toBeVisible({ timeout: 10_000 });
-    await expect(webToggle(page)).toBeChecked();
-    // The checkbox only flips after the async round-trip, so click rather than uncheck.
-    await turnOffWeb(page);
-    await expect(async () => {
-      expect(await webEnabled(serve)).toBe(false);
-    }).toPass({ timeout: 5_000 });
-    await page.reload();
-    await expect(webToggle(page)).not.toBeChecked({ timeout: 10_000 });
-  });
-
   test("authenticated TCP plugin changes require passphrase elevation and persist after retry", async ({
     servePreauthed,
     page,

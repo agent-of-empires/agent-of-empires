@@ -56,6 +56,9 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   for (const [label, values] of lists) {
     if (values?.length) details.push(`profile ${label}: ${values.join(", ")}`);
   }
+  if (profile.mcp_title_separator) {
+    details.push(`profile mcp title separator: ${JSON.stringify(profile.mcp_title_separator)}`);
+  }
   if (profile.memory_path_regex) {
     details.push(`profile memory path regex (runs in the browser): ${profile.memory_path_regex}`);
   }
@@ -79,6 +82,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (launch.oneshot_flag) flags.push(`oneshot ${launch.oneshot_flag}`);
     if (launch.instruction_flag) flags.push(`instruction ${launch.instruction_flag}`);
     if (launch.model_flag) flags.push(`model ${launch.model_flag}`);
+    if (launch.session_name_flag) flags.push(`session name ${launch.session_name_flag}`);
+    if (launch.oneshot_cheap_model) flags.push(`cheap model ${launch.oneshot_cheap_model}`);
+    if (launch.oneshot_flag_takes_prompt) flags.push("oneshot flag takes the prompt");
     if (launch.yolo) {
       flags.push(
         launch.yolo.kind === "flag"
@@ -141,6 +147,21 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       `reply fallback: allow [${agent.reply_fallback.allow.map(label).join(", ")}], deny [${agent.reply_fallback.deny
         .map(label)
         .join(", ")}]${always}`,
+    );
+  }
+  for (const mount of agent.sandbox_mounts ?? []) {
+    const lists: [string, string[] | undefined][] = [
+      ["refreshed each launch", mount.copy_files?.filter((name) => !mount.preserve_files?.includes(name))],
+      ["seeded when absent", mount.copy_dirs],
+      ["kept once present", mount.preserve_files],
+      ["imports followed in", mount.follow_imports_in],
+      ["home files", mount.home_seed_files?.map((file) => file.name)],
+    ];
+    const parts = lists.flatMap(([label, names]) => (names?.length ? [`${label}: ${names.join(", ")}`] : []));
+    details.push(
+      `sandbox mount: copies ~/${mount.host_dir} into the sandbox at /root/${mount.container_dir}${
+        parts.length ? ` (${parts.join("; ")})` : ""
+      }; new stores are also seeded from the bundled ${displayAgentText(agent.tool)} defaults`,
     );
   }
   const acp = agent.acp;

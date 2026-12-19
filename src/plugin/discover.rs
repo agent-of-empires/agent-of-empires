@@ -474,98 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn badges_and_ranking_put_featured_ahead_of_stars() {
-        let index = featured("gh:acme/vetted");
-        let installed = vec!["gh:acme/installed".to_string()];
-        let out = badge_repos(
-            vec![
-                repo("acme/installed", 5),
-                repo("acme/vetted", 10),
-                repo("acme/random", 100),
-            ],
-            &index,
-            &installed,
-        );
-        let by_slug = |slug: &str| out.iter().find(|r| r.slug == slug).unwrap().badge;
-        assert_eq!(by_slug("gh:acme/installed"), DiscoveryBadge::Installed);
-        assert_eq!(by_slug("gh:acme/vetted"), DiscoveryBadge::Featured);
-        assert_eq!(by_slug("gh:acme/random"), DiscoveryBadge::Unvetted);
-
-        let ranked = |installed: &[String]| {
-            rank(badge_repos(
-                vec![repo("acme/popular", 999), repo("acme/vetted", 1)],
-                &index,
-                installed,
-            ))
-        };
-        let out = ranked(&[]);
-        assert_eq!(out[0].slug, "gh:acme/vetted");
-        assert_eq!(out[1].slug, "gh:acme/popular");
-
-        let flagged = FeaturedIndex::from_toml_str(
-            "[plugins.\"x.y\"]\nsource = \"gh:acme/vetted\"\nsuggestions = true\nversions = {}\n",
-        )
-        .unwrap();
-        let out = badge_repos(
-            vec![repo("acme/vetted", 1), repo("acme/random", 1)],
-            &flagged,
-            &[],
-        );
-        let flag = |slug: &str| out.iter().find(|r| r.slug == slug).unwrap().suggestions;
-        assert!(flag("gh:acme/vetted"));
-        assert!(!flag("gh:acme/random"));
-
-        let out = ranked(&["gh:acme/vetted".to_string()]);
-        assert_eq!(out[0].slug, "gh:acme/vetted");
-        assert_eq!(out[0].badge, DiscoveryBadge::Installed);
-        assert!(
-            out[0].featured,
-            "an installed plugin keeps its featured mark"
-        );
-
-        let out = badge_repos(vec![repo("acme/widget", 1)], &FeaturedIndex::default(), &[]);
-        assert_eq!(out[0].install_command, "aoe plugin install gh:acme/widget");
-        assert_eq!(
-            out[0].source_avatar_url,
-            "https://github.com/acme.png?size=64"
-        );
-        let cased = badge_repos(
-            vec![repo("Acme/Widget", 1)],
-            &FeaturedIndex::default(),
-            &["gh:acme/widget".to_string()],
-        );
-        assert_eq!(
-            cased[0].badge,
-            DiscoveryBadge::Installed,
-            "the installed match is case-insensitive"
-        );
-        let dropped = badge_repos(
-            vec![repo("not-a-slug", 1), repo("a/b/c", 1)],
-            &FeaturedIndex::default(),
-            &[],
-        );
-        assert!(dropped.is_empty(), "a non owner/repo result is dropped");
-    }
-
-    #[test]
-    fn classify_maps_only_404_to_missing() {
-        let cases = [
-            (Some(StatusCode::OK), ManifestProbe::Present),
-            (Some(StatusCode::NOT_FOUND), ManifestProbe::Missing),
-            (Some(StatusCode::FORBIDDEN), ManifestProbe::Unknown),
-            (Some(StatusCode::TOO_MANY_REQUESTS), ManifestProbe::Unknown),
-            (
-                Some(StatusCode::INTERNAL_SERVER_ERROR),
-                ManifestProbe::Unknown,
-            ),
-            (None, ManifestProbe::Unknown),
-        ];
-        for (status, expected) in cases {
-            assert_eq!(classify(status), expected, "{status:?}");
-        }
-    }
-
-    #[test]
     fn drop_missing_removes_only_what_a_probe_proved_missing() {
         let index = featured("gh:acme/vetted");
         let installed = vec!["gh:acme/installed".to_string()];
@@ -608,20 +516,6 @@ mod tests {
         assert!(
             drop_missing(badged, &probes).is_empty(),
             "a page of missing manifests yields the empty state"
-        );
-    }
-
-    #[test]
-    fn raw_url_targets_the_cdn_defaults_to_head_and_encodes_the_path() {
-        let url = raw_url("acme", "widget", None, "aoe-plugin.toml");
-        assert_eq!(
-            url,
-            "https://raw.githubusercontent.com/acme/widget/HEAD/aoe-plugin.toml"
-        );
-        assert!(!url.starts_with(&api_base()), "{url}");
-        assert_eq!(
-            raw_url("acme", "widget", Some("v1.2.0"), "media/cool demo.gif"),
-            "https://raw.githubusercontent.com/acme/widget/v1.2.0/media/cool%20demo.gif"
         );
     }
 

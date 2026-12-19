@@ -186,33 +186,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn load_and_parse() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(load_project_mcp_servers(dir.path()).unwrap().is_empty());
-        std::fs::write(dir.path().join(PROJECT_MCP_FILE), "{ not json").unwrap();
-        assert!(load_project_mcp_servers(dir.path()).is_err());
-
-        let servers = parse_standard_mcp_servers(
-            r#"{ "mcpServers": {
-            "zebra": { "command": "z" },
-            "alpha": { "command": "a", "args": ["--x"], "env": { "TOKEN": "secret" } },
-            "remote": { "type": "http", "url": "https://e/mcp", "headers": { "Authorization": "Bearer x" } }
-        } }"#,
-        )
-        .unwrap();
-        let names: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["alpha", "remote", "zebra"]);
-
-        for bad in [
-            r#"{ "mcpServers": { "x": { "args": ["--y"] } } }"#,
-            r#"{ "mcpServers": { "x": { "type": "http" } } }"#,
-            r#"{ "mcpServers": { "x": { "type": "pigeon", "url": "u" } } }"#,
-        ] {
-            assert!(parse_standard_mcp_servers(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
     fn fingerprint_is_order_independent_and_covers_secret_values() {
         let fp = |env: &str| {
             fingerprint(

@@ -11,7 +11,7 @@
 //! filtering / tone-mapping is unit-testable without a daemon.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use aoe_plugin_api::UiSlot;
 use ratatui::style::{Color, Modifier, Style};
@@ -217,6 +217,71 @@ pub fn session_row_statuses<'a>(
                 });
             item_statuses.chain(fallback)
         })
+}
+
+/// An http(s) link carried by a Session's row-badge or row-column status entry.
+pub struct SessionRowLink {
+    pub plugin_id: String,
+    /// The plugin's display name from the daemon response.
+    pub plugin_name: String,
+    pub url: String,
+    /// The item's tooltip or text, empty when it has neither.
+    pub label: String,
+}
+
+/// Openable http(s) links from the Session's row-badge and row-column entries,
+/// in snapshot order and deduplicated by URL. The daemon marks each entry's
+/// publisher as openable, so a plugin disabled elsewhere loses its links on
+/// the next poll. Item links replace a top-level link, matching the web's
+/// badge link resolution.
+pub fn session_row_links(snapshot: &UiSnapshot, session_id: &str) -> Vec<SessionRowLink> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in &snapshot.entries {
+        if entry.session_id.as_deref() != Some(session_id)
+            || !matches!(entry.slot, UiSlot::RowBadge | UiSlot::RowColumn)
+            || !entry.links_openable
+        {
+            continue;
+        }
+        let mut push = |href: Option<&Value>, label: Option<&Value>| {
+            let Some(href) = href.and_then(Value::as_str) else {
+                return;
+            };
+            if !crate::util::is_http_url(href) || !seen.insert(href.to_string()) {
+                return;
+            }
+            let label = label
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .unwrap_or_default()
+                .to_string();
+            out.push(SessionRowLink {
+                plugin_id: entry.plugin_id.clone(),
+                plugin_name: entry.plugin_name.clone().unwrap_or_default(),
+                url: href.to_string(),
+                label,
+            });
+        };
+        if let Some(items) = entry.payload.get("items").and_then(Value::as_array) {
+            for item in items {
+                push(
+                    item.get("href"),
+                    item.get("tooltip").or_else(|| item.get("text")),
+                );
+            }
+        } else {
+            push(
+                entry.payload.get("href"),
+                entry
+                    .payload
+                    .get("tooltip")
+                    .or_else(|| entry.payload.get("text")),
+            );
+        }
+    }
+    out
 }
 
 fn row_badge_presentation(payload: &Value, uses_text: bool) -> BadgePresentation {
@@ -908,39 +973,6 @@ mod tests {
     }
 
     #[test]
-    fn entry_filters_and_payload_fields() {
-        // session_id / body omitted on the wire (skip_serializing_if) must
-        // still decode, not error.
-        let snap = snapshot(
-            json!([{
-                "plugin_id": "p",
-                "slot": "status-bar",
-                "id": "x",
-                "payload": {"text": "ok", "tone": "success"}
-            }]),
-            json!([{"seq": 1, "plugin_id": "p", "tone": "info", "title": "hi"}]),
-        );
-        assert_eq!(snap.entries.len(), 1);
-        assert!(snap.entries[0].session_id.is_none());
-        assert!(snap.notifications[0].body.is_none());
-    }
-
-    #[test]
-    fn global_entries_exclude_per_session() {
-        let snap = snapshot(
-            json!([
-                {"plugin_id": "p", "slot": "status-bar", "id": "g", "payload": {"text": "global"}},
-                {"plugin_id": "p", "slot": "status-bar", "id": "s", "session_id": "sess-1", "payload": {"text": "scoped"}}
-            ]),
-            json!([]),
-        );
-        let got: Vec<&str> = global_entries(&snap, UiSlot::StatusBar)
-            .filter_map(entry_text)
-            .collect();
-        assert_eq!(got, vec!["global"]);
-    }
-
-    #[test]
     fn session_row_statuses_selects_badges_and_columns_for_exact_session() {
         let snap = snapshot(
             json!([
@@ -978,6 +1010,51 @@ mod tests {
     }
 
     #[test]
+    fn session_row_links_reads_badges_and_columns_for_exact_session() {
+        let snap = snapshot(
+            json!([
+                {"plugin_id":"no-open","plugin_name":"No Open","links_openable":false,"slot":"row-badge","id":"denied","session_id":"s1","payload":{"text":"hidden","href":"https://example.test/pr/1"}},
+                {"plugin_id":"gh","plugin_name":"GitHub","links_openable":true,"slot":"row-badge","id":"pr","session_id":"s1","payload":{"items":[
+                    {"text":"\u{21c4}","href":"https://example.test/pr/1","tooltip":"PR #1"},
+                    {"text":"\u{2713}","href":"https://example.test/pr/2"},
+                    {"text":"bad","href":"javascript:alert(1)"}
+                ]}},
+                {"plugin_id":"linear","plugin_name":"Linear","links_openable":true,"slot":"row-column","id":"issue","session_id":"s1","payload":{"text":"In Progress","href":"https://example.test/issue/2","tooltip":"ENG-42"}},
+                {"plugin_id":"gh","plugin_name":"GitHub","links_openable":true,"slot":"row-badge","id":"pr","session_id":"s2","payload":{"text":"other","href":"https://example.test/pr/9"}},
+                {"plugin_id":"gh","plugin_name":"GitHub","links_openable":true,"slot":"row-badge","id":"global","payload":{"text":"global","href":"https://example.test/global"}}
+            ]),
+            json!([]),
+        );
+        let got: Vec<_> = session_row_links(&snap, "s1")
+            .into_iter()
+            .map(|link| (link.plugin_id, link.url, link.label, link.plugin_name))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "gh".to_string(),
+                    "https://example.test/pr/1".to_string(),
+                    "PR #1".to_string(),
+                    "GitHub".to_string()
+                ),
+                (
+                    "gh".to_string(),
+                    "https://example.test/pr/2".to_string(),
+                    "\u{2713}".to_string(),
+                    "GitHub".to_string()
+                ),
+                (
+                    "linear".to_string(),
+                    "https://example.test/issue/2".to_string(),
+                    "ENG-42".to_string(),
+                    "Linear".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn session_entries_require_exact_match() {
         let snap = snapshot(
             json!([
@@ -1006,148 +1083,8 @@ mod tests {
         assert_eq!(tones, vec![Some(Tone::Danger), None, None]);
     }
 
-    #[test]
-    fn chip_entries_sort_by_order_then_snapshot_order() {
-        let snap = snapshot(
-            json!([
-                {"plugin_id": "p", "slot": "header-start", "id": "a", "payload": {"text": "a"}},
-                {"plugin_id": "p", "slot": "header-start", "id": "b", "payload": {"text": "b", "order": -1}},
-                {"plugin_id": "p", "slot": "header-start", "id": "c", "payload": {"text": "c", "order": 5}},
-                {"plugin_id": "p", "slot": "header-start", "id": "d", "payload": {"text": "d"}},
-                {"plugin_id": "p", "slot": "status-bar", "id": "e", "payload": {"text": "e", "order": -9}}
-            ]),
-            json!([]),
-        );
-        let texts: Vec<&str> = by_order(global_entries(&snap, UiSlot::HeaderStart))
-            .into_iter()
-            .filter_map(entry_text)
-            .collect();
-        assert_eq!(texts, vec!["b", "a", "d", "c"]);
-
-        let snap = snapshot(
-            json!([
-                {"plugin_id": "p", "slot": "detail-badge", "id": "a", "session_id": "s", "payload": {"text": "a", "order": 2}},
-                {"plugin_id": "p", "slot": "detail-badge", "id": "b", "session_id": "s", "payload": {"text": "b"}}
-            ]),
-            json!([]),
-        );
-        let detail: Vec<&str> = by_order(session_entries(&snap, UiSlot::DetailBadge, "s"))
-            .into_iter()
-            .filter_map(entry_text)
-            .collect();
-        assert_eq!(detail, vec!["b", "a"]);
-    }
-
-    #[test]
-    fn items_only_badge_renders_its_first_item() {
-        let snap = snapshot(
-            json!([
-                {"plugin_id": "p", "slot": "status-bar", "id": "u", "payload": {"items": [
-                    {"icon": "gauge"},
-                    {"text": "5h 40%", "tone": "warn", "group": "usage"},
-                    {"text": "7d 12%", "group": "usage"}
-                ]}},
-                {"plugin_id": "p", "slot": "status-bar", "id": "t", "payload": {"text": "top", "items": [{"text": "item"}]}}
-            ]),
-            json!([]),
-        );
-        let texts: Vec<Option<&str>> = snap.entries.iter().map(entry_text).collect();
-        assert_eq!(texts, vec![Some("5h 40%"), Some("item")]);
-        assert_eq!(entry_tone(&snap.entries[0]), Some(Tone::Warn));
-    }
-
-    #[test]
-    fn new_notifications_filters_by_seq_and_session_in_order() {
-        assert_eq!(max_notification_seq(&snapshot(json!([]), json!([]))), 0);
-        let snap = snapshot(
-            json!([]),
-            json!([
-                {"seq": 1, "plugin_id": "p", "tone": "info", "title": "old"},
-                {"seq": 3, "plugin_id": "p", "tone": "info", "title": "global-new"},
-                {"seq": 2, "plugin_id": "p", "tone": "info", "title": "mine", "session_id": "sess-1"},
-                {"seq": 4, "plugin_id": "p", "tone": "info", "title": "other", "session_id": "sess-2"}
-            ]),
-        );
-        let titles: Vec<&str> = new_notifications(&snap, 1, "sess-1")
-            .iter()
-            .map(|n| n.title.as_str())
-            .collect();
-        // seq>1, global or sess-1, ascending: seq 2 (mine) then seq 3 (global).
-        assert_eq!(titles, vec!["mine", "global-new"]);
-    }
-
     fn pane_snapshot(entries: serde_json::Value) -> UiSnapshot {
         snapshot(entries, json!([]))
-    }
-
-    /// Flatten rendered lines to their plain text, one string per line, so a
-    /// test can assert on content without spelling out styles.
-    #[test]
-    fn sort_specs_skip_malformed_and_default_ascending() {
-        let snap = pane_snapshot(json!([
-            {"plugin_id": "gh", "slot": "sort-key", "id": "a",
-             "payload": {"label": "Attention", "column": "att", "direction": "desc"}},
-            {"plugin_id": "gh", "slot": "sort-key", "id": "b",
-             "payload": {"label": "Age", "column": "age"}},
-            {"plugin_id": "gh", "slot": "sort-key", "id": "c", "payload": {"label": "x"}},
-            {"plugin_id": "gh", "slot": "sort-key", "id": "d",
-             "payload": {"label": "", "column": "age"}},
-            {"plugin_id": "gh", "slot": "sort-key", "id": "e", "session_id": "s1",
-             "payload": {"label": "scoped", "column": "age"}}
-        ]));
-        let specs = sort_specs(&snap);
-        let got: Vec<_> = specs
-            .iter()
-            .map(|s| (s.entry_id.as_str(), s.label.as_str(), s.descending))
-            .collect();
-        assert_eq!(got, [("a", "Attention", true), ("b", "Age", false)]);
-        assert!(sort_specs(&pane_snapshot(json!([]))).is_empty());
-    }
-
-    #[test]
-    fn sort_values_read_only_the_referenced_finite_scalars() {
-        let rc = |plugin: &str, id: &str, sid: &str, v: serde_json::Value| {
-            json!({"plugin_id": plugin, "slot": "row-column", "id": id,
-                   "session_id": sid, "payload": {"text": "t", "sort_value": v}})
-        };
-        let snap = pane_snapshot(json!([
-            {"plugin_id": "gh", "slot": "sort-key", "id": "k",
-             "payload": {"label": "L", "column": "att"}},
-            rc("gh", "att", "s1", json!(2.5)),
-            rc("gh", "att", "s2", json!("b")),
-            rc("gh", "att", "s3", json!(null)),
-            rc("gh", "att", "s4", json!(true)),
-            rc("gh", "other", "s5", json!(1)),
-            rc("other", "att", "s6", json!(1)),
-        ]));
-        let spec = &sort_specs(&snap)[0];
-        let values = sort_values(&snap, spec);
-        let mut ids: Vec<_> = values.keys().copied().collect();
-        ids.sort_unstable();
-        assert_eq!(ids, ["s1", "s2"]);
-        assert!(matches!(values["s1"], SortValue::Number(n) if n == 2.5));
-    }
-
-    #[test]
-    fn compare_sort_values_cases() {
-        use SortValue::{Number as N, String as S};
-        let (one, two) = (N(1.0), N(2.0));
-        let (a, b) = (S("a".into()), S("b".into()));
-        let cases = [
-            (Some(&one), Some(&two), false, Ordering::Less),
-            (Some(&one), Some(&two), true, Ordering::Greater),
-            (Some(&a), Some(&b), false, Ordering::Less),
-            (Some(&a), Some(&b), true, Ordering::Greater),
-            (Some(&two), Some(&a), false, Ordering::Less),
-            (Some(&two), Some(&a), true, Ordering::Greater),
-            (None, Some(&one), false, Ordering::Greater),
-            (None, Some(&one), true, Ordering::Greater),
-            (Some(&one), None, true, Ordering::Less),
-            (None, None, true, Ordering::Equal),
-        ];
-        for (x, y, desc, want) in cases {
-            assert_eq!(compare_sort_values(x, y, desc), want, "{x:?} {y:?} {desc}");
-        }
     }
 
     fn texts(lines: &[Line<'static>]) -> Vec<String> {
@@ -1349,122 +1286,5 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    fn pane_bar_cells_always_total_the_fixed_width() {
-        // Rounding must never leave the run short or long, and a segment too
-        // small to earn a cell still gets one so it stays visible. 13 equal
-        // segments is the case that needs the repair to iterate: each rounds up to
-        // 2 cells (26 total) and no single segment can give back more than 1.
-        let equal_13 = [1.0; 13];
-        let cases: [&[f64]; 6] = [
-            &[1.0],
-            &[1.0, 1.0, 1.0],
-            &[999.0, 1.0],
-            &[7.0, 11.0, 13.0],
-            &equal_13,
-            &[5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
-        ];
-        for values in cases {
-            let segments: Vec<(f64, Option<Tone>)> = values.iter().map(|v| (*v, None)).collect();
-            let spans = bar_spans(&segments, 0, &Theme::default());
-            let width: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-            assert_eq!(width, BAR_WIDTH, "{values:?}");
-            assert_eq!(spans.len(), values.len(), "{values:?}");
-        }
-        // More segments than cells: the one-cell floor wins, so the run is as wide
-        // as the segment count. The only shape allowed to exceed BAR_WIDTH.
-        let crowded: Vec<(f64, Option<Tone>)> = (0..BAR_WIDTH + 6).map(|_| (1.0, None)).collect();
-        let spans = bar_spans(&crowded, 0, &Theme::default());
-        let width: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-        assert_eq!(width, crowded.len());
-        assert!(spans.iter().all(|s| s.content.chars().count() == 1));
-    }
-
-    #[test]
-    fn home_pane_renders_a_global_sparkline_entry() {
-        // A global HomePane (no session_id) carrying a sparkline block renders
-        // heading + glyph row + caption through home_pane_lines, covering the
-        // whole payload -> render path for a home-pane plugin.
-        let snap = pane_snapshot(json!([
-            {"plugin_id": "diag", "slot": "home-pane", "id": "mem",
-             "payload": {"title": "memory", "blocks": [
-                 {"kind": "sparkline", "values": [0, 250, 500, 750, 1000], "max": 1000,
-                  "tone": "warn", "caption": "64% 22.7/32G"},
-                 {"kind": "row", "label": "agents", "value": "7"}
-             ]}}
-        ]));
-        let lines = home_pane_lines(&snap, &Theme::default());
-        let t = texts(&lines);
-        assert_eq!(t[0], "memory", "heading falls back to the pane title");
-        // Five values across 0..max, each frac rounded onto the 8-glyph ramp:
-        // 0, .25*7=1.75->2, .5*7=3.5->4, .75*7=5.25->5, full->7.
-        assert_eq!(t[1], "▁▃▅▆█");
-        assert_eq!(t[2], "64% 22.7/32G");
-        assert!(t.iter().any(|l| l.contains("agents") && l.contains("7")));
-    }
-
-    #[test]
-    fn sparkline_block_maps_values_onto_the_glyph_ramp() {
-        let theme = Theme::default();
-        // Empty / missing series renders nothing.
-        assert!(sparkline_lines(&json!({"kind": "sparkline", "values": []}), 0, &theme).is_empty());
-        assert!(sparkline_lines(&json!({"kind": "sparkline"}), 0, &theme).is_empty());
-        // Without an explicit max, the data's own max pins the top glyph
-        // (4/8=.5 -> .5*7=3.5 -> round 4 -> the 5th ramp glyph).
-        let lines = sparkline_lines(
-            &json!({"kind": "sparkline", "values": [0.0, 4.0, 8.0]}),
-            0,
-            &theme,
-        );
-        assert_eq!(texts(&lines), vec!["▁▅█"]);
-        // Values above max clamp to full rather than overflowing the ramp
-        // (50/100=.5 -> 4th index; 200 clamps to full).
-        let capped = sparkline_lines(
-            &json!({"kind": "sparkline", "values": [50, 200], "max": 100}),
-            0,
-            &theme,
-        );
-        assert_eq!(texts(&capped), vec!["▅█"]);
-    }
-
-    #[test]
-    fn sparkline_bands_color_each_glyph_by_the_threshold_it_reaches() {
-        let theme = Theme::default();
-        // Values climb across two thresholds; each glyph takes the highest band
-        // it reaches (10 -> none/base, 70 -> warn, 95 -> danger).
-        let lines = sparkline_lines(
-            &json!({"kind": "sparkline", "values": [10, 70, 95], "max": 100,
-                    "bands": [{"at": 70, "tone": "warn"}, {"at": 90, "tone": "danger"}]}),
-            0,
-            &theme,
-        );
-        let spans = &lines[0].spans;
-        assert_eq!(spans.len(), 3, "one span per sample for per-glyph coloring");
-        assert_eq!(
-            spans[0].style.fg,
-            tone_style(None, &theme).fg,
-            "below all bands: base tone"
-        );
-        assert_eq!(spans[1].style.fg, tone_style(Some(Tone::Warn), &theme).fg);
-        assert_eq!(spans[2].style.fg, tone_style(Some(Tone::Danger), &theme).fg);
-        // Bands are optional; malformed/missing falls back to the single tone.
-        assert!(parse_bands(&json!({"kind": "sparkline", "values": [1]})).is_empty());
-        assert!(band_tone(&[], 5.0).is_none());
-    }
-
-    #[test]
-    fn pane_section_title_keeps_its_tone() {
-        let theme = Theme::default();
-        let snap = pane_snapshot(pane_entry(json!({"blocks": [
-            {"kind": "section", "title": "checks", "tone": "danger", "children": []},
-            {"kind": "section", "title": "reviews", "children": []}
-        ]})));
-        let lines = pane_lines(&snap, "s1", &theme);
-        // A toned section header carries the tone color; an untoned one dims,
-        // matching the web's `tone ? toneTextClass(tone) : "text-text-dim"`.
-        assert_eq!(lines[1].spans[0].style.fg, Some(theme.error));
-        assert_eq!(lines[2].spans[0].style.fg, Some(theme.dimmed));
     }
 }

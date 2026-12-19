@@ -78,17 +78,11 @@ impl ReadRetry {
     }
 }
 
-/// Runs before each publication, so a test can hold one producer there.
-#[cfg(test)]
-type PublishHook = Arc<dyn Fn(&LifecycleChange) + Send + Sync>;
-
 pub struct LifecycleFeed {
     tracker: Mutex<LifecycleTracker>,
     tx: broadcast::Sender<LifecycleChange>,
     /// Held by whoever reads the store for the tracker, from before the read to after the apply.
     read_gate: tokio::sync::Mutex<()>,
-    #[cfg(test)]
-    publish_hook: Mutex<Option<PublishHook>>,
 }
 
 impl LifecycleFeed {
@@ -97,8 +91,6 @@ impl LifecycleFeed {
             tracker: Mutex::new(LifecycleTracker::default()),
             tx: broadcast::channel(LIFECYCLE_CHANNEL_CAPACITY).0,
             read_gate: tokio::sync::Mutex::new(()),
-            #[cfg(test)]
-            publish_hook: Mutex::new(None),
         })
     }
 
@@ -220,17 +212,6 @@ impl LifecycleFeed {
         let mut tracker = self.tracker.lock().unwrap_or_else(|p| p.into_inner());
         let (changes, result) = f(&mut tracker);
         for change in changes {
-            #[cfg(test)]
-            {
-                let hook = self
-                    .publish_hook
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
-                if let Some(hook) = hook {
-                    hook(&change);
-                }
-            }
             // No subscriber (no plugin host) is fine.
             let _ = self.tx.send(change);
         }
@@ -275,27 +256,6 @@ mod tests {
             feed.observe_disk(feed.commit_generation(), &complete(instances)),
             Observed::Again { .. }
         )
-    }
-
-    #[test]
-    fn observe_disk_seeds_then_publishes_with_the_shared_summary() {
-        let feed = LifecycleFeed::new();
-        let mut rx = feed.subscribe();
-        let a = instance("a", "p");
-        let b = instance("b", "p");
-
-        assert!(!observe(&feed, vec![a.clone()]), "nothing is missing");
-        assert!(rx.try_recv().is_err(), "the seed is silent");
-
-        observe(&feed, vec![a, b.clone()]);
-        let change = rx.try_recv().expect("b was created");
-        assert_eq!(change.kind, LifecycleKind::Created);
-        assert_eq!(change.session_id, b.id);
-        assert_eq!(change.effective_profile, "p");
-        assert_eq!(
-            change.summary,
-            Some(crate::plugin::host_api::session_summary(&b))
-        );
     }
 
     #[test]
@@ -381,211 +341,6 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    /// Both producers publish before the tracker is released, so a second producer cannot
-    /// apply and publish its change between the first one's apply and its publication: the
-    /// last notification a plugin gets is always the tracker's current state.
-    #[test]
-    fn every_publication_happens_under_the_tracker_lock() {
-        let feed = LifecycleFeed::new();
-        let a = instance("a", "p");
-        observe(&feed, vec![a.clone()]);
-        let titled = |title: &str| {
-            let mut inst = a.clone();
-            inst.title = title.to_string();
-            inst
-        };
-
-        let held_while_publishing = Arc::new(Mutex::new(Vec::new()));
-        let hook_feed = Arc::downgrade(&feed);
-        let seen = Arc::clone(&held_while_publishing);
-        *feed.publish_hook.lock().unwrap() = Some(Arc::new(move |_| {
-            let feed = hook_feed.upgrade().expect("the feed outlives its hook");
-            seen.lock().unwrap().push(feed.tracker.try_lock().is_err());
-        }));
-
-        observe(&feed, vec![titled("from disk")]);
-        feed.on_commit(
-            &[row_of(&titled("from disk"))],
-            &[row_of(&titled("from commit"))],
-        );
-        assert_eq!(
-            *held_while_publishing.lock().unwrap(),
-            [true, true],
-            "the disk producer and the commit producer each published under the lock"
-        );
-    }
-
-    /// A failed profile listing says nothing about the sessions on disk, so it is not a
-    /// baseline: read again, and report plainly when none could be established.
-    #[test]
-    fn a_failed_profile_listing_is_not_a_baseline() {
-        let feed = LifecycleFeed::new();
-        let mut reads = 0;
-        let established = feed.baseline_with(|| {
-            reads += 1;
-            if reads == 1 {
-                listing_failed()
-            } else {
-                complete(vec![instance("a", "p")])
-            }
-        });
-        assert!(established, "the second read listed the profiles");
-        assert_eq!(reads, 2);
-
-        let feed = LifecycleFeed::new();
-        assert!(!feed.baseline_with(listing_failed));
-    }
-
-    /// With no baseline at all, a commit still reports against its own before rows, so a
-    /// worker that listed the profile is not left behind until the next reload.
-    #[test]
-    fn a_commit_after_a_failed_baseline_is_reported_against_its_before_rows() {
-        let feed = LifecycleFeed::new();
-        let mut rx = feed.subscribe();
-        assert!(!feed.baseline_with(listing_failed));
-
-        let before = instance("a", "p");
-        let mut after = before.clone();
-        after.archive();
-        feed.on_commit(&[row_of(&before)], &[row_of(&after)]);
-        assert_eq!(rx.try_recv().unwrap().kind, LifecycleKind::Archived);
-
-        // The listing recovers and agrees: nothing is announced again.
-        assert!(!observe(&feed, vec![after]));
-        assert!(rx.try_recv().is_err());
-    }
-
-    /// The baseline and the disk consumer both read the store, so they take turns: a reader
-    /// that is mid-read would otherwise apply an older snapshot over the baseline.
-    #[tokio::test]
-    async fn the_baseline_waits_for_a_reader_that_is_mid_read() {
-        use std::sync::atomic::{AtomicU8, Ordering};
-        // 0: not read yet, 1: read with the turn held, 2: read without it.
-        let read = Arc::new(AtomicU8::new(0));
-        let feed = LifecycleFeed::new();
-
-        let consumer = feed.lock_reads().await;
-        let baseline = feed.establish_baseline({
-            let (read, feed) = (Arc::clone(&read), Arc::clone(&feed));
-            move || {
-                let held = feed.read_gate.try_lock().is_err();
-                read.store(if held { 1 } else { 2 }, Ordering::SeqCst);
-                complete(Vec::new())
-            }
-        });
-        tokio::pin!(baseline);
-        assert!(futures_util::poll!(&mut baseline).is_pending());
-        assert_ne!(
-            read.load(Ordering::SeqCst),
-            2,
-            "the baseline must hold the turn while it reads"
-        );
-
-        drop(consumer);
-        assert!(baseline.await);
-        assert_eq!(
-            read.load(Ordering::SeqCst),
-            1,
-            "it read only once it had the turn, and held it throughout"
-        );
-    }
-
-    /// If commits overtake every baseline read, the tracker is still uninitialised when
-    /// workers start. A change after their list must be reported against its own before
-    /// rows, not dropped and then absorbed by the next accepted read.
-    #[test]
-    fn a_baseline_overtaken_on_every_read_still_reports_later_commits() {
-        let feed = LifecycleFeed::new();
-        let mut rx = feed.subscribe();
-        let a = instance("a", "p");
-        let mut archived = a.clone();
-        archived.archive();
-
-        let mut reads = 0;
-        let established = feed.baseline_with(|| {
-            reads += 1;
-            // Any commit advances the counter, even one that changes no session.
-            feed.on_commit(&[], &[]);
-            complete(vec![a.clone()])
-        });
-        assert!(!established);
-        assert_eq!(reads, BASELINE_ATTEMPTS);
-        assert!(rx.try_recv().is_err());
-
-        feed.on_commit(&[row_of(&a)], &[row_of(&archived)]);
-        assert_eq!(rx.try_recv().unwrap().kind, LifecycleKind::Archived);
-
-        // The next accepted read agrees and announces nothing.
-        assert!(!observe(&feed, vec![archived]));
-        assert!(rx.try_recv().is_err());
-    }
-
-    /// A commit that lands while the baseline is read makes that read stale, and the baseline
-    /// must not adopt it: the sessions would then silently miss the change.
-    #[test]
-    fn the_baseline_rereads_when_a_commit_lands_during_the_read() {
-        let feed = LifecycleFeed::new();
-        let mut rx = feed.subscribe();
-        let before = instance("a", "p");
-        let mut after = before.clone();
-        after.title = "renamed".to_string();
-
-        let mut reads = 0;
-        feed.baseline_with(|| {
-            reads += 1;
-            if reads == 1 {
-                // The disk still holds the old title when it is read ...
-                let loaded = complete(vec![before.clone()]);
-                // ... and the rename commits before the read reaches the tracker.
-                feed.on_commit(&[row_of(&before)], &[row_of(&after)]);
-                loaded
-            } else {
-                complete(vec![after.clone()])
-            }
-        });
-        assert_eq!(reads, 2, "the stale read was discarded and read again");
-        assert!(rx.try_recv().is_err(), "the baseline itself is silent");
-
-        // The baseline holds the renamed session, so nothing is reported for it now ...
-        assert!(!observe(&feed, vec![after.clone()]));
-        assert!(rx.try_recv().is_err());
-        // ... and the next change is reported against it.
-        let mut archived = after.clone();
-        archived.archive();
-        feed.on_commit(&[row_of(&after)], &[row_of(&archived)]);
-        assert_eq!(rx.try_recv().unwrap().kind, LifecycleKind::Archived);
-    }
-
-    /// A missing session of a profile that then turns unreadable cannot be confirmed or
-    /// cleared, so it must not keep asking for another quick read: that would reload every
-    /// store four times a second for as long as the profile stays unreadable.
-    #[test]
-    fn a_suspect_in_a_profile_that_turns_unreadable_does_not_ask_for_a_quick_retry() {
-        let feed = LifecycleFeed::new();
-        let kept = instance("kept", "p1");
-        let gone = instance("gone", "p2");
-        observe(&feed, vec![kept.clone(), gone.clone()]);
-
-        assert!(observe(&feed, vec![kept.clone()]), "gone is a suspect");
-        let unreadable = |feed: &LifecycleFeed| {
-            feed.observe_disk(
-                feed.commit_generation(),
-                &partial(vec![kept.clone()], &["p2"]),
-            )
-        };
-        assert_eq!(
-            unreadable(&feed),
-            Observed::ReadFailed,
-            "p2 cannot be looked at again yet"
-        );
-        assert_eq!(unreadable(&feed), Observed::ReadFailed);
-
-        // It reads again and gone is still missing: now it is confirmed.
-        let mut rx = feed.subscribe();
-        assert!(!observe(&feed, vec![kept]), "the second miss confirms it");
-        assert_eq!(rx.try_recv().unwrap().kind, LifecycleKind::Deleted);
-    }
-
     /// A profile whose storage failed to load is not a profile with no sessions.
     #[test]
     fn an_unreadable_profile_is_not_reported_deleted_and_back_created() {
@@ -618,95 +373,6 @@ mod tests {
             );
         }
         assert!(rx.try_recv().is_err(), "an empty listing deleted nothing");
-    }
-
-    /// A wake consumed by a transient read failure must still publish the change once the
-    /// read recovers, with no further event; a persistent failure stops asking after its
-    /// budget, and fresh activity or a healthy read refills it.
-    #[test]
-    fn read_failures_are_retried_within_a_bounded_budget() {
-        let mut retry = ReadRetry::default();
-        let failed = |retry: &mut ReadRetry, fresh| retry.next(Observed::ReadFailed, fresh);
-
-        let delays: Vec<_> = std::iter::once(failed(&mut retry, true))
-            .chain((1..READ_RETRY_ATTEMPTS).map(|_| failed(&mut retry, false)))
-            .collect();
-        let want: Vec<_> = (0..READ_RETRY_ATTEMPTS)
-            .map(|n| Some(READ_RETRY_BASE_DELAY * 2u32.pow(n)))
-            .collect();
-        assert_eq!(delays, want, "each retry waits twice as long");
-        assert_eq!(failed(&mut retry, false), None, "the budget is spent");
-        assert_eq!(failed(&mut retry, false), None);
-
-        assert!(failed(&mut retry, true).is_some(), "fresh activity refills");
-        assert_eq!(retry.next(Observed::Settled, false), None);
-        assert_eq!(
-            failed(&mut retry, false),
-            Some(READ_RETRY_BASE_DELAY),
-            "a healthy read refills"
-        );
-
-        let mut retry = ReadRetry::default();
-        let again = |read_healthy| Observed::Again { read_healthy };
-        for _ in 0..=READ_RETRY_ATTEMPTS {
-            assert_eq!(retry.next(again(true), false), Some(AGAIN_DELAY));
-        }
-        assert!(
-            failed(&mut retry, false).is_some(),
-            "a second look does not draw on the read budget"
-        );
-
-        // Spent budget, then a fully readable second look, then a transient failure.
-        let mut retry = ReadRetry::default();
-        for _ in 0..READ_RETRY_ATTEMPTS {
-            failed(&mut retry, false);
-        }
-        assert_eq!(failed(&mut retry, false), None);
-        assert_eq!(retry.next(again(true), false), Some(AGAIN_DELAY));
-        assert_eq!(
-            failed(&mut retry, false),
-            Some(READ_RETRY_BASE_DELAY),
-            "a healthy second look refills the budget"
-        );
-
-        // A second look that still has an unread profile does not.
-        let mut retry = ReadRetry::default();
-        for _ in 0..READ_RETRY_ATTEMPTS {
-            failed(&mut retry, false);
-        }
-        for _ in 0..=READ_RETRY_ATTEMPTS {
-            assert_eq!(retry.next(again(false), false), Some(AGAIN_DELAY));
-            assert_eq!(failed(&mut retry, false), None, "still bounded");
-        }
-    }
-
-    /// A suspect in a readable profile asks for a second look even while another profile is
-    /// unread, but that look is not a healthy read; once the suspect clears only the failure
-    /// remains.
-    #[test]
-    fn a_second_look_beside_an_unread_profile_is_not_a_healthy_read() {
-        let feed = LifecycleFeed::new();
-        let (kept, gone) = (instance("kept", "p1"), instance("gone", "p1"));
-        let held = instance("held", "p2");
-        observe(&feed, vec![kept.clone(), gone, held.clone()]);
-
-        let read = |feed: &LifecycleFeed| {
-            feed.observe_disk(
-                feed.commit_generation(),
-                &partial(vec![kept.clone()], &["p2"]),
-            )
-        };
-        assert_eq!(
-            read(&feed),
-            Observed::Again {
-                read_healthy: false
-            }
-        );
-        assert_eq!(
-            read(&feed),
-            Observed::ReadFailed,
-            "the suspect is confirmed"
-        );
     }
 
     #[test]

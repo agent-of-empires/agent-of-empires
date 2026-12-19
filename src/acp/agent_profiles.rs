@@ -80,6 +80,8 @@ pub struct AgentProfile {
     /// `raw_name`s that launch an off-protocol subagent, matched case-sensitively.
     pub subagent_tool_names: Vec<String>,
     pub mcp_prefixes: Vec<String>,
+    /// Joins the server and the tool in an MCP call's title; `None` leaves titles unparsed.
+    pub mcp_title_separator: Option<String>,
     pub card_aliases: CardAliases,
     pub special_titles: SpecialTitles,
     /// Regex a tool path must match to be a memory file op.
@@ -190,6 +192,7 @@ pub(crate) fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileW
         legacy_mode_fallback: profile.legacy_mode_fallback,
         subagent_tool_names: profile.subagent_tool_names.clone(),
         mcp_prefixes: profile.mcp_prefixes.clone(),
+        mcp_title_separator: profile.mcp_title_separator.clone(),
         card_aliases: [
             ("execute", &cards.execute),
             ("read", &cards.read),
@@ -251,6 +254,7 @@ impl AgentProfile {
             legacy_mode_fallback: false,
             subagent_tool_names: Vec::new(),
             mcp_prefixes: strs(&["mcp__"]),
+            mcp_title_separator: None,
             card_aliases: CardAliases::default(),
             special_titles: SpecialTitles::default(),
             memory_path_regex: None,
@@ -299,6 +303,7 @@ impl AgentProfile {
             } else {
                 decl.mcp_prefixes.clone()
             },
+            mcp_title_separator: decl.mcp_title_separator.clone(),
             card_aliases: CardAliases {
                 execute: cards.execute.clone(),
                 read: cards.read.clone(),
@@ -360,6 +365,7 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
         p.todos = true;
         p.skills = true;
         p.legacy_mode_fallback = true;
+        p.mcp_title_separator = Some(": ".into());
         p.special_titles = SpecialTitles {
             skill_names: strs(&["skill", "claude-skill"]),
             schedule_names: strs(&["ScheduleWakeup", "CronCreate", "CronList", "CronDelete"]),
@@ -819,7 +825,7 @@ mod tests {
 
     #[test]
     fn agent_profile_wire_shape_is_versioned() {
-        const KEYS: [&str; 23] = [
+        const KEYS: [&str; 24] = [
             "card_aliases",
             "clear_aliases",
             "clear_requires_driven_reset",
@@ -830,6 +836,7 @@ mod tests {
             "key",
             "legacy_mode_fallback",
             "mcp_prefixes",
+            "mcp_title_separator",
             "memory_path_bounded",
             "memory_path_regex",
             "mobile_monitor_only",
@@ -915,6 +922,7 @@ mod tests {
             "mobile_monitor_only": true,
             "clear_aliases": ["/clear"], "compact_aliases": ["/compact"],
             "mcp_prefixes": ["mcp__"],
+            "mcp_title_separator": ": ",
         });
         let plain = |clear: &[&str], todos: bool, subagents: &[&str], cards: Value| {
             json!({
@@ -928,6 +936,7 @@ mod tests {
                 "mobile_monitor_only": false,
                 "clear_aliases": clear, "compact_aliases": [],
                 "mcp_prefixes": ["mcp__"],
+                "mcp_title_separator": null,
             })
         };
         let cases = [

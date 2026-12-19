@@ -111,7 +111,7 @@
             pname = "agent-of-empires-web";
             version = "0";
             src = ./web;
-            npmDepsHash = "sha256-JDbqWSWY1cRdef1OKypCTdlo7LyXyVqadCSjgDd2Xd8=";
+            npmDepsHash = "sha256-a7h0NtVPuqSXs50uI5CDTw7yupOVp6WMCMJVrG2S0B0=";
             # tsc -b && vite build; output goes to web/dist
             installPhase = ''
               mkdir $out
@@ -166,10 +166,8 @@
 
             aoe-clippy = craneLib.cargoClippy (commonArgs // {
               inherit cargoArtifacts;
-              # e2e-tests keeps the gated e2e target inside the --all-targets
-              # sweep; without it the required-features gate would silently drop
-              # e2e from clippy's --deny warnings coverage.
-              cargoClippyExtraArgs = "--package agent-of-empires --package aoe-daemon-client --all-targets --features e2e-tests -- --deny warnings";
+              # --all-targets skips e2e (`test = false`); ci.yml lints it.
+              cargoClippyExtraArgs = "--package agent-of-empires --package aoe-daemon-client --all-targets -- --deny warnings";
             });
 
             aoe-fmt = craneLib.cargoFmt {

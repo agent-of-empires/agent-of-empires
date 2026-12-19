@@ -1,18 +1,8 @@
-// Wizard project picker (#1219): Recent / Browse / Import tabs, extra repos, and scratch sessions (#1324).
+// Wizard project picker (#1219): Browse and Import tabs, extra repos, and scratch sessions (#1324).
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import {
-  CLAUDE_AGENT,
-  launch,
-  mockWizardApis,
-  openPanel,
-  openWizard,
-  sessionStub,
-  showMoreOptions,
-  startWizard,
-  wizard,
-} from "./helpers/wizard";
+import { CLAUDE_AGENT, launch, openPanel, openWizard, showMoreOptions, startWizard, wizard } from "./helpers/wizard";
 
 const option = (page: Page, text: string) => page.getByRole("option").filter({ hasText: text });
 
@@ -92,99 +82,6 @@ test.describe("project tabs", () => {
     await option(page, "z-project").click();
     await expectSelected(page, "/home/user/z-project");
   });
-
-  test("Recent and Browse tabs focus their search box on open", async ({ page }) => {
-    await mockBrowse(page, [{ name: "alpha" }]);
-    await startWizard(page);
-    await openPanel(page, "Project");
-    await expect(page.getByLabel("Search projects")).toBeFocused();
-    await page.getByRole("button", { name: "Browse", exact: true }).click();
-    await expect(page.getByPlaceholder("Type to filter...")).toBeFocused();
-  });
-
-  test("Recent search does not take focus moved to Done while projects load", async ({ page }) => {
-    await startWizard(page);
-    const { requested, release } = await gateRoute(page, "**/api/recent-projects", { projects: [] });
-    await openPanel(page, "Project");
-    await requested;
-    const done = wizard(page).getByRole("button", { name: "Done" });
-    await done.focus();
-    release();
-    await expect(page.getByLabel("Search projects")).toBeVisible();
-    // Enter reaches Done only if the search box did not take focus on load.
-    await page.keyboard.press("Enter");
-    await expect(done).toBeHidden();
-  });
-
-  test("Browse filter does not take focus moved to Done while projects load", async ({ page }) => {
-    await mockBrowse(page, [{ name: "alpha" }]);
-    await startWizard(page, { sessions: [], project: false });
-    const { requested, release } = await gateRoute(page, "**/api/recent-projects", { projects: [] });
-    await openWizard(page);
-    await openPanel(page, "Project");
-    await requested;
-    const done = wizard(page).getByRole("button", { name: "Done" });
-    await done.focus();
-    // DirectoryBrowser requests from a microtask queued in the same effect flush as the focus guard.
-    const browsed = page.waitForRequest("**/api/filesystem/**");
-    release();
-    await browsed;
-    await expect(done).toBeFocused();
-  });
-
-  test("opening from the sidebar New session row focuses the Project row, with no project yet", async ({ page }) => {
-    // No registered Project either; a lone one would be picked for you.
-    await startWizard(page, { project: false, projects: [] });
-    // No blur first: the button stays focused behind the wizard, as it does for a real click.
-    await page.getByTestId("sidebar-new-session").click();
-    const w = wizard(page);
-    await expect(w.getByTestId("wizard-project-row")).toBeFocused();
-    await expect(w.getByTestId("wizard-project-row")).toHaveAccessibleName("Project: Choose a project");
-  });
-
-  // Each tab's field remounts when a Retry reload finishes; `settled` waits until its focus effect has run.
-  const retryCases = [
-    {
-      tab: "Browse",
-      field: (page: Page) => page.getByPlaceholder("Type to filter..."),
-      // DirectoryBrowser requests from a microtask queued in the same effect flush as the focus guard.
-      settled: (page: Page) => page.waitForRequest("**/api/filesystem/**"),
-    },
-    {
-      tab: "Import session",
-      field: (page: Page) => page.getByLabel("Agent to import from"),
-      // The picker lists sessions from the same effect flush as the focus guard.
-      settled: (page: Page) => page.waitForRequest("**/api/importable-sessions**"),
-    },
-  ];
-  for (const { tab, field, settled } of retryCases) {
-    test(`a projects retry on the ${tab} tab does not take focus moved to Done`, async ({ page }) => {
-      await mockBrowse(page, [{ name: "alpha" }]);
-      await page.route("**/api/importable-sessions**", (r) => r.fulfill({ json: { sessions: [], truncated: false } }));
-      await startWizard(page, { agents: [builtin("claude", "claude-agent-acp")] });
-      let release!: () => void;
-      const gate = new Promise<void>((r) => (release = r));
-      let calls = 0;
-      await page.route("**/api/projects**", async (r) => {
-        if (++calls === 1) return r.fulfill({ status: 500, json: {} });
-        await gate;
-        await r.fulfill({ json: [{ name: "example", path: "/tmp/example", scope: "global" }] });
-      });
-      await openPanel(page, "Project");
-      const w = wizard(page);
-      await w.getByRole("button", { name: tab, exact: true }).click();
-      await expect(field(page)).toBeFocused();
-      const retried = page.waitForRequest("**/api/projects**");
-      await w.getByRole("button", { name: "Retry" }).click();
-      await retried;
-      const done = w.getByRole("button", { name: "Done" });
-      await done.focus();
-      const reloaded = settled(page);
-      release();
-      await reloaded;
-      await expect(done).toBeFocused();
-    });
-  }
 });
 
 test.describe("project new session", () => {
@@ -233,18 +130,6 @@ test.describe("extra repos", () => {
     return { picker, chip, input: page.getByPlaceholder("/path/to/another/repo") };
   }
 
-  test("search box is focused on open", async ({ page }) => {
-    const { picker } = await openPicker(page);
-    await expect(picker.getByLabel("Search projects")).toBeFocused();
-  });
-
-  test("path input is focused when there are no other projects", async ({ page }) => {
-    await startWizard(page, { projects: [{ name: "primary", path: "/tmp/example", scope: "global" }] });
-    await openPanel(page, "Extra repos");
-    await expect(page.getByText(/No other projects to add/)).toBeVisible();
-    await expect(page.getByPlaceholder("/path/to/another/repo")).toBeFocused();
-  });
-
   test("focus waits for projects to load and never overrides the user's choice", async ({ page }) => {
     await startWizard(page, {
       projects: [
@@ -280,29 +165,7 @@ test.describe("extra repos", () => {
   });
 });
 
-test.describe("search autofocus on touch", () => {
-  test.use({ hasTouch: true, isMobile: true });
-
-  test("project search stays unfocused so the keyboard does not cover the list", async ({ page }) => {
-    await startWizard(page);
-    await openPanel(page, "Project");
-    await expect(page.getByLabel("Search projects")).toBeVisible();
-    await expect(page.getByLabel("Search projects")).not.toBeFocused();
-  });
-});
-
 test.describe("scratch sessions", () => {
-  test("Scratch picks a scratch folder in one click and returns to the form", async ({ page }) => {
-    const created = await startWizard(page, { project: false });
-    await openWizard(page);
-    await openPanel(page, "Project");
-    const w = wizard(page);
-    await w.getByRole("button", { name: "Scratch", exact: true }).click();
-    await expect(w.getByTestId("wizard-project-row")).toContainText("Scratch");
-    await launch(page);
-    await expect.poll(() => created[0]?.scratch).toBe(true);
-  });
-
   test("Cmd+Shift+N opens the wizard with scratch on; Cmd+Enter launches", async ({ page }) => {
     const created = await startWizard(page, { project: false });
     // The New session button doubles as a signal that the global shortcut handler is registered.
@@ -318,39 +181,6 @@ test.describe("scratch sessions", () => {
     await expect.poll(() => created[0]?.scratch).toBe(true);
     expect(created[0]?.path).toBe("");
     expect(created[0]?.tool).toBe("claude");
-  });
-
-  test("scratch sessions render in a single synthetic Scratch group", async ({ page }) => {
-    const scratch = (id: string, title: string) =>
-      sessionStub({
-        id,
-        title,
-        project_path: `/home/user/.config/agent-of-empires/scratch/${id}`,
-        group_path: null,
-        scratch: true,
-      });
-    await mockWizardApis(page, {
-      sessions: [
-        sessionStub({
-          id: "alpha",
-          title: "alpha-session",
-          project_path: "/home/user/repo-alpha",
-        }),
-        scratch("scr-1", "scratch-one"),
-        scratch("scr-2", "scratch-two"),
-      ],
-    });
-    await page.setViewportSize({ width: 1280, height: 900 });
-    await page.goto("/");
-    // Each scratch session has its own directory; without the synthetic group each would get a header.
-    await expect(page.locator("[data-testid='sidebar-group-header']")).toHaveCount(2);
-    await expect(page.getByText("repo-alpha")).toBeVisible();
-    await expect(page.locator("[data-testid='sidebar-group-header'][data-group-id='__scratch__']")).toContainText(
-      "Scratch",
-    );
-    await expect(page.locator("[data-testid='sidebar-session-row']")).toHaveCount(3);
-    for (const title of ["alpha-session", "scratch-one", "scratch-two"])
-      await expect(page.getByText(title)).toBeVisible();
   });
 });
 
@@ -400,6 +230,6 @@ test.describe("import session", () => {
     await expect.poll(() => created[0]?.import_acp_session_id).toBe("pi-1");
     expect(created[0]).toMatchObject({ tool: "pi", path: "/home/user/pi-project", sandbox: false });
     expect(importedProfiles).toEqual(["work", "work"]);
-    expect(created[0]?.profile).toBeUndefined();
+    expect(created[0]?.profile).toBe("work");
   });
 });

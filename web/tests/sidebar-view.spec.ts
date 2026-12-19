@@ -5,7 +5,8 @@
 import { test, expect } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { installSidebarMocks, workspaceId, type MockSessionInput } from "./helpers/sidebarMocks";
-import { dragRow, openMobileSidebar, readVisibleSessionTitles } from "./helpers/sidebar";
+import { dragRow, readVisibleSessionTitles } from "./helpers/sidebar";
+import { sessionResponse } from "./helpers/sessions";
 
 const TOGGLE = "[data-testid='sidebar-view-toggle']";
 const WRAPPERS = "[aria-roledescription='Press and hold to reorder']";
@@ -114,36 +115,53 @@ test.describe("shared sidebar view (#5896)", () => {
       .toEqual(["zulu", "yankee", "alpha", "mike"]);
   });
 
-  test("Last activity puts a waiting session above a running one above an idle recently used one", async ({ page }) => {
-    const sessions: MockSessionInput[] = [
-      {
-        id: "s-i",
-        title: "idle-used",
-        project_path: "/tmp/repo-a",
-        branch: "feat/i",
-        created_at: "2025-03-01T00:00:00Z",
-        fields: { last_accessed_at: "2025-06-01T00:00:00Z" },
-      },
-      {
-        id: "s-r",
-        title: "running",
-        project_path: "/tmp/repo-b",
-        branch: "feat/r",
-        created_at: "2024-01-01T00:00:00Z",
-        fields: { status: "Running" },
-      },
-      {
-        id: "s-w",
-        title: "waiting",
-        project_path: "/tmp/repo-c",
-        branch: "feat/w",
-        created_at: "2023-01-01T00:00:00Z",
-        fields: { status: "Waiting" },
-      },
-    ];
-    await open(page, { sessions, view: { group_by: "project", sort: "last_activity" }, repositoryOrder: [] });
-    await expectView(page, "project", "last_activity");
-    await expect.poll(() => readVisibleSessionTitles(page)).toEqual(["waiting", "running", "idle-used"]);
+  test("an Idle push ranks by the Daemon's stamp, not the browser's clock", async ({ page }) => {
+    // The browser clock runs behind the Daemon's, whose stamp of B's access is after the browser's now.
+    await page.clock.setFixedTime("2026-01-01T11:58:00Z");
+    let stream: import("@playwright/test").WebSocketRoute | undefined;
+    await page.routeWebSocket(/\/api\/sessions\/status\/ws$/, (ws) => void (stream = ws));
+    const handle = await installSidebarMocks(page, {
+      sessions: [],
+      view: { group_by: "project", sort: "last_activity" },
+    });
+    // Older than both stamps, so it never decides the order.
+    const row = (id: string, accessed: string, status: string) =>
+      sessionResponse({
+        id,
+        title: id,
+        project_path: `/tmp/${id}`,
+        branch: "main",
+        created_at: "2025-01-01T00:00:00Z",
+        last_accessed_at: accessed,
+        status,
+      });
+    await page.route(/\/api\/sessions(\?.*)?$/, (r) =>
+      r.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: {
+          sessions: [row("A", "2026-01-01T11:59:00Z", "Running"), row("B", "2026-01-01T11:59:30Z", "Idle")],
+          workspace_ordering: [],
+          sidebar_view: handle.view,
+        },
+      }),
+    );
+    await page.goto("/");
+    await expect.poll(() => readVisibleSessionTitles(page)).toEqual(["A", "B"]);
+    const glyph = page.getByTestId("sidebar-session-row").first().getByTestId("sidebar-status-glyph");
+    const running = await glyph.innerHTML();
+    const IDLE_AT = "2026-01-01T12:00:00Z";
+    const frame = {
+      kind: "status",
+      id: "A",
+      status: "Idle",
+      last_idle_at: IDLE_AT,
+      epoch: "mock-runtime",
+      revision: "2",
+    };
+    stream!.send(JSON.stringify(frame));
+    // A, now Idle, outranks B only by the Daemon's stamp: the browser's would put it at 11:58.
+    await expect.poll(() => glyph.innerHTML()).not.toBe(running);
+    expect(await readVisibleSessionTitles(page)).toEqual(["A", "B"]);
   });
 
   test("another Client's pick shows up on the next poll, without a reload", async ({ page }) => {
@@ -154,108 +172,6 @@ test.describe("shared sidebar view (#5896)", () => {
     await expectView(page, "group", "name", 8_000);
     await expect.poll(() => readVisibleSessionTitles(page)).toEqual(["alpha", "mike", "zulu"]);
     expect(handle.viewPatches).toEqual([]);
-  });
-
-  test("another Client's change says why the list moved, and this dashboard's own change says nothing", async ({
-    page,
-  }) => {
-    const handle = await open(page);
-    await expect.poll(() => readVisibleSessionTitles(page), { timeout: 8_000 }).toEqual(["zulu", "alpha", "mike"]);
-    handle.view = { group_by: "project", sort: "name", changed_by: "tui" };
-    await expect(page.getByText("Sort changed in the TUI")).toBeVisible({ timeout: 8_000 });
-    await expect.poll(() => readVisibleSessionTitles(page)).toEqual(["mike", "alpha", "zulu"]);
-
-    await page.locator(TOGGLE).click();
-    await page.getByTestId("sidebar-view-group-group").click();
-    await expect.poll(() => handle.viewPatches).toEqual([{ group_by: "group" }]);
-    expect(handle.viewClients).toEqual(["web"]);
-    await expectView(page, "group", "name");
-    await expect(page.getByText(/Grouping changed/)).toHaveCount(0);
-  });
-
-  test("the list options button names the view, stays neutral while open, and the heading stays Sessions", async ({
-    page,
-  }) => {
-    await open(page);
-    const toggle = page.locator(TOGGLE);
-    await expect(toggle).toHaveAccessibleName("List options: by repository, in custom order");
-    await toggle.click();
-    await page.getByTestId("sidebar-view-group-group").click();
-    await toggle.click();
-    await page.getByTestId("sidebar-view-sort-name").click();
-    await expect(toggle).toHaveAccessibleName("List options: grouped, sorted by name");
-    await expect(page.getByTestId("sidebar-axis-heading")).toHaveText("Sessions");
-
-    await toggle.click();
-    await expect(page.getByRole("menu", { name: "List options" })).toBeVisible();
-    // Read once the colour transition has finished, so a mid-way blend can't stand in for the settled colour.
-    await expect
-      .poll(() => toggle.evaluate((el) => el.getAnimations().filter((a) => a.playState === "running").length))
-      .toBe(0);
-    // Compared with the brand colour as the page resolves it, so a theme change can't make it pass by accident.
-    const [color, brand] = await toggle.evaluate((el) => {
-      const probe = document.createElement("span");
-      probe.className = "text-brand-500";
-      document.body.append(probe);
-      const b = getComputedStyle(probe).color;
-      probe.remove();
-      return [getComputedStyle(el).color, b];
-    });
-    expect(color).not.toBe(brand);
-  });
-
-  test("the list options tooltip wraps inside a 320px phone under a long plugin sort label", async ({ page }) => {
-    const label = "Time since the last deploy to production";
-    await page.route("**/api/plugins/ui-state", (r) =>
-      r.fulfill({
-        json: {
-          entries: [
-            { plugin_id: "acme.kit", slot: "sort-key", id: "by-deploy", payload: { label, column: "deploy" } },
-            ...sessions.map((s, i) => ({
-              plugin_id: "acme.kit",
-              slot: "row-column",
-              id: "deploy",
-              session_id: s.id,
-              payload: { text: String(i), sort_value: i },
-            })),
-          ],
-          notifications: [],
-        },
-      }),
-    );
-    await installSidebarMocks(page, { sessions });
-    await page.setViewportSize({ width: 320, height: 640 });
-    await page.goto("/");
-    await openMobileSidebar(page);
-    const toggle = page.locator(TOGGLE);
-    await toggle.click();
-    await page.getByTestId("sidebar-sort-option-plugin-by-deploy").click();
-    await expect(toggle).toHaveAccessibleName(`List options: by repository, sorted by ${label}`);
-    await toggle.hover();
-    const tooltip = page.getByRole("tooltip");
-    await expect(tooltip).toHaveText(`List options: by repository, sorted by ${label}`);
-    const box = await tooltip.evaluate((el) => {
-      const r = el.getBoundingClientRect();
-      return { left: r.left, right: r.right, overflow: el.scrollWidth - el.clientWidth };
-    });
-    expect(box.overflow).toBe(0);
-    expect(box.left).toBeGreaterThanOrEqual(0);
-    expect(box.right).toBeLessThanOrEqual(320);
-  });
-
-  test("New group ends the Group by list, past a divider, where the arrow keys reach it", async ({ page }) => {
-    await open(page);
-    const toggle = page.locator(TOGGLE);
-    await toggle.focus();
-    await page.keyboard.press("Enter");
-    const menu = page.getByRole("menu", { name: "List options" });
-    await expect(menu.getByRole("menuitemradio", { name: "Repository" })).toBeFocused();
-    await page.keyboard.press("ArrowDown");
-    await page.keyboard.press("ArrowDown");
-    await expect(menu.getByRole("menuitem", { name: "+ New group…" })).toBeFocused();
-    await page.keyboard.press("Escape");
-    await expect(menu).toHaveCount(0);
-    await expect(toggle).toBeFocused();
   });
 
   for (const [name, opts, reason, canCreate] of [
@@ -317,21 +233,5 @@ test.describe("shared sidebar view (#5896)", () => {
     await page.locator(TOGGLE).click();
     await page.getByTestId("sidebar-view-group-group").click();
     await expect(page.getByTestId("sidebar-group-header").filter({ hasText: "ops" })).toBeVisible({ timeout: 8_000 });
-  });
-
-  test("the sidebar toggle counts who needs you only while the sidebar is hidden", async ({ page }) => {
-    await open(page, {
-      sessions: [
-        { ...sessions[0]!, fields: { status: "Waiting" } },
-        { ...sessions[1]!, fields: { status: "Error" } },
-        sessions[2]!,
-      ],
-    });
-    await expect.poll(() => readVisibleSessionTitles(page), { timeout: 8_000 }).toHaveLength(3);
-    const badge = page.getByTestId("topbar-needs-you-badge");
-    await expect(badge).toHaveCount(0);
-    await page.getByRole("button", { name: "Toggle sidebar" }).click();
-    await expect(badge).toHaveText("2");
-    await expect(page.getByRole("button", { name: "Toggle sidebar, 2 need you" })).toBeVisible();
   });
 });

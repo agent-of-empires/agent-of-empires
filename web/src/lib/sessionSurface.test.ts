@@ -5,10 +5,8 @@ import {
   cardSessionIds,
   defaultSurface,
   hasStructuredSurface,
-  preferredSurface,
   resolveSurface,
   selectionRaisesKeyboard,
-  sessionRuntime,
   structuredCandidates,
   unopenedSurface,
 } from "./sessionSurface";
@@ -106,21 +104,6 @@ describe("resolveSurface", () => {
     expect(hasStructuredSurface(worker)).toBe(true);
     expect(hasStructuredSurface(pane("plugin"))).toBe(true);
     expect(hasStructuredSurface(pane("none"))).toBe(false);
-  });
-});
-
-describe("preferredSurface", () => {
-  it("follows the runtime under auto and the preference otherwise", () => {
-    expect(preferredSurface("auto", "terminal")).toBe("terminal");
-    expect(preferredSurface("auto", "structured")).toBe("structured");
-    expect(preferredSurface("structured", "terminal")).toBe("structured");
-    expect(preferredSurface("terminal", "structured")).toBe("terminal");
-  });
-
-  it("reads a Session's runtime as one of the two surfaces", () => {
-    expect(sessionRuntime({ view: "structured" })).toBe("structured");
-    expect(sessionRuntime({ view: "terminal" })).toBe("terminal");
-    expect(sessionRuntime({})).toBe("terminal");
   });
 });
 

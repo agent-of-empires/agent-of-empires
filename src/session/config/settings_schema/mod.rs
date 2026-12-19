@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod layout;
 mod merge;
 mod plugin;
 mod policy;
@@ -11,7 +12,11 @@ mod registry;
 mod resolved;
 mod validate;
 
-pub use merge::{apply_changed_leaves, clear_path, merge_json};
+pub use layout::{
+    page_for_descriptor, resolve_page_id, settings_page, tui_page_for_descriptor, SettingsGroup,
+    SettingsPage, SETTINGS_GROUPS, SLEEP_FIELDS, TRASH_FIELDS,
+};
+pub use merge::{apply_changed_leaves, clear_path, merge_json, resolve_string_sets};
 pub use plugin::{
     plugin_field_descriptors, plugin_section_id, resolve_plugin_setting, rewrite_plugin_sections,
     section_plugin_id, storage_leaf as plugin_storage_leaf, storage_value as plugin_storage_value,
@@ -205,6 +210,8 @@ pub enum ValidationKind {
     /// Any array of strings; type-only check for host-resolved values.
     #[serde(rename = "str_list")]
     StringListValue,
+    /// A list of strings whose order has no meaning: the whole list, or `{add, remove}`.
+    StringSet,
     #[serde(rename = "bool")]
     BoolValue,
     /// Signed inclusive range with optional bounds.
@@ -249,14 +256,14 @@ pub struct FieldDescriptor {
     /// The `[section]` table in `config.toml` and the profile override key.
     pub section: String,
     pub field: String,
-    /// TUI tab.
+    /// Additional grouping text for command-palette search.
     pub category: String,
     pub label: String,
     pub description: String,
     /// One user-facing line for the row; the doc-comment `description` stays for developers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    /// Web dashboard tab id overriding the section's tab; unknown ids fall back to it.
+    /// Shared Settings page id overriding the section's page; unknown ids fall back to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_tab: Option<String>,
     pub widget: WidgetKind,

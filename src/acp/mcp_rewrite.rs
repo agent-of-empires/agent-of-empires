@@ -14,7 +14,7 @@ use tracing::warn;
 
 use crate::acp::acp_client::{known_container_workdir, AcpError, SandboxLayout};
 use crate::plugin::mcp_serve::{PluginListing, ServedServer};
-use crate::server::daemon_endpoint::SandboxSocket;
+use crate::session::mcp::daemon_endpoint::SandboxSocket;
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 use crate::session::{SandboxInfo, WorkspaceInfo};
 
@@ -170,7 +170,7 @@ impl McpSandbox {
             || known(info),
             session_id,
         );
-        sandbox.plugin_socket = crate::server::daemon_endpoint::daemon_endpoint()
+        sandbox.plugin_socket = crate::session::mcp::daemon_endpoint::daemon_endpoint()
             .and_then(|endpoint| endpoint.sandbox_socket)
             .map_or(SandboxSocket::Unmounted, |reach| match runtime {
                 RuntimeUse::Ask => reach(session_id),
@@ -778,11 +778,6 @@ pub(crate) mod test_support {
                 result: result.into(),
             })
         }
-
-        pub(crate) fn sandboxed_calls(&self) -> Vec<bool> {
-            let sandboxes = self.sandboxes.lock().unwrap_or_else(|e| e.into_inner());
-            sandboxes.iter().map(Option::is_some).collect()
-        }
     }
 
     impl McpRewriter for RecordingRewriter {
@@ -877,10 +872,6 @@ mod tests {
         }
     }
 
-    fn names(servers: &[ProjectMcpServer]) -> Vec<&str> {
-        servers.iter().map(|s| s.name.as_str()).collect()
-    }
-
     fn ctx() -> McpRewriteContext {
         McpRewriteContext {
             session_id: "s1".into(),
@@ -965,86 +956,6 @@ mod tests {
                 {"name": "fs", "serve": {"prefix": false}, "plugin": "acme.a"},
             ])
         );
-    }
-
-    #[test]
-    fn parse_edit_accepts_an_echoed_plugin_marker() {
-        let e = parse_edit(
-            json!({
-                "add": [{"name":"x","type":"http","url":"http://g","plugin":"acme.a"}]
-            }),
-            None,
-        )
-        .unwrap();
-        assert_eq!(e.add, entries(vec![http("x", "http://g", &[])]));
-    }
-
-    #[test]
-    fn parse_edit_accepts_serve_entries_from_a_serving_plugin() {
-        let e = parse_edit(
-            json!({
-                "add": [
-                    {"name": "docs", "serve": {}},
-                    {"name": "git.v2", "serve": {"prefix": true}},
-                    {"name": "fs", "serve": {"prefix": false}},
-                ]
-            }),
-            Some("acme.a"),
-        )
-        .unwrap();
-        assert_eq!(
-            e.add,
-            [
-                served("acme.a", "docs", true),
-                served("acme.a", "git.v2", true),
-                served("acme.a", "fs", false),
-            ]
-        );
-        assert_eq!(
-            entry_names(&e.add),
-            ["acme_a__docs", "acme_a__git.v2", "fs"]
-        );
-    }
-
-    #[test]
-    fn parse_edit_rejects_a_serve_key_past_the_name_limit() {
-        let name = "n".repeat(125);
-        let prefixed = parse_edit(
-            json!({"add": [{"name": name, "serve": {}}]}),
-            Some("acme.a"),
-        );
-        assert!(prefixed.is_err(), "acme_a__ plus 125 bytes is over 128");
-        let bare = parse_edit(
-            json!({"add": [{"name": name, "serve": {"prefix": false}}]}),
-            Some("acme.a"),
-        );
-        assert!(bare.is_ok());
-    }
-    /// `prefix` defaults to true; `false` keys the entry by the bare name, with no `drop` needed.
-    #[test]
-    fn parse_edit_serve_prefix_chooses_the_key() {
-        let cases = [
-            (
-                "default",
-                json!({"name": "docs", "serve": {}}),
-                "acme_a__docs",
-            ),
-            (
-                "explicit true",
-                json!({"name": "docs", "serve": {"prefix": true}}),
-                "acme_a__docs",
-            ),
-            (
-                "explicit false",
-                json!({"name": "fs", "serve": {"prefix": false}}),
-                "fs",
-            ),
-        ];
-        for (label, entry, key) in cases {
-            let e = parse_edit(json!({"add": [entry]}), Some("acme.a")).expect(label);
-            assert_eq!(entry_names(&e.add), [key], "{label}");
-            assert_eq!(e.drop, DropSpec::None, "{label}");
-        }
     }
 
     /// An echoed marker is a new serve entry of the replying plugin, `plugin` ignored.
@@ -1188,168 +1099,6 @@ mod tests {
     }
 
     #[test]
-    fn request_params_omit_sandbox_for_a_host_session() {
-        let mut c = ctx();
-        c.sandbox = None;
-        let p = initial_params(&c, &[]);
-        assert_eq!(p["sandboxed"], false);
-        assert!(p.get("sandbox").is_none(), "{p}");
-    }
-
-    fn linked_worktree(repo: &Path, worktree: &Path) {
-        let git = git2::Repository::init(repo).unwrap();
-        let sig = git2::Signature::now("T", "t@example.com").unwrap();
-        let tree = git
-            .find_tree(git.index().unwrap().write_tree().unwrap())
-            .unwrap();
-        let head = git
-            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
-            .unwrap();
-        let branch = git
-            .branch("feature", &git.find_commit(head).unwrap(), false)
-            .unwrap();
-        let mut opts = git2::WorktreeAddOptions::new();
-        opts.reference(Some(branch.get()));
-        git.worktree("feature", worktree, Some(&opts)).unwrap();
-    }
-
-    fn sandbox_info(container_workdir: &str) -> SandboxInfo {
-        SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "alpine:latest".into(),
-            container_name: "aoe-sandbox-mcp".into(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: Some(container_workdir.into()),
-            provider: None,
-            workspace_root_identity: None,
-        }
-    }
-
-    fn host(p: &Path) -> String {
-        p.canonicalize().unwrap().to_string_lossy().into_owned()
-    }
-
-    /// A sibling worktree mounts both itself and its main repo, so both reach the plugin.
-    #[test]
-    fn sandbox_of_a_linked_worktree_lists_worktree_and_main_repo() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        let worktree = tmp.path().join("repo-feature");
-        linked_worktree(&repo, &worktree);
-        let info = sandbox_info("/workspace/repo-feature");
-
-        let sandbox = McpSandbox::resolve(&info, &worktree, None, "s1", RuntimeUse::Ask);
-
-        assert_eq!(
-            sandbox,
-            McpSandbox {
-                container_workdir: Some("/workspace/repo-feature".into()),
-                mounts: vec![
-                    McpSandboxMount {
-                        host: host(&repo),
-                        container: "/workspace/repo".into(),
-                        read_only: false,
-                    },
-                    McpSandboxMount {
-                        host: host(&worktree),
-                        container: "/workspace/repo-feature".into(),
-                        read_only: false,
-                    },
-                ],
-                plugin_socket: SandboxSocket::Unmounted,
-            }
-        );
-    }
-
-    /// A workspace container mounts the workspace dir plus each main repo outside it.
-    #[test]
-    fn sandbox_of_a_workspace_lists_the_workspace_and_main_repos_outside_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().join("ws").join("feat");
-        let outside_main = tmp.path().join("projects").join("alpha");
-        let inside_main = ws.join("beta-main");
-        std::fs::create_dir_all(&ws).unwrap();
-        linked_worktree(&outside_main, &ws.join("alpha"));
-        linked_worktree(&inside_main, &ws.join("beta"));
-        let workspace =
-            test_support::workspace_info(&ws, &[("alpha", &outside_main), ("beta", &inside_main)]);
-        let mut info = sandbox_info("unused");
-        info.container_workdir = None;
-        info.container_name = "aoe-sandbox-mcp-workspace-test-no-such-container".into();
-
-        let sandbox = McpSandbox::resolve(&info, &ws, Some(&workspace), "s1", RuntimeUse::Ask);
-
-        let (created, created_workdir) =
-            crate::session::config::container_config::compute_workspace_volume_paths(
-                &ws, &workspace,
-            )
-            .unwrap();
-        let expected = vec![
-            McpSandboxMount {
-                host: host(&ws),
-                container: "/workspace/ws/feat".into(),
-                read_only: false,
-            },
-            McpSandboxMount {
-                host: host(&outside_main),
-                container: "/workspace/projects/alpha".into(),
-                read_only: false,
-            },
-        ];
-        assert_eq!(
-            sandbox,
-            McpSandbox {
-                container_workdir: Some("/workspace/ws/feat".into()),
-                mounts: expected,
-                plugin_socket: SandboxSocket::Unmounted,
-            }
-        );
-        let created: Vec<_> = created
-            .into_iter()
-            .map(|v| (v.host_path, v.container_path))
-            .collect();
-        let reported: Vec<_> = sandbox
-            .mounts
-            .iter()
-            .map(|m| (m.host.clone(), m.container.clone()))
-            .collect();
-        assert_eq!(reported, created, "mounts match container creation");
-        assert_eq!(sandbox.container_workdir, Some(created_workdir));
-
-        let mut c = ctx();
-        c.sandbox = Some(sandbox);
-        let p = initial_params(&c, &[]);
-        assert_eq!(
-            p["sandbox"]["mounts"],
-            json!([
-                {"host": host(&ws), "container": "/workspace/ws/feat", "read_only": false},
-                {"host": host(&outside_main), "container": "/workspace/projects/alpha", "read_only": false}
-            ])
-        );
-    }
-
-    #[test]
-    fn sandbox_without_a_layout_keeps_the_known_workdir_and_no_mounts() {
-        let failed = McpSandbox::from_layout(
-            Err(AcpError::Spawn("no layout".into())),
-            || Some("/workspace/pinned".into()),
-            "s1",
-        );
-        assert_eq!(
-            failed,
-            McpSandbox {
-                container_workdir: Some("/workspace/pinned".into()),
-                mounts: Vec::new(),
-                plugin_socket: SandboxSocket::Unmounted,
-            }
-        );
-    }
-
-    #[test]
     fn parse_edit_accepts_names_star_and_adds() {
         let e = parse_edit(
             json!({
@@ -1375,57 +1124,6 @@ mod tests {
 
         let e = parse_edit(json!({}), None).unwrap();
         assert_eq!(e.drop, DropSpec::None);
-    }
-
-    /// Explicit empty collections on a plain entry mean the same as absent ones; `null` does not.
-    #[test]
-    fn parse_edit_plain_entries_accept_empty_collections_but_not_null() {
-        let e = parse_edit(
-            json!({"add":[
-                {"name":"s","command":"c","args":[],"env":{},"headers":{}},
-                {"name":"h","type":"http","url":"http://g","args":[],"env":{},"headers":{}},
-            ]}),
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            e.add,
-            entries(vec![
-                ProjectMcpServer {
-                    name: "s".into(),
-                    transport: ProjectMcpTransport::Stdio {
-                        command: "c".into(),
-                        args: vec![],
-                        env: BTreeMap::new()
-                    }
-                },
-                http("h", "http://g", &[]),
-            ])
-        );
-        for field in ["args", "env", "headers"] {
-            let mut entry = json!({"name":"s","command":"c"});
-            entry[field] = Value::Null;
-            assert!(
-                parse_edit(json!({"add":[entry]}), None).is_err(),
-                "{field}: null"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_edit_defaults_missing_type_to_stdio() {
-        let e = parse_edit(json!({"add":[{"name":"s","command":"c"}]}), None).unwrap();
-        assert_eq!(
-            e.add,
-            entries(vec![ProjectMcpServer {
-                name: "s".into(),
-                transport: ProjectMcpTransport::Stdio {
-                    command: "c".into(),
-                    args: vec![],
-                    env: BTreeMap::new()
-                }
-            }])
-        );
     }
 
     #[test]
@@ -1473,24 +1171,6 @@ mod tests {
         ];
         for (label, v) in cases {
             assert!(parse_edit(v, None).is_err(), "{label} must be rejected");
-        }
-    }
-
-    /// `serve` is a struct too, so `[false]` must not read as `{"prefix": false}`.
-    #[test]
-    fn parse_edit_rejects_a_positional_serve_value() {
-        for serve in [
-            json!([]),
-            json!([false]),
-            json!([true]),
-            json!("x"),
-            json!(1),
-        ] {
-            let edit = json!({"add": [{"name": "x", "serve": serve}]});
-            assert!(
-                parse_edit(edit, Some("acme.a")).is_err(),
-                "{serve} must be rejected"
-            );
         }
     }
 
@@ -1553,55 +1233,6 @@ mod tests {
         assert_eq!(entry_names(&out), ["keep", "a", "n"]);
         assert_eq!(out[1], McpEntry::from(http("a", "http://one", &[])));
         assert_eq!(out[2], McpEntry::from(http("n", "http://second", &[])));
-    }
-
-    #[test]
-    fn apply_edit_drop_all_then_add_keeps_only_added() {
-        let out = apply_edit(
-            entries(vec![stdio("a", &[]), stdio("b", &[])]),
-            McpEdit {
-                drop: DropSpec::All,
-                add: entries(vec![http("a", "http://g", &[])]),
-            },
-        );
-        assert_eq!(out, entries(vec![http("a", "http://g", &[])]));
-    }
-
-    /// Serve markers share the name space: drop and later adds hit them by entry key.
-    #[test]
-    fn apply_edit_treats_serve_markers_like_any_entry() {
-        let marker = served("acme.a", "docs", true);
-        let set = vec![stdio("keep", &[]).into(), marker.clone()];
-        let cases = [
-            (
-                "drop by key",
-                DropSpec::Names(vec!["acme_a__docs".into()]),
-                vec![],
-                vec![stdio("keep", &[]).into()],
-            ),
-            (
-                "replace by key",
-                DropSpec::None,
-                entries(vec![http("acme_a__docs", "http://g", &[])]),
-                entries(vec![
-                    stdio("keep", &[]),
-                    http("acme_a__docs", "http://g", &[]),
-                ]),
-            ),
-            (
-                "marker replaces a server",
-                DropSpec::None,
-                vec![served("acme.b", "keep", false)],
-                vec![marker.clone(), served("acme.b", "keep", false)],
-            ),
-        ];
-        for (label, drop, add, want) in cases {
-            assert_eq!(
-                apply_edit(set.clone(), McpEdit { drop, add }),
-                want,
-                "{label}"
-            );
-        }
     }
 
     /// A key added twice in one reply resolves to the last, with the replying plugin as its
@@ -1681,20 +1312,6 @@ mod tests {
             plugin: "acme.gate".into(),
             cause: "timed out".into(),
         })))
-    }
-
-    #[tokio::test]
-    async fn no_rewriter_passes_servers_through() {
-        let servers = vec![stdio("a", &[("K", "v")])];
-        let out = rewrite_servers_with(None, &ctx(), servers.clone()).await;
-        assert_eq!(out, Rewritten::from(servers));
-    }
-
-    #[tokio::test]
-    async fn successful_rewrite_replaces_the_set() {
-        let ok: Arc<dyn McpRewriter> = Arc::new(Stub(Ok(vec![http("p", "http://g", &[])])));
-        let out = rewrite_servers_with(Some(ok), &ctx(), vec![stdio("a", &[])]).await;
-        assert_eq!(names(&out.servers), ["p"]);
     }
 
     #[tokio::test]

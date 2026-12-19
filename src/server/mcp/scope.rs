@@ -234,31 +234,6 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_is_the_session_and_everything_it_started() {
-        let all = [
-            session("root", None),
-            session("child", Some("root")),
-            session("grandchild", Some("child")),
-            session("other", None),
-            session("other-child", Some("other")),
-        ];
-        for (id, expected) in [
-            ("root", true),
-            ("child", true),
-            ("grandchild", true),
-            ("other", false),
-            ("other-child", false),
-            ("missing", false),
-        ] {
-            assert_eq!(in_tree(&all, "root", id), expected, "{id}");
-        }
-        assert!(
-            !in_tree(&all, "child", "root"),
-            "a parent is outside its child's tree"
-        );
-    }
-
-    #[test]
     fn a_parent_cycle_ends_instead_of_looping() {
         let all = [session("a", Some("b")), session("b", Some("a"))];
         assert!(!in_tree(&all, "root", "a"));

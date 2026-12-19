@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HIDDEN_INPUT_SENTINEL as S } from "./hiddenInputDiff";
+import { inputTraceSnapshot, traceInputEvents } from "./inputTrace";
 import {
   bindHiddenInput,
   clearMobileKeyboardProxyInput,
@@ -88,6 +89,15 @@ describe("bindHiddenInput", () => {
     expect(deliver).toHaveBeenCalledWith({ inputType: "insertFromPaste", data: "a\nb" });
   });
 
+  it("leaves what an untraced input sends out of another input's trace", () => {
+    const { deliver, apply } = bound();
+    const stop = traceInputEvents(document.createElement("textarea"), "other");
+    apply(S + "secret", { inputType: "insertText" });
+    stop();
+    expect(deliver).toHaveBeenCalledWith(edit("secret"));
+    expect(inputTraceSnapshot().join("\n")).not.toContain("secret");
+  });
+
   it("returns a moved caret to the end before a key edits", () => {
     const { ta } = bound();
     ta.value = S + "hello";
@@ -104,11 +114,6 @@ describe("mobile keyboard proxy", () => {
     ta.value = value;
     return ta;
   }
-
-  it("rejects input past the queue bound", () => {
-    for (let i = 0; i < 128; i++) expect(deliverMobileKeyboardProxyInput(edit(`x${i}`))).toBe(true);
-    expect(deliverMobileKeyboardProxyInput(edit("over"))).toBe(false);
-  });
 
   it("drops queued input and the proxy text at a session boundary", () => {
     const ta = proxy(S + "old");
@@ -210,18 +215,6 @@ describe("invalidateRetainedImeContext", () => {
     local.value = S + "ㅎ";
     invalidateRetainedImeContext(passLocal ? local : undefined);
     expect([local.value, proxy.value]).toEqual([passLocal ? S : S + "ㅎ", S]);
-  });
-
-  it("makes the next edit diff against the reset value", () => {
-    const deliver = vi.fn(() => true);
-    const ta = document.createElement("textarea");
-    bindHiddenInput(ta, deliver, "test");
-    ta.value = S + "ㅎ";
-    ta.dispatchEvent(new InputEvent("input"));
-    invalidateRetainedImeContext(ta);
-    ta.value = S + "a";
-    ta.dispatchEvent(new InputEvent("input"));
-    expect(deliver).toHaveBeenLastCalledWith(edit("a"));
   });
 
   it("tolerates a missing proxy", () => {

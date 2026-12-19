@@ -35,7 +35,7 @@ Terminal links render as `a[href]` rows in the live terminal, so `page.locator('
 
 ## Native `<select>`
 
-Headless Chromium draws no popup for a native select. Expand it in place so its real options and optgroups render, click the real option, then collapse it, and mention this in the PR comment:
+Headless Chromium draws no popup for a native select. Expand it in place so its real options and optgroups render, click the real option, then collapse it, and mention this in the PR description:
 
 ```js
 await page.evaluate((id) => { const s = document.getElementById(id); s.size = s.querySelectorAll("option,optgroup").length; }, "terminal-font-family");
@@ -57,7 +57,7 @@ await touch("touchEnd", []);
 
 ## Simulate a lost event
 
-Chromium cannot drop a real event the way iOS sometimes drops a touch end. Swallow it in the capture phase before the page sees it, toggle the flag around the one gesture, and say in the PR comment that this input is simulated:
+Chromium cannot drop a real event the way iOS sometimes drops a touch end. Swallow it in the capture phase before the page sees it, toggle the flag around the one gesture, and say in the PR description that this input is simulated:
 
 ```js
 await context.addInitScript(() => {

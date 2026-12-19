@@ -3,6 +3,12 @@
 //! Profile configs allow per-profile overrides of global settings.
 //! Fields set to None inherit from the global config.
 
+use super::stamp::StampMemo;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +65,8 @@ pub fn load_profile_config(profile: &str) -> Result<ProfileConfig> {
 }
 
 fn load_profile_config_via(profile: &str, read: super::ReadFile) -> Result<ProfileConfig> {
+    #[cfg(test)]
+    PROFILE_PARSES.with(|n| n.set(n.get() + 1));
     let path = crate::session::get_profile_dir_path(profile)?.join("config.toml");
     let result = (|| {
         let Some(content) = super::read_optional_config(&path, read)? else {
@@ -216,25 +224,76 @@ pub fn apply_cityhall_overrides(config: &mut Config) {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static PROFILE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     pub(crate) static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+static CALLS: AtomicU64 = AtomicU64::new(0);
+static PARSES: AtomicU64 = AtomicU64::new(0);
+const LOG_INTERVAL_MS: u64 = 10_000;
+
+fn count_call() {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static NEXT_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    #[cfg(test)]
+    RESOLVES.with(|n| n.set(n.get() + 1));
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let next = NEXT_LOG_MS.load(Ordering::Relaxed);
+    if now >= next
+        && NEXT_LOG_MS
+            .compare_exchange(
+                next,
+                now.saturating_add(LOG_INTERVAL_MS),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        tracing::debug!(
+            target: "session.config",
+            calls,
+            parses = PARSES.load(Ordering::Relaxed),
+            "config resolves"
+        );
+    }
+}
+
+/// Global, state and profile config merged, parsed again only when one of the files changes.
+pub(crate) fn resolved_config(profile: &str) -> Result<Arc<Config>> {
+    static MEMO: StampMemo<(PathBuf, String), Config, 3> = StampMemo::new();
+    let path = super::config_path()?;
+    let state = super::state_path()?;
+    let profile_path = crate::session::get_profile_dir_path(profile)?.join("config.toml");
+    let key = (path.clone(), profile.to_string());
+    MEMO.get_or_load(key, [&path, &state, &profile_path], || {
+        PARSES.fetch_add(1, Ordering::Relaxed);
+        let mut config = merge_configs(Config::load()?, &load_profile_config(profile)?);
+        apply_cityhall_overrides(&mut config);
+        Ok(config)
+    })
 }
 
 /// Load effective config for a profile (global + profile overrides merged)
 pub fn resolve_config(profile: &str) -> Result<Config> {
-    resolve_config_via(profile, &super::read_file)
+    count_call();
+    let config = resolved_config(profile)?;
+    // Status polls never load config, so a resolve is where `status_rules` edits take effect.
+    crate::tmux::status_rules::install_from_config(profile, &config);
+    Ok(Config::clone(&config))
 }
 
 fn resolve_config_via(profile: &str, read: super::ReadFile) -> Result<Config> {
-    #[cfg(test)]
-    RESOLVES.with(|n| n.set(n.get() + 1));
+    count_call();
+    PARSES.fetch_add(1, Ordering::Relaxed);
     let global = Config::load_via(read)?;
     let profile_config = load_profile_config_via(profile, read)?;
     let mut config = merge_configs(global, &profile_config);
     apply_cityhall_overrides(&mut config);
-    // (Re)install the declarative status-rule registry from the effective
-    // config. The status poll hot path never loads config, so this resolve,
-    // which every polling surface passes through at startup, is where
-    // `[[agents.<name>.status_rules]]` edits become visible.
     crate::tmux::status_rules::install_from_config(profile, &config);
     Ok(config)
 }
@@ -256,31 +315,27 @@ pub fn mcp_access_for(profile: &str) -> Option<super::McpAccess> {
 /// propagating the error. A broken profile file falls back to the global
 /// config; only a broken global config falls back to defaults.
 pub fn resolve_config_or_warn(profile: &str) -> Config {
-    resolve_config_or_warn_via(profile, &super::read_file)
+    resolve_config(profile)
+        .unwrap_or_else(|error| fallback_config(profile, &error, &super::read_file))
 }
 
 pub(crate) fn resolve_config_or_warn_via(profile: &str, read: super::ReadFile) -> Config {
-    match resolve_config_via(profile, read) {
-        Ok(config) => config,
-        Err(e) => {
-            tracing::warn!(target: "session.profile",
-                "Failed to load config for profile '{}', using defaults: {e}",
-                profile
-            );
-            let mut fallback = match Config::load_via(read) {
-                Ok(global) => merge_configs(global, &ProfileConfig::default()),
-                Err(_) => Config::default(),
-            };
-            apply_cityhall_overrides(&mut fallback);
-            // Keep the status-rule registry consistent with the config the
-            // caller proceeds with: a failed resolve must not leave this
-            // profile's rules from an earlier successful resolve installed.
-            // Only this profile's entries are cleared; other profiles' rules
-            // are untouched.
-            crate::tmux::status_rules::install_from_config(profile, &fallback);
-            fallback
-        }
-    }
+    resolve_config_via(profile, read).unwrap_or_else(|error| fallback_config(profile, &error, read))
+}
+
+fn fallback_config(profile: &str, error: &anyhow::Error, read: super::ReadFile) -> Config {
+    tracing::warn!(target: "session.profile",
+        "Failed to load config for profile '{}', using defaults: {error}",
+        profile
+    );
+    let mut fallback = match Config::load_via(read) {
+        Ok(global) => merge_configs(global, &ProfileConfig::default()),
+        Err(_) => Config::default(),
+    };
+    apply_cityhall_overrides(&mut fallback);
+    // A failed resolve must not leave this profile's earlier rules installed.
+    crate::tmux::status_rules::install_from_config(profile, &fallback);
+    fallback
 }
 
 /// Merge profile overrides, keeping schema-declared global-only fields, and the
@@ -466,87 +521,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_network_accepts_empty_none_bridge_and_named() {
-        assert!(validate_network_format("").is_ok());
-        assert!(validate_network_format("none").is_ok());
-        assert!(validate_network_format("bridge").is_ok());
-        assert!(validate_network_format("egress-proxy").is_ok());
-        assert!(validate_network_format("my_net.1").is_ok());
-    }
-
-    #[test]
-    fn validate_network_rejects_host_and_namespace_forms() {
-        assert!(validate_network_format("host").is_err());
-        assert!(validate_network_format("HOST").is_err());
-        assert!(validate_network_format("container:abc").is_err());
-        assert!(validate_network_format("ns:/var/run/netns/x").is_err());
-        assert!(validate_network_format("has space").is_err());
-    }
-
-    #[test]
-    fn test_profile_config_serialization_empty() {
-        let config = ProfileConfig::default();
-        let serialized = toml::to_string(&config).unwrap();
-        // Empty config should serialize to empty (skip_serializing_if + empty map).
-        assert!(serialized.trim().is_empty());
-    }
-
-    #[test]
-    fn test_profile_config_serialization_partial() {
-        let config = profile_from(json!({"updates": {"update_check_mode": "off"}}));
-        let serialized = toml::to_string_pretty(&config).unwrap();
-        assert!(serialized.contains("[updates]"));
-        assert!(serialized.contains("update_check_mode = \"off\""));
-    }
-
-    #[test]
-    fn test_profile_config_deserialization() {
-        let toml = r#"
-            [updates]
-            update_check_mode = "off"
-
-            [sandbox]
-            enabled_by_default = true
-        "#;
-
-        let config: ProfileConfig = toml::from_str(toml).unwrap();
-        let ov = serde_json::to_value(&config).unwrap();
-        assert_eq!(ov["updates"]["update_check_mode"], json!("off"));
-        assert_eq!(ov["sandbox"]["enabled_by_default"], json!(true));
-    }
-
-    #[test]
-    fn test_merge_configs_no_overrides() {
-        let global = Config::default();
-        let profile = ProfileConfig::default();
-        let merged = merge_configs(global.clone(), &profile);
-
-        assert_eq!(
-            merged.updates.update_check_mode,
-            global.updates.update_check_mode
-        );
-        assert_eq!(merged.worktree.enabled, global.worktree.enabled);
-    }
-
-    #[test]
-    fn test_merge_configs_with_overrides() {
-        use crate::session::config::UpdateCheckMode;
-        let global = Config::default();
-        let profile = profile_from(json!({
-            "updates": {"update_check_mode": "off"},
-            "worktree": {"enabled": true},
-        }));
-
-        let merged = merge_configs(global, &profile);
-
-        assert_eq!(merged.updates.update_check_mode, UpdateCheckMode::Off);
-        // auto_update_plugins should retain the global default since it is
-        // not overridden.
-        assert!(!merged.updates.auto_update_plugins);
-        assert!(merged.worktree.enabled);
-    }
-
-    #[test]
     fn test_merge_configs_with_status_hook_overrides() {
         let mut global = Config::default();
         global.status_hooks.enabled = false;
@@ -564,256 +538,6 @@ mod tests {
             Some("profile-waiting")
         );
         assert_eq!(merged.status_hooks.on_idle.as_deref(), Some("global-idle"));
-    }
-
-    #[test]
-    fn test_merge_configs_with_agent_status_map_overrides() {
-        let mut global = Config::default();
-        global
-            .agents
-            .entry("claude".to_string())
-            .or_default()
-            .status_map
-            .insert("Stop".to_string(), crate::agents::HookStatus::Idle);
-        global
-            .agents
-            .entry("claude".to_string())
-            .or_default()
-            .status_map
-            .insert("PreToolUse".to_string(), crate::agents::HookStatus::Running);
-
-        let profile = profile_from(json!({
-            "agents": {"claude": {"status_map": {"Stop": "error"}}}
-        }));
-
-        let merged = merge_configs(global, &profile);
-        let status_map = &merged.agents["claude"].status_map;
-        assert_eq!(
-            status_map.get("PreToolUse"),
-            Some(&crate::agents::HookStatus::Running)
-        );
-        assert_eq!(
-            status_map.get("Stop"),
-            Some(&crate::agents::HookStatus::Error)
-        );
-    }
-
-    #[test]
-    fn default_tool_is_only_the_profiles_own() {
-        let cases = [
-            (json!({}), None),
-            (json!({"session": {"yolo_mode_default": true}}), None),
-            (json!({"session": {"default_tool": ""}}), None),
-            (json!({"session": {"default_tool": "codex"}}), Some("codex")),
-        ];
-        for (overrides, want) in cases {
-            assert_eq!(
-                profile_from(overrides.clone()).default_tool(),
-                want,
-                "{overrides}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_profile_has_overrides() {
-        let empty = ProfileConfig::default();
-        assert!(!profile_has_overrides(&empty));
-
-        let with_override = profile_from(json!({"theme": {"name": "dark"}}));
-        assert!(profile_has_overrides(&with_override));
-    }
-
-    #[test]
-    fn test_validate_volume_format() {
-        assert!(validate_volume_format("/host:/container").is_ok());
-        assert!(validate_volume_format("/host:/container:ro").is_ok());
-        assert!(validate_volume_format("").is_err());
-        assert!(validate_volume_format("/only-one").is_err());
-        assert!(validate_volume_format(":/container").is_err());
-        assert!(validate_volume_format("/host:").is_err());
-    }
-
-    #[test]
-    fn test_validate_memory_limit() {
-        assert!(validate_memory_limit("").is_ok()); // empty == no limit
-        assert!(validate_memory_limit("512m").is_ok());
-        assert!(validate_memory_limit("2g").is_ok());
-        assert!(validate_memory_limit("8G").is_ok());
-        // A unit suffix is required: a bare number (bytes to Docker) is rejected.
-        assert!(validate_memory_limit("1024").is_err());
-        assert!(validate_memory_limit("12").is_err());
-        assert!(validate_memory_limit("invalid").is_err());
-        assert!(validate_memory_limit("512mb").is_err());
-    }
-
-    #[test]
-    fn test_validate_check_interval() {
-        assert!(validate_check_interval(1).is_ok());
-        assert!(validate_check_interval(24).is_ok());
-        assert!(validate_check_interval(0).is_err());
-    }
-
-    /// A profile's `[tmux]` block overrides per field and inherits the rest.
-    /// One table rather than a test per field: the merge is generic over the
-    /// sparse JSON, so the interesting axis is which keys the profile carries.
-    #[test]
-    fn test_merge_configs_tmux_setting_overrides() {
-        use crate::session::config::TmuxSettingMode::{Auto, Disabled, Enabled};
-        let default = Config::default();
-        assert_eq!(
-            (
-                default.tmux.status_bar,
-                default.tmux.mouse,
-                default.tmux.clipboard
-            ),
-            (Auto, Auto, Auto)
-        );
-
-        // (global status_bar/mouse/clipboard, profile block, expected merged)
-        let cases = [
-            (
-                (Auto, Auto, Auto),
-                json!({"tmux": {"mouse": "enabled"}}),
-                (Auto, Enabled, Auto),
-            ),
-            (
-                (Auto, Enabled, Auto),
-                json!({"tmux": {"mouse": "disabled"}}),
-                (Auto, Disabled, Auto),
-            ),
-            // Keys the profile omits inherit the global value rather than
-            // reverting to the field default.
-            (
-                (Auto, Enabled, Enabled),
-                json!({"tmux": {"status_bar": "enabled"}}),
-                (Enabled, Enabled, Enabled),
-            ),
-            (
-                (Auto, Auto, Enabled),
-                json!({"tmux": {"clipboard": "disabled"}}),
-                (Auto, Auto, Disabled),
-            ),
-            // An unrelated section in the profile leaves `[tmux]` alone.
-            (
-                (Enabled, Enabled, Enabled),
-                json!({"session": {"auto_yes": true}}),
-                (Enabled, Enabled, Enabled),
-            ),
-        ];
-        for ((status_bar, mouse, clipboard), block, expected) in cases {
-            let mut global = Config::default();
-            global.tmux.status_bar = status_bar;
-            global.tmux.mouse = mouse;
-            global.tmux.clipboard = clipboard;
-            let merged = merge_configs(global, &profile_from(block.clone()));
-            assert_eq!(
-                (
-                    merged.tmux.status_bar,
-                    merged.tmux.mouse,
-                    merged.tmux.clipboard
-                ),
-                expected,
-                "{block}"
-            );
-        }
-    }
-
-    /// #3207: [`resolve_tmux_setting`] must read the config it is handed, so a
-    /// call site passing the profile-merged config gets the profile's answer.
-    /// The resolvers used to call `Config::load_or_warn()` internally, which
-    /// made a profile `[tmux]` block inert no matter what a caller resolved.
-    /// `Enabled` / `Disabled` are used rather than `Auto` so the assertions do
-    /// not depend on whether the host has a `~/.tmux.conf`.
-    ///
-    /// Iterates [`TmuxSetting::ALL`], so a new managed option is covered by
-    /// this invariant without editing the loop. The setup above stays manual
-    /// per field: it has to name the `[tmux]` keys it flips. Without it a new
-    /// row would resolve as `Auto`, the profile assertion (== `ForceOff`)
-    /// would fail deterministically (Auto is never ForceOff), and the global
-    /// one (== `Apply`) would additionally depend on the host's tmux config.
-    #[test]
-    #[serial_test::serial]
-    fn test_tmux_decisions_follow_the_config_they_are_given() {
-        use crate::session::config::{
-            resolve_tmux_setting, TmuxSetting, TmuxSettingAction, TmuxSettingMode,
-        };
-        // The resolver probes the user's tmux config on every call, even for
-        // explicit modes; isolate HOME so the probe stays off the real files.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _home = crate::session::test_support::isolate_home(tmp.path());
-        let mut global = Config::default();
-        global.tmux.mouse = TmuxSettingMode::Enabled;
-        global.tmux.status_bar = TmuxSettingMode::Enabled;
-        global.tmux.clipboard = TmuxSettingMode::Enabled;
-
-        let profile = profile_from(json!({
-            "tmux": {"mouse": "disabled", "status_bar": "disabled", "clipboard": "disabled"}
-        }));
-        let merged = merge_configs(global.clone(), &profile);
-
-        for setting in TmuxSetting::ALL {
-            assert_eq!(
-                resolve_tmux_setting(setting, &global),
-                TmuxSettingAction::Apply,
-                "{setting:?} global"
-            );
-            assert_eq!(
-                resolve_tmux_setting(setting, &merged),
-                TmuxSettingAction::ForceOff,
-                "{setting:?} profile"
-            );
-        }
-    }
-
-    #[test]
-    fn test_merge_configs_with_volume_ignores_override() {
-        let global = Config::default();
-        assert!(global.sandbox.volume_ignores.is_empty());
-
-        let profile =
-            profile_from(json!({"sandbox": {"volume_ignores": ["target", "node_modules"]}}));
-        let merged = merge_configs(global, &profile);
-        assert_eq!(
-            merged.sandbox.volume_ignores,
-            vec!["target", "node_modules"]
-        );
-    }
-
-    #[test]
-    fn test_merge_configs_volume_ignores_inherits_when_not_overridden() {
-        let mut global = Config::default();
-        global.sandbox.volume_ignores = vec!["target".to_string()];
-
-        let profile = profile_from(json!({"sandbox": {"enabled_by_default": true}}));
-        let merged = merge_configs(global, &profile);
-        assert_eq!(merged.sandbox.volume_ignores, vec!["target"]);
-        assert!(merged.sandbox.enabled_by_default);
-    }
-
-    #[test]
-    fn test_volume_ignores_override_serialization() {
-        let config = profile_from(json!({"sandbox": {"volume_ignores": ["target", ".venv"]}}));
-        let serialized = toml::to_string_pretty(&config).unwrap();
-        assert!(serialized.contains("volume_ignores"));
-
-        let deserialized: ProfileConfig = toml::from_str(&serialized).unwrap();
-        let ov = serde_json::to_value(&deserialized).unwrap();
-        assert_eq!(ov["sandbox"]["volume_ignores"], json!(["target", ".venv"]));
-    }
-
-    #[test]
-    fn test_tmux_config_override_serialization() {
-        let config = profile_from(json!({
-            "tmux": {"status_bar": "enabled", "mouse": "enabled", "clipboard": "enabled"}
-        }));
-        let serialized = toml::to_string_pretty(&config).unwrap();
-        assert!(serialized.contains("[tmux]"));
-        assert!(serialized.contains(r#"mouse = "enabled""#));
-
-        let deserialized: ProfileConfig = toml::from_str(&serialized).unwrap();
-        let ov = serde_json::to_value(&deserialized).unwrap();
-        assert_eq!(ov["tmux"]["mouse"], json!("enabled"));
     }
 
     #[test]
@@ -862,57 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn test_hooks_override_string_shorthand() {
-        // Regression: HooksConfig accepts a plain string, coerced on merge.
-        let toml = r#"
-            [hooks]
-            on_create = "npm install"
-            on_launch = "npm start"
-        "#;
-        let config: ProfileConfig = toml::from_str(toml).unwrap();
-        let merged = merge_configs(Config::default(), &config);
-        assert_eq!(merged.hooks.on_create, vec!["npm install"]);
-        assert_eq!(merged.hooks.on_launch, vec!["npm start"]);
-    }
-
-    #[test]
-    fn test_environment_override_round_trips() {
-        let toml_in = r#"
-            environment = ["CLAUDE_CONFIG_DIR=/home/me/.claude-accounts/work", "GH_TOKEN"]
-        "#;
-        let config: ProfileConfig = toml::from_str(toml_in).unwrap();
-        let merged = merge_configs(Config::default(), &config);
-        assert_eq!(
-            merged.environment,
-            vec![
-                "CLAUDE_CONFIG_DIR=/home/me/.claude-accounts/work".to_string(),
-                "GH_TOKEN".to_string(),
-            ]
-        );
-
-        let out = toml::to_string_pretty(&config).unwrap();
-        assert!(out.contains("CLAUDE_CONFIG_DIR=/home/me/.claude-accounts/work"));
-        assert!(out.contains("GH_TOKEN"));
-    }
-
-    #[test]
-    fn test_environment_string_shorthand_deserializes() {
-        // A single string stands in for a one-element list, coerced on merge.
-        let toml_in = r#"environment = "FOO=bar""#;
-        let config: ProfileConfig = toml::from_str(toml_in).unwrap();
-        let merged = merge_configs(Config::default(), &config);
-        assert_eq!(merged.environment, vec!["FOO=bar".to_string()]);
-    }
-
-    #[test]
-    fn test_environment_override_promotes_profile_has_overrides() {
-        let profile = ProfileConfig::default();
-        assert!(!profile_has_overrides(&profile));
-        let profile = profile_from(json!({"environment": ["FOO=bar"]}));
-        assert!(profile_has_overrides(&profile));
-    }
-
-    #[test]
     fn test_merge_configs_replaces_global_environment() {
         let global = Config {
             environment: vec!["FROM_GLOBAL=1".to_string()],
@@ -922,117 +595,6 @@ mod tests {
         let merged = merge_configs(global, &profile);
         // Profile env replaces (matches sandbox.environment semantics).
         assert_eq!(merged.environment, vec!["FROM_PROFILE=2".to_string()]);
-    }
-
-    #[test]
-    fn profile_keybinds_never_replace_the_global_table() {
-        let global = Config {
-            keybinds: [("delete".to_string(), vec!["F2".to_string()])].into(),
-            ..Default::default()
-        };
-        let profile: ProfileConfig = toml::from_str("[keybinds]\ndelete = []\n").unwrap();
-        let merged = merge_configs(global, &profile);
-        assert_eq!(merged.keybinds["delete"], vec!["F2".to_string()]);
-    }
-
-    #[test]
-    fn test_description_round_trips() {
-        let toml_in = r#"description = "Read-only review profile""#;
-        let config: ProfileConfig = toml::from_str(toml_in).unwrap();
-        assert_eq!(
-            config.description.as_deref(),
-            Some("Read-only review profile"),
-        );
-
-        let serialized = toml::to_string_pretty(&config).unwrap();
-        assert!(serialized.contains("Read-only review profile"));
-    }
-
-    #[test]
-    fn test_description_default_is_none() {
-        let config = ProfileConfig::default();
-        assert!(config.description.is_none());
-        let serialized = toml::to_string(&config).unwrap();
-        assert!(serialized.trim().is_empty());
-    }
-
-    #[test]
-    fn test_description_promotes_profile_has_overrides() {
-        let mut profile = ProfileConfig::default();
-        assert!(!profile_has_overrides(&profile));
-        profile.description = Some("My profile".to_string());
-        assert!(profile_has_overrides(&profile));
-    }
-
-    #[test]
-    fn test_merge_configs_inherits_global_environment_when_profile_none() {
-        let global = Config {
-            environment: vec!["FROM_GLOBAL=1".to_string()],
-            ..Default::default()
-        };
-        let profile = ProfileConfig::default();
-        let merged = merge_configs(global, &profile);
-        assert_eq!(merged.environment, vec!["FROM_GLOBAL=1".to_string()]);
-    }
-
-    // Replace (not extend) semantics for the Vec sandbox overrides.
-    #[test]
-    fn test_merge_configs_replaces_extra_volumes() {
-        let mut global = Config::default();
-        global.sandbox.extra_volumes = vec!["/from-global:/g".to_string()];
-
-        let profile = profile_from(json!({"sandbox": {"extra_volumes": ["/from-profile:/p"]}}));
-        let merged = merge_configs(global, &profile);
-        assert_eq!(merged.sandbox.extra_volumes, vec!["/from-profile:/p"]);
-    }
-
-    #[test]
-    fn test_merge_configs_extra_volumes_inherits_when_none() {
-        let mut global = Config::default();
-        global.sandbox.extra_volumes = vec!["/from-global:/g".to_string()];
-
-        let profile = profile_from(json!({"sandbox": {"enabled_by_default": true}}));
-        let merged = merge_configs(global, &profile);
-        assert_eq!(merged.sandbox.extra_volumes, vec!["/from-global:/g"]);
-    }
-
-    #[test]
-    fn test_merge_configs_replaces_port_mappings() {
-        let mut global = Config::default();
-        global.sandbox.port_mappings = vec!["3000:3000".to_string()];
-
-        let profile =
-            profile_from(json!({"sandbox": {"port_mappings": ["8080:8080", "9090:9090"]}}));
-        let merged = merge_configs(global, &profile);
-        assert_eq!(merged.sandbox.port_mappings, vec!["8080:8080", "9090:9090"]);
-    }
-
-    #[test]
-    fn test_merge_configs_port_mappings_inherits_when_none() {
-        let mut global = Config::default();
-        global.sandbox.port_mappings = vec!["3000:3000".to_string()];
-
-        let profile = profile_from(json!({"sandbox": {"cpu_limit": "2"}}));
-        let merged = merge_configs(global, &profile);
-        assert_eq!(merged.sandbox.port_mappings, vec!["3000:3000"]);
-    }
-
-    #[test]
-    fn test_merge_configs_with_acp_overrides() {
-        let global = Config::default();
-
-        let profile = profile_from(json!({"acp": {
-            "default_agent": "claude-code",
-            "replay_events": 1024,
-            "node_path": "/opt/node",
-        }}));
-
-        let merged = merge_configs(global, &profile);
-        assert_eq!(merged.acp.default_agent.as_deref(), Some("claude-code"));
-        assert_eq!(merged.acp.replay_events, 1024);
-        assert_eq!(merged.acp.node_path, "/opt/node");
-        // Not overridden: inherits global default.
-        assert!(merged.acp.show_tool_durations);
     }
 
     #[test]
@@ -1059,48 +621,6 @@ mod tests {
             None,
             "an unreadable profile resolves to nothing"
         );
-    }
-
-    #[test]
-    fn profile_cannot_override_the_daemon_wide_worker_cap() {
-        let mut global = Config::default();
-        global.acp.max_concurrent_workers = 7;
-
-        let profile = profile_from(json!({"acp": {"max_concurrent_workers": 1}}));
-        let merged = merge_configs(global, &profile);
-        assert_eq!(merged.acp.max_concurrent_workers, 7);
-    }
-
-    #[test]
-    fn test_merge_configs_acp_inherits_when_none() {
-        let mut global = Config::default();
-        global.acp.default_agent = Some("from-global".to_string());
-        global.acp.max_concurrent_workers = 7;
-
-        let profile = profile_from(json!({"acp": {"replay_events": 42}}));
-        let merged = merge_configs(global, &profile);
-        assert_eq!(merged.acp.replay_events, 42);
-        assert_eq!(merged.acp.default_agent.as_deref(), Some("from-global"));
-        assert_eq!(merged.acp.max_concurrent_workers, 7);
-    }
-
-    // #7: CityHall overrides pin the worker ceiling and worktree default, but
-    // only when AOE_CITYHALL_MODE is set. Serial because it toggles a process
-    // env var.
-    #[test]
-    #[serial_test::serial]
-    fn cityhall_overrides_gate_on_the_env_flag() {
-        let guard = crate::session::test_support::EnvGuard::unset(&["AOE_CITYHALL_MODE"]);
-        let mut off = Config::default();
-        off.worktree.enabled = false;
-        apply_cityhall_overrides(&mut off);
-        assert!(!off.worktree.enabled, "no override without the flag");
-
-        let _guard = guard.and_set("AOE_CITYHALL_MODE", "1");
-        let mut on = Config::default();
-        apply_cityhall_overrides(&mut on);
-        assert_eq!(on.acp.max_concurrent_workers, 50);
-        assert!(on.worktree.enabled);
     }
 
     /// A malformed profile file must not discard the valid global config.
@@ -1217,5 +737,110 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_config_memoizes_each_file_and_never_caches_errors() {
+        use crate::session::config::{config_path, read_file, state_path, LOAD_PARSES};
+        use crate::session::test_support::{isolate_app_dir, write_aged};
+        type Read = fn(&Config) -> String;
+        let files: [(&str, [&str; 2], Read); 3] = [
+            ("default_profile = \"{}\"\n", ["one", "two"], |c| {
+                c.default_profile.clone()
+            }),
+            ("last_seen_version = \"{}\"\n", ["one", "two"], |c| {
+                c.app_state.last_seen_version.clone().unwrap_or_default()
+            }),
+            (
+                "[session]\nsnooze_duration_minutes = {}\n",
+                ["7", "8"],
+                |c| c.session.snooze_duration_minutes.to_string(),
+            ),
+        ];
+        let parses = || {
+            [
+                LOAD_PARSES.with(|n| n.get()),
+                PROFILE_PARSES.with(|n| n.get()),
+            ]
+        };
+        let since = |before: [usize; 2]| [parses()[0] - before[0], parses()[1] - before[1]];
+        let json = |config: Config| serde_json::to_value(config).unwrap();
+        for (index, (template, [one, two], read)) in files.into_iter().enumerate() {
+            let _home = isolate_app_dir();
+            let paths =
+                [config_path(), state_path(), get_profile_config_path("p")].map(Result::unwrap);
+            write_aged(&paths[0], "default_profile = \"base\"\n", 60);
+            write_aged(&paths[1], "last_seen_version = \"base\"\n", 60);
+            write_aged(&paths[2], "[session]\nsnooze_duration_minutes = 3\n", 60);
+            let (target, case) = (&paths[index], paths[index].display().to_string());
+            let render = |value: &str| template.replace("{}", value);
+            let resolved = || read(&resolve_config("p").unwrap());
+
+            write_aged(target, &render(one), 61);
+            let before = parses();
+            assert_eq!(
+                [resolved(), read(&resolve_config_or_warn("p"))],
+                [one, one],
+                "{case}"
+            );
+            assert_eq!(since(before), [1, 1], "{case}: each file parses once");
+
+            std::fs::write(target, render(two)).unwrap();
+            let before = parses();
+            assert_eq!(resolved(), two, "{case}: in-place edit right after a read");
+            assert_eq!(
+                since(before)[0],
+                usize::from(index < 2),
+                "{case}: global reparses"
+            );
+
+            write_aged(target, "broken = [\n", 62);
+            assert!(
+                resolve_config("p").is_err() && resolve_config("p").is_err(),
+                "{case}"
+            );
+            let fallback = json(resolve_config_or_warn_via("p", &read_file));
+            assert_eq!(json(resolve_config_or_warn("p")), fallback, "{case}");
+            write_aged(target, &render(one), 63);
+            assert_eq!(resolved(), one, "{case}: fix seen");
+
+            write_aged(target, &render(two), -60);
+            let before = parses();
+            assert_eq!([resolved(), resolved()], [two, two], "{case}");
+            assert_eq!(
+                since(before)[1],
+                2,
+                "{case}: an unsettled file parses every call"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_config_reinstalls_profile_status_rules_on_a_memo_hit() {
+        use crate::session::config::FileRead;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("p");
+        let rules = "[[agents.claude.status_rules]]\nstatus = \"waiting\"\ncontains = \"needle\"\n";
+        let path = get_profile_config_path("p").unwrap();
+        crate::session::test_support::write_aged(&path, rules, 60);
+        let waits = || {
+            crate::tmux::status_rules::detect("p", "claude", "needle")
+                == Some(crate::session::Status::Waiting)
+        };
+        let unreadable = |_: &std::path::Path| FileRead {
+            dir: None,
+            content: Err((std::io::ErrorKind::PermissionDenied, true)),
+        };
+
+        resolve_config("p").unwrap();
+        assert!(waits(), "rules installed");
+        resolve_config_or_warn_via("p", &unreadable);
+        assert!(!waits(), "fallback clears the profile's rules");
+        let parses = PROFILE_PARSES.with(|n| n.get());
+        resolve_config("p").unwrap();
+        assert_eq!(PROFILE_PARSES.with(|n| n.get()), parses, "a memo hit");
+        assert!(waits(), "the hit reinstalls the rules");
     }
 }

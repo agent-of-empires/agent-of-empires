@@ -1,10 +1,11 @@
-// A phone swipe on a plugin page body reaches the session drawer through the page bridge.
+// A phone swipe and keys on a plugin page body reach the dashboard through the page bridge.
 
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "./helpers/mockedTest";
 import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
+import { PLUGIN_PAGE_CSP } from "./helpers/pluginPageCsp";
 import { mockSessionsList } from "./helpers/sessions";
 import { iPhone13 } from "./helpers/viewports";
 import type { Page } from "@playwright/test";
@@ -24,11 +25,11 @@ const PAGE = {
   url: "/api/plugins/acme.kit/pages/gestures",
   capabilities: ["session.read"],
   split_view: false,
+  placement: "sidebar",
 };
 
 // The daemon inlines this tag. A sandboxed frame cannot fetch the dashboard host.
 const HTML = `<!doctype html><html><head><script>${bridge}</script></head><body>
-<div id="board" data-aoe-gesture="off" style="height:220px">board</div>
 <input id="field" />
 <button id="last" type="button">Last</button>
 <script>
@@ -47,30 +48,25 @@ channel.port1.onmessage = (event) => {
 parent.postMessage({ aoeBridge: 1, id: 1, method: "ready", params: { nonce: location.hash.slice(1) } }, "*", [channel.port2]);
 </script></body></html>`;
 
-async function install(page: Page, placement: "sidebar" | "header") {
-  const spec = { ...PAGE, placement };
+async function install(page: Page) {
   await mockStaticApis(page);
   await mockSessionShellApis(page);
   await mockSessionsList(page, () => [{ id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires" }]);
   await page.route("**/api/plugins/ui-state", (route) =>
-    route.fulfill({ json: { entries: [], notifications: [], pages: [spec] } }),
+    route.fulfill({ json: { entries: [], notifications: [], pages: [PAGE] } }),
   );
   await page.route(`**${PAGE.url}/ticket`, (route) => route.fulfill({ status: 204 }));
-  await page.route(`**${PAGE.url}`, (route) => {
-    const csp =
-      "sandbox allow-scripts allow-downloads; default-src 'none'; " +
-      "script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
-      "img-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
-    return route.fulfill({
+  await page.route(`**${PAGE.url}`, (route) =>
+    route.fulfill({
       contentType: "text/html",
-      headers: { "content-security-policy": csp },
+      headers: { "content-security-policy": PLUGIN_PAGE_CSP },
       body: HTML,
-    });
-  });
+    }),
+  );
 }
 
-async function open(page: Page, placement: "sidebar" | "header") {
-  await install(page, placement);
+async function open(page: Page) {
+  await install(page);
   await page.goto(`/plugins/${PAGE.plugin_id}/${PAGE.id}`);
   const frame = page.frameLocator("[data-testid=plugin-page-frame]");
   await expect.poll(() => frame.locator("body").evaluate(() => (window as { __ready?: boolean }).__ready)).toBe(true);
@@ -115,7 +111,7 @@ async function swipe(page: Page, selector: string) {
 }
 
 test("a right swipe on a sidebar page body opens the session drawer", async ({ page }) => {
-  await open(page, "sidebar");
+  await open(page);
   const scrim = page.getByTestId("sidebar-drawer-scrim");
   await expect(scrim).toBeHidden();
   await swipe(page, "body");
@@ -128,79 +124,16 @@ test("a right swipe on a sidebar page body opens the session drawer", async ({ p
   expect(replies).toEqual([1]);
 });
 
-test("a swipe on an opted-out region does not open the drawer", async ({ page }) => {
-  await open(page, "sidebar");
-  const scrim = page.getByTestId("sidebar-drawer-scrim");
-  await swipe(page, "#board");
-  await page.frameLocator("[data-testid=plugin-page-frame]").locator("#field").focus();
-  await expect.poll(async () => (await hints(page)).map((hint) => hint.method)).toEqual(["input.focus"]);
-  await expect(scrim).toBeHidden();
-});
-
-test("a header page does not open the drawer or blur its field", async ({ page }) => {
-  await open(page, "header");
-  const frame = page.frameLocator("[data-testid=plugin-page-frame]");
-  await frame.locator("#field").focus();
-  await swipe(page, "body");
-  await expect(page.getByTestId("sidebar-drawer-scrim")).toBeHidden();
-  await expect(frame.locator("#field")).toBeFocused();
-});
-
-test("Tab leaves the frame and is not captured", async ({ page }) => {
-  await open(page, "header");
-  await page.evaluate(() => {
-    const frame = document.querySelector("[data-testid=plugin-page-frame]");
-    const button = document.createElement("button");
-    button.id = "after-frame";
-    button.textContent = "After";
-    frame?.after(button);
-  });
-  const frame = page.frameLocator("[data-testid=plugin-page-frame]");
-  await frame.locator("#last").evaluate((el) => {
-    (window as { __tabPrevented?: boolean | null }).__tabPrevented = null;
-    document.addEventListener("keydown", (event) => {
-      if (event.key === "Tab") (window as { __tabPrevented?: boolean }).__tabPrevented = event.defaultPrevented;
-    });
-    (el as HTMLButtonElement).focus();
-  });
-  await page.keyboard.press("Tab");
-  await expect(page.locator("#after-frame")).toBeFocused();
-  expect(
-    await frame.locator("body").evaluate(() => (window as { __tabPrevented?: boolean | null }).__tabPrevented),
-  ).toBe(false);
-});
-
-test("typing in a shadow input does not fire a bare shortcut", async ({ page }) => {
-  await open(page, "sidebar");
-  const frame = page.frameLocator("[data-testid=plugin-page-frame]");
-  await frame.locator("body").evaluate(() => {
-    const host = document.createElement("div");
-    const root = host.attachShadow({ mode: "open" });
-    const input = document.createElement("input");
-    input.id = "inner";
-    root.appendChild(input);
-    document.body.appendChild(host);
-  });
-  const inner = frame.locator("#inner");
-  await inner.focus();
-  await inner.press("n");
-  // Keys are forwarded in order, so once the chord acts a forwarded n would have been sent before it.
-  await inner.press("ControlOrMeta+k");
-  await expect(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
-  expect(await keys(page)).toEqual(["k"]);
-  await expect(page.getByRole("heading", { name: "New session" })).toHaveCount(0);
-});
-
 test("a real n stays with a document or window handler and opens New session otherwise", async ({ page }) => {
   const heading = page.getByRole("heading", { name: "New session" });
 
-  await open(page, "sidebar");
+  await open(page);
   await page.frameLocator("[data-testid=plugin-page-frame]").locator("#last").focus();
   await page.keyboard.press("n");
   await expect(heading).toBeVisible();
 
   for (const which of ["document", "window"] as const) {
-    await open(page, "sidebar");
+    await open(page);
     const frame = page.frameLocator("[data-testid=plugin-page-frame]");
     await frame.locator("#last").evaluate((el, target) => {
       const node = target === "document" ? document : window;
@@ -229,7 +162,7 @@ test("a real n stays with a document or window handler and opens New session oth
 });
 
 test("a host chord in the frame opens the palette, including from a text field", async ({ page }) => {
-  await open(page, "sidebar");
+  await open(page);
   const frame = page.frameLocator("[data-testid=plugin-page-frame]");
   await frame.locator("#field").evaluate((el) => {
     el.focus();

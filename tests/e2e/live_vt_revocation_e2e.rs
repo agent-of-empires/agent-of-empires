@@ -1,18 +1,19 @@
-//! A pending preview arm must not restore native input after runtime authority is revoked.
+//! A pending preview arm must not restore native output after runtime authority is revoked.
 
+use std::io::Write;
 use std::time::Duration;
 
 use serial_test::parallel;
 
 use crate::harness::{app_dir_in, require_tmux, wait_until, TuiTestHarness};
 
-fn tmux_supports_pipe_input() -> bool {
+fn tmux_supports_pipe_output() -> bool {
     let output = std::process::Command::new("tmux")
         .arg("-V")
         .output()
         .unwrap();
     output.status.success()
-        && agent_of_empires::tmux::tmux_pipe_input_version_supported(&String::from_utf8_lossy(
+        && agent_of_empires::tmux::tmux_pipe_version_supported(&String::from_utf8_lossy(
             &output.stdout,
         ))
 }
@@ -36,10 +37,67 @@ fn arm_result(gate: &std::path::Path, attempt: u64) -> Result<String, String> {
 
 #[test]
 #[parallel]
+fn fullscreen_preview_arms_vt_after_publishing_a_cached_capture() {
+    require_tmux!();
+    if !tmux_supports_pipe_output() {
+        eprintln!("Skipping test: tmux 3.4+ required for an output-capable pipe");
+        return;
+    }
+
+    let mut h = TuiTestHarness::new_in_tmp("fullscreen_cached_preview");
+    h.stop_daemon_on_drop();
+    h.append_config("[tmux]\nvt_live = false\nclipboard = \"disabled\"");
+    let bin = h.install_path_command("fake-agent");
+    std::fs::write(
+        bin.join("fake-agent"),
+        "#!/bin/sh\nprintf '\\033[?1049hFULLSCREEN_READY\\n'\nIFS= read -r line\nprintf 'CACHE_READY\\n'\nexec cat\n",
+    )
+    .unwrap();
+    let project = h.project_path();
+    let id = h.add_session(&[project.to_str().unwrap(), "-t", "Fullscreen"]);
+    let session = agent_of_empires::tmux::Session::generate_name(&id, "Fullscreen");
+    let target = format!("={session}:^.0");
+    h.run_cli_ok(&["session", "start", &id]);
+    let pane = wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
+        if tmux_field(&h, &target, "#{alternate_on}")? != "1" {
+            return Err("agent has not entered the alternate screen".into());
+        }
+        tmux_field(&h, &target, "#{pane_id}")
+    });
+
+    h.spawn_tui();
+    h.wait_for_runtime_ready();
+    h.wait_for("FULLSCREEN_READY");
+    let sent = h
+        .tmux()
+        .args(["send-keys", "-t", &pane, "Enter"])
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "{:?}", sent.stderr);
+    h.wait_for("CACHE_READY");
+    assert_eq!(tmux_field(&h, &pane, "#{pane_pipe}").unwrap(), "0");
+
+    h.append_config("[tmux]\nvt_live = true");
+    wait_until(Duration::from_secs(12), Duration::from_millis(25), || {
+        if tmux_field(&h, &pane, "#{pane_pipe}")? != "1" {
+            return Err("VT did not arm on the cached fullscreen pane".into());
+        }
+        let owner = tmux_field(&h, &target, "#{@aoe_vt_owner}")?;
+        if owner.is_empty() {
+            return Err("the fullscreen VT pipe has no recorded owner".into());
+        }
+        Ok(())
+    });
+    assert_eq!(tmux_field(&h, &target, "#{pane_id}").unwrap(), pane);
+    assert_eq!(tmux_field(&h, &pane, "#{alternate_on}").unwrap(), "1");
+}
+
+#[test]
+#[parallel]
 fn stale_pending_vt_arm_is_fenced_after_disconnect() {
     require_tmux!();
-    if !tmux_supports_pipe_input() {
-        eprintln!("Skipping test: tmux 3.8+ required for an input-capable pipe");
+    if !tmux_supports_pipe_output() {
+        eprintln!("Skipping test: tmux 3.4+ required for an output-capable pipe");
         return;
     }
 
@@ -124,7 +182,7 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
     });
     assert_eq!(
         first, "none",
-        "revoked pending arm installed an input-capable VT channel"
+        "revoked pending arm installed a VT output channel"
     );
     assert_eq!(tmux_field(&h, &target, "#{pane_pipe}").unwrap(), "0");
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
@@ -145,15 +203,15 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
         arm_result(&gate, 2)
     });
     let owner = second
-        .strip_prefix("input ")
-        .unwrap_or_else(|| panic!("explicit reconnect did not acquire input: {second}"));
+        .strip_prefix("output ")
+        .unwrap_or_else(|| panic!("explicit reconnect did not acquire output: {second}"));
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
         let pipe = tmux_field(&h, &target, "#{pane_pipe}")?;
         let installed_owner = tmux_field(&h, &target, "#{@aoe_vt_pipe_owner}")?;
         let adopted = std::fs::read_to_string(gate.join("adopted-owner")).ok();
         (adopted.as_deref() == Some(owner) && pipe != "0" && installed_owner == owner)
             .then_some(())
-            .ok_or("reconnected VT input pipe is not installed and adopted".into())
+            .ok_or("reconnected VT output pipe is not installed and adopted".into())
     });
     assert_eq!(tmux_field(&h, &target, "#{pane_id}").unwrap(), pane_id);
     assert_ne!(
@@ -163,9 +221,16 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
 
     h.run_cli_ok(&["serve", "--stop"]);
     h.wait_for_timeout("Not responding", Duration::from_secs(10));
+    let tty = tmux_field(&h, &target, "#{pane_tty}").unwrap();
+    let mut output = std::fs::OpenOptions::new().write(true).open(tty).unwrap();
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
-        (tmux_field(&h, &target, "#{pane_pipe}")? == "0")
-            .then_some(())
-            .ok_or("active VT input pipe survived revocation".into())
+        if tmux_field(&h, &target, "#{pane_pipe}")? == "0" {
+            return Ok(());
+        }
+        // Older tmux notices that the output forwarder exited on subsequent pane output.
+        output
+            .write_all(b"VT-TEARDOWN-PROBE\n")
+            .map_err(|error| error.to_string())?;
+        Err("active VT output pipe survived revocation".into())
     });
 }

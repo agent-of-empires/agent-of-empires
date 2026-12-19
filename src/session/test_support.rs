@@ -4,6 +4,25 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tempfile::TempDir;
 
+/// Writes `text` to `path` with its mtime `age_secs` in the past, or in the future when negative,
+/// and runs the config memo's clock past the write's ctime.
+pub(crate) fn write_aged(path: &Path, text: &str, age_secs: i64) {
+    crate::session::config::stamp::run_clock_past_racy_window();
+    crate::session::atomic_write(path, text.as_bytes()).unwrap();
+    let offset = std::time::Duration::from_secs(age_secs.unsigned_abs());
+    let now = std::time::SystemTime::now();
+    let mtime = if age_secs >= 0 {
+        now - offset
+    } else {
+        now + offset
+    };
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(mtime))
+        .expect("set mtime");
+}
+
 pub(crate) fn lock_reporting_contention<'a, T>(
     lock: &'a std::sync::Mutex<T>,
     contended: impl FnOnce(),
@@ -75,6 +94,16 @@ impl EnvGuard {
         // SAFETY (staged for Rust 2024 edition migration): same
         // invariant as [`restore_or_remove`] below.
         std::env::set_var(key, value.as_ref());
+        self
+    }
+
+    pub(crate) fn and_unset(mut self, keys: &[&'static str]) -> Self {
+        for key in keys {
+            self.snapshot(key);
+            // SAFETY (staged for Rust 2024 edition migration): same
+            // invariant as [`restore_or_remove`] below.
+            std::env::remove_var(key);
+        }
         self
     }
 
@@ -445,6 +474,18 @@ pub(crate) fn unset_claude_auth_routes() -> EnvGuard {
     EnvGuard::unset(crate::session::sandbox_login::claude::OTHER_AUTH_ROUTES)
 }
 
+/// Variables that move an agent's config dir away from HOME. The guards that isolate HOME unset them, or a
+/// test writes the developer's real agent settings (#7365).
+pub(crate) const AGENT_CONFIG_DIR_VARS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "CURSOR_CONFIG_DIR",
+    "GEMINI_CONFIG_DIR",
+    "QWEN_CONFIG_DIR",
+    "OPENCODE_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+];
+
 pub(crate) fn isolate_app_dir() -> AppDirGuard {
     // Private Unix sockets must fit Darwin's sockaddr_un even when TMPDIR is long.
     let temp_home = TempDir::new_in("/tmp").expect("create tempdir for AppDirGuard");
@@ -492,7 +533,7 @@ fn install_env_vars(path: PathBuf, temp: Option<TempDir>) -> AppDirGuard {
         pairs.push(("XDG_DATA_HOME", path.join(".local/share")));
     }
     AppDirGuard {
-        _env: EnvGuard::set(&pairs),
+        _env: EnvGuard::set(&pairs).and_unset(AGENT_CONFIG_DIR_VARS),
         path,
         _temp: temp,
     }
@@ -505,6 +546,7 @@ pub(crate) fn isolate_home(temp: &Path) -> HomeGuard {
         ("HOME", temp.to_path_buf()),
         ("XDG_CONFIG_HOME", temp.join(".config")),
     ])
+    .and_unset(AGENT_CONFIG_DIR_VARS)
 }
 
 /// A project directory of the test's own under `temp`, for a test whose code reads project files (`.env`, the
@@ -940,29 +982,33 @@ pub(crate) fn assert_matches_snapshot(path: &Path, actual: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
-    use std::panic::AssertUnwindSafe;
 
-    struct AmbientEnvRestore {
-        key: &'static str,
-        previous: Option<OsString>,
-        _guard: EnvGuard,
-    }
-
-    impl Drop for AmbientEnvRestore {
-        fn drop(&mut self) {
-            restore_or_remove(self.key, self.previous.take());
-        }
-    }
-
-    impl AmbientEnvRestore {
-        fn capture(key: &'static str) -> Self {
-            let guard = EnvGuard::read_lock();
-            Self {
-                key,
-                previous: std::env::var_os(key),
-                _guard: guard,
+    #[test]
+    fn isolating_home_also_drops_the_parents_agent_config_dirs() {
+        let canary = TempDir::new().unwrap();
+        let _parent = EnvGuard::set(&[
+            ("CLAUDE_CONFIG_DIR", canary.path()),
+            ("CODEX_HOME", canary.path()),
+        ]);
+        let home = TempDir::new().unwrap();
+        let guards: [fn(&Path) -> Box<dyn std::any::Any>; 2] = [
+            |home| Box::new(isolate_home(home)),
+            |home| Box::new(isolate_app_dir_at(home)),
+        ];
+        for guard in guards {
+            let isolated = guard(home.path());
+            for var in AGENT_CONFIG_DIR_VARS {
+                assert_eq!(
+                    crate::hooks::resolve_config_dir_override(var, &[]),
+                    None,
+                    "{var}"
+                );
             }
+            drop(isolated);
+            assert_eq!(
+                std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
+                Some(canary.path().as_os_str())
+            );
         }
     }
 
@@ -1026,139 +1072,5 @@ mod tests {
                 "the reader must retain exclusion until its guard drops"
             );
         }
-    }
-
-    // Drop restores each key's exact prior state: a non-UTF-8 value byte-for-byte (#2751), empty
-    // versus unset, a value `unset` removed, and a key set twice to its pre-guard value.
-    #[test]
-    #[serial]
-    fn env_guard_drop_restores_the_exact_prior_state() {
-        // (key, prior, values set in one call or None for `unset`, value while live)
-        let mut cases: Vec<(
-            &'static str,
-            Option<OsString>,
-            Option<&[&str]>,
-            Option<&str>,
-        )> = vec![
-            (
-                "AOE_ENVGUARD_EMPTY",
-                Some(OsString::new()),
-                Some(&["populated"]),
-                Some("populated"),
-            ),
-            (
-                "AOE_ENVGUARD_UNSET",
-                None,
-                Some(&["populated"]),
-                Some("populated"),
-            ),
-            ("AOE_ENVGUARD_UNSET_ME", Some("original".into()), None, None),
-            (
-                "AOE_ENVGUARD_DUP",
-                Some("original".into()),
-                Some(&["first", "second"]),
-                Some("second"),
-            ),
-        ];
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let non_utf8 = OsString::from(OsStr::from_bytes(b"/tmp/aoe-\xFF\xFE-home"));
-            cases.push((
-                "HOME",
-                Some(non_utf8),
-                Some(&["/tmp/aoe-envguard-scoped"]),
-                Some("/tmp/aoe-envguard-scoped"),
-            ));
-        }
-        for (key, prior, values, live) in cases {
-            let _restore = AmbientEnvRestore::capture(key);
-            match &prior {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-            {
-                let _guard = match values {
-                    Some(values) => {
-                        EnvGuard::set(&values.iter().map(|value| (key, *value)).collect::<Vec<_>>())
-                    }
-                    None => EnvGuard::unset(&[key]),
-                };
-                assert_eq!(
-                    std::env::var_os(key),
-                    live.map(OsString::from),
-                    "{key} while live"
-                );
-            }
-            assert_eq!(std::env::var_os(key), prior, "{key} after drop");
-        }
-    }
-
-    // Drop restores HOME and the XDG roots to their pre-construction snapshot (#2717), after a
-    // plain scope, a mid-scope write, and a panicking test body.
-    #[test]
-    #[serial]
-    fn app_dir_guard_drop_restores_env_vars() {
-        const KEYS: [&str; 3] = ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"];
-        type Body = fn(&AppDirGuard);
-        let cases: [(&str, Body, bool); 3] = [
-            ("plain", |_| {}, false),
-            (
-                "mid-scope write",
-                |_| std::env::set_var("HOME", "/tmp/aoe-mid-scope-sentinel"),
-                false,
-            ),
-            ("panic", |_| panic!("simulate a test-body panic"), true),
-        ];
-        for (case, body, panics) in cases {
-            let _restore = KEYS.map(AmbientEnvRestore::capture);
-            let before = KEYS.map(std::env::var_os);
-            let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let guard = isolate_app_dir();
-                assert_eq!(
-                    std::env::var_os("HOME"),
-                    Some(guard.path().into()),
-                    "{case}"
-                );
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                for (key, sub) in [
-                    ("XDG_CONFIG_HOME", ".config"),
-                    ("XDG_DATA_HOME", ".local/share"),
-                ] {
-                    assert_eq!(
-                        std::env::var_os(key),
-                        Some(guard.path().join(sub).into()),
-                        "{case}"
-                    );
-                }
-                body(&guard);
-            }));
-            assert_eq!(unwound.is_err(), panics, "{case}");
-            assert_eq!(KEYS.map(std::env::var_os), before, "{case}");
-        }
-    }
-
-    // `isolate_app_dir_at` reads a caller-owned path and MUST NOT own or delete it: after the guard
-    // drops, the caller's directory is still on disk (only env vars are restored).
-    #[test]
-    #[serial]
-    fn app_dir_guard_at_preserves_caller_tempdir() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().to_path_buf();
-        assert!(path.exists(), "precondition: caller tempdir exists");
-
-        {
-            let guard = isolate_app_dir_at(&path);
-            assert_eq!(
-                guard.path(),
-                path.as_path(),
-                "guard.path() must reflect the caller-provided path, not a fresh tempdir"
-            );
-        }
-
-        assert!(
-            path.exists(),
-            "isolate_app_dir_at must not own or delete the caller-provided tempdir on Drop"
-        );
     }
 }

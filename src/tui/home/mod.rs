@@ -318,6 +318,8 @@ impl PendingStructuredInput {
 pub(in crate::tui) struct ReadyNativeAttachment {
     pub id: String,
     pub tmux_name: String,
+    pub recovery: Option<crate::tui::session_feed::RecoveryPane>,
+    pub input_pane: Option<crate::session::LegacyToolObservation>,
     pub lease: crate::tui::session_feed::NativeLease,
     /// What the caller asked to do with this pane once it was ready.
     pub intent: crate::tui::home::panes::PaneIntent,
@@ -570,6 +572,8 @@ pub struct HomeView {
     pub(super) detection: crate::acp::quickstart::Detection,
 
     pub(super) plugin_ui: crate::tui::plugin_ui_poller::PluginUiState,
+    /// Daemon-resolved provider display names for sessions started from a suggestion.
+    pub(super) suggestion_provider_names: HashMap<String, String>,
     pub(super) show_diagnostics: bool,
     pub(super) show_shortcut_bar: bool,
     pub(super) preview_link_prefixes: Vec<String>,
@@ -598,6 +602,9 @@ pub struct HomeView {
     /// Pending approvals for pane runtimes, which answer through the integration
     /// dialog and need its `accepted_decision`/`retry` metadata.
     pub(super) integration_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
+    /// Display-only child rows under a structured session's row, with the
+    /// session's total subagent count, by session id.
+    pub(super) structured_subagents: HashMap<String, (Vec<crate::daemon::SubagentSummary>, usize)>,
     pub(super) structured_approval_poller: super::approval_poller::StructuredApprovalPoller,
 
     // Daemon start reservations: the daemon runs the start and its canonical

@@ -4,6 +4,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  appendHistory,
   appendTurn,
   createTranscript,
   loadTranscript,
@@ -73,6 +74,73 @@ test("drops a trailing lone user record (torn write)", () =>
     assert.deepEqual(await loadTranscript(dir, ID), [
       { role: "user", content: "q1" },
       { role: "assistant", content: "a1" },
+    ]);
+  }));
+
+test("round-trips tool history and keeps unanswered calls out after appends", () =>
+  inTmpDir(async (dir) => {
+    await createTranscript(dir, ID);
+    const assistant = {
+      role: "assistant" as const,
+      content: [
+        { type: "tool-call" as const, toolCallId: "c1", toolName: "Read", input: { path: "a.ts" } },
+      ],
+    };
+    const tool = {
+      role: "tool" as const,
+      content: [
+        {
+          type: "tool-result" as const,
+          toolCallId: "c1",
+          toolName: "Read",
+          output: { type: "json" as const, value: { content: "body" } },
+        },
+      ],
+    };
+    await appendHistory(dir, ID, [{ role: "user", content: "read it" }, assistant, tool]);
+    await appendHistory(dir, ID, [{ role: "user", content: "fails" }, assistant]);
+    assert.deepEqual(await loadTranscript(dir, ID), [
+      { role: "user", content: "read it" },
+      assistant,
+      tool,
+    ]);
+    await appendHistory(dir, ID, [
+      { role: "user", content: "again" },
+      { role: "assistant", content: "done" },
+    ]);
+    assert.deepEqual(await loadTranscript(dir, ID), [
+      { role: "user", content: "read it" },
+      assistant,
+      tool,
+      { role: "user", content: "again" },
+      { role: "assistant", content: "done" },
+    ]);
+  }));
+
+test("keeps a finalized user-only turn but drops a torn user record", () =>
+  inTmpDir(async (dir) => {
+    await writeRecords(dir, [
+      { role: "user", content: "no reply", complete: true },
+      { role: "user", content: "torn", complete: true },
+      { role: "user", content: "torn append" },
+    ]);
+    assert.deepEqual(await loadTranscript(dir, ID), [
+      { role: "user", content: "no reply" },
+      { role: "user", content: "torn" },
+    ]);
+  }));
+
+test("skips malformed content parts", () =>
+  inTmpDir(async (dir) => {
+    await writeRecords(dir, [
+      {
+        role: "assistant",
+        content: [{ type: "tool-result", toolCallId: "c1", toolName: "Read" }],
+      },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+    ]);
+    assert.deepEqual(await loadTranscript(dir, ID), [
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
     ]);
   }));
 

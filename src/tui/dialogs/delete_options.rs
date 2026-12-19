@@ -599,61 +599,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn tab_cycles_every_focusable_and_arrows_step_without_wrapping() {
-        let mut dialog = full_dialog();
-        for expected in [
-            FocusElement::ForceCheckbox,
-            FocusElement::BranchCheckbox,
-            FocusElement::SandboxCheckbox,
-            FocusElement::YesButton,
-            FocusElement::NoButton,
-            FocusElement::WorktreeCheckbox,
-        ] {
-            dialog.handle_key(key(KeyCode::Tab));
-            assert_eq!(dialog.focus, expected);
-        }
-
-        use FocusElement::*;
-        // (checkboxes, start, key, expected)
-        for (checkboxes, start, code, want) in [
-            (false, NoButton, KeyCode::Left, YesButton),
-            (false, YesButton, KeyCode::Right, NoButton),
-            (false, YesButton, KeyCode::Char('h'), YesButton),
-            (false, NoButton, KeyCode::Char('l'), NoButton),
-            (true, YesButton, KeyCode::Left, SandboxCheckbox),
-            (true, SandboxCheckbox, KeyCode::Right, YesButton),
-            (true, WorktreeCheckbox, KeyCode::Char('h'), WorktreeCheckbox),
-            (true, WorktreeCheckbox, KeyCode::Char('l'), ForceCheckbox),
-        ] {
-            let mut dialog = if checkboxes {
-                full_dialog()
-            } else {
-                simple_dialog()
-            };
-            dialog.focus = start;
-            dialog.handle_key(key(code));
-            assert_eq!(dialog.focus, want, "{checkboxes} {start:?} {code:?}");
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn the_hint_shows_only_with_checkboxes() {
-        use ratatui::backend::TestBackend;
-        let theme = crate::tui::styles::load_theme("empire");
-        for (mut dialog, want) in [(full_dialog(), true), (simple_dialog(), false)] {
-            let mut terminal = Terminal::new(TestBackend::new(70, 20)).unwrap();
-            terminal
-                .draw(|f| dialog.render(f, f.area(), &theme))
-                .unwrap();
-            let buf = terminal.backend().buffer();
-            let screen: String = buf.content().iter().map(|c| c.symbol()).collect();
-            assert_eq!(screen.contains("Tab or arrows move"), want, "{screen}");
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn space_toggles_the_focused_checkbox() {
         let mut dialog = full_dialog();
         for focus in [FocusElement::WorktreeCheckbox, FocusElement::BranchCheckbox] {

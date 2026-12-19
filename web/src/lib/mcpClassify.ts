@@ -1,9 +1,9 @@
-// Recognise `mcp__<server>__<verb>` tool calls, which adapters send as `kind: "other"`, using the profile's `mcpPrefixes`.
+// Recognise MCP tool calls, which adapters send as `kind: "other"`: `mcp__<server>__<verb>` names by the profile's
+// `mcp_prefixes`, and `<server><separator><verb>` titles by its `mcp_title_separator`.
 
 import type { ToolCall } from "./acpTypes";
-import { parseJsonObject, pickStr } from "./acpArgs";
+import { leadingQuestion, parseJsonObject, pickStr } from "./acpArgs";
 import type { AgentProfile } from "./agentProfile";
-import { AOE_MCP_SERVER } from "./aoeTools";
 
 const DEFAULT_MCP_PREFIXES = ["mcp__"];
 
@@ -37,6 +37,25 @@ function parseMcpName(name: string, prefix: string): { server: string; verb: str
   return { server, verb };
 }
 
+/** A server and a tool name as MCP spells them, so prose and paths around a separator never match. */
+const SERVER_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+const TOOL_NAME = /^[A-Za-z0-9._-]+$/;
+
+/** `<server><separator><tool>`, the whole title; the separator holds no name character, so the first split is the only one. */
+function parseMcpTitle(name: string, separator: string): { server: string; verb: string } | null {
+  const at = name.indexOf(separator);
+  if (at < 0) return null;
+  const server = name.slice(0, at);
+  const verb = name.slice(at + separator.length);
+  return SERVER_NAME.test(server) && TOOL_NAME.test(verb) ? { server, verb } : null;
+}
+
+/** A question call titled with its first question; an MCP tool's title names its server instead. */
+function titledByItsQuestion(tool: ToolCall, name: string): boolean {
+  const carried = pickStr(parseJsonObject(tool.args_preview), "_aoe_question");
+  return (carried ?? leadingQuestion(tool.args_preview)) === name;
+}
+
 export function classifyMcp(tool: ToolCall, profile?: AgentProfile | null): McpHit | NotMcp {
   const name = nameOf(tool);
   const prefixes = profile?.mcp_prefixes ?? DEFAULT_MCP_PREFIXES;
@@ -46,9 +65,12 @@ export function classifyMcp(tool: ToolCall, profile?: AgentProfile | null): McpH
       return { isMcp: true, server: hit.server, verb: hit.verb };
     }
   }
-  // Claude titles its MCP calls "server: tool", which carries no `mcp__` prefix.
-  const titled = new RegExp(`^${AOE_MCP_SERVER}: ([a-z_]+)$`).exec(name);
-  if (titled) return { isMcp: true, server: AOE_MCP_SERVER, verb: titled[1]! };
+  // Built-in tools carry a concrete kind and their own titles; an MCP call is `other`, as is a question call.
+  const separator = profile?.mcp_title_separator;
+  if (separator && tool.kind === "other" && !titledByItsQuestion(tool, name)) {
+    const hit = parseMcpTitle(name, separator);
+    if (hit) return { isMcp: true, server: hit.server, verb: hit.verb };
+  }
   return { isMcp: false };
 }
 

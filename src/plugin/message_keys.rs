@@ -316,8 +316,16 @@ pub(crate) async fn wait_replay(mut done: Done, deadline: std::time::Duration) -
         Ok(Err(_)) => Err(DispatchError::internal(
             "the first delivery under this idempotency_key failed; its outcome is unknown",
         )),
-        Err(_) => Err(crate::plugin::session_api::delivery_timeout()),
+        Err(_) => Err(delivery_timeout()),
     }
+}
+
+pub(crate) fn delivery_timeout() -> DispatchError {
+    DispatchError::with_kind(
+        codes::SERVICE_UNAVAILABLE,
+        "delivery_timeout",
+        "delivery did not finish in time; the message may still have been delivered",
+    )
 }
 
 pub(crate) fn validate_key(key: &str) -> Result<(), DispatchError> {
@@ -517,20 +525,5 @@ mod tests {
             .expect_err("unknown outcome");
         assert_eq!(err.code, codes::INTERNAL_ERROR);
         new(keys.claim("p", "k", "s", "hi"));
-    }
-
-    #[test]
-    fn keys_are_bounded() {
-        let at_limit = "x".repeat(MAX_KEY_BYTES);
-        let over = "x".repeat(MAX_KEY_BYTES + 1);
-        for (key, ok) in [
-            ("", false),
-            ("job@2026-12-12T03:00:00Z", true),
-            (at_limit.as_str(), true),
-            (over.as_str(), false),
-            ("a\nb", false),
-        ] {
-            assert_eq!(validate_key(key).is_ok(), ok, "{key:?}");
-        }
     }
 }

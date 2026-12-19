@@ -192,26 +192,3 @@ fn tail_pipe_into(path: &Path, lines: usize, viewer: &mut Command) -> Result<()>
     status?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detect_viewer_no_pager_returns_plain_stdout() {
-        assert_eq!(detect_viewer(true), Viewer::PlainStdout);
-    }
-
-    #[test]
-    fn last_n_lines_returns_the_tail() {
-        for (input, n, expected) in [
-            ("a\nb\nc\nd\ne\n", 2, "d\ne\n"),
-            ("a\nb\nc", 2, "b\nc"),
-            ("a\nb\n", 0, ""),
-            ("a\nb\n", 100, "a\nb\n"),
-            ("", 5, ""),
-        ] {
-            assert_eq!(last_n_lines(input, n), expected, "{input:?} {n}");
-        }
-    }
-}

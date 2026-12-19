@@ -31,12 +31,16 @@ jobs:
 
       # The e2e suite drives Node helpers (the fake ACP agent), so Node is
       # needed at run time even though the default build invokes no npm.
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
 
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        run: dpkg -s tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
 
       # RunsOn appends `. /etc/environment` to /etc/profile, so every login shell
       # resets PATH and aoe's login-shell launches lose the e2e stub dirs.
@@ -49,7 +53,7 @@ jobs:
       - name: Install agg
         run: |
           AGG_VERSION="1.7.0"
-          curl -fsSL "https://github.com/asciinema/agg/releases/download/v${AGG_VERSION}/agg-x86_64-unknown-linux-gnu" -o /usr/local/bin/agg
+          curl -fsSL --connect-timeout 20 --max-time 60 --retry 5 --retry-all-errors "https://github.com/asciinema/agg/releases/download/v${AGG_VERSION}/agg-x86_64-unknown-linux-gnu" -o /usr/local/bin/agg
           chmod +x /usr/local/bin/agg
 
       - name: Verify recording tools
@@ -59,12 +63,12 @@ jobs:
           agg --version
 
       - name: Build tests
-        run: cargo test --features e2e-tests --test e2e --no-run
+        run: cargo test --test e2e --no-run
 
       - name: Run e2e tests with recording
         env:
           RECORD_E2E: "1"
-        run: cargo test --features e2e-tests --test e2e -- --nocapture
+        run: cargo test --test e2e -- --nocapture
 
       - name: Upload recordings as artifact
         id: upload

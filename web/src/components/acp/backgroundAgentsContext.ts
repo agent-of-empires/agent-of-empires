@@ -2,6 +2,7 @@
 
 import { createContext, useContext, useMemo } from "react";
 
+import type { AgentProfile } from "../../lib/agentProfile";
 import {
   subagentStatus,
   type ActivityRow,
@@ -80,6 +81,7 @@ export function paneAgents(
   agents: BackgroundAgent[],
   subagents: SubagentRecord[],
   rows: readonly ActivityRow[],
+  profile?: AgentProfile,
 ): PaneAgent[] {
   const linked = new Set(agents.map((a) => a.toolCallId));
   const children = subagents
@@ -95,7 +97,7 @@ export function paneAgents(
         args_preview: "{}",
         started_at: "",
       };
-      const record = launch && fromInline(tool, launch.result, launch.children, s);
+      const record = launch && fromInline(tool, launch.result, launch.children, s, profile);
       return {
         agentId: s.session_id,
         toolCallId: key,

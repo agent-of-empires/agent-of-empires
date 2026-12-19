@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useEffect, useId, useRef } from "react";
 
 import type { RespawnState } from "../../hooks/useRespawnSession";
 import { BUTTON_PRIMARY_SM } from "../../lib/surfaces";
@@ -109,6 +109,47 @@ export function StoppedCard({
       }
     >
       {sentence}
+    </StateCard>
+  );
+}
+
+/** This view's connection gave up retrying while the Daemon still answers, so only Reconnect brings new messages.
+ *  `onInView` hears whether Reconnect is on screen, so the strip can say "Connection lost" only while it isn't;
+ *  without an observer it is taken as on screen. */
+export function OfflineCard({
+  hasEverOpened,
+  reconnect,
+  onInView,
+}: {
+  hasEverOpened: boolean;
+  reconnect: () => void;
+  onInView?: (inView: boolean) => void;
+}) {
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const el = button.current;
+    if (!el || !onInView || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries.at(-1);
+      if (entry) onInView(entry.isIntersecting);
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      onInView(true);
+    };
+  }, [onInView]);
+  return (
+    <StateCard
+      kind="offline"
+      title={hasEverOpened ? "Connection lost" : "Couldn't connect"}
+      actions={
+        <button ref={button} type="button" onClick={reconnect} className={BUTTON_PRIMARY_SM}>
+          Reconnect
+        </button>
+      }
+    >
+      New messages won&apos;t show here until this view reconnects.
     </StateCard>
   );
 }

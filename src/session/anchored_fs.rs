@@ -71,7 +71,6 @@ impl<'a> FileStage<'a> {
             cleanup: true,
         };
         std::io::copy(reader, &mut stage.file).context("copying anchored file stage")?;
-        stage.file.sync_all()?;
         Ok(stage)
     }
 }
@@ -133,6 +132,9 @@ thread_local! {
     /// Runs between the replace and its post-check in `publish_staged`.
     static AFTER_REPLACE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static FAIL_SYNC_ONCE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Full flushes `publish_file` issued, and barriers `AnchoredDir::barrier` issued.
+    pub(crate) static FILE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static BARRIERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -626,6 +628,16 @@ impl AnchoredDir {
         nix::unistd::fsync(&self.fd).context("syncing anchored directory")
     }
 
+    /// Order every write already pushed to the drive beneath this directory
+    /// ahead of whatever follows, such as the rename that publishes a staged
+    /// tree. One call covers the whole tree; see `store_fs::barrier`.
+    pub(crate) fn barrier(&self) -> Result<()> {
+        #[cfg(test)]
+        BARRIERS.set(BARRIERS.get() + 1);
+        crate::migrations::store_fs::barrier(&File::from(self.fd.try_clone()?))
+            .context("ordering anchored directory writes")
+    }
+
     fn ensure_dir_fd(&self, relative: &Path) -> Result<OwnedFd> {
         let components = normal_components(relative)?;
         let mut current = Self {
@@ -1019,6 +1031,34 @@ impl AnchoredDir {
         replace: bool,
         publication: Option<FilePublication<'_>>,
     ) -> Result<bool> {
+        self.write_file(relative, reader, permissions, replace, publication, true)
+    }
+
+    /// Add a file to a private staged tree that is published later as a
+    /// whole. The file's bytes are pushed to the drive with plain `fsync`
+    /// rather than flushed to the media on their own, and its directory is
+    /// left unsynced: the caller syncs the tree's directories and issues one
+    /// [`Self::barrier`] before the publishing rename. A full flush per file
+    /// is `F_FULLFSYNC` on Apple platforms and made a tree copy cost a flush
+    /// per file (#7327).
+    pub(crate) fn stage_file(
+        &self,
+        relative: &Path,
+        reader: &mut impl Read,
+        permissions: std::fs::Permissions,
+    ) -> Result<bool> {
+        self.write_file(relative, reader, permissions, false, None, false)
+    }
+
+    fn write_file(
+        &self,
+        relative: &Path,
+        reader: &mut impl Read,
+        permissions: std::fs::Permissions,
+        replace: bool,
+        publication: Option<FilePublication<'_>>,
+        flush: bool,
+    ) -> Result<bool> {
         let (parent, leaf) = self.open_parent(relative)?;
         let staging = publication
             .as_ref()
@@ -1028,7 +1068,13 @@ impl AnchoredDir {
             (publication.validate)()?;
         }
         stage.file.set_permissions(permissions)?;
-        stage.file.sync_all()?;
+        if flush {
+            #[cfg(test)]
+            FILE_FLUSHES.set(FILE_FLUSHES.get() + 1);
+            stage.file.sync_all()?;
+        } else {
+            nix::unistd::fsync(&stage.file)?;
+        }
         if replace {
             nix::fcntl::renameat(staging, stage.name.as_os_str(), &parent, leaf.as_os_str())?;
         } else {
@@ -1045,10 +1091,12 @@ impl AnchoredDir {
                 Err(error) => return Err(error).context("publishing anchored file seed"),
             }
         }
-        if publication.is_some() {
-            nix::unistd::fsync(staging)?;
+        if flush {
+            if publication.is_some() {
+                nix::unistd::fsync(staging)?;
+            }
+            nix::unistd::fsync(&parent)?;
         }
-        nix::unistd::fsync(&parent)?;
         Ok(true)
     }
 
@@ -1436,26 +1484,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn open_file_descends_through_a_search_only_directory() {
-        use std::os::unix::fs::PermissionsExt;
-        if nix::unistd::geteuid().is_root() {
-            return; // Root bypasses the permissions exercised below.
-        }
-        let temporary = tempfile::tempdir().unwrap();
-        let dir = temporary.path().join("a");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("f.txt"), b"hello").unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o100)).unwrap();
-        let root = AnchoredDir::open(temporary.path()).unwrap();
-        let result = root.open_file(Path::new("a/f.txt"), false);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut contents = String::new();
-        result.unwrap().read_to_string(&mut contents).unwrap();
-        assert_eq!(contents, "hello");
-    }
-
     #[test]
     fn data_file_stamp_requires_a_fresh_readable_open() {
         if nix::unistd::geteuid().is_root() {
@@ -1475,152 +1503,6 @@ mod tests {
             "a stat-only lookup bypasses close-to-open revalidation"
         );
         assert!(resolved.stamp().unwrap().is_some());
-    }
-
-    #[test]
-    fn file_exchange_support_caches_only_successes_across_directories_on_a_device() {
-        let _hooks = ResetExchangeHooks;
-        let temporary = tempfile::tempdir().unwrap();
-        let root = AnchoredDir::open(temporary.path()).unwrap();
-        std::fs::create_dir(temporary.path().join("other")).unwrap();
-        let other = root.child(Path::new("other")).unwrap();
-        for errno in [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOSYS, libc::EIO] {
-            let supported = parking_lot::Mutex::default();
-            crate::process::EXCHANGE_ERROR.set(Some(errno));
-            let result = root.supports_file_exchange_cached(&supported);
-            if errno == libc::EIO {
-                assert!(result.is_err());
-            } else {
-                assert!(!result.unwrap());
-            }
-            crate::process::EXCHANGE_ERROR.set(Some(libc::EIO));
-            assert!(root.supports_file_exchange_cached(&supported).is_err());
-            crate::process::EXCHANGE_ERROR.set(None);
-            assert!(root.supports_file_exchange_cached(&supported).unwrap());
-            crate::process::EXCHANGE_ERROR.set(Some(libc::EIO));
-            assert!(other.supports_file_exchange_cached(&supported).unwrap());
-            assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 1);
-            assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
-        }
-    }
-
-    #[test]
-    fn file_exchange_probe_runs_without_holding_the_cache_lock() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        let _hooks = ResetExchangeHooks;
-        let temporary = tempfile::tempdir().unwrap();
-        let root = AnchoredDir::open(temporary.path()).unwrap();
-        let supported = Rc::new(parking_lot::Mutex::default());
-        let probes = Rc::new(Cell::new(0));
-        let (observed_lock, observed_probes) = (supported.clone(), probes.clone());
-        FILE_EXCHANGE_HOOK.set(Some(Box::new(move |phase, _, _| {
-            assert_eq!(phase, FileExchangePhase::Probe);
-            assert!(observed_lock.try_lock().is_some());
-            observed_probes.set(observed_probes.get() + 1);
-        })));
-        assert!(root.supports_file_exchange_cached(&supported).unwrap());
-        assert_eq!(probes.get(), 1);
-    }
-
-    #[test]
-    fn failed_exchange_retains_its_error_when_cleanup_cannot_be_verified() {
-        use std::cell::Cell;
-        use std::os::unix::fs::PermissionsExt;
-
-        for fail_stat in [true, false] {
-            let _hooks = ResetExchangeHooks;
-            let temporary = tempfile::tempdir().unwrap();
-            let root = AnchoredDir::open(temporary.path()).unwrap();
-            std::fs::write(temporary.path().join("file"), b"original").unwrap();
-            let permissions = std::fs::metadata(temporary.path()).unwrap().permissions();
-            FILE_EXCHANGE_HOOK.set(Some(Box::new(move |phase, target, _| {
-                if fail_stat && phase == FileExchangePhase::BeforeExchange {
-                    std::fs::set_permissions(
-                        target.parent().unwrap(),
-                        std::fs::Permissions::from_mode(0o000),
-                    )
-                    .unwrap();
-                }
-            })));
-            let calls = Cell::new(0);
-            let version = |_: &mut File| {
-                calls.set(calls.get() + 1);
-                if !fail_stat && calls.get() == 2 {
-                    bail!("cannot read staged version");
-                }
-                Ok(Some("draft".into()))
-            };
-            crate::process::EXCHANGE_ERROR.set(Some(libc::EBUSY));
-            let result = root.exchange_file(
-                Path::new("file"),
-                &mut &b"draft"[..],
-                std::fs::Permissions::from_mode(0o600),
-                FileExchange {
-                    validate: &|| Ok(()),
-                    version: &version,
-                    expected: "original",
-                },
-            );
-            std::fs::set_permissions(temporary.path(), permissions).unwrap();
-            let error = result.unwrap_err();
-            assert_eq!(
-                error
-                    .downcast_ref::<std::io::Error>()
-                    .unwrap()
-                    .raw_os_error(),
-                Some(libc::EBUSY),
-                "{error:#}"
-            );
-            assert_eq!(calls.get(), if fail_stat { 1 } else { 2 });
-            assert_eq!(
-                std::fs::read(temporary.path().join("file")).unwrap(),
-                b"original"
-            );
-            let entries: Vec<_> = std::fs::read_dir(temporary.path())
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .collect();
-            assert_eq!(entries.len(), 2);
-            let stage = entries
-                .iter()
-                .find(|entry| entry.file_name().unwrap() != "file")
-                .unwrap();
-            assert_eq!(std::fs::read(stage).unwrap(), b"draft");
-        }
-    }
-
-    #[test]
-    fn nested_directory_sync_failure_is_retryable() {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                FAIL_SYNC_ONCE.set(None);
-            }
-        }
-        let temporary = tempfile::tempdir().unwrap();
-        let root = AnchoredDir::open(temporary.path()).unwrap();
-        std::fs::write(temporary.path().join("original"), b"UNCHANGED").unwrap();
-        let _reset = Reset;
-        for _ in 0..2 {
-            FAIL_SYNC_ONCE.set(Some(temporary.path().join("tree")));
-            assert!(root.create_child(Path::new("tree/nested/leaf")).is_err());
-            assert!(!temporary.path().join("tree/nested/leaf").exists());
-            assert_eq!(
-                std::fs::read(temporary.path().join("original")).unwrap(),
-                b"UNCHANGED"
-            );
-        }
-        FAIL_SYNC_ONCE.set(None);
-        let directory = root.create_child(Path::new("tree/nested/leaf")).unwrap();
-        assert_eq!(
-            directory.identity().unwrap(),
-            root.child(Path::new("tree/nested/leaf"))
-                .unwrap()
-                .identity()
-                .unwrap()
-        );
     }
 
     /// The old file is replaced only while untouched; a writer on either

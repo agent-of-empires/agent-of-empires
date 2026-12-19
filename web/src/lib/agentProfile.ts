@@ -31,6 +31,8 @@ export interface AgentProfile {
   /** `raw_name`s that launch an off-protocol subagent (opencode `task`), matched case-sensitively. */
   subagent_tool_names: string[];
   mcp_prefixes: string[];
+  /** Joins the server and the tool in an MCP call's title (Claude's `aoe: send`); null leaves titles unparsed. Absent from an older daemon. */
+  mcp_title_separator?: string | null;
   /** Tool names routed to a card when `tool.kind` doesn't indicate it. */
   card_aliases: Partial<Record<CardKind, string[]>>;
   special_titles: {
@@ -67,6 +69,7 @@ export const DEFAULT_AGENT_PROFILE: AgentProfile = {
   legacy_mode_fallback: false,
   subagent_tool_names: [],
   mcp_prefixes: ["mcp__"],
+  mcp_title_separator: null,
   card_aliases: {},
   special_titles: { skill_names: [], schedule_names: [], harness_names: [], workflow_names: [] },
   memory_path_regex: null,

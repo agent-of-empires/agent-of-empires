@@ -23,13 +23,14 @@ use crate::plugin::launch::{resolve_launch, OsLaunchResolver};
 use crate::plugin::protocol::{self, codes, RpcResponse};
 use crate::plugin::registry::PluginRegistry;
 use crate::plugin::sandbox::{NoSandbox, SandboxBackend};
+use crate::plugin::session_rpc::{self, SessionRpc};
 use crate::plugin::worker_logs;
 use crate::plugin::worker_requests::{
     CallTicket, PendingRequests, WorkerInput, WorkerRef, WorkerRequestError,
 };
 use crate::process::worker;
-use crate::server::push::StatusChange;
 use crate::session::lifecycle::LifecycleChange;
+use crate::session::status_change::StatusChange;
 
 const EVENT_RETENTION_PER_TOPIC: usize = 10_000;
 const MAX_WORKERS: usize = 32;
@@ -180,8 +181,8 @@ pub struct PluginHost {
     /// Worker concurrency cap: [`MAX_WORKERS`] outside tests.
     max_workers: usize,
     /// Missing when the automation ledger could not open or in reduced tests.
-    session_rpc: Option<Arc<crate::plugin::session_api::SessionRpcDeps>>,
-    work: Arc<crate::server::runtime::RuntimeWork>,
+    session_rpc: Option<Arc<dyn SessionRpc>>,
+    work: Arc<crate::runtime_work::RuntimeWork>,
     pending: Arc<PendingRequests>,
 }
 
@@ -192,8 +193,8 @@ impl PluginHost {
     pub(crate) fn new(
         app_dir: &std::path::Path,
         profile: &str,
-        session_rpc: Option<Arc<crate::plugin::session_api::SessionRpcDeps>>,
-        work: Arc<crate::server::runtime::RuntimeWork>,
+        session_rpc: Option<Arc<dyn SessionRpc>>,
+        work: Arc<crate::runtime_work::RuntimeWork>,
     ) -> Result<Arc<Self>> {
         let workers_dir = app_dir.join("plugin-workers");
         worker::ensure_dir(&workers_dir)
@@ -204,9 +205,7 @@ impl PluginHost {
             profile,
             EVENT_RETENTION_PER_TOPIC,
         )?;
-        api.start_errors = session_rpc
-            .as_ref()
-            .map(|deps| Arc::clone(&deps.session_service.acp_control_cache));
+        api.start_errors = session_rpc.as_ref().map(|rpc| rpc.start_errors());
         Ok(Arc::new(Self {
             api: Arc::new(api),
             sandbox: Arc::new(NoSandbox),
@@ -241,6 +240,13 @@ impl PluginHost {
     /// One wake per switch turned on; see [`Self::wake_auto_start`].
     pub(crate) fn auto_start_wakes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
         self.api.auto_start_wakes()
+    }
+
+    /// The phone notifications workers ask for.
+    pub(crate) fn phone_pushes(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::plugin::phone_push::PhonePush> {
+        self.api.phone_pushes()
     }
 
     /// The profile workers publish suggestions under; takes no lock.
@@ -520,11 +526,6 @@ impl PluginHost {
             Ok(Err(_)) => Err(WorkerRequestError::WorkerGone),
             Err(_) => Err(WorkerRequestError::Timeout),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn settings_revision_for_test(&self) -> u64 {
-        self.api.settings_revision()
     }
 
     /// Emit `plugin.settings.changed` to each plugin whose settings a write
@@ -922,34 +923,20 @@ impl PluginHost {
     /// one grace period. Aborting the task, and waiting for it to stop, keeps it
     /// from respawning or signalling the worker we are about to reap.
     async fn teardown_workers(&self, workers: Vec<(String, RunningWorker)>) {
-        let session_service = self
-            .session_rpc
-            .as_ref()
-            .map(|deps| deps.session_service.clone());
-        futures_util::future::join_all(workers.into_iter().map(|(plugin_id, w)| {
-            let session_service = session_service.clone();
-            async move {
-                w.task.abort();
-                let _ = w.task.await;
-                self.pending.fail_worker(&plugin_id, w.supervisor_id);
-                if let Some(generation) = w.ui_generation {
-                    self.api.clear_ui(&plugin_id, generation);
-                }
-                if w.pid != 0 {
-                    worker::reap_group_escalating(w.pid, REAP_GRACE).await;
-                }
-                // The worker is gone, so no session it was reviving will ever report a real
-                // status again; apply_status_intent has nothing left to clear this on.
-                if let Some(session_service) = session_service {
-                    let mut instances = session_service.instances.write().await;
-                    for inst in instances.iter_mut() {
-                        if inst.created_by_plugin.as_deref() == Some(plugin_id.as_str()) {
-                            inst.plugin_revival_pending = false;
-                        }
-                    }
-                }
-                tracing::debug!(target: "plugin.host", plugin = %plugin_id, "stopped plugin worker");
+        futures_util::future::join_all(workers.into_iter().map(|(plugin_id, w)| async move {
+            w.task.abort();
+            let _ = w.task.await;
+            self.pending.fail_worker(&plugin_id, w.supervisor_id);
+            if let Some(generation) = w.ui_generation {
+                self.api.clear_ui(&plugin_id, generation);
             }
+            if w.pid != 0 {
+                worker::reap_group_escalating(w.pid, REAP_GRACE).await;
+            }
+            if let Some(rpc) = &self.session_rpc {
+                rpc.worker_stopped(&plugin_id).await;
+            }
+            tracing::debug!(target: "plugin.host", plugin = %plugin_id, "stopped plugin worker");
         }))
         .await;
     }
@@ -1368,8 +1355,8 @@ async fn serve_connection(
     ctx: &Arc<PluginRpcContext>,
     stdout: tokio::process::ChildStdout,
     stdin: mpsc::UnboundedSender<WorkerInput>,
-    session_rpc: Option<&Arc<crate::plugin::session_api::SessionRpcDeps>>,
-    work: &crate::server::runtime::RuntimeWork,
+    session_rpc: Option<&Arc<dyn SessionRpc>>,
+    work: &crate::runtime_work::RuntimeWork,
     requests: HostRequests<'_>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
@@ -1483,11 +1470,13 @@ async fn serve_connection(
 
         let invocation_api = api.clone();
         let invocation_ctx = ctx.clone();
-        let invocation_deps = session_rpc.cloned();
+        let invocation_rpc = session_rpc.cloned();
         let params = request.params;
         let method_log = method.clone();
         let request_id = request.id;
-        let concurrent = crate::plugin::session_api::handles(&method) || {
+        let confirm = method == aoe_plugin_api::MCP_CONFIRM_METHOD;
+        let held = (requests.pending.clone(), requests.generation);
+        let concurrent = confirm || session_rpc::handles(&method) || {
             #[cfg(test)]
             {
                 method == TEST_HOLD_METHOD
@@ -1510,24 +1499,30 @@ async fn serve_connection(
                         TEST_HOLD.acquire().await.unwrap().forget();
                         return Ok(serde_json::json!({ "held": true }));
                     }
-                    if crate::plugin::session_api::handles(&method) {
-                        match invocation_deps {
-                            Some(deps) => {
-                                crate::plugin::session_api::dispatch(
-                                    &deps,
-                                    &invocation_ctx,
-                                    &method,
-                                    &params,
-                                )
-                                .await
-                            }
+                    if confirm {
+                        invocation_ctx.require(aoe_plugin_api::MCP_CONFIRM_CAPABILITY)?;
+                        let rpc = invocation_rpc.as_ref().ok_or_else(|| {
+                            crate::plugin::host_api::DispatchError::with_kind(
+                                codes::SERVICE_UNAVAILABLE,
+                                "service_unavailable",
+                                "the daemon has no user to ask",
+                            )
+                        })?;
+                        let (pending, generation) = held;
+                        let plugin = invocation_ctx.plugin_id.clone();
+                        let held = |id: &str| pending.held_by(id, &plugin, generation);
+                        return rpc.ask_user().confirm(&plugin, &held, &params).await;
+                    }
+                    if session_rpc::handles(&method) {
+                        match invocation_rpc {
+                            Some(rpc) => rpc.call(&invocation_ctx, &method, &params).await,
                             None => {
                                 let unavailable = crate::plugin::host_api::DispatchError::with_kind(
                                     codes::SERVICE_UNAVAILABLE,
                                     "service_unavailable",
                                     "session service is not available in this host",
                                 );
-                                match crate::plugin::session_api::required_capability(&method) {
+                                match session_rpc::required_capability(&method) {
                                     Some(cap) => invocation_ctx.require(cap).and(Err(unavailable)),
                                     None => Err(unavailable),
                                 }
@@ -1555,14 +1550,14 @@ async fn serve_connection(
                 .await;
             let outcome = match outcome {
                 Ok(outcome) => outcome,
-                Err(crate::server::runtime::RuntimeWorkError::ShuttingDown) => {
+                Err(crate::runtime_work::RuntimeWorkError::ShuttingDown) => {
                     Err(crate::plugin::host_api::DispatchError::with_kind(
                         codes::SERVICE_UNAVAILABLE,
                         "service_unavailable",
                         "daemon is shutting down",
                     ))
                 }
-                Err(crate::server::runtime::RuntimeWorkError::Interrupted) => Err(
+                Err(crate::runtime_work::RuntimeWorkError::Interrupted) => Err(
                     crate::plugin::host_api::DispatchError::internal("host dispatch task failed"),
                 ),
             };
@@ -1762,8 +1757,8 @@ impl PluginHost {
 mod tests {
     use super::*;
     use crate::plugin::host_api::PluginRpcContext;
-    use crate::server::push::StatusChange;
     use crate::session::lifecycle::LifecycleKind;
+    use crate::session::status_change::StatusChange;
     use crate::session::Status;
     use serde_json::json;
 
@@ -1918,7 +1913,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
 
@@ -1937,7 +1932,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut lifecycle = host
@@ -1970,7 +1965,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut worker = host.register_inbound_test_worker("acme.github").await;
@@ -2019,7 +2014,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut stuck = host.register_lifecycle_test_worker("acme.stuck", 2).await;
@@ -2098,7 +2093,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut worker = host.register_test_worker("acme.flagged", Some(8)).await;
@@ -2125,7 +2120,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         // A worker that never drains stdin: nothing reads the queue until the asserts.
@@ -2160,7 +2155,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut flagged = host.register_test_worker("acme.flagged", Some(8)).await;
@@ -2284,7 +2279,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:1,method:"session.meta.set
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
 
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         serve_connection(
             &api,
             &ctx,
@@ -2368,7 +2363,7 @@ rl.on('line', (line) => {
         ))
         .unwrap();
 
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         serve_connection(
             &api,
             &ctx,
@@ -2448,7 +2443,7 @@ rl.on('line', (line) => {
                 + "\n",
         ))
         .unwrap();
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         serve_connection(
             &api,
             &ctx,
@@ -2512,7 +2507,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"events.publish",param
             let stdout = child.stdout.take().unwrap();
             // The line and EOF are both in the pipe before the host reads, so the loop sees them together.
             let _ = child.wait().await;
-            let work = crate::server::runtime::RuntimeWork::default();
+            let work = crate::runtime_work::RuntimeWork::default();
             serve_connection(
                 &api,
                 &ctx,
@@ -2571,7 +2566,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"events.publish",param
         if wait_for_exit_first {
             let _ = child.wait().await;
         }
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         serve_connection(
             &api,
             &ctx,
@@ -2661,7 +2656,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:1,method:"test.hold",param
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (_id, rx) = pending.register(&ctx.plugin_id, 1);
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         let serve = serve_connection(
             &api,
             &ctx,
@@ -2789,7 +2784,7 @@ rl.on('line', (line) => {
             json!({"jsonrpc":"2.0","id":id,"method":"mcp.rewrite","params":{}}).to_string() + "\n",
         ))
         .unwrap();
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         let serve = serve_connection(
             &api,
             &ctx,
@@ -2832,7 +2827,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut stdin = host.register_test_inbound("acme.hook", "sha256:v1").await;
@@ -2864,7 +2859,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut stdin = host.register_test_inbound("acme.hook", "sha256:v1").await;
@@ -2909,7 +2904,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let started = Instant::now();
@@ -2939,7 +2934,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let id = host.next_request_id();
@@ -2970,7 +2965,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut first = host.register_test_inbound("acme.hook", "sha256:v1").await;
@@ -3030,7 +3025,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut first = host.register_test_inbound("acme.hook", "sha256:v1").await;
@@ -3132,7 +3127,7 @@ rl.on('line', (line) => {
                 &root,
                 "default",
                 None,
-                std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+                std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
             )
             .unwrap();
             for restart in [false, true] {
@@ -3170,7 +3165,7 @@ rl.on('line', (line) => {
             &crate::session::get_app_dir().unwrap(),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3204,7 +3199,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         Arc::get_mut(&mut host).unwrap().max_workers = 1;
@@ -3267,7 +3262,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3306,7 +3301,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3366,7 +3361,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3438,7 +3433,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3495,7 +3490,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3589,7 +3584,7 @@ variables = []
             &temp.path().join("host"),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3692,7 +3687,7 @@ variables = []
             &temp.path().join("host"),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3762,7 +3757,7 @@ variables = []
             &temp.path().join("host"),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.api.with_suggestions_db(|conn, _| {
@@ -3812,7 +3807,7 @@ variables = []
             &temp.path().join("host"),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&crate::plugin::reload_registry()).await;
@@ -3937,7 +3932,7 @@ variables = []
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         (tmp, host)

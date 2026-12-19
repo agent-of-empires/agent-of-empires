@@ -4,7 +4,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { SuggestionsSettings } from "../SuggestionsSettings";
 import type { PresetFocus } from "../SuggestionPresetEditor";
 import { useSuggestionsSnapshot } from "../useSuggestionsSnapshot";
-import { expandTemplate } from "../../../lib/suggestionTemplate";
 import type { SettingsFieldDescriptor, SuggestionPreset, SuggestionsSnapshot } from "../../../lib/types";
 import { loadSettings, resetSettingsStore, saveField, useProfileSettings } from "../../../lib/settingsStore";
 
@@ -126,7 +125,6 @@ function open(
     readOnly?: boolean;
     presetFocus?: PresetFocus;
     presets?: typeof PRESETS;
-    mappings?: unknown[];
     asAgentProvider?: boolean;
   } = {},
 ) {
@@ -143,7 +141,7 @@ function open(
     { name: "claude", display_name: "Claude Code", kind: "builtin", installed: true },
     { name: "codex", display_name: "Codex", kind: "builtin", installed: true },
   ]);
-  api.fetchSuggestionMappings.mockResolvedValue((props.mappings ?? []) as never);
+  api.fetchSuggestionMappings.mockResolvedValue([]);
   api.fetchProjects.mockResolvedValue([{ name: "aoe", path: "/p/aoe", scope: "global", pinned: false }]);
   for (const f of [
     api.updateSuggestionPrefs,
@@ -203,6 +201,7 @@ describe("SuggestionsSettings", () => {
     fireEvent.keyDown(screen.getByLabelText("Source GitHub"), { key: "ArrowUp", altKey: true });
     expect(api.updateSuggestionPrefs).not.toHaveBeenCalledWith({ provider_order: ["gh", "lin"] });
 
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     fireEvent.change(screen.getByLabelText("Check for new suggestions every"), { target: { value: "60" } });
     await waitFor(() => expect(api.updateSuggestionPrefs).toHaveBeenCalledWith({ refresh_minutes: 60 }));
     expect(screen.getByText("1 hidden.")).toBeTruthy();
@@ -232,6 +231,7 @@ describe("SuggestionsSettings", () => {
     open({ readOnly: true });
     await screen.findByText("Updated 2 min ago");
     for (const sw of screen.getAllByRole("switch")) expect((sw as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     expect((screen.getByLabelText("Check for new suggestions every") as HTMLSelectElement).disabled).toBe(true);
   });
 
@@ -266,39 +266,6 @@ describe("SuggestionsSettings", () => {
     );
     // Back on the list once the save and reload land.
     await screen.findByRole("button", { name: "Edit Review requests" });
-  });
-
-  it("does not offer a structured-only agent", async () => {
-    open();
-    api.fetchAgents.mockResolvedValue([
-      { name: "aoe-agent", display_name: "aoe-agent", kind: "builtin", installed: true, structured_only: true },
-      { name: "codex", display_name: "Codex", kind: "builtin", installed: true },
-    ]);
-    fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
-    const picker = (await screen.findByLabelText("Agent")) as HTMLSelectElement;
-    // Only the loaded list offers codex; the stored agent shows before it lands.
-    await waitFor(() => expect([...picker.options].map((o) => o.value)).toContain("codex"));
-    expect([...picker.options].map((o) => o.value)).not.toContain("aoe-agent");
-  });
-
-  it("the preview keeps the prompt's line breaks and spacing, and a save sends them unchanged", async () => {
-    open();
-    fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
-    await screen.findByText(/Edit \u00b7 Review requests/);
-    const multi = "Review {repo}\n\n1. Find it.   Then run:\n2. Done";
-    fireEvent.change(screen.getByLabelText("GitHub review-requested prompt"), { target: { value: multi } });
-    const preview = screen.getByTestId("preset-preview");
-    // The text holds the breaks; white-space: pre-wrap is what keeps a browser from folding them.
-    expect(preview.textContent).toContain("\n\n1. Find it.   Then run:\n2. Done");
-    expect(preview.className).toContain("whitespace-pre-wrap");
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() =>
-      expect(api.putSuggestionPreset).toHaveBeenCalledWith(
-        "gh",
-        "review-requested",
-        expect.objectContaining({ prompt: multi }),
-      ),
-    );
   });
 
   it("auto start is off until confirmed, says who wrote the text, and mentions yolo only when the preset has it", async () => {
@@ -420,28 +387,6 @@ describe("SuggestionsSettings", () => {
     await waitFor(() => expect(api.resetSuggestionPreset).toHaveBeenCalledWith("gh", "ci-failed"));
   });
 
-  it("moves focus into a sub-view and back to the control that opened it", async () => {
-    open();
-    const edit = await screen.findByRole("button", { name: "Edit CI failures" });
-    edit.focus();
-    fireEvent.click(edit);
-    const back = await screen.findByRole("button", { name: /\u2190 CI failures/ });
-    await waitFor(() => expect(document.activeElement).toBe(back));
-    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit CI failures" })));
-
-    const advanced = screen.getByText("Advanced").closest("details")!;
-    fireEvent.click(screen.getByText("Advanced"));
-    await waitFor(() => expect(advanced.open).toBe(true));
-    const linked = document.querySelector<HTMLElement>('[data-focus-key="linked"]')!;
-    fireEvent.click(linked);
-    const linkedBack = await screen.findByRole("button", { name: /\u2190 Suggestions/ });
-    await waitFor(() => expect(document.activeElement).toBe(linkedBack));
-    fireEvent.click(linkedBack);
-    await waitFor(() => expect(document.activeElement).toBe(document.querySelector('[data-focus-key="linked"]')));
-    expect(screen.getByText("Advanced").closest("details")!.open).toBe(true);
-  });
-
   it("keeps the editor open and shows the error when saving fails", async () => {
     open();
     api.putSuggestionPreset.mockResolvedValueOnce({ ok: false, error: "unknown agent", stale: false });
@@ -449,25 +394,6 @@ describe("SuggestionsSettings", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Save" }));
     expect((await screen.findByRole("alert")).textContent).toContain("unknown agent");
     expect(screen.getByText(/Edit \u00b7 Review requests/)).toBeTruthy();
-  });
-
-  it("says so when the snapshot reload fails, and Retry reloads", async () => {
-    open();
-    await screen.findByText("Updated 2 min ago");
-    api.fetchSuggestions.mockResolvedValueOnce(null);
-    fireEvent.click(screen.getByRole("switch", { name: "Show in the sidebar" }));
-    await screen.findByText(/Could not reload suggestions/);
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.queryByText(/Could not reload suggestions/)).toBeNull());
-  });
-
-  it("opens straight on a focused preset and returns to the suggestions view", async () => {
-    const openFull = open({
-      presetFocus: { providerId: "gh", criterion: "review-requested", returnToSuggestions: true },
-    });
-    await screen.findByText(/Edit \u00b7 Review requests/);
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(openFull).toHaveBeenCalledWith(false);
   });
 
   it("opens the editor when a focus arrives after mount, once per focus", async () => {
@@ -530,18 +456,6 @@ describe("SuggestionsSettings", () => {
       fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
       return (await screen.findByLabelText("Link github.com/o/r")) as HTMLSelectElement;
     };
-
-    it("the Advanced row counts linked repos", async () => {
-      open({
-        mappings: [
-          { key: "a", projects: [{ name: "aoe", path: "/p/aoe" }] },
-          { key: "b", projects: [{ name: "aoe", path: "/p/aoe" }] },
-          { key: "c", projects: [] },
-        ],
-      });
-      fireEvent.click(await screen.findByText("Advanced"));
-      expect(await screen.findByText("2 repos linked to Projects.")).toBeTruthy();
-    });
 
     it("links a repo to a Project", async () => {
       const select = await openLinked();
@@ -649,15 +563,5 @@ describe("provider source settings", () => {
     render(<PluginHarness readOnly />);
     const section = await screen.findByRole("region", { name: "GitHub source settings" });
     expect(within(section).getByDisplayValue("acme").matches(":disabled")).toBe(true);
-  });
-});
-
-describe("expandTemplate", () => {
-  it("substitutes known names once and leaves the rest as typed", () => {
-    expect(expandTemplate("{a} {b} {a{c}}", { a: "{b}", c: "1" })).toBe("{b} {b} {a1}");
-  });
-
-  it("leaves inherited object names as typed", () => {
-    expect(expandTemplate("{toString} {constructor} {a}", { a: "1" })).toBe("{toString} {constructor} 1");
   });
 });

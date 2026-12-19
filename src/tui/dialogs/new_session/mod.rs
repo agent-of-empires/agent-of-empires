@@ -1055,31 +1055,6 @@ impl NewSessionDialog {
     }
 
     #[cfg(test)]
-    pub fn focus_group(&mut self) {
-        self.more_options = true;
-        self.focused_field = self.field_indices().group;
-    }
-
-    #[cfg(test)]
-    pub fn group_picker_items(&self) -> Vec<String> {
-        self.group_picker
-            .filtered_items()
-            .into_iter()
-            .cloned()
-            .collect()
-    }
-
-    /// Rows the open Path picker is showing, after its filter.
-    #[cfg(test)]
-    pub fn recent_picker_items(&self) -> Vec<String> {
-        self.recent_picker
-            .filtered_items()
-            .into_iter()
-            .cloned()
-            .collect()
-    }
-
-    #[cfg(test)]
     pub fn group_value(&self) -> &str {
         self.group.value()
     }

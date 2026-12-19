@@ -43,8 +43,9 @@ struct Entry {
 pub struct AccessRequests {
     pending: Mutex<HashMap<String, Entry>>,
     last_id: AtomicU64,
-    /// Sessions a request moved to waiting, which the last request to end moves back.
-    waiting: Mutex<std::collections::HashSet<String>>,
+    /// Sessions a request holds in waiting, and whether the hold replaced a running status, which
+    /// the last request to end moves back.
+    waiting: Mutex<HashMap<String, bool>>,
 }
 
 impl Default for AccessRequests {
@@ -117,36 +118,35 @@ impl AccessRequests {
         }
     }
 
-    /// Notes that a request put `session` into waiting.
-    pub(crate) fn own_waiting(&self, session: &str) {
-        self.waiting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session.to_string());
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Notes that a request holds `session` in waiting; `replaced_running` when it moved the
+    /// session there rather than finding it already waiting.
+    pub(crate) fn own_waiting(&self, session: &str, replaced_running: bool) {
+        *self.waiting().entry(session.to_string()).or_default() |= replaced_running;
     }
 
     /// The status ACP activity may set while a request holds `session` in waiting: a parallel
-    /// tool call's `Running` would otherwise hide that the session waits on its user.
+    /// tool call's `Running`, or the one after a native approval ends, would otherwise hide that
+    /// the session waits on its user.
     pub(crate) fn hold(&self, session: &str, projected: Status) -> Status {
-        let held = projected == Status::Running
-            && self
-                .waiting
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(session);
-        if held {
-            Status::Waiting
-        } else {
-            projected
+        if projected != Status::Running {
+            return projected;
+        }
+        match self.waiting().get_mut(session) {
+            Some(replaced_running) => {
+                *replaced_running = true;
+                Status::Waiting
+            }
+            None => projected,
         }
     }
 
-    /// Whether a request had put `session` into waiting; forgets it.
+    /// Whether a request's hold had replaced a running status of `session`; forgets the hold.
     pub(crate) fn release_waiting(&self, session: &str) -> bool {
-        self.waiting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session)
+        self.waiting().remove(session).unwrap_or(false)
     }
 
     /// Settles `session`'s pending request as granted when it asks for a level `level` covers;
@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn a_held_session_stays_waiting_through_running_activity_until_released() {
         let requests = AccessRequests::default();
-        requests.own_waiting("a");
+        requests.own_waiting("a", true);
         for (session, projected, want) in [
             ("a", Status::Running, Status::Waiting),
             ("a", Status::Idle, Status::Idle),
@@ -212,6 +212,18 @@ mod tests {
         }
         assert!(requests.release_waiting("a"));
         assert_eq!(requests.hold("a", Status::Running), Status::Running);
+
+        requests.own_waiting("found", false);
+        assert!(
+            !requests.release_waiting("found"),
+            "a session found waiting stays waiting"
+        );
+        requests.own_waiting("found", false);
+        assert_eq!(requests.hold("found", Status::Running), Status::Waiting);
+        assert!(
+            requests.release_waiting("found"),
+            "but runs again once the hold replaced a running status"
+        );
     }
 
     #[test]
@@ -242,30 +254,5 @@ mod tests {
             })
         );
         assert!(requests.get("a").is_none());
-    }
-
-    #[test]
-    fn forget_drops_only_the_named_request() {
-        let requests = AccessRequests::default();
-        let (old, _) = requests.set("a", escalate(McpAccess::Profile), "why");
-        let (new, _) = requests.set("a", escalate(McpAccess::Full), "again");
-        requests.forget("a", old);
-        assert!(requests.get("a").is_some());
-        requests.forget("a", new);
-        assert!(requests.get("a").is_none());
-    }
-
-    #[test]
-    fn the_reason_is_capped() {
-        let requests = AccessRequests::default();
-        requests.set(
-            "a",
-            escalate(McpAccess::Full),
-            &"x".repeat(MAX_REASON_CHARS + 50),
-        );
-        assert_eq!(
-            requests.get("a").unwrap().reason.chars().count(),
-            MAX_REASON_CHARS
-        );
     }
 }

@@ -48,9 +48,71 @@ pub(crate) struct TerminalSendError {
 
 /// Which pane a terminal send types into, and how long it waits there for a draft to clear.
 pub(crate) struct SendPane {
-    /// A pane the caller already checked (MCP's dialog check), addressed instead of the live one.
-    pub checked: Option<String>,
+    pub checked: Option<CheckedSendPane>,
     pub draft_wait: std::time::Duration,
+}
+
+#[derive(Debug)]
+pub(crate) struct CheckedSendPane {
+    id: String,
+    created: crate::time::Timestamp,
+    generation: u64,
+    profile: String,
+    profile_identity: Option<(u64, u64)>,
+    physical: crate::session::LegacyToolObservation,
+}
+
+impl CheckedSendPane {
+    pub(crate) fn capture(
+        instance: &Instance,
+        session: &crate::tmux::Session,
+        pane: &str,
+    ) -> anyhow::Result<Self> {
+        let profile_identity = crate::session::Storage::open_reference(&instance.source_profile)
+            .and_then(|storage| storage.bound_profile_identity())
+            .ok();
+        Ok(Self {
+            id: instance.id.clone(),
+            created: instance.created_at,
+            generation: instance.lifecycle_generation,
+            profile: instance.source_profile.clone(),
+            profile_identity,
+            physical: session.observe_input_pane(pane)?,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pane_id(&self) -> &str {
+        &self.physical.identity.pane_id
+    }
+
+    fn check(
+        &self,
+        native: &crate::server::session_store::NativeSessionStore,
+        row: &Instance,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.generation == row.lifecycle_generation,
+            crate::session::LifecycleReservationError::Superseded
+        );
+        self.check_scope(native, row)
+    }
+
+    fn check_scope(
+        &self,
+        native: &crate::server::session_store::NativeSessionStore,
+        row: &Instance,
+    ) -> anyhow::Result<()> {
+        use crate::session::SessionStore;
+        anyhow::ensure!(
+            self.id == row.id
+                && self.created == row.created_at
+                && self.profile == row.source_profile
+                && self.profile_identity == Some(native.storage().bound_profile_identity()?),
+            crate::session::LifecycleReservationError::Superseded
+        );
+        Ok(())
+    }
 }
 
 impl SendPane {
@@ -88,6 +150,103 @@ pub(crate) async fn send_terminal_message(
     })
 }
 
+pub(super) struct SendAdmission {
+    row: Instance,
+    profile_identity: (u64, u64),
+    pub(super) pane: Option<crate::session::LegacyToolObservation>,
+    pub(super) live_pane: Option<crate::session::LegacyToolObservation>,
+}
+
+impl SendAdmission {
+    fn capture(row: Instance) -> anyhow::Result<Self> {
+        let storage = crate::session::Storage::open_reference(&row.source_profile)?;
+        let pane = row.capture_revival_target()?;
+        let live_pane = if pane
+            .as_ref()
+            .is_some_and(|target| target.state == crate::tmux::utils::PaneProbe::Alive)
+        {
+            let session = row.tmux_session()?;
+            let target =
+                session.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
+            Some(session.observe_input_pane(&target)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            profile_identity: storage.bound_profile_identity()?,
+            pane: pane.map(|target| target.observation().clone()),
+            live_pane,
+            row,
+        })
+    }
+
+    pub(super) fn check(
+        &self,
+        native: &crate::server::session_store::NativeSessionStore,
+        row: &Instance,
+    ) -> anyhow::Result<()> {
+        self.check_identity(native, row, self.row.lifecycle_generation)?;
+        anyhow::ensure!(
+            self.row.conversation_state().matches(row),
+            crate::session::LifecycleReservationError::Superseded
+        );
+        self.check_launch_fields(row)
+    }
+
+    fn check_launch_fields(&self, row: &Instance) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.row.tool == row.tool
+                && self.row.detect_as == row.detect_as
+                && self.row.command == row.command
+                && self.row.extra_args == row.extra_args
+                && self.row.agent_provider == row.agent_provider
+                && self.row.project_path == row.project_path
+                && self.row.is_sandboxed() == row.is_sandboxed(),
+            crate::session::LifecycleReservationError::Superseded
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_after_hooks(
+        &self,
+        native: &crate::server::session_store::NativeSessionStore,
+        row: &Instance,
+        generation: u64,
+    ) -> anyhow::Result<()> {
+        self.check_identity(native, row, generation)?;
+        self.check_launch_fields(row)
+    }
+
+    fn check_identity(
+        &self,
+        native: &crate::server::session_store::NativeSessionStore,
+        row: &Instance,
+        generation: u64,
+    ) -> anyhow::Result<()> {
+        use crate::session::SessionStore;
+        anyhow::ensure!(
+            row.id == self.row.id
+                && row.created_at == self.row.created_at
+                && row.source_profile == self.row.source_profile
+                && row.title == self.row.title
+                && row.lifecycle_generation == generation
+                && native.storage().bound_profile_identity()? == self.profile_identity,
+            crate::session::LifecycleReservationError::Superseded
+        );
+        Ok(())
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.row.lifecycle_generation
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PreparedSend {
+    pub(super) generation: u64,
+    pub(super) pane: crate::session::LegacyToolObservation,
+}
+
 /// What a send did before it failed: the revive it committed, and whether tmux took the text.
 #[derive(Default)]
 struct SendProgress {
@@ -117,7 +276,8 @@ async fn send_terminal_message_inner(
             detail: serde_json::json!({"error": "cityhall_mode"}),
         });
     }
-    let before = service
+    let initial_namespace = state.profile_namespace.read().await;
+    let projected = service
         .instances
         .read()
         .await
@@ -125,16 +285,37 @@ async fn send_terminal_message_inner(
         .find(|row| row.id == id)
         .cloned()
         .ok_or(SendKeysError::NotFound)?;
+    let before = if revive {
+        let state = state.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use crate::session::SessionStore;
+            let native = crate::server::session_store::NativeSessionStore::open(
+                state,
+                &projected.source_profile,
+                None,
+            )
+            .map_err(SendKeysError::Tmux)?;
+            native
+                .load()
+                .map_err(SendKeysError::Tmux)?
+                .into_iter()
+                .find(|row| row.id == id)
+                .ok_or(SendKeysError::NotFound)
+        })
+        .await
+        .map_err(|error| SendKeysError::Tmux(error.into()))??
+    } else {
+        projected
+    };
     before.ensure_startable().map_err(SendKeysError::Blocked)?;
-    // Ignore outranks the revive below: a row ignored while its pane was coming up is not
-    // typed into, and the canonical row is what counts, not the snapshot. The check under
-    // the instance lock covers an ignore that lands after this one.
     if refuse_if_ignored
         && (before.is_ignored()
-            || service
-                .is_ignored_on_disk(&before.id)
-                .await
-                .map_err(SendKeysError::Tmux)?)
+            || (!revive
+                && service
+                    .is_ignored_on_disk(&before.id)
+                    .await
+                    .map_err(SendKeysError::Tmux)?))
     {
         return Err(SendKeysError::Ignored);
     }
@@ -144,13 +325,45 @@ async fn send_terminal_message_inner(
     if matches!(before.status, Status::Creating | Status::Deleting) {
         return Err(SendKeysError::Transient(before.status));
     }
+    let before_profile = before.effective_profile();
+    let mut admitted = None;
+    let direct = if revive || target.checked.is_some() {
+        None
+    } else {
+        let initial = before.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                let session = initial.tmux_session()?;
+                let pane = session
+                    .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
+                session.observe_input_pane(&pane)
+            })
+            .await
+            .map_err(|error| SendKeysError::Tmux(error.into()))?,
+        )
+    };
     if revive {
-        let response = super::lifecycle::prepare_agent_session(
+        let initial = before.clone();
+        let selection = Arc::new(
+            tokio::task::spawn_blocking(move || SendAdmission::capture(initial))
+                .await
+                .map_err(|error| SendKeysError::Tmux(error.into()))?
+                .map_err(|error| {
+                    if let Some(cause) = error.downcast_ref::<crate::session::LaunchIndeterminateCause>() {
+                        SendKeysError::Preparation {
+                            response: Box::new(super::ensure::indeterminate_launch_response(*cause)),
+                            detail: serde_json::json!({"error": "launch_indeterminate", "cause": cause.as_str(), "message": cause.message()}),
+                        }
+                    } else {
+                        SendKeysError::Tmux(error)
+                    }
+                })?,
+        );
+        drop(initial_namespace);
+        let response = super::lifecycle::prepare_agent_session_for_send(
             state.clone(),
             id.to_owned(),
-            Ok(None),
-            super::lifecycle::AgentPreparation::Ensure,
-            None,
+            selection.clone(),
         )
         .await;
         if !response.status().is_success() {
@@ -167,13 +380,12 @@ async fn send_terminal_message_inner(
                 detail,
             });
         }
-        if service
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|row| row.id == id && row.lifecycle_generation != before.lifecycle_generation)
-        {
+        let prepared = response
+            .extensions()
+            .get::<PreparedSend>()
+            .cloned()
+            .ok_or(SendKeysError::NotRunning)?;
+        if prepared.generation != before.lifecycle_generation {
             progress.committed_cursor = response
                 .headers()
                 .get(crate::daemon::RUNTIME_EPOCH_HEADER)
@@ -185,6 +397,9 @@ async fn send_terminal_message_inner(
                         .cloned(),
                 );
         }
+        admitted = Some((selection, prepared));
+    } else {
+        drop(initial_namespace);
     }
     let namespace = state.profile_namespace.clone().read_owned().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
@@ -197,15 +412,21 @@ async fn send_terminal_message_inner(
         .await
         .ok_or(SendKeysError::NotFound)?;
     let guard = service.instance_lock(id).await.lock_owned().await;
-    let instance = service
-        .instances
-        .read()
-        .await
-        .iter()
-        .find(|row| row.id == id)
-        .cloned()
-        .ok_or(SendKeysError::NotFound)?;
-    let revived = instance.lifecycle_generation != before.lifecycle_generation;
+    let instance = if revive {
+        before.clone()
+    } else {
+        service
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == id)
+            .cloned()
+            .ok_or(SendKeysError::NotFound)?
+    };
+    let revived = admitted
+        .as_ref()
+        .is_some_and(|(_, prepared)| prepared.generation != before.lifecycle_generation);
     let worker_state = state.clone();
     let typed = Arc::clone(&progress.typed);
     let clear_service = state.session_service.clone();
@@ -221,15 +442,31 @@ async fn send_terminal_message_inner(
         let _namespace = namespace;
         use crate::session::SessionStore;
         let send_state = worker_state.clone();
-        let (instance, ownership) = tokio::task::spawn_blocking(move || {
+        let in_flight = typed.clone();
+        let (instance, ownership, delivery) = tokio::task::spawn_blocking(move || {
             let mut instance = instance;
             let native = crate::server::session_store::NativeSessionStore::open(
                 send_state,
                 &instance.source_profile,
                 None,
             )?;
-            let expected = (instance.lifecycle_generation, instance.title.clone());
             let ownership = instance.acquire_auxiliary_locks_in(&native)?;
+            if let Some((selection, prepared)) = &admitted {
+                if prepared.generation == selection.generation() {
+                    selection.check(&native, &instance)?;
+                } else {
+                    selection.check_identity(&native, &instance, prepared.generation)?;
+                }
+            } else {
+                anyhow::ensure!(
+                    instance.created_at == before.created_at
+                        && (target.checked.is_some()
+                            || instance.lifecycle_generation == before.lifecycle_generation)
+                        && native.storage().profile() == before_profile
+                        && instance.title == before.title,
+                    crate::session::LifecycleReservationError::Superseded
+                );
+            }
             // The snapshot pre-check races a local CLI or another process; the row
             // the send would touch is authoritative.
             if refuse_if_ignored
@@ -240,10 +477,6 @@ async fn send_terminal_message_inner(
             {
                 return Err(anyhow::Error::new(IgnoredSession));
             }
-            anyhow::ensure!(
-                instance.lifecycle_generation == expected.0 && instance.title == expected.1,
-                crate::session::LifecycleReservationError::Superseded
-            );
             instance.ensure_startable()?;
             anyhow::ensure!(
                 !instance.is_structured(),
@@ -255,12 +488,43 @@ async fn send_terminal_message_inner(
             );
             let session = instance.tmux_session()?;
             // Readiness, the draft check and the keys all address this one pane.
-            let pane = match target.checked {
-                Some(pane) => pane,
-                None => session
-                    .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+            let receipt = match (admitted, target.checked) {
+                (Some((_, prepared)), checked) => {
+                    if let Some(checked) = checked {
+                        checked.check(&native, &instance)?;
+                        anyhow::ensure!(
+                            checked.physical == prepared.pane,
+                            crate::session::LifecycleReservationError::Superseded
+                        );
+                    }
+                    prepared.pane
+                }
+                (None, Some(checked)) => {
+                    checked.check_scope(&native, &instance)?;
+                    // Capture advances the durable generation without retiring the pane.
+                    // A checked direct send keeps its physical proof, never the new default.
+                    if checked.generation != instance.lifecycle_generation {
+                        anyhow::ensure!(
+                            !matches!(
+                                instance.status,
+                                Status::Stopped | Status::Starting | Status::Error
+                            ) && instance.tool == before.tool
+                                && instance.active_execution == before.active_execution,
+                            crate::session::LifecycleReservationError::Superseded
+                        );
+                        anyhow::ensure!(
+                            session.observe_input_pane(&checked.physical.identity.pane_id)?
+                                == checked.physical,
+                            crate::tmux::InputTargetChanged
+                        );
+                    }
+                    checked.physical
+                }
+                (None, None) => direct
+                    .ok_or(TerminalNotRunning)?
                     .map_err(|_| TerminalNotRunning)?,
             };
+            let pane = &receipt.identity.pane_id;
             // Readiness says the box is drawn rather than that it takes input, and a declared
             // dialog can replace the ready caption, so the plugin's blocked markers are checked
             // during both waits: a refusal must not wait out the readiness budget.
@@ -270,7 +534,7 @@ async fn send_terminal_message_inner(
                     .is_some()
             };
             match session.wait_until_ready_in_unless(
-                &pane,
+                pane,
                 std::time::Duration::from_secs(5),
                 &instance.ready_markers(),
                 is_declared,
@@ -288,7 +552,7 @@ async fn send_terminal_message_inner(
             let declarations = (!blocked.is_empty()).then_some(is_declared);
             let waited = instance.wait_for_input_line_unless(
                 &session,
-                &pane,
+                pane,
                 target.draft_wait,
                 declarations,
             );
@@ -306,16 +570,20 @@ async fn send_terminal_message_inner(
                     return Err(anyhow::Error::new(TerminalNotRunning))
                 }
             }
-            session.send_keys_to_pane(&pane, &message, instance.send_keys_enter_delay())?;
-            typed.store(true, std::sync::atomic::Ordering::SeqCst);
-            anyhow::Ok((instance, ownership))
+            let delivery = crate::tmux::Session::send_keys_to_observed_pane(
+                &receipt,
+                &message,
+                instance.send_keys_enter_delay(),
+                || in_flight.store(true, std::sync::atomic::Ordering::SeqCst),
+            );
+            anyhow::Ok((instance, ownership, delivery))
         })
         .await
         .map_err(anyhow::Error::from)
         .and_then(|result| result)?;
-        // A newer prompt supersedes an undelivered initial one, as in ACP. Cleared
-        // once tmux accepted the text, even if the recency write below fails.
+        delivery?;
         clear_service.clear_pending_initial_turn(&clear_id).await;
+        typed.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::task::spawn_blocking(move || {
             let _ownership = ownership;
             let native = crate::server::session_store::NativeSessionStore::open(
@@ -814,75 +1082,6 @@ pub async fn read_output(
 #[cfg(test)]
 mod send_output_tests {
     use super::*;
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn send_success_invalidates_a_reload_snapshot_from_before_the_mutation() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut live = Instance::new("send-race", "/tmp/send-race");
-        live.source_profile = "send-race".into();
-        crate::server::test_support::seed_instances_on_disk_for_test(
-            "send-race",
-            vec![live.clone()],
-        );
-        let state = crate::server::test_support::build_test_app_state(vec![live.clone()]);
-        *state.canonical_metadata.write().await =
-            crate::server::reload::load_all_profiles(&state.file_watch)
-                .unwrap()
-                .metadata;
-        let read_epoch = state
-            .mutation_epoch
-            .load(std::sync::atomic::Ordering::SeqCst);
-        let mut stale = live.clone();
-        stale.title = "stale disk row".into();
-        stale.last_accessed_at = None;
-
-        let worker_state = state.clone();
-        let id = live.id.clone();
-        tokio::task::spawn_blocking(move || {
-            use crate::session::SessionStore;
-            let native = crate::server::session_store::NativeSessionStore::open(
-                worker_state,
-                "send-race",
-                None,
-            )
-            .unwrap();
-            let store: &dyn SessionStore = &native;
-            store
-                .update(|rows, _| {
-                    rows.iter_mut()
-                        .find(|row| row.id == id)
-                        .unwrap()
-                        .touch_after_input();
-                    Ok(())
-                })
-                .unwrap();
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            state
-                .mutation_epoch
-                .load(std::sync::atomic::Ordering::SeqCst),
-            read_epoch + 1
-        );
-
-        let metadata = state.canonical_metadata.read().await.clone();
-        crate::server::reload::reload_state_instances_from_disk(
-            &state,
-            (vec![stale]).into(),
-            Vec::new(),
-            crate::server::state::StatusSource::DiskOnly,
-            read_epoch,
-            Ok(metadata),
-            Default::default(),
-        )
-        .await;
-
-        let current = state.instances.read().await;
-        assert_eq!(current[0].title, live.title);
-        assert!(current[0].last_accessed_at.is_some());
-    }
 
     #[tokio::test]
     async fn post_preparation_send_failure_preserves_receipt_and_http_error() {

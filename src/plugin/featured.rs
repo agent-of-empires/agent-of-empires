@@ -178,6 +178,7 @@ versions = { "1.0" = "sha256:aaa", "1.1" = "sha256:bbb" }
                 "gh:agent-of-empires/plugin-freebuf",
             ),
             ("agent-of-empires.omp", "gh:agent-of-empires/plugin-omp"),
+            ("agent-of-empires.desks", "gh:agent-of-empires/plugin-desks"),
         ];
         for (id, source) in expected {
             let entry = index.get(id).unwrap_or_else(|| panic!("{id} is listed"));

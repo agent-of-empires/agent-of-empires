@@ -15,6 +15,7 @@
  */
 
 import * as acp from "@agentclientprotocol/sdk";
+import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
   streamText,
@@ -25,7 +26,7 @@ import {
   type StoppedBy,
 } from "ai";
 import { z } from "zod";
-import { appendTurn, createTranscript, loadTranscript } from "./transcript.ts";
+import { appendHistory, createTranscript, loadTranscript } from "./transcript.ts";
 import { toolCallMeta } from "./aoeMeta.ts";
 import { classifyKind } from "./toolKind.ts";
 import { acpFailure } from "./acpError.ts";
@@ -33,12 +34,33 @@ import { createAgentStream } from "./transport.ts";
 import { DEFAULT_MODEL, pickModel } from "./model.ts";
 import { shellInvocation } from "./shell.ts";
 import { budgetExhausted, cutoffNotice, maxSteps } from "./stepBudget.ts";
+import { EditError, applyEdit, type EditResult } from "./editTool.ts";
+import {
+  discoverSkills,
+  readSkill,
+  readUnderRoots,
+  skillRoots,
+  type SkillEntry,
+} from "./skills.ts";
+import {
+  elideOldToolOutput,
+  turnMessages,
+  type StoredMessage,
+  type TurnEvent,
+} from "./history.ts";
+import { serializeMutation, throwIfAborted } from "./fileQueue.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
   modelId: string;
   /** Conversation history accumulated across turns within this session. */
   messages: ModelMessage[];
+  /** Skills found at session start, keyed by their frontmatter name. */
+  skills: Map<string, SkillEntry>;
+  /** The skills catalog as a system prompt, or `null` when there are none. */
+  instructions: string | null;
+  /** The directories `Skill` searches, so `Read` can reach their files. */
+  skillDirs: string[];
 }
 
 // ponytail: one Node process serves exactly one ACP connection, so a
@@ -64,15 +86,39 @@ async function handlePrompt(
     .map((c) => c.text)
     .join("\n");
 
-  session.messages.push({ role: "user", content: userText });
+  const userMessage: StoredMessage = { role: "user", content: userText };
+  session.messages.push(userMessage as unknown as ModelMessage);
 
-  const tools = buildTools(params.sessionId, client);
+  const tools = buildTools(params.sessionId, client, session, abortSignal);
+  const committed: StoredMessage[] = [];
+  let turnPersisted = false;
+  const persistTurn = async () => {
+    if (turnPersisted) return;
+    turnPersisted = true;
+    const artifactDir = process.env.AOE_ARTIFACT_DIR;
+    if (!artifactDir) return;
+    try {
+      const records = committed.length
+        ? [userMessage, ...committed]
+        : [{ ...userMessage, complete: true }];
+      await appendHistory(
+        artifactDir,
+        params.sessionId,
+        records as unknown as ModelMessage[],
+      );
+    } catch (err) {
+      process.stderr.write(`[aoe-agent] transcript persist failed: ${err}\n`);
+    }
+  };
 
   try {
     const model = pickModel(session.modelId);
     const stepBudget = maxSteps();
     const result = streamText({
       model,
+      // A system message is not a valid entry in `messages`, so the catalog
+      // goes here.
+      instructions: session.instructions ?? undefined,
       messages: session.messages,
       tools,
       // Model steps allowed in one user turn, so the agent can compose
@@ -85,92 +131,124 @@ async function handlePrompt(
     const update = (update: Record<string, unknown>) =>
       client.notify("session/update", { sessionId: params.sessionId, update });
 
-    let assistantBuffer = "";
     let finishReason: FinishReason | undefined;
     let stoppedBy: StoppedBy | undefined;
-    for await (const part of result.fullStream) {
-      if (abortSignal.aborted) break;
-      switch (part.type) {
-        case "text-delta": {
-          const delta =
-            (part as { text?: string }).text ??
-            (part as { textDelta?: string }).textDelta ??
-            "";
-          if (!delta) break;
-          assistantBuffer += delta;
-          await update({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: delta },
-          });
-          break;
-        }
-        case "tool-call": {
-          const name = part.toolName;
-          await update({
-            sessionUpdate: "tool_call",
-            toolCallId: part.toolCallId,
-            title: name,
-            kind: classifyKind(name),
-            status: "pending",
-            rawInput: part.input as Record<string, unknown>,
-            _meta: toolCallMeta(part.toolCallId, name),
-          });
-          break;
-        }
-        case "tool-result":
-        case "tool-error": {
-          const failed = part.type === "tool-error";
-          await update({
-            sessionUpdate: "tool_call_update",
-            toolCallId: part.toolCallId,
-            status: failed ? "failed" : "completed",
-            rawOutput: failed
-              ? { error: String(part.error) }
-              : serialiseToolOutput(part.output),
-          });
-          break;
-        }
-        case "finish": {
-          finishReason = part.finishReason;
-          stoppedBy = part.stoppedBy;
-          break;
-        }
-        case "error": {
-          const err = (part as { error: unknown }).error;
-          throw err instanceof Error ? err : new Error(String(err));
-        }
-        default:
-          break;
+    const turnEvents: TurnEvent[] = [];
+    // The SDK names each model call's boundary, so a step's calls stay with
+    // the step that made them instead of leaking into the next one.
+    let step = 0;
+    let historyCommitted = false;
+    const commitHistory = () => {
+      if (historyCommitted) return;
+      historyCommitted = true;
+      // Keep the turn's tool calls and their results in the history, so a
+      // follow-up prompt builds on what this session read, ran and edited
+      // instead of re-exploring the repository. One message pair per tool
+      // step keeps the order the turn took them in. A cancelled or failed
+      // turn still keeps the calls and results it completed; unanswered
+      // calls are dropped.
+      for (const message of turnMessages(turnEvents)) {
+        session.messages.push(message as unknown as ModelMessage);
+        committed.push(message as unknown as StoredMessage);
       }
-    }
+      session.messages = elideOldToolOutput(
+        session.messages as unknown as StoredMessage[],
+      ) as unknown as ModelMessage[];
+    };
 
-    // Anthropic rejects an assistant message with empty content, so skip
-    // persisting blank turns (tool-only rounds and cancellations both leave
-    // the buffer empty) to keep the next prompt's history valid.
-    if (assistantBuffer) {
-      session.messages.push({ role: "assistant", content: assistantBuffer });
+    try {
+      for await (const part of result.fullStream) {
+        if (abortSignal.aborted) break;
+        switch (part.type) {
+          case "start-step": {
+            step += 1;
+            break;
+          }
+          case "text-delta": {
+            const delta =
+              (part as { text?: string }).text ??
+              (part as { textDelta?: string }).textDelta ??
+              "";
+            if (!delta) break;
+            turnEvents.push({ kind: "text", step, text: delta });
+            await update({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: delta },
+            });
+            break;
+          }
+          case "tool-call": {
+            const name = part.toolName;
+            turnEvents.push({
+              kind: "call",
+              step,
+              call: {
+                toolCallId: part.toolCallId,
+                toolName: name,
+                input: part.input,
+                invalid:
+                  (part as { invalid?: boolean }).invalid === true
+                    ? true
+                    : undefined,
+              },
+            });
+            await update({
+              sessionUpdate: "tool_call",
+              toolCallId: part.toolCallId,
+              title: name,
+              kind: classifyKind(name),
+              status: "pending",
+              rawInput: part.input as Record<string, unknown>,
+              _meta: toolCallMeta(part.toolCallId, name),
+            });
+            break;
+          }
+          case "tool-result":
+          case "tool-error": {
+            const failed = part.type === "tool-error";
+            turnEvents.push({
+              kind: "result",
+              step,
+              result: {
+                toolCallId: part.toolCallId,
+                toolName: part.toolName,
+                output: part.type === "tool-error" ? part.error : part.output,
+                failed,
+              },
+            });
+            await update({
+              sessionUpdate: "tool_call_update",
+              toolCallId: part.toolCallId,
+              status: failed ? "failed" : "completed",
+              rawOutput: failed
+                ? { error: String(part.error) }
+                : serialiseToolOutput(part.output),
+            });
+            break;
+          }
+          case "finish": {
+            finishReason = part.finishReason;
+            stoppedBy = part.stoppedBy;
+            break;
+          }
+          case "error": {
+            const err = (part as { error: unknown }).error;
+            throw err instanceof Error ? err : new Error(String(err));
+          }
+          default:
+            break;
+        }
+      }
+    } finally {
+      // A later stream error must not drop the tool calls that already ran,
+      // and a failed or cancelled turn must reach the transcript before the
+      // next load, or a resume loses that turn's context.
+      commitHistory();
+      await persistTurn();
     }
 
     if (abortSignal.aborted) {
       return { stopReason: "cancelled" };
-    }
-
-    // Persist only completed text exchanges, so the on-disk transcript stays
-    // strictly alternating and never carries a dangling user turn across a
-    // restart. Cancelled/errored and tool-only turns are skipped. Non-fatal:
-    // a failed write must not fail the turn.
-    const artifactDir = process.env.AOE_ARTIFACT_DIR;
-    if (artifactDir && assistantBuffer) {
-      try {
-        await appendTurn(
-          artifactDir,
-          params.sessionId,
-          userText,
-          assistantBuffer,
-        );
-      } catch (err) {
-        process.stderr.write(`[aoe-agent] transcript persist failed: ${err}\n`);
-      }
     }
 
     session.pendingPrompt = null;
@@ -187,6 +265,7 @@ async function handlePrompt(
     }
     return { stopReason: "end_turn" };
   } catch (err) {
+    await persistTurn();
     session.pendingPrompt = null;
     if (abortSignal.aborted) {
       return { stopReason: "cancelled" };
@@ -218,20 +297,30 @@ async function call<T>(method: string, run: () => Promise<T>): Promise<T> {
 }
 
 /**
- * Tool palette: Read, Write, Bash. Each tool's execute() body issues
- * an ACP request back to aoe and returns the result. The model never
- * sees the file system or shell directly.
+ * Tool palette: Read, Write, Edit, Bash, Skill. Each tool's execute() body
+ * issues an ACP request back to aoe and returns the result, except `Skill`: it
+ * reads the skill file itself, because the ACP `fs/*` requests are scoped to
+ * the session worktree and skills live outside it.
  */
-function buildTools(sessionId: string, client: acp.AgentContext) {
+function buildTools(
+  sessionId: string,
+  client: acp.AgentContext,
+  session: SessionState,
+  signal: AbortSignal,
+) {
+  const skills = session.skills;
   return {
     Read: tool({
-      description: "Read a text file from the session's working directory.",
+      description:
+        "Read a text file from the session's working directory or from a skill directory.",
       inputSchema: z.object({
         path: z.string().describe("Absolute path to the file to read."),
       }),
-      execute: async ({ path }) => {
+      execute: async ({ path: target }) => {
+        const local = readUnderRoots(session.skillDirs, target);
+        if (local !== null) return { content: local };
         const result = await call("fs/read_text_file", () =>
-          client.request("fs/read_text_file", { sessionId, path }),
+          client.request("fs/read_text_file", { sessionId, path: target }),
         );
         return { content: result.content };
       },
@@ -243,12 +332,75 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
         path: z.string().describe("Absolute path of the file to write."),
         content: z.string().describe("Full text content to write."),
       }),
-      execute: async ({ path, content }) => {
-        await call("fs/write_text_file", () =>
-          client.request("fs/write_text_file", { sessionId, path, content }),
-        );
-        return { ok: true };
-      },
+      execute: ({ path: target, content }) =>
+        serializeMutation(async () => {
+          throwIfAborted(signal);
+          await call("fs/write_text_file", () =>
+            client.request("fs/write_text_file", {
+              sessionId,
+              path: target,
+              content,
+            }),
+          );
+          return { ok: true };
+        }),
+    }),
+    Edit: tool({
+      description:
+        "Replace an exact string in an existing file. Prefer this over Write: it changes only the text you name, so the file keeps everything else. old_string must occur exactly once unless replace_all is set.",
+      inputSchema: z.object({
+        path: z.string().describe("Absolute path of the file to edit."),
+        old_string: z
+          .string()
+          .describe("Exact text to replace, including its indentation."),
+        new_string: z.string().describe("Text to put in its place."),
+        replace_all: z
+          .boolean()
+          .optional()
+          .describe("Replace every occurrence instead of requiring a unique one."),
+      }),
+      execute: ({ path: target, old_string, new_string, replace_all }) =>
+        serializeMutation(async () => {
+          // The read may wait behind another Edit, so check again before
+          // touching the disk: a cancelled turn must not change a file.
+          throwIfAborted(signal);
+          const file = await call("fs/read_text_file", () =>
+            client.request("fs/read_text_file", {
+              sessionId,
+              path: target,
+            }),
+          );
+          throwIfAborted(signal);
+          // A refusal is an error, so the card shows the failure instead of a
+          // diff for a file that did not change.
+          const edited: EditResult = applyEdit(
+            file.content,
+            old_string,
+            new_string,
+            replace_all,
+          );
+          throwIfAborted(signal);
+          const current = await call("fs/read_text_file", () =>
+            client.request("fs/read_text_file", {
+              sessionId,
+              path: target,
+            }),
+          );
+          if (current.content !== file.content) {
+            throw new EditError(
+              "file changed while editing; read it again and retry",
+            );
+          }
+          throwIfAborted(signal);
+          await call("fs/write_text_file", () =>
+            client.request("fs/write_text_file", {
+              sessionId,
+              path: target,
+              content: edited.content,
+            }),
+          );
+          return { ok: true, replacements: edited.replacements };
+        }),
     }),
     Bash: tool({
       description:
@@ -291,6 +443,40 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
         }
       },
     }),
+    ...(skills.size > 0
+      ? {
+          Skill: tool({
+            description:
+              "Read a skill's full instructions. Use the name listed in the skills message at the start of the conversation.",
+            inputSchema: z.object({
+              name: z.string().describe("Name of the skill to read."),
+            }),
+            execute: async ({ name }) => {
+              const entry = skills.get(name);
+              if (!entry) {
+                return {
+                  error: "unknown skill",
+                  available: [...skills.keys()],
+                };
+              }
+              const content = readSkill(entry);
+              if (content === null) {
+                return {
+                  error: "unreadable skill",
+                  name: entry.name,
+                  path: entry.path,
+                };
+              }
+              // The directory lets the model resolve paths the skill refers to.
+              return {
+                name: entry.name,
+                directory: path.dirname(entry.path),
+                content,
+              };
+            },
+          }),
+        }
+      : {}),
   };
 }
 
@@ -302,11 +488,34 @@ function serialiseToolOutput(output: unknown): Record<string, unknown> {
 }
 
 function startSession(sessionId: string, messages: ModelMessage[]): void {
+  // Discovered once per session: a skill added mid-session is picked up by the
+  // next session, not by every prompt. The catalog lives in this one message so
+  // the tool descriptions stay free of it.
+  const roots = skillRoots(process.env);
+  const skills = discoverSkills(roots);
+  const catalog = new Map<string, SkillEntry>();
+  for (const skill of skills) {
+    if (!catalog.has(skill.name)) catalog.set(skill.name, skill);
+  }
   sessions.set(sessionId, {
     pendingPrompt: null,
     modelId: process.env.AOE_AGENT_MODEL ?? DEFAULT_MODEL,
     messages,
+    skills: catalog,
+    instructions: catalog.size ? skillPreamble(catalog) : null,
+    skillDirs: roots,
   });
+}
+
+/** The catalog message, kept short: it is paid for on every request. */
+function skillPreamble(skills: Map<string, SkillEntry>): string {
+  const lines = [...skills.values()].map(
+    (skill) => `- ${skill.name}: ${skill.description}`,
+  );
+  return [
+    "Skills are available. When a task matches one, call the Skill tool with its name to read the full instructions.",
+    ...lines,
+  ].join("\n");
 }
 
 function randomHexId(): string {
@@ -356,7 +565,12 @@ function main() {
       const artifactDir = process.env.AOE_ARTIFACT_DIR;
       if (!artifactDir) throw new Error("Session persistence is unavailable");
       const messages = await loadTranscript(artifactDir, params.sessionId);
-      startSession(params.sessionId, messages);
+      startSession(
+        params.sessionId,
+        elideOldToolOutput(
+          messages as unknown as StoredMessage[],
+        ) as unknown as ModelMessage[],
+      );
       return {};
     })
     .onRequest("session/set_mode", () => ({}))

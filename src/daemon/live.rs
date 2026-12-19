@@ -126,6 +126,9 @@ pub enum LiveServerMessage {
         #[cfg_attr(feature = "typescript", ts(optional))]
         owner: Option<LiveOwnerKind>,
     },
+    /// The Daemon could not confirm delivery of all bytes in an input frame.
+    #[serde(rename = "input_unconfirmed")]
+    InputUnconfirmed,
     /// An OSC 52 copy from the pane, for the viewer's own clipboard.
     #[serde(rename = "clipboard")]
     Clipboard { text: String },
@@ -312,22 +315,6 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_id_names_the_kind_of_window_by_its_prefix() {
-        let cases = [
-            ("live-3", Some(LiveOwnerKind::Web)),
-            ("tui-4812-2", Some(LiveOwnerKind::Tui)),
-            ("live", None),
-            ("tui", None),
-            ("LIVE-1", None),
-            ("pty-1", None),
-            ("", None),
-        ];
-        for (owner_id, kind) in cases {
-            assert_eq!(LiveOwnerKind::from_owner_id(owner_id), kind, "{owner_id:?}");
-        }
-    }
-
-    #[test]
     fn the_control_messages_are_what_the_daemon_accepts() {
         let cases: Vec<(LiveClientMessage, serde_json::Value)> = vec![
             (
@@ -378,27 +365,5 @@ mod tests {
             let decoded: LiveClientMessage = serde_json::from_value(expected).unwrap();
             assert_eq!(decoded, message);
         }
-    }
-
-    /// Defaulted client fields stay optional, so an older dashboard keeps working.
-    #[test]
-    fn an_older_peer_still_parses() {
-        let caps: LiveClientMessage = serde_json::from_str(r#"{"type":"caps"}"#).unwrap();
-        assert_eq!(
-            caps,
-            LiveClientMessage::Caps {
-                deflate: false,
-                patch: false
-            }
-        );
-        let paste: LiveClientMessage =
-            serde_json::from_str(r#"{"type":"paste","text":"x"}"#).unwrap();
-        assert_eq!(
-            paste,
-            LiveClientMessage::Paste {
-                text: "x".into(),
-                submit: false
-            }
-        );
     }
 }

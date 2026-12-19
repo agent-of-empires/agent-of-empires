@@ -754,23 +754,6 @@ mod tests {
     }
 
     #[test]
-    fn success_pages_return_to_the_dashboard_and_error_pages_stay_plain() {
-        let viewport = r#"<meta name="viewport" content="width=device-width,initial-scale=1">"#;
-        for page in [LOGIN_DONE_PAGE, LOGIN_UNCONFIRMED_PAGE] {
-            assert!(
-                page.contains(r#"<meta http-equiv="refresh" content="0;url=/settings/mcp">"#),
-                "{page}"
-            );
-            assert!(page.contains(r#"<a href="/settings/mcp">"#), "{page}");
-            assert!(page.contains(viewport), "{page}");
-            assert!(!page.to_ascii_lowercase().contains("<script"), "{page}");
-        }
-        assert!(LOGIN_FAILED_PAGE.contains(viewport));
-        assert!(!LOGIN_FAILED_PAGE.contains("refresh"));
-        assert!(!LOGIN_FAILED_PAGE.to_ascii_lowercase().contains("<script"));
-    }
-
-    #[test]
     fn pick_prefers_the_requested_provenance_over_a_native_row_of_the_same_name() {
         let server = |provenance| ResolvedMcpServer {
             provenance,

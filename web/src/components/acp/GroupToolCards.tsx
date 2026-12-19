@@ -5,6 +5,7 @@ import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { Layers } from "lucide-react";
 
 import type { ToolCall } from "../../lib/acpTypes";
+import { useAgentProfile } from "../../lib/agentProfileContext";
 import {
   isActiveAgent,
   isStoppable,
@@ -123,10 +124,11 @@ export function AsyncSubagentCard({ tool }: { tool: ToolCall }) {
   const agent = useBackgroundAgentFor(tool.id);
   const roster = useSubagentFor(tool.id);
   const openPane = useOpenBackgroundAgentsPane();
+  const profile = useAgentProfile();
   const stoppable = (!agent || isActiveAgent(agent)) && isStoppable(roster);
   const record = useMemo(
-    () => (agent ? fromBackground(agent) : { ...fromInline(tool, undefined, [], roster), background: true }),
-    [agent, tool, roster],
+    () => (agent ? fromBackground(agent) : { ...fromInline(tool, undefined, [], roster, profile), background: true }),
+    [agent, tool, roster, profile],
   );
   return (
     <SubagentDetail
@@ -151,7 +153,11 @@ export function AsyncSubagentCard({ tool }: { tool: ToolCall }) {
  *  only reports a final result (opencode, or a delegation with no calls yet). */
 export function SubagentCard({ tool, result, children }: ToolCardProps & { children: ToolCardProps[] }) {
   const roster = useSubagentFor(tool.id);
-  const record = useMemo(() => fromInline(tool, result, children, roster), [tool, result, children, roster]);
+  const profile = useAgentProfile();
+  const record = useMemo(
+    () => fromInline(tool, result, children, roster, profile),
+    [tool, result, children, roster, profile],
+  );
   return (
     <>
       <SubagentDetail record={record} stopChildId={isStoppable(roster) ? roster.session_id : undefined} />

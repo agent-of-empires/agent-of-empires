@@ -1,0 +1,137 @@
+// Settings layout at 1440px: untitled content keeps the page's 760px, a titled section is two columns (240px heading,
+// 640px rows) 920px wide, and with a mouse the config key never adds a line to a row, yet always has room to show its
+// copy button. Across 768px, focus on the Back that closes Settings moves to the other layout's Back. jsdom can't lay
+// out, so this spec measures in a browser.
+
+import { test, expect } from "./helpers/mockedTest";
+import { mockSettingsApis } from "./helpers/apiMocks";
+import type { Locator, Page } from "@playwright/test";
+
+const IDLE_SUMMARY = "A Structured view Session with no turn running for this long stops its Agent.";
+const SCHEMA = [
+  {
+    section: "session",
+    field: "yolo_mode_default",
+    label: "Start in Yolo mode",
+    widget: { kind: "toggle" },
+    web_tab: "defaults",
+    summary: "New Sessions approve the Agent's permission prompts on their own.",
+  },
+  {
+    section: "acp",
+    field: "auto_stop_idle_secs",
+    label: "Stop Idle Structured view Sessions after",
+    widget: { kind: "number", min: 0 },
+    web_tab: "defaults",
+    summary: IDLE_SUMMARY,
+  },
+].map((d) => ({
+  category: d.section,
+  description: "",
+  advanced: false,
+  profile_overridable: false,
+  validation: { rule: "none" },
+  web_write: { policy: "allow" },
+  ...d,
+}));
+const SETTINGS = () => ({ session: {}, acp: { auto_stop_idle_secs: 3600 } });
+
+async function open(page: Page, tab: string, first: string) {
+  await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+  await mockSettingsApis(page, { schema: SCHEMA, settings: SETTINGS, about: () => ({ platform: "linux" }) });
+  await page.goto(`/settings/${tab}`);
+  await expect(page.getByText(first, { exact: true })).toBeVisible();
+}
+
+const box = async (l: Locator) => (await l.boundingBox())!;
+const row = (page: Page, key: string) => page.locator(`[data-settings-field="${key}"]`);
+const card = (page: Page, section: string) => page.locator(`[data-settings-section="${section}"] > div`).first();
+test.use({ viewport: { width: 1440, height: 960 } });
+
+test("untitled rows keep 760px, and a titled section is a 240px heading column beside 640px rows", async ({ page }) => {
+  await open(page, "defaults", "Start in Yolo mode");
+  const title = await box(page.getByRole("heading", { name: "Defaults", level: 2 }));
+  const session = await box(card(page, "session"));
+  expect(Math.round(session.x - title.x)).toBe(0);
+  expect(Math.round(session.width)).toBe(760);
+  const heading = await box(page.getByRole("heading", { name: "Structured view" }));
+  const acp = await box(card(page, "acp"));
+  expect(Math.round(acp.x - heading.x)).toBe(280);
+  expect(Math.round(acp.width)).toBe(640);
+});
+
+test("with a mouse the key sits after a long label's tag, adding no line before the summary", async ({ page }) => {
+  await open(page, "defaults", "Start in Yolo mode");
+  const r = row(page, "acp.auto_stop_idle_secs");
+  const tag = await box(r.getByText("Structured view only"));
+  const key = await box(r.getByText("acp.auto_stop_idle_secs", { exact: true }));
+  const summary = await box(r.getByText(IDLE_SUMMARY));
+  expect(Math.abs(key.y + key.height / 2 - (tag.y + tag.height / 2))).toBeLessThanOrEqual(3);
+  // A key on a line of its own puts about 24px here.
+  expect(summary.y - (tag.y + tag.height)).toBeLessThanOrEqual(10);
+});
+
+test("focus on the Back that closes Settings follows it across 768px both ways, and nothing else takes it", async ({
+  page,
+}) => {
+  await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+  await mockSettingsApis(page, { schema: SCHEMA, settings: SETTINGS });
+  await page.setViewportSize({ width: 767, height: 900 });
+  await page.goto("/settings");
+  const phoneBack = page.getByTestId("settings-header").getByRole("button", { name: "Back", exact: true });
+  const wideBack = page.getByRole("banner").getByRole("button", { name: "Back", exact: true });
+  await phoneBack.focus();
+  await page.setViewportSize({ width: 768, height: 900 });
+  await expect(wideBack).toBeFocused();
+  await page.setViewportSize({ width: 767, height: 900 });
+  await expect(phoneBack).toBeFocused();
+  // Focus on nothing stays there in both directions.
+  await phoneBack.blur();
+  await page.setViewportSize({ width: 768, height: 900 });
+  await expect(wideBack).toBeVisible();
+  await page.setViewportSize({ width: 767, height: 900 });
+  await expect(phoneBack).toBeVisible();
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+});
+
+test("with a mouse a focused copy button shows whole where its line leaves under 30px, adding no line", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 960 });
+  await open(page, "defaults", "Start in Yolo mode");
+  const r = row(page, "acp.auto_stop_idle_secs");
+  const tag = await box(r.getByText("Structured view only"));
+  expect((await box(r.getByText(IDLE_SUMMARY))).y - (tag.y + tag.height)).toBeLessThanOrEqual(10);
+  const button = r.getByRole("button", { name: "Copy config key" });
+  expect((await box(button.locator("xpath=../.."))).width).toBeLessThan(30);
+  await button.focus();
+  const b = await box(button);
+  const over = await box(button.locator(".."));
+  expect(b.x).toBeGreaterThanOrEqual(over.x - 0.5);
+  expect(b.x + b.width).toBeLessThanOrEqual(over.x + over.width + 0.5);
+  const hit = await page.evaluate(
+    ([x, y]) => document.elementFromPoint(x, y)?.closest("button")?.getAttribute("aria-label"),
+    [b.x + b.width / 2, b.y + b.height / 2],
+  );
+  expect(hit).toBe("Copy config key");
+  // Its 4px focus ring (index.css) shows whole, within the gap before the control column.
+  const ring = await button.evaluate((btn) => {
+    const r = btn.getBoundingClientRect();
+    const column = btn.closest(".col-start-1")!.getBoundingClientRect();
+    let clippedBy = null;
+    for (let e = btn.parentElement; e && !clippedBy; e = e.parentElement) {
+      const q = e.getBoundingClientRect();
+      if (getComputedStyle(e).overflowX !== "visible" && (r.left - 4 < q.left || r.right + 4 > q.right))
+        clippedBy = e.className;
+    }
+    return { clippedBy, pastGap: r.right + 4 - (column.right + 16) };
+  });
+  expect(ring.clippedBy).toBeNull();
+  expect(ring.pastGap).toBeLessThanOrEqual(0);
+  // Left of the button, where the box reaches back over the line's end, a click still goes to what is under it.
+  const underEdge = await button.evaluate((btn) => {
+    const r = btn.parentElement!.getBoundingClientRect();
+    return btn.parentElement!.contains(document.elementFromPoint(r.left + 1, r.top + r.height / 2));
+  });
+  expect(underEdge).toBe(false);
+});
