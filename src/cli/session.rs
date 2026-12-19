@@ -2794,6 +2794,11 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("The project path is not valid UTF-8"))?;
         }
     }
+    eprintln!(
+        "Attaching '{}' to '{}'; this can take several minutes.",
+        terminal_text(&project),
+        terminal_text(&row.title)
+    );
     let body = AttachProjectBody {
         project,
         attach_existing_branch: args.attach_existing_branch,
@@ -2870,9 +2875,10 @@ fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
 }
 
 fn unknown_add_project_outcome(id: &str) -> anyhow::Error {
+    let id = super::terminal_text(id);
     anyhow::anyhow!(
-        "Project attachment outcome unconfirmed for session '{}'; inspect it with `aoe session show --json` on the same Daemon and profile before retrying",
-        super::terminal_text(id),
+        "Project attachment outcome unconfirmed for session '{id}'; inspect it with `aoe session show --json {}` on the same Daemon and profile before retrying",
+        shell_words::quote(&id),
     )
 }
 

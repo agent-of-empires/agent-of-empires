@@ -302,6 +302,26 @@ impl GitWorktree {
         }
     }
 
+    /// Roll back an unchanged branch without reaping another worktree's registration.
+    pub(crate) fn delete_created_branch(&self, branch: &str, expected: git2::Oid) -> Result<()> {
+        let repo = open_repo_at(&self.repo_path)?;
+        match repo.find_branch(branch, git2::BranchType::Local) {
+            Ok(current) if current.get().target() == Some(expected) => {}
+            Ok(_) => {
+                return Err(GitError::WorktreeCommandFailed(format!(
+                    "branch '{branch}' changed after creation"
+                )))
+            }
+            Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let output = run_git(&self.repo_path, ["branch", "-D", "--", branch])?;
+        if !output.status.success() {
+            return Err(super::command_failed(&output));
+        }
+        Ok(())
+    }
+
     /// The first registered checkout path holding `branch`, including a stale
     /// locked entry whose checkout no longer exists.
     pub(crate) fn worktree_path_for_branch(&self, branch: &str) -> Result<Option<PathBuf>> {

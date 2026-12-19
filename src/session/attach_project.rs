@@ -47,6 +47,7 @@ use std::path::{Path, PathBuf};
 use crate::time::Timestamp;
 use anyhow::{bail, Context, Result};
 
+use super::anchored_fs::AnchoredDir;
 use super::builder;
 use super::instance::{WorkspaceInfo, WorkspaceRepo};
 use super::storage::Storage;
@@ -590,11 +591,21 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
     } = plan;
     let git_wt = GitWorktree::new(main_repo_path.clone())?.with_init_submodules(init_submodules);
 
-    // Order matters for rollback: the workspace directory first (so there is something to clean
-    // up), then the session's own repo, then the new one.
-    let created_dir = !workspace_dir.exists();
-    std::fs::create_dir_all(&workspace_dir)
-        .with_context(|| format!("could not create the workspace {}", workspace_dir.display()))?;
+    let created_dir = (|| -> std::io::Result<bool> {
+        if let Some(parent) = workspace_dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::create_dir(&workspace_dir) {
+            Ok(()) => Ok(true),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists && workspace_dir.is_dir() =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    })()
+    .with_context(|| format!("could not create the workspace {}", workspace_dir.display()))?;
 
     let mut undo = Undo {
         workspace_dir: created_dir.then(|| workspace_dir.clone()),
@@ -612,12 +623,26 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
         Conversion::Append { .. } => None,
         Conversion::MoveIn { primary, from, .. } => {
             let to = PathBuf::from(&primary.worktree_path);
-            let primary_git = GitWorktree::new(PathBuf::from(&primary.main_repo_path))?;
-            match primary_git.move_worktree(from, &to) {
-                Ok(moved) => move_warning = moved.into_warning(),
+            let moved = (|| -> Result<_> {
+                let original = AnchoredDir::open_traversal(from)?;
+                let primary_git = GitWorktree::new(PathBuf::from(&primary.main_repo_path))?;
+                let moved = primary_git.move_worktree(from, &to).map_err(|error| {
+                    let error = anyhow::Error::new(error);
+                    match verify_checkout(from, &original) {
+                        Ok(()) => error,
+                        Err(probe) => error.context(AttachRollbackIncomplete(format!("{probe:#}"))),
+                    }
+                })?;
+                Ok((original, moved))
+            })();
+            match moved {
+                Ok((original, moved)) => {
+                    move_warning = moved.into_warning();
+                    undo.moved_primary = Some((primary.main_repo_path.clone(), to, original));
+                }
                 Err(e) => {
                     let warnings = undo.run();
-                    return Err(rollback_error(e.into(), warnings, false)).with_context(|| {
+                    return Err(rollback_error(e, warnings, false)).with_context(|| {
                         format!(
                             "could not move this session's worktree into {}",
                             workspace_dir.display()
@@ -625,7 +650,6 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
                     });
                 }
             }
-            undo.moved_primary = Some((primary.main_repo_path.clone(), to, from.clone()));
             Some(primary.clone())
         }
         Conversion::WorktreePrimary {
@@ -718,9 +742,8 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
             repo,
             warnings,
             moved_to,
-            workspace_info: workspace_info.clone(),
+            workspace_info,
         },
-        workspace_info,
         undo,
     })
 }
@@ -732,7 +755,7 @@ fn create_attach_worktree(
     branch: &str,
     create_branch: bool,
     base: Option<&str>,
-    undo: &mut Option<builder::CreatedWorktree>,
+    undo: &mut Option<CreatedCheckout>,
 ) -> Result<Vec<String>> {
     let mut created = crate::git::WorktreeCreation::default();
     let result = git.create_worktree_tracked(branch, path, create_branch, base, &mut created);
@@ -746,15 +769,41 @@ fn create_attach_worktree(
                 path.display(),
             ))));
     }
-    if created.checkout_created || created.branch_created {
-        *undo = Some(builder::CreatedWorktree {
+    if created.checkout_created || created.branch_created.is_some() {
+        let directory = if created.checkout_created {
+            Some(AnchoredDir::open_traversal(path).with_context(|| {
+                AttachRollbackIncomplete(format!(
+                    "could not verify created checkout {}",
+                    path.display()
+                ))
+            })?)
+        } else {
+            None
+        };
+        *undo = Some(CreatedCheckout {
             path: path.to_path_buf(),
             main_repo_path: repo.to_path_buf(),
-            checkout_created: created.checkout_created,
-            owned_branch: created.branch_created.then(|| branch.to_owned()),
+            directory,
+            owned_branch: created.branch_created.map(|tip| (branch.to_owned(), tip)),
         });
     }
     result.map_err(Into::into)
+}
+
+struct CreatedCheckout {
+    path: PathBuf,
+    main_repo_path: PathBuf,
+    directory: Option<AnchoredDir>,
+    owned_branch: Option<(String, git2::Oid)>,
+}
+
+fn verify_checkout(path: &Path, original: &AnchoredDir) -> Result<()> {
+    anyhow::ensure!(
+        AnchoredDir::open_traversal(path)?.same_directory(original)?,
+        "checkout at {} changed during attachment",
+        path.display()
+    );
+    Ok(())
 }
 
 /// Filesystem work done by [`execute`], in the order it has to be undone.
@@ -765,10 +814,10 @@ struct Undo {
     /// Only set when [`execute`] created it, so appending to an existing workspace
     /// never removes the directory the session already lives in.
     workspace_dir: Option<PathBuf>,
-    /// `(main_repo, moved_to, move_back_to)`.
-    moved_primary: Option<(String, PathBuf, PathBuf)>,
-    created_primary: Option<builder::CreatedWorktree>,
-    added: Option<builder::CreatedWorktree>,
+    /// `(main_repo, moved_to, original_checkout)`.
+    moved_primary: Option<(String, PathBuf, AnchoredDir)>,
+    created_primary: Option<CreatedCheckout>,
+    added: Option<CreatedCheckout>,
 }
 
 impl Undo {
@@ -781,8 +830,11 @@ impl Undo {
         {
             match GitWorktree::new(created.main_repo_path.clone()) {
                 Ok(git) => {
-                    if created.checkout_created {
-                        if let Err(error) = git.remove_worktree(&created.path, true) {
+                    if let Some(directory) = &created.directory {
+                        let removed = verify_checkout(&created.path, directory).and_then(|()| {
+                            git.remove_worktree(&created.path, true).map_err(Into::into)
+                        });
+                        if let Err(error) = removed {
                             warnings.push(format!(
                                 "could not remove {}: {error}",
                                 created.path.display()
@@ -790,8 +842,8 @@ impl Undo {
                             continue;
                         }
                     }
-                    if let Some(branch) = &created.owned_branch {
-                        if let Err(error) = git.delete_branch(branch) {
+                    if let Some((branch, tip)) = &created.owned_branch {
+                        if let Err(error) = git.delete_created_branch(branch, *tip) {
                             warnings.push(format!(
                                 "could not delete created branch '{branch}': {error}"
                             ));
@@ -804,24 +856,25 @@ impl Undo {
                 )),
             }
         }
-        if let Some((main_repo, from, back_to)) = &self.moved_primary {
-            match GitWorktree::new(PathBuf::from(main_repo)) {
-                Ok(git) => match git.move_worktree(from, back_to) {
-                    Ok(moved) => warnings.extend(moved.into_warning().map(|warning| {
-                        format!(
-                            "{} is degraded after moving back to {}: {warning}",
-                            from.display(),
-                            back_to.display()
-                        )
-                    })),
-                    Err(error) => warnings.push(format!(
-                        "could not move {} back to {}: {error}",
+        if let Some((main_repo, from, original)) = &self.moved_primary {
+            let back_to = original.path();
+            let moved = (|| -> Result<_> {
+                verify_checkout(from, original)?;
+                let git = GitWorktree::new(PathBuf::from(main_repo))?;
+                Ok(git.move_worktree(from, back_to)?)
+            })();
+            match moved {
+                Ok(moved) => warnings.extend(moved.into_warning().map(|warning| {
+                    format!(
+                        "{} is degraded after moving back to {}: {warning}",
                         from.display(),
                         back_to.display()
-                    )),
-                },
+                    )
+                })),
                 Err(error) => warnings.push(format!(
-                    "could not open {main_repo} to restore the primary worktree: {error}"
+                    "could not move {} back to {}: {error}",
+                    from.display(),
+                    back_to.display()
                 )),
             }
         }
@@ -863,8 +916,6 @@ fn rollback_error(error: anyhow::Error, warnings: Vec<String>, confirm: bool) ->
 /// attempt filesystem cleanup and report every failed inverse operation.
 pub struct PreparedAttach {
     pub outcome: AttachOutcome,
-    /// The workspace the session becomes, ready for the caller to persist.
-    pub workspace_info: WorkspaceInfo,
     undo: Undo,
 }
 
@@ -876,12 +927,6 @@ impl PreparedAttach {
     /// moved into the workspace.
     pub fn rollback(&self) -> Vec<String> {
         self.undo.run()
-    }
-
-    /// Where the session's working directory ends up, for the caller to persist
-    /// alongside `workspace_info`.
-    pub fn project_path(&self) -> &str {
-        &self.workspace_info.workspace_dir
     }
 }
 
@@ -914,6 +959,10 @@ pub fn attach(
 #[derive(Debug, thiserror::Error)]
 #[error("project attachment metadata could not be persisted")]
 pub(crate) struct AttachPersistFailed;
+
+#[derive(Debug, thiserror::Error)]
+#[error("could not confirm attachment metadata; filesystem effects were not rolled back")]
+pub(crate) struct AttachMetadataUnconfirmed;
 
 type DiffBaseState<'a> = (Option<&'a str>, u64, Vec<(&'a str, Option<&'a str>, u64)>);
 
@@ -998,18 +1047,17 @@ pub(crate) fn attach_planned(
     }
     let prepared = execute(&fresh, refreshed)?;
 
-    let id = session_id.to_string();
-    let workspace = prepared.workspace_info.clone();
-    let new_project_path = prepared.project_path().to_string();
-    let converted = prepared.outcome.moved_to.is_some();
-    let mut write_may_have_started = false;
-    let persisted = storage.update(|instances, _groups| {
+    let id = session_id;
+    let mut workspace = Some(prepared.outcome.workspace_info.clone());
+    let mut moved_to = prepared.outcome.moved_to.clone();
+    let mut staged = false;
+    let persisted = storage.commit_attachment(&mut |instances, _groups| {
         let inst = instances
             .iter_mut()
             .find(|i| i.id == id)
             .with_context(|| format!("session not found: {id}"))?;
         anyhow::ensure!(
-            !converted || !conversation_cannot_follow(inst),
+            moved_to.is_none() || !conversation_cannot_follow(inst),
             "'{}' now resumes a conversation bound to its current working directory; \
              conversion cannot be committed",
             inst.title
@@ -1020,14 +1068,12 @@ pub(crate) fn attach_planned(
             diff_base_state(inst) == diff_base_state(&fresh),
             "diff base changed while preparing project attachment"
         );
-        inst.workspace_info = Some(workspace);
-        if converted {
-            // The session now works in the workspace directory, and its old single-repo worktree
-            // record is superseded by the entry for that same repo inside `workspace_info.repos`.
+        inst.workspace_info = workspace.take();
+        if let Some(new_project_path) = moved_to.take() {
             inst.project_path = new_project_path;
             inst.worktree_info = None;
         }
-        write_may_have_started = true;
+        staged = true;
         Ok(())
     });
 
@@ -1035,11 +1081,31 @@ pub(crate) fn attach_planned(
         if e.is::<super::SessionCommitApplied>() {
             return Err(e).context("attached project metadata is durable, but canonical publication failed; filesystem effects were not rolled back");
         }
-        // A storage error after validation can occur after sessions.json was replaced.
-        if write_may_have_started || e.is::<super::NativeStoreUnavailable>() {
-            return Err(e).context(super::NativeStoreUnavailable).context(
-                "could not confirm attachment metadata; filesystem effects were not rolled back",
-            );
+        if e.is::<super::NativeStoreUnavailable>() {
+            return Err(e).context("could not verify session placement for attachment rollback");
+        }
+        if staged {
+            // Bypass the runtime cache, not the bound store or the lifecycle lock.
+            let unchanged = match storage.storage().load_complete_with_groups() {
+                Ok((rows, _)) => rows.iter().any(|row| {
+                    row.id == id
+                        && row.lifecycle_generation == fresh.lifecycle_generation
+                        && row.lifecycle_reservation.is_none()
+                        && row.project_path == fresh.project_path
+                        && row.worktree_info == fresh.worktree_info
+                        && row.all_repos() == fresh.all_repos()
+                        && row.workspace_info.as_ref().map(|ws| &ws.workspace_dir)
+                            == fresh.workspace_info.as_ref().map(|ws| &ws.workspace_dir)
+                }),
+                Err(read_error) => {
+                    tracing::warn!(target: "session.attach", session = %id,
+                        error = %format_args!("{read_error:#}"), "could not verify session placement after attachment write failed");
+                    false
+                }
+            };
+            if !unchanged {
+                return Err(e).context(AttachMetadataUnconfirmed);
+            }
         }
         let warnings = prepared.rollback();
         return Err(rollback_error(e, warnings, true))
@@ -1709,9 +1775,40 @@ mod tests {
         let Err(error) = execute(&inst, plan) else {
             panic!("Git must refuse a branch that another worktree checked out");
         };
-        assert!(error.is::<AttachRollbackIncomplete>(), "{error:#}");
-        assert!(!error.is::<AttachRolledBack>());
+        assert!(error.is::<AttachRolledBack>(), "{error:#}");
         assert!(other_checkout.join(".git").exists());
+        assert_eq!(
+            GitWorktree::get_current_branch(&other_checkout).unwrap(),
+            "featx"
+        );
+        assert_eq!(
+            std::fs::read_to_string(session_wt.join("wip.txt")).unwrap(),
+            "in progress"
+        );
+
+        git_in(
+            &frontend,
+            &["worktree", "remove", other_checkout.to_str().unwrap()],
+        );
+        let plan =
+            super::plan(&inst, "attach-rollback", &frontend, ExistingBranch::Attach).unwrap();
+        let prepared = execute(&inst, plan).unwrap();
+        let attached = Path::new(&prepared.outcome.repo.worktree_path);
+        GitWorktree::new(frontend.clone())
+            .unwrap()
+            .move_worktree(attached, &other_checkout)
+            .unwrap();
+        git_in(
+            &frontend,
+            &["worktree", "add", "--detach", attached.to_str().unwrap()],
+        );
+        let concurrent_file = attached.join("concurrent");
+        std::fs::write(&concurrent_file, "keep").unwrap();
+        let warnings = prepared.rollback();
+        assert!(warnings
+            .iter()
+            .any(|message| message.contains("changed during attachment")));
+        assert!(concurrent_file.exists() && other_checkout.join(".git").exists());
         assert_eq!(
             std::fs::read_to_string(session_wt.join("wip.txt")).unwrap(),
             "in progress"
@@ -1761,6 +1858,7 @@ mod tests {
         let prepared = execute(&inst, plan).expect("the worktree must be created");
 
         let primary = prepared
+            .outcome
             .workspace_info
             .repos
             .iter()
@@ -1777,6 +1875,7 @@ mod tests {
         // The repo being attached has no base of its own to inherit: the
         // session's override applied to the session's checkout, not to it.
         let added = prepared
+            .outcome
             .workspace_info
             .repos
             .iter()

@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::session::attach_project::{AttachOutcome, ExistingBranch};
+use crate::session::attach_project::{
+    AttachMetadataUnconfirmed, AttachOutcome, AttachRollbackIncomplete, ExistingBranch,
+};
 
 use super::AppState;
 
@@ -175,11 +177,14 @@ pub(crate) async fn attach_project(
     let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => {
+            if error.is::<AttachMetadataUnconfirmed>() {
+                return Err(unconfirmed(id, &error));
+            }
             // Only restore a rejected/precommit conversion. A durable write
             // whose canonical adoption failed must not be 'undone' on disk.
             if !error.is::<crate::session::SessionCommitApplied>()
                 && !error.is::<crate::session::NativeStoreUnavailable>()
-                && !error.is::<crate::session::attach_project::AttachRollbackIncomplete>()
+                && !error.is::<AttachRollbackIncomplete>()
             {
                 let warnings =
                     restore_after_failure(state, id, &profile, quiesced, was_running && restarts)
@@ -263,10 +268,9 @@ where
         action(&store)
     })
     .await?;
-    if result
-        .as_ref()
-        .is_err_and(|error| error.is::<crate::session::attach_project::AttachRollbackIncomplete>())
-    {
+    if result.as_ref().is_err_and(|error| {
+        error.is::<AttachRollbackIncomplete>() || error.is::<AttachMetadataUnconfirmed>()
+    }) {
         state
             .mark_reload_failure(crate::daemon::RuntimeHealth::Degraded {
                 code: crate::daemon::ReloadFailureCode::ProfileData,
@@ -371,6 +375,80 @@ async fn spawn_worker(state: &Arc<AppState>, id: &str) -> WorkerOutcome {
 mod tests {
     use super::*;
     use crate::server::test_support as support;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn attachment_distinguishes_failure_before_and_after_store_replacement(
+    ) -> anyhow::Result<()> {
+        use crate::session::{Instance, Status, Storage, WorktreeInfo};
+        for replaced in [false, true] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let root = tempfile::tempdir()?;
+            let (main, _) = crate::git::test_support::init_repo();
+            let (added, _) = crate::git::test_support::init_repo();
+            let old = root.path().join("checkout");
+            crate::git::GitWorktree::new(main.path().into())?
+                .create_worktree("feature", &old, true, None)?;
+            std::fs::write(old.join("uncommitted"), "keep")?;
+            let mut row = Instance::new("Attach write failure", old.to_str().unwrap());
+            row.source_profile = "default".into();
+            row.status = Status::Stopped;
+            row.worktree_info = Some(WorktreeInfo {
+                branch: "feature".into(),
+                main_repo_path: main.path().to_str().unwrap().into(),
+                managed_by_aoe: true,
+                created_at: crate::time::Timestamp::now(),
+                base_branch: None,
+            });
+            let id = row.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            let state = support::build_test_app_state(vec![row.clone()]);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let source = added.path().to_path_buf();
+            let error = run_blocking(&state, "default", &id, move |storage| {
+                use crate::session::attach_project::{attach_planned, plan};
+                let plan = plan(&row, "default", &source, ExistingBranch::Refuse)?;
+                let disk = storage.storage();
+                let _failure = (!replaced).then(|| disk.fail_writes_for_test());
+                if replaced {
+                    crate::session::anchored_fs::FAIL_SYNC_ONCE
+                        .set(disk.sessions_path().parent().map(Path::to_path_buf));
+                }
+                attach_planned(storage, &row.id, &row, plan, None)
+            })
+            .await
+            .unwrap_err();
+            let durable = Storage::open_unwatched("default")?.load()?.remove(0);
+            let branch_exists =
+                crate::git::GitWorktree::new(added.path().into())?.branch_exists("feature")?;
+            let healthy =
+                *state.canonical_health.read().await == crate::daemon::RuntimeHealth::Healthy;
+            assert_eq!(branch_exists, replaced, "{error:#}");
+            assert_eq!(healthy, !replaced, "{error:#}");
+            if replaced {
+                assert!(error.is::<AttachMetadataUnconfirmed>(), "{error:#}");
+                assert!(format!("{error:#}").contains("injected anchored directory sync failure"));
+                assert!(!old.exists());
+                let repos = durable.all_repos();
+                assert!(Path::new(&repos[1].worktree_path).join(".git").exists());
+                assert_eq!(
+                    std::fs::read_to_string(
+                        Path::new(&repos[0].worktree_path).join("uncommitted")
+                    )?,
+                    "keep"
+                );
+            } else {
+                assert!(
+                    error.is::<crate::session::attach_project::AttachRolledBack>(),
+                    "{error:#}"
+                );
+                assert_eq!(durable.project_path, old.to_str().unwrap());
+                assert!(durable.workspace_info.is_none());
+                assert_eq!(std::fs::read_to_string(old.join("uncommitted"))?, "keep");
+            }
+        }
+        Ok(())
+    }
 
     /// #4116: an archive committed while the restarted worker's `before_session` hook runs
     /// refuses the respawn instead of launching the archived row.

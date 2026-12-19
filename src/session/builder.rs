@@ -166,13 +166,13 @@ impl InstancePlan {
                         info.base_branch.as_deref(),
                         &mut created,
                     );
-                    if created.checkout_created || created.branch_created {
+                    if created.checkout_created || created.branch_created.is_some() {
                         info.managed_by_aoe = true;
                         self.result.created_worktree = Some(CreatedWorktree {
                             path,
                             main_repo_path,
                             checkout_created: created.checkout_created,
-                            owned_branch: created.branch_created.then(|| info.branch.clone()),
+                            owned_branch: created.branch_created.map(|_| info.branch.clone()),
                         });
                     }
                     self.result.warnings.extend(outcome?);
@@ -607,13 +607,13 @@ impl WorkspacePlan {
         let mut errors = Vec::new();
         for ((plan, result), repo) in plans.iter().zip(parallel_results).zip(&mut info.repos) {
             repo.managed_by_aoe = plan.created.checkout_created;
-            repo.branch_preexisting = !plan.created.branch_created;
-            if plan.created.checkout_created || plan.created.branch_created {
+            repo.branch_preexisting = plan.created.branch_created.is_none();
+            if plan.created.checkout_created || plan.created.branch_created.is_some() {
                 created_worktrees.push(CreatedWorktree {
                     path: plan.worktree_subdir.clone(),
                     main_repo_path: plan.main_repo_path.clone(),
                     checkout_created: plan.created.checkout_created,
-                    owned_branch: plan.created.branch_created.then(|| branch.to_string()),
+                    owned_branch: plan.created.branch_created.map(|_| branch.to_string()),
                 });
             }
             match result {

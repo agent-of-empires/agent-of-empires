@@ -580,8 +580,17 @@ async fn add_project_remote_requires_the_fence_and_never_replays_a_lost_receipt(
         assert_ne!(result.exit, 0);
         assert!(result.stderr.contains(expected), "{}", result.stderr);
         if supports_attach && !forbidden {
-            assert!(result.stderr.contains("aoe session show --json"));
+            assert!(result.stderr.contains("aoe session show --json selected"));
         }
+        let progress = "Attaching 'frontend' to 'Shared'; this can take several minutes.";
+        assert_eq!(
+            result.stderr.matches(progress).count(),
+            usize::from(supports_attach)
+        );
+        if supports_attach {
+            assert!(result.stderr.find(progress).unwrap() < result.stderr.find(expected).unwrap());
+        }
+        assert!(result.stdout.is_empty(), "{}", result.stdout);
         assert!(!result.stderr.contains("private-daemon-path"));
         let requests = captured.lock().unwrap();
         assert_eq!(requests.len(), usize::from(supports_attach));

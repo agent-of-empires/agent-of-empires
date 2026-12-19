@@ -414,6 +414,7 @@ impl NativeSessionStore {
         mutation: &mut SessionMutation<'_>,
         status: Option<super::reload::StatusCommit>,
         highest_seq: Option<(&str, u64)>,
+        attachment_checks_write: bool,
     ) -> Result<()> {
         self.check_source()?;
         let reload = self
@@ -430,11 +431,15 @@ impl NativeSessionStore {
             }
         };
         let mut rejected = false;
+        let mut staged = false;
         let mut commit = || {
             transition.update_with_snapshot(&self.storage, |rows, groups| {
-                self.validate_launch_identity(rows)
-                    .and_then(|()| mutation(rows, groups))
-                    .inspect_err(|_| rejected = true)
+                let result = self
+                    .validate_launch_identity(rows)
+                    .and_then(|()| mutation(rows, groups));
+                staged = result.is_ok();
+                rejected = result.is_err();
+                result
             })
         };
         let result = match highest_seq {
@@ -458,7 +463,7 @@ impl NativeSessionStore {
         let ((), rows, groups) = match result {
             Ok(committed) => committed,
             Err(error) => {
-                if !rejected
+                if !(rejected || attachment_checks_write && staged)
                     && !error.is::<StopHistoryAdvanced>()
                     && !error.is::<NativeStoreUnavailable>()
                 {
@@ -496,6 +501,7 @@ impl NativeSessionStore {
             mutation,
             Some(super::reload::StatusCommit::Lifecycle),
             Some((id, boundary)),
+            false,
         )
     }
 
@@ -698,7 +704,21 @@ impl SessionStore for NativeSessionStore {
     }
 
     fn commit(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, Some(super::reload::StatusCommit::Lifecycle), None)
+        self.commit_with_status(
+            mutation,
+            Some(super::reload::StatusCommit::Lifecycle),
+            None,
+            false,
+        )
+    }
+
+    fn commit_attachment(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_with_status(
+            mutation,
+            Some(super::reload::StatusCommit::Lifecycle),
+            None,
+            true,
+        )
     }
 
     fn commit_launch_ready(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
@@ -706,11 +726,12 @@ impl SessionStore for NativeSessionStore {
             mutation,
             Some(super::reload::StatusCommit::LaunchReady),
             None,
+            false,
         )
     }
 
     fn commit_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, None, None)
+        self.commit_with_status(mutation, None, None, false)
     }
 
     fn migrate_sandbox_store(

@@ -3,10 +3,11 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 use serial_test::parallel;
 
-use crate::harness::{session_by_title, TuiTestHarness};
+use crate::harness::{session_by_title, wait_until, TuiTestHarness};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = std::process::Command::new("git")
@@ -34,6 +35,70 @@ fn init_repo(path: &Path) {
     std::fs::write(path.join("README.md"), "x").expect("seed file");
     git(path, &["add", "."]);
     git(path, &["commit", "-qm", "init"]);
+}
+
+#[test]
+#[parallel]
+fn failed_worktree_checkout_releases_branch_and_restores_agent() {
+    let mut h = TuiTestHarness::new("add_project_checkout_failure");
+    h.use_claude_agent();
+    let backend = h.home_path().join("backend");
+    let frontend = h.home_path().join("frontend");
+    init_repo(&backend);
+    init_repo(&frontend);
+    std::fs::write(frontend.join(".gitattributes"), "*.md filter=broken\n").unwrap();
+    git(&frontend, &["add", ".gitattributes"]);
+    git(&frontend, &["commit", "-qm", "require checkout filter"]);
+    git(&frontend, &["config", "filter.broken.smudge", "false"]);
+    git(&frontend, &["config", "filter.broken.required", "true"]);
+
+    h.run_cli_ok(&["hooks", "approve"]);
+    let id = h.add_session(&[
+        backend.to_str().unwrap(),
+        "-t",
+        "Live",
+        "-w",
+        "feat/recovery",
+        "-b",
+        "--no-workspace",
+        "--cmd-override",
+        "sleep 600",
+    ]);
+    h.run_cli_ok(&["session", "start", &id]);
+    let tmux = agent_of_empires::tmux::Session::generate_name(&id, "Live");
+    assert!(h.tmux_has_session(&tmux));
+    wait_until(Duration::from_secs(8), Duration::from_millis(100), || {
+        let row: serde_json::Value =
+            serde_json::from_str(&h.run_cli_ok(&["session", "show", "--json", &id])).unwrap();
+        let status = row["status"].as_str().unwrap();
+        matches!(status, "idle" | "unknown")
+            .then_some(())
+            .ok_or_else(|| format!("agent status is {status}"))
+    });
+    let before = h.read_sessions();
+    let old = session_by_title(&before, "Live")["project_path"]
+        .as_str()
+        .unwrap();
+    std::fs::write(Path::new(old).join("uncommitted"), "keep").unwrap();
+    let stderr = h.run_cli_err(&["session", "add-project", &id, frontend.to_str().unwrap()]);
+    let branch_left = agent_of_empires::git::GitWorktree::new(frontend.clone())
+        .unwrap()
+        .branch_exists("feat/recovery")
+        .unwrap();
+    let pane_restored = h.tmux_has_session(&tmux);
+    assert!(
+        !branch_left && pane_restored,
+        "branch left: {branch_left}; agent restored: {pane_restored}; {stderr}"
+    );
+    assert!(stderr.contains("smudge filter broken failed"), "{stderr}");
+    let after = h.read_sessions();
+    let session = session_by_title(&after, "Live");
+    assert_eq!(session["project_path"], old);
+    assert!(session["workspace_info"].is_null());
+    assert_eq!(
+        std::fs::read_to_string(Path::new(old).join("uncommitted")).unwrap(),
+        "keep"
+    );
 }
 
 /// A branch that already exists in the repo being attached is refused, because
