@@ -12,7 +12,7 @@ const FOLDER_REFUSED = "agent_folder_trust_refused";
 const PLAIN: Record<string, string> = {
   [FOLDER]: "Claude Code is asking whether to trust this folder, so the prompt was not typed.",
   [FOLDER_REFUSED]:
-    "Claude Code is asking whether to trust this folder although pre-trust is on: AoE could not mark it trusted, and the Daemon log says why. The prompt was not typed.",
+    "Claude Code is asking whether to trust this folder although pre-trust is on: AoE could not mark it trusted, and the Daemon log may say why. The prompt was not typed.",
   agent_bypass_not_accepted:
     "Claude Code is waiting for Bypass Permissions to be accepted once. Open the Session and accept it.",
 };
