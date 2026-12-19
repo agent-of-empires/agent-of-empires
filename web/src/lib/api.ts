@@ -1078,6 +1078,11 @@ export interface PluginAgentProfile {
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
   free_text_options?: FreeTextOptions | null;
+  clear_aliases?: string[];
+  compact_aliases?: string[];
+  clear_requires_driven_reset?: boolean | null;
+  yolo_mode_id?: string | null;
+  legacy_mode_fallback?: boolean | null;
 }
 
 export interface PluginAcpDeclaration {

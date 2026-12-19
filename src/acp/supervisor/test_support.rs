@@ -116,6 +116,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
                 container: None,
+                pinned: None,
             },
         );
         drop(workers);
@@ -250,6 +251,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
         self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
             .await;
+    }
+
+    /// Pin `execution` for `agent` on the session's installed fixture worker.
+    pub(crate) async fn test_pin(
+        &self,
+        session_id: &str,
+        agent: &str,
+        execution: crate::acp::agent_profiles::Execution,
+    ) {
+        self.workers
+            .lock()
+            .await
+            .get_mut(session_id)
+            .unwrap()
+            .pinned = Some(super::Classified {
+            agent: agent.into(),
+            execution,
+        });
     }
 
     /// A fake worker whose command loop records every command it receives.
@@ -428,6 +447,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
                 container,
+                pinned: None,
             },
         );
         lease
@@ -676,6 +696,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         artifact_dir: None,
         proxy: None,
         degraded: None,
+        execution: None,
         adapter_compat: None,
         sandbox_info: None,
         workspace_info: None,

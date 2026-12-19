@@ -2,7 +2,7 @@
 
 use super::acp_client::ProxySpec;
 use super::install_hints::AOE_AGENT_BINARY;
-use super::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
+use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -208,7 +208,14 @@ impl AgentRegistry {
                     })
                     .map(move |entry| (plugin, entry))
             })
-            .filter_map(|(plugin, entry)| Some((plugin, entry.tool.as_str(), entry.acp.as_ref()?)))
+            .filter_map(|(plugin, entry)| {
+                Some((
+                    plugin,
+                    entry.tool.as_str(),
+                    entry.acp.as_ref()?,
+                    entry.profile.as_ref(),
+                ))
+            })
             .collect();
         // Every name the built-in rows answer to, taken before a takeover removes any row.
         let reserved: std::collections::HashSet<String> = self
@@ -241,7 +248,7 @@ impl AgentRegistry {
         let claims = |name: &str| {
             candidates
                 .iter()
-                .filter(|(_, tool, acp)| {
+                .filter(|(_, tool, acp, _)| {
                     (acp.id == name || acp.aliases.iter().any(|a| a == name))
                         && (!reserved.contains(name)
                             || owners.contains(&(tool.to_string(), name.to_string())))
@@ -254,20 +261,20 @@ impl AgentRegistry {
                 .find(|name| reserved.contains(*name) && !replaced.contains(name))
                 .cloned()
         };
-        for (index, (plugin, tool, acp)) in candidates.iter().enumerate() {
+        for (index, (plugin, tool, acp, profile)) in candidates.iter().enumerate() {
             let ambiguous = std::iter::once(&acp.id)
                 .chain(&acp.aliases)
                 .any(|name| claims(name) > 1)
                 || candidates
                     .iter()
-                    .filter(|(_, other, _)| other == tool)
+                    .filter(|(_, other, _, _)| other == tool)
                     .count()
                     > 1
                 || candidates
                     .iter()
                     .enumerate()
                     .filter(|(other, _)| *other != index)
-                    .any(|(_, (_, other_tool, other))| {
+                    .any(|(_, (_, other_tool, other, _))| {
                         (!reserved.contains(*tool)
                             && (other.id == *tool || other.aliases.iter().any(|a| a == tool)))
                             || (!reserved.contains(*other_tool)
@@ -296,7 +303,7 @@ impl AgentRegistry {
                 .filter_map(|id| self.agents.get(id))
                 .min_by_key(|builtin| (builtin.id != *tool, builtin.id.as_str()))
                 .map(|builtin| builtin.spec.clone());
-            let agent = match ResolvedAcpAgent::from_plugin(
+            let mut agent = match ResolvedAcpAgent::from_plugin(
                 plugin.id(),
                 plugin.dir.as_deref(),
                 tool,
@@ -322,7 +329,9 @@ impl AgentRegistry {
                         == aoe_plugin_api::agent_integration::AcpFailurePolicy::Refuse
                     {
                         if let Some(bundled_row) = self.agents.get(*tool).cloned() {
-                            let row = ResolvedAcpAgent::refusing(bundled_row, plugin.id(), &error);
+                            let mut row =
+                                ResolvedAcpAgent::refusing(bundled_row, plugin.id(), &error);
+                            row.provenance = Provenance::of_plugin(plugin.validation);
                             for id in &replaced {
                                 self.agents.remove(id);
                             }
@@ -339,6 +348,8 @@ impl AgentRegistry {
                 }
                 continue;
             }
+            agent.provenance = Provenance::of_plugin(plugin.validation);
+            agent.declared_profile = profile.cloned();
             for id in replaced {
                 self.agents.remove(&id);
             }
@@ -363,7 +374,7 @@ impl AgentRegistry {
     }
 
     /// A built-in row named `name`, which no plugin or user config can shadow.
-    fn builtin_row(&self, name: &str) -> Option<&ResolvedAcpAgent> {
+    pub(crate) fn builtin_row(&self, name: &str) -> Option<&ResolvedAcpAgent> {
         self.agents
             .get(name)
             .filter(|agent| agent.source == AcpAgentSource::Builtin)
@@ -525,32 +536,42 @@ pub(crate) fn pick_acp_agent_name_with_default(
     tool: &str,
     explicit_override: Option<&str>,
 ) -> String {
+    pick_own_acp_agent_name(registry, session, tool, explicit_override)
+        .unwrap_or_else(|| default_agent.to_string())
+}
+
+/// [`pick_acp_agent_name_with_default`] without the default agent: `None` when nothing
+/// configured or registered serves `tool`.
+pub(crate) fn pick_own_acp_agent_name(
+    registry: &AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    tool: &str,
+    explicit_override: Option<&str>,
+) -> Option<String> {
     if let Some(name) = explicit_override.filter(|name| !name.is_empty()) {
-        return name.to_string();
+        return Some(name.to_string());
     }
     if let Some(agent) = registry.builtin_row(tool) {
-        return agent.id.clone();
+        return Some(agent.id.clone());
     }
     let custom_cmd = session
         .agent_acp_cmd
         .get(tool)
         .is_some_and(|cmd| AgentSpec::from_acp_cmd(tool, cmd).is_ok());
     if custom_cmd {
-        return tool.to_string();
+        return Some(tool.to_string());
     }
     if let Some(base) = registry.inherited_base(tool, &session.agent_detect_as) {
-        return base;
+        return Some(base);
     }
-    if let Some(agent) = registry.for_tool(tool) {
-        // A spawn applies `agent_acp_cmd` and `agent_detect_as` to the id it is given, so
-        // name the row by its tool when the user's entry for that id would send it elsewhere.
-        let diverted = session.agent_acp_cmd.contains_key(&agent.id)
-            || registry
-                .inherited_base(&agent.id, &session.agent_detect_as)
-                .is_some();
-        return if diverted { tool } else { &agent.id }.to_string();
-    }
-    default_agent.to_string()
+    let agent = registry.for_tool(tool)?;
+    // A spawn applies `agent_acp_cmd` and `agent_detect_as` to the id it is given, so
+    // name the row by its tool when the user's entry for that id would send it elsewhere.
+    let diverted = session.agent_acp_cmd.contains_key(&agent.id)
+        || registry
+            .inherited_base(&agent.id, &session.agent_detect_as)
+            .is_some();
+    Some(if diverted { tool } else { &agent.id }.to_string())
 }
 
 /// The model pinned for the agent `tool` spawns as, if any.

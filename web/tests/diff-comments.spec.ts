@@ -94,7 +94,6 @@ async function setup(page: Page, opts: SetupOpts = {}) {
             status: "Running",
             view: structuredView ? "structured" : "terminal",
             acp_worker_state: acpWorkerState,
-            claude_fullscreen: false,
           }),
         ],
         workspace_ordering: [],

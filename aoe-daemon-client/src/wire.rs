@@ -2292,10 +2292,6 @@ pub struct SessionResponse {
     /// mirroring the per-agent tables.
     #[serde(default)]
     pub agent_profile: AgentProfileWire,
-    /// Deprecated: use `agent_profile.fullscreen`. Removed in the next minor release.
-    /// True for a Claude session whose user enabled Claude's fullscreen renderer.
-    #[serde(default)]
-    pub claude_fullscreen: bool,
     /// Repos in the multi-repo workspace (empty for single-repo sessions).
     /// Each entry mirrors `WorkspaceRepo` minus paths the dashboard does
     /// not need to display.

@@ -781,8 +781,6 @@ capability gates, card aliases, the daemon-evaluated `fullscreen` setting).
 `agent_profile.v` is its shape version; a client must ignore a profile with a
 `v` it does not know. The top-level `clear_aliases` and `compact_aliases` are
 removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`).
-`claude_fullscreen` is deprecated in favor of `agent_profile.fullscreen` and is
-removed in the next minor release.
 
 Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
 when unset). A client that reads the session's prompt footer resolves the tool's
