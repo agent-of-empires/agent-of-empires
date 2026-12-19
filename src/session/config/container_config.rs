@@ -3351,16 +3351,13 @@ fn stage_declared_sandbox(
     if let Some(trust) = &entry.trust {
         let file = stage.join("home").join(&trust.file);
         if file.is_file() && crate::hooks::declared_trust_applies_in_sandbox(trust, yolo) {
-            // Validation refuses a shared file; a file mount over the staged hooks
-            // file would hide it, so it is skipped here too.
+            // Validation refuses these overlaps too: one path cannot be both a file
+            // and a directory, and a mount over the staged hooks file would hide it.
             let target =
                 declared_container_dir(entry, trust.config_dir_env_var.as_deref(), Path::new(""))
                     .map(|dir| format!("{dir}/{}", trust.file))
                     .filter(|target| {
-                        !overlaps_bound_mount(target, bound)
-                            && !entry
-                                .container_hooks_file()
-                                .is_some_and(|hooks| Path::new(&hooks).starts_with(target))
+                        !overlaps_bound_mount(target, bound) && !entry.hooks_and_trust_overlap()
                     });
             match target {
                 Some(container_path) => mounts.volumes.push(VolumeMount {
@@ -3377,27 +3374,28 @@ fn stage_declared_sandbox(
     Ok(mounts)
 }
 
-/// Drops the staged declared trust file before a container is created, so one that
-/// [`blank_staged_file`] cannot clear never blocks the reuse of a container that does
-/// not mount it. The caller guarantees no earlier container is left to mount it.
+/// Drops the staged declared trust files before a container is created, so one that
+/// [`blank_staged_file`] cannot clear, or one an earlier file name left where the new
+/// path needs a directory or a file, never blocks it. The caller guarantees no earlier
+/// container is left to mount them.
 pub(crate) fn discard_staged_declared_trust(
     tool: &str,
     command: Option<&str>,
     session_config: &super::SessionConfig,
     instance_id: &str,
 ) {
-    let Some(trust) = declared_sandbox_agent(tool, command, session_config)
+    if declared_sandbox_agent(tool, command, session_config)
         .and_then(|declared| declared.contribution().trust.clone())
-    else {
+        .is_none()
+    {
         return;
-    };
-    let result =
-        crate::hooks::declared_sandbox_dir(instance_id).and_then(
-            |stage| match std::fs::remove_file(stage.join("home").join(&trust.file)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-                _ => Ok(()),
-            },
-        );
+    }
+    let result = crate::hooks::declared_sandbox_dir(instance_id).and_then(|stage| {
+        match std::fs::remove_dir_all(stage.join("home")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    });
     if let Err(e) = result {
         tracing::warn!(target: "session.profile",
             "Failed to discard the staged sandbox trust file for {tool}: {e:#}");
@@ -7280,7 +7278,8 @@ sandbox = "SANDBOX"
     }
 
     // Renaming the declared trust file must blank the record staged under the old name,
-    // in place, since an earlier container may still mount it.
+    // in place, since an earlier container may still mount it. A new path that needs the
+    // old one as a directory, or back, is staged once that container is gone.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -7290,7 +7289,7 @@ sandbox = "SANDBOX"
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let temp_home = TempDir::new().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-        let launch = || {
+        let try_launch = || {
             ensure_folder_trust_config_for_active_agent(
                 "example-helper",
                 Some("example-helper"),
@@ -7299,8 +7298,8 @@ sandbox = "SANDBOX"
                 "/workspace/project",
                 false,
             )
-            .unwrap()
         };
+        let launch = || try_launch().unwrap();
         let home = crate::hooks::declared_sandbox_dir("declared-renamed")
             .unwrap()
             .join("home");
@@ -7309,6 +7308,8 @@ sandbox = "SANDBOX"
                 "acme.declared-sandbox",
                 &DECLARED_SANDBOX_PLUGIN
                     .replace("SANDBOX", "always")
+                    .replace("api_version = 28", "api_version = 59")
+                    .replace("config_dir_or_home", "home")
                     .replace(".example.json", name),
             )
         };
@@ -7327,6 +7328,24 @@ sandbox = "SANDBOX"
         assert!(fs::read_to_string(home.join(".b.json"))
             .unwrap()
             .contains("trusted"));
+
+        for (from, to) in [(".c.json", ".c.json/d.json"), (".e.json/f.json", ".e.json")] {
+            install(from);
+            launch();
+            install(to);
+            assert!(try_launch().is_err(), "{from} -> {to} reuses the container");
+            assert_eq!(fs::read_to_string(home.join(from)).unwrap(), "{}");
+            discard_staged_declared_trust(
+                "example-helper",
+                Some("example-helper"),
+                &super::super::SessionConfig::default(),
+                "declared-renamed",
+            );
+            launch();
+            assert!(fs::read_to_string(home.join(to))
+                .unwrap()
+                .contains("trusted"));
+        }
     }
 
     #[test]
