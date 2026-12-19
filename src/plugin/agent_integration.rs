@@ -2788,7 +2788,7 @@ provider_versions = [">=1.0.0"]
                 ),
                 (
                     "another plugin",
-                    declaration("aoe.other", "x"),
+                    declaration("aoe.other", &format!("{tool}-next")),
                     true,
                     true,
                     false,
