@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { AgentInfo } from "../../lib/types";
 import { initialData, reducer, type Action, type WizardData, type WizardState } from "./wizardReducer";
 
 function makeState(data: Partial<WizardData> = {}, servedProfile = ""): WizardState {
@@ -335,5 +336,12 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
     // A hand-picked agent is not the project's to drop.
     const picked = reducer(project, set("tool", "opencode"));
     expect(reducer(picked, set("scratch", true)).data.tool).toBe("opencode");
+  });
+
+  it("drops an uninstalled profile default when the agent list arrives after the settings", () => {
+    const agent = { name: "ghost", kind: "plugin", installed: false } as AgentInfo;
+    const state = makeState({ profileToolDefault: "ghost" }, "p");
+    const next = reducer(state, { type: "SET_AGENTS", agents: [agent], agentsFor: "p", agentsProject: "" });
+    expect(next.data.profileToolDefault).toBe("");
   });
 });

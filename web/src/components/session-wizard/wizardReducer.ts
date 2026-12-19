@@ -398,16 +398,17 @@ function withOfferedAgent(state: WizardState): WizardState {
   const { data } = state;
   const listed = listFor(state, profileKey(state));
   // Another Agent can't resume an import, so it keeps its own and the Daemon refuses it by name.
-  const fallback = listed && launchableDefault(listed);
-  if (!fallback || data.importAcpSessionId) return state;
+  if (!listed?.length || data.importAcpSessionId) return state;
   const projectToolOverride = offeredTool(listed, data.projectToolOverride);
   const profileToolDefault = offeredTool(listed, data.profileToolDefault) ?? "";
-  if (offeredTool(listed, data.tool))
+  const own =
+    offeredTool(listed, data.baseTool) ?? offeredTool(listed, data.rememberedTool) ?? launchableDefault(listed);
+  const tool = projectToolOverride ?? (profileToolDefault || own);
+  // With no Agent the picker can select, the form keeps its own and the Daemon refuses it by name.
+  if (offeredTool(listed, data.tool) || !tool)
     return projectToolOverride === data.projectToolOverride && profileToolDefault === data.profileToolDefault
       ? state
       : { ...state, data: { ...data, projectToolOverride, profileToolDefault } };
-  const own = offeredTool(listed, data.baseTool) ?? offeredTool(listed, data.rememberedTool) ?? fallback;
-  const tool = projectToolOverride ?? (profileToolDefault || own);
   return {
     ...state,
     data: {
