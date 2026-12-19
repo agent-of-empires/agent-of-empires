@@ -368,14 +368,24 @@ export function isSelectableAgent(agent: AgentInfo): boolean {
   return !agent.unavailable && (agent.kind === "custom" || agent.installed);
 }
 
-/** The agent a session runs when none is chosen: the Daemon's default, else the first one the picker can select. */
-export function launchableDefault(agents: AgentInfo[]): string | undefined {
-  return (agents.find((a) => a.default && isSelectableAgent(a)) ?? agents.find(isSelectableAgent))?.name;
+/** `installed` describes the host, but a sandbox runs the agent from its image, so only a missing plugin rules one out. */
+function isLaunchable(agent: AgentInfo): boolean {
+  return !agent.unavailable;
 }
 
-/** `tool` when the list offers it and the picker can select it. An unloaded list offers nothing yet, so it keeps the name. */
+/** The agent a session runs when none is chosen: the Daemon's default, else the first selectable one, else the first
+ *  launchable one, as the Daemon falls back to the first listed agent. */
+export function launchableDefault(agents: AgentInfo[]): string | undefined {
+  return (
+    agents.find((a) => a.default && isLaunchable(a)) ??
+    agents.find(isSelectableAgent) ??
+    agents.find(isLaunchable)
+  )?.name;
+}
+
+/** `tool` when the list offers it and its plugin is not missing. An unloaded list offers nothing yet, so it keeps the name. */
 function offeredTool(listed: AgentInfo[] | null, tool: string | undefined): string | undefined {
-  return tool && (!listed || listed.some((a) => a.name === tool && isSelectableAgent(a))) ? tool : undefined;
+  return tool && (!listed || listed.some((a) => a.name === tool && isLaunchable(a))) ? tool : undefined;
 }
 
 /** The agent list for `profile`: one loaded for another profile reads as still loading. One loaded
@@ -392,8 +402,8 @@ export function agentsView(
 }
 
 /** The one rule for the Agent a form holds: its Profile's loaded list offers it. One the list doesn't offer gives way
- *  to the project's, then the Profile's default, then the form's own, then the remembered one, then launchableDefault.
- *  The form's own and the remembered one stay as they are, since another Profile may offer them. */
+ *  to the project's, then the Profile's default, then the form's own, then the remembered one, then launchableDefault,
+ *  else none. The form's own and the remembered one stay as they are, since another Profile may offer them. */
 function withOfferedAgent(state: WizardState): WizardState {
   const { data } = state;
   const listed = listFor(state, profileKey(state));
@@ -404,11 +414,12 @@ function withOfferedAgent(state: WizardState): WizardState {
   const own =
     offeredTool(listed, data.baseTool) ?? offeredTool(listed, data.rememberedTool) ?? launchableDefault(listed);
   const tool = projectToolOverride ?? (profileToolDefault || own);
-  // With no Agent the picker can select, the form keeps its own and the Daemon refuses it by name.
-  if (offeredTool(listed, data.tool) || !tool)
+  if (offeredTool(listed, data.tool) || (!tool && !data.tool))
     return projectToolOverride === data.projectToolOverride && profileToolDefault === data.profileToolDefault
       ? state
       : { ...state, data: { ...data, projectToolOverride, profileToolDefault } };
+  // With every listed Agent missing its plugin, none can run, so the form holds none.
+  if (!tool) return { ...state, data: { ...data, projectToolOverride, profileToolDefault, tool: "" } };
   return {
     ...state,
     data: {

@@ -338,10 +338,34 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
     expect(reducer(picked, set("scratch", true)).data.tool).toBe("opencode");
   });
 
-  it("drops an uninstalled profile default when the agent list arrives after the settings", () => {
-    const agent = { name: "ghost", kind: "plugin", installed: false } as AgentInfo;
-    const state = makeState({ profileToolDefault: "ghost" }, "p");
-    const next = reducer(state, { type: "SET_AGENTS", agents: [agent], agentsFor: "p", agentsProject: "" });
-    expect(next.data.profileToolDefault).toBe("");
+  it("keeps an agent the host lacks unless its plugin is missing, else falls back to the first listed", () => {
+    const missing = { plugin_id: "acme.ghost", install_hint: "x" };
+    const row = (name: string, over: Partial<AgentInfo> = {}) =>
+      ({ name, kind: "builtin", installed: false, ...over }) as AgentInfo;
+    const cases: [string, Partial<WizardData>, AgentInfo[], Partial<WizardData>][] = [
+      [
+        "a default only the sandbox image ships",
+        { tool: "codex", profileToolDefault: "codex" },
+        [row("claude", { installed: true }), row("codex")],
+        { tool: "codex", profileToolDefault: "codex" },
+      ],
+      [
+        "a default whose plugin is missing",
+        { tool: "ghost", profileToolDefault: "ghost" },
+        [row("ghost", { unavailable: missing }), row("claude", { installed: true })],
+        { tool: "claude", profileToolDefault: "" },
+      ],
+      ["nothing installed", {}, [row("claude"), row("codex")], { tool: "claude" }],
+      [
+        "nothing launchable",
+        { tool: "ghost", baseTool: "ghost" },
+        [row("ghost", { unavailable: missing })],
+        { tool: "" },
+      ],
+    ];
+    for (const [name, data, agents, want] of cases) {
+      const next = reducer(makeState(data, "p"), { type: "SET_AGENTS", agents, agentsFor: "p", agentsProject: "" });
+      expect(next.data, name).toMatchObject(want);
+    }
   });
 });
