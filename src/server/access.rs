@@ -499,6 +499,8 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/files/move"),
     // Git / project / profile management.
     ("POST", "/api/cityhall/apply"),
+    ("POST", "/api/daemon/replaced-binary"),
+    ("POST", "/api/daemon/restart"),
     ("POST", "/api/projects"),
     // Attaching a repo to a session takes an arbitrary host path, so it is denied for the
     // same reason `POST /api/projects` is.
@@ -1865,6 +1867,8 @@ mod tests {
         ("PATCH", "/api/app-state/web-ui-state", Elevation::NotElevated, "{}"),
         ("POST", "/api/cityhall/apply", Elevation::Elevated, "{}"),
         ("POST", "/api/client-log", Elevation::NotElevated, "{}"),
+        ("POST", "/api/daemon/replaced-binary", Elevation::NotElevated, "{}"),
+        ("POST", "/api/daemon/restart", Elevation::Elevated, "{}"),
         ("PATCH", "/api/default-profile", Elevation::Elevated, "{}"),
         ("POST", "/api/hooks/approve", Elevation::Elevated, "{}"),
         ("DELETE", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
