@@ -343,7 +343,9 @@ async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string
       const upTo = [Date.now(), ""] as const;
       // A marker means a Session first stored after the keep set was built; a gone one's went just before.
       if (activeSessionIds.has(sid) || readMarker(sid)) continue;
-      await chainAttachmentWrite(sid, () => deleteAttachmentsUpTo(sid, upTo));
+      // Asked again inside the delete: a save writes its marker before its record, so this also keeps one that took
+      // its revision before the cutoff, as far as another tab's localStorage write has reached this one.
+      await chainAttachmentWrite(sid, () => deleteAttachmentsUpTo(sid, upTo, () => readMarker(sid) !== null));
     }
   } catch {
     // IndexedDB unavailable; the sweep is best-effort.

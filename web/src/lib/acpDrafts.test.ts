@@ -126,19 +126,37 @@ describe("sweepOrphanDrafts", () => {
     await setDraftAttachments("s-keep", [img("keep")]);
     setDraft("s-orphan", "gone");
     await setDraftAttachments("s-orphan", [img("gone")]);
+    await setDraftAttachments("s-straddle", [img("old")]);
     // Another tab saves "s-late" after the sweep found no marker for it: its newer record must stay.
     clock.mockReturnValue(t + 2000);
     await setDraftAttachments("s-late", [img("late")]);
     localStorage.removeItem("acp:draft-attachments-v2:s-late");
     clock.mockReturnValue(t + 1000);
     localStorage.setItem("aoe:other", "untouched");
+    // Another tab saves "s-straddle" with a revision from before the cutoff, its marker landing just after the
+    // sweep's first look and its record before the delete: the check inside the delete keeps it.
+    const { saveAttachments } = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
+    const key = "acp:draft-attachments-v2:s-straddle";
+    const getItem = Storage.prototype.getItem;
+    let straddle: Promise<void> | undefined;
+    const reads = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, k: string) {
+      const value = getItem.call(this, k);
+      if (k === key && !straddle) {
+        localStorage.setItem(key, `S:${t + 500}:other`);
+        straddle = saveAttachments("s-straddle", [img("new")], [t + 500, "other"]);
+      }
+      return value;
+    });
     sweepOrphanDrafts(new Set(["s-keep"]));
     expect(getDraft("s-keep")).toBe("alive");
     expect(await getDraftAttachments("s-keep")).toEqual([img("keep")]);
     expect(localStorage.getItem("acp:draft:s-orphan")).toBeNull();
     expect(localStorage.getItem("acp:draft-attachments-v2:s-orphan")).toBeNull();
     expect(localStorage.getItem("aoe:other")).toBe("untouched");
-    await vi.waitFor(async () => expect(await storedIds()).toEqual(["s-keep", "s-late"]));
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(["s-keep", "s-late", "s-straddle"]));
+    await straddle;
+    expect(await getDraftAttachments("s-straddle")).toEqual([img("new")]);
+    reads.mockRestore();
     clock.mockRestore();
   });
 
