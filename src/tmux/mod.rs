@@ -2316,6 +2316,23 @@ pub(crate) fn session_exists_live(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// tmux answered that the named session, or the whole server, does not exist.
+pub(crate) fn tmux_session_absent(stderr: &[u8]) -> bool {
+    tmux_no_server_running(stderr)
+        || String::from_utf8_lossy(stderr)
+            .lines()
+            .any(|line| line.trim().starts_with("can't find "))
+}
+
+/// `true` only when tmux confirmed the session is absent; a timeout or spawn
+/// failure is not evidence of absence.
+pub(crate) fn session_confirmed_absent_live(name: &str) -> bool {
+    let mut command = tmux_query_command();
+    command.args(["has-session", "-t"]).arg(format!("={name}"));
+    run_tmux_command_with_timeout(&mut command)
+        .is_ok_and(|o| !o.status.success() && tmux_session_absent(&o.stderr))
+}
+
 /// Session liveness for a **render path**, answered from the shared snapshot
 /// only: never a per-name probe, never a synchronous refresh.
 ///
