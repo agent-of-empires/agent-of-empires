@@ -1579,6 +1579,10 @@ impl HomeView {
                 self.promote_next_indeterminate();
                 None
             }
+            "move_restored_shell" => {
+                self.confirm_restored_shell();
+                None
+            }
             "adopt_legacy_tool" => {
                 if let Err(error) = self.confirm_legacy_tool_preparation() {
                     self.info_dialog = Some(InfoDialog::new(
@@ -1960,6 +1964,7 @@ impl HomeView {
                         self.pending_stop_session = None;
                         self.pending_stop_auxiliary = None;
                         self.pending_legacy_tool_preparation = None;
+                        self.pending_restored_shell = None;
                         self.pending_force_remove_session = None;
                         self.pending_trash_session = None;
                         self.pending_image_pull = None;
@@ -2966,6 +2971,7 @@ impl HomeView {
                     self.pending_stop_session = None;
                     self.pending_stop_auxiliary = None;
                     self.pending_legacy_tool_preparation = None;
+                    self.pending_restored_shell = None;
                     self.pending_force_remove_session = None;
                     self.pending_trash_session = None;
                     self.pending_image_pull = None;

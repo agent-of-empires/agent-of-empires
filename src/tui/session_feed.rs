@@ -167,6 +167,7 @@ pub(crate) enum SessionRequest {
     },
     CancelCreation,
     SmartRename,
+    MoveRestoredShell(String),
 }
 
 pub(crate) enum SessionCommandOutcome {
@@ -176,12 +177,15 @@ pub(crate) enum SessionCommandOutcome {
     Renamed(MutationReceipt<crate::daemon::RenameOutcome>),
     WorktreeEdited(MutationReceipt<crate::daemon::WorktreeEditOutcome>),
     ProjectAttached(MutationReceipt<crate::daemon::AttachProjectOutcome>),
+    RestoredShellMoved(MutationReceipt<String>),
 }
 
 #[derive(Debug)]
 enum CommandReply {
     Mutation(RuntimeCursor),
     Terminal(MutationReceipt<TerminalTarget>),
+    RestoredShellCollision(String),
+    RestoredShellMoved(MutationReceipt<String>),
     Restart(MutationReceipt<crate::daemon::RestartOutcome>),
     Created(Box<MutationReceipt<crate::daemon::SessionResponse>>),
     Trash(MutationReceipt<crate::daemon::TrashOutcome>),
@@ -203,6 +207,8 @@ impl CommandReply {
         match self {
             Self::Mutation(cursor) => cursor,
             Self::Terminal(receipt) => &receipt.cursor,
+            Self::RestoredShellMoved(receipt) => &receipt.cursor,
+            Self::RestoredShellCollision(_) => unreachable!("a collision has no mutation receipt"),
             Self::Restart(receipt) => &receipt.cursor,
             Self::Created(receipt) => &receipt.cursor,
             Self::Trash(receipt) => &receipt.cursor,
@@ -371,7 +377,27 @@ impl NativeInputLease {
 
 pub(crate) struct NativePreparation {
     pub lease: NativeLease,
-    pub result: tokio::sync::oneshot::Receiver<Result<PreparedTerminal, String>>,
+    pub result: tokio::sync::oneshot::Receiver<Result<PreparedTerminal, NativePreparationError>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NativePreparationError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("An unowned shell occupies this session's tmux name")]
+    RestoredShell(String),
+}
+
+impl From<String> for NativePreparationError {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
+    }
+}
+
+impl From<&str> for NativePreparationError {
+    fn from(message: &str) -> Self {
+        Self::Refused(message.into())
+    }
 }
 
 pub(crate) struct PreparedTerminal {
@@ -452,6 +478,9 @@ impl CapturedRequest {
                 SessionCommandOutcome::Trashed(receipt) => CommandReply::Trash(receipt),
                 SessionCommandOutcome::Purged(receipt) => CommandReply::Purge(receipt),
                 SessionCommandOutcome::Restored(receipt) => CommandReply::Restore(receipt),
+                SessionCommandOutcome::RestoredShellMoved(receipt) => {
+                    CommandReply::RestoredShellMoved(receipt)
+                }
                 SessionCommandOutcome::Renamed(receipt) => CommandReply::Rename(receipt),
                 SessionCommandOutcome::WorktreeEdited(receipt) => {
                     CommandReply::WorktreeName(receipt)
@@ -515,7 +544,7 @@ struct PendingTerminal {
     target: Option<AuxiliaryTarget>,
     agent_origin: Option<AgentPreparationOrigin>,
     cancelled: Arc<AtomicBool>,
-    result: tokio::sync::oneshot::Sender<Result<PreparedTerminal, String>>,
+    result: tokio::sync::oneshot::Sender<Result<PreparedTerminal, NativePreparationError>>,
 }
 
 struct AgentPreparationOrigin {
@@ -573,7 +602,7 @@ impl PendingCommand {
             deferred.reject(&message);
         }
         if let Some(terminal) = self.terminal.take() {
-            let _ = terminal.result.send(Err(message.clone()));
+            let _ = terminal.result.send(Err(message.clone().into()));
             if !unknown {
                 return;
             }
@@ -884,10 +913,21 @@ async fn run_queued_command(
                     };
                     receipt.map(CommandReply::Terminal)
                 }
-                SessionRequest::EnsureAgent { size } => client
+                SessionRequest::MoveRestoredShell(witness) => client
+                    .move_restored_shell(&id, &witness, epoch)
+                    .await
+                    .map(CommandReply::RestoredShellMoved),
+                SessionRequest::EnsureAgent { size } => match client
                     .ensure_agent(&id, &StartSessionBody { size }, epoch)
                     .await
-                    .map(CommandReply::Terminal),
+                {
+                    Err(crate::daemon::DaemonClientError::Status {
+                        code: Some(crate::daemon::ApiErrorCode::RestoredShellCollision),
+                        body,
+                        ..
+                    }) => Ok(CommandReply::RestoredShellCollision(body)),
+                    result => result.map(CommandReply::Terminal),
+                },
                 SessionRequest::StartAgent { size } => match client
                     .mutate_session(
                         &id,
@@ -937,6 +977,11 @@ async fn run_queued_command(
                             Ok(CommandReply::CommittedFailure { cursor, failure })
                         }
                     },
+                    Err(crate::daemon::DaemonClientError::Status {
+                        code: Some(crate::daemon::ApiErrorCode::RestoredShellCollision),
+                        body,
+                        ..
+                    }) => Ok(CommandReply::RestoredShellCollision(body)),
                     Err(error) => Err(error),
                 },
                 SessionRequest::CancelCreation => client
@@ -1917,6 +1962,20 @@ impl SessionFeed {
         self.prepare_agent(id, size, false)
     }
 
+    pub(crate) fn move_restored_shell(
+        &mut self,
+        id: String,
+        witness: String,
+        authority: NativeLease,
+    ) -> anyhow::Result<()> {
+        self.enqueue(
+            id,
+            SessionRequest::MoveRestoredShell(witness),
+            Some(authority),
+            None,
+        )
+    }
+
     pub(crate) fn start_agent(
         &mut self,
         id: String,
@@ -2248,6 +2307,12 @@ impl SessionFeed {
             }
             if pending.reply.is_none() {
                 match pending.result.try_recv() {
+                    Ok(Ok(CommandReply::RestoredShellCollision(witness))) => {
+                        if let Some(terminal) = pending.terminal.take() {
+                            let _ = terminal.result.send(Err(NativePreparationError::RestoredShell(witness)));
+                        }
+                        return false;
+                    }
                     Ok(Ok(reply)) => pending.reply = Some(reply),
                     Ok(Err(error)) => {
                         if matches!(&error, CommandFailure::Unknown(_)) {
@@ -2395,7 +2460,7 @@ impl SessionFeed {
                                     input_pane: outcome.input_pane,
                                 })
                             });
-                            let _ = terminal.send(ready.map_err(str::to_owned));
+                            let _ = terminal.send(ready.map_err(NativePreparationError::from));
                         }
                     }
                     if let Some(reply) = pending.reply.take() {
@@ -2406,6 +2471,7 @@ impl SessionFeed {
                             CommandReply::Trash(receipt) => Some(SessionCommandOutcome::Trashed(receipt)),
                             CommandReply::Purge(receipt) => Some(SessionCommandOutcome::Purged(receipt)),
                             CommandReply::Restore(receipt) => Some(SessionCommandOutcome::Restored(receipt)),
+                            CommandReply::RestoredShellMoved(receipt) => Some(SessionCommandOutcome::RestoredShellMoved(receipt)),
                             CommandReply::Rename(receipt) => Some(SessionCommandOutcome::Renamed(receipt)),
                             CommandReply::WorktreeName(receipt) => Some(SessionCommandOutcome::WorktreeEdited(receipt)),
                             CommandReply::AttachProject(receipt) => Some(SessionCommandOutcome::ProjectAttached(receipt)),
@@ -2746,6 +2812,9 @@ impl SessionFeed {
                     SessionCommandOutcome::Trashed(receipt) => CommandReply::Trash(receipt),
                     SessionCommandOutcome::Purged(receipt) => CommandReply::Purge(receipt),
                     SessionCommandOutcome::Restored(receipt) => CommandReply::Restore(receipt),
+                    SessionCommandOutcome::RestoredShellMoved(receipt) => {
+                        CommandReply::RestoredShellMoved(receipt)
+                    }
                     SessionCommandOutcome::Renamed(receipt) => CommandReply::Rename(receipt),
                     SessionCommandOutcome::WorktreeEdited(receipt) => {
                         CommandReply::WorktreeName(receipt)
@@ -4365,8 +4434,8 @@ mod tests {
             assert!(feed.drain_command_errors().is_empty());
             let settled = prepared.result.try_recv().unwrap();
             assert_eq!(
-                settled.as_ref().map(|_| ()).map_err(String::as_str),
-                expected,
+                settled.as_ref().map(|_| ()).map_err(ToString::to_string),
+                expected.map_err(str::to_owned),
                 "{statuses:?} {pane:?} {tmux_session:?} generations={generations:?}, confirmed={agent_process_confirmed}"
             );
         }

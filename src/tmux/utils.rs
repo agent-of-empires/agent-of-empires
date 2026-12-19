@@ -650,6 +650,8 @@ pub(crate) fn observe_input_pane(
     Ok(selected)
 }
 
+const PHYSICAL_PANE_FORMAT: &str = "#{n:socket_path}|#{socket_path}|#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{pane_current_command}|#{pane_start_command}";
+
 fn observe_pane_target(
     mut command: std::process::Command,
     session_name: &str,
@@ -657,12 +659,36 @@ fn observe_pane_target(
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> Result<(crate::session::LegacyToolObservation, PaneProbe, bool)> {
     command.args([
-        "display-message", "-p", "-t", &format!("={session_name}:.{pane}"),
-        "#{n:socket_path}|#{socket_path}|#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{pane_current_command}|#{pane_start_command}",
+        "display-message",
+        "-p",
+        "-t",
+        &format!("={session_name}:.{pane}"),
+        PHYSICAL_PANE_FORMAT,
     ]);
     let output = deadline.run(&mut command)?;
     anyhow::ensure!(output.status.success(), "physical pane inspection failed");
-    let stdout = std::str::from_utf8(&output.stdout)?;
+    let (observed, state, command, protected) = parse_physical_pane(
+        std::str::from_utf8(&output.stdout)?,
+        session_name,
+        Some(pane),
+    )?;
+    Ok((
+        observed,
+        state,
+        is_pane_running_shell_command(command, protected),
+    ))
+}
+
+fn parse_physical_pane<'a>(
+    stdout: &'a str,
+    session_name: &str,
+    pane: Option<&str>,
+) -> Result<(
+    crate::session::LegacyToolObservation,
+    PaneProbe,
+    &'a str,
+    bool,
+)> {
     let (length, data) = stdout
         .trim_end_matches(['\r', '\n'])
         .split_once('|')
@@ -692,7 +718,7 @@ fn observe_pane_target(
     }
     anyhow::ensure!(!socket.is_empty(), "physical tmux socket unavailable");
     anyhow::ensure!(
-        observed_name == session_name && pane_id == pane,
+        observed_name == session_name && pane.is_none_or(|pane| pane_id == pane),
         crate::tmux::InputTargetChanged
     );
     let state = classify_pane_probe(true, dead, &[]);
@@ -724,11 +750,12 @@ fn observe_pane_target(
             birth,
         }),
     };
-    let shell = is_pane_running_shell_command(
+    Ok((
+        observation,
+        state,
         current_command,
         start_command.contains(PANE_ENV_FILE_PREFIX),
-    );
-    Ok((observation, state, shell))
+    ))
 }
 
 /// Fresh observation of the pane this launch created. None means ownership changed.
@@ -886,6 +913,163 @@ pub(crate) fn probe_owned_pane(
         shell,
         exclusive,
     }))
+}
+
+pub(crate) struct RestoredShell {
+    observation: crate::session::LegacyToolObservation,
+    birth: crate::process::ProcessBirthIdentity,
+    command: String,
+    image: Option<String>,
+}
+
+fn match_tmux_fields<const N: usize>(initial: String, fields: [(&str, String); N]) -> String {
+    fields
+        .into_iter()
+        .fold(initial, |condition, (field, value)| {
+            format!("#{{&&:{condition},#{{==:#{{{field}}},{value}}}}}")
+        })
+}
+
+fn restored_shell_condition(name: &str) -> String {
+    // Older servers expand hook arrays to empty strings even when populated.
+    let supported =
+        "#{m/r:^(3[.]([5-9]|[1-9][0-9]+)|([4-9]|[1-9][0-9]+)[.][0-9]+)[a-z]*$,#{version}}";
+    match_tmux_fields(
+        supported.into(),
+        [
+            (
+                "session_name",
+                crate::tmux::Session::tmux_format_literal(name),
+            ),
+            ("pane_start_command", String::new()),
+            ("pane_dead", "0".into()),
+            ("session_windows", "1".into()),
+            ("window_panes", "1".into()),
+            ("window_linked", "0".into()),
+            ("window_linked_sessions", "1".into()),
+            ("@aoe_kind", String::new()),
+            ("@aoe_tool_owner", String::new()),
+            ("@aoe_tool_retirement", String::new()),
+            ("after-display-message", String::new()),
+            ("after-rename-session", String::new()),
+            ("session-renamed", String::new()),
+        ],
+    )
+}
+
+impl RestoredShell {
+    pub(crate) fn observe(name: &str) -> Result<Option<Self>> {
+        let target = format!("={name}:");
+        let quote = crate::tmux::Session::tmux_command_format_string;
+        let probe = format!(
+            "display-message -p -t {} -F {}",
+            quote(&target),
+            quote(PHYSICAL_PANE_FORMAT)
+        );
+        let output = crate::tmux::TmuxCommandDeadline::new().run(
+            crate::tmux::tmux_query_command().args([
+                "if-shell",
+                "-t",
+                &target,
+                "-F",
+                &restored_shell_condition(name),
+                &probe,
+            ]),
+        )?;
+        anyhow::ensure!(output.status.success(), "restored shell inspection failed");
+        if output.stdout.is_empty() {
+            return Ok(None);
+        }
+        let (observation, state, command, protected) =
+            parse_physical_pane(std::str::from_utf8(&output.stdout)?, name, None)?;
+        if state != PaneProbe::Alive || !is_pane_running_shell_command(command, protected) {
+            return Ok(None);
+        }
+        let pid = observation.identity.pane_pid.expect("live shell");
+        if crate::process::foreground_group_leader(pid)? != Some(pid) {
+            return Ok(None);
+        }
+        let birth = crate::process::process_birth_identity(pid)?
+            .ok_or_else(|| anyhow::anyhow!("restored shell birth unavailable"))?;
+        let image = crate::process::foreground_image_identity(pid)?;
+        Ok(Some(Self {
+            observation,
+            birth,
+            command: command.to_owned(),
+            image,
+        }))
+    }
+
+    pub(crate) fn witness(
+        &self,
+        instance: &crate::session::Instance,
+        epoch: &str,
+    ) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
+        let proof = serde_json::to_vec(&(
+            epoch,
+            &instance.id,
+            &instance.source_profile,
+            &instance.title,
+            instance.lifecycle_generation,
+            &self.observation,
+            &self.birth,
+            &self.command,
+            &self.image,
+        ))?;
+        use std::fmt::Write;
+        let mut witness = String::with_capacity(64);
+        for byte in Sha256::digest(proof) {
+            write!(witness, "{byte:02x}")?;
+        }
+        Ok(witness)
+    }
+
+    pub(crate) fn move_aside(&self, name: &str) -> Result<String> {
+        let pane = &self.observation;
+        let pid = pane.identity.pane_pid.expect("live shell");
+        anyhow::ensure!(
+            crate::process::process_birth_is_live(pane.server.pid, &pane.server.birth)?
+                && crate::process::process_birth_is_live(pid, &self.birth)?
+                && crate::process::foreground_image_identity(pid)? == self.image
+                && crate::process::foreground_group_leader(pid)? == Some(pid),
+            crate::tmux::InputTargetChanged
+        );
+        let aside = format!("restored-shell-{}", uuid::Uuid::new_v4().simple());
+        let target = crate::tmux::Session::tmux_command_string_literal(&pane.identity.session_id);
+        let effect = format!(
+            "rename-session -t {target} {aside} ; display-message -t {target} -p aoe-shell-moved"
+        );
+        let literal = crate::tmux::Session::tmux_format_literal;
+        let condition = match_tmux_fields(
+            restored_shell_condition(name),
+            [
+                ("session_id", literal(&pane.identity.session_id)),
+                ("pane_id", literal(&pane.identity.pane_id)),
+                ("pane_pid", pid.to_string()),
+                ("pid", pane.server.pid.to_string()),
+                ("socket_path", literal(&pane.server.socket)),
+                ("pane_current_command", literal(&self.command)),
+            ],
+        );
+        let output = crate::tmux::TmuxCommandDeadline::new().run(
+            crate::tmux::tmux_query_command_for_socket(&pane.server.socket).args([
+                "if-shell",
+                "-t",
+                &format!("={name}:.{}", pane.identity.pane_id),
+                "-F",
+                &condition,
+                &effect,
+            ]),
+        )?;
+        anyhow::ensure!(output.status.success(), "shell move outcome not confirmed");
+        match std::str::from_utf8(&output.stdout)?.trim() {
+            "aoe-shell-moved" => Ok(aside),
+            "" => Err(crate::tmux::InputTargetChanged.into()),
+            _ => bail!("shell move outcome not confirmed"),
+        }
+    }
 }
 
 /// The tmux server checks the same dead pane identity in the command that removes it.

@@ -261,6 +261,7 @@ impl HomeView {
             pending_stop_session: None,
             pending_stop_auxiliary: None,
             pending_legacy_tool_preparation: None,
+            pending_restored_shell: None,
             pending_image_pull: None,
             hidden_pull: None,
             confirm_checked: Vec::new(),

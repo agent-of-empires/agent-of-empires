@@ -44,6 +44,118 @@ fn pane_identity(h: &TuiTestHarness, session: &str) -> String {
 
 #[test]
 #[parallel]
+fn restored_tmux_shell_moves_aside_only_after_confirmation() {
+    require_tmux!();
+    let version = std::process::Command::new("tmux")
+        .arg("-V")
+        .output()
+        .unwrap();
+    if !agent_of_empires::tmux::tmux_shell_move_version_supported(&String::from_utf8_lossy(
+        &version.stdout,
+    )) {
+        eprintln!("Skipping PTY move: tmux cannot expose effective hook arrays");
+        return;
+    }
+
+    const TITLE: &str = "Restored Shell Fixture";
+    let mut h = TuiTestHarness::new_in_tmp("restored_tmux_shell");
+    h.stop_daemon_on_drop();
+    let bin = h.install_path_command("omp");
+    install_path_preserving_test_shell(&mut h, &bin);
+    write_executable(
+        &bin.join("omp"),
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> \"$HOME/launches\"\nexec cat\n",
+    );
+    h.append_config(
+        r#"[session]
+default_attach_mode = "live_send"
+default_tool = "omp""#,
+    );
+    let project = h.project_path();
+    let id = h.add_session(&[project.to_str().unwrap(), "-t", TITLE, "--launch"]);
+    let name = agent_of_empires::tmux::Session::generate_name(&id, TITLE);
+    let target = format!("={name}:");
+    fn tmux(h: &TuiTestHarness, args: &[&str]) -> String {
+        let output = h.tmux().args(args).output().expect("tmux command");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+    assert_eq!(
+        tmux(
+            &h,
+            &["display-message", "-p", "-t", &target, "#{pane_index}"]
+        ),
+        "0"
+    );
+    let launch_log = h.home_path().join("launches");
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        fs::read_to_string(&launch_log).map_err(|error| error.to_string())
+    });
+    tmux(&h, &["set-option", "-s", "exit-empty", "off"]);
+    tmux(&h, &["set-window-option", "-g", "pane-base-index", "1"]);
+    tmux(&h, &["kill-session", "-t", &target]);
+    tmux(&h, &["new-session", "-d", "-s", &name]);
+    let pane = tmux(&h, &["display-message", "-p", "-t", &target, "#{pane_id}"]);
+    let identity = pane_identity(&h, &pane);
+    tmux(
+        &h,
+        &[
+            "send-keys",
+            "-t",
+            &pane,
+            "-l",
+            "printf '\\n%s %s %s\\n' Synthetic restored shell",
+        ],
+    );
+    tmux(&h, &["send-keys", "-t", &pane, "Enter"]);
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        tmux(&h, &["capture-pane", "-p", "-t", &pane])
+            .lines()
+            .any(|line| line.trim() == "Synthetic restored shell")
+            .then_some(())
+            .ok_or_else(|| "restored shell did not print its marker".to_owned())
+    });
+    assert_eq!(
+        tmux(&h, &["display-message", "-p", "-t", &pane, "#{pane_index}"]),
+        "1"
+    );
+    h.spawn_tui();
+    h.wait_for_runtime_ready();
+    h.wait_for_timeout(TITLE, Duration::from_secs(10));
+    h.send_keys("Enter");
+    h.wait_for_timeout("Move Restored Shell?", Duration::from_secs(10));
+    h.send_keys("Escape");
+    h.wait_for_absent("Move Restored Shell?", Duration::from_secs(10));
+    assert_eq!(pane_identity(&h, &target), identity);
+    assert_eq!(fs::read_to_string(&launch_log).unwrap().lines().count(), 1);
+    h.send_keys("Enter");
+    h.wait_for_timeout("Move Restored Shell?", Duration::from_secs(10));
+    h.send_keys("y");
+    h.wait_for_timeout("Restored Shell Moved", Duration::from_secs(10));
+    let aside = tmux(
+        &h,
+        &["display-message", "-p", "-t", &pane, "#{session_name}"],
+    );
+    assert!(aside.starts_with("restored-shell-"), "{aside}");
+    assert_eq!(pane_identity(&h, &pane), identity);
+    assert!(h
+        .capture_session_screen(&pane)
+        .contains("Synthetic restored shell"));
+    assert_eq!(fs::read_to_string(&launch_log).unwrap().lines().count(), 1);
+    h.run_cli_ok(&["session", "start", &id]);
+    assert_eq!(
+        tmux(
+            &h,
+            &["display-message", "-p", "-t", &target, "#{pane_index}"]
+        ),
+        "0"
+    );
+    assert_ne!(pane_identity(&h, &target), identity);
+    assert_eq!(pane_identity(&h, &pane), identity);
+}
+
+#[test]
+#[parallel]
 fn live_send_attaches_to_live_error_pane() {
     require_tmux!();
 

@@ -1759,7 +1759,7 @@ pub(super) fn parse_tmux_pipe_support(version: &str) -> Option<bool> {
     parse_tmux_version(version).map(|v| v >= (3, 4))
 }
 
-fn parse_tmux_version(version: &str) -> Option<(u32, u32)> {
+pub(super) fn parse_tmux_version(version: &str) -> Option<(u32, u32)> {
     let digits: String = version
         .trim()
         .trim_start_matches(|c: char| !c.is_ascii_digit())

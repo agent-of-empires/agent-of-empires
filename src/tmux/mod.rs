@@ -37,6 +37,20 @@ pub use utils::{attach_return_hint, first_pane_id, tmux_prefix_display};
 pub(crate) use session_kind::{append_session_kind_args, SessionKind};
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "e2e-tests"))]
+pub fn tmux_shell_move_version_supported(version: &str) -> bool {
+    #[cfg(unix)]
+    {
+        vt::parse_tmux_version(version).is_some_and(|version| version >= (3, 5))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = version;
+        false
+    }
+}
+
+#[doc(hidden)]
 #[cfg(feature = "e2e-tests")]
 pub fn tmux_pipe_version_supported(version: &str) -> bool {
     #[cfg(unix)]

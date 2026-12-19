@@ -227,6 +227,10 @@ impl NativeRuntime {
         }
     }
 
+    pub(crate) fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
     fn capabilities(&self, state: &AppState, health: &RuntimeHealth) -> RuntimeCapabilities {
         let mutations = !state.read_only && *health == RuntimeHealth::Healthy;
         RuntimeCapabilities {

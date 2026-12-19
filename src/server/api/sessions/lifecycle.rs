@@ -4702,6 +4702,11 @@ async fn prepare_agent_session_inner(
                     if terminal_start {
                         let outcome = snapshot.capture_terminal_start_target();
                         if !matches!(&outcome, Ok((_, false))) {
+                            let outcome = super::ensure::check_restored_shell(
+                                &snapshot,
+                                worker_state.runtime.epoch(),
+                            )
+                            .and(outcome);
                             // Validate a no-op or an inconclusive probe without writing the row.
                             let current = store
                                 .load()?
@@ -4734,6 +4739,10 @@ async fn prepare_agent_session_inner(
                             if target.as_ref().is_some_and(|target| {
                                 target.state != crate::tmux::utils::PaneProbe::Dead
                             }) {
+                                super::ensure::check_restored_shell(
+                                    &snapshot,
+                                    worker_state.runtime.epoch(),
+                                )?;
                                 if super::ensure::ready_agent_session(&snapshot)?.is_some() {
                                     return Ok((None, true));
                                 }
@@ -5192,6 +5201,10 @@ async fn prepare_agent_session_inner(
                 error.downcast_ref::<crate::session::LaunchIndeterminateCause>()
             {
                 super::ensure::indeterminate_launch_response(cause)
+            } else if let Some(collision) =
+                error.downcast_ref::<super::ensure::RestoredShellCollision>()
+            {
+                collision.response()
             } else if let Some(mut response) = lifecycle_rejection(&state, &error) {
                 if report_start {
                     let code = if error.is::<crate::session::SandboxLoginRequired>() {

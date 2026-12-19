@@ -2255,6 +2255,10 @@ async fn terminal_start_refuses_an_unproven_agent_pane_without_effect() -> anyho
     assert!(crate::tmux::tmux_command().args(args).status()?.success());
     let pane_id = only_pane_id(pane.name());
     wait_for_pane_shell(&pane_id);
+    assert!(crate::tmux::tmux_command()
+        .args(["set-option", "-t", pane.name(), "@aoe_kind", "agent"])
+        .status()?
+        .success());
     let identity = pane_field(pane.name(), "#{pane_id}:#{pane_pid}");
     let (state, storage) = terminal_start_fixture(row).await?;
 
@@ -2316,6 +2320,185 @@ async fn terminal_start_refuses_an_unproven_agent_pane_without_effect() -> anyho
     let saved = storage.load()?.remove(0);
     assert_eq!(saved.lifecycle_generation, generation);
     assert!(saved.lifecycle_reservation.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pane(
+) -> anyhow::Result<()> {
+    use crate::tmux::test_helpers::{
+        only_pane_id, pane_field, settle_server, wait_for_pane_shell, TmuxTestSession,
+    };
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("restored shell", home.path().to_str().unwrap());
+    row.view = crate::session::View::Terminal;
+    row.source_profile = "receipt".into();
+    row.command = "sleep 60".into();
+    row.status = Status::Running;
+    let binding = qualified_parent_binding();
+    row.agent_session_id = Some(binding.session_id.clone());
+    row.agent_session_binding = Some(binding);
+    row.queued_prompts.push(crate::daemon::QueuedPromptEntry {
+        id: "synthetic-queue".into(),
+        seq: 1,
+        text: "do not send".into(),
+        attachments: Vec::new(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        origin_device: None,
+        origin_plugin: None,
+        origin_session: None,
+        origin: crate::daemon::PromptOrigin::Unknown,
+    });
+    let id = row.id.clone();
+    let target = TmuxTestSession::from_name(crate::tmux::Session::generate_name(&id, &row.title));
+    let name = target.name();
+    let tmux = |args: &[&str]| -> anyhow::Result<()> {
+        let output = crate::tmux::tmux_command().args(args).output()?;
+        anyhow::ensure!(output.status.success(), "{args:?}: {output:?}");
+        Ok(())
+    };
+    settle_server();
+    tmux(&["new-session", "-d", "-s", name])?;
+    let pane = only_pane_id(name);
+    tmux(&["set-window-option", "-t", &pane, "pane-base-index", "1"])?;
+    wait_for_pane_shell(&pane);
+    assert_eq!(pane_field(&pane, "#{pane_index}"), "1");
+    if !crate::tmux::tmux_shell_move_version_supported(&pane_field(&pane, "#{version}")) {
+        assert!(crate::tmux::utils::RestoredShell::observe(name)?.is_none());
+        return Ok(());
+    }
+    let (state, storage) = terminal_start_fixture(row).await?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let ensure = || async {
+        let response = ensure_session(State(state.clone()), Path(id.clone()), Ok(None))
+            .await
+            .into_response();
+        let response =
+            assert_response_status(response, StatusCode::CONFLICT, "ensure with restored shell")
+                .await;
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "restored_shell_collision"
+        );
+        start_response_json(response).await["witness"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut epoch = HeaderMap::new();
+    epoch.insert(
+        crate::daemon::RUNTIME_EPOCH_HEADER,
+        state.runtime.epoch().parse()?,
+    );
+    let move_shell = |proof| {
+        move_restored_shell(
+            State(state.clone()),
+            Path(id.clone()),
+            epoch.clone(),
+            Json(proof),
+        )
+    };
+    let old = ensure().await;
+    let no_epoch = move_restored_shell(
+        State(state.clone()),
+        Path(id.clone()),
+        HeaderMap::new(),
+        Json(old.clone()),
+    )
+    .await
+    .into_response();
+    assert_eq!(
+        no_epoch.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "runtime_epoch_mismatch"
+    );
+    tmux(&["respawn-pane", "-k", "-t", &pane])?;
+    wait_for_pane_shell(&pane);
+    let identity = pane_field(&pane, "#{session_id}|#{pane_id}|#{pane_pid}");
+    let current = ensure().await;
+    assert_ne!(old, current);
+    assert_eq!(
+        move_shell(old).await.into_response().status(),
+        StatusCode::CONFLICT
+    );
+
+    let peer = TmuxTestSession::new("restore-sharing-peer");
+    let captured = crate::tmux::utils::RestoredShell::observe(name)?.expect("exclusive shell");
+    tmux(&["new-session", "-d", "-s", peer.name(), "-t", name])?;
+    assert!(captured
+        .move_aside(name)
+        .unwrap_err()
+        .is::<crate::tmux::InputTargetChanged>());
+    assert_eq!(
+        move_shell(current.clone()).await.into_response().status(),
+        StatusCode::CONFLICT
+    );
+    tmux(&["kill-session", "-t", peer.name()])?;
+
+    tmux(&["set-option", "-t", name, "@aoe_kind", "unknown-owner"])?;
+    assert_eq!(
+        move_shell(current.clone()).await.into_response().status(),
+        StatusCode::CONFLICT
+    );
+    tmux(&["set-option", "-u", "-t", name, "@aoe_kind"])?;
+
+    for hook in [
+        "session-renamed[13]",
+        "after-display-message[7]",
+        "after-rename-session[9]",
+    ] {
+        tmux(&[
+            "set-hook",
+            "-t",
+            name,
+            hook,
+            "set-option @unexpected-restore-hook fired",
+        ])?;
+        assert_eq!(
+            move_shell(current.clone()).await.into_response().status(),
+            StatusCode::CONFLICT
+        );
+        tmux(&["set-hook", "-u", "-t", name, hook])?;
+        assert!(
+            pane_field(&pane, "#{@unexpected-restore-hook}").is_empty(),
+            "{hook} ran"
+        );
+    }
+
+    let lifecycle = storage.acquire_instance_lifecycle_lock(&id)?;
+    assert_eq!(
+        move_shell(current.clone()).await.into_response().status(),
+        StatusCode::CONFLICT
+    );
+    drop(lifecycle);
+
+    assert_eq!(pane_field(&pane, "#{session_name}"), name);
+    assert_eq!(
+        pane_field(&pane, "#{session_id}|#{pane_id}|#{pane_pid}"),
+        identity
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    let response = assert_response_status(
+        move_shell(current).await.into_response(),
+        StatusCode::OK,
+        "move exact shell",
+    )
+    .await;
+    let aside = start_response_json(response).await;
+    let aside = aside.as_str().unwrap();
+    let _aside = TmuxTestSession::from_name(aside.to_owned());
+    assert_eq!(pane_field(&pane, "#{session_name}"), aside);
+    assert_eq!(
+        pane_field(&pane, "#{session_id}|#{pane_id}|#{pane_pid}"),
+        identity
+    );
+    assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
     Ok(())
 }
 

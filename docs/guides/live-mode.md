@@ -27,6 +27,13 @@ that same agent without restarting it. The status bar shows **Pinned**:
 the preview and input stay on that one pane, even in a split window.
 Agent clipboard writes are not forwarded until you leave pinned Live Send.
 
+If a tmux restore leaves an unowned shell using the session's managed name,
+AoE can offer **Move Aside**. Confirm to keep the shell running under the
+displayed tmux name, then start the agent separately. AoE does not send input,
+change the conversation, or move a shared or unverifiable shell. If the shell
+cannot be moved safely, inspect it in tmux before retrying. Move Aside requires
+tmux 3.5 or later and does not run tmux rename hooks.
+
 Mouse input is forwarded when the pane on screen is a full-screen app that asked for it, so clicks, drags, and the wheel reach tools like lazygit and yazi, and an agent that tracks the pointer receives hover motion. Hold `Shift` to bypass forwarding and use AoE's own selection and copy.
 
 Links in the preview are underlined, and a plain click opens one in your browser, ahead of that forwarding, whenever the preview is on screen. Both a marked-up hyperlink and a bare URL count. Only web links open unless you allow more with [`preview_link_prefixes`](configuration.md#session): with `vscode://file/` allowed, a marked-up hyperlink to `vscode://file/<absolute path>` (optionally `:line` or `:line:column`) opens that file in VS Code. Resting the pointer on one shows its target in the status bar, which is worth a glance: a link's visible text is chosen by whatever is running in the pane. AoE also passes the link to your terminal, so hovering highlights it and your terminal's own gesture still works (and emulators that claim shifted clicks, such as WezTerm and iTerm2, take those before AoE sees them).

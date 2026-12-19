@@ -1197,6 +1197,15 @@ pub(crate) fn acquire_session_title_lock(instance_id: &str) -> Result<StorageFlo
         &format!("{SESSION_TITLE_LOCK_PREFIX}{instance_id}.lock"),
     )
 }
+pub(crate) fn try_acquire_session_title_lock(instance_id: &str) -> Result<Option<StorageFlock>> {
+    super::validate_instance_id(instance_id)
+        .context("refusing session title lock for invalid instance id")?;
+    try_acquire_storage_flock(
+        &get_app_dir()?,
+        &format!("{SESSION_TITLE_LOCK_PREFIX}{instance_id}.lock"),
+    )
+}
+
 pub(crate) struct TerminalHandoffDriver {
     session_id: String,
     _flock: StorageFlock,

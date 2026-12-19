@@ -485,6 +485,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/auxiliary/stop"),
     // Terminal surface.
     ("POST", "/api/sessions/{id}/ensure"),
+    ("POST", "/api/sessions/{id}/move-restored-shell"),
     ("POST", "/api/sessions/{id}/send"),
     ("POST", "/api/sessions/{id}/stop-terminal"),
     ("POST", "/api/sessions/{id}/terminal"),
@@ -1991,6 +1992,7 @@ mod tests {
             r#"{"accept":true}"#,
         ),
         ("DELETE", "/api/sessions/{id}/mcp-links/{peer}", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/move-restored-shell", Elevation::NotElevated, "\"witness\""),
         ("PATCH", "/api/sessions/{id}/notifications", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/paste-image", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/pin", Elevation::NotElevated, "{}"),

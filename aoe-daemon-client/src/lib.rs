@@ -191,6 +191,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
         Some(ApiErrorCode::LaunchIndeterminate) =>
             "Launch or readiness could not be verified. Check canonical state before retrying.".into(),
+        Some(ApiErrorCode::RestoredShellCollision) =>
+            "An unowned shell occupies this session's tmux name. Move it aside before starting.".into(),
         Some(ApiErrorCode::SmartRenameSkipped) => {
             "Auto-name is unavailable for this session; check its repository and tool configuration"
                 .into()
@@ -580,6 +582,21 @@ impl DaemonClient {
             epoch,
         )
         .await
+    }
+
+    pub async fn move_restored_shell(
+        &self,
+        id: &str,
+        witness: &str,
+        epoch: &str,
+    ) -> Result<MutationReceipt<String>, DaemonClientError> {
+        let url = format!(
+            "{}/{}/move-restored-shell",
+            self.sessions_url,
+            transport::path_segment(id)?
+        );
+        self.request_mutation_with_outcome(self.http.post(url).json(witness), epoch)
+            .await
     }
 
     pub async fn ensure_terminal(
@@ -1444,6 +1461,23 @@ impl DaemonClient {
                     code,
                     body,
                     truncated,
+                });
+            }
+            if code == Some(ApiErrorCode::RestoredShellCollision) {
+                #[derive(serde::Deserialize)]
+                struct Collision {
+                    witness: String,
+                }
+                let Collision { witness } =
+                    decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
+                if witness.len() != 64 || !witness.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(DaemonClientError::AuthenticatedDecode);
+                }
+                return Err(DaemonClientError::Status {
+                    status,
+                    code,
+                    body: witness,
+                    truncated: false,
                 });
             }
             if code == Some(ApiErrorCode::PinSelectionRefused) {
