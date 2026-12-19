@@ -423,7 +423,7 @@ mod tests {
                 crate::git::GitWorktree::new(added.path().into())?.branch_exists("feature")?;
             let healthy =
                 *state.canonical_health.read().await == crate::daemon::RuntimeHealth::Healthy;
-            assert_eq!(branch_exists, replaced, "{error:#}");
+            assert!(branch_exists, "{error:#}");
             assert_eq!(healthy, !replaced, "{error:#}");
             if replaced {
                 assert!(error.is::<AttachMetadataUnconfirmed>(), "{error:#}");
@@ -442,6 +442,7 @@ mod tests {
                     error.is::<crate::session::attach_project::AttachRolledBack>(),
                     "{error:#}"
                 );
+                assert!(format!("{error:#}").contains("published branch 'feature' was retained"));
                 assert_eq!(durable.project_path, old.to_str().unwrap());
                 assert!(durable.workspace_info.is_none());
                 assert_eq!(std::fs::read_to_string(old.join("uncommitted"))?, "keep");

@@ -383,9 +383,51 @@ impl GitWorktree {
             }
         }
 
+        let outcome = Self::finish_relocated_checkout(to, relative, &checkouts, problems);
+        self.relock(to);
+        Ok(outcome)
+    }
+
+    /// The caller moves the exact checkout without replacing a destination entry.
+    pub(crate) fn relocate_attachment_checkout(
+        &self,
+        from: &Path,
+        to: &Path,
+        relocate: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<MoveOutcome> {
+        let relative = has_relative_pointer(from);
+        let checkouts = if worktree_has_submodule_admin_state(from) {
+            Self::populated_submodule_checkouts(from)?
+        } else {
+            Vec::new()
+        };
+        relocate()?;
+        let problems = self
+            .repair_worktree(to)
+            .err()
+            .map(|error| {
+                format!(
+                    "could not repair worktree at {} ({error}); run `{}` from the main repository",
+                    to.display(),
+                    repair_command(to)
+                )
+            })
+            .into_iter()
+            .collect();
+        Ok(Self::finish_relocated_checkout(
+            to, relative, &checkouts, problems,
+        ))
+    }
+
+    fn finish_relocated_checkout(
+        to: &Path,
+        relative: bool,
+        checkouts: &[SubmoduleCheckout],
+        mut problems: Vec<String>,
+    ) -> MoveOutcome {
         problems.extend(relative.then(|| relative_pointer_problem(to)).flatten());
         let mut submodule_failed = false;
-        for checkout in &checkouts {
+        for checkout in checkouts {
             if let Err(e) = Self::repoint_submodule(to, checkout) {
                 submodule_failed = true;
                 problems.push(format!(
@@ -394,9 +436,8 @@ impl GitWorktree {
                 ));
             }
         }
-        self.relock(to);
         if problems.is_empty() {
-            return Ok(MoveOutcome::Moved);
+            return MoveOutcome::Moved;
         }
         tracing::error!(target: "git.worktree",
             to = %to.display(),
@@ -410,7 +451,7 @@ impl GitWorktree {
                 to.display()
             ));
         }
-        Ok(MoveOutcome::MovedDegraded(message))
+        MoveOutcome::MovedDegraded(message)
     }
 
     /// `git worktree repair`, which fixes both the checkout's `.git` pointer and

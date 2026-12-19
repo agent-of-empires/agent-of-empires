@@ -41,6 +41,10 @@ fn init_repo(path: &Path) {
 #[parallel]
 fn failed_worktree_checkout_releases_branch_and_restores_agent() {
     crate::harness::require_tmux!();
+    if which::which("git").is_err() {
+        agent_of_empires::test_require::skip_or_fail("git not available");
+        return;
+    }
     let mut h = TuiTestHarness::new("add_project_checkout_failure");
     h.use_claude_agent();
     let backend = h.home_path().join("backend");

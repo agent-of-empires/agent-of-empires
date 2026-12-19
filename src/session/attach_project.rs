@@ -626,18 +626,12 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
             let moved = (|| -> Result<_> {
                 let original = AnchoredDir::open_traversal(from)?;
                 let primary_git = GitWorktree::new(PathBuf::from(&primary.main_repo_path))?;
-                let moved = primary_git.move_worktree(from, &to).map_err(|error| {
-                    let error = anyhow::Error::new(error);
-                    match verify_checkout(from, &original) {
-                        Ok(()) => error,
-                        Err(probe) => error.context(AttachRollbackIncomplete(format!("{probe:#}"))),
-                    }
-                })?;
+                let moved = move_owned_checkout(&primary_git, from, &to, &original)?;
                 Ok((original, moved))
             })();
             match moved {
-                Ok((original, moved)) => {
-                    move_warning = moved.into_warning();
+                Ok((original, warning)) => {
+                    move_warning = warning;
                     undo.moved_primary = Some((primary.main_repo_path.clone(), to, original));
                 }
                 Err(e) => {
@@ -659,7 +653,8 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
             ..
         } => {
             let to = PathBuf::from(&primary.worktree_path);
-            let primary_git = GitWorktree::new(PathBuf::from(&primary.main_repo_path))?
+            let primary_git = GitWorktree::new(PathBuf::from(&primary.main_repo_path))
+                .map_err(|error| undo.rejection(error.into(), true))?
                 .with_init_submodules(init_submodules);
             if let Err(error) = create_attach_worktree(
                 &primary_git,
@@ -699,6 +694,10 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
         }
     };
     warnings.extend(move_warning);
+
+    if let Err(error) = undo.publish_branches() {
+        return Err(undo.rejection(error, true));
+    }
 
     let repo = WorkspaceRepo {
         name: repo_name,
@@ -757,8 +756,19 @@ fn create_attach_worktree(
     base: Option<&str>,
     undo: &mut Option<CreatedCheckout>,
 ) -> Result<Vec<String>> {
+    match path.symlink_metadata() {
+        Ok(_) => {
+            return Err(crate::git::error::GitError::WorktreeAlreadyExists(path.into()).into())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let destination = CheckoutSlot::new(path)?;
+    let staging = CheckoutStaging::new(&destination.parent)?;
+    let staged = staging.path();
     let mut created = crate::git::WorktreeCreation::default();
-    let result = git.create_worktree_tracked(branch, path, create_branch, base, &mut created, None);
+    let result =
+        git.prepare_attachment_worktree(branch, &staged, create_branch, base, &mut created);
     if created.checkout_uncertain {
         return Err(result
             .err()
@@ -766,35 +776,103 @@ fn create_attach_worktree(
             .unwrap_or_else(|| anyhow::anyhow!("git worktree add did not succeed"))
             .context(AttachRollbackIncomplete(format!(
                 "could not establish ownership of {}",
-                path.display(),
+                staged.display(),
             ))));
     }
-    if created.checkout_created || created.branch_created.is_some() {
-        let directory = if created.checkout_created {
-            Some(AnchoredDir::open_traversal(path).with_context(|| {
-                AttachRollbackIncomplete(format!(
-                    "could not verify created checkout {}",
-                    path.display()
-                ))
-            })?)
-        } else {
-            None
-        };
+    let cleanup_private = |error: anyhow::Error| {
+        if created.checkout_created {
+            if let Err(cleanup) = git.remove_worktree(&staged, true) {
+                return error.context(AttachRollbackIncomplete(format!(
+                    "checkout retained at {}: {cleanup}",
+                    staged.display()
+                )));
+            }
+        }
+        error
+    };
+    let (mut warnings, deferred_tip) = result.map_err(|error| cleanup_private(error.into()))?;
+    let directory = staging
+        .slot
+        .parent
+        .child(&staging.slot.leaf)
+        .with_context(|| {
+            AttachRollbackIncomplete(format!(
+                "could not verify created checkout {}",
+                staged.display()
+            ))
+        })?;
+    let mut placed = false;
+    let moved = git
+        .relocate_attachment_checkout(&staged, path, || {
+            staging.slot.move_to(&destination)?;
+            placed = true;
+            confirm_checkout_at(path, &directory)
+        })
+        .and_then(|moved| {
+            confirm_checkout_at(path, &directory)?;
+            Ok(moved)
+        });
+    if placed {
         *undo = Some(CreatedCheckout {
             path: path.to_path_buf(),
             main_repo_path: repo.to_path_buf(),
             directory,
-            owned_branch: created.branch_created.map(|tip| (branch.to_owned(), tip)),
+            branch: deferred_tip.map(|tip| NewBranch::Pending(branch.to_owned(), tip)),
         });
     }
-    result.map_err(Into::into)
+    match moved {
+        Ok(moved) => warnings.extend(moved.into_warning()),
+        Err(error) if !placed => return Err(cleanup_private(error)),
+        Err(error) => return Err(error),
+    }
+    Ok(warnings)
+}
+
+enum NewBranch {
+    Pending(String, git2::Oid),
+    Published(String),
 }
 
 struct CreatedCheckout {
     path: PathBuf,
     main_repo_path: PathBuf,
-    directory: Option<AnchoredDir>,
-    owned_branch: Option<(String, git2::Oid)>,
+    directory: AnchoredDir,
+    branch: Option<NewBranch>,
+}
+
+impl CreatedCheckout {
+    fn publish_branch(&mut self) -> Result<()> {
+        let Some(NewBranch::Pending(name, tip)) = &self.branch else {
+            return Ok(());
+        };
+        verify_checkout(&self.path, &self.directory)?;
+        let repo = crate::git::open_repo_at(&self.path)?;
+        anyhow::ensure!(
+            repo.head_detached()? && repo.head()?.target() == Some(*tip),
+            "checkout at {} no longer has the prepared base",
+            self.path.display()
+        );
+        let tip = *tip;
+        let name = name.clone();
+        let reference = format!("refs/heads/{name}");
+        repo.branch(&name, &repo.find_commit(tip)?, false)
+            .with_context(|| {
+                format!(
+                    "could not create branch '{name}' in {}",
+                    self.main_repo_path.display()
+                )
+            })?;
+
+        self.branch = Some(NewBranch::Published(name));
+        // The prepared working tree already contains this commit. Only change HEAD.
+        verify_checkout(&self.path, &self.directory)?;
+        repo.set_head(&reference)?;
+        anyhow::ensure!(
+            repo.head()?.target() == Some(tip),
+            "branch {reference} changed during attachment"
+        );
+        confirm_checkout_at(&self.path, &self.directory)
+    }
 }
 
 fn verify_checkout(path: &Path, original: &AnchoredDir) -> Result<()> {
@@ -806,26 +884,161 @@ fn verify_checkout(path: &Path, original: &AnchoredDir) -> Result<()> {
     Ok(())
 }
 
-fn remove_created_checkout(git: &GitWorktree, path: &Path, original: &AnchoredDir) -> Result<()> {
-    verify_checkout(path, original)?;
-    // Remove from a private path, never from a public name another Git process can reuse.
-    let holding = tempfile::Builder::new()
-        .prefix(".aoe-attach-rollback-")
-        .tempdir_in(path.parent().context("checkout needs a parent")?)?
-        .keep();
-    let staged = holding.join("checkout");
-    let removed = (|| -> Result<()> {
-        let moved = git.move_worktree(path, &staged)?;
-        verify_checkout(&staged, original)?;
-        if let Some(warning) = moved.into_warning() {
-            bail!("{warning}");
+fn confirm_checkout_at(path: &Path, original: &AnchoredDir) -> Result<()> {
+    verify_checkout(path, original).with_context(|| {
+        AttachRollbackIncomplete(format!(
+            "could not confirm checkout identity at {}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_CHECKOUT_CLAIM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+const STAGED_CHECKOUT: &str = "checkout";
+
+struct CheckoutSlot {
+    parent: AnchoredDir,
+    leaf: PathBuf,
+}
+
+impl CheckoutSlot {
+    fn new(path: &Path) -> Result<Self> {
+        Ok(Self {
+            parent: AnchoredDir::open_reference(path.parent().context("checkout needs a parent")?)?,
+            leaf: path.file_name().context("checkout needs a name")?.into(),
+        })
+    }
+
+    fn move_to(&self, destination: &Self) -> Result<()> {
+        self.parent
+            .rename_child_exclusive(&self.leaf, &destination.parent, &destination.leaf)
+    }
+}
+
+struct CheckoutStaging {
+    slot: CheckoutSlot,
+}
+
+impl CheckoutStaging {
+    fn new(parent: &AnchoredDir) -> Result<Self> {
+        let staging = tempfile::Builder::new()
+            .prefix(".aoe-attach-")
+            .tempdir_in(parent.path())?;
+        let parent = AnchoredDir::open_traversal(staging.path())?;
+        let _ = staging.keep();
+        Ok(Self {
+            slot: CheckoutSlot {
+                parent,
+                leaf: STAGED_CHECKOUT.into(),
+            },
+        })
+    }
+
+    fn path(&self) -> PathBuf {
+        self.slot.parent.path().join(&self.slot.leaf)
+    }
+}
+
+impl Drop for CheckoutStaging {
+    fn drop(&mut self) {
+        // A checkout left here needs recovery, not recursive cleanup.
+        let _ = std::fs::remove_dir(self.slot.parent.path());
+    }
+}
+
+struct HeldCheckout {
+    staging: CheckoutStaging,
+    source: CheckoutSlot,
+}
+
+impl HeldCheckout {
+    fn take(path: &Path, original: &AnchoredDir) -> Result<Self> {
+        verify_checkout(path, original).with_context(|| {
+            AttachRollbackIncomplete(format!("could not prove ownership of {}", path.display()))
+        })?;
+        let source = CheckoutSlot::new(path)?;
+        let staging = CheckoutStaging::new(&source.parent)?;
+        let held = Self { staging, source };
+
+        #[cfg(test)]
+        BEFORE_CHECKOUT_CLAIM.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+
+        if let Err(error) = held.source.move_to(&held.staging.slot) {
+            return Err(match verify_checkout(path, original) {
+                Ok(()) => error,
+                Err(probe) => error.context(AttachRollbackIncomplete(format!("{probe:#}"))),
+            });
         }
+        let slot = &held.staging.slot;
+        let identity = slot.parent.child(&slot.leaf).and_then(|directory| {
+            anyhow::ensure!(
+                directory.same_directory(original)?,
+                "staged checkout is not the prepared checkout"
+            );
+            Ok(())
+        });
+        if let Err(error) = identity {
+            return Err(held
+                .return_to_source(error)
+                .context(AttachRollbackIncomplete(format!(
+                    "checkout at {} changed during attachment",
+                    path.display()
+                ))));
+        }
+        Ok(held)
+    }
+
+    fn return_to_source(&self, error: anyhow::Error) -> anyhow::Error {
+        match self.staging.slot.move_to(&self.source) {
+            Ok(()) => error,
+            Err(return_error) => error.context(AttachRollbackIncomplete(format!(
+                "could not put the checkout at {} back at its source: {return_error:#}",
+                self.staging.path().display()
+            ))),
+        }
+    }
+
+    fn publish(&self, to: &Path, original: &AnchoredDir) -> Result<()> {
+        CheckoutSlot::new(to)
+            .and_then(|destination| self.staging.slot.move_to(&destination))
+            .map_err(|error| self.return_to_source(error))?;
+        confirm_checkout_at(to, original)
+    }
+}
+
+fn move_owned_checkout(
+    git: &GitWorktree,
+    from: &Path,
+    to: &Path,
+    original: &AnchoredDir,
+) -> Result<Option<String>> {
+    verify_checkout(from, original).with_context(|| {
+        AttachRollbackIncomplete(format!("could not prove ownership of {}", from.display()))
+    })?;
+    let moved = git.relocate_attachment_checkout(from, to, || {
+        HeldCheckout::take(from, original)?.publish(to, original)
+    })?;
+    confirm_checkout_at(to, original)?;
+    Ok(moved.into_warning())
+}
+
+fn remove_created_checkout(git: &GitWorktree, path: &Path, original: &AnchoredDir) -> Result<()> {
+    let held = HeldCheckout::take(path, original)?;
+    let staged = held.staging.path();
+    (|| -> Result<()> {
+        git.repair_worktree(&staged)?;
         git.remove_worktree(&staged, true)?;
         Ok(())
-    })();
-    let emptied = std::fs::remove_dir(&holding);
-    removed.with_context(|| format!("checkout rollback at {}", staged.display()))?;
-    emptied.with_context(|| format!("removing {}", holding.display()))
+    })()
+    .with_context(|| format!("checkout retained at {}", staged.display()))
 }
 
 /// Filesystem work done by [`execute`], in the order it has to be undone.
@@ -843,6 +1056,34 @@ struct Undo {
 }
 
 impl Undo {
+    fn publish_branches(&mut self) -> Result<()> {
+        for checkout in [self.created_primary.as_mut(), self.added.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            checkout.publish_branch()?;
+        }
+        Ok(())
+    }
+
+    fn rejection(&self, mut error: anyhow::Error, confirm: bool) -> anyhow::Error {
+        let warnings = self.run();
+        for checkout in [self.created_primary.as_ref(), self.added.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(NewBranch::Published(branch)) = &checkout.branch {
+                // Ref and checkout registration have separate Git locks. A published branch
+                // can be adopted concurrently, so attachment rollback never deletes it.
+                error = error.context(format!(
+                    "published branch '{branch}' was retained in {}",
+                    checkout.main_repo_path.display()
+                ));
+            }
+        }
+        rollback_error(error, warnings, confirm)
+    }
+
     /// Best effort, reporting each failed inverse rather than claiming rollback.
     fn run(&self) -> Vec<String> {
         let mut warnings = Vec::new();
@@ -852,22 +1093,13 @@ impl Undo {
         {
             match GitWorktree::new(created.main_repo_path.clone()) {
                 Ok(git) => {
-                    if let Some(directory) = &created.directory {
-                        if let Err(error) = remove_created_checkout(&git, &created.path, directory)
-                        {
-                            warnings.push(format!(
-                                "could not remove {}: {error:#}",
-                                created.path.display()
-                            ));
-                            continue;
-                        }
-                    }
-                    if let Some((branch, tip)) = &created.owned_branch {
-                        if let Err(error) = git.delete_created_branch(branch, *tip) {
-                            warnings.push(format!(
-                                "could not delete created branch '{branch}': {error}"
-                            ));
-                        }
+                    if let Err(error) =
+                        remove_created_checkout(&git, &created.path, &created.directory)
+                    {
+                        warnings.push(format!(
+                            "could not remove {}: {error:#}",
+                            created.path.display()
+                        ));
                     }
                 }
                 Err(error) => warnings.push(format!(
@@ -879,12 +1111,11 @@ impl Undo {
         if let Some((main_repo, from, original)) = &self.moved_primary {
             let back_to = original.path();
             let moved = (|| -> Result<_> {
-                verify_checkout(from, original)?;
                 let git = GitWorktree::new(PathBuf::from(main_repo))?;
-                Ok(git.move_worktree(from, back_to)?)
+                move_owned_checkout(&git, from, back_to, original)
             })();
             match moved {
-                Ok(moved) => warnings.extend(moved.into_warning().map(|warning| {
+                Ok(warning) => warnings.extend(warning.map(|warning| {
                     format!(
                         "{} is degraded after moving back to {}: {warning}",
                         from.display(),
@@ -892,7 +1123,7 @@ impl Undo {
                     )
                 })),
                 Err(error) => warnings.push(format!(
-                    "could not move {} back to {}: {error}",
+                    "could not move {} back to {}: {error:#}",
                     from.display(),
                     back_to.display()
                 )),
@@ -1127,8 +1358,7 @@ pub(crate) fn attach_planned(
                 return Err(e).context(AttachMetadataUnconfirmed);
             }
         }
-        let warnings = prepared.rollback();
-        return Err(rollback_error(e, warnings, true))
+        return Err(prepared.undo.rejection(e, true))
             .context(AttachPersistFailed)
             .with_context(|| {
                 format!(
@@ -1813,17 +2043,21 @@ mod tests {
         let plan =
             super::plan(&inst, "attach-rollback", &frontend, ExistingBranch::Attach).unwrap();
         let prepared = execute(&inst, plan).unwrap();
-        let attached = Path::new(&prepared.outcome.repo.worktree_path);
-        GitWorktree::new(frontend.clone())
-            .unwrap()
-            .move_worktree(attached, &other_checkout)
-            .unwrap();
-        git_in(
-            &frontend,
-            &["worktree", "add", "--detach", attached.to_str().unwrap()],
-        );
+        let attached = PathBuf::from(&prepared.outcome.repo.worktree_path);
         let concurrent_file = attached.join("concurrent");
-        std::fs::write(&concurrent_file, "keep").unwrap();
+        let concurrent_copy = concurrent_file.clone();
+        let other_copy = other_checkout.clone();
+        BEFORE_CHECKOUT_CLAIM.set(Some(Box::new(move || {
+            GitWorktree::new(frontend.clone())
+                .unwrap()
+                .move_worktree(&attached, &other_copy)
+                .unwrap();
+            git_in(
+                &frontend,
+                &["worktree", "add", "--detach", attached.to_str().unwrap()],
+            );
+            std::fs::write(concurrent_copy, "keep").unwrap();
+        })));
         let warnings = prepared.rollback();
         assert!(warnings
             .iter()
@@ -1833,6 +2067,74 @@ mod tests {
             std::fs::read_to_string(session_wt.join("wip.txt")).unwrap(),
             "in progress"
         );
+    }
+
+    #[test]
+    fn attachment_return_never_replaces_an_occupied_original_path() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("repo");
+        init_repo(&main);
+        let git = GitWorktree::new(main).unwrap();
+        let old = root.path().join("original");
+        let moved = root.path().join("moved");
+        git.create_worktree("feature", &old, true, None).unwrap();
+        std::fs::write(old.join("work"), "keep").unwrap();
+        let original = AnchoredDir::open_traversal(&old).unwrap();
+        move_owned_checkout(&git, &old, &moved, &original).unwrap();
+
+        std::fs::create_dir(&old).unwrap();
+        let occupant = AnchoredDir::open_traversal(&old).unwrap();
+        assert!(move_owned_checkout(&git, &moved, &old, &original).is_err());
+        verify_checkout(&old, &occupant).unwrap();
+        verify_checkout(&moved, &original).unwrap();
+        assert_eq!(GitWorktree::get_current_branch(&moved).unwrap(), "feature");
+        assert_eq!(std::fs::read_to_string(moved.join("work")).unwrap(), "keep");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn attachment_rollback_keeps_a_published_branch_used_by_another_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let _home = isolated_profile(root.path(), "attach-published-ref");
+        let primary = root.path().join("primary");
+        let incoming = root.path().join("incoming");
+        init_repo(&primary);
+        init_repo(&incoming);
+        let instance = Instance::new("Feature", primary.to_str().unwrap());
+        let plan = plan(
+            &instance,
+            "attach-published-ref",
+            &incoming,
+            ExistingBranch::Refuse,
+        )
+        .unwrap();
+        let prepared = execute(&instance, plan).unwrap();
+        let branch = &prepared.outcome.repo.branch;
+        let concurrent = root.path().join("concurrent");
+        git_in(
+            &incoming,
+            &[
+                "worktree",
+                "add",
+                "--force",
+                concurrent.to_str().unwrap(),
+                branch,
+            ],
+        );
+        git_in(
+            &concurrent,
+            &["commit", "--allow-empty", "-qm", "concurrent work"],
+        );
+        let repo = crate::git::open_repo_at(&concurrent).unwrap();
+        let advanced = repo.head().unwrap().target().unwrap();
+
+        let error = prepared
+            .undo
+            .rejection(anyhow::anyhow!("write refused"), true);
+        assert!(error.is::<AttachRolledBack>(), "{error:#}");
+        assert!(format!("{error:#}").contains("published branch"));
+        assert!(!Path::new(&prepared.outcome.repo.worktree_path).exists());
+        assert_eq!(repo.head().unwrap().target(), Some(advanced));
     }
 
     #[test]
