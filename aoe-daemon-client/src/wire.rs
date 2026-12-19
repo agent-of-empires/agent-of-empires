@@ -1160,6 +1160,20 @@ pub struct AgentPaneIdentity {
     pub foreground_command: String,
 }
 
+/// Opens a plugin page's terminal view.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginPageTerminalBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<TerminalSize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PluginPageTerminal {
+    pub tmux_session: String,
+    pub status: TerminalTargetStatus,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TerminalTarget {
     pub tmux_session: String,

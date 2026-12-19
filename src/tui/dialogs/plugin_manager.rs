@@ -404,6 +404,34 @@ fn setting_type_label(t: aoe_plugin_api::SettingType) -> &'static str {
     }
 }
 
+/// What a consent popup says about a plugin's UI: its slots, and the commands its pages run in the terminal.
+fn ui_lines(ui: &[crate::plugin::install::UiView], theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut slots: Vec<&str> = ui.iter().map(|u| u.slot.as_str()).collect();
+    let mut seen = std::collections::HashSet::new();
+    slots.retain(|slot| seen.insert(*slot));
+    if !slots.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("UI slots: {}", slots.join(", ")),
+            Style::default().fg(theme.dimmed),
+        )));
+    }
+    let commands: Vec<&str> = ui.iter().filter_map(|u| u.terminal.as_deref()).collect();
+    if !commands.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Terminal views (run as you, unsandboxed, when opened):",
+            Style::default().fg(theme.waiting),
+        )));
+        lines.extend(commands.iter().map(|command| {
+            Line::from(Span::styled(
+                format!("  $ {command}"),
+                Style::default().fg(theme.dimmed),
+            ))
+        }));
+    }
+    lines
+}
+
 impl PluginManagerDialog {
     pub fn new() -> Self {
         let mut dialog = Self {
@@ -1524,18 +1552,7 @@ impl PluginManagerDialog {
                 }
             }
         }
-        if !consent.ui.is_empty() {
-            let mut slots: Vec<&str> = Vec::new();
-            for u in &consent.ui {
-                if !slots.contains(&u.slot.as_str()) {
-                    slots.push(u.slot.as_str());
-                }
-            }
-            lines.push(Line::from(Span::styled(
-                format!("UI slots: {}", slots.join(", ")),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
+        lines.extend(ui_lines(&consent.ui, theme));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Approving trusts this plugin; workers, agent commands and build steps run without OS sandboxing.",
@@ -1613,18 +1630,7 @@ impl PluginManagerDialog {
                 )));
             }
         }
-        if !consent.ui.is_empty() {
-            let mut slots: Vec<&str> = Vec::new();
-            for u in &consent.ui {
-                if !slots.contains(&u.slot.as_str()) {
-                    slots.push(u.slot.as_str());
-                }
-            }
-            lines.push(Line::from(Span::styled(
-                format!("UI slots: {}", slots.join(", ")),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
+        lines.extend(ui_lines(&consent.ui, theme));
         if !consent.agent_integrations.is_empty() {
             lines.push(Line::from(Span::styled(
                 "Agent declarations (commands run as you when launched):",
@@ -1698,18 +1704,7 @@ impl PluginManagerDialog {
                 )));
             }
         }
-        if !consent.ui.is_empty() {
-            let mut slots: Vec<&str> = Vec::new();
-            for u in &consent.ui {
-                if !slots.contains(&u.slot.as_str()) {
-                    slots.push(u.slot.as_str());
-                }
-            }
-            lines.push(Line::from(Span::styled(
-                format!("UI slots: {}", slots.join(", ")),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
+        lines.extend(ui_lines(&consent.ui, theme));
         if !consent.agent_integrations.is_empty() {
             lines.push(Line::from(Span::styled(
                 "Agent declarations (commands run as you when launched):",

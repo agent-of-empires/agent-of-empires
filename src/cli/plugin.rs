@@ -232,6 +232,9 @@ fn run_info(id: &str) -> Result<()> {
         println!("  ui:");
         for u in &m.ui {
             println!("    - {} ({})", u.slot.as_str(), u.id);
+            if !u.terminal.is_empty() {
+                println!("      terminal: {}", u.terminal.join(" "));
+            }
         }
     }
     if !m.description.is_empty() {
@@ -295,6 +298,9 @@ fn disclose(
     }
     for item in ui {
         println!("  UI: {} ({})", item.slot, item.id);
+        if let Some(command) = &item.terminal {
+            println!("  terminal view (runs as your user, unsandboxed, when opened): {command}");
+        }
     }
     for command in build_steps {
         println!("  build (runs now as your user, unsandboxed): {command}");

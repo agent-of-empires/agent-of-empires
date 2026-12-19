@@ -789,6 +789,19 @@ pub enum UpdateOutcome {
 pub struct UiView {
     pub slot: String,
     pub id: String,
+    /// The command of a page's terminal view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+}
+
+fn ui_views(ui: &[UiContribution]) -> Vec<UiView> {
+    ui.iter()
+        .map(|u| UiView {
+            slot: u.slot.as_str().to_string(),
+            id: u.id.clone(),
+            terminal: (!u.terminal.is_empty()).then(|| u.terminal.join(" ")),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1169,16 +1182,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
         unverified: p.unverified,
         validation: p.validation.as_str().to_string(),
         capabilities: p.capabilities,
-        ui: p
-            .fetched
-            .manifest
-            .ui
-            .iter()
-            .map(|u| UiView {
-                slot: u.slot.as_str().to_string(),
-                id: u.id.clone(),
-            })
-            .collect(),
+        ui: ui_views(&p.fetched.manifest.ui),
         build_steps: build_steps(&p.fetched.manifest)
             .iter()
             .map(|s| s.command.join(" "))
@@ -1759,16 +1763,7 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
         new_capabilities: p.capabilities.clone(),
         added_capabilities: p.added_capabilities.clone(),
         removed_capabilities: p.removed_capabilities.clone(),
-        ui: p
-            .fetched
-            .manifest
-            .ui
-            .iter()
-            .map(|u| UiView {
-                slot: u.slot.as_str().to_string(),
-                id: u.id.clone(),
-            })
-            .collect(),
+        ui: ui_views(&p.fetched.manifest.ui),
         build_steps: build_steps(&p.fetched.manifest)
             .iter()
             .map(|s| s.command.join(" "))
@@ -1921,15 +1916,7 @@ pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
             .iter()
             .map(|c| c.as_str().to_string())
             .collect(),
-        ui: plugin
-            .manifest
-            .ui
-            .iter()
-            .map(|u| UiView {
-                slot: u.slot.as_str().to_string(),
-                id: u.id.clone(),
-            })
-            .collect(),
+        ui: ui_views(&plugin.manifest.ui),
         agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
         manifest_hash: plugin.manifest_hash.clone(),
     })
@@ -2098,6 +2085,7 @@ fn remove_external(id: &str) -> Result<()> {
         lock.save()?;
     }
     super::reload_registry();
+    super::page_terminal::stop_undeclared();
     Ok(())
 }
 
@@ -2408,6 +2396,12 @@ fn confirm_capabilities(
         println!("Plugin {id} will add UI elements to these dashboard slots:");
         for u in ui {
             println!("  - {} ({})", u.slot.as_str(), u.id);
+            if !u.terminal.is_empty() {
+                println!(
+                    "    opening it in the terminal runs, as you and unsandboxed: {}",
+                    u.terminal.join(" ")
+                );
+            }
         }
     }
     if !build.is_empty() {
@@ -4347,6 +4341,7 @@ mod tests {
             placement: None,
             split_view: false,
             visible_when: None,
+            terminal: Vec::new(),
             lazy: false,
         }
     }

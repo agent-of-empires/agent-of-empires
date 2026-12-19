@@ -1,0 +1,271 @@
+//! The tmux pane behind a plugin page's terminal view: one per page, started on request and
+//! kept until the plugin no longer provides it.
+
+use std::collections::HashSet;
+use std::sync::{Mutex, MutexGuard};
+
+use anyhow::{bail, Context, Result};
+use aoe_plugin_api::UiSlot;
+
+use super::launch::{LaunchResolver, OsLaunchResolver};
+use super::registry::PluginRegistry;
+use crate::session::environment::shell_escape;
+use crate::session::Config;
+use crate::tmux::utils::{append_session_setup_args, probe_pane, sanitize_session_name, PaneProbe};
+use crate::tmux::{append_session_kind_args, SessionKind, PAGE_PREFIX};
+
+/// Keeps a start from landing between a cleanup's read of the plugins and its kills.
+static PANES: Mutex<()> = Mutex::new(());
+
+fn lock() -> MutexGuard<'static, ()> {
+    PANES.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OpenError {
+    #[error("No installed plugin declares this terminal view")]
+    Unknown,
+    #[error("The plugin is off or needs approval")]
+    Inactive,
+    #[error(transparent)]
+    Failed(#[from] anyhow::Error),
+}
+
+/// Plugins as they are on disk now: another process may have turned one off, changed or removed
+/// it, and the grant has to match the manifest whose command runs.
+fn plugins_on_disk() -> Result<(Config, PluginRegistry)> {
+    let config = Config::load()?;
+    let registry = PluginRegistry::load(&config);
+    Ok((config, registry))
+}
+
+fn digest(parts: &[&str], len: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(parts.join("\0"));
+    let mut hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    hex.truncate(len);
+    hex
+}
+
+/// The start of every page pane's name here. It names the app dir, because Daemons of two app dirs
+/// can share one tmux server and must not stop each other's panes.
+fn name_prefix() -> Result<String> {
+    let app_dir = crate::session::get_app_dir()?;
+    Ok(format!(
+        "{PAGE_PREFIX}{}_",
+        digest(&[&app_dir.to_string_lossy()], 8)
+    ))
+}
+
+/// Ends in a digest, since sanitizing can give two pages the same readable part.
+fn session_name(prefix: &str, plugin_id: &str, page_id: &str) -> String {
+    format!(
+        "{prefix}{}_{}",
+        sanitize_session_name(plugin_id),
+        digest(&[plugin_id, page_id], 12)
+    )
+}
+
+/// The page's tmux session, and whether this call started it. A view that ended starts again.
+pub(crate) fn open(
+    plugin_id: &str,
+    page_id: &str,
+    size: Option<(u16, u16)>,
+) -> Result<(String, bool), OpenError> {
+    let _panes = lock();
+    let (config, registry) = plugins_on_disk()?;
+    let plugin = registry.get(plugin_id).ok_or(OpenError::Unknown)?;
+    let command = plugin
+        .manifest
+        .page_terminal(page_id)
+        .ok_or(OpenError::Unknown)?;
+    if !plugin.active() {
+        return Err(OpenError::Inactive);
+    }
+    super::install::check_recovery_evidence()
+        .context("plugin terminal view fenced pending manual recovery")?;
+    let name = session_name(&name_prefix()?, plugin_id, page_id);
+    match probe_pane(&name) {
+        PaneProbe::Alive => return Ok((name, false)),
+        PaneProbe::Dead => stop(&name)?,
+        PaneProbe::Missing => {}
+        PaneProbe::Unknown => return Err(anyhow::anyhow!("tmux did not answer").into()),
+    }
+    let program = super::contributions::resolve_under_dir(plugin, &command[0])
+        .filter(|path| OsLaunchResolver::default().is_executable(path))
+        .with_context(|| {
+            format!(
+                "{} is missing, not executable or outside the plugin",
+                command[0]
+            )
+        })?;
+    let program = program
+        .to_str()
+        .context("the plugin's path is not UTF-8")?
+        .to_owned();
+    let words: Vec<String> = std::iter::once(&program)
+        .chain(&command[1..])
+        .map(|word| shell_escape(word))
+        .collect();
+    start(&name, &format!("exec {}", words.join(" ")), size, &config)?;
+    tracing::info!(target: "plugin.host", plugin = plugin_id, page = page_id, "started plugin terminal view");
+    Ok((name, true))
+}
+
+fn start(name: &str, command: &str, size: Option<(u16, u16)>, config: &Config) -> Result<()> {
+    // Not the plugin's folder, which an update replaces under a running view.
+    let cwd = dirs::home_dir().unwrap_or_else(|| "/".into());
+    let mut args: Vec<String> = ["new-session", "-d", "-s", name, "-c"]
+        .map(str::to_owned)
+        .into();
+    args.push(cwd.to_string_lossy().into_owned());
+    if let Some((cols, rows)) = size {
+        args.extend(["-x".into(), cols.to_string(), "-y".into(), rows.to_string()]);
+    }
+    args.push(command.to_owned());
+    let target = format!("={name}:");
+    append_session_setup_args(&mut args, &target, config, None);
+    append_session_kind_args(&mut args, &target, SessionKind::Page);
+    let output = crate::tmux::tmux_command().args(&args).output()?;
+    if !output.status.success() {
+        bail!(
+            "tmux could not start the terminal view: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    crate::tmux::refresh_session_cache();
+    Ok(())
+}
+
+fn stop(name: &str) -> Result<()> {
+    if let Some(pid) = crate::process::get_pane_pid(name) {
+        crate::process::kill_process_tree(pid);
+    }
+    crate::tmux::utils::kill_session_if_present(name)
+}
+
+/// Stop the views of pages no active plugin declares: removed, turned off, or approval withdrawn.
+/// An update keeps its running view, which may hold text not sent yet.
+pub(crate) fn stop_undeclared() {
+    let _panes = lock();
+    if let Err(error) = try_stop_undeclared() {
+        tracing::warn!(target: "plugin.host", "could not clean up plugin terminal views: {error:#}");
+    }
+}
+
+fn try_stop_undeclared() -> Result<()> {
+    let prefix = name_prefix()?;
+    let output = crate::tmux::tmux_query_command()
+        .args(["list-sessions", "-F", "#{session_name}"])
+        .output();
+    // No tmux or no server means no views.
+    let Ok(output) = output else { return Ok(()) };
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let running: Vec<&str> = listed.lines().filter(|n| n.starts_with(&prefix)).collect();
+    if running.is_empty() {
+        return Ok(());
+    }
+    let (_, registry) = plugins_on_disk()?;
+    let declared: HashSet<String> = registry
+        .active()
+        .flat_map(|p| p.manifest.ui.iter().map(move |u| (p.id(), u)))
+        .filter(|(_, u)| u.slot == UiSlot::Page && !u.terminal.is_empty())
+        .map(|(id, u)| session_name(&prefix, id, &u.id))
+        .collect();
+    for name in running.into_iter().filter(|name| !declared.contains(*name)) {
+        stop(name)?;
+        tracing::info!(target: "plugin.host", session = name, "stopped plugin terminal view");
+    }
+    crate::tmux::refresh_session_cache();
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::session::{update_config, CapabilityGrant, PluginConfig};
+    use crate::tmux::test_helpers::{require_tmux, TmuxTestSession};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    const ID: &str = "acme.board";
+
+    /// Writes the plugin with `terminal` for its page; only `approved` grants this manifest.
+    fn install(terminal: &[&str], enabled: bool, approved: bool) {
+        let manifest = format!(
+            "id = \"{ID}\"\nname = \"Board\"\nversion = \"1.0.0\"\napi_version = {}\n\
+             capabilities = [\"process.spawn\"]\n\n[[ui]]\nslot = \"page\"\nid = \"board\"\n\
+             title = \"Board\"\nentry = \"board.html\"\nterminal = {terminal:?}\n",
+            aoe_plugin_api::API_VERSION
+        );
+        let dir = crate::plugin::plugins_dir().unwrap().join(ID);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+        let hash = aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes());
+        let grant = CapabilityGrant {
+            manifest_hash: if approved {
+                hash
+            } else {
+                "sha256:older".into()
+            },
+            capabilities: vec!["process.spawn".into()],
+            env_policy: None,
+            granted_at: crate::time::Timestamp::now(),
+        };
+        let entry = PluginConfig {
+            enabled,
+            grant: Some(grant),
+            ..PluginConfig::default()
+        };
+        update_config(|config| config.plugins.insert(ID.into(), entry)).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_view_runs_only_for_an_approved_plugin_and_ends_with_it() {
+        require_tmux!();
+        let home = crate::session::test_support::isolate_app_dir();
+        let ran = home.path().join("it's; here");
+        let view = ["bin/view", ran.to_str().unwrap()];
+        install(&view, true, true);
+        let bin = crate::plugin::plugins_dir().unwrap().join(ID).join("bin");
+        let script = home.path().join("outside");
+        std::fs::write(&script, "#!/bin/sh\n: > \"$1\"\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::copy(&script, bin.join("view")).unwrap();
+        symlink(&script, bin.join("link")).unwrap();
+
+        install(&view, false, true);
+        assert!(matches!(open(ID, "board", None), Err(OpenError::Inactive)));
+        install(&view, true, false);
+        assert!(matches!(open(ID, "board", None), Err(OpenError::Inactive)));
+        install(&["bin/link"], true, true);
+        assert!(matches!(open(ID, "board", None), Err(OpenError::Failed(_))));
+        install(&view, true, true);
+        assert!(matches!(open(ID, "other", None), Err(OpenError::Unknown)));
+
+        // Another app dir's view on the same tmux server.
+        let foreign = TmuxTestSession::from_name(format!("{PAGE_PREFIX}00000000_x"));
+        start(foreign.name(), "exec sleep 600", None, &Config::default()).unwrap();
+        let (name, created) = open(ID, "board", Some((80, 24))).unwrap();
+        let _session = TmuxTestSession::from_name(&name);
+        assert!(created);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ran.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // An approved update to another command keeps the running view.
+        install(&["bin/view", "new"], true, true);
+        stop_undeclared();
+        assert_eq!(open(ID, "board", None).unwrap(), (name.clone(), false));
+
+        install(&view, true, false);
+        stop_undeclared();
+        assert_eq!(probe_pane(&name), PaneProbe::Missing);
+        assert_eq!(probe_pane(foreign.name()), PaneProbe::Alive);
+    }
+}
