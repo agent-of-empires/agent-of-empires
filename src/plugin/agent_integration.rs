@@ -392,6 +392,22 @@ fn resolve_declared<'a>(
         .map(|agent| remote_held_reason(&agent)))
 }
 
+/// The basename of the executable `command` runs, past any `NAME=value` words.
+pub(crate) fn command_executable(command: &str) -> Option<String> {
+    let words = shell_words::split(command).ok()?;
+    let prefix = aoe_plugin_api::agent_integration::launch_prefix(command);
+    let executable = prefix
+        .as_ref()
+        .and_then(|(words, _)| words.last().copied())
+        .or_else(|| words.first().map(String::as_str))?;
+    Some(
+        std::path::Path::new(executable)
+            .file_name()?
+            .to_str()?
+            .to_owned(),
+    )
+}
+
 fn resolve_among<'r>(
     registry: &'r super::PluginRegistry,
     candidates: Vec<PluginAgent<'r>>,
@@ -401,18 +417,12 @@ fn resolve_among<'r>(
     if let Some(named) = candidates.iter().find(|agent| agent.tool == command) {
         return Some(*named);
     }
-    let words;
-    let prefix;
+    let executable;
     let basename = if exact {
         command
     } else {
-        words = shell_words::split(command).ok()?;
-        prefix = aoe_plugin_api::agent_integration::launch_prefix(command);
-        let executable = prefix
-            .as_ref()
-            .and_then(|(words, _)| words.last().copied())
-            .or_else(|| words.first().map(String::as_str))?;
-        std::path::Path::new(executable).file_name()?.to_str()?
+        executable = command_executable(command)?;
+        executable.as_str()
     };
     let mut best: Option<(PluginAgent<'r>, usize)> = None;
     let mut ambiguous = false;

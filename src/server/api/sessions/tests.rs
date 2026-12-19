@@ -9544,14 +9544,18 @@ async fn create_refuses_an_agent_whose_featured_plugin_is_missing() {
         .as_str()
         .unwrap()
         .contains("aoe plugin install gh:acme/zzmissing"));
-    for cli in [
-        serde_json::json!({}),
-        serde_json::json!({ "command": "zzmissing" }),
+    // A command is looked up by its executable's basename.
+    for (tool, cli) in [
+        ("zzmissing", serde_json::json!({})),
+        ("/opt/zzmissing --arg", serde_json::json!({})),
+        ("", serde_json::json!({ "command": "zzmissing" })),
+        ("", serde_json::json!({ "command": "/opt/zzmissing --arg" })),
+        ("", serde_json::json!({ "command": "X=1 zzmissing --arg" })),
     ] {
         let (status, body) = post_create(
             &state,
             serde_json::json!({
-                "title": "missing", "path": "", "tool": "zzmissing", "scratch": true,
+                "title": "missing", "path": "", "tool": tool, "scratch": true,
                 "view": "terminal", "profile": "test", "cli": cli,
             }),
         )

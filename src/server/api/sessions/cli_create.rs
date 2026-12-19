@@ -465,9 +465,15 @@ fn resolve_host_creation(
             configured_custom_agents.iter().copied(),
         )
     };
-    let missing_plugin = |name: &str| {
-        super::create::missing_plugin_message(&plugin_registry, name)
-            .map(|message| anyhow::Error::new(AgentUnavailable(message)))
+    // Only `-t` and `--cmd` take a command, so a configured default is looked up as a name.
+    let missing_plugin = |name: &str, command: bool| {
+        let executable = command
+            .then(|| crate::plugin::agent_integration::command_executable(name))
+            .flatten();
+        super::create::missing_plugin_message(
+            &plugin_registry,
+            executable.as_deref().unwrap_or(name),
+        )
     };
     let default_fix = format!("\n{default_source} names it: change it, or pass -t <tool>.");
     // `from_default` names the configured default the name came from, and the fix.
@@ -479,8 +485,7 @@ fn resolve_host_creation(
         };
         let message = if config.session.custom_agents.contains_key(name) {
             format!("custom agent '{name}' has an empty command{fix}")
-        } else if let Some(message) = super::create::missing_plugin_message(&plugin_registry, name)
-        {
+        } else if let Some(message) = missing_plugin(name, !from_default) {
             return anyhow::Error::new(AgentUnavailable(format!("{message}{fix}")));
         } else if let Some(message) =
             crate::plugin::agent_integration::inactive_provider_message(&plugin_registry, name)
@@ -527,7 +532,8 @@ fn resolve_host_creation(
             Some(tool) => tool,
             None => plugin_tool(command).map_err(|held| match held {
                 Some(held) => anyhow::Error::new(AgentUnavailable(held)),
-                None => missing_plugin(command.split_whitespace().next().unwrap_or(command))
+                None => missing_plugin(command, true)
+                    .map(|message| anyhow::Error::new(AgentUnavailable(message)))
                     .unwrap_or_else(|| {
                         anyhow::Error::msg(unknown_tool(&format!(
                             "Unknown tool in command: {command}"
