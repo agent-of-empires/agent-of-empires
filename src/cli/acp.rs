@@ -477,7 +477,7 @@ fn fix_plan(
             if !everything {
                 install.push(bundled.binary);
             }
-        } else if let Some(a) = &row.adapter {
+        } else if let (Some(a), false) = (&row.adapter, command_present(&row.spec.command)) {
             hints.push(format!(
                 "{}: install {}@{} manually, built from {}. aoe does not install it yet.",
                 row.id, a.upstream_package, a.upstream_pin, a.package_dir
@@ -491,13 +491,7 @@ fn fix_plan(
 
 /// Failures a row carries before any process runs.
 fn row_problems(row: &ResolvedAcpAgent) -> Vec<String> {
-    let mut problems: Vec<String> = row.unavailable.iter().cloned().collect();
-    if let Some(proxy) = &row.proxy {
-        if !std::path::Path::new(&proxy.command).is_file() {
-            problems.push(format!("proxy not found: {}", proxy.command));
-        }
-    }
-    problems
+    row.unavailable.iter().cloned().collect()
 }
 
 fn source_label(row: &ResolvedAcpAgent) -> String {
@@ -537,7 +531,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     if fix {
         match fix_plan(&rows, &adapter, all_adapters) {
-            Err(unknown) => println!(
+            Err(unknown) => anyhow::bail!(
                 "Unknown adapter(s): {}. Use an agent id or one of: {}.",
                 unknown.join(", "),
                 crate::acp::adapters::BUNDLED_ADAPTERS
@@ -1572,8 +1566,7 @@ mod tests {
     }
 
     #[test]
-    fn doctor_rows_report_proxy_and_unavailable_and_fix_by_ownership() {
-        use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
+    fn doctor_rows_report_unavailable_and_fix_by_ownership() {
         use aoe_plugin_api::agent_integration::AcpAdapter;
         let base =
             AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]))
@@ -1582,27 +1575,18 @@ mod tests {
                 .clone();
         let mut plugin = base.clone();
         plugin.id = "pi".into();
-        plugin.spec.command = "pi-acp".into();
+        plugin.spec.command = "acme-acp-nonexistent".into();
         plugin.adapter = Some(AcpAdapter {
             upstream_package: "pi-acp".into(),
             upstream_pin: "1.2.3".into(),
             package_dir: "adapter".into(),
             binary: None,
         });
-        plugin.proxy = Some(ProxySpec {
-            plugin_id: "p".into(),
-            command: "/nonexistent/proxy".into(),
-            args: vec![],
-            failure_policy: ProxyFailurePolicy::Refuse,
-            display_name: "Pi".into(),
-            compat: Default::default(),
-            adapter: None,
-        });
         let mut unavailable = base.clone();
         unavailable.unavailable = Some("cannot launch".into());
         let cases = [
             ("bundled", &base, 0, 1, 0),
-            ("missing proxy", &plugin, 1, 0, 1),
+            ("plugin adapter not on PATH", &plugin, 0, 0, 1),
             ("unavailable", &unavailable, 1, 1, 0),
         ];
         for (label, row, problems, installs, hints) in cases {
@@ -1614,6 +1598,6 @@ mod tests {
                 "{label}"
             );
         }
-        assert!(row_problems(&plugin)[0].contains("/nonexistent/proxy"));
+        assert_eq!(row_problems(&unavailable), ["cannot launch"]);
     }
 }
