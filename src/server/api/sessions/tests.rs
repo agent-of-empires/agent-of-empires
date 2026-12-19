@@ -2330,6 +2330,7 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
     use crate::tmux::test_helpers::{
         only_pane_id, pane_field, settle_server, wait_for_pane_shell, TmuxTestSession,
     };
+    use anyhow::Context;
 
     if !crate::tmux::is_tmux_available() {
         crate::test_require::skip_or_fail("tmux not available");
@@ -2453,7 +2454,8 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await?
+        .await
+        .with_context(|| format!("shell foreground group did not reach alone={alone}"))?
     };
     tmux(&["send-keys", "-t", &pane, "-l", "set +m; sleep 60 &"])?;
     tmux(&["send-keys", "-t", &pane, "Enter"])?;
@@ -2467,7 +2469,14 @@ async fn restored_shell_recovery_preserves_row_and_refuses_changed_or_shared_pan
         move_shell(current.clone()).await.into_response().status(),
         StatusCode::CONFLICT
     );
-    tmux(&["send-keys", "-t", &pane, "-l", "kill \"$!\"; wait \"$!\""])?;
+    // Interactive macOS Bash expands history inside double quotes.
+    tmux(&[
+        "send-keys",
+        "-t",
+        &pane,
+        "-l",
+        "eval 'kill \"$!\"; wait \"$!\"'",
+    ])?;
     tmux(&["send-keys", "-t", &pane, "Enter"])?;
     wait_for_group(true).await?;
 
