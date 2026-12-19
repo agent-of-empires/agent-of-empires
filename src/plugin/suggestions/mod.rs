@@ -257,6 +257,14 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              item_id     TEXT NOT NULL,
              note        TEXT NOT NULL,
              PRIMARY KEY (profile, provider_id, item_id)
+         );
+         CREATE TABLE IF NOT EXISTS suggestion_item_renames (
+             id          INTEGER PRIMARY KEY,
+             profile     TEXT NOT NULL,
+             provider_id TEXT NOT NULL,
+             old_item_id TEXT NOT NULL,
+             new_item_id TEXT NOT NULL,
+             UNIQUE (profile, provider_id, old_item_id, new_item_id)
          );",
     )?;
     Ok(())

@@ -132,29 +132,113 @@ pub(super) fn load_items(
     Ok(items)
 }
 
+pub(crate) const ITEM_STATE_TABLES: [&str; 6] = [
+    "suggestion_dismissals",
+    "suggestion_links",
+    "suggestion_auto_started",
+    "suggestion_auto_skips",
+    "suggestion_stale",
+    "suggestion_auto_sessions",
+];
+
+pub(crate) fn table_has_state(
+    conn: &Connection,
+    table: &str,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {table}
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3)"
+        ),
+        params![profile, provider_id, item_id],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn item_has_state(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<bool> {
+    for table in ITEM_STATE_TABLES {
+        if table_has_state(conn, table, profile, provider_id, item_id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `old` -> `new` was already applied by an earlier publication.
+pub(crate) fn rename_recorded(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    old: &str,
+    new: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM suggestion_item_renames
+         WHERE profile = ?1 AND provider_id = ?2 AND old_item_id = ?3 AND new_item_id = ?4)",
+        params![profile, provider_id, old, new],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn record_rename(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    old: &str,
+    new: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO suggestion_item_renames
+             (profile, provider_id, old_item_id, new_item_id)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![profile, provider_id, old, new],
+    )?;
+    Ok(())
+}
+
 /// The ID that holds `item_id`'s state now, when a publication renamed it.
+/// `None` when `item_id` still holds state or the ledger has no path.
 pub(crate) fn renamed_item_id(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     item_id: &str,
 ) -> rusqlite::Result<Option<String>> {
-    let rows: Vec<String> = conn
-        .prepare(
-            "SELECT item_json FROM suggestion_items
-             WHERE profile = ?1 AND provider_id = ?2",
-        )?
-        .query_map(params![profile, provider_id], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    for row in rows {
-        let Ok(item) = serde_json::from_str::<Suggestion>(&row) else {
-            continue;
-        };
-        if item.id != item_id && item.previous_ids.iter().any(|old| old == item_id) {
-            return Ok(Some(item.id));
-        }
+    if item_has_state(conn, profile, provider_id, item_id)? {
+        return Ok(None);
     }
-    Ok(None)
+    let mut current = item_id.to_string();
+    let mut seen = HashSet::from([item_id.to_string()]);
+    loop {
+        if current != item_id && item_has_state(conn, profile, provider_id, &current)? {
+            break;
+        }
+        let next: Option<String> = conn
+            .query_row(
+                "SELECT new_item_id FROM suggestion_item_renames
+                 WHERE profile = ?1 AND provider_id = ?2 AND old_item_id = ?3
+                 ORDER BY id DESC LIMIT 1",
+                params![profile, provider_id, current],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(next) = next else {
+            break;
+        };
+        if !seen.insert(next.clone()) {
+            return Ok(None);
+        }
+        current = next;
+    }
+    Ok((current != item_id).then_some(current))
 }
 
 pub(crate) fn find_item(

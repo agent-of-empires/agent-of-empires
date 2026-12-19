@@ -54,10 +54,14 @@ fn set_at(
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(db_error)?;
     let overrides = overrides(&tx, profile, provider_id).map_err(db_error)?;
-    let accepted = validate_items(spec, &overrides, api_version, request.items)
-        .map_err(DispatchError::invalid_params)?;
-    let renames = item_renames(&accepted);
+    let validated =
+        validate_items(spec, api_version, request.items).map_err(DispatchError::invalid_params)?;
+    let renames = item_renames(&validated);
     apply_item_renames(&tx, profile, provider_id, &renames).map_err(db_error)?;
+    let accepted: Vec<Suggestion> = validated
+        .into_iter()
+        .filter(|item| effective_enabled(spec, &overrides, &item.criterion))
+        .collect();
     let first_stale: HashMap<String, i64> = tx
         .prepare(
             "SELECT item_id, since FROM suggestion_stale WHERE profile = ?1 AND provider_id = ?2",
@@ -116,85 +120,95 @@ fn set_at(
     Ok(json!({ "ok": true, "accepted": kept.len(), "dropped": total - kept.len() }))
 }
 
-const ITEM_STATE_TABLES: [&str; 6] = [
-    "suggestion_dismissals",
-    "suggestion_links",
-    "suggestion_auto_started",
-    "suggestion_auto_skips",
-    "suggestion_stale",
-    "suggestion_auto_sessions",
-];
-
-/// Old-to-new item ids the provider named in `previous_ids`.
+/// Old-to-new item ids the provider named in `previous_ids`, in order.
 fn item_renames(published: &[Suggestion]) -> Vec<(String, String)> {
     let mut renames = Vec::new();
     for item in published {
         for old in &item.previous_ids {
             if old != &item.id {
-                renames.push((old.clone(), item.id.clone()));
+                let rename = (old.clone(), item.id.clone());
+                if !renames.contains(&rename) {
+                    renames.push(rename);
+                }
             }
         }
     }
-    renames.sort();
-    renames.dedup();
     renames
 }
 
-fn item_has_state(
+/// Whether two renames into the same destination would collide in one table.
+fn renames_conflict(
     tx: &rusqlite::Transaction<'_>,
     profile: &str,
     provider_id: &str,
-    item_id: &str,
+    left_old: &str,
+    right_old: &str,
 ) -> rusqlite::Result<bool> {
     for table in ITEM_STATE_TABLES {
-        let exists: bool = tx.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM {table}
-                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3)"
-            ),
-            params![profile, provider_id, item_id],
-            |row| row.get(0),
-        )?;
-        if exists {
+        if table_has_state(tx, table, profile, provider_id, left_old)?
+            && table_has_state(tx, table, profile, provider_id, right_old)?
+        {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Moves the persisted per-item state from an old id to its new id.
+/// Moves the persisted per-item state from an old id to its new id once.
 fn apply_item_renames(
     tx: &rusqlite::Transaction<'_>,
     profile: &str,
     provider_id: &str,
     renames: &[(String, String)],
 ) -> rusqlite::Result<()> {
-    if renames.is_empty() {
-        return Ok(());
+    let mut candidates = Vec::new();
+    for rename in renames {
+        if !rename_recorded(tx, profile, provider_id, &rename.0, &rename.1)? {
+            candidates.push(rename.clone());
+        }
     }
-    // Skip a rename whose destination holds another item's state and is not
-    // vacated by this batch, so neither side's history is deleted.
-    let mut renames = renames.to_vec();
     loop {
-        let vacated: HashSet<String> = renames.iter().map(|(old, _)| old.clone()).collect();
-        let before = renames.len();
-        let mut kept = Vec::with_capacity(renames.len());
-        for rename in renames {
+        let before = candidates.len();
+        // Skip a rename whose destination holds another item's state and is not
+        // vacated by this batch, so neither side's history is deleted.
+        let vacated: HashSet<String> = candidates.iter().map(|(old, _)| old.clone()).collect();
+        let mut kept = Vec::with_capacity(candidates.len());
+        for rename in candidates {
             if item_has_state(tx, profile, provider_id, &rename.1)? && !vacated.contains(&rename.1)
             {
                 continue;
             }
             kept.push(rename);
         }
-        renames = kept;
-        if renames.len() == before {
+        // Several old ids feeding one destination merge only when their rows
+        // do not collide; the first declared rename wins a colliding table.
+        let mut accepted: Vec<(String, String)> = Vec::with_capacity(kept.len());
+        for rename in kept {
+            let mut conflict = false;
+            for prior in &accepted {
+                if prior.1 == rename.1
+                    && renames_conflict(tx, profile, provider_id, &prior.0, &rename.0)?
+                {
+                    conflict = true;
+                    break;
+                }
+            }
+            if !conflict {
+                accepted.push(rename);
+            }
+        }
+        candidates = accepted;
+        if candidates.len() == before {
             break;
         }
     }
+    if candidates.is_empty() {
+        return Ok(());
+    }
     for table in ITEM_STATE_TABLES {
         // Two phases keep an id swap from overwriting the other row.
-        let mut moved = Vec::with_capacity(renames.len());
-        for (old, new) in &renames {
+        let mut moved = Vec::with_capacity(candidates.len());
+        for (old, new) in &candidates {
             let temp = format!("__reconcile__{}", uuid::Uuid::new_v4().simple());
             let changed = tx.execute(
                 &format!(
@@ -216,6 +230,9 @@ fn apply_item_renames(
                 params![profile, provider_id, temp, new],
             )?;
         }
+    }
+    for (old, new) in &candidates {
+        record_rename(tx, profile, provider_id, old, new)?;
     }
     Ok(())
 }
@@ -322,10 +339,9 @@ fn validate_checks(checks: &[SetupCheck]) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns the items of enabled criteria, or the first contract violation.
+/// Returns every validated item, enabled or not, or the first contract violation.
 fn validate_items(
     spec: &SuggestionsSpec,
-    overrides: &HashMap<String, bool>,
     api_version: u32,
     items: Vec<Suggestion>,
 ) -> Result<Vec<Suggestion>, String> {
@@ -361,10 +377,7 @@ fn validate_items(
             }
         }
     }
-    Ok(items
-        .into_iter()
-        .filter(|item| effective_enabled(spec, overrides, &item.criterion))
-        .collect())
+    Ok(items)
 }
 
 /// `link_optional` lets an item with no `source_url` through: the built-in
@@ -572,8 +585,7 @@ mod tests {
         for (expected, mutate) in cases {
             let mut bad = item("a", "assigned");
             mutate(&mut bad);
-            let err = validate_items(&spec(), &HashMap::new(), AUTHOR_API_VERSION, vec![bad])
-                .unwrap_err();
+            let err = validate_items(&spec(), AUTHOR_API_VERSION, vec![bad]).unwrap_err();
             assert!(err.contains(expected), "{expected:?} not in {err:?}");
         }
         for url in [
@@ -584,7 +596,7 @@ mod tests {
         ] {
             let mut ok = item("a", "assigned");
             ok.source_url = url.into();
-            assert!(validate_items(&spec(), &HashMap::new(), AUTHOR_API_VERSION, vec![ok]).is_ok());
+            assert!(validate_items(&spec(), AUTHOR_API_VERSION, vec![ok]).is_ok());
         }
         for url in [
             "https://example.com:7z/",
@@ -598,13 +610,12 @@ mod tests {
             let mut bad = item("a", "assigned");
             bad.source_url = url.into();
             assert!(
-                validate_items(&spec(), &HashMap::new(), AUTHOR_API_VERSION, vec![bad]).is_err(),
+                validate_items(&spec(), AUTHOR_API_VERSION, vec![bad]).is_err(),
                 "{url} accepted"
             );
         }
         let dup = validate_items(
             &spec(),
-            &HashMap::new(),
             AUTHOR_API_VERSION,
             vec![item("a", "assigned"), item("a", "assigned")],
         );
@@ -612,11 +623,9 @@ mod tests {
         let many = (0..=MAX_ITEMS)
             .map(|n| item(&n.to_string(), "assigned"))
             .collect();
-        assert!(
-            validate_items(&spec(), &HashMap::new(), AUTHOR_API_VERSION, many)
-                .unwrap_err()
-                .contains("at most 500")
-        );
+        assert!(validate_items(&spec(), AUTHOR_API_VERSION, many)
+            .unwrap_err()
+            .contains("at most 500"));
     }
 
     fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {
@@ -795,15 +804,129 @@ mod tests {
     }
 
     #[test]
-    fn occupied_destination_keeps_both_histories() {
+    fn occupied_destination_keeps_both_histories_and_attempts() {
         let conn = store();
         let p = provider();
+        const P: &str = "acme.github";
         publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
         assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
         assert!(set_dismissed(&conn, "p", &p, "b", true, DismissScope::Item, None).unwrap());
+        assert!(claim_auto(&conn, "p", P, "a").unwrap());
+        assert!(claim_auto(&conn, "p", P, "b").unwrap());
 
         publish(&conn, "p", &[renamed("b", &["a"])]);
         assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
+        for id in ["a", "b"] {
+            assert_eq!(
+                scalar::<i64>(
+                    &conn,
+                    &format!("SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = '{id}'")
+                ),
+                1
+            );
+            assert_eq!(
+                scalar::<i64>(
+                    &conn,
+                    &format!("SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = '{id}'")
+                ),
+                1
+            );
+        }
+        release_moved_auto(&conn, "p", P, "a").unwrap();
+        fail_auto(&conn, "p", P, "a", "boom").unwrap();
+        assert_eq!(
+            scalar::<Option<String>>(
+                &conn,
+                "SELECT failure FROM suggestion_auto_started WHERE item_id = 'b'"
+            ),
+            None
+        );
+        assert_eq!(
+            scalar::<Option<String>>(
+                &conn,
+                "SELECT failure FROM suggestion_auto_started WHERE item_id = 'a'"
+            )
+            .as_deref(),
+            Some("boom")
+        );
+    }
+
+    #[test]
+    fn disabled_source_renames_still_move_state() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("old", "assigned")]);
+        assert!(set_dismissed(&conn, "p", &p, "old", true, DismissScope::Item, None).unwrap());
+        assert!(claim_auto(&conn, "p", &p.id, "old").unwrap());
+        set_source(&conn, "p", &p.id, "assigned", false).unwrap();
+
+        assert_eq!(
+            publish(&conn, "p", &[renamed("new", &["old"])])["accepted"],
+            0
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'new'"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'new'"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'old'"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn several_previous_ids_with_state_do_not_collide() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        for id in ["a", "b"] {
+            assert!(set_dismissed(&conn, "p", &p, id, true, DismissScope::Item, None).unwrap());
+            assert!(claim_auto(&conn, "p", &p.id, id).unwrap());
+        }
+
+        publish(&conn, "p", &[renamed("c", &["a", "b"])]);
+        publish(&conn, "p", &[renamed("c", &["a", "b"])]);
+        for table in ["suggestion_dismissals", "suggestion_auto_started"] {
+            assert_eq!(
+                scalar::<i64>(
+                    &conn,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE item_id = 'c'")
+                ),
+                1
+            );
+            assert_eq!(
+                scalar::<i64>(
+                    &conn,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE item_id IN ('a', 'b')")
+                ),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn applied_rename_does_not_move_state_of_a_reused_id() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned")]);
+        publish(&conn, "p", &[renamed("b", &["a"])]);
+        publish(&conn, "p", &[item("b", "assigned"), item("a", "assigned")]);
+        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
+
+        publish(&conn, "p", &[renamed("b", &["a"]), item("a", "assigned")]);
         assert_eq!(
             scalar::<i64>(
                 &conn,
@@ -816,7 +939,7 @@ mod tests {
                 &conn,
                 "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'b'"
             ),
-            1
+            0
         );
     }
 
@@ -848,32 +971,34 @@ mod tests {
             );
         }
 
-        publish(&conn, "p", &[renamed("a", &["b"]), renamed("b", &["a"])]);
-        assert_eq!(
-            scalar::<String>(
-                &conn,
-                "SELECT item_id FROM suggestion_auto_sessions WHERE session_id = 'sA'"
-            ),
-            "b"
-        );
-        assert_eq!(
-            scalar::<String>(
-                &conn,
-                "SELECT item_id FROM suggestion_auto_sessions WHERE session_id = 'sB'"
-            ),
-            "a"
-        );
-        let links = links(&conn, "p").unwrap();
-        let item_of = |session: &str| {
-            links
-                .iter()
-                .find(|link| link.session_id == session)
-                .unwrap()
-                .item_id
-                .clone()
-        };
-        assert_eq!(item_of("sA"), "b");
-        assert_eq!(item_of("sB"), "a");
+        for _ in 0..2 {
+            publish(&conn, "p", &[renamed("a", &["b"]), renamed("b", &["a"])]);
+            assert_eq!(
+                scalar::<String>(
+                    &conn,
+                    "SELECT item_id FROM suggestion_auto_sessions WHERE session_id = 'sA'"
+                ),
+                "b"
+            );
+            assert_eq!(
+                scalar::<String>(
+                    &conn,
+                    "SELECT item_id FROM suggestion_auto_sessions WHERE session_id = 'sB'"
+                ),
+                "a"
+            );
+            let links = links(&conn, "p").unwrap();
+            let item_of = |session: &str| {
+                links
+                    .iter()
+                    .find(|link| link.session_id == session)
+                    .unwrap()
+                    .item_id
+                    .clone()
+            };
+            assert_eq!(item_of("sA"), "b");
+            assert_eq!(item_of("sB"), "a");
+        }
     }
 
     #[test]
@@ -899,7 +1024,9 @@ mod tests {
             Claim::Won
         );
 
-        publish(&conn, "p", &[renamed("new", &["old"])]);
+        publish(&conn, "p", &[renamed("mid", &["old"])]);
+        publish(&conn, "p", &[renamed("new", &["mid"])]);
+        publish(&conn, "p", &[item("new", "assigned")]);
         fail_auto(&conn, "p", P, "old", "boom").unwrap();
         assert_eq!(
             scalar::<Option<String>>(
@@ -931,7 +1058,6 @@ mod tests {
     fn previous_ids_are_versioned_bounded_and_unique() {
         let old_version = validate_items(
             &spec(),
-            &HashMap::new(),
             PREVIOUS_IDS_API_VERSION - 1,
             vec![renamed("a", &["old"])],
         );
@@ -949,18 +1075,11 @@ mod tests {
         ] {
             let mut bad = item("a", "assigned");
             bad.previous_ids = previous;
-            let err = validate_items(
-                &spec(),
-                &HashMap::new(),
-                PREVIOUS_IDS_API_VERSION,
-                vec![bad],
-            )
-            .unwrap_err();
+            let err = validate_items(&spec(), PREVIOUS_IDS_API_VERSION, vec![bad]).unwrap_err();
             assert!(err.contains(expected), "{expected:?} not in {err:?}");
         }
         let err = validate_items(
             &spec(),
-            &HashMap::new(),
             PREVIOUS_IDS_API_VERSION,
             vec![renamed("a", &["old"]), renamed("b", &["old"])],
         )
