@@ -226,6 +226,14 @@ pub(crate) fn resolve_offer_tool(
             configured_custom_agents.iter().copied(),
         )
     };
+    // A configured default names a tool; only `-t` and `--cmd` take a command.
+    let plugin_name = |name: &str| {
+        crate::plugin::agent_integration::resolve_declared_name(
+            &plugin_registry,
+            name,
+            configured_custom_agents.iter().copied(),
+        )
+    };
     let explicit = explicit_tool.trim();
     if !explicit.is_empty() {
         let resolved = if config
@@ -257,7 +265,7 @@ pub(crate) fn resolve_offer_tool(
                 name.to_owned()
             } else {
                 configured_tool(name)
-                    .or_else(|| plugin_tool(name).ok())
+                    .or_else(|| plugin_name(name).ok())
                     .unwrap_or_else(|| name.to_owned())
             }
         })
@@ -443,6 +451,14 @@ fn resolve_host_creation(
             configured_custom_agents.iter().copied(),
         )
     };
+    // A configured default names a tool; only `-t` and `--cmd` take a command.
+    let plugin_name = |name: &str| {
+        crate::plugin::agent_integration::resolve_declared_name(
+            &plugin_registry,
+            name,
+            configured_custom_agents.iter().copied(),
+        )
+    };
     let missing_plugin = |name: &str| {
         super::create::missing_plugin_message(&plugin_registry, name)
             .map(|message| anyhow::Error::new(AgentUnavailable(message)))
@@ -563,7 +579,7 @@ fn resolve_host_creation(
                     }
                     match configured_tool(name) {
                         Some(tool) => Ok(tool),
-                        None => plugin_tool(name).map_err(|held| match held {
+                        None => plugin_name(name).map_err(|held| match held {
                             Some(held) => anyhow::Error::msg(held),
                             None => unresolved_tool(name, true),
                         }),

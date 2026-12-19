@@ -357,6 +357,24 @@ pub(crate) fn resolve_declared_tool<'a>(
     command: &str,
     custom_names: impl IntoIterator<Item = &'a str> + Clone,
 ) -> Result<String, Option<String>> {
+    resolve_declared(registry, command, custom_names, false)
+}
+
+/// As [`resolve_declared_tool`], but `name` must be a tool name or launch alias, not a command.
+pub(crate) fn resolve_declared_name<'a>(
+    registry: &super::PluginRegistry,
+    name: &str,
+    custom_names: impl IntoIterator<Item = &'a str> + Clone,
+) -> Result<String, Option<String>> {
+    resolve_declared(registry, name.trim(), custom_names, true)
+}
+
+fn resolve_declared<'a>(
+    registry: &super::PluginRegistry,
+    command: &str,
+    custom_names: impl IntoIterator<Item = &'a str> + Clone,
+    exact: bool,
+) -> Result<String, Option<String>> {
     let builtins = crate::agents::builtin_tool_names;
     let active = catalog(registry, builtins(), custom_names.clone());
     let lifted = lifted_catalog(registry, builtins(), custom_names);
@@ -365,11 +383,11 @@ pub(crate) fn resolve_declared_tool<'a>(
         return Ok(command.to_owned());
     }
     if !named(&lifted) {
-        if let Some(agent) = resolve_among(registry, active, command) {
+        if let Some(agent) = resolve_among(registry, active, command, exact) {
             return Ok(agent.tool.to_owned());
         }
     }
-    Err(resolve_among(registry, lifted, command)
+    Err(resolve_among(registry, lifted, command, exact)
         .filter(|agent| held_by_remote(registry, agent))
         .map(|agent| remote_held_reason(&agent)))
 }
@@ -378,17 +396,24 @@ fn resolve_among<'r>(
     registry: &'r super::PluginRegistry,
     candidates: Vec<PluginAgent<'r>>,
     command: &str,
+    exact: bool,
 ) -> Option<PluginAgent<'r>> {
     if let Some(named) = candidates.iter().find(|agent| agent.tool == command) {
         return Some(*named);
     }
-    let words = shell_words::split(command).ok()?;
-    let prefix = aoe_plugin_api::agent_integration::launch_prefix(command);
-    let executable = prefix
-        .as_ref()
-        .and_then(|(words, _)| words.last().copied())
-        .or_else(|| words.first().map(String::as_str))?;
-    let basename = std::path::Path::new(executable).file_name()?.to_str()?;
+    let words;
+    let prefix;
+    let basename = if exact {
+        command
+    } else {
+        words = shell_words::split(command).ok()?;
+        prefix = aoe_plugin_api::agent_integration::launch_prefix(command);
+        let executable = prefix
+            .as_ref()
+            .and_then(|(words, _)| words.last().copied())
+            .or_else(|| words.first().map(String::as_str))?;
+        std::path::Path::new(executable).file_name()?.to_str()?
+    };
     let mut best: Option<(PluginAgent<'r>, usize)> = None;
     let mut ambiguous = false;
     for candidate in candidates {
@@ -408,7 +433,7 @@ fn resolve_among<'r>(
             .iter()
             .flat_map(|launch| launch.aliases.iter().map(String::as_str));
         for token in std::iter::once(candidate.tool)
-            .chain(declared_executable)
+            .chain(declared_executable.filter(|_| !exact))
             .chain(aliases)
         {
             if !basename.eq_ignore_ascii_case(token) {
@@ -2551,6 +2576,16 @@ deny = [{ kind = "literal", value = "n" }]
             resolve_declared_tool(&registry, "unrelated other-helper", std::iter::empty()),
             Err(None)
         );
+        for (name, by_command, by_name) in [
+            ("other-helper", true, true),
+            ("/tmp/example-helper --arg", true, false),
+        ] {
+            let resolved = |found: Result<String, _>| found == Ok("example-helper".to_string());
+            let tool = resolve_declared_tool(&registry, name, std::iter::empty());
+            let named = resolve_declared_name(&registry, name, std::iter::empty());
+            assert_eq!(resolved(tool), by_command, "{name}");
+            assert_eq!(resolved(named), by_name, "{name}");
+        }
         let models = [("example-helper".to_string(), "model x".to_string())]
             .into_iter()
             .collect();
