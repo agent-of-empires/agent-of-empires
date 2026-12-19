@@ -38,7 +38,7 @@ nohup aoe serve --foreground --no-open > $DEMO/serve.log 2>&1 &
 aoe hooks approve   # isolated install only; the real ~/.claude is untouched
 ```
 
-`--no-open` keeps `aoe serve` from opening the user's default browser; the clips drive headless Chrome (`channel: "chrome"` in `demo-lib.mjs`), never a visible window. `XDG_CONFIG_HOME` isolates the app dir on Linux; on macOS check `aoe serve` output for the app dir it used. The browser authenticates with `?token=` from `serve.token` in that app dir.
+`--no-open` keeps `aoe serve` from opening the user's default browser; the clips drive headless Playwright Chromium (`demo-lib.mjs`), never a visible window. `XDG_CONFIG_HOME` isolates the app dir on Linux; on macOS check `aoe serve` output for the app dir it used. The browser authenticates with `?token=` from `serve.token` in that app dir.
 
 Done when `aoe list` answers and `curl -s localhost:8081` returns the dashboard.
 
