@@ -2650,7 +2650,7 @@ impl PluginManifest {
                 ),
             );
             check(
-                self.api_version >= 61
+                self.api_version >= 62
                     || integration
                         .launch
                         .as_ref()
@@ -2660,7 +2660,7 @@ impl PluginManifest {
                                 .contains(&crate::agent_integration::AgentCaptureContext::Preassigned)
                         }),
                 format!(
-                    "agent_integrations[{i}].launch.capture.host or launch.capture.sandbox = \"preassigned\" requires api_version >= 61"
+                    "agent_integrations[{i}].launch.capture.host or launch.capture.sandbox = \"preassigned\" requires api_version >= 62"
                 ),
             );
             let pane_rules = integration

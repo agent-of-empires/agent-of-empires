@@ -126,7 +126,7 @@ deny = [{ kind = "literal", value = "n" }]
 }
 
 #[test]
-fn preassigned_capture_needs_api_61_and_a_flag_pair_resume() {
+fn preassigned_capture_needs_api_62_and_a_flag_pair_resume() {
     let body = |resume: &str| {
         format!(
             r#"
@@ -144,12 +144,12 @@ sandbox = "unsupported"
     };
     let pair =
         body("kind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"");
-    parse(61, &pair);
+    parse(62, &pair);
     let below = invalid(58, &pair);
     assert!(below
         .iter()
-        .any(|e| e.contains("requires api_version >= 61")));
-    let flag = invalid(61, &body("kind = \"flag\"\nflag = \"--resume\""));
+        .any(|e| e.contains("requires api_version >= 62")));
+    let flag = invalid(62, &body("kind = \"flag\"\nflag = \"--resume\""));
     assert!(flag
         .iter()
         .any(|e| e.contains("requires resume kind = \"flag_pair\"")));
