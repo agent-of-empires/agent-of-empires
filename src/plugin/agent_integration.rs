@@ -1522,62 +1522,6 @@ fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
     }
 }
 
-/// Changes to these files invalidate the cached effective configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum ConfigStamp {
-    /// No directory entry, which a reader resolves as no file at all.
-    Absent,
-    /// An entry whose target cannot be read: a dangling symlink or an
-    /// unreadable path. The reader attempts it and fails, so it must not share
-    /// `Absent`'s key with a deleted file.
-    Unreadable,
-    /// Target metadata of the file the reader opens.
-    Readable {
-        dev: u64,
-        ino: u64,
-        mtime: i64,
-        mtime_nsec: i64,
-        ctime: i64,
-        ctime_nsec: i64,
-        mode: u32,
-    },
-}
-
-fn stamp(path: &std::path::Path) -> ConfigStamp {
-    use std::os::unix::fs::MetadataExt;
-    // Entry presence is stamped separately from target metadata: `chmod 000`
-    // makes a fresh read fail while mtime can stay untouched, so mode and ctime
-    // are part of it, and a dangling symlink has no target metadata to stamp.
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ConfigStamp::Absent;
-        }
-        // A denied directory hides whether the reader's file exists at all, so
-        // it must not share `Absent`'s key with a deleted file.
-        Err(_) => return ConfigStamp::Unreadable,
-    }
-    match std::fs::metadata(path) {
-        Ok(meta) => ConfigStamp::Readable {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            mtime: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            ctime: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
-            mode: meta.mode(),
-        },
-        Err(_) => ConfigStamp::Unreadable,
-    }
-}
-
-/// Global, state and profile config, resolved once per file-state change.
-/// The status poll runs this per session per tick, so an uncached read would
-/// reparse every TOML file each time.
-///
-/// One entry per configuration identity: a stamp change replaces the previous
-/// snapshot rather than accumulating one full `Config` per historical edit.
-///
 /// The repo layer is deliberately absent. Repo `custom_agents` merges to empty,
 /// so it cannot change ownership, while reading it opens a git repository per
 /// call and would let a malformed repo file fail a proven decision closed.
@@ -1586,63 +1530,7 @@ fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session
 }
 
 fn config_for_profile(profile: &str) -> Result<std::sync::Arc<crate::session::Config>, ()> {
-    type Identity = (std::path::PathBuf, String);
-    type CacheKey = (Identity, Vec<ConfigStamp>);
-    static CACHE: std::sync::LazyLock<
-        std::sync::Mutex<
-            std::collections::HashMap<CacheKey, std::sync::Arc<crate::session::Config>>,
-        >,
-    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-    let profile = profile.to_string();
-    let global_path = crate::session::config::config_path().map_err(|_| ())?;
-    let profile_dir = crate::session::get_profile_dir_path(&profile).map_err(|_| ())?;
-    let identity = (global_path.clone(), profile.clone());
-    let stamps = config_stamps(&global_path, &profile_dir);
-    let key = (identity.clone(), stamps.clone());
-
-    {
-        let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(config) = cache.get(&key) {
-            return Ok(config.clone());
-        }
-    }
-
-    let resolved = (|| {
-        let global = crate::session::Config::load().ok()?;
-        let overrides =
-            crate::session::config::profile_config::load_profile_config(&profile).ok()?;
-        Some(crate::session::config::profile_config::merge_configs(
-            global, &overrides,
-        ))
-    })()
-    .ok_or(())?;
-
-    let resolved = std::sync::Arc::new(resolved);
-    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    // A concurrent resolver may have cached this identity against different file
-    // stamps while this call was loading. Compare the stamps again now that the
-    // lock is held: if the files moved, this snapshot is stale, so serve it to
-    // this caller without displacing the newer entry.
-    if config_stamps(&global_path, &profile_dir) != stamps {
-        return Ok(resolved);
-    }
-    if let Some(existing) = cache.get(&key) {
-        return Ok(existing.clone());
-    }
-    cache.retain(|(cached, _), _| cached != &identity);
-    cache.insert(key, resolved.clone());
-    Ok(resolved)
-}
-
-/// The config files ownership actually reads: the global config, the state file
-/// and the profile override.
-fn config_stamps(global_path: &std::path::Path, profile_dir: &std::path::Path) -> Vec<ConfigStamp> {
-    vec![
-        stamp(global_path),
-        stamp(&crate::session::config::state_path().unwrap_or_default()),
-        stamp(&profile_dir.join("config.toml")),
-    ]
+    crate::session::config::profile_config::resolved_config(profile).map_err(|_| ())
 }
 
 /// Whether an approved integration owns replies. Only a readable configuration
