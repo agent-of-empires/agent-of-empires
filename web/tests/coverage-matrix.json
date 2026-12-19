@@ -6008,7 +6008,15 @@
         "web/public/theme-bootstrap.js",
         "web/public/sw.js"
       ],
-      "notes": "theme-color follows the theme and the surface at the top of the page: a phone's landing page and drawer use the darker one, every other page, sign-in included, the page surface. The cached theme paints it before React and on the offline page. An installed iPhone app ignores theme-color (WebKit 325807)."
+      "notes": "theme-color follows the theme and the surface at the top of the page: a phone's landing page and drawer use the darker one, every other page, sign-in included, the page surface. The cached theme paints it before React and on the offline page. An installed iPhone app ignores theme-color (WebKit 325807) and samples #top-edge, which follows the same surface and a dialog's dim; Chromium has no such strip, so a device is the real check."
+    },
+    {
+      "id": "theme.ios-strip-readd-notice",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/lib/staleIosInstall.test.ts", "tests/theme-switch.spec.ts"],
+      "components": ["web/src/lib/staleIosInstall.ts", "web/src/components/Toasts.tsx"],
+      "notes": "An installed iPhone app added while the page asked for a black status bar is told once, in a light theme on iOS 26 or later, to re-add itself; one added since, or a browser tab, never is. A translucent install still hears of its gap on each launch instead."
     },
     {
       "id": "story.settings-logging-level",
