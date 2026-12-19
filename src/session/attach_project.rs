@@ -623,13 +623,6 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
         parent
     };
     let portable = !supports_exclusive_placement(placement_parent).map_err(workspace_error)?;
-    let portable_original = portable
-        .then(|| {
-            let path = PathBuf::from(&instance.project_path);
-            AnchoredDir::open_traversal(&path).map(|directory| (path, directory))
-        })
-        .transpose()
-        .map_err(workspace_error)?;
     let retain_primary = match &conversion {
         Conversion::MoveIn { from, .. } => {
             portable
@@ -641,6 +634,13 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
         }
         _ => false,
     };
+    let original_checkout = (portable || retain_primary)
+        .then(|| {
+            let path = PathBuf::from(&instance.project_path);
+            AnchoredDir::open_traversal(&path).map(|directory| (path, directory))
+        })
+        .transpose()
+        .map_err(workspace_error)?;
     let owned_workspace = if portable && !workspace_dir.is_dir() {
         Some(reserve_private_directory(placement_parent, &workspace_dir).map_err(workspace_error)?)
     } else {
@@ -656,7 +656,8 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
     );
     let mut undo = Undo {
         workspace_dir: owned_workspace.map(|directory| (workspace_dir.clone(), directory)),
-        portable_original,
+        original_checkout,
+        retain_paths: portable,
         ..Undo::default()
     };
 
@@ -758,7 +759,7 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
     };
     warnings.extend(move_warning);
 
-    if let Some((path, original)) = &undo.portable_original {
+    if let Some((path, original)) = &undo.original_checkout {
         if let Err(error) = confirm_checkout_at(path, original) {
             return Err(undo.rejection(error, true));
         }
@@ -1280,7 +1281,8 @@ fn remove_created_checkout(git: &GitWorktree, path: &Path, original: &AnchoredDi
 /// Record only resources this attachment owns, even when creation fails partway.
 #[derive(Default)]
 struct Undo {
-    portable_original: Option<(PathBuf, AnchoredDir)>,
+    original_checkout: Option<(PathBuf, AnchoredDir)>,
+    retain_paths: bool,
     /// Only set when [`execute`] created it, so appending to an existing workspace
     /// never removes the directory the session already lives in.
     workspace_dir: Option<(PathBuf, AnchoredDir)>,
@@ -1333,12 +1335,14 @@ impl Undo {
                 ));
             }
         }
-        if let Some((path, original)) = &self.portable_original {
+        if let Some((path, original)) = &self.original_checkout {
+            if let Err(identity) = confirm_checkout_at(path, original) {
+                error = error.context(AttachRollbackIncomplete(format!("{identity:#}")));
+            }
+        }
+        if self.retain_paths {
             if !warnings.is_empty() {
                 error = error.context(warnings.join("; "));
-            }
-            if let Err(identity) = confirm_checkout_at(path, original) {
-                return error.context(AttachRollbackIncomplete(format!("{identity:#}")));
             }
             if confirm && !error.is::<AttachRollbackIncomplete>() {
                 return error.context(AttachRefusedWithRetainedPaths);
@@ -1350,7 +1354,7 @@ impl Undo {
 
     /// Best effort, reporting each failed inverse rather than claiming rollback.
     fn run(&self) -> Vec<String> {
-        if self.portable_original.is_some() {
+        if self.retain_paths {
             // Without a reversible claim, touching a path could strand a concurrent entry.
             return self
                 .created_primary
@@ -2462,7 +2466,8 @@ mod tests {
         std::fs::create_dir(&preferred).unwrap();
         std::fs::write(preferred.join("keep"), "concurrent").unwrap();
         let mut undo = Undo {
-            portable_original: Some((repo.clone(), AnchoredDir::open_traversal(&repo).unwrap())),
+            original_checkout: Some((repo.clone(), AnchoredDir::open_traversal(&repo).unwrap())),
+            retain_paths: true,
             ..Undo::default()
         };
         create_attach_worktree(

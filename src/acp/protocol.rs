@@ -242,7 +242,9 @@ pub struct ReplayResponse {
 /// `GET /api/sessions/{id}/acp/files` response.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FilesResponse {
-    /// Relative paths (POSIX-style), sorted.
+    /// Absolute external-checkout paths, then relative workspace paths.
+    /// `agent_paths=true` uses container paths for sandboxed external checkouts.
+    /// Each checkout and the workspace are sorted independently.
     pub files: Vec<String>,
     /// True when the walk hit the 5000-entry cap and stopped early.
     pub truncated: bool,

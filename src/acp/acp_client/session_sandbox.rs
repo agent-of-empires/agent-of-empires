@@ -40,13 +40,26 @@ impl SessionSandbox {
         project_path: &Path,
         config_path: &Path,
         source_profile: Option<String>,
+        workspace: Option<&WorkspaceInfo>,
+        session_id: &str,
     ) -> Result<(Self, SandboxPathMap), AcpError> {
-        let layout = SandboxLayout::resolve(sandbox, project_path, None)?;
-        let mounts: Vec<(PathBuf, PathBuf)> = layout
-            .volumes
+        let layout = SandboxLayout::resolve(sandbox, project_path, workspace)?;
+        let external: Vec<_> = workspace
             .into_iter()
-            .map(|v| (PathBuf::from(v.container_path), PathBuf::from(v.host_path)))
+            .flat_map(WorkspaceInfo::external_checkouts)
+            .map(|path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
             .collect();
+        let inspection = if external.is_empty() {
+            None
+        } else {
+            let container = crate::containers::DockerContainer::from_session_id(session_id);
+            if container.name == sandbox.container_name {
+                container.inspect().ok().flatten()
+            } else {
+                None
+            }
+        };
+        let mounts = sandbox_path_map(layout.volumes, &external, inspection.as_ref());
         Ok((
             Self {
                 container_name: sandbox.container_name.clone(),
@@ -55,7 +68,7 @@ impl SessionSandbox {
                 source_profile,
                 config_path: config_path.to_path_buf(),
             },
-            SandboxPathMap::new(mounts),
+            mounts,
         ))
     }
 
@@ -79,6 +92,49 @@ impl SessionSandbox {
         let sandbox_config =
             crate::session::environment::resolved_sandbox_config(profile, &self.config_path);
         crate::session::environment::collect_environment(&sandbox_config, &self.sandbox_info)
+    }
+}
+
+fn sandbox_path_map(
+    volumes: Vec<VolumeMount>,
+    external: &[PathBuf],
+    inspected: Option<&crate::containers::container_interface::InspectedContainer>,
+) -> SandboxPathMap {
+    SandboxPathMap::new(
+        volumes
+            .into_iter()
+            .filter_map(|volume| {
+                let host = PathBuf::from(volume.host_path);
+                let target = PathBuf::from(volume.container_path);
+                (!external.contains(&host)
+                    || inspected.is_some_and(|inspection| {
+                        inspection.permits_checkout_mount(&host, &target, true)
+                    }))
+                .then_some((target, host))
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn add_external_roots(
+    roots: &mut Vec<PathBuf>,
+    workspace: Option<&WorkspaceInfo>,
+    sandbox: Option<&SandboxPathMap>,
+) {
+    for path in workspace
+        .into_iter()
+        .flat_map(WorkspaceInfo::external_checkouts)
+    {
+        let canonical = path.canonicalize().ok();
+        roots.retain(|root| root != path && canonical.as_ref() != Some(root));
+        if let Some(host) = canonical.filter(|host| {
+            host.is_dir()
+                && sandbox.is_none_or(|map| map.mounts.iter().any(|(_, mounted)| mounted == host))
+        }) {
+            if !roots.contains(&host) {
+                roots.push(host);
+            }
+        }
     }
 }
 
@@ -335,6 +391,65 @@ mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::env_test_spawn_config;
 
+    #[test]
+    fn external_checkout_sandbox_reads_require_an_unshadowed_writable_bind() {
+        use crate::acp::fs_handler::{handle_read, FsPolicy};
+        use crate::containers::container_interface::InspectedContainer;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let host = root.join("original");
+        std::fs::create_dir(&host).unwrap();
+        std::fs::write(host.join("file"), "retained work").unwrap();
+        let target = Path::new("/workspace/external");
+        let missing = root.join("gone");
+        let mut workspaces = crate::acp::mcp_rewrite::test_support::workspace_info(
+            &root.join("workspace"),
+            &[("primary", &host), ("missing", &missing)],
+        );
+        for (repo, path) in workspaces.repos.iter_mut().zip([&host, &missing]) {
+            repo.worktree_path = path.to_string_lossy().into_owned();
+        }
+        let volume = VolumeMount {
+            host_path: host.to_string_lossy().into_owned(),
+            container_path: target.to_string_lossy().into_owned(),
+            read_only: false,
+        };
+        let mut inspected = InspectedContainer {
+            id: "fixture".into(),
+            running: true,
+            bind_mounts: vec![volume.clone()],
+            ordinary_mounts: vec![],
+            opaque_mounts: vec![],
+            runtime_handler: None,
+        };
+        let read = |inspected: &InspectedContainer| {
+            let map = sandbox_path_map(
+                vec![volume.clone()],
+                std::slice::from_ref(&host),
+                Some(inspected),
+            );
+            let mut roots = Vec::new();
+            add_external_roots(&mut roots, Some(&workspaces), Some(&map));
+            handle_read(
+                &FsPolicy::new(roots).with_map(map),
+                "fixture",
+                &target.join("file"),
+            )
+        };
+        assert_eq!(read(&inspected).unwrap(), "retained work");
+        inspected.bind_mounts[0].read_only = true;
+        assert!(read(&inspected).is_err());
+        inspected.bind_mounts[0].read_only = false;
+        inspected.bind_mounts.push(VolumeMount {
+            container_path: "/workspace/external/file".into(),
+            ..volume.clone()
+        });
+        assert!(read(&inspected).is_err());
+        inspected.bind_mounts.pop();
+        inspected.bind_mounts[0].host_path = host.join("different").to_string_lossy().into_owned();
+        assert!(read(&inspected).is_err());
+    }
+
     fn sandbox(container_name: &str, container_workdir: Option<&str>) -> SandboxInfo {
         SandboxInfo {
             provider: None,
@@ -377,7 +492,7 @@ mod tests {
         );
 
         let (resources, _map) =
-            SessionSandbox::from_info(&info, &worktree, &worktree, None).unwrap();
+            SessionSandbox::from_info(&info, &worktree, &worktree, None, None, "").unwrap();
         assert_eq!(
             resources.container_workdir,
             PathBuf::from("/workspace/repo-worktrees/feature"),

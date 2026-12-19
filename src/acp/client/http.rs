@@ -522,7 +522,7 @@ impl HttpClient {
     /// the composer's `@`-mention picker.
     pub async fn files(&self, session_id: &str) -> Result<FilesResponse, HttpError> {
         let url = format!(
-            "{}/api/sessions/{}/acp/files",
+            "{}/api/sessions/{}/acp/files?agent_paths=true",
             self.endpoint.base_url,
             path_segment(session_id)?
         );

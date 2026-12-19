@@ -733,14 +733,6 @@ impl<S: BroadcastSink> Supervisor<S> {
                 )
             };
 
-        let mut additional_dirs = req.additional_dirs.clone();
-        if let Some(workspace) = &req.workspace_info {
-            for path in workspace.external_checkouts() {
-                if !additional_dirs.iter().any(|directory| directory == path) {
-                    additional_dirs.push(path.to_path_buf());
-                }
-            }
-        }
         Ok((
             SpawnConfig {
                 launch_lease: None,
@@ -749,7 +741,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 spec,
                 cwd: req.cwd.clone(),
                 config_path: req.config_path.clone(),
-                additional_dirs,
+                additional_dirs: req.additional_dirs.clone(),
                 provider_env,
                 host_environment,
                 base_host_environment,
@@ -1029,8 +1021,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await?
         {
             ResumeReservationOutcome::Reserved(r) => {
-                self.attach_inner(session_id, cwd, additional_dirs, in_flight_turn, sandbox, r)
-                    .await
+                self.attach_inner(
+                    session_id,
+                    cwd,
+                    additional_dirs,
+                    in_flight_turn,
+                    sandbox.map(|(info, config)| (info, config, None)),
+                    r,
+                )
+                .await
             }
             ResumeReservationOutcome::AlreadyPresent => {
                 Err(SupervisorError::AlreadyRunning(session_id))
@@ -1043,9 +1042,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         session_id: String,
         cwd: PathBuf,
-        additional_dirs: Vec<PathBuf>,
+        mut additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
-        sandbox: Option<(SandboxInfo, PathBuf)>,
+        sandbox: Option<(SandboxInfo, PathBuf, Option<crate::session::WorkspaceInfo>)>,
         mut reservation: ResumeReservation,
     ) -> Result<(), SupervisorError> {
         let record = match reservation.attach_record.take() {
@@ -1093,9 +1092,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             )));
         };
         let sandbox_resources = match sandbox.as_ref() {
-            Some((info, config_path)) => {
-                let (info, config_path) = (info.clone(), config_path.clone());
+            Some((info, config_path, workspace)) => {
+                let (info, config_path, workspace) =
+                    (info.clone(), config_path.clone(), workspace.clone());
                 let cwd = cwd.clone();
+                let id = session_id.clone();
                 let profile = record.source_profile.clone();
                 Some(
                     tokio::task::spawn_blocking(move || {
@@ -1104,6 +1105,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                             cwd.as_path(),
                             &config_path,
                             profile,
+                            workspace.as_ref(),
+                            &id,
                         )
                     })
                     .await
@@ -1114,7 +1117,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
             None => None,
         };
-        let context_reset = if sandbox.as_ref().is_some_and(|(info, _)| info.enabled) {
+        if let Some((_, _, workspace)) = &sandbox {
+            crate::acp::acp_client::add_external_roots(
+                &mut additional_dirs,
+                workspace.as_ref(),
+                sandbox_resources.as_ref().map(|(_, map)| map),
+            );
+        }
+        let context_reset = if sandbox.as_ref().is_some_and(|(info, _, _)| info.enabled) {
             let profile = record.source_profile.clone().unwrap_or_default();
             let id = session_id.clone();
             let native_agent = if record.prime_runtime.is_some() {
@@ -1198,7 +1208,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.reap_failed_launch(&lease).await;
             return Err(refused);
         }
-        let container = enabled_container(sandbox.as_ref().map(|(info, _)| info));
+        let container = enabled_container(sandbox.as_ref().map(|(info, _, _)| info));
         self.install_worker(
             &session_id,
             reservation,

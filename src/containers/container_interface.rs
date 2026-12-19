@@ -26,6 +26,41 @@ pub(crate) struct InspectedContainer {
     pub(crate) runtime_handler: Option<String>,
 }
 
+impl InspectedContainer {
+    /// An exact bind with no mount masking it or any of its descendants.
+    pub(crate) fn permits_checkout_mount(
+        &self,
+        host: &std::path::Path,
+        target: &std::path::Path,
+        writable: bool,
+    ) -> bool {
+        use std::path::Path;
+        let mut at_target = self
+            .bind_mounts
+            .iter()
+            .filter(|mount| Path::new(&mount.container_path) == target);
+        let Some(bind) = at_target.next() else {
+            return false;
+        };
+        if (writable && bind.read_only)
+            || at_target.next().is_some()
+            || !Path::new(&bind.host_path)
+                .canonicalize()
+                .is_ok_and(|mounted| mounted == host)
+        {
+            return false;
+        }
+        !self.bind_mounts.iter().any(|mount| {
+            let path = Path::new(&mount.container_path);
+            path != target && path.starts_with(target)
+        }) && !self
+            .ordinary_mounts
+            .iter()
+            .chain(&self.opaque_mounts)
+            .any(|mount| mount.container_path.starts_with(target))
+    }
+}
+
 pub(crate) fn host_path_for_mounts<'a>(
     volumes: &[VolumeMount],
     shadow_mounts: impl Iterator<Item = &'a str>,
