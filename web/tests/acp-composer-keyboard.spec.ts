@@ -89,7 +89,20 @@ test.describe("Structured-view composer keyboard reservation (#2011)", () => {
     // On a phone Enter adds a line; the button sends.
     await page.getByRole("button", { name: "Send message" }).click();
     await expect(page.getByTestId("toast-list")).toContainText("Server error 500");
-    await expect.poll(() => toastGapAboveComposer(page)).toBeGreaterThanOrEqual(0);
+    await expect.poll(() => toastGapAboveComposer(page)).toBeCloseTo(16, 0);
+    // Folding the composer away moves it below the window without resizing it; the list drops to its corner and
+    // comes back up with it.
+    const clearance = () => page.evaluate(() => document.documentElement.style.getPropertyValue("--toast-clearance"));
+    await page.getByTestId("composer-collapse-toggle").click();
+    await expect.poll(clearance).toBe("0px");
+    await page.getByTestId("composer-collapse-toggle").click();
+    await expect.poll(() => toastGapAboveComposer(page)).toBeCloseTo(16, 0);
+    // A window too short for the whole clearance caps it; once it grows back, the list is 1rem above again.
+    const size = page.viewportSize()!;
+    await page.setViewportSize({ ...size, height: 200 });
+    await expect.poll(() => toastGapAboveComposer(page)).toBeLessThan(16);
+    await page.setViewportSize(size);
+    await expect.poll(() => toastGapAboveComposer(page)).toBeCloseTo(16, 0);
     // iOS Safari, typing again: the root reserves the keyboard's height, which moves the composer up without
     // resizing it.
     await composer(page).focus();

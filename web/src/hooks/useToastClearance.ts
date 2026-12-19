@@ -4,8 +4,11 @@ import { useEffect, type RefObject } from "react";
 // is on screen, the list rises above the highest one (Toasts.tsx reads this variable).
 const VAR = "--toast-clearance";
 const clearances = new Map<object, number>();
+// The window height the published cap was taken for.
+let cappedFor = 0;
 
 function publish() {
+  cappedFor = window.innerHeight;
   const root = document.documentElement.style;
   if (clearances.size === 0) return root.removeProperty(VAR);
   // Leave room for a toast whatever a composer reports (6rem at the default 16px root size).
@@ -30,7 +33,7 @@ export function useToastClearance(ref: RefObject<HTMLElement | null>, active: bo
       // Under a display:none ancestor the top reads 0, which would claim the whole screen.
       const shown = el.checkVisibility?.({ visibilityProperty: true }) ?? el.getClientRects().length > 0;
       const clearance = shown ? Math.max(0, window.innerHeight - el.getBoundingClientRect().top) : 0;
-      if (clearance === clearances.get(key)) return;
+      if (clearance === clearances.get(key) && cappedFor === window.innerHeight) return;
       clearances.set(key, clearance);
       publish();
       // A layout change can land a frame after the event that caused it, so look again until it holds still.
@@ -39,8 +42,9 @@ export function useToastClearance(ref: RefObject<HTMLElement | null>, active: bo
     measure();
     const observer = new ResizeObserver(schedule);
     observer.observe(el);
-    // The wrapper's padding changes when the keyboard opens, which moves the composer without resizing it.
-    if (el.parentElement) observer.observe(el.parentElement);
+    // What moves the composer without resizing it resizes an ancestor: the wrapper's keyboard padding, or the
+    // region that collapses it.
+    for (let up = el.parentElement; up; up = up.parentElement) observer.observe(up);
     const vv = window.visualViewport;
     window.addEventListener("resize", schedule);
     vv?.addEventListener("resize", schedule);
