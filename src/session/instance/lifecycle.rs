@@ -305,6 +305,7 @@ impl Instance {
             stored.sandbox_info = self.sandbox_info.clone();
             stored.capture_started_at = self.capture_started_at;
             stored.launch_executable = self.launch_executable.clone();
+            stored.launch_declaration = self.launch_declaration.clone();
             stored.active_execution = self.active_execution.clone();
             if restart && stored.agent_session_id == self.agent_session_id {
                 stored.resume_probe_failed_sid = self.resume_probe_failed_sid.clone();
@@ -428,6 +429,7 @@ impl Instance {
             }
             row.capture_started_at = self.capture_started_at;
             row.launch_executable.clone_from(&self.launch_executable);
+            row.launch_declaration.clone_from(&self.launch_declaration);
             if let (Some(prior), Some(current), Some(stored)) = (
                 sandbox_prior,
                 self.sandbox_info.as_ref(),
@@ -1711,6 +1713,10 @@ mod tests {
         committed.status = Status::Running;
         committed.capture_started_at = Some(capture_floor);
         committed.launch_executable = Some("/opt/agent/bin/claude".into());
+        committed.launch_declaration = Some(LaunchDeclaration {
+            plugin: "agent-of-empires.claude".into(),
+            command: "claude".into(),
+        });
         committed
             .commit_lifecycle_launch(&storage, reserved_generation, false, None)
             .unwrap();
@@ -1724,6 +1730,7 @@ mod tests {
         assert_eq!(disk.lifecycle_generation, committed.lifecycle_generation);
         assert_eq!(disk.status, Status::Running);
         assert_eq!(disk.capture_started_at, Some(capture_floor));
+        assert_eq!(disk.launch_declaration, committed.launch_declaration);
         assert_eq!(
             disk.launch_executable.as_deref(),
             Some(std::path::Path::new("/opt/agent/bin/claude"))
