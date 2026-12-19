@@ -324,6 +324,7 @@ describe("installFetchErrorToasts", () => {
     // Every view that loads suggestions shows its own error.
     ["the suggestions snapshot", json(500, {}), "/api/suggestions", undefined, false, null],
     ["plugin discovery", json(503, {}), "/api/plugins/discover?q=x", undefined, false, null],
+    ["the About watch", json(503, {}), "/api/about", undefined, false, null],
     [
       "a suggestions mutation",
       json(500, {}),
@@ -370,6 +371,7 @@ describe("installFetchErrorToasts", () => {
     ["a known-down server", new TypeError("Failed to fetch"), "/api/projects", true, null],
     ["the sessions poll, which raises the banner", new TypeError("Failed to fetch"), "/api/sessions", false, null],
     ["the suggestions snapshot", new TypeError("Failed to fetch"), "/api/suggestions", false, null],
+    ["the About watch", new TypeError("Failed to fetch"), "/api/about", false, null],
     ["AbortError", new DOMException("aborted", "AbortError"), "/api/sessions", false, null],
     ["TimeoutError", new DOMException("timed out", "TimeoutError"), "/api/sessions", false, null],
     ["a non-/api path", new TypeError("Failed to fetch"), "/asset.js", false, null],
