@@ -82,11 +82,12 @@ vi.mock("../../lib/platform", async (importOriginal) => ({
 
 import { BannerStack as Stack } from "../BannerStack";
 import { SandboxImageProvider } from "../SandboxImageProvider";
+import { useAboutWatch } from "../../hooks/useAboutWatch";
 
 function BannerStack(props: Partial<Parameters<typeof Stack>[0]>) {
   return (
     <SandboxImageProvider>
-      <Stack onRetryConnection={() => {}} {...props} />
+      <Stack about={useAboutWatch()} onRetryConnection={() => {}} {...props} />
     </SandboxImageProvider>
   );
 }

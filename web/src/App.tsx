@@ -354,6 +354,7 @@ import { useTips, shouldAutoPopTips } from "./hooks/useTips";
 import type { CommandAction } from "./components/command-palette/types";
 import { useConversationSearch } from "./hooks/useConversationSearch";
 import { BannerStack } from "./components/BannerStack";
+import { useAboutWatch } from "./hooks/useAboutWatch";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
 import { ElevationPrompt } from "./components/ElevationPrompt";
 
@@ -641,6 +642,7 @@ function AppContent({
     retry: retrySessions,
     applyPushedStatus,
   } = useSessions();
+  const aboutWatch = useAboutWatch();
   const workspaces = useWorkspaces(sessions);
   // Creates whose outcome the wizard never learned keep reconciling here, past its unmount. A focus window cannot
   // create sessions, so any it reconciles were started elsewhere and stay quiet there.
@@ -3219,6 +3221,7 @@ function AppContent({
 
   const bannerStack = (
     <BannerStack
+      about={aboutWatch}
       onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
       onRetryConnection={retryConnection}
       askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}

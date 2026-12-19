@@ -1,6 +1,6 @@
 import { useLayoutEffect, type ReactNode } from "react";
 import { useConnectionBanner } from "../hooks/useConnectionBanner";
-import { useAboutWatch } from "../hooks/useAboutWatch";
+import type { AboutWatch } from "../hooks/useAboutWatch";
 import { useSandboxImage } from "../hooks/useSandboxImage";
 import { useUpdateBanner } from "../hooks/useUpdateBanner";
 import { DashboardUpdateBanner } from "./DashboardUpdateBanner";
@@ -19,20 +19,23 @@ import { UsageCountsBanner } from "./UsageCountsBanner";
  * The push banner may sit below that one, then the phone install banner, both except while Disconnected. The
  * usage-counts question comes last, only where `askUsageCounts` says the viewer may answer it.
  * `onRetryServerSettings` is set while /api/about has no answer. `onRetryConnection` is the Disconnected
- * banner's Try again. The sandbox banner comes from `SandboxImageProvider`, which also learns whether a higher
- * banner is covering it.
+ * banner's Try again. `about` comes from the page, since the layout moves this stack between slots and a remount
+ * would lose a restart in progress. The sandbox banner comes from `SandboxImageProvider`, which also learns
+ * whether a higher banner is covering it.
  */
 export function BannerStack({
+  about,
   onRetryConnection,
   onRetryServerSettings,
   askUsageCounts = false,
 }: {
+  about: AboutWatch;
   onRetryConnection: () => void;
   onRetryServerSettings?: () => void;
   askUsageCounts?: boolean;
 }) {
   const connection = useConnectionBanner();
-  const { dashboardVersion, replaced, restartRequested, restartAccepted, refresh } = useAboutWatch();
+  const { restartRequested } = about;
   const update = useUpdateBanner();
   const sandbox = useSandboxImage();
   const sandboxImage = sandbox?.banner.view ?? null;
@@ -41,17 +44,17 @@ export function BannerStack({
   if (connection === "down")
     top = <DisconnectBanner state="down" onRetry={onRetryConnection} restarting={restartRequested} />;
   else if (onRetryServerSettings) top = <ServerSettingsBanner onRetry={onRetryServerSettings} />;
-  else if (replaced)
+  else if (about.replaced)
     top = (
       <ReplacedBinaryBanner
-        key={replaced.status.report_id}
-        replaced={replaced}
+        key={about.replaced.status.report_id}
+        replaced={about.replaced}
         restartRequested={restartRequested}
-        onRestartAccepted={restartAccepted}
-        onRefresh={refresh}
+        onRestartAccepted={about.restartAccepted}
+        onRefresh={about.refresh}
       />
     );
-  else if (dashboardVersion !== null) top = <DashboardUpdateBanner version={dashboardVersion} />;
+  else if (about.dashboardVersion !== null) top = <DashboardUpdateBanner version={about.dashboardVersion} />;
   else if (connection === "reconnected") top = <DisconnectBanner state="reconnected" />;
   else if (update) top = <UpdateBanner status={update.status} onDismiss={update.dismiss} />;
   const higherShown = top !== null;
