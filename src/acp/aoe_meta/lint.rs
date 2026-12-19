@@ -291,12 +291,19 @@ mod tests {
             update("call-a", json!({"v": 3, "key": "k1", "monitor": {}})),
             update("stop-1", ended("k2", "call-a")),
             update("stop-2", ended("k3", "call-b")),
+            // Armed and ended at once, in that order: the second end has nothing left to name.
+            update(
+                "call-c",
+                json!({"v": 3, "key": "k4", "monitor": {},
+                       "background_task": {"id": "call-c", "state": "ended"}}),
+            ),
+            update("stop-3", ended("k5", "call-c")),
         ]
         .join("\n");
         let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
             .into_iter()
             .map(|f| (f.line, f.code))
             .collect();
-        assert_eq!(found, [(3, "lifecycle_unknown")]);
+        assert_eq!(found, [(3, "lifecycle_unknown"), (5, "lifecycle_unknown")]);
     }
 }

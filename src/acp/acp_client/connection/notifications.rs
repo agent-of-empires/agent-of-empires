@@ -424,8 +424,14 @@ impl Shared {
         };
         for frame in frames {
             // Straight to the log: the `BackgroundTask*` interception in
-            // `handle_adapter_notification` is for Claude's tool results.
-            for event in frame.lifecycle.iter().flat_map(lifecycle_events) {
+            // `handle_adapter_notification` is for Claude's tool results. An end goes last, or
+            // a wait that its own frame arms would outlive it.
+            let (ends, events): (Vec<_>, Vec<_>) = frame
+                .lifecycle
+                .iter()
+                .flat_map(lifecycle_events)
+                .partition(|event| matches!(event, Event::BackgroundTaskFinished { .. }));
+            for event in events {
                 self.emit(event).await;
             }
             self.handle_adapter_notification(
@@ -434,6 +440,9 @@ impl Shared {
                 frame.epoch,
             )
             .await;
+            for event in ends {
+                self.emit(event).await;
+            }
         }
         if let Some((reason, finished)) = lost {
             for event in finished {
@@ -851,6 +860,75 @@ mod tests {
         user_chunk_events(shared, event_rx, local_prompt_signals).await
     }
 
+    /// Delivers `updates`, stores what the Worker makes of them, and asks whether it still waits.
+    async fn waits_after(
+        shared: &Shared,
+        event_rx: &mut mpsc::Receiver<Event>,
+        store: &crate::acp::event_store::EventStore,
+        updates: impl IntoIterator<Item = serde_json::Value>,
+    ) -> Option<bool> {
+        for update in updates {
+            let update: SessionUpdate = serde_json::from_value(update).unwrap();
+            let admitted = Admitted {
+                notification: SessionNotification::new("native", update),
+                from_child: false,
+                announced: false,
+                delegation: None,
+            };
+            shared.handle_notification(admitted, true).await;
+            while let Ok(event) = event_rx.try_recv() {
+                let seq = store.highest_seq("s") + 1;
+                store.record("s", seq, &event).unwrap();
+            }
+        }
+        store.awaits_background_wake("s", 0)
+    }
+
+    /// One envelope may arm a monitor and end it, on a frame that also has the raw arguments.
+    #[tokio::test]
+    async fn a_monitor_ended_in_its_own_frame_leaves_no_wait() {
+        use serde_json::json;
+        let mut got = Vec::new();
+        for raw in [
+            json!(null),
+            json!({"command": "tail -f log", "persistent": true}),
+        ] {
+            let (shared, mut event_rx) = echo_shared(false);
+            shared.aoe.begin_connection(true);
+            let tmp = tempfile::tempdir().unwrap();
+            let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
+                .unwrap();
+            let call = |id: &str, aoe: serde_json::Value| {
+                json!({
+                    "sessionUpdate": "tool_call", "toolCallId": id, "title": "Monitor",
+                    "rawInput": raw, "_meta": {"aoe": aoe},
+                })
+            };
+            let end = |id: &str| json!({"id": id, "state": "ended"});
+            let mut waits = Vec::new();
+            for update in [
+                call("other", json!({"v": 3, "key": "k1", "monitor": {}})),
+                call(
+                    "short",
+                    json!({"v": 3, "key": "k2", "monitor": {}, "background_task": end("short")}),
+                ),
+                json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "other",
+                    "_meta": {"aoe": {"v": 3, "key": "k3", "background_task": end("other")}},
+                }),
+            ] {
+                waits.push(waits_after(&shared, &mut event_rx, &store, [update]).await);
+            }
+            got.push(waits);
+        }
+        // After the other monitor's arm, the short monitor, and the other's end.
+        assert_eq!(
+            got,
+            [[Some(true), Some(true), Some(false)]; 2],
+            "without and with raw arguments"
+        );
+    }
+
     /// Claude's private results reach the Worker with and without a proxy. Behind one, the typed
     /// end names the call; without one, `TaskStop` names Claude's task id.
     #[tokio::test]
@@ -898,7 +976,6 @@ mod tests {
                 let response = json!({"message": message, "task_id": task});
                 answered(&format!("stop-{call}"), "TaskStop", response)
             };
-            let mut seq = 0;
             let mut waits = Vec::new();
             for updates in [
                 vec![
@@ -910,21 +987,7 @@ mod tests {
                 vec![ended("call-a", "task-a")],
                 vec![ended("call-b", "task-b")],
             ] {
-                for update in updates {
-                    let update: SessionUpdate = serde_json::from_value(update).unwrap();
-                    let admitted = Admitted {
-                        notification: SessionNotification::new("native", update),
-                        from_child: false,
-                        announced: false,
-                        delegation: None,
-                    };
-                    shared.handle_notification(admitted, true).await;
-                    while let Ok(event) = event_rx.try_recv() {
-                        seq += 1;
-                        store.record("s", seq, &event).unwrap();
-                    }
-                }
-                waits.push(store.awaits_background_wake("s", 0));
+                waits.push(waits_after(&shared, &mut event_rx, &store, updates).await);
             }
             assert_eq!(
                 waits,
