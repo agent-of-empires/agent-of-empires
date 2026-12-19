@@ -1589,7 +1589,7 @@ mod tests {
         let base = reg.resolved("claude-code").unwrap().clone();
         let mut plugin = base.clone();
         plugin.id = "acme".into();
-        plugin.spec.command = "acme-acp".into();
+        plugin.spec.command = "acme-acp-aoe-test-absent".into();
         plugin.adapter = Some(AcpAdapter {
             upstream_package: "@acme/acme-acp".into(),
             upstream_pin: "1.2.3".into(),
@@ -1608,7 +1608,14 @@ mod tests {
             ("named, no adapter, missing", &bare, vec!["bare"], 0, 0, 1),
             ("all rows, no adapter, missing", &bare, vec![], 0, 1, 0),
             ("unavailable", &unavailable, vec!["claude-code"], 1, 1, 0),
-            ("row command name", &bare, vec!["acme-acp"], 0, 0, 1),
+            (
+                "row command name",
+                &bare,
+                vec!["acme-acp-aoe-test-absent"],
+                0,
+                0,
+                1,
+            ),
         ];
         for (label, row, names, problems, installs, hints) in cases {
             let resolve = |n: &str| reg.resolved(n).or(Some(row).filter(|r| r.answers_to(n)));
