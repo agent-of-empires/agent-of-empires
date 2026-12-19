@@ -10,7 +10,7 @@ export type ProfileDefaults = Omit<Extract<Action, { type: "APPLY_PROFILE_DEFAUL
 /**
  * Reads a profile's settings payload into wizard defaults. `preferredTool` wins
  * over the profile's own default; `currentTool` only picks the ACP entry when
- * neither names a tool, since the reducer keeps the current tool for an empty one.
+ * neither names a tool, and the reducer seeds it only if the form keeps that tool.
  */
 export function profileDefaults(settings: Settings, preferredTool: string, currentTool: string): ProfileDefaults {
   const session = settings.session;

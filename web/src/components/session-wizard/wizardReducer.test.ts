@@ -369,7 +369,13 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
       agentsFor: "a",
       agentsProject: "",
     };
-    const toB = [set("profile", "b"), defaults({ tool: "", skipIfDirty: false }), { ...agents, agentsFor: "b" }];
+    // b's settings carry the model of the form's current agent, which b's own default must not take.
+    const bDefaults = defaults({ tool: "", skipIfDirty: false, agentModel: "current-model" });
+    const bAgents: Action = { ...agents, agentsFor: "b" };
+    const toBs = [
+      [set("profile", "b"), bDefaults, bAgents],
+      [set("profile", "b"), bAgents, bDefaults],
+    ];
     const switches: [string, Partial<WizardData>, Action[], string][] = [
       ["list first", {}, [aAgents, defaults({ tool: "codex" })], "claude"],
       ["defaults first", {}, [defaults({ tool: "codex" }), aAgents], "claude"],
@@ -384,7 +390,11 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
     for (const [name, data, setup, want] of switches) {
       const onA = run(makeState(data, "a"), ...setup);
       expect(onA.data.tool, name).toBe(name === "manual pick" ? "opencode" : "codex");
-      expect(run(onA, ...toB).data.tool, name).toBe(want);
+      for (const [i, toB] of toBs.entries()) {
+        const onB = run(onA, ...toB).data;
+        expect(onB.tool, `${name} ${i}`).toBe(want);
+        if (want === "claude") expect(onB.agentModel, `${name} ${i}`).toBe("");
+      }
     }
   });
 

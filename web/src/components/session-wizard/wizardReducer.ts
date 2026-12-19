@@ -581,7 +581,7 @@ function reduce(state: WizardState, action: Action): WizardState {
       // The seeded model and effort describe `action.tool`; another agent's are not its defaults.
       // Without a `default_tool` the settings still carry the current agent's model and effort.
       const agentDefaults =
-        resolvedTool === fallbackTool
+        resolvedTool === (action.tool || state.data.baseTool || state.data.tool)
           ? { agentModel: action.agentModel ?? "", agentEffort: action.agentEffort ?? "" }
           : { agentModel: "", agentEffort: "" };
       if (action.skipIfDirty && state.data.profileDirty) {
