@@ -32,6 +32,8 @@ import { AttentionChime } from "./AttentionChime";
 import { BackgroundAgentsContext } from "./backgroundAgentsContext";
 import { CompactionReminderBanner } from "./CompactionReminderBanner";
 import { Composer } from "./Composer";
+import { ScheduledPromptRows } from "./ScheduledPrompts";
+import { useScheduledPrompts } from "./useScheduledPrompts";
 import { ContextPrimerBanner } from "./ContextPrimerBanner";
 import { PlanStrip } from "./PlanStrip";
 import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, SessionNoticesStrip } from "./PromptStrips";
@@ -626,6 +628,7 @@ function ComposerDock({
         : null,
     [sessionId, agentDefaultsHref, onOpenSettings, currentAgent],
   );
+  const scheduled = useScheduledPrompts(sessionId, view.active !== false);
   const serverDown = useServerDown();
   const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
@@ -686,6 +689,8 @@ function ComposerDock({
         agent={agent}
         onEmptiedWithFocus={onQueueEmptiedWithFocus}
       />
+
+      <ScheduledPromptRows {...scheduled} turnActive={state.turnActive} readOnly={!!blockedReason} />
 
       <RejectedPromptsStrip
         rejected={state.rejectedPrompts}
@@ -810,6 +815,7 @@ function ComposerDock({
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}
+          scheduled={scheduled}
           modelDefault={modelDefault}
           onOpenVoice={() => setVoiceOpen(true)}
         />

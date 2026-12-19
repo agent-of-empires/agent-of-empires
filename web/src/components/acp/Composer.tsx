@@ -11,7 +11,15 @@ import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
-import { clearDraft } from "../../lib/acpDrafts";
+import {
+  clearDraft,
+  clearScheduleAttempt,
+  getDraft,
+  getScheduleAttempt,
+  saveScheduleAttempt,
+  useScheduleAttempt,
+} from "../../lib/acpDrafts";
+import { newRandomId } from "../../lib/randomId";
 import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
@@ -39,6 +47,8 @@ import {
 } from "./ComposerControls";
 import { savesRecalled } from "./recallNav";
 import type { SignInContext } from "./SignInPopover";
+import { SendLaterMenu } from "./ScheduledPrompts";
+import { scheduleAttemptFor, type useScheduledPrompts } from "./useScheduledPrompts";
 import {
   acceptForCaps,
   composerWrapperLayout,
@@ -122,6 +132,7 @@ interface Props {
   editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
   /** Opens the hands-free voice loop over this session. */
   onOpenVoice?: () => void;
+  scheduled?: ReturnType<typeof useScheduledPrompts>;
 }
 
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
@@ -171,6 +182,30 @@ export function Composer(props: Props) {
     (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
   const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
+  const scheduled = props.scheduled;
+  const scheduleAttempt = useScheduleAttempt(sessionId);
+  const scheduleLifetime = useRef<AbortSignal | null>(null);
+  useEffect(() => {
+    const lifetime = new AbortController();
+    scheduleLifetime.current = lifetime.signal;
+    return () => lifetime.abort();
+  }, [sessionId]);
+  const saveForLater = async (dueAt: string | null) => {
+    const text = client.getState().text;
+    if (!scheduled || !text.trim() || props.pendingAttachments.length > 0) return false;
+    const lifetime = scheduleLifetime.current;
+    const attempt = scheduleAttemptFor(getScheduleAttempt(sessionId), { text, dueAt, sessionId }, newRandomId);
+    if (!saveScheduleAttempt(attempt)) return false;
+    const result = await scheduled.update({ action: "create", id: attempt.id, text, due_at: attempt.dueAt });
+    // A replacement Composer may already have restored this draft. Let it resolve
+    // the attempt with the same ID instead of clearing text from the old mount.
+    if (lifetime?.aborted || result === "unknown" || !clearScheduleAttempt(attempt)) return result === "saved";
+    if (result === "saved" && client.getState().text === text && getDraft(sessionId) === text) {
+      loadText("");
+      clearDraft(sessionId);
+    }
+    return result === "saved";
+  };
 
   const submitComposer = useCallback(() => {
     if (props.blockedReason || clearUnconfirmed) return;
@@ -560,6 +595,19 @@ export function Composer(props: Props) {
                     title={sendTitle}
                     label={sendLabel}
                     onSend={submitComposer}
+                  />
+                )}
+                {scheduled && (
+                  <SendLaterMenu
+                    disabled={!canSend || props.pendingAttachments.length > 0 || !!recall.recallInfo}
+                    pending={scheduled.pending}
+                    attachments={props.pendingAttachments.length > 0}
+                    save={saveForLater}
+                    retry={
+                      scheduleAttempt?.text === composerText && scheduleAttempt.sessionId === sessionId
+                        ? { dueAt: scheduleAttempt.dueAt }
+                        : undefined
+                    }
                   />
                 )}
               </div>

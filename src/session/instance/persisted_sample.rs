@@ -182,6 +182,7 @@ pub(crate) fn instance() -> Value {
         }],
         "queued_prompt_next_seq": 5_000_000_000_u64,
         "prompt_receipts": { "prompt-id": "delivered" },
+        "scheduled_prompts": [{ "id": "later", "text": "check", "due_at": when, "delivery_started": true }],
         "acp_mode_id": "plan",
         "scratch": true,
         "created_without_setup": true,

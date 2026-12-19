@@ -1733,6 +1733,24 @@ A prompt that needed no start, because the worker was running when the Daemon ch
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
 
+## Held and scheduled structured prompts
+
+`GET /api/sessions/{id}/acp/scheduled-prompts` lists a session's saved text prompts.
+Each row has an `id`, `text` and `due_at` (an RFC 3339 timestamp or `null` for a
+message held indefinitely). A row with `delivery_started: true` has an unconfirmed
+delivery and requires a manual decision before retrying.
+
+`POST` to the same path changes the list and returns the updated rows. Send
+`{"action":"create","id":"…","text":"…","due_at":null}` with a client-minted ID.
+Repeating a `create` with the same ID, text and `due_at` succeeds without adding a
+row. A recent receipt also acknowledges retries after delivery or cancellation
+has removed the row. `edit` takes the same fields. `cancel`, `send_now` and `retry_send` take only
+`action` and `id`. `send_now` makes the saved prompt due immediately; `retry_send`
+does the same for a row with `delivery_started: true`. Either still waits for an
+idle session and respects a durable Stop. `send_now` and `edit` on a row whose
+delivery started, or `retry_send` on one whose delivery did not, answer `409` with
+`aoe-error-code: stale_target` and change nothing.
+
 ## CLI Terminal session stop
 
 `aoe session stop` selects a Terminal session in the requested profile, or
