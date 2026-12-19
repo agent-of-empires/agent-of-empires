@@ -289,6 +289,7 @@ pub fn resolve_config(profile: &str) -> Result<Config> {
 
 fn resolve_config_via(profile: &str, read: super::ReadFile) -> Result<Config> {
     count_call();
+    PARSES.fetch_add(1, Ordering::Relaxed);
     let global = Config::load_via(read)?;
     let profile_config = load_profile_config_via(profile, read)?;
     let mut config = merge_configs(global, &profile_config);
