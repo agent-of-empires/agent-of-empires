@@ -327,6 +327,7 @@ pub(super) fn reserved_claude_instance(root: &std::path::Path, sid: &str) -> Ins
             execution: Some(execution),
             provenance: ConversationProvenance::Preallocated,
             transcript_path: None,
+            ..Default::default()
         }),
         None,
     );

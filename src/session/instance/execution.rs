@@ -18,6 +18,23 @@ pub enum ConversationProvenance {
     Imported,
 }
 
+/// What a plugin worker reported about a conversation's existence in the
+/// binding's execution. Only `Unknown` is assumed, never inferred from silence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationExistence {
+    #[default]
+    Unknown,
+    Present,
+    Absent,
+}
+
+impl ConversationExistence {
+    fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExecutionLocation {
     pub filesystem: String,
@@ -84,7 +101,7 @@ impl ExecutionBinding {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConversationBinding {
     pub session_id: String,
     pub execution: Option<ExecutionBinding>,
@@ -92,6 +109,9 @@ pub struct ConversationBinding {
     pub provenance: ConversationProvenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<PathBuf>,
+    /// Scoped to this binding, so a new id or execution starts `Unknown`.
+    #[serde(default, skip_serializing_if = "ConversationExistence::is_unknown")]
+    pub existence: ConversationExistence,
 }
 
 impl ConversationBinding {
@@ -101,6 +121,7 @@ impl ConversationBinding {
             execution: None,
             provenance: ConversationProvenance::Unknown,
             transcript_path: None,
+            existence: ConversationExistence::Unknown,
         }
     }
 
@@ -475,27 +496,21 @@ impl NativeAgent {
         }
     }
 
-    pub(super) fn capture_backend(&self) -> Option<crate::agents::SessionCaptureBackend> {
+    pub(super) fn capture_spec(&self) -> Option<crate::agents::SessionCaptureSpec> {
         match self {
-            Self::Builtin(agent) => agent
-                .session_support
-                .and_then(|support| support.capture)
-                .map(|capture| capture.backend),
+            Self::Builtin(agent) => agent.session_support.and_then(|support| support.capture),
             Self::Declared(agent) => agent
-                .contribution()
-                .launch
-                .as_ref()
-                .and_then(|launch| launch.capture.as_ref())
-                .and_then(|capture| match capture.backend {
-                    aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
-                        Some(crate::agents::SessionCaptureBackend::Omp)
-                    }
-                    aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
-                        Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
-                    }
-                    _ => None,
-                }),
+                .with_definition(|definition| {
+                    definition
+                        .session_support
+                        .and_then(|support| support.capture)
+                })
+                .flatten(),
         }
+    }
+
+    pub(super) fn capture_backend(&self) -> Option<crate::agents::SessionCaptureBackend> {
+        self.capture_spec().map(|capture| capture.backend)
     }
 }
 
@@ -3792,6 +3807,7 @@ impl Instance {
             execution: Some(execution),
             provenance: ConversationProvenance::Asserted,
             transcript_path,
+            ..Default::default()
         })
     }
 
@@ -4667,6 +4683,7 @@ sandbox = "pane_scoped"
             execution: Some(recorded.clone()),
             provenance: ConversationProvenance::Observed,
             transcript_path: Some(transcript),
+            ..Default::default()
         });
 
         // A default restart keeps the recorded store and still validates.
@@ -4934,6 +4951,7 @@ sandbox = "unsupported"
             }),
             provenance: ConversationProvenance::Observed,
             transcript_path: Some(temp.path().join("transcript.jsonl")),
+            ..Default::default()
         };
         let marker = |binding: &ConversationBinding| {
             binding
@@ -5123,6 +5141,7 @@ sandbox = "unsupported"
                 }),
                 provenance: provenance.clone(),
                 transcript_path: None,
+                ..Default::default()
             };
             assert_eq!(
                 transcript_confirms_reserved_claude_conversation(&binding, container_cwd),
@@ -5429,6 +5448,7 @@ sandbox = "unsupported"
             execution: Some(binding(vec![location(&config)], vec![config.clone()])),
             provenance: ConversationProvenance::Observed,
             transcript_path: Some(transcript),
+            ..Default::default()
         });
         let launch = |configuration: &std::path::Path| {
             binding(vec![location(configuration)], vec![store.clone()])

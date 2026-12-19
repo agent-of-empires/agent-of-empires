@@ -164,6 +164,7 @@ fn observed_fork_parent(agent: &str) -> Instance {
             }),
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
+            ..Default::default()
         }),
         None,
     );

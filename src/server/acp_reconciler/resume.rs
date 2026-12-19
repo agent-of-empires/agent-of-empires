@@ -916,6 +916,7 @@ mod tests {
             }),
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
+            ..Default::default()
         });
         let storage = crate::session::Storage::new_unwatched(profile).unwrap();
         storage

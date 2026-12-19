@@ -95,6 +95,7 @@ impl Instance {
                         execution: Some(execution.binding.clone()),
                         provenance: ConversationProvenance::Observed,
                         transcript_path: None,
+                        ..Default::default()
                     }),
                     None,
                 );
@@ -356,6 +357,7 @@ impl Instance {
                 execution: Some(execution.binding.clone()),
                 provenance: crate::session::ConversationProvenance::Observed,
                 transcript_path: None,
+                ..Default::default()
             }),
             None,
         );
@@ -1360,6 +1362,7 @@ mod tests {
                 execution: None,
                 provenance,
                 transcript_path: None,
+                ..Default::default()
             });
         };
         let fork_intent = |inst: &mut Instance| {
@@ -1383,6 +1386,7 @@ mod tests {
             execution: None,
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
+            ..Default::default()
         });
         adopt(
             &mut inst,
@@ -1404,6 +1408,7 @@ mod tests {
             execution: None,
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
+            ..Default::default()
         });
         assert_eq!(
             inst.stored_fork_child(),

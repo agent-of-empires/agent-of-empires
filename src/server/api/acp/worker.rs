@@ -1729,6 +1729,7 @@ mod tests {
                 }),
                 provenance: ConversationProvenance::Observed,
                 transcript_path: None,
+                ..Default::default()
             };
             let mut row = Instance::new("late assignment", project.path().to_str().unwrap());
             row.source_profile = "default".into();

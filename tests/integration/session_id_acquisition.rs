@@ -300,6 +300,7 @@ fn restart_surfaces_a_pinned_fresh_launch_that_dies() {
             exported_default_store: None,
         }),
         transcript_path: None,
+        ..Default::default()
     });
     let session_name = tmux::Session::generate_name(&inst.id, &inst.title);
     let _cleanup = TmuxCleanup(&session_name);

@@ -917,6 +917,7 @@ fn apply_import_mode(
         }),
         provenance: crate::session::ConversationProvenance::Imported,
         transcript_path: None,
+        ..Default::default()
     };
     if structured {
         inst.view = crate::session::View::Structured;

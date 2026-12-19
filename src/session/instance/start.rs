@@ -1278,6 +1278,7 @@ impl Instance {
                         execution: Some(execution.binding.clone()),
                         provenance: ConversationProvenance::Preallocated,
                         transcript_path: None,
+                        ..Default::default()
                     });
                 if matches!(prepared.expected_conversation.intent, ResumeIntent::Default)
                     && super::execution::transcript_confirms_reserved_claude_conversation(

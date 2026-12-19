@@ -3201,6 +3201,7 @@ mod tests {
             }),
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
+            ..Default::default()
         };
         let mut receipt = make("txn-bound", &current);
         receipt.retired_identity["agent_session_binding"] =

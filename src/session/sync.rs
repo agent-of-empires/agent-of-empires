@@ -995,6 +995,7 @@ mod tests {
             execution: None,
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
+            ..Default::default()
         });
         seed_instance_on_disk(profile, &inst);
 
@@ -1295,6 +1296,7 @@ mod tests {
                 }),
                 provenance: ConversationProvenance::Observed,
                 transcript_path: None,
+                ..Default::default()
             }),
             None,
         );
@@ -1557,6 +1559,7 @@ mod tests {
             execution: Some(execution.binding.clone()),
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
+            ..Default::default()
         });
         seed_instance_on_disk(profile, &inst);
 
@@ -1583,6 +1586,7 @@ mod tests {
             execution: Some(next_execution.binding.clone()),
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
+            ..Default::default()
         };
         let hook_execution = next_execution.clone();
         let hook_binding = next_binding.clone();
@@ -1779,6 +1783,7 @@ mod tests {
                     execution: Some(binding),
                     provenance: ConversationProvenance::Preallocated,
                     transcript_path: None,
+                    ..Default::default()
                 }),
                 None,
             );
