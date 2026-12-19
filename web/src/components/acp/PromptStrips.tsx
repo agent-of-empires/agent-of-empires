@@ -95,7 +95,9 @@ export function RejectedPromptsStrip({
               <p className="mt-0.5 text-[10px] md:text-meta text-amber-400/80">
                 {r.reason === "prompt_failed"
                   ? "The agent rejected the prompt."
-                  : "Agent was busy; prompt was not sent."}
+                  : r.reason === "mode_not_applied"
+                    ? "The agent did not accept the session's mode; prompt was not sent."
+                    : "Agent was busy; prompt was not sent."}
               </p>
             </div>
             <button

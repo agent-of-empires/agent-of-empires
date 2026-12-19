@@ -193,7 +193,7 @@ describe("agentIntegrationDetails", () => {
             min_version: "2.0.0",
             capability_min_versions: { steering: "2.1.0" },
           },
-          profile: { modes: [{ id: "auto", approval_class: "unattended" }] },
+          profile: { modes: [{ id: "auto", approval_class: "unattended" }], initial_mode: "auto" },
           failure_policy: "refuse",
         },
       }),
@@ -208,6 +208,7 @@ describe("agentIntegrationDetails", () => {
       "ACP env defaults: REGION=eu",
       "ACP compat: name @acme/agent-acp; min version 2.0.0; steering from 2.1.0",
       "ACP modes: auto (unattended)",
+      "ACP initial mode: auto",
       "ACP failure policy: refuse the session",
     ]);
   });
