@@ -132,6 +132,31 @@ pub(super) fn load_items(
     Ok(items)
 }
 
+/// The ID that holds `item_id`'s state now, when a publication renamed it.
+pub(crate) fn renamed_item_id(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    let rows: Vec<String> = conn
+        .prepare(
+            "SELECT item_json FROM suggestion_items
+             WHERE profile = ?1 AND provider_id = ?2",
+        )?
+        .query_map(params![profile, provider_id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for row in rows {
+        let Ok(item) = serde_json::from_str::<Suggestion>(&row) else {
+            continue;
+        };
+        if item.id != item_id && item.previous_ids.iter().any(|old| old == item_id) {
+            return Ok(Some(item.id));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn find_item(
     conn: &Connection,
     profile: &str,

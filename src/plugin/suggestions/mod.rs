@@ -37,6 +37,9 @@ const STALE_TTL_SECS: i64 = 24 * 60 * 60;
 const MAX_CHECK_TEXT_BYTES: usize = 2048;
 /// The payload `api_version` a suggestion's `author` field needs.
 const AUTHOR_API_VERSION: u32 = 33;
+/// The payload `api_version` a suggestion's `previous_ids` field needs.
+const PREVIOUS_IDS_API_VERSION: u32 = 57;
+const MAX_PREVIOUS_IDS: usize = 32;
 pub(crate) const MAX_MAPPING_PROJECTS: usize = 16;
 
 /// An active plugin that declares `[suggestions]` and has a worker.
@@ -337,6 +340,7 @@ mod fixtures {
     pub(super) fn item(id: &str, criterion: &str) -> Suggestion {
         Suggestion {
             id: id.into(),
+            previous_ids: Vec::new(),
             title: "Work".into(),
             reason: "Assigned".into(),
             source_url: "https://example.com/1".into(),

@@ -90,6 +90,18 @@ pub(crate) fn claim_auto(
     )? > 0)
 }
 
+fn current_item_id(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<String> {
+    Ok(
+        renamed_item_id(conn, profile, provider_id, item_id)?
+            .unwrap_or_else(|| item_id.to_string()),
+    )
+}
+
 /// Keeps the ledger row and records why the create failed.
 pub(crate) fn fail_auto(
     conn: &Connection,
@@ -98,6 +110,7 @@ pub(crate) fn fail_auto(
     item_id: &str,
     reason: &str,
 ) -> rusqlite::Result<()> {
+    let item_id = current_item_id(conn, profile, provider_id, item_id)?;
     conn.execute(
         "UPDATE suggestion_auto_started SET failure = ?4
          WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
@@ -114,11 +127,25 @@ pub(crate) fn release_auto(
     provider_id: &str,
     item_id: &str,
 ) -> rusqlite::Result<()> {
+    let item_id = current_item_id(conn, profile, provider_id, item_id)?;
     conn.execute(
         "DELETE FROM suggestion_auto_started
          WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
         params![profile, provider_id, item_id],
     )?;
+    Ok(())
+}
+
+/// Frees the attempt of `item_id` when a publication moved it to a new id.
+pub(crate) fn release_moved_auto(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<()> {
+    if renamed_item_id(conn, profile, provider_id, item_id)?.is_some() {
+        release_auto(conn, profile, provider_id, item_id)?;
+    }
     Ok(())
 }
 
