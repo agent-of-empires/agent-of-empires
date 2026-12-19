@@ -338,6 +338,25 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
     expect(reducer(picked, set("scratch", true)).data.tool).toBe("opencode");
   });
 
+  it("leaves for scratch on the Daemon's default, whichever response arrives first", () => {
+    const listed = ["opencode", "claude", "codex"].map(
+      (name) => ({ name, kind: "builtin", installed: true, default: name === "claude" }) as AgentInfo,
+    );
+    const agents: Action = { type: "SET_AGENTS", agents: listed, agentsFor: "p", agentsProject: "" };
+    const unset = defaults({ tool: "" });
+    const orders = [
+      [seed("codex"), agents, unset],
+      [seed("codex"), unset, agents],
+      [agents, seed("codex"), unset],
+      [unset, seed("codex"), agents],
+    ];
+    for (const [i, order] of orders.entries()) {
+      const project = run(makeState({ path: "/repo" }, "p"), ...order);
+      expect(project.data.tool, `order ${i}`).toBe("codex");
+      expect(reducer(project, set("scratch", true)).data.tool, `order ${i}`).toBe("claude");
+    }
+  });
+
   it("keeps an agent the host lacks unless its plugin is missing, else falls back to the first listed", () => {
     const missing = { plugin_id: "acme.ghost", install_hint: "x" };
     const row = (name: string, over: Partial<AgentInfo> = {}) =>

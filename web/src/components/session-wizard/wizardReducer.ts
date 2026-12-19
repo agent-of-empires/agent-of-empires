@@ -414,10 +414,14 @@ function withOfferedAgent(state: WizardState): WizardState {
   const own =
     offeredTool(listed, data.baseTool) ?? offeredTool(listed, data.rememberedTool) ?? launchableDefault(listed);
   const tool = projectToolOverride ?? (profileToolDefault || own);
+  // A form that opened with no Agent takes the list's own, which Scratch falls back to even while a project's shows.
+  const baseTool = data.baseTool || (own ?? "");
   if (offeredTool(listed, data.tool) || (!tool && !data.tool))
-    return projectToolOverride === data.projectToolOverride && profileToolDefault === data.profileToolDefault
+    return projectToolOverride === data.projectToolOverride &&
+      profileToolDefault === data.profileToolDefault &&
+      baseTool === data.baseTool
       ? state
-      : { ...state, data: { ...data, projectToolOverride, profileToolDefault } };
+      : { ...state, data: { ...data, projectToolOverride, profileToolDefault, baseTool } };
   // With every listed Agent missing its plugin, none can run, so the form holds none.
   if (!tool) return { ...state, data: { ...data, projectToolOverride, profileToolDefault, tool: "" } };
   return {
@@ -426,6 +430,7 @@ function withOfferedAgent(state: WizardState): WizardState {
       ...data,
       projectToolOverride,
       profileToolDefault,
+      baseTool,
       tool,
       toolDirty: false,
       agentModel: "",
@@ -555,7 +560,10 @@ function reduce(state: WizardState, action: Action): WizardState {
       // it, so its ownership flag goes with the choice it described.
       const keepTool = !!action.skipIfDirty && state.data.toolDirty;
       // The form's own Agent, so a departed Profile's default doesn't stay where the next one names none.
-      const baseTool = keepTool ? state.data.tool : state.data.baseTool || state.data.tool;
+      // An unset Profile default must not adopt the project's Agent as the form's own.
+      const baseTool = keepTool
+        ? state.data.tool
+        : state.data.baseTool || (state.data.tool === state.data.projectToolOverride ? "" : state.data.tool);
       const resolvedTool = keepTool ? state.data.tool : (state.data.projectToolOverride ?? (action.tool || baseTool));
       // The view follows the Agent the branch keeps, not whichever one the settings seeded.
       const defaultViewFor = (tool: string) =>
