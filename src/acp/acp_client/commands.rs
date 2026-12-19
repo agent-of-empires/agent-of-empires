@@ -46,8 +46,29 @@ impl From<Vec<ContentBlock>> for PromptInput {
     }
 }
 
-/// Answered `Ok` once the adapter accepts a mode, else with the reason it was not applied.
-pub(super) type ModeConfirmation = oneshot::Sender<Result<(), String>>;
+/// Why a mode switch was not confirmed.
+pub(super) enum ModeFailure {
+    /// The adapter answered that it does not apply the mode.
+    Refused(String),
+    /// The connection ended before the adapter answered.
+    Lost,
+}
+
+impl ModeFailure {
+    /// A connection the SDK ended is `Lost`; any error the adapter sent is a refusal.
+    pub(super) fn from_response_error(error: &agent_client_protocol::Error) -> Self {
+        if agent_client_protocol::is_connection_terminated(error)
+            || agent_client_protocol::is_incoming_transport_closed(error)
+        {
+            Self::Lost
+        } else {
+            Self::Refused(error.to_string())
+        }
+    }
+}
+
+/// Answered `Ok` once the adapter accepts a mode, else with why it was not confirmed.
+pub(super) type ModeConfirmation = oneshot::Sender<Result<(), ModeFailure>>;
 
 /// Commands sent from `AcpClient` methods to the background connection task.
 pub(super) enum ClientCmd {

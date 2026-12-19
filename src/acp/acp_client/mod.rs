@@ -89,7 +89,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::Instrument;
 
-use self::commands::{ClientCmd, ConnectMode};
+use self::commands::{ClientCmd, ConnectMode, ModeFailure};
 use self::connection::{run_connection_task, ConnectionParams, RunnerLink};
 use self::control::{connect_runner_control_v3, ShutdownControlOnDrop};
 use self::delete::ACP_SESSION_DELETE_TIMEOUT;
@@ -1217,7 +1217,10 @@ impl AcpClient {
         })
         .await?;
         match tokio::time::timeout(MODE_CONFIRM_TIMEOUT, reply).await {
-            Ok(Ok(result)) => result.map_err(AcpError::ModeNotApplied),
+            Ok(Ok(result)) => result.map_err(|failure| match failure {
+                ModeFailure::Refused(reason) => AcpError::ModeNotApplied(reason),
+                ModeFailure::Lost => AcpError::AgentExited,
+            }),
             Ok(Err(_)) => Err(AcpError::AgentExited),
             Err(_) => Err(AcpError::ModeUnanswered),
         }

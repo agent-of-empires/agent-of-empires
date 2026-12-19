@@ -674,6 +674,11 @@ async fn spawn_fake_connection_raw(
                     Some("reject") => vec![format!(
                         r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"refused"}}}}"#
                     )],
+                    // The connection closes without a reply.
+                    Some("drop") => {
+                        reply_write.lock().await.shutdown().await.unwrap();
+                        return;
+                    }
                     _ => continue,
                 },
                 Some("session/set_config_option") => {
@@ -729,7 +734,8 @@ const ADVERTISED_MODES: &str = r#"{"currentModeId":"plan","availableModes":[{"id
 
 /// `set_mode_confirmed` is `Ok` only when the adapter accepts the mode. A
 /// refused or unadvertised mode is `ModeNotApplied`; only silence is
-/// `ModeUnanswered`, which a caller may retry.
+/// `ModeUnanswered`, which a caller may retry. A connection lost before the
+/// answer is `AgentExited`, never a refusal.
 #[tokio::test(start_paused = true)]
 async fn a_confirmed_mode_is_applied_only_when_the_adapter_accepts_it() {
     let (ready, fake) = spawn_fake_connection_raw(
@@ -749,17 +755,19 @@ async fn a_confirmed_mode_is_applied_only_when_the_adapter_accepts_it() {
         crate::acp::state::AcpSessionId("s-confirm".into()),
         Some(fake.cmd_tx.clone()),
     );
-    // (mode, expected: Ok, ModeNotApplied or ModeUnanswered)
+    // (mode, expected: Ok, ModeNotApplied, ModeUnanswered or AgentExited)
     for (mode, want) in [
         ("plan", "applied"),
         ("reject", "not applied"),
         ("yolo", "not applied"),
         ("slow", "unanswered"),
+        ("drop", "lost"),
     ] {
         let got = match client.set_mode_confirmed(mode).await {
             Ok(()) => "applied",
             Err(AcpError::ModeNotApplied(_)) => "not applied",
             Err(AcpError::ModeUnanswered) => "unanswered",
+            Err(AcpError::AgentExited) => "lost",
             Err(other) => panic!("{mode}: {other:?}"),
         };
         assert_eq!(got, want, "{mode}");

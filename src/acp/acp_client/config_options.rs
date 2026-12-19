@@ -1,7 +1,7 @@
 //! Session config options and modes: the ACP wire mapping and the
 //! dispatch that applies a requested value.
 
-use super::commands::ModeConfirmation;
+use super::commands::{ModeConfirmation, ModeFailure};
 use crate::acp::state::{
     ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor, Event, ModeInfo,
     MODEL_CONFIG_CATEGORY,
@@ -134,10 +134,16 @@ pub(super) fn dispatch_set_config_option(
         SessionConfigValueId::new(value.clone()),
     ));
     tokio::spawn(async move {
-        let result = sent.block_task().await.map_err(|e| e.to_string());
+        let result = sent.block_task().await;
         if let Some(confirmed) = confirmed {
-            let _ = confirmed.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+            let _ = confirmed.send(
+                result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(ModeFailure::from_response_error),
+            );
         }
+        let result = result.map_err(|e| e.to_string());
         let events = match result {
             Ok(resp) => config_option_success_events(resp.config_options, value, purpose),
             Err(reason) => {
@@ -371,7 +377,9 @@ pub(super) fn dispatch_set_mode(
     let Some(target) = target else {
         debug!(target: "acp.protocol", "skipping mode switch mode={mode_id}: not advertised");
         if let Some(confirmed) = confirmed {
-            let _ = confirmed.send(Err(format!("mode {mode_id} is not advertised")));
+            let _ = confirmed.send(Err(ModeFailure::Refused(format!(
+                "mode {mode_id} is not advertised"
+            ))));
         }
         return;
     };
@@ -397,10 +405,16 @@ pub(super) fn dispatch_set_mode(
         mode_id.clone(),
     ));
     tokio::spawn(async move {
-        let result = sent.block_task().await.map_err(|e| e.to_string());
+        let result = sent.block_task().await;
         if let Some(confirmed) = confirmed {
-            let _ = confirmed.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+            let _ = confirmed.send(
+                result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(ModeFailure::from_response_error),
+            );
         }
+        let result = result.map_err(|e| e.to_string());
         let event = match result {
             Ok(_) => Event::CurrentModeChanged {
                 current_mode_id: mode_id,
