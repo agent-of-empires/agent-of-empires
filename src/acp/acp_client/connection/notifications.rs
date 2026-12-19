@@ -614,6 +614,16 @@ impl Shared {
         } else {
             map_update_to_events(notification.update, self.profile)
         };
+        // The event log is seeded from a conversation that predates it.
+        if self.seed_user_replay.load(Ordering::Relaxed)
+            && (self.aoe.is_loading_history() || !local_prompt_signals)
+        {
+            for event in &mut events {
+                if let Event::UserPromptSent { origin, .. } = event {
+                    *origin = crate::daemon::PromptOrigin::History;
+                }
+            }
+        }
         events.extend(restored_wake_event);
         // Signals go first: if the event send backpressures, the watchdog must
         // not evaluate without a suppression-bearing signal.
@@ -851,6 +861,26 @@ mod tests {
                     [Event::UserPromptSent { text, .. }] if text == "hello"
                 ),
                 "seed={seed} in_flight={in_flight}"
+            );
+        }
+    }
+
+    /// Prompts replayed by a load or with a fork are history; one typed elsewhere after that is not.
+    #[tokio::test]
+    async fn replayed_prompts_are_recorded_as_history() {
+        use crate::daemon::PromptOrigin;
+        for (loading, live, want) in [
+            (true, true, PromptOrigin::History),
+            (false, false, PromptOrigin::History),
+            (false, true, PromptOrigin::Unknown),
+        ] {
+            let (shared, event_rx) = echo_shared(false);
+            shared.seed_user_replay.store(true, Ordering::Relaxed);
+            shared.aoe.set_loading_history(loading);
+            let events = user_chunk_events(shared, event_rx, live).await;
+            assert!(
+                matches!(events.as_slice(), [Event::UserPromptSent { origin, .. }] if *origin == want),
+                "loading={loading} live={live}: {events:?}"
             );
         }
     }

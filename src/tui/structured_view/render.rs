@@ -2346,15 +2346,16 @@ fn is_agent_reply_row(row: &TranscriptRow, starts: &HashSet<&str>) -> bool {
     }
 }
 
-/// The time line above a message, when message times are on.
+/// The time line above a message, when message times are on. Imported history has none:
+/// the log only knows when it was loaded.
 fn message_time_line(
     times: Option<(&jiff::tz::TimeZone, crate::time::Timestamp)>,
-    at: crate::time::Timestamp,
+    row: &TranscriptRow,
     theme: &Theme,
 ) -> Option<Line<'static>> {
-    let (zone, now) = times?;
+    let (zone, now) = times.filter(|_| !row.imported)?;
     Some(Line::from(Span::styled(
-        format!("  {}", crate::tui::message_time::label(zone, at, now)),
+        format!("  {}", crate::tui::message_time::label(zone, row.at, now)),
         Style::default().fg(theme.dimmed),
     )))
 }
@@ -2422,10 +2423,10 @@ fn transcript_lines(
         }
         if is_user_turn_row(row.kind) {
             reply_time_due = true;
-            out.extend(message_time_line(times, row.at, theme));
+            out.extend(message_time_line(times, row, theme));
         } else if reply_time_due && is_agent_reply_row(row, &starts) {
             reply_time_due = false;
-            out.extend(message_time_line(times, row.at, theme));
+            out.extend(message_time_line(times, row, theme));
         }
         match row.kind {
             TranscriptRowKind::Message => {
@@ -3754,7 +3755,8 @@ mod tests {
             model.apply_recorded_event(seq as u64 + 1, event, at);
         }
         let mut state = test_state();
-        state.transcript.set_rows(model.into_rows());
+        let mut imported = model.into_rows();
+        state.transcript.set_rows(imported.clone());
         state.message_times = Some(MessageClock::fixed(jiff::tz::TimeZone::UTC));
         let rows = render_rows(&state, 80, 40, true);
         let labels: Vec<_> = rows
@@ -3766,6 +3768,12 @@ mod tests {
             ["04:05", "04:06", "04:09", "04:10", "04:12", "04:13", "04:14"],
             "{rows:?}"
         );
+
+        // Imported history has no send time to show.
+        imported.iter_mut().for_each(|row| row.imported = true);
+        state.transcript.set_rows(imported);
+        let rows = render_rows(&state, 80, 40, true);
+        assert!(!rows.iter().any(|r| r.contains("2001")), "{rows:?}");
     }
 
     /// Two agent messages render as two bubbles; one streamed message
@@ -4219,6 +4227,7 @@ mod tests {
             async_subagent: false,
             message_start: false,
             unprompted_turn: None,
+            imported: false,
         }
     }
 

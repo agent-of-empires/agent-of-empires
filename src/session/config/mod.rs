@@ -571,7 +571,7 @@ pub struct AcpConfig {
     pub wrap_tool_output: bool,
     /// Show a timestamp above each prompt and agent turn: the local time, with
     /// the date when it isn't today. The dashboard shows the full date and time
-    /// on hover.
+    /// on hover. Imported history shows none, since only its load time is known.
     #[serde(default)]
     #[setting(
         label = "Show message times",

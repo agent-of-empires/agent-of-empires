@@ -20,6 +20,12 @@ const NEWEST_SEQ_SQL: &str = "SELECT MAX(seq) FROM acp_events
 const UNPROMPTED_TURN_BOUNDARIES: [&str; 3] =
     ["Stopped", "UserPromptSent", "UserDiffCommentsPrompt"];
 
+const IMPORT_BOUNDARIES: [&str; 3] = [
+    "UserPromptSent",
+    "UserDiffCommentsPrompt",
+    "AcpSessionAssigned",
+];
+
 const EVENT_AT_SQL: &str = "SELECT event_json FROM acp_events WHERE session_id = ?1 AND seq = ?2";
 
 const NEWEST_CAPABILITIES_SQL: &str = "SELECT event_json FROM acp_events
@@ -141,6 +147,24 @@ fn newest_seq(
         ],
         |row| row.get(0),
     )
+}
+
+/// The newest event below `before` of one of `discriminants`.
+fn newest_of(
+    conn: &Connection,
+    session_id: &str,
+    discriminants: [&'static str; 3],
+    before: u64,
+) -> rusqlite::Result<Option<(i64, &'static str)>> {
+    let mut newest: Option<(i64, &str)> = None;
+    for discriminant in discriminants {
+        if let Some(seq) = newest_seq(conn, session_id, discriminant, before)? {
+            if newest.is_none_or(|(newest_seq, _)| seq > newest_seq) {
+                newest = Some((seq, discriminant));
+            }
+        }
+    }
+    Ok(newest)
 }
 
 fn turn_running_before(conn: &Connection, session_id: &str, before: u64) -> Result<bool> {
@@ -386,14 +410,7 @@ impl EventStore {
     pub fn unprompted_turn_before(&self, session_id: &str, before: u64) -> Option<u64> {
         let read = || -> Result<Option<u64>> {
             let conn = self.reader();
-            let mut newest: Option<(i64, &str)> = None;
-            for discriminant in UNPROMPTED_TURN_BOUNDARIES {
-                if let Some(seq) = newest_seq(&conn, session_id, discriminant, before)? {
-                    if newest.is_none_or(|(newest_seq, _)| seq > newest_seq) {
-                        newest = Some((seq, discriminant));
-                    }
-                }
-            }
+            let newest = newest_of(&conn, session_id, UNPROMPTED_TURN_BOUNDARIES, before)?;
             let Some((seq, discriminant)) = newest else {
                 return Ok(None);
             };
@@ -417,6 +434,31 @@ impl EventStore {
         read().unwrap_or_else(|e| {
             warn!(target: "acp.event_store", session = %session_id, "read unprompted turn: {e}");
             None
+        })
+    }
+
+    /// Whether `before` falls in a conversation an import or a fork replayed, for a page
+    /// folded without a stored state.
+    pub fn imported_before(&self, session_id: &str, before: u64) -> bool {
+        let read = || -> Result<bool> {
+            let conn = self.reader();
+            let newest = newest_of(&conn, session_id, IMPORT_BOUNDARIES, before)?;
+            let Some((seq, "UserPromptSent")) = newest else {
+                return Ok(false);
+            };
+            let raw: String =
+                conn.query_row(EVENT_AT_SQL, params![session_id, seq], |row| row.get(0))?;
+            Ok(matches!(
+                serde_json::from_str(&raw)?,
+                Event::UserPromptSent {
+                    origin: crate::daemon::PromptOrigin::History,
+                    ..
+                }
+            ))
+        };
+        read().unwrap_or_else(|e| {
+            warn!(target: "acp.event_store", session = %session_id, "read imported history: {e}");
+            false
         })
     }
 }
@@ -678,6 +720,26 @@ mod tests {
                 "{case}: the row below is untouched"
             );
         }
+    }
+
+    #[test]
+    fn a_page_without_a_stored_state_knows_it_is_in_replayed_history() {
+        let mut replayed = prompt("old");
+        if let Event::UserPromptSent { origin, .. } = &mut replayed {
+            *origin = crate::daemon::PromptOrigin::History;
+        }
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "native".into(),
+        };
+        let store = EventStore::temporary_for_test(0).unwrap();
+        record_log(
+            &store,
+            &[replayed.clone(), assigned, replayed, prompt("live")],
+        );
+        let imported: Vec<_> = (1..=5)
+            .map(|before| store.imported_before(SESSION, before))
+            .collect();
+        assert_eq!(imported, [false, true, false, true, false]);
     }
 
     #[test]

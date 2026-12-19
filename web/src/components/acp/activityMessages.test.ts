@@ -104,6 +104,15 @@ describe("agent message boundaries", () => {
     expect([replies(false), replies(true)]).toEqual([1, 2]);
   });
 
+  it("gives imported history no send time", () => {
+    const imported = { imported: true };
+    const rows = [{ ...user(), ...imported }, row("m1", "message", "Old reply.", imported), message("New.", "m2")];
+    const dated = (list: ActivityRow[]) =>
+      activityToThreadMessages(list, false).map((m) => Number.isFinite(m.createdAt?.getTime()));
+    expect(dated(rows.slice(0, 2))).toEqual([false, false]);
+    expect(dated(rows.slice(2))).toEqual([true]);
+  });
+
   it("carries the server's message_start onto the activity row", () => {
     const wire: TranscriptRow = {
       id: "msg-2",
@@ -113,9 +122,10 @@ describe("agent message boundaries", () => {
       text: "x",
       message_start: true,
       unprompted_turn: 7,
+      imported: true,
     };
     expect(transcriptRowToActivity(wire, "s").messageStart).toBe(true);
-    expect(transcriptRowToActivity(wire, "s").unpromptedTurn).toBe(7);
+    expect(transcriptRowToActivity(wire, "s")).toMatchObject({ unpromptedTurn: 7, imported: true });
     expect(transcriptRowToActivity({ ...wire, message_start: undefined }, "s")).not.toHaveProperty("messageStart");
   });
 });

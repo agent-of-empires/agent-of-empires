@@ -479,6 +479,7 @@ fn page_model(
     model.observe_run(&run);
     // Last, since the marker observed above may be older than the Turn's boundary.
     model.set_unprompted_turn(store.unprompted_turn_before(session_id, *lowest));
+    model.set_imported(store.imported_before(session_id, *lowest));
     model
 }
 
