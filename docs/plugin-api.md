@@ -1100,7 +1100,7 @@ id = "my_pane"
 | `placement` | string | no | Page only. `"header"` (default) or `"sidebar"`, which requires `api_version >= 41`. Where the page is listed, and how the open page is framed. See [Pages](#pages). |
 | `split_view` | bool | no | Page only; requires `api_version >= 43`. On a wide screen, `openSession` shows the session in a pane below the page or beside it, as the viewer chooses, until the viewer closes it. See [Page bridge](#page-bridge). |
 | `visible_when` | string | no | Page only; requires `api_version >= 50`. The key of one of this plugin's `bool` settings. While it is off, the dashboard leaves the page out of its lists. See [Pages](#pages). |
-| `terminal` | array of strings | no | Page only; requires `api_version >= 56` and the `process.spawn` capability. The program and arguments of the page's terminal view. See [Terminal view](#terminal-view). |
+| `terminal` | array of strings | no | Page only; requires `api_version >= 60` and the `process.spawn` capability. The program and arguments of the page's terminal view. See [Terminal view](#terminal-view). |
 | `lazy` | bool | no | Pane only; requires `api_version >= 29`. The pane's content is rendered by the worker when the pane is opened instead of being pushed. See [Lazy panes](#lazy-panes). |
 
 | Slot | Scope | Renders |
