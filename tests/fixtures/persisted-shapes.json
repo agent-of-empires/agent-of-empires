@@ -562,6 +562,10 @@
           "secs_since_epoch": "number"
         },
         "generation": "number",
+        "launch_declaration": {
+          "command": "string",
+          "plugin": "string"
+        },
         "launch_executable": "string",
         "launched": {
           "active": {

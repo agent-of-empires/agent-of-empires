@@ -494,6 +494,8 @@ pub struct NativeBirthCheckpoint {
     launched: ConversationState,
     capture_started_at: Option<SystemTime>,
     launch_executable: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_declaration: Option<LaunchDeclaration>,
     omp_capture_metadata: Option<OmpCaptureMetadata>,
 }
 

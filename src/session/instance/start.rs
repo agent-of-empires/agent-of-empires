@@ -796,7 +796,7 @@ impl Instance {
     ) -> std::result::Result<(LaunchSidOutcome, resume::LaunchProbe), Box<resume::LaunchFailure>>
     {
         let prior_capture_started_at = self.capture_started_at;
-        let mut prior_executable = None;
+        let mut prior_launch = None;
         let mut born = None;
         let result: Result<(LaunchSidOutcome, resume::LaunchProbe)> = (|| {
             let profile = storage.storage().profile();
@@ -922,7 +922,10 @@ impl Instance {
                     None,
                     &crate::tmux::TmuxCommandDeadline::new(),
                 )?;
-                prior_executable = Some(self.launch_executable.take());
+                prior_launch = Some((
+                    self.launch_executable.take(),
+                    self.launch_declaration.take(),
+                ));
                 self.apply_prepared_launch_state(&mut prepared, omp_capture_metadata.as_ref());
                 prepared.launch_env.pane.push(tmux::PaneEnvMutation::set(
                     crate::tmux::env::AOE_TERMINAL_HANDOFF_ID_KEY.to_owned(),
@@ -1099,6 +1102,7 @@ impl Instance {
                     launched: self.published_launch_conversation(),
                     capture_started_at: self.capture_started_at,
                     launch_executable: self.launch_executable.clone(),
+                    launch_declaration: self.launch_declaration.clone(),
                     omp_capture_metadata: omp_capture_metadata.clone(),
                 };
                 storage.update(|rows, _| {
@@ -1145,8 +1149,9 @@ impl Instance {
                 None => {
                     self.adopt_conversation_state(prior);
                     self.capture_started_at = prior_capture_started_at;
-                    if let Some(executable) = prior_executable {
+                    if let Some((executable, declaration)) = prior_launch {
                         self.launch_executable = executable;
+                        self.launch_declaration = declaration;
                     }
                     None
                 }
@@ -1190,6 +1195,7 @@ impl Instance {
         }
         self.capture_started_at = checkpoint.capture_started_at;
         self.launch_executable = checkpoint.launch_executable;
+        self.launch_declaration = checkpoint.launch_declaration;
         if !checkpoint.launched.matches(self) {
             self.adopt_conversation_state(checkpoint.launched);
             self.finalize_launch_with_store(

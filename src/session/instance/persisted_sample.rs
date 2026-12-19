@@ -266,6 +266,7 @@ pub(crate) fn instance() -> Value {
             "launched": state,
             "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
             "launch_executable": "/bin/claude",
+            "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
             "omp_capture_metadata": omp,
         },
         "prior_tool_session_ids": {"claude": {
