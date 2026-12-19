@@ -4433,7 +4433,7 @@ sandbox = "unsupported"
 id = "acme.pre"
 name = "Pre"
 version = "1.0.0"
-api_version = 56
+api_version = 59
 [[agent_integrations]]
 tool = "pre-agent"
 command = "pre-agent"

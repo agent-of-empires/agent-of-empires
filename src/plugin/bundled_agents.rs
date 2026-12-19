@@ -25,7 +25,7 @@ static CLAUDE_MANIFEST: LazyLock<aoe_plugin_api::PluginManifest> =
 static CLAUDE_DATA: LazyLock<DefinitionData<'static>> =
     LazyLock::new(|| DefinitionData::new(&CLAUDE_MANIFEST.agent_integrations[0]));
 /// The declaration lacks the pane detector, fork, non-strict hook
-/// installation and session support: validation accepts `resume` only with OMP capture.
+/// installation and session support: validation accepts `resume` only with pane-capturing OMP or extension-sidecar capture that is pane-scoped or preassigned.
 static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
     let mut definition = CLAUDE_DATA
         .definition(&CLAUDE_MANIFEST.agent_integrations[0], false)
