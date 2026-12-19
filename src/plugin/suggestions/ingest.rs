@@ -136,24 +136,6 @@ fn item_renames(published: &[Suggestion]) -> Vec<(String, String)> {
     renames
 }
 
-/// Whether two renames into the same destination would collide in one table.
-fn renames_conflict(
-    tx: &rusqlite::Transaction<'_>,
-    profile: &str,
-    provider_id: &str,
-    left_old: &str,
-    right_old: &str,
-) -> rusqlite::Result<bool> {
-    for table in ITEM_STATE_TABLES {
-        if table_has_state(tx, table, profile, provider_id, left_old)?
-            && table_has_state(tx, table, profile, provider_id, right_old)?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Moves the persisted per-item state from an old id to its new id once.
 fn apply_item_renames(
     tx: &rusqlite::Transaction<'_>,
@@ -167,48 +149,47 @@ fn apply_item_renames(
             candidates.push(rename.clone());
         }
     }
-    loop {
-        let before = candidates.len();
-        // Skip a rename whose destination holds another item's state and is not
-        // vacated by this batch, so neither side's history is deleted.
-        let vacated: HashSet<String> = candidates.iter().map(|(old, _)| old.clone()).collect();
-        let mut kept = Vec::with_capacity(candidates.len());
-        for rename in candidates {
-            if item_has_state(tx, profile, provider_id, &rename.1)? && !vacated.contains(&rename.1)
-            {
-                continue;
-            }
-            kept.push(rename);
-        }
-        // Several old ids feeding one destination merge only when their rows
-        // do not collide; the first declared rename wins a colliding table.
-        let mut accepted: Vec<(String, String)> = Vec::with_capacity(kept.len());
-        for rename in kept {
-            let mut conflict = false;
-            for prior in &accepted {
-                if prior.1 == rename.1
-                    && renames_conflict(tx, profile, provider_id, &prior.0, &rename.0)?
-                {
-                    conflict = true;
-                    break;
-                }
-            }
-            if !conflict {
-                accepted.push(rename);
-            }
-        }
-        candidates = accepted;
-        if candidates.len() == before {
-            break;
-        }
-    }
     if candidates.is_empty() {
         return Ok(());
     }
+    let source_has_state: Vec<bool> = candidates
+        .iter()
+        .map(|(old, _)| item_has_state(tx, profile, provider_id, old))
+        .collect::<rusqlite::Result<_>>()?;
+    let mut moved_any = vec![false; candidates.len()];
     for table in ITEM_STATE_TABLES {
+        let mut moves: Vec<(usize, String, String)> = Vec::new();
+        for (index, (old, new)) in candidates.iter().enumerate() {
+            if table_has_state(tx, table, profile, provider_id, old)? {
+                moves.push((index, old.clone(), new.clone()));
+            }
+        }
+        loop {
+            let before = moves.len();
+            let leaving: HashSet<String> = moves.iter().map(|(_, old, _)| old.clone()).collect();
+            let mut targets = HashSet::new();
+            let mut kept = Vec::with_capacity(moves.len());
+            for (index, old, new) in moves {
+                // Leave a row in place when the destination already holds one
+                // that stays, or an earlier rename already fills that slot.
+                if table_has_state(tx, table, profile, provider_id, &new)?
+                    && !leaving.contains(&new)
+                {
+                    continue;
+                }
+                if !targets.insert(new.clone()) {
+                    continue;
+                }
+                kept.push((index, old, new));
+            }
+            moves = kept;
+            if moves.len() == before {
+                break;
+            }
+        }
         // Two phases keep an id swap from overwriting the other row.
-        let mut moved = Vec::with_capacity(candidates.len());
-        for (old, new) in &candidates {
+        let mut staged = Vec::with_capacity(moves.len());
+        for (index, old, new) in &moves {
             let temp = format!("__reconcile__{}", uuid::Uuid::new_v4().simple());
             let changed = tx.execute(
                 &format!(
@@ -218,10 +199,11 @@ fn apply_item_renames(
                 params![profile, provider_id, old, temp],
             )?;
             if changed > 0 {
-                moved.push((temp, new));
+                staged.push((*index, temp, new.clone()));
+                moved_any[*index] = true;
             }
         }
-        for (temp, new) in moved {
+        for (_, temp, new) in staged {
             tx.execute(
                 &format!(
                     "UPDATE {table} SET item_id = ?4
@@ -231,8 +213,10 @@ fn apply_item_renames(
             )?;
         }
     }
-    for (old, new) in &candidates {
-        record_rename(tx, profile, provider_id, old, new)?;
+    for (index, (old, new)) in candidates.iter().enumerate() {
+        if !source_has_state[index] || moved_any[index] {
+            record_rename(tx, profile, provider_id, old, new)?;
+        }
     }
     Ok(())
 }
@@ -852,6 +836,50 @@ mod tests {
     }
 
     #[test]
+    fn blocked_destination_still_moves_its_unrelated_attempt() {
+        let conn = store();
+        let p = provider();
+        const P: &str = "acme.github";
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        assert!(claim_auto(&conn, "p", P, "a").unwrap());
+        set_auto_skips(
+            &conn,
+            "p",
+            P,
+            &[("b".into(), "reached the cap".into())],
+            true,
+        )
+        .unwrap();
+
+        publish(&conn, "p", &[renamed("b", &["a"])]);
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'a'"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'b'"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_skips WHERE item_id = 'b'"
+            ),
+            1
+        );
+        assert!(auto_candidates(&conn, "p", &p, "assigned")
+            .unwrap()
+            .iter()
+            .all(|item| item.id != "b"));
+    }
+
+    #[test]
     fn disabled_source_renames_still_move_state() {
         let conn = store();
         let p = provider();
@@ -999,6 +1027,41 @@ mod tests {
             assert_eq!(item_of("sA"), "b");
             assert_eq!(item_of("sB"), "a");
         }
+    }
+
+    #[test]
+    fn fresh_attempt_on_a_reused_id_stays_on_that_id() {
+        let conn = store();
+        const P: &str = "acme.github";
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        assert!(claim_auto(&conn, "p", P, "b").unwrap());
+
+        publish(&conn, "p", &[renamed("a", &["b"]), renamed("b", &["a"])]);
+        assert!(claim_auto(&conn, "p", P, "b").unwrap());
+        fail_auto(&conn, "p", P, "b", "boom").unwrap();
+        assert_eq!(
+            scalar::<Option<String>>(
+                &conn,
+                "SELECT failure FROM suggestion_auto_started WHERE item_id = 'b'"
+            )
+            .as_deref(),
+            Some("boom")
+        );
+        assert_eq!(
+            scalar::<Option<String>>(
+                &conn,
+                "SELECT failure FROM suggestion_auto_started WHERE item_id = 'a'"
+            ),
+            None
+        );
+        release_auto(&conn, "p", P, "b").unwrap();
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'a'"
+            ),
+            1
+        );
     }
 
     #[test]

@@ -204,21 +204,23 @@ pub(crate) fn record_rename(
     Ok(())
 }
 
-/// The ID that holds `item_id`'s state now, when a publication renamed it.
-/// `None` when `item_id` still holds state or the ledger has no path.
+/// The ID that holds `item_id`'s auto-start attempt now, when a publication
+/// renamed it. `None` when `item_id` still holds its own attempt or the ledger
+/// has no path.
 pub(crate) fn renamed_item_id(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     item_id: &str,
 ) -> rusqlite::Result<Option<String>> {
-    if item_has_state(conn, profile, provider_id, item_id)? {
+    const ATTEMPTS: &str = "suggestion_auto_started";
+    if table_has_state(conn, ATTEMPTS, profile, provider_id, item_id)? {
         return Ok(None);
     }
     let mut current = item_id.to_string();
     let mut seen = HashSet::from([item_id.to_string()]);
     loop {
-        if current != item_id && item_has_state(conn, profile, provider_id, &current)? {
+        if current != item_id && table_has_state(conn, ATTEMPTS, profile, provider_id, &current)? {
             break;
         }
         let next: Option<String> = conn
