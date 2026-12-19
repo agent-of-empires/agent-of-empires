@@ -7,6 +7,7 @@ import { useIdleDecayWindowMs } from "../lib/idleDecay";
 import type { RightPanelView } from "../lib/rightPanelView";
 import type { SessionResponse, Workspace } from "../lib/types";
 import { PaletteTriggerPill } from "./PaletteTriggerPill";
+import { ErrorCount } from "./ErrorBar";
 import { OPEN_HEADER_MENU_EVENT, OverflowMenu, type OverflowItem } from "./OverflowMenu";
 import { PluginHeaderStartSegments } from "./plugin/PluginSlots";
 import { SandboxPullChip } from "./SandboxPullChip";
@@ -395,6 +396,7 @@ export function TopBar({
           </>
         )}
 
+        <ErrorCount />
         <OverflowMenu
           items={menuItems}
           appMenu

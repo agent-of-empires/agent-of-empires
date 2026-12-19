@@ -113,7 +113,7 @@ export function SuggestionsSetupSheet({ sources, onClose, onFinished, onOpenMark
     <div
       ref={dialog}
       tabIndex={-1}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-surface-950/80 p-4 outline-none"
+      className="page-dim fixed inset-0 z-50 flex items-center justify-center bg-surface-950/80 p-4 outline-none"
       role="dialog"
       aria-modal="true"
       aria-label={title}

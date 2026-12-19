@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { SettingsSearch } from "./SettingsSearch";
+import { ErrorCount } from "../ErrorBar";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import type { SettingsSearchHit } from "./settingsSearchIndex";
 import type { SidebarItem } from "./settingsSidebar";
@@ -99,6 +100,9 @@ export function SettingsHeader({
         {onBackToList ? sectionLabel : "Settings"}
       </h1>
       <SaveState saving={saving} saveError={saveError} />
+      <div className="ml-auto empty:hidden">
+        <ErrorCount />
+      </div>
       {/* The list's search takes its own row under the title; a section page drops it. */}
       <div className={`basis-full ${onBackToList ? "hidden" : ""}`}>
         <SettingsSearch schema={schema} sidebar={sidebar} loading={schemaLoading} onJump={onSearchJump} />

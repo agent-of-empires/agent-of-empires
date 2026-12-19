@@ -210,7 +210,7 @@ test.describe("Sidebar Switch view (#2252)", () => {
 
     await openSwitchMenu(page, "Cannot enable");
     await page.locator("[data-testid='switch-view-confirm']").click();
-    await expect(page.getByText("Failed to switch to structured view")).toBeVisible();
+    await expect(page.getByTestId("error-line")).toContainText("Failed to switch to structured view");
     await expect(page.locator("[data-testid='switch-view-dialog']")).toBeHidden();
 
     await rows(page).filter({ hasText: "Cannot enable" }).first().click({ button: "right" });
