@@ -177,6 +177,18 @@ pub(super) async fn resolve_cli_creation(
 }
 
 /// The configured default tool name; a blank one is unset.
+/// The agent a configured default names exactly, by name or alias. Substring
+/// matching is for commands: a default of "retired-agent" must not launch Cursor.
+fn configured_tool(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name == crate::acp::quickstart::BUNDLED_AGENT {
+        return Some(name.to_owned());
+    }
+    crate::agents::canonical_agent_name(name)
+        .and_then(crate::agents::get_agent)
+        .map(|agent| agent.name.to_owned())
+}
+
 fn configured_default(config: &crate::session::Config) -> Option<&str> {
     config
         .session
@@ -244,7 +256,7 @@ pub(crate) fn resolve_offer_tool(
             {
                 name.to_owned()
             } else {
-                normalize_tool(name)
+                configured_tool(name)
                     .or_else(|| plugin_tool(name).ok())
                     .unwrap_or_else(|| name.to_owned())
             }
@@ -252,7 +264,7 @@ pub(crate) fn resolve_offer_tool(
     });
     let mut resolved = crate::agents::resolve_default_tool(configured, available.available_list())?;
     if !config.session.custom_agents.contains_key(&resolved) {
-        if let Some(name) = normalize_tool(&resolved) {
+        if let Some(name) = configured_tool(&resolved) {
             resolved = name;
         }
     }
@@ -536,7 +548,7 @@ fn resolve_host_creation(
                     {
                         return Ok(name.to_owned());
                     }
-                    match normalize_tool(name) {
+                    match configured_tool(name) {
                         Some(tool) => Ok(tool),
                         None => plugin_tool(name).map_err(|held| match held {
                             Some(held) => anyhow::Error::msg(held),
@@ -548,7 +560,7 @@ fn resolve_host_creation(
         };
         body.tool = crate::agents::resolve_default_tool(configured, available.available_list())?;
         if !config.session.custom_agents.contains_key(&body.tool) {
-            if let Some(name) = normalize_tool(&body.tool) {
+            if let Some(name) = configured_tool(&body.tool) {
                 body.tool = name;
             }
         }
@@ -880,6 +892,25 @@ provider_versions = ["^18"]
             refused.contains("Supported built-in and configured custom agents:"),
             "{refused}"
         );
+    }
+
+    /// A configured default names an agent exactly; one that only contains an
+    /// agent's name or alias is kept as typed.
+    #[test]
+    #[serial_test::serial]
+    fn a_configured_default_matches_agent_names_exactly() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        for (default, tool) in [
+            ("retired-agent", "retired-agent"),
+            ("lenovo-claude", "lenovo-claude"),
+            ("Claude", "claude"),
+        ] {
+            let mut config = crate::session::Config::default();
+            config.session.default_tool = Some(default.into());
+            let resolved = resolve_offer_tool("", None, &config).unwrap();
+            assert_eq!(resolved, tool, "{default}");
+        }
     }
 
     /// Sets the sandbox default and registers `repo` with a project setting.
