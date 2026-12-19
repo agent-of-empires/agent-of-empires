@@ -151,7 +151,7 @@ aoe acp doctor --fix --all-adapters            # install every bundled adapter
 
 `--fix` installs a pinned adapter under `$AOE_DATA_DIR/acp-worker/adapter-versions/<adapter>/<version>/`, the same install a Session start runs, without sudo or a global npm install.
 
-It exits 1 if Node is missing, 2 if some agents are unreachable, else 0. Pass `--json` for machine-readable output; it uses the same exit codes. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
+It exits 0 when Node and at least one agent are usable, 1 when neither is, and 2 for anything in between, including an outdated or unavailable agent. Pass `--json` for machine-readable output; it uses the same exit codes. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
 
 ## Choosing the view per session
 
