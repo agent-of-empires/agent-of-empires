@@ -9473,6 +9473,38 @@ async fn create_names_the_remote_hold_on_a_dev_plugin_agent() {
             "{tool}: {body}"
         );
     }
+    crate::session::config::update_config(|config| {
+        config.session.default_tool = Some("zzgrok-cli".into());
+    })
+    .unwrap();
+    // (tool, cli, code): a remote client shows only a public code's message.
+    for (tool, cli, code) in [
+        ("zzgrok-cli", serde_json::json!({}), "agent_unavailable"),
+        (
+            "",
+            serde_json::json!({ "command": "zzgrok-cli" }),
+            "agent_unavailable",
+        ),
+        ("", serde_json::json!({}), "default_agent_unresolved"),
+    ] {
+        let (status, body) = post_create(
+            &state,
+            serde_json::json!({
+                "title": "held", "path": "", "tool": tool, "scratch": true,
+                "view": "terminal", "profile": "test", "cli": cli,
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], code, "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("comes from dev plugin"), "{body}");
+        assert_eq!(
+            message.contains("pass -t <tool>"),
+            code == "default_agent_unresolved",
+            "{body}"
+        );
+    }
     assert!(state.instances.read().await.is_empty());
 }
 

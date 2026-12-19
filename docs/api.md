@@ -907,6 +907,8 @@ custom commands allow built-in or plugin fallback. Plugin `--tool` selections
 reject command overrides, matching configured custom-agent selections.
 A configured default that names no agent this Daemon can launch is refused
 with `400 default_agent_unresolved`; its message names the setting and the fix.
+A `--tool` or `--cmd` naming an agent whose dev plugin `--remote` holds is
+refused with `400 agent_unavailable` and that cause.
 A terminal creation with `cli` runs creation hooks and finishes **Stopped**, without
 launching the agent. Launch is a separate epoch-checked request. The CLI client
 allows up to 30 minutes for creation and launch, including host hooks. Requests without

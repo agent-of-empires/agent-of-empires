@@ -106,7 +106,8 @@ pub enum ApiErrorCode {
     HostOnlyAgentWorkerStopped,
     ModelPinned,
     UnknownAgent,
-    /// A featured plugin that provides the requested agent is not installed.
+    /// The requested agent cannot run: its featured plugin is not installed, or
+    /// `aoe serve --remote` holds its dev plugin.
     AgentUnavailable,
     /// The configured default agent names no agent the Daemon can launch.
     DefaultAgentUnresolved,

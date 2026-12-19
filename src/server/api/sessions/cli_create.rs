@@ -17,7 +17,7 @@ pub(crate) fn resolve_cli_session<'a>(
     Ok(*crate::cli::resolve_session(selector, &rows)?)
 }
 
-/// A tool only a featured plugin that is not installed provides, refused as HTTP create does.
+/// A tool this Daemon cannot run: its featured plugin is missing, or `--remote` holds its dev plugin.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct AgentUnavailable(String);
@@ -468,12 +468,13 @@ fn resolve_host_creation(
         super::create::missing_plugin_message(&plugin_registry, name)
             .map(|message| anyhow::Error::new(AgentUnavailable(message)))
     };
+    let default_fix = format!("\n{default_source} names it: change it, or pass -t <tool>.");
     // `from_default` names the configured default the name came from, and the fix.
     let unresolved_tool = |name: &str, from_default: bool| {
         let fix = if from_default {
-            format!("\n{default_source} names it: change it, or pass -t <tool>.")
+            default_fix.as_str()
         } else {
-            String::new()
+            ""
         };
         let message = if config.session.custom_agents.contains_key(name) {
             format!("custom agent '{name}' has an empty command{fix}")
@@ -524,7 +525,7 @@ fn resolve_host_creation(
         body.tool = match normalize_tool(command) {
             Some(tool) => tool,
             None => plugin_tool(command).map_err(|held| match held {
-                Some(held) => anyhow::Error::msg(held),
+                Some(held) => anyhow::Error::new(AgentUnavailable(held)),
                 None => missing_plugin(command.split_whitespace().next().unwrap_or(command))
                     .unwrap_or_else(|| {
                         anyhow::Error::msg(unknown_tool(&format!(
@@ -568,7 +569,7 @@ fn resolve_host_creation(
         } else {
             body.tool = match plugin_tool(name) {
                 Ok(tool) => tool,
-                Err(Some(held)) => bail!(held),
+                Err(Some(held)) => return Err(anyhow::Error::new(AgentUnavailable(held))),
                 Err(None) => return Err(unresolved_tool(name, false)),
             };
         }
@@ -590,7 +591,9 @@ fn resolve_host_creation(
                     match configured_tool(name) {
                         Some(tool) => Ok(tool),
                         None => plugin_name(name).map_err(|held| match held {
-                            Some(held) => anyhow::Error::msg(held),
+                            Some(held) => anyhow::Error::new(DefaultAgentUnresolved(format!(
+                                "{held}{default_fix}"
+                            ))),
                             None => unresolved_tool(name, true),
                         }),
                     }
