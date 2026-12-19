@@ -16,11 +16,20 @@ import {
   type McpToggleList,
   type McpToggleRow,
 } from "../lib/api";
-import { BACKDROP, BUTTON_GHOST, BUTTON_PRIMARY, BUTTON_SECONDARY, CARD, DIALOG } from "../lib/surfaces";
+import {
+  BACKDROP,
+  BUTTON_GHOST,
+  BUTTON_PRIMARY,
+  BUTTON_SECONDARY,
+  CARD,
+  DIALOG,
+  SECTION_DESCRIPTION,
+} from "../lib/surfaces";
 import { ProvenanceBadge } from "./ProvenanceBadge";
 import { BUTTON_DANGER_GHOST_SM, BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM, ROWS } from "../lib/surfaces";
-import { Notice, PanelMessage, SectionHeading } from "./panelParts";
+import { Notice, PanelMessage } from "./panelParts";
 import { McpServerForm } from "./McpServerForm";
+import { SettingsGroup } from "./settings/SettingsGroup";
 import { McpToggleChoices, McpToggleNotices, McpToggleState, McpUnlistedToggles } from "./McpToggles";
 import { McpLoginState } from "./McpLogin";
 import { useMcpToggles } from "../hooks/useMcpToggles";
@@ -359,7 +368,6 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     return (
       <div className="space-y-6">
         <div>
-          <SectionHeading title="MCP Servers" />
           <PanelMessage tone={error ? "error" : "dim"} className="px-1">
             {error ? "Could not load MCP servers" : "Loading..."}
           </PanelMessage>
@@ -395,15 +403,11 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   return (
     <div data-testid="mcp-panel" className="space-y-6">
       <div>
-        <SectionHeading
-          title="MCP Servers"
-          description={
-            <>
-              Effective set forwarded to <span className="font-mono">{agent}</span>, with provenance. Values are
-              redacted; only env and header names are shown.
-            </>
-          }
-        />
+        {/* No heading: the page title already names it. */}
+        <p className={`${SECTION_DESCRIPTION} mb-2.5`}>
+          Effective set forwarded to <span className="font-mono">{agent}</span>, with provenance. Values are redacted;
+          only env and header names are shown.
+        </p>
 
         {[notice, toggles.notice].map(
           (message, i) =>
@@ -517,12 +521,11 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
       />
 
       {data.keptOnRemoval.length > 0 && (
-        <div data-testid="mcp-kept">
-          <SectionHeading
-            as="h4"
-            title="Kept after removal from the native config"
-            description="These are no longer in the native config and are not forwarded. Keep promotes them to the global mcp.json; drop discards them."
-          />
+        <SettingsGroup
+          title="Kept after removal from the native config"
+          description="These are no longer in the native config and are not forwarded. Keep promotes them to the global mcp.json; drop discards them."
+          testId="mcp-kept"
+        >
           <div className={`${CARD} ${ROWS}`}>
             {data.keptOnRemoval.map((s) => (
               <div key={s.name} className="flex items-center justify-between gap-3 py-3">
@@ -555,7 +558,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
               </div>
             ))}
           </div>
-        </div>
+        </SettingsGroup>
       )}
 
       {form && (

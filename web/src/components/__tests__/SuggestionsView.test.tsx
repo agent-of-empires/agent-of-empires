@@ -531,11 +531,13 @@ describe("SuggestionsView", () => {
     });
   });
 
-  it("renders one compact row: title, short reference, reason once, with no preview, source name or link", async () => {
+  it("renders one compact row: title, short reference linked to the record, reason once, with no preview or source name", async () => {
     await open(snapshot());
     const row = (await screen.findByText("Fix lifecycle")).closest("li") as HTMLElement;
     expect(row.textContent).not.toContain("UNTRUSTED BODY");
-    expect(row.querySelector("a")).toBeNull();
+    const links = row.querySelectorAll("a");
+    expect(links).toHaveLength(1);
+    expect(links[0]!.getAttribute("href")).toBe("https://example.test/issues/1");
     expect(row.querySelector("p:nth-of-type(1)")?.textContent).toBe("Fix lifecycle");
     const meta = row.querySelector("p:nth-of-type(2)") as HTMLElement;
     expect(meta.textContent).toBe("example/1 · Assigned to you");
@@ -623,6 +625,14 @@ describe("SuggestionsView", () => {
       expect(screen.queryByRole("menuitem", { name: /Open in/ })).toBeNull();
       expect(document.querySelector('a[href^="javascript"]')).toBeNull();
     });
+  });
+
+  it("links the inline source reference to the item's associated record", async () => {
+    await open(snapshot());
+    const link = await screen.findByTestId("suggestion-inline-source-link");
+    expect(link.getAttribute("href")).toBe("https://example.test/issues/1");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("title")).toBe("Open in GitHub");
   });
 
   it("a stale item shows a notice and reloads instead of opening the wizard", async () => {

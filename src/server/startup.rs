@@ -2225,6 +2225,12 @@ mod tests {
 
         sync_passphrase_file(&path, Some("hunter2")).await;
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hunter2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         sync_passphrase_file(&path, None).await;
         assert!(!path.exists());

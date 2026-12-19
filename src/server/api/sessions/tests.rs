@@ -1,5 +1,7 @@
 use super::*;
 
+mod mcp_trust_tests;
+
 async fn assert_response_status(
     response: axum::response::Response,
     expected: StatusCode,
@@ -624,6 +626,71 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
 
 #[tokio::test]
 #[serial_test::serial]
+async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
+    use axum::body::to_bytes;
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    crate::session::config::update_config(|config| {
+        config.tools.insert(
+            "proof".into(),
+            crate::session::config::ToolSessionConfig {
+                command: "exec cat".into(),
+                ..Default::default()
+            },
+        );
+    })?;
+    let mut row = Instance::new("aux prepared pane", "/tmp");
+    row.source_profile = "default".into();
+    let id = row.id.clone();
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    for tool in [false, true] {
+        let response = if tool {
+            ensure_tool(
+                State(state.clone()),
+                Path(id.clone()),
+                Ok(Json(crate::daemon::EnsureToolBody {
+                    tool_name: "proof".into(),
+                    size: None,
+                    adoption: None,
+                })),
+            )
+            .await
+            .into_response()
+        } else {
+            ensure_terminal(
+                State(state.clone()),
+                Path(id.clone()),
+                axum::extract::Query(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
+                Ok(None),
+            )
+            .await
+            .into_response()
+        };
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 16_384).await?;
+        assert!(status.is_success(), "{tool}: {status} {body:?}");
+        let prepared: crate::daemon::TerminalTarget = serde_json::from_slice(&body)?;
+        let _owned = crate::tmux::test_helpers::TmuxTestSession::from_name(&prepared.tmux_session);
+        let receipt = prepared
+            .input_pane
+            .expect("auxiliary Ensure must return its proof");
+        let session = crate::tmux::Session::from_name(&prepared.tmux_session);
+        assert_eq!(
+            session.observe_input_pane(&receipt.identity.pane_id)?,
+            receipt
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn tool_ensure_refuses_restricted_or_degraded_runtime() {
     let _home = crate::session::test_support::isolate_app_dir();
     for (read_only, cityhall, degraded, status, code) in [
@@ -846,7 +913,9 @@ async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::R
         })?;
         *state.canonical_metadata.write().await =
             crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-        let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0).await?;
+        let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0)
+            .await?
+            .name;
         let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
         assert!(crate::tmux::session_exists(pane.name()));
         let tmux = which::which("tmux")?;
@@ -938,7 +1007,9 @@ async fn startup_reconcile_keeps_worktree_after_failed_trash_teardown() -> anyho
     })?;
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0).await?;
+    let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0)
+        .await?
+        .name;
     let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
     // Keep the pane's process alive so it counts as a live pane.
     assert!(crate::tmux::tmux_command()
@@ -1081,7 +1152,9 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
         *state.canonical_metadata.write().await =
             crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
         let pane = if crate::tmux::is_tmux_available() {
-            let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0).await?;
+            let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0)
+                .await?
+                .name;
             Some(crate::tmux::test_helpers::TmuxTestSession::from_name(name))
         } else {
             None
@@ -1348,9 +1421,15 @@ async fn lifecycle_requests_reject_a_peer_reservation_without_acknowledging_it(
         *state.canonical_metadata.write().await =
             crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
         let response = match action {
-            "start" => start_session(State(state.clone()), Path(id.clone()), Ok(None))
-                .await
-                .into_response(),
+            "start" => start_session(
+                State(state.clone()),
+                Path(id.clone()),
+                HeaderMap::new(),
+                None,
+                Ok(None),
+            )
+            .await
+            .into_response(),
             "stop" => stop_session(
                 State(state.clone()),
                 Path(id.clone()),
@@ -1876,6 +1955,439 @@ async fn terminal_stop_fences_the_target_and_keeps_the_existing_noop() -> anyhow
     Ok(())
 }
 
+async fn terminal_start_fixture(
+    row: Instance,
+) -> anyhow::Result<(std::sync::Arc<crate::server::state::AppState>, Storage)> {
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let state = crate::server::test_support::build_test_app_state_with_policy(
+        vec![row.clone()],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    let storage = Storage::new(&row.source_profile, state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    Ok((state, storage))
+}
+
+async fn start_response_json(response: axum::response::Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn guarded_start_only_shares_launch_failure_details_with_the_local_owner(
+) -> anyhow::Result<()> {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    let missing = home.path().join("private-missing-workdir");
+    let mut row = Instance::new("known start failure", missing.to_str().unwrap());
+    row.source_profile = "receipt".into();
+    row.command = "sleep 60".into();
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let (state, storage) = terminal_start_fixture(row).await?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        crate::daemon::RUNTIME_EPOCH_HEADER,
+        state
+            .runtime
+            .snapshot(&state)
+            .await?
+            .value
+            .cursor
+            .epoch
+            .parse()?,
+    );
+    use crate::server::principal::Principal;
+    for (principal, local) in [
+        (Principal::LocalPeer { uid: 1000 }, true),
+        (Principal::TokenHolder, false),
+    ] {
+        let response = assert_response_status(
+            start_session(
+                State(state.clone()),
+                Path(id.clone()),
+                headers.clone(),
+                Some(axum::Extension(principal)),
+                Ok(Some(Json(crate::daemon::StartSessionRequest {
+                    expected_terminal_profile: Some("receipt".into()),
+                    ..Default::default()
+                }))),
+            )
+            .await
+            .into_response(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "launch without its working directory",
+        )
+        .await;
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "start_failed"
+        );
+        assert_eq!(
+            response.headers()[crate::daemon::RUNTIME_EPOCH_HEADER],
+            headers[crate::daemon::RUNTIME_EPOCH_HEADER],
+        );
+        assert!(response
+            .headers()
+            .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+        let body = start_response_json(response).await;
+        let message = body["message"].as_str().unwrap();
+        assert_eq!(
+            message.contains("private-missing-workdir"),
+            local,
+            "{message}"
+        );
+        assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
+        assert!(storage.load()?[0].lifecycle_reservation.is_none());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn guarded_start_refuses_another_profile_view_or_epoch_without_effect() -> anyhow::Result<()>
+{
+    use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
+    use tower::ServiceExt;
+
+    let home = crate::session::test_support::isolate_app_dir();
+    for (view, expected, request_epoch, code) in [
+        (
+            crate::session::View::Terminal,
+            "previous-profile",
+            Some("current"),
+            "stale_target",
+        ),
+        (
+            crate::session::View::Structured,
+            "receipt",
+            Some("current"),
+            "stale_target",
+        ),
+        (
+            crate::session::View::Terminal,
+            "receipt",
+            Some("old-epoch"),
+            "runtime_epoch_mismatch",
+        ),
+        (
+            crate::session::View::Terminal,
+            "receipt",
+            None,
+            "runtime_epoch_mismatch",
+        ),
+    ] {
+        let mut row = Instance::new("selected before change", home.path().to_str().unwrap());
+        row.source_profile = "receipt".into();
+        row.status = Status::Stopped;
+        row.view = view;
+        let id = row.id.clone();
+        let (state, storage) = terminal_start_fixture(row).await?;
+        let epoch = state
+            .runtime
+            .publish(&state)
+            .await?
+            .value
+            .cursor
+            .epoch
+            .clone();
+        let app = crate::server::test_support::build_router_for_test(state);
+        let before = std::fs::read(storage.sessions_path())?;
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{id}/start"))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .extension(axum::extract::ConnectInfo(
+                crate::server::peer::ConnectionPeer::UnixOwner {
+                    uid: nix::unistd::geteuid().as_raw(),
+                },
+            ));
+        if let Some(value) = request_epoch {
+            request = request.header(
+                RUNTIME_EPOCH_HEADER,
+                if value == "current" { &epoch } else { value },
+            );
+        }
+        let response = app
+            .oneshot(request.body(axum::body::Body::from(
+                serde_json::json!({"expected_terminal_profile": expected}).to_string(),
+            ))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[ERROR_CODE_HEADER], code);
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_start_repairs_stale_running_status_and_reuses_the_pane() -> anyhow::Result<()> {
+    use crate::tmux::test_helpers::{pane_field, settle_server, TmuxTestSession};
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("repair stale start", home.path().to_str().unwrap());
+    row.source_profile = "receipt".into();
+    row.command = "sleep 60".into();
+    row.status = Status::Running;
+    let id = row.id.clone();
+    let generation = row.lifecycle_generation;
+    let name = crate::tmux::Session::generate_name(&id, &row.title);
+    let pane = TmuxTestSession::from_name(name);
+    let (state, storage) = terminal_start_fixture(row).await?;
+    settle_server();
+    assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        crate::daemon::RUNTIME_EPOCH_HEADER,
+        state
+            .runtime
+            .snapshot(&state)
+            .await?
+            .value
+            .cursor
+            .epoch
+            .parse()?,
+    );
+    let response = assert_response_status(
+        start_session(
+            State(state.clone()),
+            Path(id.clone()),
+            headers,
+            None,
+            Ok(Some(Json(crate::daemon::StartSessionRequest {
+                expected_terminal_profile: Some("receipt".into()),
+                ..Default::default()
+            }))),
+        )
+        .await
+        .into_response(),
+        StatusCode::OK,
+        "start with a stale Running row",
+    )
+    .await;
+    assert_eq!(
+        start_response_json(response).await["outcome"]["status"],
+        "started"
+    );
+    assert_eq!(
+        crate::tmux::unique_agent_session_name(&id)?.as_deref(),
+        Some(pane.name()),
+        "start must create a physical pane"
+    );
+    let identity = pane_field(pane.name(), "#{pane_id}:#{pane_pid}");
+    let started = storage.load()?.remove(0);
+    assert_eq!(started.lifecycle_generation, generation + 1);
+    assert!(started.lifecycle_reservation.is_none());
+
+    let no_write = storage.fail_writes_for_test();
+    assert_response_status(
+        start_session(State(state), Path(id), HeaderMap::new(), None, Ok(None))
+            .await
+            .into_response(),
+        StatusCode::OK,
+        "ready start must not write the store",
+    )
+    .await;
+    drop(no_write);
+    assert_eq!(pane_field(pane.name(), "#{pane_id}:#{pane_pid}"), identity);
+    assert_eq!(storage.load()?[0].lifecycle_generation, generation + 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_start_refuses_an_unproven_agent_pane_without_effect() -> anyhow::Result<()> {
+    use crate::tmux::test_helpers::{
+        only_pane_id, pane_field, settle_server, wait_for_pane_command, wait_for_pane_shell,
+        TmuxTestSession,
+    };
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("start leftover shell", home.path().to_str().unwrap());
+    row.source_profile = "receipt".into();
+    row.tool = "claude".into();
+    row.command = "claude".into();
+    row.status = Status::Running;
+    let id = row.id.clone();
+    let generation = row.lifecycle_generation;
+    let name = crate::tmux::Session::generate_name(&id, &row.title);
+    let pane = TmuxTestSession::from_name(name);
+    settle_server();
+    let mut args = [
+        "new-session",
+        "-d",
+        "-s",
+        pane.name(),
+        "sh",
+        "-c",
+        "exec sh",
+    ]
+    .map(String::from)
+    .to_vec();
+    crate::tmux::utils::append_pane_base_index_args(&mut args, pane.name());
+    assert!(crate::tmux::tmux_command().args(args).status()?.success());
+    let pane_id = only_pane_id(pane.name());
+    wait_for_pane_shell(&pane_id);
+    let identity = pane_field(pane.name(), "#{pane_id}:#{pane_pid}");
+    let (state, storage) = terminal_start_fixture(row).await?;
+
+    let no_write = storage.fail_writes_for_test();
+    let response = assert_response_status(
+        start_session(
+            State(state.clone()),
+            Path(id.clone()),
+            HeaderMap::new(),
+            None,
+            Ok(None),
+        )
+        .await
+        .into_response(),
+        StatusCode::CONFLICT,
+        "start with a live shell but no ready agent",
+    )
+    .await;
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "launch_indeterminate"
+    );
+    assert_eq!(pane_field(pane.name(), "#{pane_id}:#{pane_pid}"), identity);
+
+    assert!(crate::tmux::tmux_command()
+        .args([
+            "set-window-option",
+            "-t",
+            &pane_id,
+            "pane-base-index",
+            "1",
+            ";",
+            "respawn-pane",
+            "-k",
+            "-t",
+            &pane_id,
+            "sleep",
+            "60",
+        ])
+        .status()?
+        .success());
+    wait_for_pane_command(&pane_id, "sleep");
+    assert_eq!(pane_field(&pane_id, "#{pane_index}"), "1");
+    let identity = pane_field(&pane_id, "#{pane_id}:#{pane_pid}");
+    let response = assert_response_status(
+        start_session(State(state), Path(id), HeaderMap::new(), None, Ok(None))
+            .await
+            .into_response(),
+        StatusCode::CONFLICT,
+        "start with a live process outside the designated agent pane",
+    )
+    .await;
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "launch_indeterminate"
+    );
+    assert_eq!(pane_field(&pane_id, "#{pane_id}:#{pane_pid}"), identity);
+    drop(no_write);
+    let saved = storage.load()?.remove(0);
+    assert_eq!(saved.lifecycle_generation, generation);
+    assert!(saved.lifecycle_reservation.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_start_shares_the_launch_reservation_with_start_and_restart() -> anyhow::Result<()>
+{
+    use crate::tmux::test_helpers::{pane_field, settle_server, TmuxTestSession};
+    use lifecycle::launch_hook_gate::{arm, Stage};
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    for (first_restart, second_restart) in [(false, false), (false, true), (true, false)] {
+        let mut row = Instance::new("concurrent terminal start", home.path().to_str().unwrap());
+        row.source_profile = format!("receipt-{first_restart}-{second_restart}");
+        row.command = "sleep 60".into();
+        row.status = Status::Running;
+        if !first_restart && second_restart {
+            row.lifecycle_generation = 1;
+            row.unproven_native_birth_generation = Some(1);
+        }
+        let id = row.id.clone();
+        let generation = row.lifecycle_generation;
+        let name = crate::tmux::Session::generate_name(&id, &row.title);
+        let pane = TmuxTestSession::from_name(name);
+        let (state, storage) = terminal_start_fixture(row).await?;
+        settle_server();
+        let call = |restart: bool| {
+            let state = state.clone();
+            let id = id.clone();
+            async move {
+                if restart {
+                    restart_session(State(state), Path(id), Ok(None)).await
+                } else {
+                    start_session(State(state), Path(id), HeaderMap::new(), None, Ok(None))
+                        .await
+                        .into_response()
+                }
+            }
+        };
+        let (entered, release) = arm(&id, Stage::BeforeHooks);
+        let (first, competitor) = tokio::join!(Box::pin(call(first_restart)), async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered).await??;
+            let reserved = storage.load()?.remove(0);
+            assert!(reserved.lifecycle_reservation_is_owned(
+                crate::session::LifecycleOperation::Launch,
+                generation + 1
+            ));
+            assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                Box::pin(call(second_restart)),
+            )
+            .await?;
+            assert_eq!(storage.load()?[0].lifecycle_generation, generation + 1);
+            assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
+            release.send(()).expect("first launch is held at its hook");
+            anyhow::Ok(response)
+        });
+        assert_response_status(first, StatusCode::OK, "reservation owner starts").await;
+        assert_response_status(competitor?, StatusCode::CONFLICT, "competing launch").await;
+        assert!(!pane_field(pane.name(), "#{pane_pid}").is_empty());
+        let saved = storage.load()?.remove(0);
+        assert_eq!(saved.lifecycle_generation, generation + 1);
+        assert!(saved.lifecycle_reservation.is_none());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Result<()> {
@@ -1914,10 +2426,17 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
 
-    let started = start_session(State(state.clone()), Path(id.clone()), Ok(None))
-        .await
-        .into_response();
+    let started = start_session(
+        State(state.clone()),
+        Path(id.clone()),
+        HeaderMap::new(),
+        None,
+        Ok(None),
+    )
+    .await
+    .into_response();
     assert_eq!(started.status(), StatusCode::OK);
+    assert!(start_response_json(started).await.get("outcome").is_none());
     assert_eq!(pane_field(&name, "#{pane_pid}"), original_pid);
     assert_eq!(
         storage
@@ -1960,7 +2479,31 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
     assert!(!respawned_pid.is_empty());
     let snapshot = state.runtime.snapshot(&state).await?;
     assert_eq!(snapshot.value.cursor.revision, revision);
-    let published = snapshot
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        crate::daemon::RUNTIME_EPOCH_HEADER,
+        snapshot.value.cursor.epoch.parse()?,
+    );
+    let guarded = start_session(
+        State(state.clone()),
+        Path(id.clone()),
+        headers,
+        None,
+        Ok(Some(Json(crate::daemon::StartSessionRequest {
+            expected_terminal_profile: Some("receipt".into()),
+            ..Default::default()
+        }))),
+    )
+    .await
+    .into_response();
+    assert_eq!(guarded.status(), StatusCode::OK);
+    assert_eq!(
+        start_response_json(guarded).await["outcome"]["status"],
+        "already_ready"
+    );
+    assert_eq!(pane_field(&name, "#{pane_pid}"), respawned_pid);
+    let published = state.runtime.snapshot(&state).await?;
+    let published = published
         .value
         .contents
         .sessions
@@ -1998,9 +2541,15 @@ async fn archived_session_cannot_be_started_or_ensured() -> anyhow::Result<()> {
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
 
-    let start = start_session(State(state.clone()), Path(id.clone()), Ok(None))
-        .await
-        .into_response();
+    let start = start_session(
+        State(state.clone()),
+        Path(id.clone()),
+        HeaderMap::new(),
+        None,
+        Ok(None),
+    )
+    .await
+    .into_response();
     let ensure = ensure_session(State(state.clone()), Path(id.clone()), Ok(None))
         .await
         .into_response();
@@ -2049,9 +2598,15 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
             .await
             .into_response()
         } else {
-            start_session(State(state.clone()), Path(id.clone()), Ok(None))
-                .await
-                .into_response()
+            start_session(
+                State(state.clone()),
+                Path(id.clone()),
+                HeaderMap::new(),
+                None,
+                Ok(None),
+            )
+            .await
+            .into_response()
         };
         assert_eq!(response.status(), StatusCode::OK);
         let receipt = response
@@ -3880,6 +4435,42 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
     );
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn list_sessions_is_incomplete_while_a_stored_row_cannot_be_read() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let state = crate::server::test_support::build_test_app_state(vec![]);
+    let storage = Storage::new("main", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(Instance::new("readable", "/tmp/readable"));
+        Ok(())
+    })?;
+    let readable = std::fs::read(storage.sessions_path())?;
+    let mut damaged: Vec<serde_json::Value> = serde_json::from_slice(&readable)?;
+    damaged.push(serde_json::json!({"id": 5}));
+
+    for (stored, incomplete) in [(serde_json::to_vec(&damaged)?, true), (readable, false)] {
+        std::fs::write(storage.sessions_path(), stored)?;
+        let (loaded, metadata) = crate::server::reload::load_profiles_for_reload(&state.file_watch);
+        crate::server::reload::reload_state_instances_from_disk(
+            &state,
+            loaded,
+            vec![],
+            crate::server::state::StatusSource::DiskOnly,
+            0,
+            metadata,
+            Default::default(),
+        )
+        .await;
+        state.runtime.publish(&state).await?;
+        let view = list_sessions_envelope(&state, SessionFilter::default()).await?;
+        let envelope = serde_json::to_value(view)?;
+        assert_eq!(envelope["sessions"].as_array().map(Vec::len), Some(1));
+        assert_eq!(envelope["incomplete"], incomplete);
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn wait_until_left_starting_resolves_on_broadcast() {
     let mut inst = Instance::new("starting", "/tmp/wait-b");
@@ -5686,7 +6277,14 @@ async fn start_session_notifies_plugins() {
     let state = crate::server::test_support::build_test_app_state(vec![inst]);
     let mut feed = PluginStatusFeed::attach(&state, "default").await;
 
-    start_session(State(std::sync::Arc::clone(&state)), Path(id), Ok(None)).await;
+    start_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id),
+        HeaderMap::new(),
+        None,
+        Ok(None),
+    )
+    .await;
 
     assert_eq!(feed.next().await, ("Stopped".into(), "Idle".into()));
 }
@@ -6002,6 +6600,58 @@ mod open_file {
 }
 
 #[tokio::test]
+#[serial_test::serial]
+async fn queued_send_refuses_a_durable_command_edit_before_ensure() -> anyhow::Result<()> {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("queued send", "/tmp");
+    row.source_profile = "default".into();
+    row.command = "old-command".into();
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let (entered, release) =
+        lifecycle::launch_hook_gate::arm(&row.id, lifecycle::launch_hook_gate::Stage::BeforeLocks);
+    let id = row.id.clone();
+    let pending = tokio::spawn(async move {
+        Box::pin(send_message(
+            State(state),
+            Path(id),
+            Ok(Json(SendMessageRequest {
+                message: "do not deliver".into(),
+                revive: true,
+            })),
+        ))
+        .await
+        .into_response()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered).await??;
+    let storage = crate::session::Storage::new_unwatched("default")?;
+    storage.update(|rows, _| {
+        rows[0].command = "peer-command".into();
+        Ok(())
+    })?;
+    release
+        .send(())
+        .map_err(|_| anyhow::anyhow!("Ensure exited before release"))?;
+
+    let response = pending.await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    let error: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(error["error"], "lifecycle_superseded", "{error}");
+    let stored = storage.load()?;
+    assert_eq!(stored[0].command, "peer-command");
+    assert_eq!(stored[0].lifecycle_generation, row.lifecycle_generation);
+    assert!(stored[0].lifecycle_reservation.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn send_message_refreshes_instance_after_instance_lock() {
     let _home = crate::session::test_support::isolate_app_dir();
     let inst = make_test_instance();
@@ -6116,12 +6766,23 @@ async fn start_paths_refuse_archived_and_trashed_sessions() {
             let mut inst = make_test_instance();
             shelve(&mut inst);
             inst.status = Status::Stopped;
+            inst.source_profile = "default".into();
             let id = inst.id.clone();
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![inst.clone()],
+            );
             let state = crate::server::test_support::build_test_app_state(vec![inst]);
             let response = match which {
-                "start" => start_session(State(state.clone()), Path(id.clone()), Ok(None))
-                    .await
-                    .into_response(),
+                "start" => start_session(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    HeaderMap::new(),
+                    None,
+                    Ok(None),
+                )
+                .await
+                .into_response(),
                 "ensure" => ensure_session(State(state.clone()), Path(id.clone()), Ok(None))
                     .await
                     .into_response(),
@@ -6198,10 +6859,24 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
         let session = inst.tmux_session().unwrap();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::daemon::RUNTIME_EPOCH_HEADER,
+            "test-epoch".parse().unwrap(),
+        );
         let response = match which {
-            "start" => start_session(State(state.clone()), Path(id.clone()), Ok(None))
-                .await
-                .into_response(),
+            "start" => start_session(
+                State(state.clone()),
+                Path(id.clone()),
+                headers,
+                None,
+                Ok(Some(Json(crate::daemon::StartSessionRequest {
+                    expected_terminal_profile: Some("default".into()),
+                    ..Default::default()
+                }))),
+            )
+            .await
+            .into_response(),
             "ensure" => ensure_session(State(state.clone()), Path(id.clone()), Ok(None))
                 .await
                 .into_response(),
@@ -6220,6 +6895,12 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
         let spawned = session.exists();
         let _ = session.kill();
         assert_eq!(response.status(), StatusCode::CONFLICT, "{which}");
+        if which == "start" {
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                "sandbox_login_required"
+            );
+        }
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
         assert_eq!(
@@ -6272,10 +6953,16 @@ async fn structured_start_and_prompt_wake_recheck_the_stored_row() {
 
         let refused = match which {
             "start" => {
-                start_session(State(state.clone()), Path(id.clone()), Ok(None))
-                    .await
-                    .into_response()
-                    .status()
+                start_session(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    HeaderMap::new(),
+                    None,
+                    Ok(None),
+                )
+                .await
+                .into_response()
+                .status()
                     == StatusCode::CONFLICT
             }
             _ => matches!(
@@ -6356,9 +7043,15 @@ async fn start_rechecks_the_stored_row() {
             .unwrap();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
 
-        let response = start_session(State(state.clone()), Path(id.clone()), Ok(None))
-            .await
-            .into_response();
+        let response = start_session(
+            State(state.clone()),
+            Path(id.clone()),
+            HeaderMap::new(),
+            None,
+            Ok(None),
+        )
+        .await
+        .into_response();
         assert_eq!(response.status(), want, "{label}");
         assert_eq!(state.instances.read().await[0].status, status, "{label}");
     }
@@ -6368,6 +7061,16 @@ async fn start_rechecks_the_stored_row() {
 #[tokio::test]
 #[serial_test::serial]
 async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
+    assert_send_delivers_captured_snippet(false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn fresh_send_uses_peer_launch_committed_before_admission() {
+    assert_send_delivers_captured_snippet(true).await;
+}
+
+async fn assert_send_delivers_captured_snippet(peer_committed: bool) {
     if crate::tmux::tmux_command().arg("-V").output().is_err() {
         crate::test_require::skip_or_fail("tmux not available");
         return;
@@ -6386,6 +7089,8 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
         .unwrap();
     let id = inst.id.clone();
     let pane = crate::tmux::Session::generate_name(&id, &inst.title);
+    let received = project.path().join("received");
+    let reader = "exec cat > received";
     let created = crate::tmux::tmux_command()
         .args([
             "new-session",
@@ -6394,7 +7099,7 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
             &pane,
             "-c",
             project.path().to_str().unwrap(),
-            "cat",
+            reader,
         ])
         .status();
     assert!(
@@ -6405,14 +7110,29 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
     let pane_id = crate::tmux::test_helpers::only_pane_id(&pane);
     crate::tmux::test_helpers::wait_for_pane_command(&pane_id, "cat");
     crate::tmux::refresh_session_cache();
+    let cached_generation = inst.lifecycle_generation;
     let state = crate::server::test_support::build_test_app_state(vec![inst]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    if peer_committed {
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                rows[0].lifecycle_generation += 1;
+                rows[0].command = "cat".into();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            state.instances.read().await[0].lifecycle_generation,
+            cached_generation
+        );
+    }
     let response = send_message(
         State(state),
         Path(id),
         Ok(Json(SendMessageRequest {
             message: "Captured snippet: prefix\x1b[200~code 雪\x1b[201~following text".to_string(),
-            revive: false,
+            revive: peer_committed,
         })),
     )
     .await
@@ -6427,21 +7147,19 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
         "{}",
         String::from_utf8_lossy(&response_body)
     );
-    let expected = "Captured snippet: prefixcode 雪following text";
+    let expected = "Captured snippet: prefixcode 雪following text\n";
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    let captured = loop {
-        let output = crate::tmux::tmux_command()
-            .args(["capture-pane", "-p", "-t", &pane])
-            .output()
-            .expect("tmux capture-pane");
-        let captured = String::from_utf8_lossy(&output.stdout).into_owned();
-        if captured.contains(expected) || std::time::Instant::now() >= deadline {
-            break captured;
+    loop {
+        let delivered = std::fs::read_to_string(&received).unwrap_or_default();
+        if delivered == expected {
+            break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    };
-    assert!(captured.contains(expected), "{captured:?}");
-    assert!(!captured.contains('\x1b'), "{captured:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reader received {delivered:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 /// #4116: web `/send` rechecks the stored row under the lifecycle lock, so a peer's archive or
 /// purge of a session with a live pane refuses the keystrokes, and an archive survives the send.
@@ -6491,6 +7209,7 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
         let _ = crate::tmux::tmux_command()
             .args(["kill-session", "-t", &pane])
             .output();
+        crate::tmux::test_helpers::settle_server();
         assert_eq!(response.status(), want, "stored_row={stored_row}");
         if stored_row {
             assert!(storage.load().unwrap()[0].is_archived());
@@ -12985,9 +13704,15 @@ async fn a_start_or_prompt_wake_of_a_sleeping_pooled_session_moves_it() {
         }
 
         if start {
-            let response = start_session(State(state.clone()), Path(row.id.clone()), Ok(None))
-                .await
-                .into_response();
+            let response = start_session(
+                State(state.clone()),
+                Path(row.id.clone()),
+                HeaderMap::new(),
+                None,
+                Ok(None),
+            )
+            .await
+            .into_response();
             let status = response.status();
             let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
                 .await

@@ -976,7 +976,9 @@ impl Instance {
                 anyhow::ensure!(
                     execution.is_some_and(|execution| execution.pi_pinnable)
                         && crate::agents::pi_supports_pinned_fork(),
-                    "Pi fork needs a host pi on PATH that supports --fork and --session-id"
+                    crate::session::ManagedResumeRefused(
+                        crate::session::ManagedResumeCause::PiPinnedForkUnsupported
+                    )
                 );
                 let parent_path = execution
                     .and_then(|execution| execution.pi_transcript_path.as_deref())

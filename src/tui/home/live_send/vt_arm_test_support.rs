@@ -42,10 +42,7 @@ pub(super) fn report(observation: Option<(PathBuf, u64)>, channel: Option<&VtCha
     };
     let result = channel.map_or_else(
         || "none".to_string(),
-        |channel| {
-            let (input, owner) = channel.e2e_arm_result();
-            format!("{} {owner}", if input { "input" } else { "output" })
-        },
+        |channel| format!("output {}", channel.e2e_owner()),
     );
     let _ = publish(&gate, &format!("attempt-{attempt}-result"), result);
 }
@@ -59,7 +56,6 @@ pub(super) fn settled() {
 
 pub(super) fn adopted(channel: &VtChannel) {
     if let Some(gate) = gate() {
-        let (_, owner) = channel.e2e_arm_result();
-        let _ = publish(&gate, "adopted-owner", owner);
+        let _ = publish(&gate, "adopted-owner", channel.e2e_owner());
     }
 }

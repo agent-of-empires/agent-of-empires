@@ -290,7 +290,7 @@ impl Instance {
         size: Option<(u16, u16)>,
     ) -> Result<()> {
         let storage = crate::session::Storage::open_unwatched(&self.effective_profile())?;
-        self.start_terminal_with_size_indexed_in(index, size, &storage)
+        self.start_terminal_with_size_indexed_in(index, size, &storage, None)
             .map(|_| ())
     }
 
@@ -299,8 +299,15 @@ impl Instance {
         index: u32,
         size: Option<(u16, u16)>,
         store: &dyn crate::session::SessionStore,
+        selected: Option<(crate::time::Timestamp, u64)>,
     ) -> Result<(tmux::TerminalSession, bool)> {
         let (_title, _lifecycle) = self.acquire_auxiliary_locks_in(store)?;
+        anyhow::ensure!(
+            selected.is_none_or(|(created, generation)| {
+                self.created_at == created && self.lifecycle_generation == generation
+            }),
+            LifecycleReservationError::Superseded
+        );
         crate::tmux::refresh_session_cache();
         let session = self.terminal_tmux_session_indexed(index)?;
         let is_new = if session.exists_live() {
@@ -387,6 +394,7 @@ impl Instance {
             index,
             size,
             &storage,
+            |_| Ok(()),
             Self::mint_before_start_env,
         )
         .map(|_| ())
@@ -397,9 +405,11 @@ impl Instance {
         index: u32,
         size: Option<(u16, u16)>,
         store: &dyn crate::session::SessionStore,
+        admit: impl FnOnce(&Self) -> Result<()>,
         mut run_hook: impl BeforeStartHook,
     ) -> Result<(tmux::ContainerTerminalSession, bool)> {
         let mut ownership = Some(self.acquire_auxiliary_locks_in(store)?);
+        admit(self)?;
         anyhow::ensure!(
             self.is_sandboxed(),
             "Cannot create container terminal for non-sandboxed session"

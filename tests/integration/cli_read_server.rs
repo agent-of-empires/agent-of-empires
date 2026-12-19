@@ -249,6 +249,7 @@ async fn a_served_read_still_runs_the_shared_preflight() {
 
 struct CliRun {
     exit: i32,
+    stdout: String,
     stderr: String,
 }
 
@@ -274,8 +275,219 @@ fn run_cli(
         .expect("the aoe binary runs");
     CliRun {
         exit: output.status.code().expect("normal child exit"),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+#[tokio::test]
+#[serial_test::parallel]
+async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> anyhow::Result<()> {
+    use agent_of_empires::daemon::{
+        RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
+    };
+    use axum::{
+        body::{Body, Bytes},
+        http::StatusCode,
+        response::Response,
+        routing::{get, post},
+        Json,
+    };
+    use serde_json::{json, Value};
+
+    let home = tempfile::tempdir()?;
+    let xdg = home.path().join(".config");
+    let app = xdg.join(agent_of_empires::session::APP_DIR_NAME_XDG);
+    let local = app.join("profiles/work/sessions.json");
+    std::fs::create_dir_all(local.parent().unwrap())?;
+    let decoy = br#"[{"id":"local-decoy","title":"Shared"}]"#;
+    std::fs::write(&local, decoy)?;
+    for (old, view, outcome, expected, posts) in [
+        (true, "terminal", "ok", "aoe serve --restart", 0),
+        (false, "structured", "ok", "cannot `aoe session start`", 0),
+        (false, "terminal", "lost", "Start outcome unconfirmed", 1),
+        (
+            false,
+            "terminal",
+            "session_archived",
+            "session is archived",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "session_trashed",
+            "session is in trash",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "start_failed",
+            "check the Daemon logs",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "sandbox_login_unsupported",
+            "unsupported by this runtime",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "sandbox_login_required",
+            "aoe sandbox login",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "before_start_hook_failed",
+            "host_hooks.before_start",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "malformed",
+            "Start outcome unconfirmed",
+            1,
+        ),
+        (false, "terminal", "ok", "", 1),
+        (false, "terminal", "started", "", 1),
+        (false, "terminal", "association_replaced", "", 1),
+    ] {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = captured.clone();
+        let server = axum::Router::new()
+            .route("/api/sessions", get(|| async { StatusCode::OK }))
+            .route("/api/runtime", get(move || async move {
+                let mut info = json!({
+                    "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
+                    "app_version": env!("CARGO_PKG_VERSION"), "cli_terminal_stop": true,
+                    "namespace": "fixture", "local_owner": false, "profiles": ["default", "work"],
+                    "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
+                    "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                });
+                if !old {
+                    info["cli_terminal_start"] = true.into();
+                }
+                Json(info)
+            }))
+            .route("/api/runtime/snapshot", get(move || async move {
+                Json(json!({
+                    "cursor": {"epoch": "epoch", "revision": 1}, "health": {"state": "healthy"},
+                    "capabilities": {"mutations": true, "native_interaction": false},
+                    "default_profile": "default",
+                    "profiles": [
+                        {"name": "default", "groups": [], "projects": []},
+                        {"name": "work", "groups": [], "projects": []}
+                    ],
+                    "workspace_ordering": [], "global_projects": [],
+                    "sessions": [
+                        {"id": "decoy", "title": "Shared", "profile": "default", "view": "terminal", "status": "Running"},
+                        {"id": "selected", "title": "Shared", "profile": "work", "view": view, "status": "Running", "lifecycle_generation": 9}
+                    ],
+                }))
+            }))
+            .route("/api/sessions/{id}/start", post(move |axum::extract::Path(id): axum::extract::Path<String>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                let epoch = headers.get(RUNTIME_EPOCH_HEADER).cloned();
+                requests.lock().unwrap().push((id, epoch, body));
+                let mut response = Response::builder();
+                let body = match outcome {
+                    "lost" => {
+                        response = response.header(RUNTIME_EPOCH_HEADER, "epoch")
+                            .header(RUNTIME_REVISION_HEADER, "2");
+                        Body::from_stream(futures_util::stream::once(async {
+                            Err::<Bytes, _>(std::io::Error::other("lost response"))
+                        }))
+                    }
+                    "ok" | "started" | "association_replaced" | "malformed" => {
+                        response = response.header(RUNTIME_EPOCH_HEADER, "epoch")
+                            .header(RUNTIME_REVISION_HEADER, "2");
+                        match outcome {
+                            "malformed" => Body::from("{}"),
+                            "ok" => Body::from(r#"{"outcome":{"status":"already_ready"}}"#),
+                            "started" => Body::from(r#"{"outcome":{"status":"started"}}"#),
+                            _ => Body::from(json!({ "outcome": {
+                                "status": outcome, "prior_session_id": "original-native-id", "after_failed_resume": true
+                            }}).to_string()),
+                        }
+                    }
+                    code => {
+                        let status = match code {
+                            "start_failed" => StatusCode::INTERNAL_SERVER_ERROR,
+                            "before_start_hook_failed" => StatusCode::BAD_GATEWAY,
+                            _ => StatusCode::CONFLICT,
+                        };
+                        response = response.status(status)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, code);
+                        if code == "start_failed" {
+                            response = response.header(RUNTIME_EPOCH_HEADER, "epoch")
+                                .header(RUNTIME_REVISION_HEADER, "2");
+                            Body::from(r#"{"message":"private-working-directory"}"#)
+                        } else {
+                            Body::empty()
+                        }
+                    }
+                };
+                response.body(body).unwrap()
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(async move { axum::serve(listener, server).await });
+        let path = home.path().to_owned();
+        let child_xdg = xdg.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            run_cli(
+                &path,
+                &child_xdg,
+                address,
+                &["--profile", "work", "session", "start", "Shared"],
+            )
+        })
+        .await?;
+        task.abort();
+        assert_eq!(result.exit == 0, expected.is_empty(), "{}", result.stderr);
+        assert!(result.stderr.contains(expected), "{}", result.stderr);
+        if matches!(
+            outcome,
+            "start_failed" | "sandbox_login_required" | "before_start_hook_failed"
+        ) {
+            assert!(
+                !result.stderr.contains("outcome unconfirmed"),
+                "{}",
+                result.stderr
+            );
+        }
+        if outcome == "start_failed" {
+            assert!(!result.stderr.contains("private-working-directory"));
+        }
+        if outcome == "association_replaced" {
+            assert!(result
+                .stdout
+                .contains("original-native-id after a failed resume"));
+        } else {
+            assert!(!result.stdout.contains("replaced its association"));
+            assert!(!result.stdout.contains("new conversation"));
+        }
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), posts, "{outcome}: {}", result.stderr);
+        if let Some((id, epoch, body)) = requests.first() {
+            assert_eq!(id, "selected");
+            assert_eq!(epoch.as_ref().unwrap(), "epoch");
+            assert_eq!(body["expected_terminal_profile"], "work");
+            assert!(body
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| { key == "expected_terminal_profile" || key == "size" }));
+        }
+        assert_eq!(std::fs::read(&local)?, decoy);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

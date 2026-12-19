@@ -97,6 +97,7 @@ impl HomeView {
         target: crate::tui::home::live_send::LiveSendTarget,
         lease: crate::tui::session_feed::NativeLease,
         pinned_pane: Option<crate::daemon::AgentPaneIdentity>,
+        input_pane: Option<crate::session::LegacyToolObservation>,
     ) -> Result<(), ()> {
         if !lease.is_valid() || !self.session_feed.native_interaction_available() {
             return Err(());
@@ -117,6 +118,15 @@ impl HomeView {
                 return Err(());
             }
         }
+        let Some(input_pane) = input_pane else {
+            let message = if self.session_feed.version_mismatch().is_some() {
+                "Restart the Daemon to use Live Send with this version of AoE."
+            } else {
+                "Could not confirm the terminal pane. Open live send again."
+            };
+            self.info_dialog = Some(InfoDialog::new("Live send failed", message));
+            return Err(());
+        };
         let inst = match self.get_instance(session_id) {
             Some(inst) => inst.clone(),
             None => {
@@ -205,11 +215,12 @@ impl HomeView {
             .as_ref()
             .map(live_send::LiveCaptureWorker::waker);
         // The worker owns both the native lease and any recovery pin.
-        self.live_send_worker = Some(live_send::LiveSendWorker::spawn(
+        self.live_send_worker = Some(live_send::LiveSendWorker::spawn_for_pane(
             tmux_name,
             capture_wake,
             lease,
             pinned_pane,
+            Some(input_pane),
             watch_shell,
         ));
         // Start every live-mode entry (including a switch from another
