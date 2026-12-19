@@ -319,7 +319,7 @@ impl Instance {
     }
 
     /// A worker reported the stored conversation missing from this execution's store.
-    /// Like the Claude probe, a container's store counts only when it is a host directory.
+    /// A container's store counts only when it is a host directory.
     fn reported_absent(
         &self,
         stored: &str,
