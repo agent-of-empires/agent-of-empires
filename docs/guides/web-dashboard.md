@@ -318,4 +318,6 @@ Both flags are repeatable and replayed across `aoe serve --restart`.
 
 Install the dashboard as a Progressive Web App: Chrome's **Install Agent of Empires**, Safari's **File > Add to Dock**, iOS **Share > Add to Home Screen**, or Android's install prompt. Use a stable Funnel or named-Cloudflare URL; a quick-tunnel URL changes on restart.
 
+On an iPhone, the strip behind the clock follows the theme. An app added by an older version keeps a black strip: remove it from the Home Screen and add it again from Safari, then sign in and turn on notifications again.
+
 `aoe serve` keeps the Daemon running in the background; stop it with `aoe serve --stop`. The PWA returns to the last session on that device, or the dashboard if no session was selected or that session is gone. Stopping a foreground or background Daemon exits within about five seconds with open tabs; clients receive `1001` (going away) and reconnect when a new Daemon runs.
