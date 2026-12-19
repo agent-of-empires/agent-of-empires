@@ -843,7 +843,8 @@ type CheckoutPathStamp = ((u64, u64), Option<std::time::SystemTime>);
 
 pub(crate) struct CheckoutProof {
     common_dir: (PathBuf, Option<CheckoutPathStamp>),
-    paths: [(PathBuf, Option<CheckoutPathStamp>); 6],
+    paths: [(PathBuf, Option<CheckoutPathStamp>); 5],
+    head: (PathBuf, Option<CheckoutPathStamp>),
 }
 
 impl CheckoutProof {
@@ -871,10 +872,15 @@ impl CheckoutProof {
         Ok((path, stamp))
     }
 
-    fn still_current(&self) -> bool {
+    /// The branch can change without replacing the checkout or its repository.
+    pub(crate) fn same_checkout(&self) -> bool {
         std::iter::once(&self.common_dir)
             .chain(&self.paths)
             .all(|(path, before)| Self::stamp(path).is_ok_and(|after| after == *before))
+    }
+
+    fn still_current(&self) -> bool {
+        self.same_checkout() && Self::stamp(&self.head.0).is_ok_and(|after| after == self.head.1)
     }
 
     /// `None` means the checkout changed, rather than the ref going missing.
@@ -909,9 +915,9 @@ pub(crate) fn validate_ref(
             gitfile,
             CheckoutProof::observe(repo.path().to_owned())?,
             CheckoutProof::observe(repo.path().join("commondir"))?,
-            CheckoutProof::observe(repo.path().join("HEAD"))?,
             CheckoutProof::observe(repo.path().join("gitdir"))?,
         ],
+        head: CheckoutProof::observe(repo.path().join("HEAD"))?,
     };
     if managed || repo.is_worktree() {
         let admin = repo.path().canonicalize()?;

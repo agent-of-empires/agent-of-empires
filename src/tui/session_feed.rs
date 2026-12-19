@@ -3962,6 +3962,7 @@ mod tests {
                 group: None,
                 profile: None,
                 rename_branch: false,
+                cli: None,
             }),
         );
         let renamed = timeout(deadline, rename).await;

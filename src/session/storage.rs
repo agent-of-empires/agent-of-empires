@@ -2257,6 +2257,39 @@ impl Storage {
         checkout: &Path,
         include_descendants: bool,
     ) -> Result<bool> {
+        Self::any_peer_claim(selected, id, |row| {
+            let paths = std::iter::once(row.project_path)
+                .chain(row.pre_trash_project_path)
+                .chain(row.workspace_info.into_iter().flat_map(|workspace| {
+                    std::iter::once(workspace.workspace_dir)
+                        .chain(workspace.repos.into_iter().map(|repo| repo.worktree_path))
+                }));
+            for claim in paths {
+                match Path::new(&claim).canonicalize() {
+                    Ok(path)
+                        if path == checkout
+                            || (include_descendants && path.starts_with(checkout)) =>
+                    {
+                        return Ok(true);
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    pub(crate) fn any_peer_claim(
+        selected: &Path,
+        id: &str,
+        mut claimed_by: impl FnMut(Instance) -> Result<bool>,
+    ) -> Result<bool> {
         let profile_dir = selected.parent().context("profile directory missing")?;
         let paths =
             super::sandbox_store_reclaim::registry_paths(app_dir_for_profile_dir(profile_dir))?;
@@ -2278,31 +2311,8 @@ impl Storage {
                 .read()?
                 .with_context(|| format!("Registry disappeared: {}", path.display()))?;
             for row in serde_json::from_str::<Vec<Instance>>(&content)? {
-                if is_selected && row.id == id {
-                    continue;
-                }
-                let paths = std::iter::once(row.project_path)
-                    .chain(row.pre_trash_project_path)
-                    .chain(row.workspace_info.into_iter().flat_map(|workspace| {
-                        std::iter::once(workspace.workspace_dir)
-                            .chain(workspace.repos.into_iter().map(|repo| repo.worktree_path))
-                    }));
-                for claim in paths {
-                    match Path::new(&claim).canonicalize() {
-                        Ok(path)
-                            if path == checkout
-                                || (include_descendants && path.starts_with(checkout)) =>
-                        {
-                            return Ok(true)
-                        }
-                        Ok(_) => {}
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                            ) => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                if !(is_selected && row.id == id) && claimed_by(row)? {
+                    return Ok(true);
                 }
             }
             seen.push(bound);

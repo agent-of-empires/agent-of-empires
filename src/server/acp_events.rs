@@ -4129,6 +4129,7 @@ mod tests {
                         crate::server::api::sessions::rename_session(
                             axum::extract::State(state.clone()),
                             axum::extract::Path(id.clone()),
+                            Default::default(),
                             Ok(axum::Json(
                                 serde_json::from_value(
                                     serde_json::json!({"title": "renamed after native admission"}),
