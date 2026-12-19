@@ -832,6 +832,18 @@ consuming both surfaces must not compare the two directly.
 | `Deleting` | Session delete is in progress. |
 | `Creating` | Session create is in progress, before `Starting`. |
 
+## GET /api/agents
+
+Lists the agents a new session can use. At most one row carries
+`default: true`: the agent a create with no tool launches for the served
+profile and no project, and none when that agent is not installed or its plugin
+is missing. It is a picker hint. A client preselects that row and sends its
+`name` back as `tool`; `POST /api/sessions` without `cli` does not apply it.
+A featured agent declared in `provides_agents` whose plugin is not installed
+gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
+must not select it. A create naming such an agent returns `400` with
+`aoe-error-code: agent_unavailable` and the install hint in its message.
+
 ## POST /api/sessions
 
 Create a session. The web dashboard uses this endpoint for the new-session
