@@ -1215,6 +1215,7 @@ impl Instance {
             expected_conversation
         };
         let expected_prior_omp_generation = self.omp_capture_generation.clone();
+        let launch_declaration = self.takeover_launch_declaration();
         let prior_probe_failed_sid = self.resume_probe_failed_sid.clone();
         let preparation = (|| -> Result<_> {
             if matches!(self.resume_intent, ResumeIntent::Default) {
@@ -1272,6 +1273,10 @@ impl Instance {
                 unpinned.as_ref(),
                 &mut expected_conversation,
             )?;
+            anyhow::ensure!(
+                launch_declaration == self.takeover_launch_declaration(),
+                "the agent declaration changed while the launch was prepared; retry"
+            );
             if (managed || parts.is_existing) && validate_target {
                 if let Some(execution) = execution.as_ref() {
                     self.validate_conversation_target(
@@ -1343,7 +1348,7 @@ impl Instance {
             sandbox_context_reset,
             execution,
             sandbox_launch,
-            launch_declaration: self.takeover_launch_declaration(),
+            launch_declaration,
             require_conversation_publication,
         })
     }
