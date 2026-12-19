@@ -2581,7 +2581,7 @@ method = "{tool}.session_id"
         let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
         install_capture_plugin("acme.capture", "capture-helper");
         let state = state(tmp.path());
-        for (before, after) in [
+        for (n, (before, after)) in [
             (
                 crate::session::ConversationExistence::Absent,
                 crate::session::ConversationExistence::Unknown,
@@ -2590,22 +2590,27 @@ method = "{tool}.session_id"
                 crate::session::ConversationExistence::Present,
                 crate::session::ConversationExistence::Present,
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sid = format!("sid-plain-{n}");
             let id = seed_row(tmp.path(), "capture-helper", &|inst| {
-                inst.agent_session_id = Some("sid-a".into());
+                inst.agent_session_id = Some(sid.clone());
                 inst.agent_session_binding = Some(crate::session::ConversationBinding {
-                    session_id: "sid-a".into(),
+                    session_id: sid.clone(),
                     existence: before,
                     ..Default::default()
                 });
             });
-            dispatch(
+            let result = dispatch(
                 &state,
                 &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
                 "session.capture.set",
-                &json!({ "session_id": id, "agent_session_id": "sid-a" }),
+                &json!({ "session_id": id, "agent_session_id": sid }),
             )
             .unwrap();
+            assert_eq!(result["applied"], true, "{before:?}");
             assert_eq!(row(&id).agent_session_binding.unwrap().existence, after);
         }
     }
