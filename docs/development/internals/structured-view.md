@@ -343,7 +343,7 @@ receipts use per-row revisions so an older Retry cannot overwrite restored state
 The daemon folds the event stream once per WebSocket connection into two projections, so clients do not re-derive them:
 
 - **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect, on lag snapshots, and after events that can change a serialized control field (see `projects_control_state` in `src/acp/state.rs`). Other events, such as message chunks, send only `transcript_delta`. The reconnect cursor (`last_seq`, TUI `since`) also advances from `transcript_delta.seq`, so clients must not rely on `reduced_state` to advance a streaming cursor. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame covers the whole session even with a `since` cursor, because clients adopt it verbatim; it starts from the stored control checkpoint, not from seq 0.
-- **Transcript rows**: a `transcript_snapshot` on connect plus a `transcript_delta` (`Append` / `Patch` / `Remove`, reconciled by row id) per event, with `GET /api/sessions/{id}/acp/replay?view=rows` for history. Presentation (markdown, tool cards, diffs) stays client-side.
+- **Transcript rows**: a `transcript_snapshot` on connect plus a `transcript_delta` (`Append` / `Patch` / `Remove`, reconciled by row id) per event, with `GET /api/sessions/{id}/acp/replay?view=rows` for history. Presentation (markdown, tool cards, diffs) stays client-side. A row's `at` is when its event was recorded in the log, so a rebuilt row keeps its original time; tool rows keep their payload's start and end times. Rows replayed by an import or a fork are marked `imported`: their `at` is the load time, so clients show no send time. Raw `frames` replies with `view=retained` carry the same times in `recorded_at`, keyed by seq; other raw replies leave it empty.
 
 With a `since` cursor, prefix events advance the projection watermark
 without recreating historical rows. Tool lifecycle, latest output and turn
@@ -541,7 +541,7 @@ Profiles are conservative: an unverified tool surface is omitted rather than gue
 
 ## Prompt origin
 
-`UserPromptSent.origin` records where a prompt entered AoE: `dashboard`, `tui`, `cli`, `mcp`, `plugin`, `aoe` (daemon-generated turns) or `unknown`. HTTP clients self-identify with the `X-Aoe-Prompt-Origin` header and the daemon accepts only `dashboard`, `tui` and `cli` from it, never from a body. It is provenance, not proof that a human was present, and `unknown` (missing, forged or pre-origin data) must be treated as untrusted.
+`UserPromptSent.origin` records where a prompt entered AoE: `dashboard`, `tui`, `cli`, `mcp`, `plugin`, `aoe` (daemon-generated turns), `history` (a past prompt replayed by an import or a fork) or `unknown`. HTTP clients self-identify with the `X-Aoe-Prompt-Origin` header and the daemon accepts only `dashboard`, `tui` and `cli` from it, never from a body. It is provenance, not proof that a human was present, and `unknown` (missing, forged or pre-origin data) must be treated as untrusted.
 
 ## Global tuning (`[acp]`)
 
@@ -555,6 +555,7 @@ replay_events = 0                 # 0 = unlimited; caps per-session rows (rows o
 node_path = ""
 show_tool_durations = true
 wrap_tool_output = false          # initial line wrap of tool code and raw blocks, each can toggle; tables and markdown always wrap
+show_message_times = false        # local send time above each prompt and agent turn; full date on hover in the dashboard
 compaction_reminder = false       # opt-in /compact nudge past the threshold
 compaction_reminder_percent = 75  # 1..99
 notice_display = "persistent"     # persistent | timeout | hidden; errors always persist

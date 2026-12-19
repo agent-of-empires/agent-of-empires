@@ -340,6 +340,7 @@ hotkey = "Alt+t"
         .env("HOME", h.home_path())
         .env("XDG_CONFIG_HOME", h.home_path().join(".config"))
         .env("AOE_TMUX_SOCKET", &harness_sock)
+        .env("AOE_E2E_FAKE_AGENT", "1")
         .env_remove("AGENT_OF_EMPIRES_DEBUG")
         .env_remove("AOE_LOG_LEVEL")
         .output()

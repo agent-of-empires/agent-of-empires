@@ -154,7 +154,7 @@ test("a failed about hides write actions behind a Retry notice, then the wizard 
   await w.getByRole("button", { name: /Launch session/ }).click();
   await expect.poll(() => created.length).toBe(1);
   expect(created[0]).toMatchObject({ title: "after-retry", path: "/tmp/example" });
-  expect(created[0]!.profile).toBeUndefined();
+  expect(created[0]!.profile).toBe("Alpha");
   expect(reads).toContain("Alpha");
   expect(reads).not.toContain("Main");
 });
@@ -274,7 +274,7 @@ for (const origin of ["session", "profiles"] as const) {
       title: "rename-dirty-title",
       yolo_mode: true,
     });
-    expect(created[0]!.profile).toBeUndefined();
+    expect(created[0]!.profile).toBe("Renamed");
     expect(wizardReads).toContain("Renamed");
     expect(wizardReads).not.toContain("Alpha");
   });

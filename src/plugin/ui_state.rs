@@ -526,15 +526,7 @@ impl UiStore {
         session_id: Option<String>,
         target: Option<NotifyTarget>,
     ) -> Result<u64, UiError> {
-        if title.is_empty() {
-            return Err(UiError::BadRequest("notification title is required".into()));
-        }
-        if title.len() > MAX_TITLE_LEN {
-            return Err(UiError::BadRequest("notification title too long".into()));
-        }
-        if body.as_ref().is_some_and(|b| b.len() > MAX_BODY_LEN) {
-            return Err(UiError::BadRequest("notification body too long".into()));
-        }
+        check_notification_text(&title, body.as_deref())?;
         let (href, link) = match target {
             Some(NotifyTarget::Href(href)) => {
                 if !crate::util::is_allowed_href(&href) {
@@ -775,6 +767,20 @@ fn validate_payload(slot: UiSlot, raw: &Value) -> Result<Value, String> {
         UiSlot::Page if raw.is_object() => Ok(raw.clone()),
         UiSlot::Page => Err("page state must be a JSON object".into()),
     }
+}
+
+/// The limits on a notification's text, whichever way it is shown.
+pub(crate) fn check_notification_text(title: &str, body: Option<&str>) -> Result<(), UiError> {
+    if title.is_empty() {
+        return Err(UiError::BadRequest("notification title is required".into()));
+    }
+    if title.len() > MAX_TITLE_LEN {
+        return Err(UiError::BadRequest("notification title too long".into()));
+    }
+    if body.is_some_and(|b| b.len() > MAX_BODY_LEN) {
+        return Err(UiError::BadRequest("notification body too long".into()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

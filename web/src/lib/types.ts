@@ -63,7 +63,8 @@ export interface SessionResponse {
   last_error_evidence?: OperationErrorEvidence | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
-  /** `agent_folder_not_trusted`, `agent_bypass_not_accepted`, or absent for other causes. */
+  /** `agent_folder_not_trusted`, `agent_folder_trust_refused`, `agent_bypass_not_accepted`, or absent for other
+   *  causes. */
   initial_prompt_error_code?: string | null;
   branch: string | null;
   main_repo_path: string | null;

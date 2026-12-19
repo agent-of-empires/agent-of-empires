@@ -85,10 +85,11 @@ pub use sandbox_login::{
     start_sandbox_login, submit_sandbox_login_code,
 };
 pub use sessions::{
-    abandon_purge, attach_session_project, cancel_creation, create_session,
-    create_session_progress, creation_outcome, delete_session, delete_workspace, empty_trash,
-    ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
-    get_recent_projects, kill_terminal, list_sessions, move_restored_shell, paste_image,
+    abandon_purge, attach_session_project, cancel_creation, create_session, create_session_entry,
+    create_session_progress, creation_outcome, delete_session, delete_session_entry,
+    delete_workspace, empty_trash, ensure_container_terminal, ensure_session, ensure_terminal,
+    ensure_tool, force_smart_rename, get_recent_projects, kill_terminal, list_session_dir,
+    list_sessions, move_restored_shell, move_session_entry, paste_image,
     preview_volume_ignores_globs, read_output, reclaim_session_ownership, recreate_container,
     remove_session_link, rename_session, resolve_access_request, resolve_plugin_prompt,
     restart_session, restore_session, review_creation_trust, save_session_file, search_sessions,
@@ -599,6 +600,15 @@ mod tests {
             "sessions/file_edit.rs",
             include_str!("sessions/file_edit.rs"),
             &["save_session_file"],
+        ),
+        (
+            "sessions/file_tree.rs",
+            include_str!("sessions/file_tree.rs"),
+            &[
+                "create_session_entry",
+                "delete_session_entry",
+                "move_session_entry",
+            ],
         ),
         (
             "sessions/list.rs",

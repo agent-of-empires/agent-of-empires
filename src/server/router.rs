@@ -176,6 +176,17 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .layer(read_only.clone()),
         )
         .route("/api/sessions/{id}/file/raw", get(api::session_file_raw))
+        .route(
+            "/api/sessions/{id}/files",
+            get(api::list_session_dir)
+                .post(api::create_session_entry)
+                .delete(api::delete_session_entry)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/files/move",
+            post(api::move_session_entry).layer(read_only.clone()),
+        )
         // Read-only runtime read: one Hello, one Snapshot, one clean close.
         .route("/api/runtime/read/ws", get(runtime_ws::runtime_ws))
         .route(

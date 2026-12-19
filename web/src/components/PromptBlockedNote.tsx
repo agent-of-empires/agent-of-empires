@@ -5,10 +5,14 @@ import type { StartedSession } from "../lib/types";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
 const FOLDER = "agent_folder_not_trusted";
+/** The same dialog with pre-trust in effect: a new Session would ask again, so it is trusted in place. */
+const FOLDER_REFUSED = "agent_folder_trust_refused";
 
 /** The server's message names config keys; the codes it knows get one plain sentence instead. */
 const PLAIN: Record<string, string> = {
   [FOLDER]: "Claude Code is asking whether to trust this folder, so the prompt was not typed.",
+  [FOLDER_REFUSED]:
+    "Claude Code is asking whether to trust this folder although pre-trust is on: AoE could not mark it trusted, and the Daemon log may say why. The prompt was not typed.",
   agent_bypass_not_accepted:
     "Claude Code is waiting for Bypass Permissions to be accepted once. Open the Session and accept it.",
 };
@@ -68,7 +72,7 @@ export function PromptBlockedNote({
       <p role={live} className="break-words">
         {label}: {(code && PLAIN[code]) || message}
       </p>
-      {code === FOLDER && (
+      {(code === FOLDER || code === FOLDER_REFUSED) && (
         <p>
           {inSession
             ? "Choose \u201cYes, I trust this folder\u201d in the terminal, then type the prompt."
