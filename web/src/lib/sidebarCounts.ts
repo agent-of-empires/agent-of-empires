@@ -16,10 +16,13 @@ function subscribe(listener: () => void) {
   };
 }
 
-const shown = () => safeGetItem(KEY) !== "false";
+/** A choice storage refused, which stands until the page reloads. */
+let unsaved: boolean | null = null;
+
+const shown = () => unsaved ?? safeGetItem(KEY) !== "false";
 
 export function setSidebarCountsShown(value: boolean): void {
-  safeSetItem(KEY, String(value));
+  unsaved = safeSetItem(KEY, String(value)) ? null : value;
   for (const listener of listeners) listener();
 }
 
