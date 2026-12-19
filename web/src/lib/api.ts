@@ -4388,13 +4388,14 @@ export const restoreSuggestion = (providerId: string, id: string) =>
 export const updateSuggestionSource = (providerId: string, criterion: string, enabled: boolean) =>
   suggestionMutation("/api/suggestions/sources", "PATCH", { provider_id: providerId, criterion, enabled });
 
-/** Turns auto start on for a kind (at most `cap` items per refresh, `inFlight` running per Project) or off. */
+/** Turns auto start on for a kind (at most `cap` items per refresh, `inFlight` per Project, or until archived/trashed with `retained`) or off. */
 export const putSuggestionAutoStart = (
   providerId: string,
   criterion: string,
   enabled: boolean,
   cap?: number,
   inFlight?: number,
+  retained?: boolean,
 ) =>
   suggestionMutation("/api/suggestions/auto-start", "PUT", {
     provider_id: providerId,
@@ -4402,6 +4403,7 @@ export const putSuggestionAutoStart = (
     enabled,
     cap,
     in_flight: inFlight,
+    retained,
   });
 
 /** Resolves the wizard prefill. Creates nothing. */

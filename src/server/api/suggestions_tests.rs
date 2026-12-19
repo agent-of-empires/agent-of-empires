@@ -943,7 +943,10 @@ async fn auto_start_is_validated_and_leaves_what_needs_the_user_with_a_note() {
 
     let (status, _, body) = put(on).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["auto_start"], json!({ "cap": 3, "in_flight": 3 }));
+    assert_eq!(
+        body["auto_start"],
+        json!({ "cap": 3, "in_flight": 3, "retained": false })
+    );
 
     // No project is linked to the repo: it stays a suggestion and says why.
     f.seed_item("a", Some("acme/web"), "42");
@@ -951,7 +954,7 @@ async fn auto_start_is_validated_and_leaves_what_needs_the_user_with_a_note() {
     let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
     assert_eq!(
         snapshot["providers"][0]["sources"][0]["auto_start"],
-        json!({ "cap": 3, "in_flight": 3 })
+        json!({ "cap": 3, "in_flight": 3, "retained": false })
     );
     let note = items_by_id(&snapshot)["a"]["auto_note"]
         .as_str()
@@ -1026,6 +1029,7 @@ async fn auto_start_is_refused_for_the_agent_provider() {
             Some(crate::plugin::suggestions::AutoStart {
                 cap: 3,
                 in_flight: 3,
+                retained: false,
             }),
         )
         .unwrap();
@@ -1067,6 +1071,7 @@ async fn auto_start_waits_for_the_provider_switch_and_stays_out_of_cityhall() {
                 Some(crate::plugin::suggestions::AutoStart {
                     cap: 3,
                     in_flight: 3,
+                    retained: false,
                 }),
             )
             .unwrap();
@@ -1245,6 +1250,7 @@ async fn auto_start_counts_the_session_it_starts_and_holds_the_next_candidate() 
             Some(store::AutoStart {
                 cap: 5,
                 in_flight: 1,
+                retained: false,
             }),
         )
         .unwrap();
@@ -1389,6 +1395,7 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
             Some(store::AutoStart {
                 cap: 5,
                 in_flight: 1,
+                retained: false,
             }),
         )
         .unwrap();
@@ -1574,6 +1581,7 @@ async fn auto_start_keeps_attribution_while_the_session_inventory_is_degraded() 
             Some(store::AutoStart {
                 cap: 5,
                 in_flight: 1,
+                retained: false,
             }),
         )
         .unwrap();

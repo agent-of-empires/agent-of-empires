@@ -1470,9 +1470,12 @@
     },
     {
       "id": "settings.suggestions",
-      "kind": "vitest",
+      "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/SuggestionsSettings.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SuggestionsSettings.test.tsx",
+        "tests/settings-suggestion-auto-start.spec.ts"
+      ],
       "components": [
         "web/src/components/settings/SuggestionsSettings.tsx",
         "web/src/components/settings/PluginSettingsSections.tsx",
@@ -1485,7 +1488,7 @@
         "web/src/lib/suggestionTemplate.ts",
         "web/src/components/SettingsView.tsx"
       ],
-      "notes": "Each kind opens its own preset editor, and a save that lands after leaving it does not close the next. Auto start is off until the warning about running an agent on other people's text is accepted, and a kind with it on says so on its row with both caps: items per refresh and Sessions in flight per Project (SuggestionsSettings.test.tsx). Opening the editor or Linked repos moves focus into it, and going back returns focus to the Edit button that opened it. An empty /api/suggestions answer that withdraws the focused Suggestions button moves focus to Theme in Chromium, and leaves it alone once it has left for the body. #6997."
+      "notes": "Each kind opens its own preset editor, and a save that lands after leaving it does not close the next. Auto start is off until the warning about running an agent on other people's text is accepted, and a kind with it on says so on its row with both caps: items per refresh and Sessions in flight per Project. Retained auto start counts finished Sessions in that limit until they are archived or trashed, and a failed refresh after a save keeps the saved values until the next load succeeds (SuggestionsSettings.test.tsx). Opening the editor or Linked repos moves focus into it, and going back returns focus to the Edit button that opened it. An empty /api/suggestions answer that withdraws the focused Suggestions button moves focus to Theme in Chromium, and leaves it alone once it has left for the body. #6997."
     },
     {
       "id": "settings.worktrees-page",

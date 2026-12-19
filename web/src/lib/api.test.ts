@@ -1457,7 +1457,7 @@ describe("createSession errors", () => {
 
   it("sends both auto start limits on the switch", async () => {
     fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
-    expect(await api.putSuggestionAutoStart("acme.sugg", "assigned", true, 5, 2)).toEqual({
+    expect(await api.putSuggestionAutoStart("acme.sugg", "assigned", true, 5, 2, true)).toEqual({
       ok: true,
       data: undefined,
     });
@@ -1470,6 +1470,7 @@ describe("createSession errors", () => {
       enabled: true,
       cap: 5,
       in_flight: 2,
+      retained: true,
     });
   });
 
