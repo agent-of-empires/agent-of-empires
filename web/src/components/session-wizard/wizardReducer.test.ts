@@ -362,6 +362,30 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
     for (const [i, order] of scratchFirst.entries()) {
       expect(run(makeState({ path: "/repo" }, "p"), ...order).data.tool, `scratch first ${i}`).toBe("claude");
     }
+    // Profile a names codex, which its list marks default; b names none, so its list's default applies.
+    const aAgents: Action = {
+      type: "SET_AGENTS",
+      agents: listed.map((a) => ({ ...a, default: a.name === "codex" })),
+      agentsFor: "a",
+      agentsProject: "",
+    };
+    const toB = [set("profile", "b"), defaults({ tool: "", skipIfDirty: false }), { ...agents, agentsFor: "b" }];
+    const switches: [string, Partial<WizardData>, Action[], string][] = [
+      ["list first", {}, [aAgents, defaults({ tool: "codex" })], "claude"],
+      ["defaults first", {}, [defaults({ tool: "codex" }), aAgents], "claude"],
+      ["manual pick", {}, [aAgents, defaults({ tool: "codex" }), set("tool", "opencode")], "opencode"],
+      [
+        "remembered",
+        { baseTool: "opencode", rememberedTool: "opencode" },
+        [aAgents, defaults({ tool: "codex" })],
+        "opencode",
+      ],
+    ];
+    for (const [name, data, setup, want] of switches) {
+      const onA = run(makeState(data, "a"), ...setup);
+      expect(onA.data.tool, name).toBe(name === "manual pick" ? "opencode" : "codex");
+      expect(run(onA, ...toB).data.tool, name).toBe(want);
+    }
   });
 
   it("keeps an agent the host lacks unless its plugin is missing, else falls back to the first listed", () => {

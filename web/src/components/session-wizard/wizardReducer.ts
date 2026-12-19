@@ -28,8 +28,8 @@ export interface WizardData {
   profileToolDefault: string;
   /** The selected saved project's agent; outranks `profileToolDefault`. */
   projectToolOverride: string | undefined;
-  /** The form's own Agent, for a Profile and project that name none: the manual pick, else the one it opened with,
-   *  else the first loaded list's `launchableDefault`. */
+  /** The form's own Agent, for a Profile and project that name none: the manual pick, else the one it opened with.
+   *  Never a Profile's or list's default, so another Profile's default does not follow a switch. */
   baseTool: string;
   /** The last launched Agent as the form opened, for a Profile that doesn't offer `baseTool`. */
   rememberedTool: string;
@@ -419,14 +419,10 @@ function withOfferedAgent(state: WizardState): WizardState {
   const own =
     offeredTool(listed, data.baseTool) ?? offeredTool(listed, data.rememberedTool) ?? launchableDefault(listed);
   const tool = projectToolOverride ?? (profileToolDefault || own);
-  // A form that opened with no Agent takes the list's own, which Scratch falls back to even while a project's shows.
-  const baseTool = data.baseTool || (own ?? "");
   if (offeredTool(listed, data.tool) || (!tool && !data.tool))
-    return projectToolOverride === data.projectToolOverride &&
-      profileToolDefault === data.profileToolDefault &&
-      baseTool === data.baseTool
+    return projectToolOverride === data.projectToolOverride && profileToolDefault === data.profileToolDefault
       ? state
-      : { ...state, data: { ...data, projectToolOverride, profileToolDefault, baseTool } };
+      : { ...state, data: { ...data, projectToolOverride, profileToolDefault } };
   // With every listed Agent missing its plugin, none can run, so the form holds none.
   if (!tool) return { ...state, data: { ...data, projectToolOverride, profileToolDefault, tool: "" } };
   return {
@@ -435,7 +431,6 @@ function withOfferedAgent(state: WizardState): WizardState {
       ...data,
       projectToolOverride,
       profileToolDefault,
-      baseTool,
       tool,
       toolDirty: false,
       agentModel: "",
@@ -476,10 +471,15 @@ function reduce(state: WizardState, action: Action): WizardState {
       const projectSandboxOverride = action.overrides?.sandbox_enabled;
       const { data } = state;
       // An agent this profile does not offer cannot run here, so the project reads as having none.
-      const projectToolOverride = offeredTool(listFor(state, profileKey(state)), action.overrides?.default_tool);
+      const listed = listFor(state, profileKey(state));
+      const projectToolOverride = offeredTool(listed, action.overrides?.default_tool);
       // A project with no agent inherits the profile's, which may still be loading. With neither,
       // fall back to what the session would run outside a project, not to the one being left.
-      const fallback = data.profileToolDefault || data.baseTool || data.tool;
+      const fallback =
+        data.profileToolDefault ||
+        data.baseTool ||
+        (listed && launchableDefault(listed)) ||
+        (data.tool === data.projectToolOverride ? "" : data.tool);
       const tool = data.toolDirty ? data.tool : (projectToolOverride ?? fallback);
       const useWorktree = data.worktreeDirty
         ? data.useWorktree
@@ -564,12 +564,12 @@ function reduce(state: WizardState, action: Action): WizardState {
       // A prefilled or typed agent survives the initial load; a confirmed profile reset discards
       // it, so its ownership flag goes with the choice it described.
       const keepTool = !!action.skipIfDirty && state.data.toolDirty;
-      // The form's own Agent, so a departed Profile's default doesn't stay where the next one names none.
-      // An unset Profile default must not adopt the project's Agent as the form's own.
-      const baseTool = keepTool
-        ? state.data.tool
-        : state.data.baseTool || (state.data.tool === state.data.projectToolOverride ? "" : state.data.tool);
-      const resolvedTool = keepTool ? state.data.tool : (state.data.projectToolOverride ?? (action.tool || baseTool));
+      const baseTool = keepTool ? state.data.tool : state.data.baseTool;
+      // A Profile that names none runs its own list's default, not the departed Profile's; another Profile's list
+      // reads as unloaded, and the list seeds the Agent when it arrives.
+      const listed = listFor(state, profileKey(state));
+      const fallbackTool = action.tool || baseTool || (listed && launchableDefault(listed)) || "";
+      const resolvedTool = keepTool ? state.data.tool : (state.data.projectToolOverride ?? fallbackTool);
       // The view follows the Agent the branch keeps, not whichever one the settings seeded.
       const defaultViewFor = (tool: string) =>
         defaultStructuredView({ structuredViewOffered, profileStructuredDefault, structuredViewAgents }, tool);
@@ -581,7 +581,7 @@ function reduce(state: WizardState, action: Action): WizardState {
       // The seeded model and effort describe `action.tool`; another agent's are not its defaults.
       // Without a `default_tool` the settings still carry the current agent's model and effort.
       const agentDefaults =
-        resolvedTool === (action.tool || baseTool)
+        resolvedTool === fallbackTool
           ? { agentModel: action.agentModel ?? "", agentEffort: action.agentEffort ?? "" }
           : { agentModel: "", agentEffort: "" };
       if (action.skipIfDirty && state.data.profileDirty) {
