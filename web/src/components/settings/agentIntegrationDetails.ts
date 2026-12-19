@@ -211,6 +211,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (acp.profile?.modes?.length) {
       details.push(`ACP modes: ${acp.profile.modes.map((m) => `${m.id} (${m.approval_class})`).join(", ")}`);
     }
+    if (acp.profile?.initial_mode) details.push(`ACP initial mode: ${acp.profile.initial_mode}`);
     details.push(
       `ACP failure policy: ${acp.failure_policy === "refuse" ? "refuse the session" : "start on the neutral boot"}`,
     );

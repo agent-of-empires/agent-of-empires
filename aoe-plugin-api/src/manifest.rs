@@ -1633,6 +1633,12 @@ fn validate_acp_declaration(
             ),
         );
     }
+    if let Some(initial) = &acp.profile.initial_mode {
+        check(
+            modes.contains(initial.as_str()),
+            format!("{at}.profile.initial_mode {initial:?} must name a declared profile.modes id"),
+        );
+    }
 }
 
 /// A companion extension names readable files under its own config directory,
@@ -2653,6 +2659,12 @@ impl PluginManifest {
                         .any(|capability| capability.as_str() == "acp.agent.provide"),
                     format!(
                         "agent_integrations[{i}].acp requires the acp.agent.provide capability"
+                    ),
+                );
+                check(
+                    self.api_version >= 57 || acp.profile.initial_mode.is_none(),
+                    format!(
+                        "agent_integrations[{i}].acp.profile.initial_mode requires api_version >= 57"
                     ),
                 );
                 validate_acp_declaration(i, acp, &mut check);

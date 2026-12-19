@@ -1074,7 +1074,7 @@ export interface PluginAcpDeclaration {
   adapter_args?: string[];
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
-  profile?: { modes?: { id: string; approval_class: string }[] };
+  profile?: { modes?: { id: string; approval_class: string }[]; initial_mode?: string };
   failure_policy: "neutral_boot" | "refuse";
 }
 

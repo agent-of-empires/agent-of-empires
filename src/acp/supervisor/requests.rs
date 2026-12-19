@@ -392,6 +392,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(())
     }
 
+    /// [`Self::set_mode`], `Ok` only once the adapter accepts the mode.
+    pub async fn set_mode_confirmed(
+        &self,
+        session_id: &str,
+        mode_id: &str,
+    ) -> Result<(), SupervisorError> {
+        let client = self.ready_client(session_id).await?;
+        client.set_mode_confirmed(mode_id).await?;
+        Ok(())
+    }
+
     pub async fn set_config_option(
         &self,
         session_id: &str,

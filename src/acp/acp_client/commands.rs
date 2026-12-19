@@ -46,6 +46,9 @@ impl From<Vec<ContentBlock>> for PromptInput {
     }
 }
 
+/// Answered `Ok` once the adapter accepts a mode, else with the reason it was not applied.
+pub(super) type ModeConfirmation = oneshot::Sender<Result<(), String>>;
+
 /// Commands sent from `AcpClient` methods to the background connection task.
 pub(super) enum ClientCmd {
     Prompt(PromptInput),
@@ -64,7 +67,10 @@ pub(super) enum ClientCmd {
     /// Force-stop now: end the in-flight turn with `user_forced` and let
     /// the drain task kill the worker process group + respawn. See #1727.
     ForceStop,
-    SetMode(String),
+    SetMode {
+        mode_id: String,
+        confirmed: Option<ModeConfirmation>,
+    },
     /// Send `session/set_config_option` for the given (`config_id`,
     /// `value`) pair. The connection task fires the request detached so
     /// the cmd_rx loop keeps polling for Cancel during the round-trip.

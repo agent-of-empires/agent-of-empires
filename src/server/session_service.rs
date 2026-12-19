@@ -292,6 +292,9 @@ fn prompt_receipt(inst: &Instance, id: &str) -> Option<PromptReceipt> {
         .copied()
 }
 
+/// `error_code` of a plugin turn whose mode is refused: see [`SendTurnError::mode_refusal`].
+const MODE_NOT_APPLIED: &str = "mode_not_applied";
+
 fn has_unconfirmed_queued_prompt(inst: &Instance) -> bool {
     inst.prompt_receipts.is_some()
         && inst
@@ -512,9 +515,8 @@ pub(crate) enum SendTurnError {
     /// (user-created, another plugin's, or a legacy row). Nothing was
     /// published; no side effects ran.
     NotOwner,
-    /// Pre-publish: the session's persisted explicit mode could not be
-    /// re-asserted before a plugin-delivered turn. The prompt is withheld
-    /// rather than run under an unconfirmed approval posture.
+    /// Pre-publish: the adapter did not confirm the session's persisted
+    /// explicit mode before a plugin-delivered turn, so the prompt is withheld.
     ModeApplication(crate::acp::supervisor::SupervisorError),
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
@@ -546,6 +548,17 @@ pub(crate) enum SendTurnError {
 }
 
 impl SendTurnError {
+    /// The adapter refused the plugin turn's mode or does not advertise it, or the plugin's
+    /// grants do not cover it, so a retry cannot succeed. A timeout is not a refusal.
+    pub(crate) fn mode_refusal(&self) -> Option<String> {
+        match self {
+            Self::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
+                crate::acp::acp_client::AcpError::ModeNotApplied(_),
+            )) => Some(self.to_string()),
+            _ => None,
+        }
+    }
+
     /// Whether the prompt reached the transcript before this error.
     pub(crate) fn published(&self) -> bool {
         matches!(
@@ -1344,7 +1357,8 @@ impl SessionService {
         id: &str,
         turn: SendTurnRequest<'_>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_classified_turn(caller, id, turn, None).await
+        self.send_turn_inner(caller, id, turn, None, None, None, true)
+            .await
     }
 
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
@@ -1359,7 +1373,7 @@ impl SessionService {
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
         submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, None, observed_stop, submission)
+        self.send_turn_inner(caller, id, turn, None, observed_stop, submission, false)
             .await
     }
 
@@ -1372,10 +1386,11 @@ impl SessionService {
         turn: SendTurnRequest<'_>,
         classified_as: Option<crate::acp::supervisor::Classified>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, classified_as, None, None)
+        self.send_turn_inner(caller, id, turn, classified_as, None, None, false)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_turn_inner(
         self: &Arc<Self>,
         caller: &SessionCaller,
@@ -1384,6 +1399,7 @@ impl SessionService {
         classified_as: Option<crate::acp::supervisor::Classified>,
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
         submission: Option<SubmissionHold>,
+        reclassify_plugin_turn: bool,
     ) -> Result<Option<u64>, SendTurnError> {
         let SendTurnRequest {
             resume_authority,
@@ -1399,7 +1415,7 @@ impl SessionService {
         use crate::server::acp_reconciler::ResumeTrigger;
         // Ownership gate, before ANY side effect (no wake, resume, publish, or forward for
         // a denied caller).
-        let (acp_mode_id, yolo_mode) = {
+        let (acp_mode_id, yolo_mode, agent_key, profile, project_path) = {
             let instances = self.instances.read().await;
             let Some(inst) = instances.iter().find(|i| i.id == id) else {
                 return Err(SendTurnError::SessionNotFound);
@@ -1412,7 +1428,13 @@ impl SessionService {
             if inst.terminal_handoff.is_some() || !inst.launch_is_finalized() {
                 return Err(SendTurnError::WorkerNotReady);
             }
-            (inst.acp_mode_id.clone(), inst.yolo_mode)
+            (
+                inst.acp_mode_id.clone(),
+                inst.yolo_mode,
+                inst.agent_name.clone().unwrap_or_else(|| inst.tool.clone()),
+                inst.source_profile.clone(),
+                inst.project_path.clone(),
+            )
         };
         if resume_authority == crate::process::worker_registry::ResumeAuthority::Automatic
             && crate::process::worker_registry::stop_requested(id)
@@ -1530,13 +1552,52 @@ impl SessionService {
                 other => Err(SendTurnError::ResumeFailed(other)),
             };
         }
+        // Classified last, so every other refusal keeps its precedence. Only a turn the plugin
+        // sent (the initial turn, `sessions.turn.send`) without a stored mode, as after an agent
+        // switch, is admitted on the current agent's initial mode as `sessions.create` admits an
+        // omitted mode. A queued row is delivered as a direct prompt is, and a message's admission
+        // is the `session.message` grant, not a mode.
+        let acp_mode_id = match (caller, acp_mode_id) {
+            (SessionCaller::Plugin { plugin_id }, None) if reclassify_plugin_turn => {
+                let plugin_id = plugin_id.clone();
+                let admitted = tokio::task::spawn_blocking(move || {
+                    let config =
+                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                            &profile,
+                            std::path::Path::new(&project_path),
+                        );
+                    let unattended = crate::plugin::registry().get(&plugin_id).is_some_and(|p| {
+                        p.active()
+                            && p.manifest.capabilities.iter().any(|c| {
+                                c.as_str()
+                                    == crate::server::plugin_session_api::CAP_SESSION_UNATTENDED
+                            })
+                    });
+                    crate::plugin::automation_policy::plugin_turn_mode(
+                        &agent_key,
+                        unattended,
+                        &crate::acp::AgentRegistry::with_defaults(),
+                        &config.session,
+                        config.acp.resolved_default_agent(),
+                    )
+                })
+                .await
+                .map_err(|_| SendTurnError::WorkerNotReady)?;
+                admitted.map_err(|reason| {
+                    SendTurnError::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
+                        crate::acp::acp_client::AcpError::ModeNotApplied(reason),
+                    ))
+                })?
+            }
+            (_, mode) => mode,
+        };
         // A plugin-delivered turn must run under the session's persisted explicit mode.
         if matches!(
             caller,
             SessionCaller::Plugin { .. } | SessionCaller::PluginMessage { .. }
         ) {
             if let Some(mode_id) = &acp_mode_id {
-                if let Err(e) = self.acp_supervisor.set_mode(id, mode_id).await {
+                if let Err(e) = self.acp_supervisor.set_mode_confirmed(id, mode_id).await {
                     return Err(SendTurnError::ModeApplication(e));
                 }
             }
@@ -2167,7 +2228,7 @@ impl SessionService {
     /// the turn cannot be published twice concurrently and a direct prompt
     /// cannot decide its own disposition mid-delivery. A delivery failure
     /// leaves the field set; the reconciler tick retries once the worker is
-    /// live. Clearing writes memory first,
+    /// live, except after a mode refusal, which sets the turn's `error`. Clearing writes memory first,
     /// then disk: a crash (or failed persist) between the forward and the
     /// disk clear re-delivers after restart, which is the documented
     /// at-least-once contract.
@@ -2270,6 +2331,21 @@ impl SessionService {
                 if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
                     inst.abandon_first_turn_handoff(&turn_key);
                 }
+            }
+            if let Some(reason) = e.mode_refusal() {
+                tracing::warn!(target: "acp.supervisor", session = %id, "pending initial turn refused: {reason}");
+                self.mutate_instance_persisted(id, move |inst| {
+                    if let Some(turn) = inst
+                        .pending_initial_turn
+                        .as_mut()
+                        .filter(|turn| turn.key() == turn_key)
+                    {
+                        turn.error = Some(reason);
+                        turn.error_code = Some(MODE_NOT_APPLIED.to_string());
+                    }
+                })
+                .await;
+                return;
             }
             tracing::warn!(
                 target: "acp.supervisor",
@@ -3378,6 +3454,15 @@ impl SessionService {
             )
             .await
         {
+            if let Some(reason) = e.mode_refusal() {
+                // A retry cannot succeed: retire the rows so the queue behind them drains.
+                tracing::warn!(target: "acp.queue", session = %id, "queued prompts refused: {reason}");
+                if self.clear_prompt_ids(id, &sent_ids).await.is_ok() {
+                    self.acp_supervisor
+                        .publish_prompt_rejected(id, MODE_NOT_APPLIED, combined);
+                }
+                return;
+            }
             if !matches!(e, SendTurnError::AgentChanged) {
                 tracing::warn!(target: "acp.queue", session = %id, "queue drain delivery failed: {e}");
             }
@@ -4386,8 +4471,8 @@ fn spec_payload_hash(spec: &StructuredSessionSpec) -> String {
             .map_or("", |turn| turn.text.as_str()),
     );
     field(
-        "acp_mode_id",
-        spec.acp_mode_id.as_deref().unwrap_or_default(),
+        "requested_mode_id",
+        spec.requested_mode_id.as_deref().unwrap_or_default(),
     );
     field("view", &format!("{:?}", spec.view));
     field("agent_name", spec.agent_name.as_deref().unwrap_or_default());
@@ -4769,6 +4854,7 @@ mod tests {
             parent_session_id: None,
             mcp_access: None,
             acp_mode_id: None,
+            requested_mode_id: None,
             view: crate::session::View::Structured,
             agent_name: Some("claude".to_string()),
             agent_model: None,
@@ -5044,6 +5130,22 @@ mod tests {
             a,
             spec_payload_hash(&with_turn),
             "the initial turn is part of the request identity"
+        );
+
+        let mut moded = test_spec();
+        moded.requested_mode_id = Some("plan".into());
+        assert_ne!(
+            a,
+            spec_payload_hash(&moded),
+            "the requested mode is part of the request identity"
+        );
+        moded.acp_mode_id = Some("derived".into());
+        let mut moded_other = test_spec();
+        moded_other.requested_mode_id = Some("plan".into());
+        assert_eq!(
+            spec_payload_hash(&moded),
+            spec_payload_hash(&moded_other),
+            "the derived mode is not part of the request identity"
         );
 
         let mut pulling = test_spec();

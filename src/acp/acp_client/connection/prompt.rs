@@ -586,7 +586,9 @@ impl Session {
                 value,
                 remember,
             }) => self.dispatch_config_option(config_id, value, remember),
-            Some(ClientCmd::SetMode(mode_id)) => self.dispatch_mode(mode_id, true),
+            Some(ClientCmd::SetMode { mode_id, confirmed }) => {
+                self.dispatch_mode(mode_id, true, confirmed)
+            }
             Some(ClientCmd::DeleteSession {
                 acp_session_id,
                 respond_to,

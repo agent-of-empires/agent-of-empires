@@ -1,6 +1,7 @@
 //! Session config options and modes: the ACP wire mapping and the
 //! dispatch that applies a requested value.
 
+use super::commands::ModeConfirmation;
 use crate::acp::state::{
     ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor, Event, ModeInfo,
     MODEL_CONFIG_CATEGORY,
@@ -121,6 +122,7 @@ pub(super) fn dispatch_set_config_option(
     value: String,
     purpose: ConfigOptionDispatchPurpose,
     event_tx: mpsc::Sender<Event>,
+    confirmed: Option<ModeConfirmation>,
 ) {
     info!(
         target: "acp.protocol",
@@ -132,10 +134,13 @@ pub(super) fn dispatch_set_config_option(
         SessionConfigValueId::new(value.clone()),
     ));
     tokio::spawn(async move {
-        let events = match sent.block_task().await {
+        let result = sent.block_task().await.map_err(|e| e.to_string());
+        if let Some(confirmed) = confirmed {
+            let _ = confirmed.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+        }
+        let events = match result {
             Ok(resp) => config_option_success_events(resp.config_options, value, purpose),
-            Err(e) => {
-                let reason = e.to_string();
+            Err(reason) => {
                 warn!(target: "acp.protocol", "session/set_config_option failed: {reason}");
                 vec![config_option_failure_event(
                     config_id, value, reason, purpose,
@@ -356,6 +361,7 @@ pub(super) fn dispatch_set_mode(
     channels: &SessionChannels,
     event_tx: mpsc::Sender<Event>,
     while_prompting: bool,
+    confirmed: Option<ModeConfirmation>,
 ) {
     let target = resolve_mode_set_target(
         &mode_id,
@@ -364,6 +370,9 @@ pub(super) fn dispatch_set_mode(
     );
     let Some(target) = target else {
         debug!(target: "acp.protocol", "skipping mode switch mode={mode_id}: not advertised");
+        if let Some(confirmed) = confirmed {
+            let _ = confirmed.send(Err(format!("mode {mode_id} is not advertised")));
+        }
         return;
     };
     if let ModeSetTarget::ConfigOption(config_id) = target {
@@ -374,6 +383,7 @@ pub(super) fn dispatch_set_mode(
             mode_id,
             ConfigOptionDispatchPurpose::Mode,
             event_tx,
+            confirmed,
         );
         return;
     }
@@ -387,12 +397,15 @@ pub(super) fn dispatch_set_mode(
         mode_id.clone(),
     ));
     tokio::spawn(async move {
-        let event = match sent.block_task().await {
+        let result = sent.block_task().await.map_err(|e| e.to_string());
+        if let Some(confirmed) = confirmed {
+            let _ = confirmed.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+        }
+        let event = match result {
             Ok(_) => Event::CurrentModeChanged {
                 current_mode_id: mode_id,
             },
-            Err(e) => {
-                let reason = e.to_string();
+            Err(reason) => {
                 warn!(target: "acp.protocol", while_prompting, "session/set_mode failed: {reason}");
                 Event::ModeSwitchFailed { mode_id, reason }
             }

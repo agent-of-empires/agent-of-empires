@@ -105,6 +105,8 @@ use self::runner::spawn_runner_detached;
 use self::runner::take_injected_fresh_handshake_failure;
 use self::spawn::spawn_subprocess;
 const CONNECTION_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a confirmed mode switch waits for the adapter's answer.
+const MODE_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct ShutdownTask<'a> {
     task: Option<tokio::task::JoinHandle<()>>,
@@ -611,7 +613,12 @@ impl AcpClient {
                 }
                 ClientCmd::CancelChild { .. } => "cancel_child",
                 ClientCmd::ForceStop => "force_stop",
-                ClientCmd::SetMode(_) => "set_mode",
+                ClientCmd::SetMode { confirmed, .. } => {
+                    if let Some(confirmed) = confirmed {
+                        let _ = confirmed.send(Ok(()));
+                    }
+                    "set_mode"
+                }
                 ClientCmd::SetConfigOption { .. } => "set_config_option",
                 ClientCmd::ResumeBackgroundTailing(_) => "resume_background_tailing",
                 ClientCmd::ResumeTaskTailing(_) => "resume_task_tailing",
@@ -1194,7 +1201,26 @@ impl AcpClient {
 
     /// Config-option mode wins over legacy `session/set_mode` when both exist.
     pub async fn set_mode(&self, mode_id: &str) -> Result<(), AcpError> {
-        self.send_cmd(ClientCmd::SetMode(mode_id.to_string())).await
+        self.send_cmd(ClientCmd::SetMode {
+            mode_id: mode_id.to_string(),
+            confirmed: None,
+        })
+        .await
+    }
+
+    /// [`Self::set_mode`], `Ok` only once the adapter accepts the mode.
+    pub async fn set_mode_confirmed(&self, mode_id: &str) -> Result<(), AcpError> {
+        let (confirmed, reply) = oneshot::channel();
+        self.send_cmd(ClientCmd::SetMode {
+            mode_id: mode_id.to_string(),
+            confirmed: Some(confirmed),
+        })
+        .await?;
+        match tokio::time::timeout(MODE_CONFIRM_TIMEOUT, reply).await {
+            Ok(Ok(result)) => result.map_err(AcpError::ModeNotApplied),
+            Ok(Err(_)) => Err(AcpError::AgentExited),
+            Err(_) => Err(AcpError::ModeUnanswered),
+        }
     }
 
     pub async fn set_config_option(

@@ -153,6 +153,18 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.publish_next(session_id, &Event::AgentSwitched { from, to, reason })
     }
 
+    /// Record a prompt the daemon withheld, so the transcript offers it again.
+    pub fn publish_prompt_rejected(&self, session_id: &str, reason: &str, text: String) {
+        self.publish_next(
+            session_id,
+            &Event::PromptRejected {
+                reason: reason.to_string(),
+                text,
+                attachments: Vec::new(),
+            },
+        );
+    }
+
     pub fn publish_conversation_summary(
         &self,
         session_id: &str,
