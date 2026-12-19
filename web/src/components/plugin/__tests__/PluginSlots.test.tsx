@@ -11,6 +11,7 @@ import {
   PluginHeaderStartSegments,
   PluginHomePanes,
   PluginRowBadges,
+  PluginRowColumn,
 } from "../PluginSlots";
 import { TopBarPluginStrip } from "../TopBarPluginStrip";
 import { composerDraftOperation } from "../composerDraftOperation";
@@ -107,6 +108,38 @@ describe("plugin slots", () => {
     entriesRef.current = [rowBadge({ items: [] })];
     const { container } = render(<PluginRowBadges sessionId="s1" />);
     expect(container.querySelector("a, span")).toBeNull();
+  });
+
+  it("row-column renders an href as a safe link that does not bubble", () => {
+    const column = (id: string, payload: Record<string, unknown>): PluginUiEntry => ({
+      plugin_id: "acme.linear",
+      plugin_name: "Linear",
+      slot: "row-column",
+      id,
+      session_id: "s1",
+      payload,
+    });
+    entriesRef.current = [
+      column("issue", {
+        text: "In Progress",
+        href: "https://linear.example/issue/1",
+        tooltip: "ENG-1",
+      }),
+      column("unsafe", { text: "Unsafe", href: "javascript:alert(1)" }),
+    ];
+    const rowClick = vi.fn();
+    render(
+      <div onClick={rowClick}>
+        <PluginRowColumn sessionId="s1" />
+      </div>,
+    );
+    const link = screen.getByRole("link", { name: "In Progress" });
+    expect(link.getAttribute("href")).toBe("https://linear.example/issue/1");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("title")).toBe("ENG-1");
+    fireEvent.click(link);
+    expect(rowClick).not.toHaveBeenCalled();
+    expect(screen.getByText("Unsafe").closest("a")).toBeNull();
   });
 
   describe("grouped badge items", () => {

@@ -342,7 +342,7 @@ A configured override also applies to plain `aoe add --cmd <agent>`, and the on-
 
 The web wizard previews the resolved command in its **Agent** panel, including the ACP registry args a structured view session adds (`opencode acp`). Extra args are ignored for structured view sessions, so change the command override instead.
 
-Host launches in Terminal view run overrides through your `$SHELL`, falling back to `bash` when `$SHELL` is unset or non-POSIX (`fish`, `nu`, `pwsh`). If your wrapper is a function or abbreviation in a non-POSIX shell, write it as a script or spell the command out here.
+Host launches in Terminal view run overrides through your `$SHELL` when set, otherwise the Unix account login shell, with `bash` as the final fallback when no login shell resolves. Non-POSIX shells (`fish`, `nu`, `pwsh`) still use `bash` for wrappers. If your wrapper is a function or abbreviation in a non-POSIX shell, write it as a script or spell the command out here.
 
 When an override applies to an ACP adapter, AoE splits it into a program and arguments and launches the program directly, without a shell. Shell expansions, assignments and operators are not evaluated. Use [environment settings](#host-environment), a wrapper script or an explicitly invoked shell when needed. Overrides do not replace every adapter: they apply only when the adapter command matches the agent's native binary.
 
@@ -458,7 +458,7 @@ A launch runs exactly one of `before_start` (sandboxed) and `before_session` (ho
 
 Sandbox preparation retains its durable lifecycle reservation while host hooks run, but releases title, lifecycle and store-transition flocks, including native-content admission. Native HTTP and WebSocket entrypoints release their API locks too, so hooks can call the Daemon. Competing lifecycle operations receive a conflict. Before runtime effects, AoE reacquires locks, revalidates the reservation and session, and re-admits native content.
 
-Sandbox launch reservations use a minimum 30-minute recovery window, shared with native preparation request deadlines. Ordinary lifecycle reservations retain their 10-minute window. This finite lease does not cancel filesystem I/O or admitted Daemon work; after expiry a newer generation can take ownership and fence late results.
+Sandbox launch reservations use a minimum 30-minute recovery window, shared with native preparation request deadlines. Ordinary lifecycle reservations retain their 10-minute window. A launch whose AoE process died outside a hook frees its session at once, when that process ran on the same machine, boot and PID namespace and is provably gone; otherwise the window applies. A pending switch from structured view to Terminal is the exception: its session stays reserved, even past the window, until the switch finishes or ends. The Daemon retries it; see [recovering a terminal handoff](session-resume.md#pinning-or-resetting-a-conversation) if it stays pending. This finite lease does not cancel filesystem I/O or admitted Daemon work; after expiry a newer generation can take ownership and fence late results.
 
 `before_session` runs before every host agent launch, including restart and a view switch that respawns it. It uses the same stdout and failure contract as `before_start`, and persists no values between launches.
 
@@ -496,7 +496,7 @@ vt_live = true
 
 Detection for the per-option modes (`mouse`, `clipboard`) reads `~/.tmux.conf`, `$XDG_CONFIG_HOME/tmux/tmux.conf`, and `~/.config/tmux/tmux.conf`, looking for a `set` / `setw` of the option. It is deliberately conservative: an option reached via `source-file`, wrapped in `if-shell`, guarded by a false `%if`, or set from inside a key binding (`bind m set -g mouse`) is not detected, and aoe applies its own value. Set the mode to `"disabled"` if you keep yours in one of those places. `/etc/tmux.conf` is not consulted; it is not your file.
 | `socket_name` | unset | Private tmux server name (`tmux -L <name>`), separating AoE from hand-managed sessions. Leave unset to share the default server. Bare names only; `/` or `\` is ignored. Applied at the next AoE start. Global/profile only. |
-| `vt_live` | `true` | Render agent previews and the web dashboard's agent terminal from a persistent VT channel: `tmux pipe-pane` streams the pane into an in-process terminal grid, and on tmux 3.8 or newer keystrokes go back over the same socket (older tmux keeps `send-keys`). The paired host and container shells and every fallback keep tmux's rendered `capture-pane` snapshots to avoid prompt-paint races; there a raw observer retains OSC 52 clipboard forwarding and wakes the capture loop on pane output, without affecting rendering. A split window is composited from `capture-pane` snapshots, with the TUI preview keeping pane 0 on its VT grid. Disabling this setting puts every surface on the slower `capture-pane` / `send-keys` path. Applies in place on the next TUI capture cycle. |
+| `vt_live` | `true` | Stream agent terminal output through a persistent [VT channel](live-mode.md#the-vt-live-transport). Disabling it switches rendering to `capture-pane` snapshots; it does not change managed input delivery. Applies on the next TUI capture cycle and when a web terminal reconnects. |
 
 ## systemd
 

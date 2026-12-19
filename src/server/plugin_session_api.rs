@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 
 use aoe_plugin_api::acp::{
@@ -23,13 +24,20 @@ use aoe_plugin_api::session::{
     TranscriptAppendResponse, TranscriptEntry, TurnSendRequest,
 };
 
+use crate::acp::control_cache::ControlStateCache;
 use crate::acp::option_catalog::{AgentOptionEntry, OptionCatalog};
 use crate::acp::state::{ConfigOptionCategory, Event, ToolCall};
 use crate::plugin::automation_policy::{
     classify_mode, AutomationPolicy, ModeDecision, MAX_ACTIVE_PLUGIN_SESSIONS,
 };
 use crate::plugin::host_api::{DispatchError, PluginRpcContext};
+use crate::plugin::message_keys::delivery_timeout;
 use crate::plugin::protocol::codes;
+use crate::plugin::session_rpc::{
+    SessionRpc, CAP_ACP_CAPABILITIES_PROBE, CAP_ACP_CAPABILITIES_READ, CAP_SESSION_CREATE,
+    CAP_SESSION_MESSAGE, CAP_SESSION_PROMPT, CAP_SESSION_TRANSCRIPT_PROVIDE,
+    CAP_SESSION_TRANSCRIPT_READ,
+};
 use crate::server::api::sessions::{send_terminal_message, SendKeysError, SendPane};
 use crate::server::session_service::{
     CreateIdempotencyProbe, IdempotencyConflict, PromptTouch, SendTurnError, SendTurnRequest,
@@ -41,14 +49,7 @@ use crate::server::session_spawn::StructuredSessionSpec;
 /// trigger an unbounded chain of blocking `canonicalize` calls.
 const MAX_EXTRA_PROJECT_PATHS: usize = 16;
 
-const CAP_ACP_CAPABILITIES_READ: &str = "acp.capabilities.read";
-const CAP_ACP_CAPABILITIES_PROBE: &str = "acp.capabilities.probe";
-const CAP_SESSION_CREATE: &str = "session.create";
-const CAP_SESSION_PROMPT: &str = "session.prompt";
 const CAP_SESSION_UNATTENDED: &str = "session.unattended";
-const CAP_SESSION_MESSAGE: &str = "session.message";
-const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
-pub(crate) const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
 
 /// Bounds on one appended turn, so a plugin cannot fill the log in a single call. A tool
 /// entry emits two events and every call ends the turn with one more, so the entry cap keeps
@@ -89,37 +90,37 @@ async fn clear_revival_pending(session_service: &SessionService, id: &str) {
     }
 }
 
-/// Whether `method` belongs to this module's async dispatch.
-pub(crate) fn handles(method: &str) -> bool {
-    matches!(
-        method,
-        "acp.capabilities.get"
-            | "sessions.message.send"
-            | "acp.capabilities.probe"
-            | "sessions.create"
-            | "sessions.turn.send"
-            | "sessions.last_turn.get"
-            | "sessions.transcript.append"
-    )
-}
+impl SessionRpc for SessionRpcDeps {
+    fn call<'a>(
+        self: Arc<Self>,
+        ctx: &'a PluginRpcContext,
+        method: &'a str,
+        params: &'a Value,
+    ) -> BoxFuture<'a, Result<Value, DispatchError>> {
+        Box::pin(async move { dispatch(&self, ctx, method, params).await })
+    }
 
-/// The base capability a session method requires. Exposed so the host can
-/// authorize before consulting the session dependencies, keeping the authz
-/// result identical whether or not the service happens to be wired up.
-pub(crate) fn required_capability(method: &str) -> Option<&'static str> {
-    match method {
-        "acp.capabilities.get" => Some(CAP_ACP_CAPABILITIES_READ),
-        "acp.capabilities.probe" => Some(CAP_ACP_CAPABILITIES_PROBE),
-        "sessions.create" => Some(CAP_SESSION_CREATE),
-        "sessions.turn.send" => Some(CAP_SESSION_PROMPT),
-        "sessions.message.send" => Some(CAP_SESSION_MESSAGE),
-        "sessions.last_turn.get" => Some(CAP_SESSION_TRANSCRIPT_READ),
-        "sessions.transcript.append" => Some(CAP_SESSION_TRANSCRIPT_PROVIDE),
-        _ => None,
+    fn start_errors(&self) -> Arc<ControlStateCache> {
+        Arc::clone(&self.session_service.acp_control_cache)
+    }
+
+    fn worker_stopped<'a>(&'a self, plugin_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let mut instances = self.session_service.instances.write().await;
+            for inst in instances.iter_mut() {
+                if inst.created_by_plugin.as_deref() == Some(plugin_id) {
+                    inst.plugin_revival_pending = false;
+                }
+            }
+        })
+    }
+
+    fn ask_user(&self) -> &dyn crate::plugin::ask_user::AskUser {
+        self.session_service.as_ref()
     }
 }
 
-pub(crate) async fn dispatch(
+async fn dispatch(
     deps: &Arc<SessionRpcDeps>,
     ctx: &PluginRpcContext,
     method: &str,
@@ -610,6 +611,7 @@ async fn admit_and_create(
         fork_workspace: None,
         session_id: None,
         progress: None,
+        requested: None,
         cli: None,
     };
 
@@ -1068,7 +1070,7 @@ async fn append_transcript(
             .ok_or_else(session_not_found)?;
         (
             !inst.is_structured(),
-            super::agent_integration::transcript_provider(inst)
+            crate::plugin::agent_integration::transcript_provider(inst)
                 .map(|agent| agent.plugin_id().to_string()),
         )
     };
@@ -1371,14 +1373,6 @@ async fn within_deadline<T: Send + 'static>(
         ))),
         Err(_) => Err(delivery_timeout()),
     }
-}
-
-pub(crate) fn delivery_timeout() -> DispatchError {
-    DispatchError::with_kind(
-        codes::SERVICE_UNAVAILABLE,
-        "delivery_timeout",
-        "delivery did not finish in time; the message may still have been delivered",
-    )
 }
 
 fn blocked_error(blocked: crate::session::StartBlocked) -> DispatchError {

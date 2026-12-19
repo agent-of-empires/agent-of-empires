@@ -603,7 +603,7 @@ fn plain(s: &str) -> String {
 
 /// `plain` for text shown on a single line: line breaks cannot start a second
 /// one, and a tab becomes a space.
-fn plain_line(s: &str) -> String {
+pub(crate) fn plain_line(s: &str) -> String {
     plain(s).replace('\n', "\u{fffd}").replace('\t', " ")
 }
 
@@ -2374,6 +2374,13 @@ impl SuggestionsFeed {
             }
         }
         Some(format!("Starts with {}", parts.join(" · ")))
+    }
+
+    /// Provider display name for `id`, sanitized for one line, falling back to
+    /// the id when no provider in the loaded snapshot carries a name.
+    pub(super) fn provider_label(&self, id: &str) -> String {
+        self.provider(id)
+            .map_or_else(|| plain_line(id), |p| plain_line(&p.name))
     }
 
     /// The provider's name and the item's `source_url` when it is an

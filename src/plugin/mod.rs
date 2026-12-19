@@ -33,7 +33,7 @@ pub(crate) mod phone_push;
 pub mod protocol;
 pub mod provider_call;
 pub mod sandbox;
-pub mod session_api;
+pub(crate) mod session_rpc;
 pub mod suggestions;
 pub mod ui_state;
 pub mod worker_call;

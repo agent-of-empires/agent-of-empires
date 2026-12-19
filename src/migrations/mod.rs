@@ -9,7 +9,7 @@ pub mod progress;
 pub(crate) mod recovery;
 mod sessions_file;
 pub(crate) mod setting_notices;
-mod store_fs;
+pub(crate) mod store_fs;
 #[cfg(test)]
 mod test_cases;
 mod v001_xdg_linux;
@@ -105,13 +105,7 @@ mod hook_fixtures {
     use tempfile::TempDir;
 
     pub(super) fn unset_agent_home_env() -> EnvGuard {
-        EnvGuard::unset(&[
-            "CODEX_HOME",
-            "CLAUDE_CONFIG_DIR",
-            "CURSOR_CONFIG_DIR",
-            "GEMINI_CONFIG_DIR",
-            "QWEN_CONFIG_DIR",
-        ])
+        EnvGuard::unset(crate::session::test_support::AGENT_CONFIG_DIR_VARS)
     }
 
     pub(super) fn setup_dirs() -> (TempDir, PathBuf, PathBuf) {

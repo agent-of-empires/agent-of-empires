@@ -318,6 +318,8 @@ function AcpChrome({
     hasEverOpened: ctx.hasEverOpened,
     localInflight: state.inflightPromptIds.length > 0,
   });
+  const focusAfterLeaving = () =>
+    focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse);
 
   return (
     <StructuredViewRoot active={view.active}>
@@ -495,13 +497,7 @@ function AcpChrome({
                   recreateContainer={view.recreateContainer}
                   onSwitchToTerminal={view.onSwitchToTerminal}
                   // The composer stays mounted through recovery, so nothing else takes focus when the card goes.
-                  onLeaveWithFocus={() =>
-                    focusAfterCard(
-                      document.getElementById(`conversation-composer-${sessionId}`),
-                      viewportRef.current,
-                      isCoarse,
-                    )
-                  }
+                  onLeaveWithFocus={focusAfterLeaving}
                 />
               )}
               {session.card === "container-gone" && state.startupError && (
@@ -566,6 +562,7 @@ function AcpChrome({
               session={session}
               workerDown={workerDown}
               workerStarting={workerStarting}
+              onQueueEmptiedWithFocus={focusAfterLeaving}
             />
           )}
         </div>
@@ -590,6 +587,7 @@ function ComposerDock({
   session,
   workerDown,
   workerStarting,
+  onQueueEmptiedWithFocus,
 }: {
   view: Props;
   ctx: AcpContext;
@@ -606,6 +604,7 @@ function ComposerDock({
   session: SessionState;
   workerDown: boolean;
   workerStarting: boolean;
+  onQueueEmptiedWithFocus: () => void;
 }) {
   const { sessionId, acpWorkerState, acpAgent, acpProvider } = view;
   const { state, status } = ctx;
@@ -630,6 +629,8 @@ function ComposerDock({
   const serverDown = useServerDown();
   const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
+  // The composer's Send is off for an unconfirmed Clear, so the other ways to send are off too.
+  const clearPaused = ctx.queueClearState !== null && ctx.queueClearState !== "pending";
   // Keep planning hands the reply to the composer, opening it first when a phone has it folded away. It expands
   // rather than toggles: a late reply runs this from an older render, after the user may have opened it already.
   const focusComposer = () => {
@@ -683,6 +684,7 @@ function ComposerDock({
         blockedReason={blockedReason}
         soloAliases={soloAliases}
         agent={agent}
+        onEmptiedWithFocus={onQueueEmptiedWithFocus}
       />
 
       <RejectedPromptsStrip
@@ -713,7 +715,7 @@ function ComposerDock({
         onDismiss={ctx.dismissPrimer}
       />
 
-      {!blockedReason && (
+      {!blockedReason && !clearPaused && (
         <CompactionReminderBanner
           state={state}
           onCompact={() => ctx.sendPrompt("/compact")}
@@ -733,7 +735,9 @@ function ComposerDock({
               ? "This session is offline. Reconnect before using voice."
               : view.serverReadOnly
                 ? "This dashboard is read-only, so it cannot send a command."
-                : blockedReason
+                : clearPaused
+                  ? "Clear is unconfirmed. Sending is paused."
+                  : blockedReason
           }
           onSend={(text) => {
             // The banner on screen belongs to an earlier send, so a refusal of this one

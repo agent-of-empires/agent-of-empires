@@ -21,7 +21,7 @@ const sendPrompt = vi.hoisted(() =>
   ),
 );
 const unsentRows = vi.hoisted(() => ({
-  forgetUnsentPrompt: vi.fn(),
+  restoreUnsentPrompt: vi.fn(),
   markPromptNotSent: vi.fn(),
   keepNotSent: vi.fn(),
   showSendFailure: vi.fn(),
@@ -266,13 +266,13 @@ describe("AcpRuntime", () => {
     };
     const typed = (text: string) => ({ occupied: () => text.trim() !== "", load: vi.fn() });
     afterEach(() => {
-      unsentRows.forgetUnsentPrompt.mockClear();
+      unsentRows.restoreUnsentPrompt.mockClear();
       unsentRows.markPromptNotSent.mockClear();
       unsentRows.keepNotSent.mockClear();
       unsentRows.showSendFailure.mockClear();
     });
 
-    it("goes back in an empty field with its attachments, its row is dropped, and the strip says why", async () => {
+    it("goes back in an empty field with its attachments, and its row carries the message the strip says why", async () => {
       session.activity = [];
       const field = typed("");
       const release = answer(unsent("row-1", [staged]));
@@ -280,11 +280,17 @@ describe("AcpRuntime", () => {
       await flush();
       await click(view, "append");
       await release();
-      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-1");
+      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith(
+        "row-1",
+        "go",
+        [staged],
+        "Refused (400): too long",
+        "Could not send prompt (400). too long",
+      );
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(view)).toBe("staged.png");
-      expect(unsentRows.showSendFailure).toHaveBeenCalledWith("Could not send prompt (400). too long");
+      expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
     });
 
     it("stays Not sent while a reopened Session's stored files are loading, which stay as stored", async () => {
@@ -297,7 +303,7 @@ describe("AcpRuntime", () => {
       await click(view, "append");
       await release();
       expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1", "go", [staged], "Refused (400): too long");
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(field.load).not.toHaveBeenCalled();
       releaseReads();
       await vi.waitFor(() => expect(names(view)).toBe("stored.png"));
@@ -320,7 +326,7 @@ describe("AcpRuntime", () => {
       await release();
       expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1", "go", undefined, "Refused (400): too long");
       expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(field.load).not.toHaveBeenCalled();
       expect(window.localStorage.getItem("acp:draft:sess-unsent-typed")).toBe(saved);
     });
@@ -342,7 +348,7 @@ describe("AcpRuntime", () => {
       await release();
       await flush();
       expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-x", "go", [staged], "Refused (400): too long");
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(other.load).not.toHaveBeenCalled();
       expect(window.localStorage.getItem("acp:draft:sess-x")).toBeNull();
       expect(window.localStorage.getItem("acp:draft:sess-y")).toBeNull();
@@ -362,7 +368,13 @@ describe("AcpRuntime", () => {
       await release();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(reopened)).toBe("staged.png");
-      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-r");
+      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith(
+        "row-r",
+        "go",
+        [staged],
+        "Refused (400): too long",
+        "Could not send prompt (400). too long",
+      );
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
     });
 
@@ -378,7 +390,7 @@ describe("AcpRuntime", () => {
       expect(unsentRows.keepNotSent).toHaveBeenCalledWith("go", [staged], "Refused (400): too long");
       expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -394,7 +406,7 @@ describe("AcpRuntime", () => {
       await click(view, "append");
       await release();
       expect(field.load).not.toHaveBeenCalled();
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
     });
   });
@@ -418,6 +430,21 @@ describe("withOptimisticRows", () => {
       "second",
       "second-reply",
     ]);
+  });
+
+  it("shows a refused message's landed server row once, labelled Not sent", () => {
+    const carrier = { ...sent("hi", "hi", "notSent"), sendFailure: "Refused (403)" };
+    const out = withOptimisticRows(history, history, [carrier]);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ id: "hi", notSent: true, sendFailure: "Refused (403)" });
+  });
+
+  it("never places a restored carrier as its own row, and labels its landed server row once", () => {
+    const carrier = { ...sent("hi", "hi", "notSent"), restored: true as const };
+    expect(withOptimisticRows([], [], [carrier])).toEqual([]);
+    const out = withOptimisticRows(history, history, [carrier]);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ id: "hi", notSent: true });
   });
 
   it.each([

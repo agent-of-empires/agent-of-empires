@@ -63,12 +63,15 @@ export function CollapsibleSection({
   badge,
   children,
   defaultOpen = false,
+  onToggle,
 }: {
   title: string;
   subtitle?: string;
   badge?: string;
   children: React.ReactNode;
   defaultOpen?: boolean;
+  /** Lets a parent restore the fold after it unmounts it. */
+  onToggle?: (open: boolean) => void;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
@@ -76,7 +79,10 @@ export function CollapsibleSection({
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen(!open)}
+        onClick={() => {
+          setOpen(!open);
+          onToggle?.(!open);
+        }}
         className="flex items-center justify-between w-full min-h-12 px-4 py-3 hover:bg-surface-700/30 cursor-pointer transition-colors text-left"
       >
         <div className="flex items-center gap-2">

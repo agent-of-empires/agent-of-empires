@@ -1079,7 +1079,7 @@ describe("sendPrompt outcomes", () => {
     unmount();
   });
 
-  it("drops an unsent prompt's row, or keeps it labelled Not sent", async () => {
+  it("hides a restored unsent prompt's row, or keeps it labelled Not sent", async () => {
     calls = installAcpFakes(({ url }) =>
       url.includes("/acp/prompt") ? new Response("no", { status: 400 }) : undefined,
     );
@@ -1092,8 +1092,8 @@ describe("sendPrompt outcomes", () => {
       return outcome?.kind === "unsent" ? outcome.rowId! : "";
     };
     const dropped = await unsentRow("one");
-    act(() => result.current.forgetUnsentPrompt(dropped));
-    expect(result.current.state.optimisticRows.map((r) => r.id)).not.toContain(dropped);
+    act(() => result.current.restoreUnsentPrompt(dropped, "one"));
+    expect(result.current.state.optimisticRows.find((r) => r.id === dropped)).toMatchObject({ restored: true });
     const labelled = await unsentRow("two");
     act(() => result.current.markPromptNotSent(labelled, "two"));
     expect(result.current.state.optimisticRows.find((r) => r.id === labelled)).toMatchObject({
@@ -1208,6 +1208,16 @@ describe("sendPrompt outcomes", () => {
     hook.unmount();
   });
 
+  it("keeps a replayed delivery_unknown row labelled Not confirmed when the queue lists nothing", async () => {
+    calls = installAcpFakes(({ url }) =>
+      url.includes("/acp/prompt") ? json({ disposition: "replayed", outcome: "delivery_unknown" }, 202) : undefined,
+    );
+    const { result } = await openSession("s-replayed-unknown");
+    const outcome = await act(() => result.current.sendPrompt("hello"));
+    expect(outcome).toMatchObject({ kind: "uncertain" });
+    expect(result.current.state.optimisticRows).toMatchObject([{ text: "hello", unconfirmed: true }]);
+  });
+
   it("keeps a queued reset visible when a fresh submission replays an uncertain handoff", async () => {
     const reply = Promise.withResolvers<Response>();
     const rows: ServerQueuedPrompt[] = [];
@@ -1225,7 +1235,7 @@ describe("sendPrompt outcomes", () => {
       return undefined;
     });
     const { result } = await openSession("sess-held-reset-replay");
-    let sending = Promise.resolve();
+    let sending: ReturnType<typeof result.current.sendPrompt> = Promise.resolve({ kind: "refused", message: "" });
     act(() => {
       sending = result.current.sendPrompt("/clear");
     });
@@ -1235,17 +1245,19 @@ describe("sendPrompt outcomes", () => {
       expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear" }]);
     });
     await flushAsync();
+    let outcome: Awaited<typeof sending> | undefined;
     const lists = () => calls.filter((call) => call.method === "GET" && call.url.endsWith("/queue")).length;
     const listed = lists();
     rows[0]!.held = true;
     await act(async () => {
       reply.resolve(json({ disposition: "replayed", outcome: "delivery_unknown" }, 202));
-      await sending;
+      outcome = await sending;
     });
+    expect(outcome).toMatchObject({ kind: "uncertain" });
     await waitFor(() => {
       expect(lists()).toBeGreaterThan(listed);
       expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear", held: true }]);
-      expect(result.current.state.interactionError?.message).toMatch(/could not confirm delivery/i);
+      expect(result.current.state.interactionError).toBeNull();
     });
     act(() => result.current.removeQueuedPrompt(rows[0]!.id));
     expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, held: true }]);
@@ -1815,8 +1827,12 @@ describe("server queue", () => {
     hook.unmount();
     const reopened = await openSession(id);
     expect(reopened.result.current.queueClearState).toBe("resumable");
-    await reopened.result.current.sendPrompt("/compact");
-    expect(reportError).toHaveBeenCalledWith("Clear is unconfirmed. Your message was not sent.");
+    await expect(reopened.result.current.sendPrompt("/compact")).resolves.toMatchObject({
+      kind: "unsent",
+      text: "/compact",
+      rowId: null,
+      message: "Clear is unconfirmed. Your message was not sent.",
+    });
 
     serverQueue.clear();
     serverQueue.set("current", row("current", "current server row"));
@@ -3351,12 +3367,12 @@ describe("retryRejectedPrompt (#5662)", () => {
     });
   });
 
-  it("says why in the strip and drops its row when the Daemon refuses the Retry", async () => {
+  it("says why in the strip and hides its row when the Daemon refuses the Retry", async () => {
     const png = () => blobResponse(new Uint8Array([112, 110, 103]));
     const result = await rejectedThenRetry("look at this", png, () => new Response("too long", { status: 400 }));
     expect(posts("/acp/prompt")).toHaveLength(1);
     expect(result.current.state.interactionError?.message).toBe("Could not send prompt (400). too long");
-    expect(result.current.state.optimisticRows).toEqual([]);
+    expect(result.current.state.optimisticRows).toMatchObject([{ notSent: true, restored: true }]);
     expect(result.current.state.rejectedPrompts).toHaveLength(1);
   });
 

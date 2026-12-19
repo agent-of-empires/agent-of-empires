@@ -167,15 +167,15 @@ fn live_mode_ends_once_a_shell_replaced_the_agent() {
     tmux(&["new-session", "-d", "-s", fixture.name(), "exec cat"]);
     let pane = only_pane_id(fixture.name());
     wait_for_pane_command(&pane, "cat");
-    env.view.live_send_worker = Some(LiveSendWorker::spawn(
+    let session = crate::tmux::Session::from_name(fixture.name());
+    env.view.live_send_worker = Some(LiveSendWorker::spawn_for_pane(
         fixture.name().to_string(),
         None,
         crate::tui::session_feed::NativeLease::valid_for_test(),
         None,
+        Some(session.observe_input_pane(&pane).unwrap()),
         true,
     ));
-    // The worker looks at the pane before it takes the size lock, and frees it as it stops.
-    let session = crate::tmux::Session::from_name(fixture.name());
     let wait_for_lock = |held: bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while session.size_owner().is_some() != held {
@@ -368,6 +368,11 @@ fn recovered_live_send_previews_and_types_into_the_same_pane() {
             LiveSendTarget::Agent,
             NativeLease::valid_for_test(),
             Some(crate::tmux::test_helpers::observe_test_agent(name, pane)),
+            Some(
+                crate::tmux::Session::from_name(name)
+                    .observe_input_pane(pane)
+                    .unwrap(),
+            ),
         )
         .expect("enter recovered live send");
     };
@@ -1176,6 +1181,7 @@ fn a_refused_send_keeps_its_text() {
                     agent_process_confirmed: false,
                     agent_pane_id: None,
                     agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };
@@ -1493,6 +1499,7 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                     agent_process_confirmed: false,
                     agent_pane_id: None,
                     agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };

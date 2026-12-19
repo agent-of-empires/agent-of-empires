@@ -111,8 +111,11 @@ async fn right_click_trashed_row_offers_restore() {
     assert!(env.view.handle_right_click(5, row));
     let menu = env.view.context_menu.as_ref().expect("menu open");
     assert_eq!(
-        menu.items_for_test(),
-        &[
+        menu.items_for_test()
+            .iter()
+            .map(|(action, label)| (*action, label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
             (ContextMenuAction::Restore, "Restore"),
             (ContextMenuAction::Delete, "Delete"),
         ]
@@ -407,7 +410,7 @@ fn right_click_on_empty_sidebar_opens_empty_menu() {
     let labels: Vec<String> = menu
         .items_for_test()
         .iter()
-        .map(|(_, label)| (*label).to_string())
+        .map(|(_, label)| label.clone())
         .collect();
     assert_eq!(
         labels,

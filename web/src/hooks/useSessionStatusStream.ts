@@ -11,7 +11,8 @@ import { useSnapshotStore } from "./useSnapshotStore";
 
 export interface SessionStatusStreamHandlers {
   /** `cursor` is the snapshot that already includes the move. */
-  onStatus: (id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => void;
+  /** `lastIdleAt` is the published row's, from the same snapshot as `cursor`. */
+  onStatus: (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => void;
   onSoundDue: (id: string, event: StatusSoundEvent) => void;
   /** The stream is (re)established or lost events; refetch the full list. */
   onResync: () => void;
@@ -65,7 +66,15 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       };
       socket.onmessage = (e) => {
         if (stopped || ws !== socket) return;
-        let frame: { kind?: string; id?: string; status?: string; event?: string; epoch?: string; revision?: string };
+        let frame: {
+          kind?: string;
+          id?: string;
+          status?: string;
+          last_idle_at?: unknown;
+          event?: string;
+          epoch?: string;
+          revision?: string;
+        };
         try {
           frame = JSON.parse(String(e.data));
         } catch {
@@ -84,10 +93,12 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
           frame.epoch &&
           /^\d+$/.test(frame.revision ?? "")
         ) {
-          h.onStatus(frame.id, frame.status as SessionResponse["status"], {
-            epoch: frame.epoch,
-            revision: BigInt(frame.revision!),
-          });
+          h.onStatus(
+            frame.id,
+            frame.status as SessionResponse["status"],
+            { epoch: frame.epoch, revision: BigInt(frame.revision!) },
+            typeof frame.last_idle_at === "string" ? frame.last_idle_at : undefined,
+          );
         } else if (frame.kind === "sound_due" && frame.id && SOUND_EVENTS.includes(frame.event ?? "")) {
           h.onSoundDue(frame.id, frame.event as StatusSoundEvent);
         }

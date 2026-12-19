@@ -152,6 +152,9 @@ pub struct RuntimeInfo {
     /// Supports the epoch- and profile-fenced Terminal stop route.
     #[serde(default)]
     pub cli_terminal_stop: bool,
+    /// Supports Terminal start with selection fencing and physical pane admission.
+    #[serde(default)]
+    pub cli_terminal_start: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

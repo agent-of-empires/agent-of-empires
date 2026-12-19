@@ -717,56 +717,113 @@ fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
 }
 
 async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
+    use crate::acp::client::HttpClient;
+    use crate::cli::daemon_start::require_config_daemon;
+    use crate::daemon::{StartSessionBody, TerminalSize, TerminalStartOutcome};
 
-    let (instances, _groups) = storage.load_with_groups()?;
-    let inst = super::resolve_session(&args.identifier, &instances)?;
-    bail_if_acp(inst, "start")?;
-    let mut working = inst.clone();
-    working.source_profile = profile.to_string();
-
-    let _ = working.start_with_size_opts(crate::terminal::get_size(), false)?;
-
-    let file_watch = crate::file_watch::FileWatchService::noop();
-    crate::session::sync::capture_launched_session_id_blocking(
-        &mut working,
-        &file_watch,
-        crate::session::sync::CLI_SESSION_ID_CAPTURE_TIMEOUT,
-        true,
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
     );
-
-    let title = working.title.clone();
-    let id = working.id.clone();
-
-    let _merge_lock = storage
-        .acquire_instance_lifecycle_lock(&id)
-        .context("failed to acquire instance start merge lock")?;
-    let landed = storage.update(|instances, _groups| {
-        if let Some(stored) = instances.iter_mut().find(|i| i.id == id) {
-            stored.merge_post_start(&working);
-            Ok(true)
+    let endpoint = require_config_daemon()
+        .await
+        .map_err(|error| sanitize_start_error(error.into()))?;
+    let local = endpoint.unix_path().is_some();
+    let client = HttpClient::new(endpoint).map_err(|error| sanitize_start_error(error.into()))?;
+    let daemon = client
+        .daemon_client()
+        .await
+        .map_err(|error| sanitize_start_error(error.into()))?;
+    let (daemon, info, row) =
+        row_from_snapshot(daemon, Some(profile), pick_by_identifier(&args.identifier))
+            .await
+            .map_err(sanitize_start_error)?;
+    bail_if_structured(row.view == crate::daemon::View::Structured, "start")?;
+    anyhow::ensure!(
+        info.cli_terminal_start,
+        "Daemon does not support CLI Terminal start; upgrade it if needed, then run `aoe serve --restart` on the Daemon host, or restart its foreground process or service"
+    );
+    if local {
+        verify_terminal_socket(info.tmux_socket.as_deref(), "started")?;
+    }
+    let size = crate::terminal::get_size().and_then(|(cols, rows)| {
+        Some(TerminalSize {
+            cols: std::num::NonZeroU16::new(cols)?,
+            rows: std::num::NonZeroU16::new(rows)?,
+        })
+    });
+    let receipt = daemon
+        .start_terminal_session(&row.id, StartSessionBody { size }, row.profile, &info.epoch)
+        .await
+        .map_err(|error| start_refusal(error, &row.id))?;
+    let title = super::terminal_text(&row.title);
+    println!("✓ Started session: {title}");
+    if let TerminalStartOutcome::AssociationReplaced {
+        prior_session_id,
+        after_failed_resume,
+    } = receipt.outcome
+    {
+        let reason = if after_failed_resume {
+            " after a failed resume"
         } else {
-            tracing::warn!(
-                target: "session.cli",
-                session_id = %id,
-                "session row removed by peer between phase 1 and phase 3 of start; tmux session is now orphan"
-            );
-            Ok(false)
-        }
-    })?;
-    if !landed {
-        bail!(
-            "Session {} was removed by another process before start could land; tmux session is now orphan",
-            title
+            ""
+        };
+        println!(
+            "AoE replaced its association with conversation {}{reason}. The original transcript was not deleted.",
+            super::terminal_text(&prior_session_id),
         );
     }
-
-    println!("✓ Started session: {}", title);
     Ok(())
 }
 
+fn sanitize_start_error(error: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{}", super::terminal_text(&format!("{error:#}")))
+}
+
+fn start_refusal(error: DaemonClientError, id: &str) -> anyhow::Error {
+    match error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::StaleTarget),
+            ..
+        } => anyhow::anyhow!("The selected Terminal session changed; nothing was started"),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::StartFailed | ApiErrorCode::BeforeStartHookFailed),
+            ..
+        } => refusal(error),
+        DaemonClientError::Status { status, .. }
+            if status.is_server_error()
+                || status.is_redirection()
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT =>
+        {
+            unknown_start_outcome(error, id)
+        }
+        DaemonClientError::Transport
+        | DaemonClientError::UnixTransport
+        | DaemonClientError::Timeout
+        | DaemonClientError::InvalidMutationReceipt
+        | DaemonClientError::AuthenticatedDecode
+        | DaemonClientError::Decode(_)
+        | DaemonClientError::ResponseTooLarge { .. } => unknown_start_outcome(error, id),
+        error => refusal(error),
+    }
+}
+
+fn unknown_start_outcome(error: DaemonClientError, id: &str) -> anyhow::Error {
+    sanitize_start_error(anyhow::Error::new(error)).context(format!(
+        "Start outcome unconfirmed for session '{}'; pass its ID to `aoe session show` with the same Daemon and profile before retrying",
+        super::terminal_text(id),
+    ))
+}
+
 fn bail_if_acp(inst: &crate::session::Instance, verb: &str) -> Result<()> {
-    if inst.is_structured() {
+    bail_if_structured(inst.is_structured(), verb)
+}
+
+fn bail_if_structured(structured: bool, verb: &str) -> Result<()> {
+    if structured {
         bail!(
             "structured view sessions are managed by `aoe serve`; \
              cannot `aoe session {verb}` from the CLI.\n\
@@ -1066,23 +1123,7 @@ async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         "Daemon does not support CLI Terminal stop; upgrade the Daemon"
     );
     if local {
-        let socket = info
-            .tmux_socket
-            .as_deref()
-            .context("The Daemon's tmux socket is unknown")?;
-        let expected = std::path::Path::new(socket);
-        let matches = crate::tmux::native_socket_locator().is_some_and(|local| {
-            local == expected
-                || local.canonicalize().is_ok_and(|local| {
-                    expected
-                        .canonicalize()
-                        .is_ok_and(|expected| local == expected)
-                })
-        });
-        anyhow::ensure!(
-            matches,
-            "The CLI and Daemon use different tmux sockets or the CLI socket could not be verified; nothing was stopped"
-        );
+        verify_terminal_socket(info.tmux_socket.as_deref(), "stopped")?;
     }
     let result = daemon
         .stop_terminal_session(
@@ -1112,6 +1153,23 @@ async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         }
         StopTerminalOutcome::Stopped => println!("✓ Stopped session: {}", row.title),
     }
+    Ok(())
+}
+
+fn verify_terminal_socket(socket: Option<&str>, action: &str) -> Result<()> {
+    let expected = std::path::Path::new(socket.context("The Daemon's tmux socket is unknown")?);
+    let matches = crate::tmux::native_socket_locator().is_some_and(|local| {
+        local == expected
+            || local.canonicalize().is_ok_and(|local| {
+                expected
+                    .canonicalize()
+                    .is_ok_and(|expected| local == expected)
+            })
+    });
+    anyhow::ensure!(
+        matches,
+        "The CLI and Daemon use different tmux sockets or the CLI socket could not be verified; nothing was {action}"
+    );
     Ok(())
 }
 
@@ -1695,26 +1753,7 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
         (String::new(), "stopped".to_string())
     } else {
         let raw = tmux_session.capture_pane(args.lines)?;
-        let rules_tool =
-            crate::tmux::status_rules::detection_tool(profile, &inst.tool, &inst.detect_as);
-        let status = if let Some((status, _)) =
-            inst.detect_pane_now(profile, &tmux_session, Some((&raw, args.lines)), None)
-        {
-            status.unwrap_or(inst.status)
-        } else {
-            let hook = crate::hooks::read_hook_status(&inst.id)
-                .map(|status| crate::tmux::detect::HookObservation {
-                    status,
-                    age: crate::hooks::read_hook_status_age(&inst.id),
-                })
-                .filter(|_| !crate::tmux::status_rules::has_rules(profile, &rules_tool));
-            match hook {
-                Some(hook) => hook.status,
-                None => tmux_session
-                    .detect_status(profile, &rules_tool)
-                    .unwrap_or_default(),
-            }
-        };
+        let status = captured_status(profile, inst, &tmux_session, &raw, args.lines);
         let content = if args.strip_ansi {
             crate::tmux::utils::strip_ansi(&raw)
         } else {
@@ -1738,6 +1777,37 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The status shown beside a capture. A dead pane is an error whatever its last frame reads as,
+/// as in the status poll.
+fn captured_status(
+    profile: &str,
+    inst: &Instance,
+    session: &crate::tmux::Session,
+    raw: &str,
+    lines: usize,
+) -> Status {
+    let status = if let Some((status, _)) =
+        inst.detect_pane_now(profile, session, Some((raw, lines)), None)
+    {
+        status.unwrap_or(inst.status)
+    } else {
+        let rules_tool =
+            crate::tmux::status_rules::detection_tool(profile, &inst.tool, &inst.detect_as);
+        let hook = crate::hooks::read_hook_status(&inst.id)
+            .filter(|_| !crate::tmux::status_rules::has_rules(profile, &rules_tool));
+        match hook {
+            Some(status) => status,
+            None => session
+                .detect_status(profile, &rules_tool)
+                .unwrap_or_default(),
+        }
+    };
+    match status {
+        Status::Idle | Status::Running | Status::Waiting if session.is_pane_dead() => Status::Error,
+        other => other,
+    }
 }
 
 fn rename_success_message(
@@ -3075,49 +3145,45 @@ mod target_filter_tests {
     }
 }
 
-/// #4116: CLI start and restart refuse an archived or trashed session.
 #[cfg(test)]
-mod start_blocked_tests {
-    use super::{restart_session, start_session, SessionIdArgs};
+mod restart_blocked_tests {
+    use super::{restart_session, SessionIdArgs};
     use crate::session::{Instance, Storage};
     use serial_test::serial;
 
     #[tokio::test]
     #[serial]
-    async fn start_and_restart_refuse_archived_and_trashed_sessions() {
+    async fn restart_refuses_archived_and_trashed_sessions() {
         let shelves: [(fn(&mut Instance), &str); 2] = [
             (Instance::archive, "session is archived; unarchive it first"),
             (Instance::trash, "session is in trash; restore it first"),
         ];
         for (shelve, message) in shelves {
-            for restart in [false, true] {
-                let temp = tempfile::tempdir().unwrap();
-                let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-                let profile = "start-blocked";
-                let mut inst = Instance::new("shelved", "/tmp/x");
-                shelve(&mut inst);
-                let id = inst.id.clone();
-                Storage::new_unwatched(profile)
-                    .unwrap()
-                    .update(|rows, _| {
-                        *rows = vec![inst.clone()];
-                        Ok(())
-                    })
-                    .unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let profile = "restart-blocked";
+            let mut inst = Instance::new("shelved", "/tmp/x");
+            shelve(&mut inst);
+            let id = inst.id.clone();
+            Storage::new_unwatched(profile)
+                .unwrap()
+                .update(|rows, _| {
+                    *rows = vec![inst.clone()];
+                    Ok(())
+                })
+                .unwrap();
 
-                let args = SessionIdArgs {
+            let err = restart_session(
+                profile,
+                SessionIdArgs {
                     identifier: id.clone(),
-                };
-                let err = if restart {
-                    restart_session(profile, args).await
-                } else {
-                    start_session(profile, args).await
-                }
-                .unwrap_err();
-                assert_eq!(err.to_string(), message, "restart={restart}");
-                let tmux = crate::tmux::Session::new(&id, &inst.title).unwrap();
-                assert!(!tmux.exists());
-            }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.to_string(), message);
+            let tmux = crate::tmux::Session::new(&id, &inst.title).unwrap();
+            assert!(!tmux.exists());
         }
     }
 }
@@ -3528,6 +3594,81 @@ mod import_tests {
             ("id-4", false),
         ] {
             assert_eq!(already_imported(&instances, id), claimed, "{id}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod dead_pane_tests {
+    use super::captured_status;
+    use crate::session::{Instance, Status};
+    use crate::tmux::test_helpers::{
+        only_pane_id, require_tmux, settle_server, wait_for_pane_dead, TmuxTestSession,
+    };
+
+    /// A dead pane is an error to the status poll and to `session capture`, whatever its last
+    /// frame shows; a live one keeps the status that frame gives it.
+    #[test]
+    #[serial_test::serial]
+    fn a_dead_pane_is_an_error_to_the_poll_and_to_a_capture() {
+        require_tmux!();
+        const VIEWER: &str = "Showing detailed transcript \u{b7} ctrl+o to toggle";
+        const DIALOG: &str =
+            "Do you want to proceed?\n  \u{276f} 1. Yes\n    2. No\n\n  Esc to cancel";
+        let home = crate::session::test_support::isolate_app_dir();
+        let frame = home.path().join("frame.txt");
+        // (agent, last frame, status before, dead, want); kiro has no manifest.
+        for (tool, screen, before, dead, want) in [
+            ("claude", VIEWER, Status::Running, true, Status::Error),
+            ("claude", VIEWER, Status::Running, false, Status::Running),
+            ("claude", DIALOG, Status::Idle, true, Status::Error),
+            ("claude", DIALOG, Status::Idle, false, Status::Waiting),
+            ("kiro", "Kiro", Status::Running, true, Status::Error),
+            ("kiro", "Kiro", Status::Running, false, Status::Idle),
+        ] {
+            let case = format!("{tool} dead={dead} {screen:?}");
+            // tmux scrolls the top line away when it reports the death.
+            std::fs::write(&frame, format!("\n\n{screen}")).unwrap();
+            let mut inst = Instance::new("dead pane", "/tmp/dead-pane");
+            inst.tool = tool.into();
+            inst.source_profile = "default".into();
+            inst.status = before;
+            let session = inst.tmux_session().unwrap();
+            settle_server();
+            let _guard = TmuxTestSession::from_name(session.name());
+            let script = format!("cat '{}'; exec cat", frame.display());
+            let mut args: Vec<String> = ["new-session", "-d", "-s", session.name()]
+                .into_iter()
+                .chain(["-x", "120", "-y", "40", &script])
+                .map(str::to_owned)
+                .collect();
+            crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
+            let tmux = |args: &[&str]| {
+                let done = crate::tmux::tmux_command().args(args).status().unwrap();
+                assert!(done.success(), "{case}: {args:?}");
+            };
+            tmux(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            let pane = only_pane_id(session.name());
+            let painted = screen.lines().last().unwrap().trim();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !session.capture_pane(50).unwrap().contains(painted) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{case}: never painted"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if dead {
+                tmux(&["set-option", "-p", "-t", &pane, "remain-on-exit", "on"]);
+                tmux(&["send-keys", "-t", &pane, "C-d"]);
+                wait_for_pane_dead(&pane);
+            }
+            crate::tmux::refresh_session_cache();
+
+            let raw = session.capture_pane(50).unwrap();
+            let captured = captured_status("default", &inst, &session, &raw, 50);
+            inst.update_status_with_metadata(None, Some(session.name()));
+            assert_eq!((inst.status, captured), (want, want), "{case}: {raw}");
         }
     }
 }

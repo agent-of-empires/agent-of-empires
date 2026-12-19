@@ -1371,7 +1371,7 @@ mod tests {
     #[serial_test::serial]
     fn a_worker_launched_under_an_older_spec_cannot_publish_or_report() {
         let _guard = crate::session::test_support::isolate_app_dir();
-        let _reload = crate::server::api::suggestions_tests::register_provider();
+        let _reload = crate::plugin::suggestions::test_support::register_provider();
         let tmp = tempfile::tempdir().unwrap();
         let state = state(tmp.path());
         let generation = state.begin_ui_generation("acme.gh");
@@ -1409,7 +1409,7 @@ mod tests {
     #[serial_test::serial]
     fn an_error_report_ends_the_refresh() {
         let _guard = crate::session::test_support::isolate_app_dir();
-        let _reload = crate::server::api::suggestions_tests::register_provider();
+        let _reload = crate::plugin::suggestions::test_support::register_provider();
         let tmp = tempfile::tempdir().unwrap();
         let state = state(tmp.path());
         let worker = provider_ctx(state.begin_ui_generation("acme.gh"));

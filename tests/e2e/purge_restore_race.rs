@@ -8,8 +8,12 @@ use serial_test::parallel;
 use crate::harness::TuiTestHarness;
 
 fn write_sessions(h: &TuiTestHarness, v: &serde_json::Value) {
-    std::fs::write(h.sessions_path(), serde_json::to_string_pretty(v).unwrap())
-        .expect("write sessions.json");
+    let path = h.sessions_path();
+    // Model a peer commit: the watching Daemon must not see partial JSON.
+    let mut pending =
+        tempfile::NamedTempFile::new_in(path.parent().unwrap()).expect("stage sessions.json");
+    serde_json::to_writer_pretty(pending.as_file_mut(), v).expect("write complete sessions.json");
+    pending.persist(path).expect("publish sessions.json");
 }
 
 fn row_title<'a>(v: &'a serde_json::Value, title: &str) -> Option<&'a serde_json::Value> {
