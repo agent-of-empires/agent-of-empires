@@ -1,20 +1,8 @@
 //! Attach a repo to a session that already exists, by converting it into a
 //! multi-repo workspace (#3103).
 //!
-//! Creation-time multi-repo lives in [`super::builder::create_workspace`], which
-//! lays every repo out under one aoe-created workspace directory. That shape used
-//! to be reachable only at creation, so realizing mid-task that you also need the
-//! frontend repo meant destroying the session. This module is the post-creation
-//! counterpart, and it produces the *same* shape: after attaching, a session is
-//! indistinguishable from one created multi-repo, with both repos side by side in
-//! one workspace directory and `workspace_info.repos` listing them.
-//!
-//! Converting rather than keeping a second list of "attached" repos is the whole
-//! design. The alternative, leaving the session where it is and pointing the agent
-//! at a worktree parked somewhere else, needs the ACP `additional_directories`
-//! capability, a sandbox path-map entry per extra root, and a degradation path for
-//! agents that do not advertise it, and it still leaves a session that only half
-//! looks multi-repo. Landing both repos under the session `cwd` needs none of that.
+//! Both creation and attachment record every checkout in `workspace_info.repos`.
+//! Without exclusive rename the primary can remain outside the workspace.
 //!
 //! Three starting shapes, one result:
 //!
@@ -826,12 +814,24 @@ fn reserve_private_directory(parent: &Path, preferred: &Path) -> Result<Anchored
     let name = preferred.file_name().context("missing directory name")?;
     let mut prefix = name.to_os_string();
     prefix.push("-");
-    let directory = tempfile::Builder::new()
-        .prefix(&prefix)
-        .tempdir_in(parent)?;
+    let directory = private_attachment_dir(&prefix, parent)?;
     let anchor = AnchoredDir::open_traversal(directory.path())?;
     let _ = directory.keep();
     Ok(anchor)
+}
+
+fn private_attachment_dir(prefix: &std::ffi::OsStr, parent: &Path) -> Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    anyhow::ensure!(
+        directory.path().metadata()?.permissions().mode() & 0o077 == 0,
+        "filesystem did not reserve a private attachment directory at {}",
+        directory.path().display()
+    );
+    Ok(directory)
 }
 
 fn supports_exclusive_placement(path: &Path) -> Result<bool> {
@@ -1136,9 +1136,7 @@ struct CheckoutStaging {
 
 impl CheckoutStaging {
     fn new(parent: &AnchoredDir) -> Result<Self> {
-        let staging = tempfile::Builder::new()
-            .prefix(".aoe-attach-")
-            .tempdir_in(parent.path())?;
+        let staging = private_attachment_dir(std::ffi::OsStr::new(".aoe-attach-"), parent.path())?;
         let parent = AnchoredDir::open_traversal(staging.path())?;
         let _ = staging.keep();
         Ok(Self {
@@ -1698,6 +1696,7 @@ pub struct Quiesced {
     /// Lifecycle generation committed by this conversion's own pane stop.
     /// `None` when no pane was stopped; never inferred from a later reload.
     pub lifecycle_generation: Option<u64>,
+    pub original_identity: Option<super::DirectoryIdentity>,
 }
 
 /// Stop everything holding the session's current working directory.
@@ -1718,7 +1717,12 @@ pub(crate) fn quiesce_for_conversion(
     storage: &dyn super::SessionStore,
     instance: &super::Instance,
 ) -> Result<Quiesced> {
-    let mut quiesced = Quiesced::default();
+    let mut quiesced = Quiesced {
+        original_identity: Some(
+            AnchoredDir::open_traversal(Path::new(&instance.project_path))?.directory_identity()?,
+        ),
+        ..Quiesced::default()
+    };
 
     // The worker registry only exists in a build with the structured view, and
     // without it there is no ACP worker to stop.
@@ -1761,17 +1765,34 @@ pub(crate) fn resume_after_conversion(
     storage: &dyn super::SessionStore,
     session_id: &str,
     quiesced: Quiesced,
+    original_path: Option<&Path>,
 ) -> (Vec<String>, Option<String>) {
     let mut warnings = Vec::new();
     let mut failure = None;
 
-    if quiesced.pane_was_live {
+    if quiesced.pane_was_live || original_path.is_some() && quiesced.worker_was_running {
         match storage
             .load()
             .ok()
             .and_then(|all| all.into_iter().find(|i| i.id == session_id))
         {
             Some(instance) => {
+                if let Some(path) = original_path {
+                    if let Err(error) = verify_restore_target(
+                        Path::new(&instance.project_path),
+                        path,
+                        quiesced.original_identity,
+                    ) {
+                        return (warnings, Some(format!("{error:#}")));
+                    }
+                }
+                if !quiesced.pane_was_live {
+                    crate::process::worker_registry::mark_restart_pending(
+                        session_id,
+                        quiesced.worker_generation,
+                    );
+                    return (warnings, None);
+                }
                 let before = instance.clone();
                 let mut after = instance;
                 let outcome = {
@@ -1838,6 +1859,24 @@ pub(crate) fn resume_after_conversion(
     }
 
     (warnings, failure)
+}
+
+pub(crate) fn verify_restore_target(
+    current: &Path,
+    original: &Path,
+    identity: Option<super::DirectoryIdentity>,
+) -> Result<()> {
+    anyhow::ensure!(
+        current == original
+            && identity.is_some_and(|expected| {
+                AnchoredDir::open_traversal(current)
+                    .and_then(|directory| directory.directory_identity())
+                    .is_ok_and(|actual| actual == expected)
+            }),
+        "could not verify the original checkout at {}; the agent was not restarted",
+        original.display()
+    );
+    Ok(())
 }
 
 /// Drop a sandbox session's container so its next start mounts the new repo.
@@ -2404,6 +2443,8 @@ mod tests {
         let workspace = added.parent().unwrap();
         assert_ne!(workspace, preferred);
         assert!(preferred.symlink_metadata().is_err());
+        assert_eq!(std::fs::metadata(workspace).unwrap().mode() & 0o077, 0);
+        assert_eq!(std::fs::metadata(&added).unwrap().mode() & 0o077, 0);
         assert_eq!(
             prepared.outcome.workspace_info.repos[0].worktree_path,
             old.to_str().unwrap()
@@ -2416,6 +2457,11 @@ mod tests {
         let write = workspace.join("written-by-another-process");
         std::fs::write(&write, "preserve").unwrap();
         let identity = AnchoredDir::open_traversal(workspace).unwrap();
+        let original_identity = AnchoredDir::open_traversal(&old)
+            .unwrap()
+            .directory_identity()
+            .unwrap();
+        verify_restore_target(&old, &old, Some(original_identity)).unwrap();
         let error = prepared
             .undo
             .rejection(anyhow::anyhow!("store write refused"), true);
@@ -2433,6 +2479,7 @@ mod tests {
 
         std::fs::rename(&old, root.path().join("moved-by-user")).unwrap();
         std::fs::create_dir(&old).unwrap();
+        assert!(verify_restore_target(&old, &old, Some(original_identity)).is_err());
         let error = prepared
             .undo
             .rejection(anyhow::anyhow!("store write refused"), true);

@@ -2660,14 +2660,20 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
     // (see issue); CLI passes detach=false so interactive prompts work.
     let errors = if is_sandboxed {
         if let Some(ref sandbox) = instance.sandbox_info {
-            let workdir = instance.hook_container_workdir(from_repo);
-            repo_config::execute_hooks_in_container_best_effort(
-                &resolved_on_destroy,
-                &sandbox.container_name,
-                &workdir,
-                detach,
-                &hook_env,
-            )
+            match instance.verified_hook_container_workdir(from_repo) {
+                Ok(workdir) => repo_config::execute_hooks_in_container_best_effort(
+                    &resolved_on_destroy,
+                    &sandbox.container_name,
+                    &workdir,
+                    detach,
+                    &hook_env,
+                ),
+                Err(error) => {
+                    tracing::warn!(target: "session.delete", session = %instance.id, %error,
+                        "skipping repository on_destroy hook without a verified bind");
+                    Vec::new()
+                }
+            }
         } else {
             vec![]
         }

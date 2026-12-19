@@ -419,6 +419,8 @@ pub enum SandboxCleanup {
     Blocked(String),
 }
 
+const EXTERNAL_PRECLEAN: &str = "cd \"$1\" && exec find . -mindepth 1 ! -path './.git' -delete";
+
 pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
     let container = DockerContainer::from_session_id(&instance.id);
     match container.exists() {
@@ -468,7 +470,12 @@ pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
         Err(error) => return SandboxCleanup::Blocked(format!("Worktree preclean: {error:#}")),
     };
     for target in std::iter::once(".").chain(external.iter().map(String::as_str)) {
-        match container.exec(&["find", target, "-mindepth", "1", "-delete"]) {
+        let command = if target == "." {
+            vec!["find", ".", "-mindepth", "1", "-delete"]
+        } else {
+            vec!["sh", "-c", EXTERNAL_PRECLEAN, "aoe-preclean", target]
+        };
+        match container.exec(&command) {
             Ok(output) if output.status.success() => {}
             Ok(output) => return SandboxCleanup::Blocked(format!(
                 "Worktree preclean in container {} at {target} exited with {}. AoE did not remove the container or restart the sandbox.",
@@ -752,6 +759,26 @@ fn try_sandbox_dir_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_preclean_keeps_the_checkout_pointer_for_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("repo[with spaces]");
+        std::fs::create_dir_all(checkout.join("nested")).unwrap();
+        std::fs::write(checkout.join(".git"), "ownership proof").unwrap();
+        std::fs::write(checkout.join("nested/file"), "content").unwrap();
+        let status = std::process::Command::new("sh")
+            .args(["-c", EXTERNAL_PRECLEAN, "aoe-preclean"])
+            .arg(&checkout)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(checkout.join(".git")).unwrap(),
+            "ownership proof"
+        );
+        assert!(!checkout.join("nested").exists());
+    }
 
     #[test]
     fn test_remove_worktree_dir_refuses_same_as_main_repo() {
