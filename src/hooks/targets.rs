@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::codex::{codex_group_aoe_flags, CODEX_HOOK_EVENT_NAMES};
 use super::command::{is_aoe_hook_command, json_command_is_aoe};
-use super::config_io::resolved;
+use super::config_io::same_destination;
 use super::json_settings::named_group_has_aoe_entry;
 use super::{agent_settings_path_in, codex_hooks_json_path_in};
 use crate::agents::{HookFormat, SidecarFormat};
@@ -217,10 +217,14 @@ pub(crate) fn is_other_builtin_hook_path(
     host_env: &[String],
     session: &crate::session::config::SessionConfig,
 ) -> bool {
-    let destination = resolved(path);
     let relocated = crate::agents::native_agents()
         .filter(|agent| agent.name != agent_name)
         .filter_map(|agent| {
+            if let Some(sidecar) = agent.sidecar_hooks.as_ref() {
+                return Some(crate::session::sidecar_host_config_path_for(
+                    agent.name, agent, sidecar, home, session, host_env,
+                ));
+            }
             let leaf = Path::new(agent.hook_config.as_ref()?.settings_rel_path).file_name()?;
             Some(session.agent_config_dir_for(agent.name, home)?.join(leaf))
         });
@@ -233,7 +237,7 @@ pub(crate) fn is_other_builtin_hook_path(
     .filter(|target| target.agent_name != agent_name)
     .map(|target| target.path)
     .chain(relocated)
-    .any(|builtin| resolved(&builtin) == destination)
+    .any(|builtin| same_destination(&builtin, path))
 }
 
 fn builtin_hook_targets_in(
@@ -659,8 +663,15 @@ mod tests {
             "claude".into(),
             home.join("shared").to_string_lossy().into_owned(),
         );
+        session
+            .agent_config_dir
+            .insert("kiro".into(), "~/kiro-work".into());
+        let env = [format!(
+            "CURSOR_CONFIG_DIR={}",
+            home.join("cursor-work").display()
+        )];
         let owned = |path: &str, agent: &str| {
-            is_other_builtin_hook_path(&home.join(path), agent, home, &[], &session)
+            is_other_builtin_hook_path(&home.join(path), agent, home, &env, &session)
         };
 
         assert!(owned("shared/settings.json", "example"));
@@ -670,6 +681,17 @@ mod tests {
             owned(".claude/settings.json", "example"),
             "defaults still count"
         );
+        // Sidecar agents move the same two ways.
+        let kiro = Path::new(crate::hooks::KIRO_HOOKS_AGENT_FILE);
+        let kiro = Path::new("kiro-work").join(kiro.strip_prefix(".kiro").unwrap());
+        assert!(owned(kiro.to_str().unwrap(), "example"));
+        assert!(owned("cursor-work/hooks.json", "example"));
+        assert!(!owned("cursor-work/hooks.json", "cursor"), "its own file");
+        assert!(!owned("cursor-work/other.json", "example"));
+        assert!(owned(".cursor/hooks.json", "example"));
+        // Nothing here exists yet, so a volume that ignores case cannot reveal the owner.
+        assert!(owned(".CLAUDE/settings.json", "example"));
+        assert!(owned("Cursor-Work/Hooks.json", "example"));
     }
 
     #[cfg(unix)]
