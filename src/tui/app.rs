@@ -1070,6 +1070,11 @@ impl App {
                             if !matches!(mouse.kind, MouseEventKind::Moved) {
                                 crate::session::write_tui_activity();
                             }
+                            if matches!(mouse.kind, MouseEventKind::Down(_))
+                                && self.home.end_hover_preview()
+                            {
+                                self.draw(terminal)?;
+                            }
                             // Only the wheel and clicks that enter or leave the
                             // pane are claimed; drags and double-clicks go through
                             // home like terminal previews.
@@ -1438,6 +1443,7 @@ impl App {
 
             // Drag scrolling uses diffed repaint, not a full terminal clear.
             needs_full_refresh |= self.home.tick_preview_autoscroll();
+            needs_full_refresh |= self.home.tick_hover_preview(std::time::Instant::now());
             if self.home.tick_unread_dwell(std::time::Instant::now()) {
                 refresh_needed = true;
             }
