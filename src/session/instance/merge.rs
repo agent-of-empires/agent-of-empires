@@ -553,6 +553,9 @@ impl Instance {
         if pre.ignored_at != post.ignored_at {
             self.ignored_at = post.ignored_at;
         }
+        if pre.hidden_at != post.hidden_at {
+            self.hidden_at = post.hidden_at;
+        }
         if pre.snoozed_until != post.snoozed_until {
             self.snoozed_until = post.snoozed_until;
         }
@@ -607,6 +610,7 @@ impl Instance {
         let ignored_changed = pre.ignored_at != post.ignored_at;
         let snoozed_changed = pre.snoozed_until != post.snoozed_until;
         let pinned_changed = pre.pinned_at != post.pinned_at;
+        let hidden_changed = pre.hidden_at != post.hidden_at;
         // Touch is an event invariant: any advance of last_accessed_at
         // (TUI-side or peer-side) dethrones a concurrent archive.
         let touched = self.last_accessed_at > pre.last_accessed_at;
@@ -626,11 +630,16 @@ impl Instance {
         if ignored_changed && post.ignored_at.is_some() {
             self.pinned_at = None;
         }
-        // pin(): pinned=Some => archived=None, ignored=None, snoozed=None.
+        // hide(): hidden=Some => pinned=None.
+        if hidden_changed && post.hidden_at.is_some() {
+            self.pinned_at = None;
+        }
+        // pin(): pinned=Some => archived=None, ignored=None, snoozed=None, hidden=None.
         if pinned_changed && post.pinned_at.is_some() {
             self.archived_at = None;
             self.ignored_at = None;
             self.snoozed_until = None;
+            self.hidden_at = None;
         }
         // Viewing clears sink states, not an explicit pin.
         if touched {

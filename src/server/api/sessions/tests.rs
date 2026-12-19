@@ -14996,3 +14996,70 @@ async fn stop_session_if_highest_seq_and_initiator() {
         "{events:?}"
     );
 }
+
+/// Hiding a session or its group is stored and published, and a missing target is refused. A
+/// group's hide needs no sessions write. The group here exists only as a parent, under a name
+/// that looks like one of AoE's own.
+#[tokio::test]
+#[serial_test::serial]
+async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result<()> {
+    use crate::daemon::{GroupLocation, HideGroupBody};
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("hide", "/tmp/hide");
+    row.source_profile = "receipt".into();
+    let parent = "__aoe_hidden_section__";
+    row.group_path = format!("{parent}/child");
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+
+    for (by_group, hidden, found) in [
+        (false, true, true),
+        (false, false, true),
+        (true, true, true),
+        (true, true, true),
+        (true, false, true),
+        (true, false, true),
+        (false, true, false),
+        (true, true, false),
+    ] {
+        let case = format!("by_group={by_group} hidden={hidden} found={found}");
+        let response = if by_group {
+            let group = GroupLocation {
+                profile: "receipt".into(),
+                path: if found { parent } else { "missing" }.into(),
+            };
+            let body = Ok(Json(HideGroupBody { group, hidden }));
+            let _fail = crate::server::test_support::fail_session_writes_for_test("receipt");
+            crate::server::api::hide_group(State(state.clone()), body).await
+        } else {
+            let id = if found { id.as_str() } else { "missing" };
+            let body = Ok(Json(UpdateHiddenBody { hidden }));
+            update_session_hidden(State(state.clone()), Path(id.into()), body)
+                .await
+                .into_response()
+        };
+        let (status, hidden) = match found {
+            true => (StatusCode::OK, hidden),
+            false => (StatusCode::NOT_FOUND, false),
+        };
+        assert_eq!(response.status(), status, "{case}");
+        let (rows, groups) = storage.load_with_groups()?;
+        let group_hidden = groups.iter().any(|group| group.hidden_at.is_some());
+        let stored = (rows[0].is_hidden(), group_hidden);
+        assert_eq!(stored, (hidden && !by_group, hidden && by_group), "{case}");
+        let snapshot = state.runtime.snapshot(&state).await?;
+        let session = &snapshot.value.contents.sessions[0];
+        let published = (session.hidden, session.hidden_group.as_deref());
+        let group = (hidden && by_group).then_some(parent);
+        assert_eq!(published, (hidden, group), "{case}");
+    }
+    Ok(())
+}

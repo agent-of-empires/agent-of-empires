@@ -265,12 +265,77 @@ impl HomeView {
     pub(in crate::tui) fn shelf_start(&self) -> Option<usize> {
         self.flat_items.iter().position(|it| match it {
             Item::Group { path, .. } => {
-                crate::session::is_within_archived_section(path)
+                crate::session::is_hidden_section_path(path)
+                    || crate::session::is_within_archived_section(path)
                     || crate::session::is_within_trash_section(path)
             }
             Item::Suggested { .. } => true,
             Item::Session { .. } => false,
         })
+    }
+
+    /// Whether the Hidden section lists `inst`: live, and hidden by its own mark or by a
+    /// hidden group above it.
+    pub(super) fn in_hidden_section(&self, inst: &Instance) -> bool {
+        let hidden = inst.is_hidden()
+            || self
+                .group_trees
+                .get(&inst.source_profile)
+                .is_some_and(|tree| tree.hides_group(&inst.group_path));
+        crate::session::listed_in_hidden(hidden, inst.is_archived(), inst.is_trashed())
+    }
+
+    /// The trees whose hidden groups head the Hidden section, each with its profile when
+    /// several are listed. None under Repository, where the section lists its rows flat.
+    fn hidden_section_trees(&self) -> Vec<(Option<&str>, &GroupTree)> {
+        if self.group_by == GroupByMode::Project {
+            return Vec::new();
+        }
+        if let Some(profile) = &self.active_profile {
+            return self
+                .group_trees
+                .get(profile)
+                .map(|t| (None, t))
+                .into_iter()
+                .collect();
+        }
+        if self.storages.len() <= 1 {
+            return self
+                .group_trees
+                .values()
+                .next()
+                .map(|t| (None, t))
+                .into_iter()
+                .collect();
+        }
+        let mut trees: Vec<_> = self
+            .group_trees
+            .iter()
+            .map(|(profile, tree)| (Some(profile.as_str()), tree))
+            .collect();
+        trees.sort_by_key(|(profile, _)| *profile);
+        trees
+    }
+
+    /// Under the needs-you filter the section opens, so the hidden sessions it keeps show.
+    fn append_hidden(
+        &self,
+        items: &mut Vec<Item>,
+        mut hidden: Vec<Instance>,
+        needs_you_only: bool,
+    ) {
+        let ranked = needs_you_only.then(|| hidden.clone());
+        if needs_you_only {
+            hidden.retain(|inst| self.listed_by_needs_you(inst));
+        }
+        append_hidden_section(
+            items,
+            &hidden,
+            ranked.as_deref(),
+            &self.hidden_section_trees(),
+            self.hidden_section_collapsed && !needs_you_only,
+            self.sort_order,
+        );
     }
 
     pub(in crate::tui) fn build_flat_items(&self) -> Vec<Item> {
@@ -324,11 +389,25 @@ impl HomeView {
                 GroupByMode::Project => project_view_path(inst),
                 GroupByMode::Group => inst.group_path.clone(),
             };
+            // A hidden row counts for the Hidden section and the hidden groups inside it.
+            let hidden = self.in_hidden_section(inst);
+            let tree = self.group_trees.get(&inst.source_profile);
+            let counted = |p: &str| {
+                !hidden
+                    || (self.group_by == GroupByMode::Group
+                        && tree.is_some_and(|tree| tree.hides_group(p)))
+            };
             let ends = path.match_indices('/').map(|(at, _)| at);
-            for end in ends.chain([path.len()]) {
+            let section = hidden.then_some(crate::session::HIDDEN_SECTION_PATH);
+            for key in ends
+                .chain([path.len()])
+                .map(|end| &path[..end])
+                .filter(|p| counted(p))
+                .chain(section)
+            {
                 *counts
                     .0
-                    .entry(path[..end].to_owned())
+                    .entry(key.to_owned())
                     .or_default()
                     .entry(inst.source_profile.clone())
                     .or_default() += 1;
@@ -518,14 +597,17 @@ impl HomeView {
             );
         }
 
-        let mut pool = self.shown_in_groups(
-            if apply_sessions_filter {
-                self.passing_sessions_filter()
-            } else {
-                self.cloned_instances_in_active_view()
-            },
-            hide_stopped,
-        );
+        let (hidden, mut pool): (Vec<Instance>, Vec<Instance>) = self
+            .shown_in_groups(
+                if apply_sessions_filter {
+                    self.passing_sessions_filter()
+                } else {
+                    self.cloned_instances_in_active_view()
+                },
+                hide_stopped,
+            )
+            .into_iter()
+            .partition(|inst| self.in_hidden_section(inst));
         // Headers rank by every member, so the rows the filter hides do not move them.
         let ranked = needs_you_only.then(|| pool.clone());
         if needs_you_only {
@@ -543,6 +625,7 @@ impl HomeView {
         } else {
             flatten_tree_all_profiles(&pool, ranked, &self.group_trees, self.sort_order)
         };
+        self.append_hidden(&mut items, hidden, needs_you_only);
         self.append_suggested(&mut items);
         append_archived_section(&mut items, &pool, self.archived_section_collapsed);
         append_trash_section(&mut items, &pool, self.trashed_section_collapsed);
@@ -557,10 +640,13 @@ impl HomeView {
         needs_you_only: bool,
         apply_sessions_filter: bool,
     ) -> Vec<Item> {
-        let mut grouped: Vec<Instance> = self
+        let (hidden, listed): (Vec<Instance>, Vec<Instance>) = self
             .cloned_instances_in_active_view()
             .into_iter()
             .filter(|inst| !apply_sessions_filter || self.listed_by_sessions_filter(inst))
+            .partition(|inst| self.in_hidden_section(inst));
+        let mut grouped: Vec<Instance> = listed
+            .into_iter()
             .map(|mut inst| {
                 inst.group_path = if inst.is_archived() || inst.is_trashed() {
                     project_group_key(&inst)
@@ -713,6 +799,12 @@ impl HomeView {
                 Item::Session { .. } | Item::Suggested { .. } => true,
             });
         }
+        let hide_snoozed = self.hide_snoozed_with_stopped;
+        let hidden = hidden
+            .into_iter()
+            .filter(|i| !hide_stopped || !stopped_row_hidden_in_groups(i, hide_snoozed))
+            .collect();
+        self.append_hidden(&mut items, hidden, needs_you_only);
         self.append_suggested(&mut items);
         append_archived_section_by_project(
             &mut items,

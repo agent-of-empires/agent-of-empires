@@ -136,7 +136,7 @@ those environments. Test code is more than half of the Rust code, and every
 
 ### E2E tests
 
-Run `cargo test --features e2e-tests --test e2e`; add `web` for dashboard
+Run `cargo test --test e2e`; add `web` for dashboard
 coverage. New e2e tests use `#[parallel]`. Reserve `#[serial]` for tests
 that mutate process-global state. The harness already isolates HOME,
 tmux sockets, and session names. Tests auto-skip unavailable external tools.

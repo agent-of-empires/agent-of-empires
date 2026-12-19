@@ -1147,6 +1147,20 @@ impl DaemonClient {
             .await
     }
 
+    /// Hide or unhide a group and every session under it; repeating a value changes nothing.
+    pub async fn hide_group(
+        &self,
+        body: &HideGroupBody,
+        epoch: &str,
+    ) -> Result<RuntimeCursor, DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("groups/hide")
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_mutation(self.http.patch(url).json(body), epoch)
+            .await
+    }
+
     /// Rename or move an entire group subtree, including empty groups.
     /// The returned cursor reflects the committed profiles in the runtime snapshot.
     pub async fn move_group(

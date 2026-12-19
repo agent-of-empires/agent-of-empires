@@ -61,8 +61,8 @@ export const SHEET =
 /** The grab handle at the top of a sheet. */
 export const SHEET_HANDLE = "mx-auto mt-2 h-1 w-9 shrink-0 rounded-full bg-surface-600";
 
-/** The dim behind a dialog or sheet. */
-export const BACKDROP = "bg-black/60";
+/** The dim behind a dialog or sheet. `page-dim` darkens the strip behind an iPhone's clock with it (index.css). */
+export const BACKDROP = "page-dim bg-black/60";
 
 /** A dialog's panel. */
 export const DIALOG = "rounded-2xl border border-surface-700/60 bg-surface-850 shadow-2xl";
@@ -147,7 +147,7 @@ export const DIALOG_FOOTER =
   "flex flex-wrap items-center justify-end gap-2 px-5 max-md:px-4 py-3 border-t border-surface-700/50 max-h-[40vh] overflow-y-auto max-md:[&_button]:flex-1";
 
 /** The dim behind a full-size image, darker than a dialog's. */
-export const LIGHTBOX = "fixed inset-0 flex items-center justify-center bg-black/85 p-4 animate-fade-in";
+export const LIGHTBOX = "page-dim-image fixed inset-0 flex items-center justify-center bg-black/85 p-4 animate-fade-in";
 
 /** A CARD of rows set into a dialog, darker than the panel it sits on. */
 export const INSET_CARD = `${CARD} !px-0 !bg-surface-900`;

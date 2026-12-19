@@ -1260,11 +1260,12 @@ With `api_version >= 20`, `ui.notify` takes an optional `link: { "page", "value"
 - `tag` says what the notification is about, 1 to 128 characters of `A-Z a-z 0-9 - _ . ~`. A newer notification with the same tag replaces the older one. The host adds the plugin id, so a tag never meets another plugin's or a session's.
 - On the device the title starts with the plugin's `name`, as in `Desks: Ship the release?`, so don't repeat it. Phones show one line of the title, so keep both short: the name is cut to 20 characters, the whole title to 100 and `body` to 240. The message in aoe keeps its own title and full text.
 - A plugin may ask for 10 in 10 minutes. Over that the device gets nothing, and the message still shows in aoe.
+- With `"toast": false`, only the devices get the message: no toast in the dashboard or the TUI. It is sent while the user has aoe in front of them too, as a system notification. It needs a `push`, and over the cap the message is lost.
 - Session pushes follow the active-device rule in [Push notifications](push-notifications.md): they go to the foreground dashboard device when it has a subscription, and to every subscribed device otherwise. Page and dashboard pushes go to every subscribed device.
 
-The reply is `{ "seq", "push" }`, with `push` being `"queued"` or `"rate_limited"`. `"queued"` does not promise delivery: nothing is sent while the user has aoe in front of them, when they turned notifications off or [silenced the plugin](push-notifications.md#plugins), or in CityHall mode. The plugin is not told which. A malformed `push` is `invalid_params`.
+The reply is `{ "seq", "push" }`, without `seq` for `"toast": false`, with `push` being `"queued"` or `"rate_limited"`. `"queued"` does not promise delivery: nothing is sent while the user has aoe in front of them (unless `toast` is `false`), when they turned notifications off or [silenced the plugin](push-notifications.md#plugins), or in CityHall mode. The plugin is not told which. A malformed `push` is `invalid_params`.
 
-A host before API 51 ignores `push` and only shows the message, so a plugin that can live with that does not have to raise its `api_version`.
+A host before API 51 ignores `push` and only shows the message, so a plugin that can live with that does not have to raise its `api_version`. The same goes for `toast`, which a host before API 56 ignores.
 
 ### Opening a URL
 

@@ -3,6 +3,8 @@ import type { ServerAbout } from "./api";
 export interface AboutRequests {
   /** Ask again; the answer supersedes any request started before it, as after a profile rename. */
   refresh(): Promise<void>;
+  /** As `refresh`, but the last answer stands until the new one arrives, as after a Daemon change. */
+  revalidate(): Promise<void>;
   /** Recover after a failure: join a request already in flight rather than superseding it. */
   recover(): Promise<void>;
   /** A generation for a request made outside `refresh`, such as the startup tries. */
@@ -23,9 +25,9 @@ export function createAboutRequests(
   let inFlight: Promise<void> | null = null;
   const begin = () => ++generation;
   const isCurrent = (g: number) => g === generation;
-  const refresh = () => {
+  const ask = (withdraw: boolean) => {
     const mine = begin();
-    on.start();
+    if (withdraw) on.start();
     const request: Promise<void> = fetchOnce()
       .then((about) => {
         if (isCurrent(mine) && about) on.answer(about);
@@ -37,5 +39,6 @@ export function createAboutRequests(
     inFlight = request;
     return request;
   };
-  return { refresh, recover: () => inFlight ?? refresh(), begin, isCurrent };
+  const refresh = () => ask(true);
+  return { refresh, revalidate: () => ask(false), recover: () => inFlight ?? refresh(), begin, isCurrent };
 }
