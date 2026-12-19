@@ -3452,11 +3452,14 @@ impl SessionService {
             .await
         {
             if let Some(reason) = e.mode_refusal() {
-                // A retry cannot succeed: retire the rows so the queue behind them drains.
+                // A retry cannot succeed. Retire the rows only once the rejection is stored, so
+                // the prompt text survives a failed write and the next drain retries.
                 tracing::warn!(target: "acp.queue", session = %id, "queued prompts refused: {reason}");
-                if self.clear_prompt_ids(id, &sent_ids).await.is_ok() {
-                    self.acp_supervisor
-                        .publish_prompt_rejected(id, MODE_NOT_APPLIED, combined);
+                if self
+                    .acp_supervisor
+                    .publish_prompt_rejected(id, MODE_NOT_APPLIED, combined)
+                {
+                    let _ = self.clear_prompt_ids(id, &sent_ids).await;
                 }
                 return;
             }

@@ -154,15 +154,19 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Record a prompt the daemon withheld, so the transcript offers it again.
-    pub fn publish_prompt_rejected(&self, session_id: &str, reason: &str, text: String) {
-        self.publish_next(
+    /// True only once the rejection is stored.
+    pub fn publish_prompt_rejected(&self, session_id: &str, reason: &str, text: String) -> bool {
+        publish_next_persisted(
+            self.sink.as_ref(),
+            &self.next_seqs,
             session_id,
             &Event::PromptRejected {
                 reason: reason.to_string(),
                 text,
                 attachments: Vec::new(),
             },
-        );
+        )
+        .1
     }
 
     pub fn publish_conversation_summary(
