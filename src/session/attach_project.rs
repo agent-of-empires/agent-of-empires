@@ -442,6 +442,10 @@ pub fn plan(
     repo_path: &Path,
     on_existing: ExistingBranch,
 ) -> Result<AttachPlan> {
+    anyhow::ensure!(
+        instance.pending_attach_move.is_none(),
+        "the previous project attachment is awaiting checkout recovery"
+    );
     // A scratch session has no repo of its own: its cwd is `<app_dir>/scratch/ <id>/`, which
     // deletion removes wholesale.
     if instance.scratch {
@@ -549,7 +553,7 @@ pub fn plan(
 
 /// A validated attach, with nothing written yet.
 ///
-/// Split from [`execute`] so a caller can find out that an attach will be
+/// Kept separate from filesystem execution so a caller can find out that an attach will be
 /// refused *before* quiescing the session for it. The moving shapes need the
 /// worker stopped and the sandbox container removed first (a container holds the
 /// worktree as an active mount, so `rename(2)` on it fails `EBUSY`), and doing
@@ -557,7 +561,7 @@ pub fn plan(
 /// nothing.
 pub struct AttachPlan {
     /// True when the session's working directory changes, so the caller has to
-    /// stop the session around [`execute`] and start it again afterwards.
+    /// stop the session around conversion and start it again afterwards.
     ///
     /// False only when the session is already a workspace and the new repo just
     /// appears inside it, which is the one shape that needs no quiescing.
@@ -587,7 +591,16 @@ impl AttachPlan {
 ///
 /// The caller must already have quiesced the session when
 /// [`AttachPlan::moves_session`] is set.
-pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedAttach> {
+#[cfg(test)]
+fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedAttach> {
+    execute_with_intent(instance, plan, |_| Ok(()))
+}
+
+fn execute_with_intent(
+    instance: &super::Instance,
+    plan: AttachPlan,
+    record_intent: impl FnOnce(PendingAttachMove) -> Result<()>,
+) -> Result<PreparedAttach> {
     let AttachPlan {
         conversion,
         workspace_dir,
@@ -759,17 +772,22 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
             let to = PathBuf::from(&primary.as_ref().expect("prepared primary").worktree_path);
             let (_, original) = undo.original_checkout.as_ref().expect("original checkout");
             let (_, private) = undo.workspace_dir.as_ref().expect("reserved workspace");
-            let (source, placed, warning) = (|| -> Result<_> {
-                let source = CheckoutSlot::new(from)?;
-                let git = GitWorktree::new(PathBuf::from(&planned.main_repo_path))?;
-                let (placed, warning) =
-                    move_into_private_workspace(&git, &source, from, &to, original, private)?;
-                Ok((source, placed, warning))
-            })()
-            .map_err(|error| undo.rejection(error, true))?;
-            warnings.extend(warning);
-            undo.portable_return = Some(source);
-            undo.moved_primary = Some((planned.main_repo_path.clone(), to, from.clone(), placed));
+            let source = CheckoutSlot::new(from)?;
+            let git = GitWorktree::new(PathBuf::from(&planned.main_repo_path))?;
+            let intent = PendingAttachMove {
+                from: from.clone(),
+                to,
+                primary: original.directory_identity()?,
+                source_parent: source.parent.directory_identity()?,
+                workspace: private.directory_identity()?,
+                main_repo: PathBuf::from(&planned.main_repo_path),
+                repair: git.capture_attachment_repair(from)?,
+            };
+            record_intent(intent.clone())
+                .and_then(|()| {
+                    move_into_private_workspace(&git, &source, &intent, original, private)
+                })
+                .with_context(|| undo.retained_paths().collect::<Vec<_>>().join("; "))?;
         }
     }
 
@@ -1130,6 +1148,7 @@ fn confirm_checkout_at(path: &Path, original: &AnchoredDir) -> Result<()> {
 thread_local! {
     static BEFORE_CHECKOUT_CLAIM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static CHECKOUT_RENAME_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static FAIL_PORTABLE_ATTACHMENT_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 const STAGED_CHECKOUT: &str = "checkout";
@@ -1303,73 +1322,30 @@ fn move_owned_checkout(
 fn move_into_private_workspace(
     git: &GitWorktree,
     source: &CheckoutSlot,
-    from: &Path,
-    to: &Path,
+    intent: &PendingAttachMove,
     original: &AnchoredDir,
     workspace: &AnchoredDir,
-) -> Result<(AnchoredDir, Option<String>)> {
-    let target = CheckoutSlot::new(to)?;
-    let moved = git.relocate_attachment_checkout(from, to, || {
-        confirm_checkout_at(from, original)?;
-        anyhow::ensure!(
-            source
-                .parent
-                .child(&source.leaf)?
-                .same_directory(original)?,
-            "original checkout changed"
-        );
-        anyhow::ensure!(
-            target.parent.same_directory(workspace)?,
-            "private workspace changed"
-        );
+) -> Result<()> {
+    confirm_checkout_at(&intent.from, original)?;
+    let target = CheckoutSlot::new(&intent.to)?;
+    anyhow::ensure!(
         source
             .parent
-            .rename_into_private_dir(&source.leaf, workspace, target.leaf.as_os_str())?;
-        confirm_checkout_at(to, original)
-            .with_context(|| format!("a checkout was retained at {}", to.display()))
-    })?;
-    confirm_checkout_at(to, original).with_context(|| {
-        format!(
-            "the moved checkout could not be verified at {}",
-            to.display()
-        )
-    })?;
-    let placed = target.parent.child(&target.leaf).with_context(|| {
-        AttachRollbackIncomplete(format!("checkout retained at {}", to.display()))
-    })?;
-    Ok((placed, moved.into_warning()))
-}
-
-fn return_from_private_workspace(
-    git: &GitWorktree,
-    from: &Path,
-    to: &Path,
-    original: &AnchoredDir,
-    workspace: &AnchoredDir,
-    destination: &CheckoutSlot,
-) -> Result<Option<String>> {
-    let source = CheckoutSlot::new(from)?;
-    let moved = git.relocate_attachment_checkout(from, to, || {
-        workspace.check_owner_only()?;
-        anyhow::ensure!(
-            source.parent.same_directory(workspace)?
-                && source
-                    .parent
-                    .child(&source.leaf)?
-                    .same_directory(original)?,
-            "could not prove ownership of {}",
-            from.display()
-        );
-        anyhow::ensure!(
-            CheckoutSlot::new(to)?
-                .parent
-                .same_directory(&destination.parent)?,
-            "original checkout parent changed"
-        );
-        source.move_to(destination)
-    })?;
-    confirm_checkout_at(to, original)?;
-    Ok(moved.into_warning())
+            .child(&source.leaf)?
+            .same_directory(original)?,
+        "original checkout changed"
+    );
+    anyhow::ensure!(
+        target.parent.same_directory(workspace)?,
+        "private workspace changed"
+    );
+    workspace.sync()?;
+    CheckoutSlot::new(workspace.path())?.parent.sync()?;
+    source
+        .parent
+        .rename_into_private_dir(&source.leaf, workspace, target.leaf.as_os_str())?;
+    let placed = intent.verify_moved_checkout()?;
+    git.recover_attachment_repair(&intent.to, &placed, &intent.repair)
 }
 
 fn remove_created_checkout(git: &GitWorktree, path: &Path, original: &AnchoredDir) -> Result<()> {
@@ -1383,15 +1359,14 @@ fn remove_created_checkout(git: &GitWorktree, path: &Path, original: &AnchoredDi
     .with_context(|| format!("checkout retained at {}", staged.display()))
 }
 
-/// Filesystem work done by [`execute`], in the order it has to be undone.
+/// Filesystem work done before committing the attachment.
 ///
 /// Record only resources this attachment owns, even when creation fails partway.
 #[derive(Default)]
 struct Undo {
     original_checkout: Option<(PathBuf, AnchoredDir)>,
     retain_paths: bool,
-    portable_return: Option<CheckoutSlot>,
-    /// Only set when [`execute`] created it, so appending to an existing workspace
+    /// Only set for a newly created workspace, so an append
     /// never removes the directory the session already lives in.
     workspace_dir: Option<(PathBuf, AnchoredDir)>,
     /// `(main_repo, moved_to, previous_path, checkout_at_destination)`.
@@ -1443,15 +1418,6 @@ impl Undo {
                 ));
             }
         }
-        if self.retain_paths && !warnings.is_empty() {
-            error = error.context(AttachRollbackIncomplete(warnings.join("; ")));
-            if let Some((_, moved, old, _)) = &self.moved_primary {
-                error = error.context(AttachPrimaryRecoveryRequired {
-                    moved: moved.clone(),
-                    old: old.clone(),
-                });
-            }
-        }
         if let Some((path, original)) = &self.original_checkout {
             if let Err(identity) = confirm_checkout_at(path, original) {
                 error = error.context(AttachRollbackIncomplete(format!("{identity:#}")));
@@ -1488,12 +1454,7 @@ impl Undo {
         };
         (|| -> Result<()> {
             let git = GitWorktree::new(PathBuf::from(main_repo))?;
-            let warning = if let Some(destination) = &self.portable_return {
-                let (_, workspace) = self.workspace_dir.as_ref().expect("private workspace");
-                return_from_private_workspace(&git, from, to, original, workspace, destination)?
-            } else {
-                move_owned_checkout(&git, from, to, original)?.1
-            };
+            let warning = move_owned_checkout(&git, from, to, original)?.1;
             if let Some(warning) = warning {
                 bail!("{warning}");
             }
@@ -1511,12 +1472,7 @@ impl Undo {
     /// Best effort, reporting each failed inverse rather than claiming rollback.
     fn run(&self) -> Vec<String> {
         if self.retain_paths {
-            return self
-                .restore_primary()
-                .err()
-                .map(|error| format!("{error:#}"))
-                .into_iter()
-                .collect();
+            return Vec::new();
         }
         let mut warnings = Vec::new();
         for created in [self.added.as_ref(), self.created_primary.as_ref()]
@@ -1576,6 +1532,218 @@ pub(crate) struct AttachRollbackIncomplete(String);
 pub(crate) struct AttachPrimaryRecoveryRequired {
     moved: PathBuf,
     old: PathBuf,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("no project was attached; the original checkout is ready at {}", .0.display())]
+pub(crate) struct AttachPrimaryRecovered(PathBuf);
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingAttachMove {
+    from: PathBuf,
+    to: PathBuf,
+    primary: super::DirectoryIdentity,
+    source_parent: super::DirectoryIdentity,
+    workspace: super::DirectoryIdentity,
+    main_repo: PathBuf,
+    repair: crate::git::AttachmentRepair,
+}
+
+impl PendingAttachMove {
+    fn verify_moved_checkout(&self) -> Result<AnchoredDir> {
+        let source = CheckoutSlot::new(&self.from)?;
+        let target = CheckoutSlot::new(&self.to)?;
+        target.parent.check_owner_only()?;
+        anyhow::ensure!(
+            source.parent.directory_identity()? == self.source_parent
+                && target.parent.directory_identity()? == self.workspace,
+            "attachment parent directory changed"
+        );
+        let directory = target.parent.child(&target.leaf)?;
+        anyhow::ensure!(
+            directory.directory_identity()? == self.primary,
+            "primary checkout at the recovery path changed"
+        );
+        // Both names and the newly created containing directory precede the store commit.
+        source.parent.sync()?;
+        target.parent.sync()?;
+        CheckoutSlot::new(target.parent.path())?.parent.sync()?;
+        Ok(directory)
+    }
+
+    fn recovery_error(&self) -> AttachPrimaryRecoveryRequired {
+        AttachPrimaryRecoveryRequired {
+            moved: self.to.clone(),
+            old: self.from.clone(),
+        }
+    }
+
+    fn matches(&self, row: &super::Instance) -> bool {
+        row.pending_attach_move.as_deref() == Some(self)
+            && row.lifecycle_reservation_is_owned(
+                super::LifecycleOperation::Attach,
+                row.lifecycle_generation,
+            )
+            && Path::new(&row.project_path) == self.from
+            && row.workspace_info.is_none()
+            && row.worktree_info.as_ref().is_some_and(|info| {
+                info.managed_by_aoe && canonical(Path::new(&info.main_repo_path)) == self.main_repo
+            })
+    }
+}
+
+/// Caller holds the session identity and lifecycle locks. Never replays the move.
+fn recover_pending_move_locked(
+    storage: &dyn super::SessionStore,
+    id: &str,
+    expected: Option<&PendingAttachMove>,
+) -> Result<Option<PathBuf>> {
+    let rows = storage.load()?;
+    let Some(row) = rows.iter().find(|row| row.id == id) else {
+        return Ok(None);
+    };
+    let Some(intent) = row.pending_attach_move.as_deref() else {
+        return Ok(None);
+    };
+    let recovered = (|| -> Result<_> {
+        anyhow::ensure!(
+            intent.matches(row) && expected.is_none_or(|expected| expected == intent),
+            "attachment recovery no longer owns the session"
+        );
+        let primary_at_source =
+            verify_restore_target(&intent.from, &intent.from, Some(intent.primary)).is_ok();
+        if primary_at_source {
+            // The forward rename did not happen. Nothing on disk needs repair.
+            storage
+                .commit_attachment(&mut |rows, _| finish_pending_move(rows, id, intent, None))?;
+            return Ok(None);
+        }
+        let checkout = intent.verify_moved_checkout()?;
+        let path = intent.to.canonicalize()?;
+        ensure_recovery_path_unclaimed(&rows, Some(id), &path)?;
+        for profile in super::list_profiles()? {
+            if profile != storage.storage().profile() {
+                let peers = super::Storage::open_unwatched(&profile)?.load()?;
+                ensure_recovery_path_unclaimed(&peers, None, &path)?;
+            }
+        }
+        let git = GitWorktree::new(intent.main_repo.clone())?;
+        git.recover_attachment_repair(&intent.to, &checkout, &intent.repair)?;
+        let recorded = intent
+            .to
+            .to_str()
+            .context("recovery checkout path is not UTF-8")?;
+        storage.commit_attachment(&mut |rows, _| {
+            verify_restore_target(&intent.to, &intent.to, Some(intent.primary))?;
+            ensure_recovery_path_unclaimed(rows, Some(id), &path)?;
+            finish_pending_move(rows, id, intent, Some(recorded))
+        })?;
+        Ok(Some(intent.to.clone()))
+    })();
+    recovered.with_context(|| intent.recovery_error())
+}
+
+fn ensure_recovery_path_unclaimed(
+    rows: &[super::Instance],
+    id: Option<&str>,
+    path: &Path,
+) -> Result<()> {
+    for row in rows.iter().filter(|row| Some(row.id.as_str()) != id) {
+        let paths = std::iter::once(row.project_path.as_str()).chain(
+            row.all_repos()
+                .iter()
+                .map(|repo| repo.worktree_path.as_str()),
+        );
+        anyhow::ensure!(
+            !paths.map(Path::new).any(|checkout| {
+                checkout == path || checkout.canonicalize().is_ok_and(|found| found == path)
+            }),
+            "the recovery checkout is already used by another session"
+        );
+    }
+    Ok(())
+}
+
+fn record_pending_move(
+    storage: &dyn super::SessionStore,
+    fresh: &super::Instance,
+    intent: &PendingAttachMove,
+) -> Result<u64> {
+    let mut generation = fresh.lifecycle_generation;
+    storage.commit_attachment(&mut |rows, _| {
+        let row = rows
+            .iter_mut()
+            .find(|row| row.id == fresh.id)
+            .context(super::SessionGone)?;
+        anyhow::ensure!(
+            row.lifecycle_generation == fresh.lifecycle_generation
+                && row.lifecycle_reservation.is_none()
+                && row.project_path == fresh.project_path
+                && row.workspace_info.is_none()
+                && row.worktree_info == fresh.worktree_info
+                && !conversation_cannot_follow(row)
+                && diff_base_state(row) == diff_base_state(fresh),
+            "session changed before recording the attachment move"
+        );
+        generation = row.try_acquire_lifecycle_reservation(
+            super::LifecycleOperation::Attach,
+            super::Instance::LIFECYCLE_RESERVATION_TTL,
+            Timestamp::now(),
+        )?;
+        row.pending_attach_move = Some(Box::new(intent.clone()));
+        Ok(())
+    })?;
+    Ok(generation)
+}
+
+fn finish_pending_move(
+    rows: &mut [super::Instance],
+    id: &str,
+    intent: &PendingAttachMove,
+    recovered_path: Option<&str>,
+) -> Result<()> {
+    let row = rows
+        .iter_mut()
+        .find(|row| row.id == id)
+        .context(super::SessionGone)?;
+    anyhow::ensure!(
+        intent.matches(row),
+        "attachment recovery no longer owns the session"
+    );
+    if let Some(path) = recovered_path {
+        row.project_path = path.to_owned();
+        row.status = super::Status::Stopped;
+    }
+    row.pending_attach_move = None;
+    row.lifecycle_reservation = None;
+    Ok(())
+}
+
+fn portable_refusal(
+    storage: &dyn super::SessionStore,
+    id: &str,
+    intent: &PendingAttachMove,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    match recover_pending_move_locked(storage, id, Some(intent)) {
+        Ok(Some(path)) => error.context(AttachPrimaryRecovered(path)),
+        Ok(None) => match verify_restore_target(&intent.from, &intent.from, Some(intent.primary)) {
+            Ok(()) => error.context(AttachRefusedWithRetainedPaths),
+            Err(recovery) => error
+                .context(format!("{recovery:#}"))
+                .context(intent.recovery_error()),
+        },
+        Err(recovery) => error
+            .context(format!("attachment recovery remains pending: {recovery:#}"))
+            .context(intent.recovery_error()),
+    }
+}
+
+pub(crate) fn recover_pending_move(storage: &dyn super::SessionStore, id: &str) -> Result<()> {
+    let _identity = super::storage::acquire_session_identity_lock()?;
+    let _lifecycle = storage.storage().acquire_instance_lifecycle_lock(id)?;
+    recover_pending_move_locked(storage, id, None)?;
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1740,12 +1908,29 @@ pub(crate) fn attach_planned(
             ),
         }
     }
-    let prepared = execute(&fresh, refreshed)?;
-
     let id = session_id;
+    let mut pending = None;
+    let mut generation = fresh.lifecycle_generation;
+    let prepared = match execute_with_intent(&fresh, refreshed, |intent| {
+        pending = Some(intent);
+        generation = record_pending_move(storage, &fresh, pending.as_ref().expect("pending move"))?;
+        Ok(())
+    }) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return Err(match &pending {
+                Some(intent) => portable_refusal(storage, id, intent, error),
+                None => error,
+            });
+        }
+    };
     let mut workspace = Some(prepared.outcome.workspace_info.clone());
     let mut moved_to = prepared.outcome.moved_to.clone();
     let mut staged = false;
+    #[cfg(test)]
+    let _failed_write = FAIL_PORTABLE_ATTACHMENT_COMMIT
+        .replace(false)
+        .then(|| storage.storage().fail_writes_for_test());
     let persisted = storage.commit_attachment(&mut |instances, _groups| {
         let inst = instances
             .iter_mut()
@@ -1763,6 +1948,15 @@ pub(crate) fn attach_planned(
             diff_base_state(inst) == diff_base_state(&fresh),
             "diff base changed while preparing project attachment"
         );
+        if let Some(intent) = &pending {
+            verify_restore_target(&intent.to, &intent.to, Some(intent.primary))?;
+            anyhow::ensure!(
+                inst.lifecycle_generation == generation && intent.matches(inst),
+                "attachment move no longer owns the session"
+            );
+            inst.pending_attach_move = None;
+            inst.lifecycle_reservation = None;
+        }
         inst.workspace_info = workspace.take();
         if let Some(new_project_path) = moved_to.take() {
             inst.project_path = new_project_path;
@@ -1789,8 +1983,11 @@ pub(crate) fn attach_planned(
             let unchanged = match storage.storage().load_complete_with_groups() {
                 Ok((rows, _)) => rows.iter().any(|row| {
                     row.id == id
-                        && row.lifecycle_generation == fresh.lifecycle_generation
-                        && row.lifecycle_reservation.is_none()
+                        && row.lifecycle_generation == generation
+                        && match &pending {
+                            Some(intent) => intent.matches(row),
+                            None => row.lifecycle_reservation.is_none(),
+                        }
                         && row.project_path == fresh.project_path
                         && row.worktree_info == fresh.worktree_info
                         && row.all_repos() == fresh.all_repos()
@@ -1807,14 +2004,16 @@ pub(crate) fn attach_planned(
                 return Err(e).context(AttachMetadataUnconfirmed);
             }
         }
-        return Err(prepared.undo.rejection(e, true))
-            .context(AttachPersistFailed)
-            .with_context(|| {
-                format!(
-                    "could not record the attached repo; filesystem cleanup was attempted at {}",
-                    prepared.outcome.repo.worktree_path
-                )
-            });
+        let rejected = match &pending {
+            Some(intent) => portable_refusal(storage, id, intent, e),
+            None => prepared.undo.rejection(e, true),
+        };
+        return Err(rejected).context(AttachPersistFailed).with_context(|| {
+            format!(
+                "could not record the attached repo; its checkout was prepared at {}",
+                prepared.outcome.repo.worktree_path
+            )
+        });
     }
 
     Ok(prepared.outcome)
@@ -2050,9 +2249,7 @@ pub(crate) fn verify_restore_target(
 /// returned: the removal is what makes the next start correct, and a stale pin
 /// on disk is re-derived on the next create anyway.
 ///
-/// BLOCKING: shells out to `docker rm`. Callers on the TUI thread already block
-/// on `git worktree add` in [`execute`], so this adds no new class of stall, but
-/// an async caller must still run it on a blocking thread.
+/// BLOCKING: shells out to `docker rm`.
 ///
 /// The caller must have stopped any worker running inside the container first.
 /// Removing a container out from under a live agent kills it mid-turn.
@@ -2558,7 +2755,7 @@ mod tests {
     #[serial_test::serial]
     fn attachment_moves_primary_without_copying_and_leaves_a_concurrent_source_untouched() {
         use std::os::unix::fs::MetadataExt;
-        let fallback = PortablePlacement::new();
+        let _fallback = PortablePlacement::new();
         let root = tempfile::tempdir().unwrap();
         let profile = "attach-portable-placement";
         let _home = isolated_profile(root.path(), profile);
@@ -2588,50 +2785,43 @@ mod tests {
             .unwrap();
         let planned = plan(&instance, profile, &incoming, ExistingBranch::Refuse).unwrap();
         let preferred = planned.workspace_dir().to_owned();
-        let prepared = execute(&instance, planned).unwrap();
-        let added = PathBuf::from(&prepared.outcome.repo.worktree_path);
-        let workspace = added.parent().unwrap();
-        let moved = workspace.join("primary");
+        let storage = super::super::Storage::new_unwatched(profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(instance.clone());
+                Ok(())
+            })
+            .unwrap();
+        FAIL_PORTABLE_ATTACHMENT_COMMIT.set(true);
+        let refusal = attach_planned(&storage, &instance.id, &instance, planned, None).unwrap_err();
+        assert!(refusal.is::<AttachPrimaryRecoveryRequired>(), "{refusal:#}");
+        let before = storage.load().unwrap().remove(0);
+        let intent = before.pending_attach_move.as_deref().unwrap();
+        let moved = intent.to.clone();
+        let workspace = moved.parent().unwrap();
         assert_ne!(workspace, preferred);
         assert!(!old.exists());
         assert_eq!(std::fs::metadata(workspace).unwrap().mode() & 0o077, 0);
-        assert_eq!(
-            prepared.outcome.workspace_info.repos[0].worktree_path,
-            moved.to_str().unwrap()
-        );
         assert_eq!(GitWorktree::get_current_branch(&moved).unwrap(), "feature");
-        assert_eq!(GitWorktree::get_current_branch(&added).unwrap(), "feature");
         assert_eq!(
             std::fs::metadata(moved.join("nested/work")).unwrap().ino(),
             original_inode
         );
 
-        let unsupported = prepared
-            .undo
-            .rejection(anyhow::anyhow!("store write refused"), true);
-        assert!(
-            unsupported.is::<AttachPrimaryRecoveryRequired>(),
-            "{unsupported:#}"
-        );
-        assert!(!old.exists());
-        assert!(moved.exists());
-
-        // A plain inverse rename would replace this empty directory.
-        drop(fallback);
+        // Recovery can be delayed by a full store, and the old name may be reused meanwhile.
         std::fs::create_dir(&old).unwrap();
         let occupant = AnchoredDir::open_traversal(&old).unwrap();
         assert!(verify_restore_target(&old, &old, Some(original_identity)).is_err());
-        let storage = super::super::Storage::new_unwatched(profile).unwrap();
-        let quiesce =
-            quiesce_for_conversion(&storage, &instance, Some(original_identity)).unwrap_err();
-        assert!(format!("{quiesce:#}").contains("could not verify the original checkout"));
-        let error = prepared
-            .undo
-            .rejection(anyhow::anyhow!("store write refused"), true);
-        assert!(error.is::<AttachRollbackIncomplete>(), "{error:#}");
-        assert!(error.is::<AttachPrimaryRecoveryRequired>(), "{error:#}");
-        assert!(!error.is::<AttachRefusedWithRetainedPaths>(), "{error:#}");
-        assert!(format!("{error:#}").contains(&moved.display().to_string()));
+        assert!(before
+            .has_fresh_lifecycle_reservation(Timestamp::now() + crate::time::Duration::days(1)));
+        let reopened = super::super::Storage::open_unwatched(profile).unwrap();
+        recover_pending_move(&reopened, &instance.id).unwrap();
+        recover_pending_move(&reopened, &instance.id).unwrap();
+        let row = reopened.load().unwrap().remove(0);
+        assert_eq!(Path::new(&row.project_path), &moved);
+        assert!(row.workspace_info.is_none() && row.pending_attach_move.is_none());
+        assert!(row.lifecycle_reservation.is_none());
+        assert_eq!(GitWorktree::get_current_branch(&moved).unwrap(), "feature");
         verify_checkout(&old, &occupant).unwrap();
         assert_eq!(
             std::fs::read_to_string(moved.join("nested/work")).unwrap(),
@@ -2641,7 +2831,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn attachment_restores_primary_via_a_symlinked_parent_when_exclusive_return_works() {
+    fn attachment_recovers_a_crash_before_git_repair_with_a_symlinked_source_parent() {
         let root = tempfile::tempdir().unwrap();
         let profile = "attach-restore-through-symlink";
         let _home = isolated_profile(root.path(), profile);
@@ -2669,18 +2859,36 @@ mod tests {
         let plan = plan(&instance, profile, &incoming, ExistingBranch::Refuse).unwrap();
         assert!(!placement(&plan.workspace_dir, &plan.conversion).unwrap());
 
-        let prepared = {
-            let _portable = PortablePlacement::new();
-            execute(&instance, plan).unwrap()
-        };
-        assert!(!old.exists());
-        let error = prepared
-            .undo
-            .rejection(anyhow::anyhow!("store write refused"), true);
-        assert!(error.is::<AttachRefusedWithRetainedPaths>(), "{error:#}");
-        git.check_attachment_worktree(&old).unwrap();
-        verify_checkout(&old, &original).unwrap();
-        assert_eq!(std::fs::read_to_string(old.join("work")).unwrap(), "keep");
+        let storage = super::super::Storage::new_unwatched(profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(instance.clone());
+                Ok(())
+            })
+            .unwrap();
+        let _portable = PortablePlacement::new();
+        let interrupted = execute_with_intent(&instance, plan, |intent| {
+            record_pending_move(&storage, &instance, &intent)?;
+            Err(anyhow::anyhow!("interrupted after recording intent"))
+        });
+        assert!(interrupted.is_err());
+        let saved = storage.load().unwrap().remove(0);
+        let intent = saved.pending_attach_move.as_deref().unwrap();
+
+        // Simulate process loss immediately after the physical rename, before Git repair.
+        std::fs::rename(&intent.from, &intent.to).unwrap();
+        let reopened = super::super::Storage::open_unwatched(profile).unwrap();
+        recover_pending_move(&reopened, &instance.id).unwrap();
+        assert_eq!(
+            Path::new(&reopened.load().unwrap()[0].project_path),
+            &intent.to
+        );
+        git.check_attachment_worktree(&intent.to).unwrap();
+        verify_checkout(&intent.to, &original).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(intent.to.join("work")).unwrap(),
+            "keep"
+        );
     }
 
     struct PortablePlacement;

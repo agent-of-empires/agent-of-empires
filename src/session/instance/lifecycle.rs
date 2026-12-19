@@ -84,7 +84,8 @@ impl Instance {
         now: Timestamp,
     ) -> bool {
         reservation.generation == self.lifecycle_generation
-            && (now - reservation.at) < self.lifecycle_reservation_ttl(reservation.op, ttl)
+            && (reservation.op == LifecycleOperation::Attach && self.pending_attach_move.is_some()
+                || (now - reservation.at) < self.lifecycle_reservation_ttl(reservation.op, ttl))
             && !(reservation.op == LifecycleOperation::Launch
                 && self.terminal_handoff.is_none()
                 && reservation
@@ -100,6 +101,9 @@ impl Instance {
     ) -> Result<u64, LifecycleReservationError> {
         if self.terminal_handoff.is_some() {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Launch));
+        }
+        if self.pending_attach_move.is_some() {
+            return Err(LifecycleReservationError::Busy(LifecycleOperation::Attach));
         }
         if let Some(reservation) = self
             .lifecycle_reservation

@@ -808,6 +808,8 @@ pub struct Instance {
     pub lifecycle_reservation: Option<LifecycleReservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) terminal_handoff: Option<Box<TerminalHandoffIntent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_attach_move: Option<Box<super::attach_project::PendingAttachMove>>,
 
     /// Namespaced per-session plugin data, keyed by plugin id. Each plugin
     /// owns only its own slot (`plugin_meta["<id>"]`), an opaque JSON value it

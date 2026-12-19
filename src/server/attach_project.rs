@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::session::attach_project::{
-    AttachMetadataUnconfirmed, AttachOutcome, AttachPrimaryRecoveryRequired,
-    AttachRefusedWithRetainedPaths, AttachReplanRefused, AttachRollbackIncomplete,
-    AttachRolledBack, ExistingBranch,
+    AttachMetadataUnconfirmed, AttachOutcome, AttachPrimaryRecovered,
+    AttachPrimaryRecoveryRequired, AttachRefusedWithRetainedPaths, AttachReplanRefused,
+    AttachRollbackIncomplete, AttachRolledBack, ExistingBranch,
 };
 
 use super::AppState;
@@ -202,7 +202,7 @@ pub(crate) async fn attach_project(
             if error.is::<AttachMetadataUnconfirmed>() {
                 return Err(unconfirmed(id, &error));
             }
-            if strict && error.is::<AttachPrimaryRecoveryRequired>() {
+            if error.is::<AttachPrimaryRecoveryRequired>() || error.is::<AttachPrimaryRecovered>() {
                 return Err(AttachError::Rejected(error));
             }
             // Only restore a rejected/precommit conversion. A durable write
@@ -265,6 +265,38 @@ pub(crate) async fn attach_project(
         WorkerOutcome::NotRunning
     };
     Ok((outcome, worker))
+}
+
+pub(crate) async fn recover_pending_moves(state: &Arc<AppState>) {
+    if state.read_only {
+        return;
+    }
+    let _namespace = state.profile_namespace.read().await;
+    let pending = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter_map(|row| {
+            row.pending_attach_move.as_ref()?;
+            Some((row.id.clone(), row.source_profile.clone()))
+        })
+        .collect::<Vec<_>>();
+    for (id, profile) in pending {
+        let lock = state.instance_lock(&id).await;
+        let Ok(_guard) = lock.try_lock() else {
+            continue;
+        };
+        let recovering = id.clone();
+        if let Err(error) = run_blocking(state, &profile, &id, move |store| {
+            crate::session::attach_project::recover_pending_move(store, &recovering)
+        })
+        .await
+        {
+            tracing::warn!(target: "session.attach", session = %id,
+                error = %format_args!("{error:#}"), "attachment recovery retained");
+        }
+    }
 }
 
 fn unconfirmed(id: &str, error: &anyhow::Error) -> AttachError {

@@ -1197,25 +1197,34 @@ pub async fn attach_session_project(
                     api_error(StatusCode::CONFLICT, "turn_in_flight", error.to_string())
                 }
                 AttachError::Rejected(cause)
-                    if cause.is::<crate::session::attach_project::AttachRollbackIncomplete>() =>
+                    if cause
+                        .is::<crate::session::attach_project::AttachPrimaryRecoveryRequired>()
+                        || cause.is::<crate::session::attach_project::AttachPrimaryRecovered>() =>
                 {
-                    if strict {
-                        if let Some(recovery) = cause.downcast_ref::<
-                            crate::session::attach_project::AttachPrimaryRecoveryRequired,
-                        >() {
-                            return attach_project_diagnostic(
-                                &id,
-                                ApiErrorCode::AttachProjectRefused,
-                                local,
-                                format!("{recovery}\n{cause:#}"),
-                            );
-                        }
-                    }
-                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    use crate::session::attach_project::{
+                        AttachPrimaryRecovered, AttachPrimaryRecoveryRequired,
+                    };
+                    let recovery = cause
+                        .downcast_ref::<AttachPrimaryRecoveryRequired>()
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            cause
+                                .downcast_ref::<AttachPrimaryRecovered>()
+                                .map(ToString::to_string)
+                        })
+                        .expect("attachment recovery error");
+                    attach_project_diagnostic(
+                        &id,
+                        ApiErrorCode::AttachProjectRefused,
+                        local,
+                        format!("{recovery}\n{cause:#}"),
+                    )
                 }
                 AttachError::Rejected(cause)
                     if cause.is::<crate::session::NativeStoreUnavailable>()
-                        || cause.is::<crate::session::SessionCommitApplied>() =>
+                        || cause.is::<crate::session::SessionCommitApplied>()
+                        || cause
+                            .is::<crate::session::attach_project::AttachRollbackIncomplete>() =>
                 {
                     StatusCode::SERVICE_UNAVAILABLE.into_response()
                 }
