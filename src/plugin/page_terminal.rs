@@ -17,10 +17,11 @@ use crate::tmux::{
     PAGE_PREFIX,
 };
 
-/// Keeps a start from landing between a cleanup's read of the plugins and its kills.
-static PANES: Mutex<()> = Mutex::new(());
+/// Keeps a start from landing between a cleanup's read of the plugins and its kills. Holds whether
+/// a view may be running, at first from an earlier Daemon, so that cleanup asks tmux only then.
+static PANES: Mutex<bool> = Mutex::new(true);
 
-fn lock() -> MutexGuard<'static, ()> {
+fn lock() -> MutexGuard<'static, bool> {
     PANES.lock().unwrap_or_else(|error| error.into_inner())
 }
 
@@ -79,7 +80,7 @@ pub(crate) fn open(
     page_id: &str,
     size: Option<(u16, u16)>,
 ) -> Result<(String, bool), OpenError> {
-    let _panes = lock();
+    let mut may_run = lock();
     let (config, registry) = plugins_on_disk()?;
     let plugin = registry.get(plugin_id).ok_or(OpenError::Unknown)?;
     let command = plugin
@@ -98,6 +99,8 @@ pub(crate) fn open(
         PaneProbe::Missing => {}
         PaneProbe::Unknown => return Err(anyhow::anyhow!("tmux did not answer").into()),
     }
+    // Accepted: tmux runs the path, so an update landing after this check gets its new, approved
+    // program started with the old arguments.
     let program = super::contributions::resolve_under_dir(plugin, &command[0])
         .filter(|path| OsLaunchResolver::default().is_executable(path))
         .with_context(|| {
@@ -114,6 +117,7 @@ pub(crate) fn open(
         .chain(&command[1..])
         .map(|word| shell_escape(word))
         .collect();
+    *may_run = true;
     start(&name, &format!("exec {}", words.join(" ")), size, &config)?;
     tracing::info!(target: "plugin.host", plugin = plugin_id, page = page_id, "started plugin terminal view");
     Ok((name, true))
@@ -154,13 +158,21 @@ fn stop(name: &str) -> Result<()> {
 /// Stop the views of pages no active plugin declares: removed, turned off, or approval withdrawn.
 /// An update keeps its running view, which may hold text not sent yet.
 pub(crate) fn stop_undeclared() {
-    let _panes = lock();
-    if let Err(error) = try_stop_undeclared() {
-        tracing::warn!(target: "plugin.host", "could not clean up plugin terminal views: {error:#}");
+    let mut may_run = lock();
+    if !*may_run {
+        return;
+    }
+    match try_stop_undeclared() {
+        Ok(found) => *may_run = found,
+        Err(error) => {
+            tracing::warn!(target: "plugin.host", "could not clean up plugin terminal views: {error:#}")
+        }
     }
 }
 
-fn try_stop_undeclared() -> Result<()> {
+/// Whether any view was running. They are listed before the plugins are read, so one whose plugin
+/// was turned on in between isn't taken for undeclared.
+fn try_stop_undeclared() -> Result<bool> {
     let prefix = name_prefix()?;
     let output = match run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
         "list-sessions",
@@ -169,15 +181,15 @@ fn try_stop_undeclared() -> Result<()> {
     ])) {
         Ok(output) if output.status.success() => output,
         // No tmux or no server means no views.
-        Ok(output) if tmux_no_server_running(&output.stderr) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(output) if tmux_no_server_running(&output.stderr) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Ok(output) => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
         Err(error) => return Err(error.into()),
     };
     let listed = String::from_utf8_lossy(&output.stdout);
     let running: Vec<&str> = listed.lines().filter(|n| n.starts_with(&prefix)).collect();
     if running.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     // An update puts the new files in place before their approval, so the plugins read in between
     // don't tell whether this one still has its view.
@@ -210,7 +222,7 @@ fn try_stop_undeclared() -> Result<()> {
         }
     }
     crate::tmux::refresh_session_cache();
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(all(test, unix))]
@@ -310,5 +322,11 @@ mod tests {
         );
         assert_eq!(probe_pane(&name), PaneProbe::Missing);
         assert_eq!(probe_pane(foreign.name()), PaneProbe::Alive);
+
+        // Once none is left, cleanup doesn't ask tmux again.
+        stop_undeclared();
+        let _probe = fork_probe::arm();
+        stop_undeclared();
+        assert_eq!(fork_probe::take(), 0);
     }
 }
