@@ -95,6 +95,7 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -109,6 +110,7 @@ jobs:
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: test-${{ matrix.leg }}
       - uses: taiki-e/install-action@v2.90.11
@@ -436,6 +438,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && ((needs.changes.result == 'success' && needs.changes.outputs.skipped_legs != '[]') || (needs.changes.result != 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-plz-'))) }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-cargo-skip-{1}-{2}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, matrix.leg, github.run_attempt) }}
+    timeout-minutes: 5
     permissions: {}
     strategy:
       matrix:
@@ -451,6 +454,7 @@ jobs:
     name: macOS gate
     if: github.event_name != 'push'
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-macos-gate-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     permissions:
       checks: read
       contents: read
@@ -537,6 +541,7 @@ jobs:
         run: echo "CARGO_TARGET_DIR=$HOME/cargo-target/$RUNNER_NAME" >> "$GITHUB_ENV"
       - if: runner.environment != 'self-hosted'
         uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: test-macos
       - name: Install tmux
@@ -551,6 +556,7 @@ jobs:
         with:
           tool: cargo-nextest
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
       - name: Machine (GitHub-hosted)
@@ -596,6 +602,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/debug-rerun
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -671,6 +678,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.changes.result != 'success' || needs.changes.outputs.web == 'true') }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-bundle-analysis-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
       - uses: runs-on/action@v2.7.1
@@ -682,6 +690,7 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -719,6 +728,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/debug-rerun
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -818,6 +828,7 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -825,6 +836,7 @@ jobs:
       - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: playwright-live
       - name: Install tmux

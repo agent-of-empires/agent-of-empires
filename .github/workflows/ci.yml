@@ -159,6 +159,7 @@ jobs:
         with:
           components: clippy
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: clippy
       # `--all-features` so the `web`-gated dashboard tree gets linted too.
@@ -218,6 +219,7 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: msrv
       # Lib and bins only: dev-dependencies such as `serial_test` may need a
@@ -238,6 +240,7 @@ jobs:
     name: Lint (web)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-web-lint-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
       - uses: runs-on/action@v2.7.1
@@ -245,6 +248,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -266,6 +270,7 @@ jobs:
     name: Supply Chain
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-deny-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Test toolchain editor
@@ -290,6 +295,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: docs
       - name: Build xtask and workspace member tests
@@ -509,11 +515,13 @@ jobs:
     name: Website Build
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-website-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
       - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
