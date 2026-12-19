@@ -61,16 +61,20 @@ fn name_prefix() -> Result<String> {
     ))
 }
 
+/// Has a digest, since sanitizing can give two plugins the same readable part.
 fn plugin_prefix(prefix: &str, plugin_id: &str) -> String {
-    format!("{prefix}{}", sanitize_session_name(plugin_id))
+    format!(
+        "{prefix}{}_{}",
+        sanitize_session_name(plugin_id),
+        digest(&[plugin_id], 8)
+    )
 }
 
-/// Ends in a digest, since sanitizing can give two pages the same readable part.
 fn session_name(prefix: &str, plugin_id: &str, page_id: &str) -> String {
     format!(
         "{}_{}",
         plugin_prefix(prefix, plugin_id),
-        digest(&[plugin_id, page_id], 12)
+        digest(&[page_id], 12)
     )
 }
 
@@ -170,24 +174,32 @@ pub(crate) fn stop_undeclared() {
     }
 }
 
-/// Whether any view was running. They are listed before the plugins are read, so one whose plugin
+/// Whether a view may be running. They are listed before the plugins are read, so one whose plugin
 /// was turned on in between isn't taken for undeclared.
 fn try_stop_undeclared() -> Result<bool> {
     let prefix = name_prefix()?;
     let output = match run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
         "list-sessions",
         "-F",
-        "#{session_name}",
+        "#{@aoe_kind}|#{session_name}",
     ])) {
         Ok(output) if output.status.success() => output,
-        // No tmux or no server means no views.
         Ok(output) if tmux_no_server_running(&output.stderr) => return Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        // No tmux, or no folder for its output: views may still run.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
         Ok(output) => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
         Err(error) => return Err(error.into()),
     };
     let listed = String::from_utf8_lossy(&output.stdout);
-    let running: Vec<&str> = listed.lines().filter(|n| n.starts_with(&prefix)).collect();
+    // An agent's title can give it a name with this prefix.
+    let running: Vec<&str> = listed
+        .lines()
+        .filter_map(|line| line.split_once('|'))
+        .filter(|(kind, name)| {
+            SessionKind::from_marker(kind) == Some(SessionKind::Page) && name.starts_with(&prefix)
+        })
+        .map(|(_, name)| name)
+        .collect();
     if running.is_empty() {
         return Ok(false);
     }
@@ -198,6 +210,8 @@ fn try_stop_undeclared() -> Result<bool> {
     let updating: Vec<String> = updating
         .iter()
         .filter(|id| config.plugins.get(*id).is_some_and(|p| p.enabled))
+        // `<id>.bak` can be an installed plugin of its own.
+        .filter(|id| registry.get(&format!("{id}.bak")).is_none())
         .map(|id| plugin_prefix(&prefix, id))
         .collect();
     let declared: HashSet<String> = registry
@@ -228,6 +242,7 @@ fn try_stop_undeclared() -> Result<bool> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::session::test_support::EnvGuard;
     use crate::session::{update_config, CapabilityGrant, PluginConfig};
     use crate::tmux::fork_probe;
     use crate::tmux::test_helpers::{require_tmux, TmuxTestSession};
@@ -235,15 +250,19 @@ mod tests {
 
     const ID: &str = "acme.board";
 
-    /// Writes the plugin with `terminal` for its page; only `approved` grants this manifest.
     fn install(terminal: &[&str], enabled: bool, approved: bool) {
+        install_as(ID, terminal, enabled, approved);
+    }
+
+    /// Writes the plugin with `terminal` for its page; only `approved` grants this manifest.
+    fn install_as(id: &str, terminal: &[&str], enabled: bool, approved: bool) {
         let manifest = format!(
-            "id = \"{ID}\"\nname = \"Board\"\nversion = \"1.0.0\"\napi_version = {}\n\
+            "id = \"{id}\"\nname = \"Board\"\nversion = \"1.0.0\"\napi_version = {}\n\
              capabilities = [\"process.spawn\"]\n\n[[ui]]\nslot = \"page\"\nid = \"board\"\n\
              title = \"Board\"\nentry = \"board.html\"\nterminal = {terminal:?}\n",
             aoe_plugin_api::API_VERSION
         );
-        let dir = crate::plugin::plugins_dir().unwrap().join(ID);
+        let dir = crate::plugin::plugins_dir().unwrap().join(id);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
         let hash = aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes());
@@ -262,7 +281,7 @@ mod tests {
             grant: Some(grant),
             ..PluginConfig::default()
         };
-        update_config(|config| config.plugins.insert(ID.into(), entry)).unwrap();
+        update_config(|config| config.plugins.insert(id.into(), entry)).unwrap();
     }
 
     #[test]
@@ -328,5 +347,62 @@ mod tests {
         let _probe = fork_probe::arm();
         stop_undeclared();
         assert_eq!(fork_probe::take(), 0);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cleanup_stops_only_the_views_no_plugin_provides() {
+        require_tmux!();
+        let home = crate::session::test_support::isolate_app_dir();
+        let prefix = name_prefix().unwrap();
+        // Alike in their first 20 characters; the first is being updated.
+        let (updating, off) = ("acme.a-long-plugin-name.one", "acme.a-long-plugin-name.two");
+        install_as(updating, &["v"], true, false);
+        let old = crate::plugin::plugins_dir()
+            .unwrap()
+            .join(format!("{updating}.bak"));
+        std::fs::create_dir(old).unwrap();
+        install_as(off, &["v"], false, true);
+        // Not being updated: the other one is a plugin of its own.
+        install_as(ID, &["v"], true, false);
+        install_as(&format!("{ID}.bak"), &["v"], true, true);
+        let view = |id: &str| {
+            let session = TmuxTestSession::from_name(session_name(&prefix, id, "board"));
+            start(session.name(), "exec sleep 600", None, &Config::default()).unwrap();
+            session
+        };
+        let (updating, off, unapproved) = (view(updating), view(off), view(ID));
+
+        let title = prefix.strip_prefix(crate::tmux::SESSION_PREFIX).unwrap();
+        let agent =
+            TmuxTestSession::from_name(crate::tmux::Session::generate_name("abcd1234", title));
+        assert!(agent.name().starts_with(&prefix));
+        let mut args: Vec<String> = ["new-session", "-d", "-s", agent.name(), "exec sleep 600"]
+            .map(str::to_owned)
+            .into();
+        let target = format!("={}:", agent.name());
+        append_session_kind_args(&mut args, &target, SessionKind::Agent);
+        let created =
+            run_tmux_command_with_timeout(crate::tmux::tmux_command().args(&args)).unwrap();
+        assert!(created.status.success(), "{created:?}");
+
+        // A list that could not be read leaves the views to the next cleanup.
+        *lock() = true;
+        {
+            let gone = home.path().join("gone");
+            let _tmpdir = EnvGuard::set(&[("TMPDIR", &gone)]);
+            stop_undeclared();
+        }
+        assert_eq!(probe_pane(off.name()), PaneProbe::Alive);
+
+        stop_undeclared();
+        for (session, expected) in [
+            (&updating, PaneProbe::Alive),
+            (&off, PaneProbe::Missing),
+            (&unapproved, PaneProbe::Missing),
+            (&agent, PaneProbe::Alive),
+        ] {
+            assert_eq!(probe_pane(session.name()), expected, "{}", session.name());
+        }
     }
 }
