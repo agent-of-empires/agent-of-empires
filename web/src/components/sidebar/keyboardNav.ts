@@ -9,6 +9,8 @@ const SIDEBAR = '[role="navigation"][aria-label="Sessions sidebar"]';
 const GROUP_HEADER = '[data-testid="sidebar-group-header"]';
 const SESSION_ROW = '[data-testid="sidebar-session-row"]';
 const SUNK_SECTION = '[data-testid="sidebar-sunk-section"]';
+const HIDDEN_SECTION = '[data-testid="sidebar-hidden-section"]';
+const HIDDEN_TOGGLE = '[data-testid="sidebar-hidden-toggle"]';
 
 /** A valid HTML id for the element wrapping `key`'s rows; group keys are paths and may hold spaces. */
 export function rowsId(key: string): string {
@@ -67,42 +69,53 @@ export function onSidebarArrowKey(e: KeyboardEvent<HTMLElement>): void {
 }
 
 /**
- * Once `header` leaves the sidebar (its Group emptied, as after Archive all), move focus to the nearest
- * Group header still there: the next ones first, then the previous ones nearest first. With no header left
- * (a lone Ungrouped is headerless), focus goes to the first live session row. Nothing moves if focus left
- * the header before then.
+ * Once `item`, a Group header button or a session row, leaves the sidebar while it holds focus (as after Archive all
+ * or Hide), move focus to the nearest one still there: the next ones first, then the previous ones nearest first. A
+ * header looks only at Group headers, a row at its own list first. With none left, focus goes to a Group header or
+ * live row that came back (Unhide), or to the Hidden section's toggle.
  */
-export function refocusNearbyWhenRemoved(header: HTMLElement, timeoutMs = 10_000): void {
-  const sidebar = header.closest<HTMLElement>(SIDEBAR);
-  if (!sidebar) return;
-  // Group headers only: the Snoozed & archived toggle is a header for the arrow keys, not a Group.
-  const headers = navItems(sidebar).filter((el) => el.closest(GROUP_HEADER));
-  const at = headers.indexOf(header);
-  const rows = document.getElementById(header.getAttribute("aria-controls") ?? "");
+export function refocusNearbyWhenRemoved(item: HTMLElement, timeoutMs = 10_000): void {
+  const sidebar = item.closest<HTMLElement>(SIDEBAR);
+  // The item and the buttons beside it, such as a row's ⋯.
+  const box = item.parentElement;
+  if (!sidebar || !box) return;
+  // The Snoozed & archived toggle is a header for the arrow keys, not a Group.
+  const items = navItems(sidebar).filter((el) => !item.closest(GROUP_HEADER) || el.closest(GROUP_HEADER));
+  const at = items.indexOf(item);
+  const rows = document.getElementById(item.getAttribute("aria-controls") ?? "");
+  const list = item.closest(`[${ROWS}]`);
+  const near = [...items.slice(at + 1), ...items.slice(0, at).reverse()].filter((el) => !rows?.contains(el));
   // A parent can go with its last subgroup, so every candidate is kept and checked when it's time.
-  const candidates = [...headers.slice(at + 1).filter((el) => !rows?.contains(el)), ...headers.slice(0, at).reverse()];
-  let left = false;
-  // Focus leaving while the header is still mounted (a click elsewhere, even on nothing) means the
-  // user moved on. Chrome also fires focusout as a focused node is removed, before it's detached,
-  // so the check waits a task: by then a removed header is gone and a deserted one is still there.
+  const candidates = rows ? near : [...near.filter((el) => list?.contains(el)), ...near];
+  const firstLive = (selector: string) =>
+    navItems(sidebar).find((el) => el.closest(selector) && !el.closest(`${SUNK_SECTION}, ${HIDDEN_SECTION}`));
+  // Focus leaving while the item is still mounted (a click elsewhere, even on nothing) means the user moved on.
+  // Chrome also fires focusout as a focused node is removed, before it's detached, so the check waits a task: by
+  // then a removed item is gone and a deserted one is still there.
+  let held = box.contains(document.activeElement);
+  const onFocusIn = () => (held = true);
   const onFocusOut = () =>
     setTimeout(() => {
-      if (header.isConnected) left = true;
+      if (item.isConnected) held = box.contains(document.activeElement);
     }, 0);
-  header.addEventListener("focusout", onFocusOut);
+  box.addEventListener("focusin", onFocusIn);
+  box.addEventListener("focusout", onFocusOut);
   const stop = () => {
     observer.disconnect();
     clearTimeout(timer);
-    header.removeEventListener("focusout", onFocusOut);
+    box.removeEventListener("focusin", onFocusIn);
+    box.removeEventListener("focusout", onFocusOut);
   };
   const observer = new MutationObserver(() => {
-    if (header.isConnected) return;
+    if (item.isConnected) return;
     stop();
     const active = document.activeElement;
-    if (left || (active && active !== document.body)) return;
+    if (!held || (active && active !== document.body)) return;
     const target =
       candidates.find((el) => el.isConnected) ??
-      navItems(sidebar).find((el) => el.matches(SESSION_ROW) && !el.closest(SUNK_SECTION));
+      firstLive(GROUP_HEADER) ??
+      firstLive(SESSION_ROW) ??
+      sidebar.querySelector<HTMLElement>(HIDDEN_TOGGLE);
     target?.focus();
   });
   observer.observe(sidebar, { childList: true, subtree: true });

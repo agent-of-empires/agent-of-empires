@@ -617,6 +617,7 @@ function AppContent({
     sidebarView,
     polledSidebarView,
     groupOrder,
+    hiddenGroups,
     moveGroup,
     changeOrdering,
     orderingSaving,
@@ -3353,6 +3354,7 @@ function AppContent({
                     onSortChange={sidebar.selectSort}
                     groups={sidebar.groups}
                     nestedGroups={sidebar.nestedGroups}
+                    hiddenGroups={hiddenGroups}
                     trashedWorkspaces={trashedWorkspaces}
                     trashedCount={trashedCount}
                     trashLoaded={trashLoaded}
