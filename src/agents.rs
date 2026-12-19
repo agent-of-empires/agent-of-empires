@@ -1902,8 +1902,9 @@ pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
 }
 
 /// The tool a session launches when its caller named none. A configured tool is kept even
-/// when it is not available, so the launch check reports it; with none configured (or a
-/// blank one) the first available tool wins.
+/// when it is not available; the host install check runs only for an explicit tool, so an
+/// implicit one is not checked there. With none configured (or a blank one) the first
+/// available tool wins, else the first listed agent (a sandbox image ships it).
 pub(crate) fn resolve_default_tool(
     configured: Option<String>,
     available: &[String],
@@ -1911,6 +1912,7 @@ pub(crate) fn resolve_default_tool(
     configured
         .filter(|name| !name.trim().is_empty())
         .or_else(|| available.first().cloned())
+        .or_else(|| listed_agents().next().map(|agent| agent.name.to_owned()))
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "No agent is available. Install one, or set session.default_tool to a configured agent"
@@ -1934,13 +1936,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_tool_keeps_configured_else_first_available() {
+    #[serial_test::serial]
+    fn default_tool_keeps_configured_else_first_available_else_first_listed() {
+        let first_listed = listed_agents().next().map(|agent| agent.name);
         let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let cases = [
             (Some("x"), list(&["a", "b"]), Some("x")),
             (None, list(&["a", "b"]), Some("a")),
             (Some(" "), list(&["a", "b"]), Some("a")),
-            (None, list(&[]), None),
+            (None, list(&[]), first_listed),
         ];
         for (configured, available, expected) in cases {
             let got = resolve_default_tool(configured.map(String::from), &available);
