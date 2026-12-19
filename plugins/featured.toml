@@ -168,6 +168,12 @@ versions = {"0.1.0" = "sha256:63b52264ea082b210ff4f31044586df289a89f11f814fd6669
 source = "gh:agent-of-empires/plugin-desks"
 versions = {"0.2.0" = "sha256:e778db16a33d35421db986dff1c5d342144c6f8d6cec54ffee2f187b936630ef", "0.3.0" = "sha256:539e629dba4fa326bf9918175772425b0b75373b34ac23c8d9fe1c25e8b1771d", "0.3.1" = "sha256:c452dc8b690ec18ee10921347e6064398ab874c5f85d3cb4a1ca4d5377158b59", "0.3.2" = "sha256:4a09b787bf642cadf0ea7bd225f3a838e9444e0d9ed1ea676a0e033bb0116e09", "0.3.3" = "sha256:83a31b0079b2166fbc3a5e2329930e806462fa060672ce91a3cd71cf373d5c8e", "0.4.0" = "sha256:4bec7262a7ab3528ba966c446d43ec2061421f4bb33c61070aab9fecf791bea9", "0.5.0" = "sha256:5de717399fad29f64ee04b059364fab5e238dd183d40dc5dc936f24afb9c947c", "0.6.0" = "sha256:f67858d425c789ce7c8a330027b921ceaa4d6c375669fafa51154d85914acf19", "0.7.0" = "sha256:dc2c1c98b51ca7d73361ed829dc56ea16f246106429fae18eac2e26c3b55bf12"}
 
+# 0.1.0 is the first release with this id and 0.2.0 is its first published
+# GitHub Release; both declare `api_version = 57` and an `aoe_version` range of
+# `>=1.11.0, <2.0.0`.
+#
+# plugin-pi v0.1.0 @ https://github.com/agent-of-empires/plugin-pi/tree/v0.1.0
+# plugin-pi v0.2.0 @ https://github.com/agent-of-empires/plugin-pi/tree/v0.2.0
 [plugins."agent-of-empires.pi"]
 source = "gh:agent-of-empires/plugin-pi"
-versions = {"0.1.0" = "sha256:f9c55f574610cdb4c7be1da6ea267284847082c543bce0da75edf95fb8013749"}
+versions = {"0.1.0" = "sha256:0619bb2168847f0d0f41812c0d070f4028287618e103b41fcddcfb2db479e8e6", "0.2.0" = "sha256:b1970fec761328bf2c35b7a79d155c4674eb382c17ea0c4aff1eba23ef27880e"}
