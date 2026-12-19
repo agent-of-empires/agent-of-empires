@@ -141,7 +141,6 @@ impl<'a> DefinitionData<'a> {
             let capture = launch.capture.as_ref().and_then(|capture| {
                 let context = |context| match context {
                     AgentCaptureContext::PaneScoped => Some(SessionCaptureContext::PaneScoped),
-                    AgentCaptureContext::Preassigned => Some(SessionCaptureContext::Preassigned),
                     AgentCaptureContext::Unsupported => Some(SessionCaptureContext::Unsupported),
                     _ => None,
                 };
@@ -156,6 +155,7 @@ impl<'a> DefinitionData<'a> {
                     backend,
                     host: context(capture.host)?,
                     sandbox: context(capture.sandbox)?,
+                    preassign: capture.preassign,
                 })
             });
             SessionSupport { resume, capture }

@@ -2051,16 +2051,10 @@ fn validate_agent_declaration(
             check(
                 launch.capture.as_ref().is_some_and(|capture| {
                     capture.backend.captures_pane()
-                        && [capture.host, capture.sandbox].iter().any(|context| {
-                            matches!(
-                                context,
-                                AgentCaptureContext::PaneScoped | AgentCaptureContext::Preassigned
-                            )
-                        })
+                        && (capture.host == AgentCaptureContext::PaneScoped
+                            || capture.sandbox == AgentCaptureContext::PaneScoped)
                 }),
-                format!(
-                    "agent_integrations[{i}].launch.resume requires pane-scoped or preassigned capture"
-                ),
+                format!("agent_integrations[{i}].launch.resume requires pane-scoped capture"),
             );
         }
         if let Some(capture) = &launch.capture {
@@ -2070,26 +2064,30 @@ fn validate_agent_declaration(
             );
             check(
                 capture.backend.captures_pane()
-                    && [capture.host, capture.sandbox].iter().all(|context| {
-                        matches!(
-                            context,
-                            AgentCaptureContext::PaneScoped
-                                | AgentCaptureContext::Preassigned
-                                | AgentCaptureContext::Unsupported
-                        )
-                    }),
+                    && matches!(
+                        capture.host,
+                        AgentCaptureContext::PaneScoped | AgentCaptureContext::Unsupported
+                    )
+                    && matches!(
+                        capture.sandbox,
+                        AgentCaptureContext::PaneScoped | AgentCaptureContext::Unsupported
+                    ),
                 format!("agent_integrations[{i}].launch.capture combination is not supported"),
             );
-            if [capture.host, capture.sandbox]
-                .contains(&crate::agent_integration::AgentCaptureContext::Preassigned)
-            {
+            if capture.preassign {
                 check(
                     matches!(
                         &launch.resume,
                         Some(AgentResumeDeclaration::FlagPair { .. })
                     ),
                     format!(
-                        "agent_integrations[{i}].launch.capture = \"preassigned\" requires resume kind = \"flag_pair\""
+                        "agent_integrations[{i}].launch.capture.preassign requires resume kind = \"flag_pair\""
+                    ),
+                );
+                check(
+                    capture.backend == crate::agent_integration::AgentCaptureBackend::ExtensionSidecar,
+                    format!(
+                        "agent_integrations[{i}].launch.capture.preassign requires backend = \"extension_sidecar\"; omp resume needs a transcript path a minted id lacks"
                     ),
                 );
             }
@@ -2651,16 +2649,13 @@ impl PluginManifest {
             );
             check(
                 self.api_version >= 62
-                    || integration
+                    || !integration
                         .launch
                         .as_ref()
                         .and_then(|launch| launch.capture.as_ref())
-                        .is_none_or(|capture| {
-                            ![capture.host, capture.sandbox]
-                                .contains(&crate::agent_integration::AgentCaptureContext::Preassigned)
-                        }),
+                        .is_some_and(|capture| capture.preassign),
                 format!(
-                    "agent_integrations[{i}].launch.capture.host or launch.capture.sandbox = \"preassigned\" requires api_version >= 62"
+                    "agent_integrations[{i}].launch.capture.preassign requires api_version >= 62"
                 ),
             );
             let pane_rules = integration

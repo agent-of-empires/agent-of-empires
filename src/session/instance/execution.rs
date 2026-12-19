@@ -4443,8 +4443,9 @@ existing = "--resume"
 new_session = "--session-id"
 [agent_integrations.launch.capture]
 backend = "extension_sidecar"
-host = "preassigned"
+host = "pane_scoped"
 sandbox = "unsupported"
+preassign = true
 "#,
         )
         .unwrap();

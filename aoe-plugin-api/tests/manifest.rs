@@ -92,14 +92,14 @@ deny = [{ kind = "literal", value = "n" }]
                 "[agent_integrations.launch.capture]\nbackend = \"omp\"\nhost = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n",
                 "",
             ),
-            "resume requires pane-scoped or preassigned capture",
+            "resume requires pane-scoped capture",
         ),
         (
             valid.replace(
                 "host = \"pane_scoped\"\nsandbox = \"pane_scoped\"",
                 "host = \"unsupported\"\nsandbox = \"unsupported\"",
             ),
-            "resume requires pane-scoped or preassigned capture",
+            "resume requires pane-scoped capture",
         ),
         (
             valid.replace("backend = \"omp\"", "backend = \"codex\""),
@@ -126,8 +126,8 @@ deny = [{ kind = "literal", value = "n" }]
 }
 
 #[test]
-fn preassigned_capture_needs_api_62_and_a_flag_pair_resume() {
-    let body = |resume: &str| {
+fn preassign_capture_needs_api_62_flag_pair_and_extension_sidecar() {
+    let body = |resume: &str, backend: &str| {
         format!(
             r#"
 [[agent_integrations]]
@@ -136,23 +136,35 @@ command = "example"
 [agent_integrations.launch.resume]
 {resume}
 [agent_integrations.launch.capture]
-backend = "extension_sidecar"
-host = "preassigned"
+backend = "{backend}"
+host = "pane_scoped"
 sandbox = "unsupported"
+preassign = true
 "#
         )
     };
-    let pair =
-        body("kind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"");
-    parse(62, &pair);
-    let below = invalid(58, &pair);
-    assert!(below
-        .iter()
-        .any(|e| e.contains("requires api_version >= 62")));
-    let flag = invalid(62, &body("kind = \"flag\"\nflag = \"--resume\""));
-    assert!(flag
-        .iter()
-        .any(|e| e.contains("requires resume kind = \"flag_pair\"")));
+    let pair = "kind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"";
+    let ok = body(pair, "extension_sidecar");
+    parse(62, &ok);
+    for (api, text, expected) in [
+        (61, ok.clone(), "preassign requires api_version >= 62"),
+        (
+            62,
+            body("kind = \"flag\"\nflag = \"--resume\"", "extension_sidecar"),
+            "preassign requires resume kind = \"flag_pair\"",
+        ),
+        (
+            62,
+            body(pair, "omp"),
+            "launch.capture.preassign requires backend = \"extension_sidecar\"",
+        ),
+    ] {
+        let errors = invalid(api, &text);
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
 }
 
 #[test]

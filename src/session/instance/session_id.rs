@@ -289,25 +289,17 @@ impl Instance {
             crate::agents::SessionCaptureBackend::Claude => Some(generate_session_uuid()),
             crate::agents::SessionCaptureBackend::OpenCode
             | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
-            _ if self.has_preassigned_context(execution) => Some(generate_session_uuid()),
+            _ if execution.is_some_and(|execution| {
+                execution
+                    .agent
+                    .capture_spec()
+                    .is_some_and(|capture| capture.preassign)
+            }) =>
+            {
+                Some(generate_session_uuid())
+            }
             _ => None,
         }
-    }
-
-    /// Whether the prepared execution runs in a `preassigned` capture context.
-    fn has_preassigned_context(
-        &self,
-        execution: Option<&super::execution::NativeExecution>,
-    ) -> bool {
-        execution.and_then(|execution| {
-            execution.agent.capture_spec().map(|capture| {
-                if execution.inputs.container.is_some() {
-                    capture.sandbox
-                } else {
-                    capture.host
-                }
-            })
-        }) == Some(crate::agents::SessionCaptureContext::Preassigned)
     }
 
     /// Preassignment requires a directly mirrorable host OpenCode launch.
