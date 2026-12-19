@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { fetchAgents, fetchThemes, type ThemeChoice } from "../../lib/api";
 import { dispatchThemePickerChanged, useCurrentTheme } from "../../hooks/useResolvedTheme";
 import { ThemeSwatchGrid } from "../ThemeSwatchGrid";
@@ -6,8 +6,8 @@ import { forgetThemeSwatches } from "../../lib/themeSwatches";
 import type { AgentInfo, SettingsFieldDescriptor } from "../../lib/types";
 import { CAPTION_INLINE } from "../../lib/surfaces";
 import { PanelMessage } from "../panelParts";
-import { SelectField, SliderField, TextField } from "./FormFields";
-import { rowGroupProps, type RowLabel } from "./rowLabel";
+import { SelectField, SliderField, TextField, ToggleField } from "./FormFields";
+import { CONTROL_CLASS, rowGroupProps, type RowLabel } from "./rowLabel";
 
 export interface CustomWidgetProps {
   descriptor: SettingsFieldDescriptor;
@@ -36,8 +36,13 @@ function useOneshotAgents(): AgentInfo[] {
   return agents.filter((a) => a.installed && a.oneshot_capable);
 }
 
-/** Theme picker; repaints only after the save succeeds. Until a theme is picked, the painted one shows as checked. */
-export function ThemeNameWidget({ value, save, row }: CustomWidgetProps) {
+/** Saves a theme field, then repaints if that succeeded. */
+async function saveTheme(save: CustomWidgetProps["save"], name: string) {
+  if (await didSave(save(name))) dispatchThemePickerChanged();
+}
+
+/** Theme picker. Until a theme is picked, the painted one shows as checked. */
+export function ThemeNameWidget({ value, save, row }: Pick<CustomWidgetProps, "value" | "save" | "row">) {
   const [themes, setThemes] = useState<ThemeChoice[]>([]);
   const painted = useCurrentTheme()?.name;
   useEffect(() => {
@@ -53,12 +58,35 @@ export function ThemeNameWidget({ value, save, row }: CustomWidgetProps) {
       value={typeof value === "string" && value ? value : (painted ?? "")}
       labelledBy={row.labelId}
       describedBy={row.describedBy}
-      onChange={async (v) => {
-        if (await didSave(save(v))) {
-          dispatchThemePickerChanged(v || undefined);
-        }
-      }}
+      onChange={(name) => void saveTheme(save, name)}
     />
+  );
+}
+
+/** The web's own theme, empty while it shares the terminal app's. Turning it on starts from the painted theme. */
+export function WebThemeWidget({ descriptor, value, save, row }: CustomWidgetProps) {
+  const painted = useCurrentTheme()?.name ?? "zinc";
+  const on = typeof value === "string" && value !== "";
+  const gridLabel = useId();
+  return (
+    <>
+      <div className={CONTROL_CLASS.toggle}>
+        <ToggleField
+          label={descriptor.label}
+          row={row}
+          checked={on}
+          onChange={(next) => void saveTheme(save, next ? painted : "")}
+        />
+      </div>
+      {on && (
+        <div className={CONTROL_CLASS.block}>
+          <span id={gridLabel} className="sr-only">
+            Web theme
+          </span>
+          <ThemeNameWidget value={value} save={save} row={{ ...row, labelId: gridLabel }} />
+        </div>
+      )}
+    </>
   );
 }
 

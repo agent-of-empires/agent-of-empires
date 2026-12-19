@@ -598,6 +598,10 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
             FieldValue::Text(text)
         }
         "plugin-notifications" => FieldValue::List(json_to_list(current)),
+        "web-theme" => {
+            let name = current.as_str().filter(|name| !name.is_empty());
+            FieldValue::Text(name.unwrap_or("same as Theme").to_string())
+        }
         // logging-targets expands into per-target rows during build.
         _ => FieldValue::Text(String::new()),
     }

@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 
 import { beforeEach, expect, it, vi } from "vitest";
-import { fireEvent, render, waitFor } from "@testing-library/react";
+import { fireEvent, render, waitFor, within } from "@testing-library/react";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 import {
   DefaultToolWidget,
   LoggingTargetsWidget,
   SmartRenameModelWidget,
+  WebThemeWidget,
   type CustomWidgetProps,
 } from "../customWidgets";
 
@@ -35,10 +36,13 @@ const fetchAgents = vi.fn(() =>
 
 vi.mock("../../../lib/api", () => ({
   fetchAgents: () => fetchAgents(),
+  fetchThemes: () => Promise.resolve(["zinc", "light"].map((name) => ({ name, label: name }))),
+  fetchResolvedTheme: () => Promise.resolve(null),
 }));
+const repaint = vi.hoisted(() => vi.fn());
 vi.mock("../../../hooks/useResolvedTheme", () => ({
-  dispatchThemePickerChanged: () => {},
-  useCurrentTheme: () => null,
+  dispatchThemePickerChanged: repaint,
+  useCurrentTheme: () => ({ name: "zinc" }),
 }));
 
 beforeEach(() => {
@@ -110,4 +114,21 @@ it("DefaultToolWidget clears to null when emptied", () => {
   const { save, container } = mount(DefaultToolWidget, "Default agent", "claude");
   commitText(container.querySelector<HTMLInputElement>('input[type="text"]')!, "");
   expect(save).toHaveBeenCalledWith(null);
+});
+
+it("a web theme starts from the painted one, is picked under its switch, and turns off by clearing", async () => {
+  const { save, rerender, container } = mount(WebThemeWidget, "Use a different theme on the web", "");
+  const page = within(container);
+  const toggle = () => page.getByRole("switch", { name: "Use a different theme on the web" });
+  expect(page.queryByRole("radiogroup")).toBeNull();
+  fireEvent.click(toggle());
+  expect(save).toHaveBeenLastCalledWith("zinc");
+  rerender("zinc");
+  expect(page.getByRole("radiogroup", { name: "Web theme" })).toBeTruthy();
+  fireEvent.click(await page.findByRole("radio", { name: "light" }));
+  expect(save).toHaveBeenLastCalledWith("light");
+  rerender("light");
+  fireEvent.click(toggle());
+  expect(save).toHaveBeenLastCalledWith("");
+  await waitFor(() => expect(repaint).toHaveBeenCalledTimes(3));
 });

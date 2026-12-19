@@ -355,7 +355,8 @@
       "theme": {
         "color_mode": "string",
         "idle_decay_minutes": "number",
-        "name": "string"
+        "name": "string",
+        "web_name": "string"
       },
       "tmux": {
         "clipboard": "string",

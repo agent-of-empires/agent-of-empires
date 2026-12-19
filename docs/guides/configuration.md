@@ -59,12 +59,14 @@ Updates use a locked read-modify-write operation, preserving concurrent changes.
 ```toml
 [theme]
 name = "zinc"             # see the picker or `aoe theme list`
+web_name = ""             # the dashboard's own theme; empty follows name
 color_mode = "truecolor"  # truecolor | palette (TUI only)
 ```
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `name` | `""` | Theme for the TUI and web dashboard. Builtins: `zinc` and `light`, which the dashboard's pickers list first as `dark` and `light`, then `empire`, `phosphor`, `tokyo-night-storm`, `catppuccin-latte`, `dracula`, `rose-pine`, `deep-ocean`. Custom TOML themes appear in the picker. Empty means `zinc`. |
+| `name` | `""` | Theme for the TUI, and for the web dashboard unless `web_name` is set. Builtins: `zinc` and `light`, which the dashboard's pickers list first as `dark` and `light`, then `empire`, `phosphor`, `tokyo-night-storm`, `catppuccin-latte`, `dracula`, `rose-pine`, `deep-ocean`. Custom TOML themes appear in the picker. Empty means `zinc`. |
+| `web_name` | `""` | Theme for the web dashboard only, in every browser. Empty follows `name`. |
 | `color_mode` | `"truecolor"` | TUI only. `palette` downsamples to xterm-256 for transports that mangle 24-bit RGB (e.g. some `mosh` setups). The web dashboard always renders truecolor. |
 | `idle_decay_minutes` | `0` | TUI only. Minutes a freshly idle session keeps its highlight and breathing icon. 0 turns it off. |
 

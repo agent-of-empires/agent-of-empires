@@ -538,9 +538,9 @@ export function SettingsView({
       let sends = 0;
       let repainted = false;
       const repaint = () => {
-        if (field !== "name" || repainted || !isLatestThemeWrite(field, claim)) return;
+        if ((field !== "name" && field !== "web_name") || repainted || !isLatestThemeWrite(field, claim)) return;
         repainted = true;
-        dispatchThemePickerChanged(typeof value === "string" && value ? value : undefined);
+        dispatchThemePickerChanged();
       };
       const send = async (): Promise<SaveOutcome> => {
         if (!isLatestThemeWrite(field, claim)) return "committed";
@@ -1043,7 +1043,7 @@ export function SettingsView({
   };
 
   const currentTabLabel = tabs.find((t) => t.id === activeTab)?.label ?? "";
-  const themeName = settings?.theme?.name;
+  const themeName = settings?.theme?.web_name || settings?.theme?.name;
   const listValues: Partial<Record<TabId, string>> = {
     theme: typeof themeName === "string" ? themeLabels?.get(themeName) : undefined,
     profiles: profiles.length > 0 ? String(profiles.length) : undefined,
