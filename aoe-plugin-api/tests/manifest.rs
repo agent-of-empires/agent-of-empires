@@ -1532,7 +1532,7 @@ fn named_group_hooks_need_api_58_and_refuse_waiting_tools() {
 }
 
 #[test]
-fn home_trust_files_and_list_appends_need_api_56() {
+fn home_trust_files_and_list_appends_need_api_59() {
     let home = TRUST
         .replace("config_dir_or_home", "home")
         .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", "")
@@ -1541,12 +1541,12 @@ fn home_trust_files_and_list_appends_need_api_56() {
         .replace("/projects/{path}/trusted", "/trustedWorkspaces/-")
         .replace("value = true", "value = \"{path}\"");
     for body in [&home, &append] {
-        let errors = invalid(55, &agent(body)).join("\n");
+        let errors = invalid(58, &agent(body)).join("\n");
         assert!(
-            errors.contains("require api_version >= 56"),
+            errors.contains("require api_version >= 59"),
             "{body}: {errors}"
         );
-        parse(56, &agent(body));
+        parse(59, &agent(body));
     }
     for (body, want) in [
         (
@@ -1563,7 +1563,7 @@ fn home_trust_files_and_list_appends_need_api_56() {
             "trust.pointer",
         ),
     ] {
-        let errors = invalid(56, &agent(&body)).join("\n");
+        let errors = invalid(59, &agent(&body)).join("\n");
         assert!(errors.contains(want), "{want}: {errors}");
     }
 
@@ -1582,7 +1582,7 @@ fn home_trust_files_and_list_appends_need_api_56() {
                 .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", variable);
             let trust_table = home.replace(".example/cli/settings.json", trust);
             let body = agent(&format!("{hooks_table}{trust_table}"));
-            match PluginManifest::from_toml_str(&manifest(56, &body)) {
+            match PluginManifest::from_toml_str(&manifest(59, &body)) {
                 Ok(_) => assert!(ok, "{hooks} and {trust} overlap"),
                 Err(error) => {
                     assert!(!ok, "{hooks} and {trust}: {error}");

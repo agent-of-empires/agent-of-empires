@@ -7308,7 +7308,7 @@ sandbox = "SANDBOX"
                 "acme.declared-sandbox",
                 &DECLARED_SANDBOX_PLUGIN
                     .replace("SANDBOX", "always")
-                    .replace("api_version = 28", "api_version = 56")
+                    .replace("api_version = 28", "api_version = 59")
                     .replace("config_dir_or_home", "home")
                     .replace(".example.json", name),
             )

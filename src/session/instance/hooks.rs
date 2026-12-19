@@ -1461,7 +1461,7 @@ mod tests {
         // A `home` trust file may sit in folders, but is never another agent's settings file.
         let home_list = |file: &str| {
             manifest(".example/settings.json", file)
-                .replace("api_version = 28", "api_version = 56")
+                .replace("api_version = 28", "api_version = 59")
                 .replace("config_dir_or_home", "home")
                 .replace(
                     "/projects/{path}/trusted\"\nvalue = true",

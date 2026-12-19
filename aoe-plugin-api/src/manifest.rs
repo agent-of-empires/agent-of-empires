@@ -2708,16 +2708,16 @@ impl PluginManifest {
                 use crate::agent_integration::{
                     parse_trust_pointer, AgentTrustLocation, TrustPointer,
                 };
-                let needs_56 = trust.location == AgentTrustLocation::Home
+                let needs_59 = trust.location == AgentTrustLocation::Home
                     || matches!(
                         parse_trust_pointer(&trust.pointer),
                         Some(TrustPointer::Append(_))
                     );
                 check(
-                    self.api_version >= 56 || !needs_56,
+                    self.api_version >= 59 || !needs_59,
                     format!(
                         "agent_integrations[{i}].trust: location = \"home\" and a pointer ending \
-                         in `/-` require api_version >= 56"
+                         in `/-` require api_version >= 59"
                     ),
                 );
             }
