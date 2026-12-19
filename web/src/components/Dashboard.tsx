@@ -78,9 +78,8 @@ export function Dashboard({
     return { total, active, waiting, errors, projects: projects.size };
   }, [idleDecayWindowMs, sessions]);
   const cardsShown = !readOnly && sessionsLoaded && stats.total > 0 && showsCards;
-  // A live update can remove the action cards under keyboard focus. Removal may fire a blur with nowhere to go, so
-  // only a move to another control clears the flag; focus then goes to the heading, whose next Tab reaches what
-  // replaced the cards.
+  // A live update can remove the action cards under keyboard focus. Focus then goes to the heading, whose next Tab
+  // reaches what replaced the cards, unless the user has left the cards.
   const cardsHadFocus = useRef(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
@@ -145,7 +144,7 @@ export function Dashboard({
         <h1
           ref={headingRef}
           tabIndex={-1}
-          className="outline-none text-3xl md:text-5xl font-mono font-semibold text-brand-500 uppercase tracking-tight"
+          className="rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 text-3xl md:text-5xl font-mono font-semibold text-brand-500 uppercase tracking-tight"
           style={{
             textShadow: AOE_BRAND_MARK_TEXT_SHADOW,
           }}
@@ -214,7 +213,15 @@ export function Dashboard({
           className="grid grid-cols-1 md:grid-cols-3 gap-3 max-w-2xl w-full"
           onFocus={() => (cardsHadFocus.current = true)}
           onBlur={(e) => {
-            if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) cardsHadFocus.current = false;
+            const cards = e.currentTarget;
+            if (e.relatedTarget) {
+              if (!cards.contains(e.relatedTarget)) cardsHadFocus.current = false;
+              return;
+            }
+            // Focus going nowhere is a click on blank page, or the cards being removed; only the first leaves them.
+            setTimeout(() => {
+              if (cards.isConnected && !cards.contains(document.activeElement)) cardsHadFocus.current = false;
+            });
           }}
         >
           <ActionPane

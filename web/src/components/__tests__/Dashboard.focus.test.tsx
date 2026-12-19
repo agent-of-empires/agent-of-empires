@@ -56,4 +56,17 @@ describe("Home action cards leaving under focus (#7059)", () => {
     });
     expect(document.activeElement).toBe(screen.getByLabelText("elsewhere"));
   });
+
+  it("leaves focus on the page after a click on blank page", async () => {
+    home();
+    const card = screen.getByRole("button", { name: /New session/ });
+    card.focus();
+    card.blur();
+    await act(() => new Promise((resolve) => setTimeout(resolve)));
+    act(() => {
+      live.shows = true;
+      live.rerender();
+    });
+    expect(document.activeElement).toBe(document.body);
+  });
 });
