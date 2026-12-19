@@ -27,6 +27,8 @@ struct Message {
     payload: PushPayload,
     /// Sends finish in any order; the service worker drops one older than what the tag shows.
     seq: i64,
+    /// False keeps the service worker from showing it as a toast in a focused window.
+    toast: bool,
 }
 
 /// Larger than `last` even if the clock went back, and than any number before a restart.
@@ -135,7 +137,15 @@ async fn messages(
                 tag: request.tag.clone(),
                 session_id: session_id.clone(),
             };
-            Some((sub, Message { payload, seq }))
+            let toast = request.toast;
+            Some((
+                sub,
+                Message {
+                    payload,
+                    seq,
+                    toast,
+                },
+            ))
         })
         .collect()
 }
@@ -153,13 +163,14 @@ async fn held_back(state: &AppState, request: &PhonePush) -> Option<&'static str
         PushTarget::Session(id) => Some(id.as_str()),
         PushTarget::Page(_) | PushTarget::Dashboard => None,
     };
+    let toast = request.toast;
     let watch = state.web_watch_within(IN_USE_WINDOW);
-    if watch == WebWatch::Everything || session.is_some_and(|id| watch.covers(id)) {
+    if toast && (watch == WebWatch::Everything || session.is_some_and(|id| watch.covers(id))) {
         return Some("the web dashboard is active");
     }
     let plugin_id = request.plugin_id.clone();
     tokio::task::spawn_blocking(move || {
-        if crate::session::is_tui_active(IN_USE_WINDOW) {
+        if toast && crate::session::is_tui_active(IN_USE_WINDOW) {
             return Some("the TUI is active");
         }
         let may_notify = crate::plugin::registry().get(&plugin_id).is_some_and(|p| {
@@ -369,6 +380,42 @@ mod tests {
         assert!(sent(page()).await);
         crate::session::write_tui_activity();
         assert!(!sent(page()).await, "the TUI is in use");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_message_without_a_toast_is_sent_while_aoe_is_in_use() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_guard, state, push, id) = daemon().await;
+        install(r#"["notifications"]"#);
+        window(&state, None);
+        crate::session::write_tui_activity();
+        for target in [
+            page().target,
+            PushTarget::Session(id),
+            PushTarget::Dashboard,
+        ] {
+            let toast = request(target);
+            let silent = PhonePush {
+                toast: false,
+                ..toast.clone()
+            };
+            assert!(held_back(&state, &toast).await.is_some(), "{toast:?}");
+            assert_eq!(held_back(&state, &silent).await, None, "{silent:?}");
+            for request in [toast, silent] {
+                let (_, message) = messages(&state, &push, &request, 1).await.remove(0);
+                let sent = serde_json::to_value(&message).unwrap();
+                assert_eq!(sent["toast"], request.toast);
+            }
+        }
+
+        crate::session::update_config(|c| c.web.notify_muted_plugins = vec!["acme.desks".into()])
+            .unwrap();
+        let silent = PhonePush {
+            toast: false,
+            ..page()
+        };
+        assert!(held_back(&state, &silent).await.is_some(), "silenced");
     }
 
     #[tokio::test]

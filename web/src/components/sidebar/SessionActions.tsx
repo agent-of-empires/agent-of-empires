@@ -22,6 +22,7 @@ import { ContextMenu } from "../ContextMenu";
 import { SessionGroupModal } from "../SessionGroupModal";
 import { SessionMcpAccessModal } from "../SessionMcpAccessModal";
 import { StatusGlyph } from "../StatusGlyph";
+import { refocusNearbyWhenRemoved } from "./keyboardNav";
 import type { RowModel } from "./rowModel";
 import { BulkTriageMenuItems, SingleRowMenuItems, type SingleRowActions } from "./SessionRowMenu";
 import type { SessionAction } from "./sessionActionTargets";
@@ -50,6 +51,7 @@ export interface SessionActionHandlers {
   onSnooze: (ws: Workspace, minutes: number | null) => void;
   onUnreadToggle: (ws: Workspace, markUnread: boolean) => void;
   onIgnoreToggle: (sessionId: string, ignored: boolean) => void;
+  onHideToggle: (session: SessionResponse) => void;
   onReclaimOwnership: (sessionId: string) => void;
   canToggleMcp?: boolean;
 }
@@ -107,8 +109,24 @@ export function SessionActionsMenu({
       if (model.firstSession) owner.openAttach(model.firstSession);
     },
   );
+  // Hide, Unhide and a pin that unhides list the Session in another section, which unmounts this row.
+  const moving =
+    <A extends unknown[]>(fn: (...args: A) => void) =>
+    (...args: A) => {
+      fn(...args);
+      if (returnFocusTo?.current) refocusNearbyWhenRemoved(returnFocusTo.current);
+    };
+  const pinUnhides = model.firstSession?.hidden_at != null;
   const actions = {
     ...rowActions,
+    hide: moving(rowActions.hide),
+    // This menu goes with the row, so it closes first and focus is back on the row by then.
+    pin: pinUnhides
+      ? moving(() => {
+          closeMenu();
+          rowActions.pin();
+        })
+      : rowActions.pin,
     openOwnWindow: canOpenWindows ? rowActions.openOwnWindow : undefined,
     rename: onRename,
     notify: setNotify,
@@ -312,6 +330,7 @@ function buildRowActions(
       if (!session) return;
       props.onIgnoreToggle(sessionId, session.ignored_at == null);
     },
+    hide: afterTarget("hide", (s) => props.onHideToggle(s)),
     reclaimOwnership: afterTarget("reclaimOwnership", (s) => props.onReclaimOwnership(s.id)),
     openSnooze: after(() => setModal("snooze")),
     unsnooze: after(() => {

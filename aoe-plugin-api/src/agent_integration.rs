@@ -222,6 +222,10 @@ pub const AGENT_PROFILE_REGEX_MAX: usize = 256;
 pub const AGENT_FREE_TEXT_LABELS_MAX: usize = 8;
 pub const AGENT_FREE_TEXT_SELECTED_MAX: usize = 4;
 pub const AGENT_MCP_TITLE_SEPARATOR_MAX: usize = 4;
+pub const AGENT_PROFILE_ALIASES_MAX: usize = 8;
+/// Bytes in a reset or compact alias, its leading `/` included.
+pub const AGENT_PROFILE_ALIAS_MAX: usize = 32;
+pub const AGENT_PROFILE_MODE_ID_MAX: usize = 64;
 
 /// Structured-view behavior of an agent; field names mirror the host's agent profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -244,6 +248,29 @@ pub struct AgentProfileDeclaration {
     pub memory_path_regex: Option<String>,
     pub mobile_monitor_only: bool,
     pub free_text_options: Option<AgentFreeTextOptionsDeclaration>,
+    /// Slash commands that reset the conversation. This field and the four after it require
+    /// API 57 and `acp`, and apply only while a core or featured plugin's ACP agent runs the
+    /// session; an empty list or `None` keeps the core value.
+    pub clear_aliases: Vec<String>,
+    /// Slash commands that compact the conversation.
+    pub compact_aliases: Vec<String>,
+    /// A clear alias opens a fresh ACP session instead of reaching the agent as a prompt.
+    pub clear_requires_driven_reset: Option<bool>,
+    /// The ACP mode id that bypasses every permission prompt; always classed `Unattended`.
+    pub yolo_mode_id: Option<String>,
+    /// Clients may offer Claude's mode taxonomy when the agent advertises no modes.
+    pub legacy_mode_fallback: Option<bool>,
+}
+
+impl AgentProfileDeclaration {
+    /// Whether any field the host executes with is declared.
+    pub fn declares_execution(&self) -> bool {
+        !self.clear_aliases.is_empty()
+            || !self.compact_aliases.is_empty()
+            || self.clear_requires_driven_reset.is_some()
+            || self.yolo_mode_id.is_some()
+            || self.legacy_mode_fallback.is_some()
+    }
 }
 
 /// Options that ask for typed text, sent to Clients so they can recognise one on screen.

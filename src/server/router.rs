@@ -176,6 +176,17 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .layer(read_only.clone()),
         )
         .route("/api/sessions/{id}/file/raw", get(api::session_file_raw))
+        .route(
+            "/api/sessions/{id}/files",
+            get(api::list_session_dir)
+                .post(api::create_session_entry)
+                .delete(api::delete_session_entry)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/files/move",
+            post(api::move_session_entry).layer(read_only.clone()),
+        )
         // Read-only runtime read: one Hello, one Snapshot, one clean close.
         .route("/api/runtime/read/ws", get(runtime_ws::runtime_ws))
         .route(
@@ -224,6 +235,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/{id}/ignored",
             patch(api::update_session_ignored).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/hidden",
+            patch(api::update_session_hidden).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/reclaim-ownership",
@@ -352,6 +367,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/groups/collapse",
             patch(api::collapse_group).layer(read_only.clone()),
         )
+        .route(
+            "/api/groups/hide",
+            patch(api::hide_group).layer(read_only.clone()),
+        )
         .route("/api/reorder", post(api::reorder).layer(read_only.clone()))
         .route(
             "/api/projects",
@@ -393,6 +412,11 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         // The CityHall config bundle an admin hands to CityHall.
         .route("/api/cityhall/bundle", get(api::get_cityhall_bundle))
         .route("/api/cityhall/apply", post(api::apply_cityhall_bundle))
+        .route(
+            "/api/daemon/replaced-binary",
+            post(api::report_replaced_binary),
+        )
+        .route("/api/daemon/restart", post(api::restart_daemon))
         .route("/api/tips", get(api::get_tips))
         .route(
             "/api/tips/show",

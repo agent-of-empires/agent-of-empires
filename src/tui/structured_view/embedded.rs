@@ -44,6 +44,7 @@ struct RetainedTextCache {
     width: u16,
     theme: Theme,
     roots: Option<crate::acp::session_paths::SessionPathRoots>,
+    message_day: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     text: ratatui::text::Text<'static>,
 }
 
@@ -59,8 +60,9 @@ pub struct RetainedView {
     text_cache: Option<RetainedTextCache>,
     paint_revision: Option<u64>,
     load: Option<tokio::task::JoinHandle<()>>,
+    /// A changed transcript, with the daemon's message time setting when it was read.
     result: tokio::sync::oneshot::Receiver<
-        Result<Option<crate::acp::client::http::RetainedReplay>, String>,
+        Result<Option<(crate::acp::client::http::RetainedReplay, Option<bool>)>, String>,
     >,
     known_highest: Option<u64>,
     known_identity: Option<String>,
@@ -68,6 +70,9 @@ pub struct RetainedView {
     known_incomplete: bool,
     next_read: Instant,
     message: String,
+    /// The daemon's message time setting, read once with the first transcript, so a
+    /// reconnect never moves times under a reader.
+    show_message_times: Option<bool>,
 }
 
 impl RetainedView {
@@ -116,6 +121,7 @@ impl RetainedView {
             known_incomplete: false,
             next_read: now,
             message: "Daemon unavailable; retained transcript could not be read.".into(),
+            show_message_times: None,
         };
         let Some(endpoint) = endpoint else {
             return view;
@@ -164,6 +170,7 @@ impl RetainedView {
         let http = state.http.clone();
         let id = self.session_id.clone();
         let known_identity = self.known_identity.clone();
+        let read_times = self.show_message_times.is_none();
         let (tx, result) = tokio::sync::oneshot::channel();
         self.result = result;
         self.load = Some(tokio::spawn(async move {
@@ -179,7 +186,17 @@ impl RetainedView {
                         return Ok(None);
                     }
                 }
-                http.replay_retained_paged(&id, 1000).await.map(Some)
+                let times = async {
+                    if !read_times {
+                        return None;
+                    }
+                    Some(http.show_message_times().await.unwrap_or_else(|e| {
+                        tracing::warn!(target: "acp.tui", "message time setting fetch failed; times stay hidden: {e}");
+                        false
+                    }))
+                };
+                let (replay, show_times) = tokio::join!(http.replay_retained_paged(&id, 1000), times);
+                Ok(Some((replay?, show_times)))
             }
             .await
             .map_err(|error: crate::acp::client::HttpError| error.to_string());
@@ -227,7 +244,10 @@ impl RetainedView {
         let now = Instant::now();
         self.next_read = now + RETAINED_REFRESH_INTERVAL;
         match result {
-            Ok(Some(replay)) => {
+            Ok(Some((replay, show_times))) => {
+                if show_times.is_some() {
+                    self.show_message_times = show_times;
+                }
                 let changed = self.known_identity.as_deref()
                     != Some(replay.history_identity.as_str())
                     || self.known_highest != Some(replay.highest_seq)
@@ -256,6 +276,7 @@ impl RetainedView {
                     );
                 }
                 if let Some(state) = self.state.as_mut() {
+                    state.set_message_times(self.show_message_times == Some(true));
                     state.transcript.set_rows(snapshot.rows);
                 }
                 self.unfinished_outputs = snapshot.unfinished_outputs;
@@ -279,8 +300,12 @@ impl RetainedView {
             .state
             .as_ref()
             .and_then(|state| state.path_roots.as_ref());
+        let message_day = self.state.as_ref().and_then(render::message_day);
         if self.text_cache.as_ref().is_some_and(|cache| {
-            cache.width == width && &cache.theme == theme && cache.roots.as_ref() == roots
+            cache.width == width
+                && &cache.theme == theme
+                && cache.roots.as_ref() == roots
+                && cache.message_day == message_day
         }) {
             return false;
         }
@@ -302,6 +327,7 @@ impl RetainedView {
             width,
             theme: theme.clone(),
             roots: roots.cloned(),
+            message_day,
             text,
         });
         true
@@ -1408,17 +1434,20 @@ mod retained_tests {
                 view.result = rx;
                 view.load = Some(tokio::spawn(async {}));
                 let highest_seq = model.last_seq();
-                tx.send(Ok(Some(crate::acp::client::http::RetainedReplay {
-                    transcript: model.into_retained(),
-                    highest_seq,
-                    coverage: if highest_seq == 0 {
-                        Vec::new()
-                    } else {
-                        vec![(1, highest_seq)]
+                tx.send(Ok(Some((
+                    crate::acp::client::http::RetainedReplay {
+                        transcript: model.into_retained(),
+                        highest_seq,
+                        coverage: if highest_seq == 0 {
+                            Vec::new()
+                        } else {
+                            vec![(1, highest_seq)]
+                        },
+                        incomplete,
+                        history_identity: "fixture".into(),
                     },
-                    incomplete,
-                    history_identity: "fixture".into(),
-                })))
+                    Some(false),
+                ))))
                 .unwrap();
                 assert!(view.tick());
                 for width in [32, 100] {

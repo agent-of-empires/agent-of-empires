@@ -558,6 +558,7 @@ last_seen_version = "{}"
             // aoe addresses tmux via `-S <socket>`, so pin it to the harness socket.
             extra_env: vec![
                 ("AOE_TMUX_SOCKET".into(), tmux_socket_env.into()),
+                ("AOE_E2E_FAKE_AGENT".into(), "1".into()),
                 // Discard port: tests that opt in to telemetry must never reach production.
                 (
                     "AOE_TELEMETRY_ENDPOINT".into(),
@@ -973,6 +974,7 @@ last_seen_version = "{}"
             "AOE_DAEMON_URL",
             "AOE_DAEMON_TOKEN",
             "AOE_SERVE_PORT",
+            "AOE_E2E_FAKE_AGENT",
         ]
         .into_iter()
         .map(|name| {

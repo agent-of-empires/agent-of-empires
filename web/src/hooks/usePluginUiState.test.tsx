@@ -85,6 +85,21 @@ describe("usePluginUiState hung request", () => {
   });
 });
 
+describe("usePluginUiState capability revisions", () => {
+  it("publishes the registry and config revisions even when UI entries stay empty", async () => {
+    const { result } = mountPolling(
+      { ...snapshot(), registry_revision: 4, config_revision: 7 },
+      { ...snapshot(), registry_revision: 5, config_revision: 8 },
+    );
+    await tick(0);
+    expect(result.current.registryRevision).toBe(4);
+    expect(result.current.configRevision).toBe(7);
+    await tick(3000);
+    expect(result.current.registryRevision).toBe(5);
+    expect(result.current.configRevision).toBe(8);
+  });
+});
+
 describe("usePluginUiState identity", () => {
   it("keeps each unchanged value across polls and replaces a changed one", async () => {
     const badge = { plugin_id: "acme.kit", slot: "row-badge", id: "b", session_id: "s1", payload: { text: "1" } };

@@ -695,7 +695,7 @@ fn osc_shutdown_cancels_mutex_preamble_and_partial_payload_without_false_receipt
                     id: FrameId(1),
                     bytes: b"PENDING-FRAME".to_vec(),
                     offset: 0,
-                    #[cfg(feature = "e2e-tests")]
+                    #[cfg(debug_assertions)]
                     acknowledgement: u64::MAX,
                 })
             }

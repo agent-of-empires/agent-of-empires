@@ -62,6 +62,10 @@ pub struct WorkerRecord {
     /// The compat the adapter was launched under, which a reattach judges it by again.
     #[serde(default)]
     pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
+    /// The execution the daemon pinned for this runner, which a reattach restores. Older
+    /// records and a daemon that died before writing it leave it unset.
+    #[serde(default)]
+    pub execution: Option<crate::acp::agent_profiles::Execution>,
     pub scope: ScopeOwnership,
     pub started_at: u64,
     pub last_attached_at: Option<u64>,
@@ -103,6 +107,7 @@ impl WorkerRecord {
             proxy: None,
             degraded: None,
             adapter_compat: None,
+            execution: None,
             scope: ScopeOwnership::Unscoped,
             started_at: now_secs(),
             last_attached_at: None,
@@ -150,6 +155,13 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
             "adapter": declared.clone(),
         },
         "adapter_compat": declared,
+        "execution": {
+            "clear_aliases": ["/reset"],
+            "compact_aliases": ["/compact"],
+            "clear_requires_driven_reset": true,
+            "yolo_mode_id": "bypass",
+            "legacy_mode_fallback": false,
+        },
         "degraded": "Proxy",
         "scope": {"state": "owned", "unit": "u"},
         "started_at": 5_000_000_000_u64,
@@ -1457,7 +1469,6 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
     #[test]
     #[serial]
     fn pid_source_for_falls_back_to_control_socket_on_load_err() {

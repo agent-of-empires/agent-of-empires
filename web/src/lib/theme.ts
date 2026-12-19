@@ -62,9 +62,10 @@ function paintThemeColor(): void {
   if (color) document.querySelector('meta[name="theme-color"]')?.setAttribute("content", color);
 }
 
-/** Matches the browser's own bar to the surface the page shows beneath it. */
+/** Matches the browser's own bar, and the strip behind an iPhone's clock (#top-edge), to the surface beneath it. */
 export function setPageSurface(surface: PageSurface): void {
   pageSurface = surface;
+  document.documentElement.dataset.pageSurface = surface;
   paintThemeColor();
 }
 

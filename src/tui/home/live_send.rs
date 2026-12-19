@@ -28,7 +28,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// cross-process uniqueness.
 static LIVE_SEND_WORKER_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-#[cfg(all(unix, feature = "e2e-tests"))]
+#[cfg(all(unix, debug_assertions))]
 mod vt_arm_test_support;
 
 /// Default exit chord set: `C-q` alone, which works on mobile and restrictive SSH
@@ -1088,12 +1088,12 @@ impl<T: Send + Sync + 'static> PendingArm<T> {
         arm: impl FnOnce(&str) -> Option<std::sync::Arc<T>> + Send + 'static,
     ) -> Self {
         let (sender, result) = std::sync::mpsc::channel();
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         let native_arm = authority.is_some();
         std::thread::spawn(move || {
             // A send to a stopped worker fails and drops the channel here.
             let _undelivered = sender.send(arm(&name)).is_err();
-            #[cfg(feature = "e2e-tests")]
+            #[cfg(debug_assertions)]
             if native_arm && _undelivered {
                 vt_arm_test_support::settled();
             }
@@ -1677,7 +1677,7 @@ impl LiveCaptureWorker {
                 let mut stale_vt = Vec::new();
                 #[cfg(unix)]
                 let mut stale_osc52 = Vec::new();
-                #[cfg(all(unix, feature = "e2e-tests"))]
+                #[cfg(all(unix, debug_assertions))]
                 let e2e_vt_arm_consumed;
                 // A retarget resets the dedup so the new generation's first frame always
                 // publishes, even in an A -> B -> A switch between cycles that leaves the
@@ -1718,11 +1718,11 @@ impl LiveCaptureWorker {
                 // setting toggled off meanwhile tears the channel down at once.
                 #[cfg(unix)]
                 {
-                    #[cfg(feature = "e2e-tests")]
+                    #[cfg(debug_assertions)]
                     let was_pending = pending_vt_arm.is_some();
                     let armed =
                         PendingArm::take(&mut pending_vt_arm, generation_now, &mut stale_vt);
-                    #[cfg(feature = "e2e-tests")]
+                    #[cfg(debug_assertions)]
                     {
                         e2e_vt_arm_consumed = was_pending && pending_vt_arm.is_none();
                         if e2e_vt_arm_consumed && !vt_authorized {
@@ -1773,7 +1773,7 @@ impl LiveCaptureWorker {
                     last_vt_arm = None;
                     next_authoritative_capture = None;
                 }
-                #[cfg(all(unix, feature = "e2e-tests"))]
+                #[cfg(all(unix, debug_assertions))]
                 if let Some(source) = vt_source.as_ref().filter(|_| e2e_vt_arm_consumed) {
                     vt_arm_test_support::adopted(source);
                 }
@@ -1930,7 +1930,7 @@ impl LiveCaptureWorker {
                                 nudge_thread.clone(),
                                 Some(lease.clone()),
                                 move |name| {
-                                    #[cfg(feature = "e2e-tests")]
+                                    #[cfg(debug_assertions)]
                                     let observation = vt_arm_test_support::hold(name);
                                     let channel = lease
                                         .with_valid_effect(|| {
@@ -1945,7 +1945,7 @@ impl LiveCaptureWorker {
                                                 channel.matches_input_pane(receipt)
                                             })
                                         });
-                                    #[cfg(feature = "e2e-tests")]
+                                    #[cfg(debug_assertions)]
                                     vt_arm_test_support::report(observation, channel.as_deref());
                                     channel
                                 },

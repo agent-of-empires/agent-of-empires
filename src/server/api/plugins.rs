@@ -555,6 +555,8 @@ pub async fn plugin_ui_state(
         None => empty(),
     };
     body["pages"] = json!(pages);
+    body["registry_revision"] = json!(plugin::registry_revision());
+    body["config_revision"] = json!(crate::session::config::config_revision());
     mark_lazy_panes(&mut body);
     annotate_entry_plugin_names(&mut body);
     // The snapshot is ordered, so equal state serializes to equal bytes. `no-cache` makes the browser revalidate
@@ -2801,6 +2803,73 @@ id = "voice"
         login.invalidate_session(&session).await;
         let resp = send("GET", board, with_ticket, false).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "after logout");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plugin_and_config_revisions_change_without_new_entries() {
+        use axum::http::HeaderMap;
+        let _app_dir = AppDirEnvGuard::new();
+        let manifest =
+            "id = \"acme.quiet\"\nname = \"Quiet\"\nversion = \"1.0.0\"\napi_version = 16\n";
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.quiet");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        update_config(|c| {
+            c.plugins.insert(
+                "acme.quiet".to_string(),
+                PluginConfig {
+                    grant: Some(CapabilityGrant {
+                        manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
+                        capabilities: Vec::new(),
+                        env_policy: None,
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..PluginConfig::default()
+                },
+            );
+        })
+        .expect("save config");
+        crate::plugin::reload_registry();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let snapshot = || {
+            let state = state.clone();
+            async move {
+                let resp = plugin_ui_state(State(state), HeaderMap::new()).await;
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        let before = snapshot().await;
+        plugin::install::set_enabled("acme.quiet", false).expect("disable plugin");
+        let disabled = snapshot().await;
+        plugin::install::set_enabled("acme.quiet", true).expect("enable plugin");
+        let enabled = snapshot().await;
+        update_config(|c| {
+            c.session
+                .custom_agents
+                .insert("quiet-bot".into(), "/opt/custom/quiet --serve".into());
+        })
+        .expect("save config");
+        let configured = snapshot().await;
+
+        for state in [&before, &disabled, &enabled, &configured] {
+            assert_eq!(state["entries"], json!([]));
+        }
+        let registry_revision =
+            |state: &serde_json::Value| state["registry_revision"].as_u64().expect("revision");
+        assert!(registry_revision(&disabled) > registry_revision(&before));
+        assert!(registry_revision(&enabled) > registry_revision(&disabled));
+        let config_revision =
+            |state: &serde_json::Value| state["config_revision"].as_u64().expect("revision");
+        assert!(config_revision(&configured) > config_revision(&enabled));
+        crate::session::config::update_app_state(|state| state.home_list_width = Some(240))
+            .expect("save state");
+        let state_saved = snapshot().await;
+        assert_eq!(config_revision(&state_saved), config_revision(&configured));
     }
 
     fn install_lazy_plugin(id: &str) {

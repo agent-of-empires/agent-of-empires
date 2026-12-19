@@ -16,7 +16,7 @@ import {
   type WriteResult,
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
-import { noteDaemonChanged, setServerDown } from "../lib/connectionState";
+import { isServerDown, noteDaemonChanged, setServerDown } from "../lib/connectionState";
 import { hiddenLongEnough, listen } from "./domEvents";
 import {
   applyViewPatch,
@@ -104,6 +104,7 @@ export function useSessions() {
   // What the Daemon last served, apart from this browser's own picks shown ahead of it.
   const [polledSidebarView, setPolledSidebarView] = useState<SidebarView | null>(null);
   const [groupOrder, setGroupOrder] = useState<GroupOrder>({});
+  const [hiddenGroups, setHiddenGroups] = useState<Record<string, string[]>>({});
   // This Client's own writes of each shared value, so a poll that predates one cannot undo it.
   const orderHold = useRef(newWriteHold());
   const repositoryHold = useRef(newWriteHold());
@@ -338,6 +339,7 @@ export function useSessions() {
           read.groups = data.group_order ?? {};
           setGroupOrder(keepIfSameOrder(read.groups));
         }
+        setHiddenGroups(keepIfSameOrder(data.hidden_groups ?? {}));
         const polledView = data.sidebar_view ?? DEFAULT_SIDEBAR_VIEW;
         setPolledSidebarView((prev) => (prev && sameView(prev, polledView) ? prev : polledView));
         if (pollMayReplace(viewHold.current, cursor)) {
@@ -491,27 +493,32 @@ export function useSessions() {
     // A read sent before the network dropped may never answer, so its return retries at once, banner shown or not.
     const stopOnline = listen(retry, [window, "online"]);
     // A read still in flight through a suspend is the same: drop it on return before its deadline marks offline.
-    // With no read in flight, the status stream's own resume refetches the list.
+    // With no read in flight, an unreachable read already marked the page down, so return retries that too.
     let hiddenAt = 0;
+    const hide = () => {
+      if (hiddenAt === 0) hiddenAt = Date.now();
+    };
     const onResume = () => {
       if (document.visibilityState !== "visible") return;
       const suspended = hiddenLongEnough(hiddenAt);
       hiddenAt = 0;
-      if (suspended && controller) retry();
+      if (suspended && (controller || isServerDown())) retry();
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        hiddenAt = Date.now();
+        hide();
         return;
       }
       onResume();
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopPagehide = listen(hide, [window, "pagehide"]);
     const stopPageshow = listen(onResume, [window, "pageshow"]);
     void readList(true);
     return () => {
       stopOnline();
       stopVisibility();
+      stopPagehide();
       stopPageshow();
       refreshList.current = null;
       retryList.current = null;
@@ -625,6 +632,7 @@ export function useSessions() {
     sidebarView,
     polledSidebarView,
     groupOrder,
+    hiddenGroups,
     moveGroup,
     changeOrdering,
     orderingSaving,

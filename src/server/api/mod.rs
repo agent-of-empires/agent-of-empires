@@ -20,6 +20,7 @@ pub(crate) mod plugin_settings;
 pub mod plugins;
 mod projects;
 mod queue;
+pub(crate) mod replaced_binary;
 mod sandbox_image;
 mod sandbox_login;
 pub(crate) mod sessions;
@@ -50,7 +51,7 @@ pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove
 pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
 pub use client_log::post_client_log;
 pub use git::{is_git_repo, list_branches, list_worktrees};
-pub use groups::{collapse_group, create_group, delete_group, move_group, reorder};
+pub use groups::{collapse_group, create_group, delete_group, hide_group, move_group, reorder};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
 pub use mcp::{
@@ -71,6 +72,7 @@ pub use plugins::{
     start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
+pub use replaced_binary::{report_replaced_binary, restart_daemon};
 #[cfg(test)]
 pub(crate) use sandbox_image::status_generation_for_test as sandbox_image_status_generation_for_test;
 pub(crate) use sandbox_image::{
@@ -85,21 +87,22 @@ pub use sandbox_login::{
     start_sandbox_login, submit_sandbox_login_code,
 };
 pub use sessions::{
-    abandon_purge, attach_session_project, cancel_creation, create_session,
-    create_session_progress, creation_outcome, delete_session, delete_workspace, empty_trash,
-    ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
-    get_recent_projects, kill_terminal, list_sessions, paste_image, preview_volume_ignores_globs,
-    read_output, reclaim_session_ownership, recreate_container, remove_session_link,
-    rename_session, resolve_access_request, resolve_plugin_prompt, restart_session,
-    restore_session, review_creation_trust, save_session_file, search_sessions,
-    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
-    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
-    session_surfaces, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
-    stop_session, stop_terminal_session, summarize_session, touch_session_access, trash_session,
-    update_session_archive, update_session_diff_base, update_session_group, update_session_ignored,
-    update_session_mcp_access, update_session_notifications, update_session_pin,
-    update_session_snooze, update_session_unread, update_sidebar_view, update_workspace_ordering,
-    OutputQuery, SendMessageRequest,
+    abandon_purge, attach_session_project, cancel_creation, create_session, create_session_entry,
+    create_session_progress, creation_outcome, delete_session, delete_session_entry,
+    delete_workspace, empty_trash, ensure_container_terminal, ensure_session, ensure_terminal,
+    ensure_tool, force_smart_rename, get_recent_projects, kill_terminal, list_session_dir,
+    list_sessions, move_session_entry, paste_image, preview_volume_ignores_globs, read_output,
+    reclaim_session_ownership, recreate_container, remove_session_link, rename_session,
+    resolve_access_request, resolve_plugin_prompt, restart_session, restore_session,
+    review_creation_trust, save_session_file, search_sessions, select_session_diff_base,
+    send_message, serve_session_artifact, session_account_targets, session_diff_file,
+    session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
+    set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
+    stop_terminal_session, summarize_session, touch_session_access, trash_session,
+    update_session_archive, update_session_diff_base, update_session_group, update_session_hidden,
+    update_session_ignored, update_session_mcp_access, update_session_notifications,
+    update_session_pin, update_session_snooze, update_session_unread, update_sidebar_view,
+    update_workspace_ordering, OutputQuery, SendMessageRequest,
 };
 pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
@@ -587,6 +590,7 @@ mod tests {
                 "touch_session_access",
                 "trash_session",
                 "update_session_archive",
+                "update_session_hidden",
                 "update_session_ignored",
                 "update_session_pin",
                 "update_session_snooze",
@@ -598,6 +602,15 @@ mod tests {
             "sessions/file_edit.rs",
             include_str!("sessions/file_edit.rs"),
             &["save_session_file"],
+        ),
+        (
+            "sessions/file_tree.rs",
+            include_str!("sessions/file_tree.rs"),
+            &[
+                "create_session_entry",
+                "delete_session_entry",
+                "move_session_entry",
+            ],
         ),
         (
             "sessions/list.rs",
@@ -636,6 +649,11 @@ mod tests {
             "projects.rs",
             include_str!("projects.rs"),
             &["create_project", "delete_project", "update_project"],
+        ),
+        (
+            "replaced_binary.rs",
+            include_str!("replaced_binary.rs"),
+            &["restart_daemon"],
         ),
         (
             "sandbox_image.rs",
@@ -796,6 +814,7 @@ mod tests {
             &[
                 "collapse_group",
                 "create_group",
+                "hide_group",
                 "delete_group",
                 "move_group",
                 "reorder",
@@ -858,6 +877,12 @@ mod tests {
             "/api/suggestions/prepare",
             "api::prepare_suggestion",
             "Resolves a wizard prefill; mutates nothing.",
+        ),
+        (
+            "POST",
+            "/api/daemon/replaced-binary",
+            "api::report_replaced_binary",
+            "The report is held in memory and writes nothing to disk, so read-only accepts it.",
         ),
         (
             "POST",
@@ -2069,6 +2094,7 @@ mod tests {
             (Method::POST, "/api/sessions/creation-trust"),
             (Method::POST, "/api/sessions/missing/creation/cancel"),
             (Method::PATCH, "/api/sessions/missing/ignored"),
+            (Method::PATCH, "/api/sessions/missing/hidden"),
             (Method::PATCH, "/api/sessions/missing/access"),
             (Method::POST, "/api/sessions/missing/purge/abandon"),
             (Method::POST, "/api/sessions/missing/restart"),
@@ -2084,6 +2110,7 @@ mod tests {
             (Method::PATCH, "/api/groups"),
             (Method::DELETE, "/api/groups"),
             (Method::PATCH, "/api/groups/collapse"),
+            (Method::PATCH, "/api/groups/hide"),
             (Method::POST, "/api/reorder"),
             (Method::DELETE, "/api/workspaces"),
             (Method::POST, "/api/plugins/missing/enabled"),

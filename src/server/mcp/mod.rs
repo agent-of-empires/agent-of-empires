@@ -25,7 +25,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::api::sessions::{
-    list_sessions_envelope, session_response_from_instance, SessionFilter, SessionsView,
+    list_sessions_envelope, overlay_hidden, session_response_from_instance, SessionFilter,
+    SessionsView,
 };
 use super::auth::{AuthenticatedCallerSession, ScopedMcpCaller};
 use super::state::AppState;
@@ -144,7 +145,7 @@ impl McpServer {
                 mcp_access: None,
             });
         };
-        let session = self
+        let mut session = self
             .state
             .instances
             .read()
@@ -152,6 +153,12 @@ impl McpServer {
             .iter()
             .find(|inst| inst.id == id)
             .map(session_response_from_instance);
+        if let Some(session) = &mut session {
+            overlay_hidden(
+                session,
+                &self.state.canonical_metadata.read().await.profiles,
+            );
+        }
         let mcp_access = if session.is_none() {
             None
         } else if scoped_caller_id(&context).is_some() {

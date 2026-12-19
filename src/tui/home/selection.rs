@@ -181,6 +181,12 @@ impl HomeView {
                 }
             }
         }
+        if self
+            .get_instance(id)
+            .is_some_and(|inst| self.in_hidden_section(inst))
+        {
+            self.reveal_hidden_section();
+        }
         // A session asked for by name must show, so the needs-you filter and the Filter
         // dialog's picks step aside.
         let hidden_by_needs_you = self.needs_you_only

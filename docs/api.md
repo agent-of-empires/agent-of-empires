@@ -696,6 +696,7 @@ The response is an object, not a bare array:
   "repository_order": ["/path/to/repo"],
   "sidebar_view": { "group_by": "project", "sort": "custom" },
   "group_order": { "default": ["work", "work/api"] },
+  "hidden_groups": { "default": ["old"] },
   "trashed_count": 0,
   "incomplete": false
 }
@@ -720,6 +721,9 @@ The response is an object, not a bare array:
   Custom order of its Group headers (its `groups.json` order). Siblings keep
   their relative order in the list; `POST /api/reorder` moves one a slot, after
   arranging its siblings as an optional `siblings` list gives them.
+- `hidden_groups`: each profile's hidden Groups with no hidden Group above them,
+  those without sessions included; a profile with none is absent. A row's
+  `hidden_group` names one of them.
 
 `PUT /api/workspace-ordering` takes `{"order": [...], "repositories": [...]}`;
 an omitted list keeps its value and an empty one clears it. An optional
@@ -777,8 +781,6 @@ capability gates, card aliases, the daemon-evaluated `fullscreen` setting).
 `agent_profile.v` is its shape version; a client must ignore a profile with a
 `v` it does not know. The top-level `clear_aliases` and `compact_aliases` are
 removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`).
-`claude_fullscreen` is deprecated in favor of `agent_profile.fullscreen` and is
-removed in the next minor release.
 
 Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
 when unset). A client that reads the session's prompt footer resolves the tool's
@@ -1068,6 +1070,8 @@ its one-time Bypass Permissions screen stop the wait within about a second;
 nothing is typed and neither screen is ever accepted for the user. The row
 then also carries `initial_prompt_error_code`: `agent_folder_not_trusted`
 (turn on `session.pre_trust_agent_folders`, or trust the folder once),
+`agent_folder_trust_refused` (the same dialog with pre-trust in effect: AoE could not
+write the trust record, and the Daemon log may say why; trust the folder in the session),
 `agent_bypass_not_accepted` (open the session once and accept it), or
 `agent_waiting` (a markerless agent is waiting on a dialog: answer it in the
 session). Text a
@@ -1278,6 +1282,46 @@ one shows again.
 It is refused in read-only mode (`403 read_only`) and CityHall mode
 (`403 cityhall_mode`), but not by `sandbox.allow_image_pull`. A failed save answers `500 save_failed`.
 
+## POST /api/daemon/restart
+
+Restart the Daemon through the newer aoe binary that a refused CLI reported. The
+Daemon runs `<reported binary> serve --restart` detached from itself and answers
+without waiting for it. The body is `{"report_id": <u64>}`, the `report_id` of
+the report the Client showed.
+
+The request needs an elevated session or a local peer. It is refused in
+read-only and CityHall mode.
+
+Each refusal carries its code in `AoE-Error-Code` and the body's `error`.
+
+- `202` with `{}`: the restart was started.
+- `409` with `report_changed`: another binary was reported, or the reported file
+  changed on disk, since the Client read `report_id`. Show the new report before
+  asking again. A changed file also clears the report.
+- `409` with `daemon_restart_unavailable`: no replaced binary was reported, a
+  restart is already running, the Daemon was not started by aoe, or the
+  reported binary is gone. A gone binary also clears the report.
+- `500` with `daemon_restart_failed`: the restart could not be spawned. The
+  report is kept.
+
+A restart that refuses before stopping the Daemon leaves it running with the
+report kept and `restart_failure` set.
+
+`GET /api/about` carries `replaced_binary` once a CLI reported a newer binary,
+and `null` before. It has:
+
+- `report_id`, which changes when a different binary is reported or the reported
+  file is rebuilt in place. Ids do not repeat across Daemon restarts.
+- `exe`, the reported binary's path, left out on a read-only Daemon.
+- The reported `app_version`, `build_version` and `schema_version`, and the
+  Daemon's `daemon_build_version` and `daemon_schema_version`.
+- `restarting`, true while a restart runs.
+- `restart_failure`, the exit status of the last restart that refused, or
+  `null`. The log file has its reason unless `[logging].output` is `"stdout"`.
+- `can_restart`, which is false on a read-only Daemon, on one aoe did not start,
+  while a restart runs, and once the reported binary is gone or changed on disk.
+  A Client offers the restart only when `can_restart` is true.
+
 ## POST /api/sessions/{id}/restart
 
 Explicitly relaunch a session, including a running agent. Unlike `/start`, which
@@ -1325,7 +1369,24 @@ PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 tex
 - A writer holding an old open file handle can still write after final verification. Path-level exchange does not cover that case.
 - A failure after publication, such as a directory-sync error, returns 500 with an uncertain-save message. The write may already be applied; check the disk file before retrying.
 
-Read-only and CityHall modes return 403. Escaping paths, binary files, and unverified or separate Sandbox volumes cannot be edited. The browser's opt-in setting and workflow are described in [Editing project files](guides/web/dashboard.md#editing-project-files).
+Read-only and CityHall modes return 403, and archived or trashed sessions return 409 `session_archived` or `session_trashed`. Escaping paths, binary files, and unverified or separate Sandbox volumes cannot be edited. The browser's opt-in setting and workflow are described in [Editing project files](guides/web/dashboard.md#editing-project-files).
+
+## /api/sessions/{id}/files
+
+The dashboard's Files tree. Every path is relative to the session's project directory, and none may be absolute or contain `..`. Unlike `/file`, the transcript never widens what these routes reach.
+
+- `GET ?path=<folder>` lists one folder (`""` for the root) as `{ "entries": [{ "name", "kind": "dir" | "file" | "symlink" }], "truncated" }`, folders first and capped at 5,000 entries. Hidden and ignored entries are included; names that are not valid UTF-8 are left out.
+- `POST { "path", "kind": "file" | "dir" }` creates an empty file or folder and returns 201. An existing entry returns 409.
+- `POST /files/move { "from", "to" }` renames or moves an entry without replacing an existing target (409) and returns 204. Moving a folder into itself returns 400.
+- `DELETE ?path=<entry>` deletes a file, a symlink (not its target) or a folder with its contents, and returns 204.
+
+An empty write path, which names the session root, returns 400. Writes return 403 for:
+
+- a workspace's repo folders and the folders holding them;
+- git data: a path with a `.git` component in any letter case, a path inside a git directory (any folder holding `HEAD`, `objects` and `refs`, such as a `.bare` layout), and a folder that is or holds a git directory or a `.git` file anywhere below it, such as a nested clone or another session's worktree;
+- Sandbox folders the container does not share, folders holding a separate Sandbox mount, and a new name the Sandbox mounts separately.
+
+Folders are opened without following symlinks and checked through the opened handles, and a write returns 409 when a folder on its path changed between the checks and the change. Archived and trashed sessions return 409 `session_archived` or `session_trashed`, as `PUT /file` does. Read-only and CityHall modes return 403; CityHall also refuses the listing.
 
 ## GET /api/sessions/{id}/diff/files and /diff/file
 

@@ -575,6 +575,16 @@ pub struct AcpConfig {
         summary = "Start long lines wrapped. Each block still has its own switch."
     )]
     pub wrap_tool_output: bool,
+    /// Show a timestamp above each prompt and agent turn: the local time, with
+    /// the date when it isn't today. The dashboard shows the full date and time
+    /// on hover. Imported history shows none, since only its load time is known.
+    #[serde(default)]
+    #[setting(
+        label = "Show message times",
+        widget = "toggle",
+        summary = "Timestamps on each message. Hover one in the dashboard for the full date and time."
+    )]
+    pub show_message_times: bool,
     /// Show a dismissable reminder in the structured view once the agent's
     /// context window passes `compaction_reminder_percent`, suggesting
     /// `/compact`. Off by default: the composer's usage chip already
@@ -658,13 +668,13 @@ pub struct AcpConfig {
         summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on."
     )]
     pub silent_orphan_grace_secs: u32,
-    /// Auto-stop idle acp workers: seconds of inactivity (no acp
-    /// events and no in-flight turn) after which the daemon shuts a
-    /// worker down and marks its session dormant so the reconciler does
-    /// not respawn it. The next user prompt wakes the session and the
-    /// reconciler spawns a fresh worker. Default 3600 (1 hour); `0`
-    /// disables the feature entirely, so no worker is ever stopped for
-    /// inactivity.
+    /// Auto-stop idle acp workers: seconds of inactivity (no acp events, no
+    /// in-flight turn, and no wakeup, Monitor or background work that may
+    /// still wake the agent) after which the daemon shuts a worker down and
+    /// marks its session dormant so the reconciler does not respawn it. The
+    /// next user prompt wakes the session and the reconciler spawns a fresh
+    /// worker. Default 3600 (1 hour); `0` disables the feature entirely, so
+    /// no worker is ever stopped for inactivity.
     #[serde(default = "default_acp_auto_stop_idle_secs")]
     #[setting(
         label = "Stop Idle Structured view Sessions after",
@@ -819,6 +829,7 @@ impl Default for AcpConfig {
             node_path: String::new(),
             show_tool_durations: true,
             wrap_tool_output: false,
+            show_message_times: false,
             compaction_reminder: false,
             compaction_reminder_percent: default_compaction_reminder_percent(),
             notice_display: NoticeDisplay::default(),
@@ -1003,6 +1014,10 @@ pub struct AppStateConfig {
     /// shelved session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_section_collapsed: Option<bool>,
+
+    /// Collapsed state for the TUI's Hidden section. Defaults to collapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_section_collapsed: Option<bool>,
 
     /// Paths of project-mode sidebar folders the user has collapsed. Stored as
     /// the set of collapsed paths (absent/expanded folders are not listed), so
@@ -2534,12 +2549,19 @@ impl SessionConfig {
         &self,
         agent: &str,
     ) -> Option<&'static crate::acp::agent_profiles::AgentProfile> {
-        if crate::acp::agent_profiles::is_builtin(agent) {
+        if !self.runs_own_acp_cmd(agent) {
             return None;
         }
-        let cmd = self.agent_acp_cmd.get(agent)?;
-        crate::acp::AgentSpec::from_acp_cmd(agent, cmd).ok()?;
         crate::acp::agent_profiles::alias_profile(self.agent_clear_alias.get(agent)?)
+    }
+
+    /// `agent` is a custom agent launched through its own valid `agent_acp_cmd`.
+    pub fn runs_own_acp_cmd(&self, agent: &str) -> bool {
+        !crate::acp::agent_profiles::is_builtin(agent)
+            && self
+                .agent_acp_cmd
+                .get(agent)
+                .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(agent, cmd).is_ok())
     }
 
     /// Log warnings for misconfigured custom agent entries.
@@ -4752,6 +4774,122 @@ pub(crate) fn state_path() -> Result<PathBuf> {
     Ok(get_app_dir()?.join("state.toml"))
 }
 
+/// File-state stamp of one configuration file, so a cached snapshot can be
+/// rejected when the file is created, removed or changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ConfigStamp {
+    /// No directory entry, which a reader resolves as no file at all.
+    Absent,
+    /// An entry whose target cannot be read: a dangling symlink or an
+    /// unreadable path. The reader attempts it and fails, so it must not share
+    /// `Absent`'s key with a deleted file.
+    Unreadable,
+    /// Target metadata of the file the reader opens.
+    Readable {
+        dev: u64,
+        ino: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+        mode: u32,
+    },
+}
+
+pub(crate) fn config_stamp(path: &Path) -> ConfigStamp {
+    use std::os::unix::fs::MetadataExt;
+    // Entry presence is stamped separately from target metadata: `chmod 000`
+    // makes a fresh read fail while mtime can stay untouched, so mode and ctime
+    // are part of it, and a dangling symlink has no target metadata to stamp.
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ConfigStamp::Absent;
+        }
+        // A denied directory hides whether the reader's file exists at all, so
+        // it must not share `Absent`'s key with a deleted file.
+        Err(_) => return ConfigStamp::Unreadable,
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) => ConfigStamp::Readable {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mode: meta.mode(),
+        },
+        Err(_) => ConfigStamp::Unreadable,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RevisionStamp {
+    File(ConfigStamp),
+    StateLoadable(bool),
+}
+
+static CONFIG_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONFIG_REVISION_STAMPS: Mutex<Option<Vec<(PathBuf, RevisionStamp)>>> = Mutex::new(None);
+static STATE_LOAD_STAMP: Mutex<Option<(ConfigStamp, bool)>> = Mutex::new(None);
+
+/// Changes whenever the effective configuration changes: the global config or any profile's
+/// override. Clients re-read values derived from the effective configuration, such as pane
+/// transcript ownership, when this moves. `state.toml` moves it only when the file becomes
+/// loadable or unloadable, since a malformed state file fails the whole config load.
+pub fn config_revision() -> u64 {
+    use std::sync::atomic::Ordering;
+    let mut seen = CONFIG_REVISION_STAMPS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(stamps) = config_revision_stamps() else {
+        return CONFIG_REVISION.load(Ordering::SeqCst);
+    };
+    if seen.as_ref() == Some(&stamps) {
+        return CONFIG_REVISION.load(Ordering::SeqCst);
+    }
+    *seen = Some(stamps);
+    CONFIG_REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn config_revision_stamps() -> Option<Vec<(PathBuf, RevisionStamp)>> {
+    let app_dir = super::get_app_dir_path().ok()?;
+    let profiles = app_dir.join("profiles");
+    let mut paths = vec![app_dir.join("config.toml")];
+    if let Ok(names) = super::list_profile_names_in(&profiles) {
+        paths.extend(
+            names
+                .into_iter()
+                .map(|name| profiles.join(name).join("config.toml")),
+        );
+    }
+    let mut stamps: Vec<(PathBuf, RevisionStamp)> = paths
+        .into_iter()
+        .map(|path| {
+            let stamp = config_stamp(&path);
+            (path, RevisionStamp::File(stamp))
+        })
+        .collect();
+    let state = state_path().ok()?;
+    let state_stamp = config_stamp(&state);
+    let loadable = {
+        let mut cached = STATE_LOAD_STAMP
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match *cached {
+            Some((cached_stamp, loadable)) if cached_stamp == state_stamp => loadable,
+            _ => {
+                let loadable = AppStateConfig::load().is_ok();
+                *cached = Some((state_stamp, loadable));
+                loadable
+            }
+        }
+    };
+    stamps.push((state, RevisionStamp::StateLoadable(loadable)));
+    Some(stamps)
+}
+
 impl AppStateConfig {
     /// Read `state.toml` (fields at the TOML top level, not nested under an
     /// `[app_state]` table). A missing file deserializes to defaults.
@@ -6358,6 +6496,24 @@ mod tests {
             .parse()
             .unwrap();
         assert!(!raw["mcp"].as_table().unwrap().contains_key("toggles"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn config_revision_moves_when_state_loadability_changes() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let path = state_path().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        super::super::atomic_write(&path, b"last_seen_version = \"1\"\n").unwrap();
+        let start = config_revision();
+        super::super::atomic_write(&path, b"[broken\n").unwrap();
+        assert!(config_revision() > start);
+        let corrupt = config_revision();
+        super::super::atomic_write(&path, b"last_seen_version = \"2\"\n").unwrap();
+        assert!(config_revision() > corrupt);
+        let repaired = config_revision();
+        super::super::atomic_write(&path, b"last_seen_version = \"3\"\n").unwrap();
+        assert_eq!(config_revision(), repaired);
     }
 
     #[test]
