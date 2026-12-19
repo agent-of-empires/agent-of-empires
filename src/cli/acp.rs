@@ -7,6 +7,7 @@ use crate::acp::agent_registry::AgentRegistry;
 use crate::acp::command_lookup::{command_present, doctor_environment, find_in_path};
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
+use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
 use crate::agents::registry_lifecycle;
 
 #[derive(Subcommand)]
@@ -23,13 +24,9 @@ pub enum AcpCommands {
         /// --adapter.
         #[arg(long)]
         fix: bool,
-        /// Adapter to install with --fix (repeatable). Defaults to
+        /// Agent id or adapter binary to fix (repeatable). Defaults to
         /// claude-agent-acp.
-        #[arg(
-            long,
-            requires = "fix",
-            value_parser = clap::builder::PossibleValuesParser::new(bundled_adapter_names())
-        )]
+        #[arg(long, requires = "fix")]
         adapter: Vec<String>,
         /// Install every pinned adapter with --fix instead of just the
         /// default one.
@@ -340,12 +337,15 @@ struct NodeStatus {
 #[derive(Debug, serde::Serialize)]
 struct AgentDoctorEntry {
     name: String,
+    source: String,
     command_present: bool,
     description: String,
     #[serde(skip_serializing_if = "crate::agents::AgentLifecycle::is_active")]
     lifecycle: crate::agents::AgentLifecycle,
     #[serde(skip_serializing_if = "Option::is_none")]
     version_issue: Option<AgentVersionIssue>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    problems: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -432,27 +432,79 @@ async fn run_doctor_fix_action(binary: &str) {
     }
 }
 
-fn adapters_to_install(requested: &[String], all: bool) -> Result<Vec<&'static str>, Vec<String>> {
+#[derive(Debug, PartialEq)]
+struct FixPlan {
+    install: Vec<&'static str>,
+    hints: Vec<String>,
+}
+
+/// What `--fix` does for each row. aoe installs the adapters it bundles; any other row
+/// with an `adapter` gets a manual hint, since aoe cannot install it yet.
+fn fix_plan(
+    rows: &[&ResolvedAcpAgent],
+    requested: &[String],
+    all: bool,
+) -> Result<FixPlan, Vec<String>> {
     use crate::acp::adapters;
-    if all {
-        return Ok(adapters::BUNDLED_ADAPTERS
+    let everything = all || requested.is_empty();
+    let unknown: Vec<String> = requested
+        .iter()
+        .filter(|n| !adapters::is_bundled(n) && !rows.iter().any(|r| r.answers_to(n)))
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return Err(unknown);
+    }
+    let selected = rows
+        .iter()
+        .filter(|r| everything || requested.iter().any(|n| r.answers_to(n)));
+    let mut install: Vec<&'static str> = if all {
+        adapters::BUNDLED_ADAPTERS
             .iter()
             .map(|a| a.binary)
-            .collect());
+            .collect()
+    } else if requested.is_empty() {
+        vec![adapters::DEFAULT_ADAPTER]
+    } else {
+        requested
+            .iter()
+            .filter_map(|n| adapters::lookup(n).map(|a| a.binary))
+            .collect()
+    };
+    let mut hints = Vec::new();
+    for row in selected {
+        if let Some(bundled) = adapters::lookup(&row.spec.command) {
+            if !everything {
+                install.push(bundled.binary);
+            }
+        } else if let Some(a) = &row.adapter {
+            hints.push(format!(
+                "{}: install {}@{} manually, built from {}. aoe does not install it yet.",
+                row.id, a.upstream_package, a.upstream_pin, a.package_dir
+            ));
+        }
     }
-    if requested.is_empty() {
-        return Ok(vec![adapters::DEFAULT_ADAPTER]);
+    let mut seen = std::collections::HashSet::new();
+    install.retain(|b| seen.insert(*b));
+    Ok(FixPlan { install, hints })
+}
+
+/// Failures a row carries before any process runs.
+fn row_problems(row: &ResolvedAcpAgent) -> Vec<String> {
+    let mut problems: Vec<String> = row.unavailable.iter().cloned().collect();
+    if let Some(proxy) = &row.proxy {
+        if !std::path::Path::new(&proxy.command).is_file() {
+            problems.push(format!("proxy not found: {}", proxy.command));
+        }
     }
-    let (known, unknown): (Vec<_>, Vec<_>) = requested
-        .iter()
-        .partition(|name| adapters::is_bundled(name));
-    if !unknown.is_empty() {
-        return Err(unknown.into_iter().cloned().collect());
+    problems
+}
+
+fn source_label(row: &ResolvedAcpAgent) -> String {
+    match &row.source {
+        AcpAgentSource::Builtin => "builtin".to_string(),
+        AcpAgentSource::Plugin { plugin_id } => format!("plugin {plugin_id}"),
     }
-    Ok(known
-        .into_iter()
-        .filter_map(|name| adapters::lookup(name).map(|a| a.binary))
-        .collect())
 }
 
 /// Install each named adapter into `app_dir`, downloading Node when none fits.
@@ -480,25 +532,33 @@ pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'stat
 }
 
 async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool) -> Result<()> {
+    let registry = AgentRegistry::with_defaults();
+    let mut rows: Vec<&ResolvedAcpAgent> = registry.agents.values().collect();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
     if fix {
-        match crate::session::get_app_dir() {
-            Err(e) => println!(
-                "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
+        match fix_plan(&rows, &adapter, all_adapters) {
+            Err(unknown) => println!(
+                "Unknown adapter(s): {}. Use an agent id or one of: {}.",
+                unknown.join(", "),
+                crate::acp::adapters::BUNDLED_ADAPTERS
+                    .iter()
+                    .map(|a| a.binary)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
-            Ok(app_dir) => match adapters_to_install(&adapter, all_adapters) {
-                Err(unknown) => println!(
-                    "Unknown adapter(s): {}. Valid values: {}.",
-                    unknown.join(", "),
-                    crate::acp::adapters::BUNDLED_ADAPTERS
-                        .iter()
-                        .map(|a| a.binary)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                Ok(wanted) => {
-                    install_adapters(&app_dir, &wanted).await;
+            Ok(plan) => {
+                for hint in &plan.hints {
+                    println!("{hint}");
                 }
-            },
+                match crate::session::get_app_dir() {
+                    Err(e) => println!(
+                        "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
+                    ),
+                    Ok(app_dir) => {
+                        install_adapters(&app_dir, &plan.install).await;
+                    }
+                }
+            }
         }
         for gate in crate::acp::agent_compat::version_gates() {
             if !crate::acp::adapters::is_bundled(gate.binary) {
@@ -506,12 +566,12 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
             }
         }
     }
-    let registry = AgentRegistry::with_defaults();
 
     let node_status = check_node();
     let mut gate_issues: Vec<(&'static str, Option<AgentVersionIssue>)> = Vec::new();
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
-    for (name, spec) in registry.list() {
+    for row in &rows {
+        let (name, spec) = (&row.id, &row.spec);
         let command_present = command_present(&spec.command);
         let version_issue = if command_present {
             let expected = crate::acp::agent_compat::ExpectedAgent::from_command(&spec.command);
@@ -537,14 +597,20 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
         agent_entries.push(AgentDoctorEntry {
             lifecycle: registry_lifecycle(name),
             name: name.clone(),
+            source: source_label(row),
             command_present,
             description: spec.description.clone(),
             version_issue,
+            problems: row_problems(row),
         });
     }
 
-    let any_agent_ok = agent_entries.iter().any(|e| e.command_present);
-    let any_version_issue = agent_entries.iter().any(|e| e.version_issue.is_some());
+    let any_agent_ok = agent_entries
+        .iter()
+        .any(|e| e.command_present && e.problems.is_empty());
+    let any_version_issue = agent_entries
+        .iter()
+        .any(|e| e.version_issue.is_some() || !e.problems.is_empty());
     let node_ok = node_status.meets_minimum.unwrap_or(false);
     let overall = overall_status(node_ok, any_agent_ok, any_version_issue);
     let report = DoctorReport {
@@ -585,7 +651,13 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     let registry_for_hints = AgentRegistry::with_defaults();
     for entry in &report.agents {
         let mark = agent_mark(entry);
-        println!("{} {}  ({})", mark, entry.name, entry.description);
+        println!(
+            "{} {}  [{}]  ({})",
+            mark, entry.name, entry.source, entry.description
+        );
+        for problem in &entry.problems {
+            println!("    [!! ] {problem}");
+        }
         if let Some(notice) = entry.lifecycle.notice() {
             println!("{}", crate::cli::lifecycle_notice_line("    ", &notice));
         }
@@ -620,7 +692,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
 }
 
 fn agent_mark(entry: &AgentDoctorEntry) -> &'static str {
-    if entry.command_present && entry.version_issue.is_none() {
+    if entry.command_present && entry.version_issue.is_none() && entry.problems.is_empty() {
         "[OK]"
     } else {
         "[!! ]"
@@ -664,13 +736,6 @@ fn check_node() -> NodeStatus {
         version,
         meets_minimum,
     }
-}
-
-fn bundled_adapter_names() -> Vec<&'static str> {
-    crate::acp::adapters::BUNDLED_ADAPTERS
-        .iter()
-        .map(|a| a.binary)
-        .collect()
 }
 
 fn agents() -> Result<()> {
@@ -1504,5 +1569,51 @@ mod tests {
                 "{label}: {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn doctor_rows_report_proxy_and_unavailable_and_fix_by_ownership() {
+        use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
+        use aoe_plugin_api::agent_integration::AcpAdapter;
+        let base =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]))
+                .resolved("claude-code")
+                .unwrap()
+                .clone();
+        let mut plugin = base.clone();
+        plugin.id = "pi".into();
+        plugin.spec.command = "pi-acp".into();
+        plugin.adapter = Some(AcpAdapter {
+            upstream_package: "pi-acp".into(),
+            upstream_pin: "1.2.3".into(),
+            package_dir: "adapter".into(),
+            binary: None,
+        });
+        plugin.proxy = Some(ProxySpec {
+            plugin_id: "p".into(),
+            command: "/nonexistent/proxy".into(),
+            args: vec![],
+            failure_policy: ProxyFailurePolicy::Refuse,
+            display_name: "Pi".into(),
+            compat: Default::default(),
+            adapter: None,
+        });
+        let mut unavailable = base.clone();
+        unavailable.unavailable = Some("cannot launch".into());
+        let cases = [
+            ("bundled", &base, 0, 1, 0),
+            ("missing proxy", &plugin, 1, 0, 1),
+            ("unavailable", &unavailable, 1, 1, 0),
+        ];
+        for (label, row, problems, installs, hints) in cases {
+            let plan = fix_plan(&[row], std::slice::from_ref(&row.id), false).unwrap();
+            assert_eq!(row_problems(row).len(), problems, "{label}");
+            assert_eq!(
+                (plan.install.len(), plan.hints.len()),
+                (installs, hints),
+                "{label}"
+            );
+        }
+        assert!(row_problems(&plugin)[0].contains("/nonexistent/proxy"));
     }
 }
