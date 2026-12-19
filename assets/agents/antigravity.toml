@@ -1,0 +1,18 @@
+# Offline launch contract; an approved plugin declaration supersedes it.
+id = "aoe.antigravity-fallback"
+name = "Antigravity offline fallback"
+version = "1.0.0"
+api_version = 33
+
+[[agent_integrations]]
+tool = "antigravity"
+display_name = "Antigravity CLI"
+command = "agy"
+
+[agent_integrations.launch]
+aliases = ["agy"]
+install_hint = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+
+[agent_integrations.launch.yolo]
+kind = "flag"
+flag = "--dangerously-skip-permissions"

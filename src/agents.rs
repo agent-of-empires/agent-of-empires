@@ -905,17 +905,6 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         ..agent("qwen", "qwen", "npm install -g @qwen-code/qwen-code")
     },
     AgentDef {
-        aliases: &["agy"],
-        yolo: Some(YoloMode::CliFlag("--dangerously-skip-permissions")),
-        detect_status: status_detection::detect_antigravity_status,
-        display_name: "Antigravity CLI",
-        ..agent(
-            "antigravity",
-            "agy",
-            "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        )
-    },
-    AgentDef {
         oneshot_flag: Some("-p"),
         aliases: &["kimi-code"],
         yolo: Some(YoloMode::CliFlag("--yolo")),

@@ -4302,6 +4302,10 @@ api_version = 36
             replaces("aoe.x", &declaration("omp", true)).as_deref(),
             Some("  Replaces bundled Oh My Pi support")
         );
+        assert_eq!(
+            replaces("aoe.x", &declaration("antigravity", true)).as_deref(),
+            Some("  Replaces bundled Antigravity CLI support")
+        );
         for (id, entry) in [
             ("acme.x", declaration("claude", true)),
             ("aoe.x", declaration("claude", false)),
@@ -4724,7 +4728,7 @@ api_version = 36
     /// declaration probe and the fallback listing, for both bundled tools.
     #[test]
     fn only_an_active_reserved_api21_launch_declaration_takes_over_a_fallback() {
-        for tool in ["claude", "omp"] {
+        for tool in ["claude", "omp", "antigravity"] {
             let full = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             const AMBIGUOUS: usize = 7;
             // (plugins, taken over)
@@ -4802,8 +4806,12 @@ api_version = 36
                 bundled_manifest("aoe.y", 28, "omp-next", "launch command"),
                 true,
             ),
+            (
+                bundled_manifest("aoe.z", 28, "antigravity-next", "launch command"),
+                true,
+            ),
         ]);
-        for bundled in ["claude", "omp"] {
+        for bundled in ["claude", "omp", "antigravity"] {
             assert!(!super::super::bundled_agents::taken_over(
                 &registry, bundled
             ));
@@ -5018,7 +5026,7 @@ api_version = 36
     #[serial_test::serial]
     fn a_reserved_takeover_hides_the_fallback_until_it_is_disabled_or_removed() {
         let isolated = isolated_registry();
-        for tool in ["claude", "omp"] {
+        for tool in ["claude", "omp", "antigravity"] {
             let manifest = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             let listed = || crate::agents::listed_agents().any(|agent| agent.name == tool);
             let mut instance = Instance::new("takeover", isolated.home.path().to_str().unwrap());
@@ -5090,7 +5098,7 @@ api_version = 36
     #[serial_test::serial]
     fn custom_agents_and_detect_as_resolve_the_fallback_around_a_takeover() {
         let isolated = isolated_registry();
-        for tool in ["claude", "omp"] {
+        for tool in ["claude", "omp", "antigravity"] {
             let wrapper = format!("work-{tool}");
             let mut session = crate::session::config::SessionConfig::default();
             session.agent_detect_as.insert(wrapper.clone(), tool.into());
