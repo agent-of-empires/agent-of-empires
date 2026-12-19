@@ -15,15 +15,16 @@ pub struct DeclaredRule {
     pub regex: Option<String>,
 }
 
-/// Declarations live for the process, like the compile-time manifests, so each
-/// set of rules is compiled and leaked once. `compiled` outlives withdrawal, so
-/// a plugin that drops out of one reload and comes back reuses its detector
-/// instead of leaking a second one.
+/// The declaring plugin and the detector of its rules.
 struct DeclaredAgent {
     plugin: String,
     detector: &'static Detector,
 }
 
+/// Declarations live for the process, like the compile-time manifests, so each
+/// set of rules is compiled and leaked once. `compiled` outlives withdrawal, so
+/// a plugin that drops out of one reload and comes back reuses its detector
+/// instead of leaking a second one.
 #[derive(Default)]
 struct Registry {
     agents: HashMap<String, DeclaredAgent>,
