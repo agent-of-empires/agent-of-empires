@@ -1333,8 +1333,34 @@ fn other_sessions_paths(instances: &[Instance], except_ids: &[&str]) -> Vec<Path
                         .map(|r| r.worktree_path.as_str()),
                 )
                 .map(PathBuf::from)
+                .chain(relocated_checkouts(instance))
         })
         .collect()
+}
+
+/// Where a purge or an unfinished trash may hold the checkout while the row names its old path.
+fn relocated_checkouts(instance: &Instance) -> impl Iterator<Item = PathBuf> {
+    let holding = instance.has_pending_trash().then(|| {
+        let original = instance
+            .pre_trash_project_path
+            .as_deref()
+            .unwrap_or(&instance.project_path);
+        crate::session::trash::trash_holding_path(Path::new(original), &instance.id)
+    });
+    super::orphans::purge_aside_path(instance)
+        .into_iter()
+        .chain(holding.flatten())
+}
+
+/// Compares canonical paths. On Linux, `canonicalize` keeps the typed upper/lower case even where
+/// the mount ignores it.
+fn same_directory(left: &Path, right: &Path) -> bool {
+    left == right
+        || left.as_os_str().eq_ignore_ascii_case(right)
+            && left
+                .metadata()
+                .and_then(|left| Ok((left, right.metadata()?)))
+                .is_ok_and(|(left, right)| super::storage::same_filesystem_identity(&left, &right))
 }
 
 /// The paths sessions outside a deletion use, across every profile.
@@ -1345,16 +1371,39 @@ pub enum PathsInUse {
 }
 
 impl PathsInUse {
+    pub(crate) fn by(instances: &[Instance]) -> Self {
+        Self::Known(other_sessions_paths(instances, &[]))
+    }
+
     pub fn covers(&self, root: &Path) -> bool {
         match self {
             Self::Known(paths) => {
                 let canonical_root = canonicalize_or_raw(root);
                 paths.iter().any(|path| {
-                    path.starts_with(root) || canonicalize_or_raw(path).starts_with(&canonical_root)
+                    path.starts_with(root)
+                        || canonicalize_or_raw(path)
+                            .ancestors()
+                            .any(|dir| same_directory(dir, &canonical_root))
                 })
             }
             Self::Unknown(_) => true,
         }
+    }
+
+    /// [`Self::covers`], or a session works in the folder that holds `checkout`. A session opened at
+    /// a workspace folder may not record its repos. A repository is no workspace folder.
+    pub(crate) fn covers_checkout(&self, checkout: &Path) -> bool {
+        if self.covers(checkout) {
+            return true;
+        }
+        let (Self::Known(paths), Some(folder)) = (self, checkout.parent()) else {
+            return false;
+        };
+        let folder = canonicalize_or_raw(folder);
+        !folder.join(".git").exists()
+            && paths
+                .iter()
+                .any(|path| same_directory(&canonicalize_or_raw(path), &folder))
     }
 
     pub(crate) fn contains_exact_path(&self, target: &Path) -> bool {
@@ -1385,7 +1434,7 @@ fn all_profile_storages() -> std::result::Result<(Vec<String>, Vec<Storage>), St
     Ok((profiles, storages))
 }
 
-fn scan_paths_in_use(storages: &[Storage], except_ids: &[&str]) -> PathsInUse {
+pub(crate) fn scan_paths_in_use(storages: &[Storage], except_ids: &[&str]) -> PathsInUse {
     let mut paths = Vec::new();
     for storage in storages {
         match storage.load_instances_complete() {
