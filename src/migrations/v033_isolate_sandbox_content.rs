@@ -886,20 +886,14 @@ pub(crate) fn retain_legacy_original(source: &Path, host: &Path) -> Result<Retai
 /// behaves the same on a host that has no runtime installed, which is also why
 /// an unset hook means "nothing is mounted".
 fn live_exposure(id: &str) -> Result<Vec<PathBuf>> {
-    #[cfg(test)]
-    {
-        let _ = id;
-        Ok(EXPOSED_SOURCES
+    if crate::test_mode::on() {
+        return Ok(EXPOSED_SOURCES
             .with(|hook| hook.borrow().clone())
-            .unwrap_or_default())
+            .unwrap_or_default());
     }
-    #[cfg(not(test))]
-    {
-        live_bind_sources(id)
-    }
+    live_bind_sources(id)
 }
 
-#[cfg(test)]
 thread_local! {
     pub(crate) static EXPOSED_SOURCES: std::cell::RefCell<Option<Vec<PathBuf>>> =
         const { std::cell::RefCell::new(None) };
