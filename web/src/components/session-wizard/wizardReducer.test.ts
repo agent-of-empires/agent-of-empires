@@ -355,6 +355,13 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
       expect(project.data.tool, `order ${i}`).toBe("codex");
       expect(reducer(project, set("scratch", true)).data.tool, `order ${i}`).toBe("claude");
     }
+    const scratchFirst = [
+      [seed("codex"), set("scratch", true), agents, unset],
+      [seed("codex"), unset, set("scratch", true), agents],
+    ];
+    for (const [i, order] of scratchFirst.entries()) {
+      expect(run(makeState({ path: "/repo" }, "p"), ...order).data.tool, `scratch first ${i}`).toBe("claude");
+    }
   });
 
   it("keeps an agent the host lacks unless its plugin is missing, else falls back to the first listed", () => {

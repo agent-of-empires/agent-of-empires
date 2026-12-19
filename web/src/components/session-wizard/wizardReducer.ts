@@ -246,8 +246,9 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
       projectToolOverride: undefined,
     });
     if (!data.sandboxDirty) next.sandboxEnabled = data.profileSandboxDefault;
-    // The project's agent leaves with it; a hand-picked one stays.
-    const scratchTool = data.profileToolDefault || data.baseTool || data.tool;
+    // The project's agent leaves with it; a hand-picked one stays. With no own Agent yet, the list seeds one.
+    const scratchTool =
+      data.profileToolDefault || data.baseTool || (data.tool === data.projectToolOverride ? "" : data.tool);
     if (!data.toolDirty && scratchTool !== data.tool) {
       Object.assign(next, { tool: scratchTool, agentModel: "", agentEffort: "" });
       if (!next.structuredViewDirty) next.useStructuredView = defaultStructuredView(next, scratchTool);
