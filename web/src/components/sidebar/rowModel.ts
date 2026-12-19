@@ -1,4 +1,4 @@
-import type { SessionStatus, Workspace } from "../../lib/types";
+import type { SessionResponse, SessionStatus, Workspace } from "../../lib/types";
 import { getStatusTextClass, isSessionActive } from "../../lib/session";
 import { workspaceAttentionCount, workspaceLabel, workspaceWaitingCount } from "../../lib/sidebarSort";
 import {
@@ -11,6 +11,15 @@ import {
 import { resolveActionTargets } from "./sessionActionTargets";
 
 export type NotifyPreset = "off" | "default" | "all";
+
+/** A Session's associated suggestion record as an openable http(s) link. */
+export function suggestionSourceLink(session: SessionResponse | undefined) {
+  const suggestion = session?.suggestion;
+  const url = suggestion?.source_url;
+  if (!suggestion || !url || !/^https?:\/\//i.test(url)) return null;
+  const provider = suggestion.provider_name?.trim() || suggestion.provider_id || "source";
+  return { url, provider };
+}
 
 /** Mixed per-event overrides read as "default", which resets them cleanly when picked. */
 export function detectNotifyPreset(values: (boolean | null | undefined)[]): NotifyPreset {
@@ -81,6 +90,7 @@ export function deriveRowModel(
   const needsAttention = workspaceAttentionCount(workspace, pluginAttention) > 0;
   // The same Session `bestSession` takes its Error status from.
   const errorSession = status === "Error" ? sessions.find((s) => s.status === "Error") : undefined;
+  const sourceLink = sessions.map(suggestionSourceLink).find((link) => link != null) ?? null;
   return {
     ...best,
     lastError: errorSession?.last_error ?? null,
@@ -88,6 +98,7 @@ export function deriveRowModel(
     firstSession,
     runningSession,
     navigationSession: runningSession ?? firstSession,
+    sourceLink,
     actionTargets: resolveActionTargets(sessions, optimistic),
     sessionCount: sessions.length,
     sessionId: firstSession?.id,

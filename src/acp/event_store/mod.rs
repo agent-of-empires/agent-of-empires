@@ -154,8 +154,13 @@ pub struct EventStore {
 /// What recording a provider-pushed turn did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnAppend {
-    /// The seqs the turn occupies, so a live subscriber can be sent the same block.
-    Appended { first_seq: u64, last_seq: u64 },
+    /// The seqs the turn occupies and when it was stored, so a live subscriber can
+    /// be sent the same block.
+    Appended {
+        first_seq: u64,
+        last_seq: u64,
+        recorded_at: crate::time::Timestamp,
+    },
     /// The turn was already in the log, so nothing was written.
     Duplicate,
 }
@@ -433,6 +438,16 @@ impl EventStore {
 
     /// Append one event (a duplicate seq is ignored), then prune past the retention cap.
     pub fn record(&self, session_id: &str, seq: u64, event: &Event) -> Result<()> {
+        self.record_stamped(session_id, seq, event).map(|_| ())
+    }
+
+    /// [`Self::record`], returning the time it stored for the event.
+    pub fn record_stamped(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+    ) -> Result<crate::time::Timestamp> {
         let json = serde_json::to_string(event)
             .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
         self.record_json(session_id, seq, event, json)
@@ -472,10 +487,12 @@ impl EventStore {
             Some((observed_at_ms, source_window)),
             None,
         )
+        .map(|_| ())
     }
 
     /// Append a `RateLimit`, stamped with the account the launch that hit it ran on, and with
     /// `inherited` (see [`Self::record_inherited_rate_limit`]) when its reset was copied.
+    /// Returns the time it stored for the event.
     pub fn record_rate_limit(
         &self,
         session_id: &str,
@@ -483,7 +500,7 @@ impl EventStore {
         event: &Event,
         inherited: Option<(i64, &str)>,
         account: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<crate::time::Timestamp> {
         let json = rate_limit_json(session_id, seq, event, inherited, account)?;
         self.record_json(session_id, seq, event, json)
     }
@@ -568,14 +585,36 @@ impl EventStore {
         Ok(TurnAppend::Appended {
             first_seq,
             last_seq,
+            recorded_at: crate::time::Timestamp::from_millis(now_ms)
+                .unwrap_or_else(crate::time::Timestamp::now),
         })
     }
 
-    fn record_json(&self, session_id: &str, seq: u64, event: &Event, json: String) -> Result<()> {
+    fn record_json(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        json: String,
+    ) -> Result<crate::time::Timestamp> {
+        // Millisecond precision, so a live fold matches what a replay reads back.
         let now_ms = crate::time::Timestamp::now().as_millis();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let inserted = events::insert_event(&tx, &self.schema, session_id, seq, &json, now_ms)?;
+        // A repeated seq keeps its first write, so report that write's time.
+        let stored_ms = if inserted != 0 {
+            now_ms
+        } else {
+            tx.query_row(
+                &format!(
+                    "SELECT created_at FROM {} WHERE session_id = ?1 AND seq = ?2",
+                    self.schema.events_table()
+                ),
+                rusqlite::params![session_id, seq as i64],
+                |row| row.get(0),
+            )?
+        };
         if inserted != 0 {
             rate_limit::update_rate_limit_budget(&tx, &self.schema, session_id, seq, event);
             wakeups::track_waits(&tx, session_id, seq, event, now_ms)?;
@@ -621,7 +660,8 @@ impl EventStore {
                 prune_superseded_turn_starts(&conn, &self.schema, session_id, cutoff);
             }
         }
-        Ok(())
+        Ok(crate::time::Timestamp::from_millis(stored_ms)
+            .unwrap_or_else(crate::time::Timestamp::now))
     }
 
     /// Record with an explicit `created_at` (ms epoch) for recency-sensitive tests.
@@ -1349,8 +1389,15 @@ mod tests {
     #[test]
     fn record_is_idempotent_and_persisted_shapes_stay_readable() {
         let (tmp, store) = open_store(1000);
-        store.record("s-1", 1, &user_prompt("hi")).unwrap();
-        store.record("s-1", 1, &Event::ThinkingStarted).unwrap();
+        store
+            .record_at("s-1", 1, &user_prompt("hi"), 1_000)
+            .unwrap();
+        let again = store.record_stamped("s-1", 1, &Event::ThinkingStarted);
+        assert_eq!(
+            again.ok(),
+            crate::time::Timestamp::from_millis(1_000),
+            "a repeated seq reports its first write's time"
+        );
         store.record("s-1", 2, &agent_chunk("hi back")).unwrap();
         store.record("s-2", 1, &Event::ThinkingStarted).unwrap();
         drop(store);
@@ -1621,15 +1668,16 @@ mod tests {
                 },
             ]
         };
-        assert_eq!(
+        assert!(matches!(
             store
                 .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1", "a"))
                 .unwrap(),
             TurnAppend::Appended {
                 first_seq: 2,
-                last_seq: 3
+                last_seq: 3,
+                ..
             }
-        );
+        ));
         assert_eq!(store.highest_seq("s"), 3);
         // A re-pushed turn writes nothing, so its seqs never move.
         assert_eq!(
@@ -1640,15 +1688,16 @@ mod tests {
         );
         assert_eq!(store.highest_seq("s"), 3);
         // A later turn continues after the one before it.
-        assert_eq!(
+        assert!(matches!(
             store
                 .append_provider_turn("s", "t2", store.highest_seq("s") + 1, &turn("t2", "b"))
                 .unwrap(),
             TurnAppend::Appended {
                 first_seq: 4,
-                last_seq: 5
+                last_seq: 5,
+                ..
             }
-        );
+        ));
         assert_eq!(seqs(&store.replay_from("s", 0)), vec![1, 2, 3, 4, 5]);
         assert!(
             store

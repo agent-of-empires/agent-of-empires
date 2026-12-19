@@ -233,6 +233,8 @@ export interface SessionsEnvelope {
   group_order?: Record<string, string[]>;
   /** Trashed rows in the whole snapshot; the list itself omits them. */
   trashed_count?: number;
+  /** The Daemon couldn't read everything, so a Session missing here may still exist. */
+  incomplete?: boolean;
   cursor: RuntimeCursor;
 }
 
@@ -1077,6 +1079,16 @@ export interface PluginAgentPaneRule {
   regex?: string;
 }
 
+export interface PluginAgentSandboxMount {
+  host_dir: string;
+  container_dir: string;
+  copy_files?: string[];
+  copy_dirs?: string[];
+  preserve_files?: string[];
+  follow_imports_in?: string[];
+  home_seed_files?: { name: string; seed: string }[];
+}
+
 export interface PluginAgentIntegration {
   tool: string;
   acp?: PluginAcpDeclaration;
@@ -1087,6 +1099,7 @@ export interface PluginAgentIntegration {
   detection?: { mode: "native_only" | "native_or_pane"; pane?: PluginAgentPaneRule[] };
   profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
+  sandbox_mounts?: PluginAgentSandboxMount[];
 }
 
 /** Structured disclosure for a capability-expanding plugin update, mirroring the
@@ -1323,6 +1336,8 @@ export type PluginUiSlot =
  *  `slot`; the dashboard renders it (no plugin code runs here). */
 export interface PluginUiEntry {
   plugin_id: string;
+  /** The plugin's manifest display name, resolved by the Daemon when present. */
+  plugin_name?: string;
   slot: PluginUiSlot;
   id: string;
   session_id?: string;
@@ -1813,6 +1828,8 @@ export interface ServerAbout {
    *  web UI; cross-device since it lives in config.toml. */
   acp_show_tool_durations: boolean;
   acp_wrap_tool_output: boolean;
+  /** Resolved `acp.show_message_times`: whether the Structured view shows when each message was sent. */
+  acp_show_message_times: boolean;
   /** Active-profile event retention cap; 0 is unlimited. Also bounds client activity. */
   acp_replay_events: number;
   /** Resolved `acp.compaction_reminder` from the active profile's
@@ -1855,9 +1872,10 @@ export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {
   return fetchJson<ServerAbout>("/api/about", { signal });
 }
 
-/** The current daemon run's id, read fresh right before a create's first send. */
-export async function fetchCreateBootId(): Promise<string | null> {
-  return (await fetchAbout())?.create_boot_id ?? null;
+/** The current daemon run and the Profile it serves, read fresh right before a create's first send. */
+export async function fetchCreateOrigin(): Promise<{ bootId: string | null; profile?: string }> {
+  const about = await fetchAbout();
+  return { bootId: about?.create_boot_id ?? null, profile: about?.profile };
 }
 
 export interface TelemetryStatus {

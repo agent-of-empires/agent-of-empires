@@ -1316,6 +1316,54 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_locked_ip_is_refused_even_with_a_valid_bearer() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            Some("secret-token".to_string()),
+            |_| {},
+        );
+        let app = axum::Router::new()
+            .route("/api/probe", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+        let get =
+            || {
+                let mut request = Request::builder()
+                    .uri("/api/probe")
+                    .header("host", "localhost")
+                    .header("authorization", "Bearer secret-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                request.extensions_mut().insert(ConnectInfo(
+                    super::super::peer::ConnectionPeer::Tcp("127.0.0.1:1234".parse().unwrap()),
+                ));
+                app.clone().oneshot(request)
+            };
+
+        assert_eq!(get().await.unwrap().status(), StatusCode::OK);
+        let ip = "127.0.0.1".parse().unwrap();
+        let budget = super::super::rate_limit::AuthBudget::Token;
+        state.rate_limiter.lock_for_test(ip, budget).await;
+        let res = get().await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let secs: u64 = res.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(secs > 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn middleware_stamps_the_principal_of_each_credential() {
         use tower::ServiceExt;
 

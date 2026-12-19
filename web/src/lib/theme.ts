@@ -50,6 +50,25 @@ export function subscribeTheme(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
+/** The surface at a page's top edge: "950" under a phone's landing page and drawer, "900" everywhere else. */
+export type PageSurface = "900" | "950";
+let pageSurface: PageSurface = "900";
+// Written out in full: a Rust test looks up every colour variable this source names.
+const SURFACE_VARS = { "900": "--color-surface-900", "950": "--color-surface-950" };
+
+// `theme-color` takes no CSS variable, so the resolved colour is copied into it.
+function paintThemeColor(): void {
+  const color = getComputedStyle(document.documentElement).getPropertyValue(SURFACE_VARS[pageSurface]).trim();
+  if (color) document.querySelector('meta[name="theme-color"]')?.setAttribute("content", color);
+}
+
+/** Matches the browser's own bar, and the strip behind an iPhone's clock (#top-edge), to the surface beneath it. */
+export function setPageSurface(surface: PageSurface): void {
+  pageSurface = surface;
+  document.documentElement.dataset.pageSurface = surface;
+  paintThemeColor();
+}
+
 /** Paints `theme` on <html> and notifies subscribers; `persist` is false when another window already cached it. */
 export function setResolvedTheme(theme: ResolvedTheme, persist = true): void {
   // setProperty needs no CSP allowance and repaints Tailwind utilities immediately.
@@ -60,6 +79,7 @@ export function setResolvedTheme(theme: ResolvedTheme, persist = true): void {
   root.dataset.theme = theme.name;
   root.dataset.themeAppearance = theme.appearance;
   root.style.colorScheme = theme.appearance;
+  paintThemeColor();
   if (persist) safeSetItem(THEME_STORAGE_KEY, JSON.stringify(theme));
   current = theme;
   for (const listener of listeners) listener();

@@ -149,6 +149,21 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
         .join(", ")}]${always}`,
     );
   }
+  for (const mount of agent.sandbox_mounts ?? []) {
+    const lists: [string, string[] | undefined][] = [
+      ["refreshed each launch", mount.copy_files?.filter((name) => !mount.preserve_files?.includes(name))],
+      ["seeded when absent", mount.copy_dirs],
+      ["kept once present", mount.preserve_files],
+      ["imports followed in", mount.follow_imports_in],
+      ["home files", mount.home_seed_files?.map((file) => file.name)],
+    ];
+    const parts = lists.flatMap(([label, names]) => (names?.length ? [`${label}: ${names.join(", ")}`] : []));
+    details.push(
+      `sandbox mount: copies ~/${mount.host_dir} into the sandbox at /root/${mount.container_dir}${
+        parts.length ? ` (${parts.join("; ")})` : ""
+      }; new stores are also seeded from the bundled ${displayAgentText(agent.tool)} defaults`,
+    );
+  }
   const acp = agent.acp;
   if (acp) {
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);

@@ -37,6 +37,10 @@
 //!    crashed peer cannot wedge other aoe processes. Mirrors the pattern
 //!    already used by `recovery.rs` and `logging.rs`.
 //!
+//! The corrupt-row sidecars (`*.corrupt.jsonl`) are merged under a separate
+//! `.quarantine.lock`, taken after `.storage.lock` when both are held and
+//! never before it. Lock-free recovery reads take only this one.
+//!
 //! Title writers additionally hold an app-global, per-session title flock
 //! across persistence and the post-commit tmux rekey. It is independent of
 //! profile so a cross-profile move and writers using either profile still
@@ -139,6 +143,10 @@ use super::{
 /// mutates them does so as a pair under the same in-process mutex, so a
 /// single sidecar is sufficient and avoids any sub-file lock-ordering rule.
 pub(crate) const STORAGE_LOCK_FILENAME: &str = ".storage.lock";
+
+/// Serializes the read-merge-replace of the corrupt-row sidecars, which
+/// lock-free recovery reads and flock-holding writers both perform.
+const QUARANTINE_LOCK_FILENAME: &str = ".quarantine.lock";
 
 /// Sidecar lock file name for the global workspace-ordering file. Lives in
 /// `<app_dir>` next to `workspace-ordering.json`.
@@ -991,6 +999,22 @@ fn open_existing_storage_lock_file(dir: &Path, name: &str) -> Result<(fs::File, 
     Ok((file, path))
 }
 #[cfg(test)]
+type QuarantineReadHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static QUARANTINE_READ_HOOK: std::sync::Mutex<Option<QuarantineReadHook>> =
+    std::sync::Mutex::new(None);
+
+/// Runs and clears the test hook installed to pause a merge after its sidecar read.
+#[cfg(test)]
+fn run_quarantine_read_hook() {
+    let hook = QUARANTINE_READ_HOOK.lock().unwrap().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
 thread_local! {
     static LOCK_CONTENTION_OBSERVER: std::cell::RefCell<Option<std::sync::mpsc::Sender<PathBuf>>> =
         const { std::cell::RefCell::new(None) };
@@ -1395,12 +1419,24 @@ pub(crate) struct SessionCommitApplied;
 pub(crate) enum LifecycleRelease {
     Reservation(super::LifecycleOperation),
     IndeterminateLaunch(super::LaunchFinalizationPending),
+    RefusedLaunch(super::Status),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Refused launch is pending durable reservation release")]
+pub(crate) struct RefusedLaunchRelease {
+    pub(crate) generation: u64,
+    pub(crate) status: super::Status,
 }
 
 impl LifecycleRelease {
+    pub(crate) fn retries(&self) -> bool {
+        !matches!(self, Self::Reservation(_))
+    }
+
     pub(crate) fn probe_birth(&self) -> Result<bool> {
         match self {
-            Self::Reservation(_) => Ok(false),
+            Self::Reservation(_) | Self::RefusedLaunch(_) => Ok(false),
             Self::IndeterminateLaunch(pending) => pending.probe_birth(),
         }
     }
@@ -1411,6 +1447,9 @@ impl LifecycleRelease {
                 row.release_lifecycle_reservation_if_owned(*operation, generation);
             }
             Self::IndeterminateLaunch(pending) => pending.apply(row, birth_proven),
+            Self::RefusedLaunch(status) => {
+                row.finish_lifecycle_status(super::LifecycleOperation::Launch, generation, *status);
+            }
         }
     }
 }
@@ -1509,7 +1548,7 @@ pub(crate) trait SessionStore: Send + Sync {
         if let Err(error) = std::thread::Builder::new()
             .name("aoe-lifecycle-reservation-release".into())
             .spawn(move || {
-                let retry = matches!(release, LifecycleRelease::IndeterminateLaunch(_));
+                let retry = release.retries();
                 let mut lifecycle = lifecycle;
                 if let Err(error) = retry_deferred_lifecycle_release(
                     retry,
@@ -2549,6 +2588,17 @@ impl Storage {
         row_kind: &str,
         directory: Option<&super::anchored_fs::AnchoredDir>,
     ) -> Result<()> {
+        let _quarantine_lock = match directory {
+            Some(directory) => {
+                let (file, lock_path) =
+                    directory.open_lock(std::ffi::OsStr::new(QUARANTINE_LOCK_FILENAME))?;
+                acquire_open_storage_flock(file, &lock_path)?
+            }
+            None => acquire_storage_flock(
+                path.parent().context("quarantine file has no parent")?,
+                QUARANTINE_LOCK_FILENAME,
+            )?,
+        };
         let mut lines: Vec<Vec<u8>> = Vec::new();
         let mut known = std::collections::HashSet::new();
         let mut keep = |line: &[u8]| {
@@ -2580,6 +2630,8 @@ impl Storage {
                 Ok(_) => fs::read(path).map(Some).map_err(anyhow::Error::from),
             },
         };
+        #[cfg(test)]
+        run_quarantine_read_hook();
         existing
             .with_context(|| format!("reading {row_kind} quarantine file {}", path.display()))?
             .iter()
@@ -5439,6 +5491,71 @@ mod tests {
         assert_eq!(fs::read_to_string(&quarantine)?, merged, "no duplicates");
         assert_eq!(storage.load()?.len(), healthy.len());
 
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_concurrent_load_does_not_drop_quarantined_rows() -> Result<()> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let storage = Storage::new_unwatched("test-quarantine-race")?;
+        seed_storage_rows(&storage, &[Instance::new("alpha", "/tmp/alpha")])?;
+        let corrupt = |title: &str| serde_json::json!({ "title": title });
+        let write_rows = |extra: &[serde_json::Value]| -> Result<()> {
+            let mut rows: Vec<serde_json::Value> =
+                serde_json::from_str(&fs::read_to_string(&storage.sessions_path)?)?;
+            rows.extend_from_slice(extra);
+            Ok(fs::write(
+                &storage.sessions_path,
+                serde_json::to_vec(&rows)?,
+            )?)
+        };
+        write_rows(&[corrupt("a")])?;
+
+        let (paused_tx, paused_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *QUARANTINE_READ_HOOK.lock().unwrap() = None;
+            }
+        }
+        // Dropping the sender releases the paused loader on every exit path.
+        *QUARANTINE_READ_HOOK.lock().unwrap() = Some(Box::new(move || {
+            paused_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        }));
+        let _clear_hook = ClearHook;
+        let deadline = std::time::Duration::from_secs(30);
+        std::thread::scope(|scope| -> Result<()> {
+            let release_tx = release_tx;
+            let loader = scope.spawn(|| storage.load());
+            paused_rx.recv_timeout(deadline)?;
+            write_rows(&[corrupt("b")])?;
+            // The updater reports contention on the lock, or a marker once it is done.
+            let (event_tx, event_rx) = channel();
+            let storage = &storage;
+            let updater = scope.spawn(move || -> Result<()> {
+                let _observer = observe_lock_contention_for_test(event_tx.clone());
+                let result = storage.update(|_, _| Ok(()));
+                let _ = event_tx.send(PathBuf::new());
+                result
+            });
+            match event_rx.recv_timeout(deadline) {
+                Err(RecvTimeoutError::Timeout) => anyhow::bail!("update neither blocked nor ended"),
+                _ => drop(release_tx),
+            }
+            loader.join().unwrap()?;
+            updater.join().unwrap()
+        })?;
+
+        let quarantine = storage
+            .sessions_path
+            .with_file_name("sessions.corrupt.jsonl");
+        let sidecar = fs::read_to_string(quarantine)?;
+        assert_eq!(sidecar.lines().count(), 2, "both rows kept: {sidecar}");
         Ok(())
     }
 

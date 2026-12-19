@@ -7,6 +7,7 @@ pub(crate) mod persisted_sample;
 pub mod profile_config;
 pub mod repo_config;
 pub mod settings_schema;
+pub(crate) mod stamp;
 
 use self::repo_config::{HooksConfig, HostHooksConfig};
 use super::get_app_dir;
@@ -17,6 +18,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOAD_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -569,6 +575,16 @@ pub struct AcpConfig {
         summary = "Start long lines wrapped. Each block still has its own switch."
     )]
     pub wrap_tool_output: bool,
+    /// Show a timestamp above each prompt and agent turn: the local time, with
+    /// the date when it isn't today. The dashboard shows the full date and time
+    /// on hover. Imported history shows none, since only its load time is known.
+    #[serde(default)]
+    #[setting(
+        label = "Show message times",
+        widget = "toggle",
+        summary = "Timestamps on each message. Hover one in the dashboard for the full date and time."
+    )]
+    pub show_message_times: bool,
     /// Show a dismissable reminder in the structured view once the agent's
     /// context window passes `compaction_reminder_percent`, suggesting
     /// `/compact`. Off by default: the composer's usage chip already
@@ -813,6 +829,7 @@ impl Default for AcpConfig {
             node_path: String::new(),
             show_tool_durations: true,
             wrap_tool_output: false,
+            show_message_times: false,
             compaction_reminder: false,
             compaction_reminder_percent: default_compaction_reminder_percent(),
             notice_display: NoticeDisplay::default(),
@@ -4009,19 +4026,14 @@ pub struct TmuxConfig {
     pub socket_name: Option<String>,
 
     /// Render agent previews and the web dashboard's agent terminal from a
-    /// persistent VT channel (`tmux pipe-pane` into an in-process terminal
-    /// grid) instead of polling `capture-pane`. On tmux 3.8 or newer
-    /// keystrokes ride the same socket; older tmux keeps the `send-keys` fork
-    /// per keystroke. The paired host and container shells and every fallback
-    /// keep tmux's rendered capture, with OSC 52 forwarding through a raw
-    /// observer; a split window is composited from captured panes.
+    /// persistent VT channel instead of polling `capture-pane`.
     #[serde(default = "default_true")]
     #[setting(
         label = "Live terminal stream",
         widget = "toggle",
         advanced,
         global_only,
-        summary = "Faster terminal updates, and faster typing on tmux 3.8+. Turn off if a terminal glitches; applies to the next one you open."
+        summary = "Streams terminal output instead of polling. Turn off to troubleshoot display glitches."
     )]
     pub vt_live: bool,
 }
@@ -4596,7 +4608,12 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        Self::load_via(&read_file)
+        static MEMO: stamp::StampMemo<PathBuf, Config, 2> = stamp::StampMemo::new();
+        let path = config_path()?;
+        let state = state_path()?;
+        let config =
+            MEMO.get_or_load(path.clone(), [&path, &state], || Self::load_via(&read_file))?;
+        Ok(Config::clone(&config))
     }
 
     /// The `[mcp.toggles]` table alone, so an unrelated broken table or `state.toml` does not hide it.
@@ -4624,6 +4641,8 @@ impl Config {
     }
 
     pub(crate) fn load_via(read: ReadFile) -> Result<Self> {
+        #[cfg(test)]
+        LOAD_PARSES.with(|n| n.set(n.get() + 1));
         let table = Self::load_raw_table_via(read)?;
         let mut config: Config = table.try_into().map_err(|error: toml::de::Error| {
             let error = anyhow::Error::new(error);
@@ -4714,7 +4733,7 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     let app_dir = get_app_dir()?;
     let _flock = super::storage::acquire_storage_flock(&app_dir, CONFIG_LOCK_FILENAME)?;
 
-    let mut config = Config::load()?;
+    let mut config = Config::load_via(&read_file)?;
     let web_was_disabled = config
         .plugins
         .get("aoe.web")
@@ -6017,6 +6036,52 @@ mod tests {
             Some("1.0.0"),
             "state.toml external edit lost"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn config_load_memoizes_each_file_and_never_caches_errors() {
+        use crate::session::test_support::{isolate_app_dir, write_aged};
+        type Read = fn(&Config) -> String;
+        let files: [(fn() -> Result<PathBuf>, &str, Read); 2] = [
+            (config_path, "default_profile", |c| {
+                c.default_profile.clone()
+            }),
+            (state_path, "last_seen_version", |c| {
+                c.app_state.last_seen_version.clone().unwrap_or_default()
+            }),
+        ];
+        let parses = || LOAD_PARSES.with(|n| n.get());
+        for (path, key, read) in files {
+            let _home = isolate_app_dir();
+            write_aged(&config_path().unwrap(), "default_profile = \"base\"\n", 60);
+            write_aged(&state_path().unwrap(), "last_seen_version = \"base\"\n", 60);
+            let target = path().unwrap();
+            let value = |value: &str| format!("{key} = \"{value}\"\n");
+            let loaded = || read(&Config::load().unwrap());
+
+            write_aged(&target, &value("one"), 61);
+            let before = parses();
+            assert_eq!([loaded(), loaded()], ["one", "one"], "{key}");
+            assert_eq!(parses() - before, 1, "{key}: unchanged files parse once");
+
+            std::fs::write(&target, value("two")).unwrap();
+            assert_eq!(loaded(), "two", "{key}: in-place edit right after a read");
+
+            write_aged(&target, &format!("{key} = [broken\n"), 62);
+            assert!(Config::load().is_err() && Config::load().is_err(), "{key}");
+            write_aged(&target, &value("one"), 63);
+            assert_eq!(loaded(), "one", "{key}: fix seen");
+
+            write_aged(&target, &value("two"), -60);
+            let before = parses();
+            assert_eq!([loaded(), loaded()], ["two", "two"], "{key}");
+            assert_eq!(
+                parses() - before,
+                2,
+                "{key}: an unsettled file parses every call"
+            );
+        }
     }
 
     /// Missing Web entries mean enabled. Refuse effective state changes atomically,

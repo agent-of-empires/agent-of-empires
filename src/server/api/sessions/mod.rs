@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -17,9 +17,10 @@ use crate::daemon::{
     CleanupDefaults, ContextResumeAvailability, ContextResumeIndeterminateReason,
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
-    SubagentSummary, TrashSessionBody, Tristate, UpdateArchiveBody, UpdateDiffBaseBody,
-    UpdateGroupBody, UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody,
-    UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
+    SessionSuggestion, SubagentSummary, TrashSessionBody, Tristate, UpdateArchiveBody,
+    UpdateDiffBaseBody, UpdateGroupBody, UpdateIgnoredBody, UpdateMcpAccessBody,
+    UpdateNotificationsBody, UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody,
+    WorkspaceRepoSummary,
 };
 use aoe_daemon_client::ResolveAccessRequestBody;
 
@@ -41,6 +42,7 @@ mod delete;
 mod diff;
 mod ensure;
 mod file_edit;
+mod file_tree;
 mod lifecycle;
 mod list;
 mod model;
@@ -59,6 +61,7 @@ pub use delete::*;
 pub use diff::*;
 pub use ensure::*;
 pub use file_edit::*;
+pub use file_tree::*;
 pub(crate) use lifecycle::recovery_restart;
 pub use lifecycle::*;
 pub use list::*;

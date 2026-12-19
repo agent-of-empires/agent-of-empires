@@ -24,6 +24,7 @@ jobs:
     name: Check and queue auto-merge
     if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'agent-of-empires/agent-of-empires'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -62,7 +63,9 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          # A stalled connection holds git for 300 s.
+          retry() { timeout 60 "$@" || timeout 60 "$@" || timeout 60 "$@"; }
+          retry git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
           if [ "$(git rev-parse FETCH_HEAD)" != "$HEAD_SHA" ]; then
             echo "::error::PR head moved past ${HEAD_SHA}; the next synchronize run re-checks it"
             exit 1

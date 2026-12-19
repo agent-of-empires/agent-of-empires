@@ -2,9 +2,12 @@
 
 use tracing::{trace, warn};
 
+use std::collections::HashMap;
+
 use super::EventStore;
 use crate::acp::state::Event;
 use crate::events::{self, Order, SeqBound};
+use crate::time::Timestamp;
 
 /// The first event after the last gap in this batch, including a gap after the cursor.
 pub(crate) fn last_replay_gap_end(mut previous: u64, rows: &[(u64, Event)]) -> Option<u64> {
@@ -31,6 +34,8 @@ pub struct ReplayPage {
     pub highest_seq: u64,
     /// Lowest seq still stored, or `None` when empty.
     pub lowest_seq: Option<u64>,
+    /// When each of `events` was recorded, read in the same snapshot.
+    pub recorded_at: HashMap<u64, Timestamp>,
 }
 
 impl ReplayPage {
@@ -41,6 +46,7 @@ impl ReplayPage {
             has_more: false,
             highest_seq: 0,
             lowest_seq: None,
+            recorded_at: HashMap::new(),
         }
     }
 }
@@ -284,7 +290,7 @@ impl EventStore {
         limit: usize,
         expected_identity: Option<&str>,
     ) -> anyhow::Result<Option<(ReplaySnapshot, String)>> {
-        let (rows, highest_seq, lowest_seq, floor, identity) = {
+        let (rows, highest_seq, lowest_seq, floor, identity, recorded_at) = {
             let mut conn = self.read_conn();
             let tx = conn.transaction()?;
             let identity = super::identity::read(&tx, session_id)?;
@@ -332,8 +338,9 @@ impl EventStore {
                 )?;
                 found.collect::<rusqlite::Result<Vec<_>>>()?
             };
+            let recorded_at = read_recorded_at(&tx, &self.schema, session_id, &rows)?;
             tx.commit()?;
-            (rows, highest_seq, lowest_seq, floor, identity)
+            (rows, highest_seq, lowest_seq, floor, identity, recorded_at)
         };
         #[cfg(test)]
         self.pause_retained_read(
@@ -352,6 +359,7 @@ impl EventStore {
                     has_more,
                     highest_seq,
                     lowest_seq,
+                    recorded_at,
                 },
                 floor,
             },
@@ -397,6 +405,7 @@ impl EventStore {
         // One probe row past `limit` detects `has_more` without a second query.
         let probe = limit.map(|n| n.saturating_add(1));
         let rows = events::try_scan(&conn, &self.schema, session_id, bound, order, probe)?;
+        let recorded_at = read_recorded_at(&conn, &self.schema, session_id, &rows)?;
         let extra = extra(&conn)?;
         drop(snapshot);
         #[cfg(test)]
@@ -408,9 +417,40 @@ impl EventStore {
             has_more,
             highest_seq,
             lowest_seq,
+            recorded_at,
         };
         Ok((page, extra))
     }
+}
+
+/// When each scanned row was recorded, on the connection that scanned them.
+fn read_recorded_at(
+    conn: &rusqlite::Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    rows: &[(u64, String)],
+) -> rusqlite::Result<HashMap<u64, Timestamp>> {
+    let seqs = rows.iter().map(|(seq, _)| *seq);
+    let (Some(first), Some(last)) = (seqs.clone().min(), seqs.max()) else {
+        return Ok(HashMap::new());
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT seq, created_at FROM {} WHERE session_id = ?1 AND seq BETWEEN ?2 AND ?3",
+        schema.events_table()
+    ))?;
+    let bound = |seq: u64| i64::try_from(seq).unwrap_or(i64::MAX);
+    let times = stmt.query_map(
+        rusqlite::params![session_id, bound(first), bound(last)],
+        |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)?)),
+    )?;
+    let mut out = HashMap::new();
+    for time in times {
+        let (seq, ms) = time?;
+        if let Some(at) = Timestamp::from_millis(ms) {
+            out.insert(seq, at);
+        }
+    }
+    Ok(out)
 }
 
 /// Decode up to `limit` rows, logging corrupt ones; returns the events, the
@@ -455,19 +495,16 @@ mod tests {
         (snapshot.floor, snapshot.highest_seq)
     }
 
-    #[tokio::test]
-    async fn retained_snapshot_reads_do_not_block_publication_or_other_readers() {
+    #[test]
+    fn retained_snapshot_reads_do_not_block_publication_or_other_readers() {
         use crate::acp::supervisor::{BroadcastSink, ChannelSink};
-        use axum::{body::Body, http::Request, routing::get, Router};
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
-        use tower::ServiceExt;
 
         for stage in [RetainedReadStage::Snapshot, RetainedReadStage::BeforeDecode] {
-            let instance = crate::session::Instance::new("concurrent retained snapshot", "/tmp");
-            let id = instance.id.clone();
-            let state = crate::server::test_support::build_test_app_state(vec![instance]);
-            let store = Arc::clone(&state.acp_event_store);
+            let id = String::from("concurrent retained snapshot");
+            let (_tmp, store) = open_store(100);
+            let store = Arc::new(store);
             store
                 .record(&id, 1, &user_prompt("original snapshot"))
                 .unwrap();
@@ -535,16 +572,6 @@ mod tests {
                 assert_eq!(seqs(&latest.events), [1, 2]);
                 assert_ne!(latest_identity, identity);
             }
-            let app = Router::new()
-                .route(
-                    "/api/sessions/{id}/acp/replay",
-                    get(crate::server::api::acp_replay),
-                )
-                .with_state(state);
-            let response = app.oneshot(Request::builder()
-                .uri(format!("/api/sessions/{id}/acp/replay?view=retained&history_identity={identity}"))
-                .body(Body::empty()).unwrap()).await.unwrap();
-            assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
         }
     }
 

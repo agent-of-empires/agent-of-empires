@@ -92,6 +92,30 @@ describe("agentIntegrationDetails", () => {
     expect(envLine({ FIRST: "a\\" })).toBe('launch environment: FIRST="a\\\\"');
   });
 
+  it("discloses each declared sandbox mount", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        sandbox_mounts: [
+          {
+            host_dir: ".agent",
+            container_dir: ".agent",
+            copy_files: ["settings.json", "hooks.json"],
+            copy_dirs: ["skills\u001b"],
+            preserve_files: ["settings.json"],
+            follow_imports_in: ["CLAUDE.md"],
+            home_seed_files: [{ name: ".claude.json", seed: "claude_onboarding" }],
+          },
+          { host_dir: ".bare", container_dir: ".bare" },
+        ],
+      }),
+    ).toEqual([
+      "native replies: no",
+      "sandbox mount: copies ~/.agent into the sandbox at /root/.agent (refreshed each launch: hooks.json; seeded when absent: skills\\u{1b}; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json); new stores are also seeded from the bundled agent defaults",
+      "sandbox mount: copies ~/.bare into the sandbox at /root/.bare; new stores are also seeded from the bundled agent defaults",
+    ]);
+  });
+
   it("discloses declared pane rules", () => {
     expect(
       agentIntegrationDetails({

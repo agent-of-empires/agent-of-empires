@@ -114,6 +114,7 @@ pub(in crate::tui) struct PreviewCache {
     pub(in crate::tui) dimensions: (u16, u16),
     /// From the same capture frame as `content`; never mix in a newer sample.
     pub(in crate::tui) cursor: Option<crate::tmux::PaneCursor>,
+    pub(in crate::tui) input_receipt: Option<std::sync::Arc<crate::session::LegacyToolObservation>>,
     pub(in crate::tui) captured_lines: usize,
     /// Parsed `content`, cleared by `store_capture` so ANSI parsing runs at
     /// most once per content change instead of on every render.
@@ -196,6 +197,7 @@ impl PreviewCache {
         self.capture_generation = capture_generation;
         self.dimensions = dimensions;
         self.cursor = cursor;
+        self.input_receipt = None;
         self.captured_lines
     }
 }

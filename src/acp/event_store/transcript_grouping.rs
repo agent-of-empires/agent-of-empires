@@ -17,6 +17,17 @@ const LOOKUP_SQL: &str = "SELECT transcript_grouping FROM acp_events
 const NEWEST_SEQ_SQL: &str = "SELECT MAX(seq) FROM acp_events
      WHERE session_id = ?1 AND discriminant = ?2 AND seq < ?3";
 
+const UNPROMPTED_TURN_BOUNDARIES: [&str; 3] =
+    ["Stopped", "UserPromptSent", "UserDiffCommentsPrompt"];
+
+const IMPORT_BOUNDARIES: [&str; 3] = [
+    "UserPromptSent",
+    "UserDiffCommentsPrompt",
+    "AcpSessionAssigned",
+];
+
+const EVENT_AT_SQL: &str = "SELECT event_json FROM acp_events WHERE session_id = ?1 AND seq = ?2";
+
 const NEWEST_CAPABILITIES_SQL: &str = "SELECT event_json FROM acp_events
      WHERE session_id = ?1 AND discriminant = 'PromptCapabilities' AND seq < ?2
      ORDER BY seq DESC LIMIT 1";
@@ -136,6 +147,24 @@ fn newest_seq(
         ],
         |row| row.get(0),
     )
+}
+
+/// The newest event below `before` of one of `discriminants`.
+fn newest_of(
+    conn: &Connection,
+    session_id: &str,
+    discriminants: [&'static str; 3],
+    before: u64,
+) -> rusqlite::Result<Option<(i64, &'static str)>> {
+    let mut newest: Option<(i64, &str)> = None;
+    for discriminant in discriminants {
+        if let Some(seq) = newest_seq(conn, session_id, discriminant, before)? {
+            if newest.is_none_or(|(newest_seq, _)| seq > newest_seq) {
+                newest = Some((seq, discriminant));
+            }
+        }
+    }
+    Ok(newest)
 }
 
 fn turn_running_before(conn: &Connection, session_id: &str, before: u64) -> Result<bool> {
@@ -371,6 +400,69 @@ impl EventStore {
     ) -> Option<TranscriptGrouping> {
         newest_before(&self.reader(), session_id, lowest).unwrap_or_else(|e| {
             warn!(target: "acp.event_store", session = %session_id, "read transcript grouping: {e}");
+            None
+        })
+    }
+
+    /// The seq that opened the Turn running at `before` when no prompt did, for a
+    /// page folded without a stored state: the newest `Stopped` or resumed prompt
+    /// with no visible prompt after it.
+    pub fn unprompted_turn_before(&self, session_id: &str, before: u64) -> Option<u64> {
+        let read = || -> Result<Option<u64>> {
+            let conn = self.reader();
+            let newest = newest_of(&conn, session_id, UNPROMPTED_TURN_BOUNDARIES, before)?;
+            let Some((seq, discriminant)) = newest else {
+                return Ok(None);
+            };
+            let opens = match discriminant {
+                "Stopped" => true,
+                "UserPromptSent" => {
+                    let raw: String =
+                        conn.query_row(EVENT_AT_SQL, params![session_id, seq], |row| row.get(0))?;
+                    matches!(
+                        serde_json::from_str(&raw)?,
+                        Event::UserPromptSent {
+                            synthesized: true,
+                            ..
+                        }
+                    )
+                }
+                _ => false,
+            };
+            Ok(opens.then_some(seq as u64))
+        };
+        read().unwrap_or_else(|e| {
+            warn!(target: "acp.event_store", session = %session_id, "read unprompted turn: {e}");
+            None
+        })
+    }
+
+    /// Whether `before` falls in a conversation an import or a fork replayed, for a page
+    /// folded without a stored state. `None` before the first prompt or assignment.
+    pub fn imported_before(&self, session_id: &str, before: u64) -> Option<bool> {
+        let read = || -> Result<Option<bool>> {
+            let conn = self.reader();
+            let newest = newest_of(&conn, session_id, IMPORT_BOUNDARIES, before)?;
+            let Some((seq, discriminant)) = newest else {
+                // The replay of a compacted conversation opens with the compaction.
+                let compacted = newest_seq(&conn, session_id, "ConversationCompacted", before)?;
+                return Ok(compacted.map(|_| true));
+            };
+            if discriminant != "UserPromptSent" {
+                return Ok(Some(false));
+            }
+            let raw: String =
+                conn.query_row(EVENT_AT_SQL, params![session_id, seq], |row| row.get(0))?;
+            Ok(Some(matches!(
+                serde_json::from_str(&raw)?,
+                Event::UserPromptSent {
+                    origin: crate::daemon::PromptOrigin::History,
+                    ..
+                }
+            )))
+        };
+        read().unwrap_or_else(|e| {
+            warn!(target: "acp.event_store", session = %session_id, "read imported history: {e}");
             None
         })
     }
@@ -633,6 +725,42 @@ mod tests {
                 "{case}: the row below is untouched"
             );
         }
+    }
+
+    #[test]
+    fn a_page_without_a_stored_state_knows_it_is_in_replayed_history() {
+        let mut replayed = prompt("old");
+        if let Event::UserPromptSent { origin, .. } = &mut replayed {
+            *origin = crate::daemon::PromptOrigin::History;
+        }
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "native".into(),
+        };
+        let store = EventStore::temporary_for_test(0).unwrap();
+        record_log(
+            &store,
+            &[
+                Event::ConversationCompacted,
+                replayed.clone(),
+                assigned,
+                replayed,
+                prompt("live"),
+            ],
+        );
+        let imported: Vec<_> = (1..=6)
+            .map(|before| store.imported_before(SESSION, before))
+            .collect();
+        assert_eq!(
+            imported,
+            [
+                None,
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false)
+            ]
+        );
     }
 
     #[test]

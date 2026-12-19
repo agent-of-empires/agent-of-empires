@@ -16,7 +16,7 @@ import {
   type WriteResult,
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
-import { noteDaemonChanged, setServerDown } from "../lib/connectionState";
+import { isServerDown, noteDaemonChanged, setServerDown } from "../lib/connectionState";
 import { hiddenLongEnough, listen } from "./domEvents";
 import {
   applyViewPatch,
@@ -120,6 +120,7 @@ export function useSessions() {
   const [error, setError] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [trashedCount, setTrashedCount] = useState(0);
+  const [incomplete, setIncomplete] = useState(false);
   const [trashEpoch, setTrashEpoch] = useState<string | null>(null);
   // The last trash read failed or timed out; cleared by the next one that lands.
   const [trashError, setTrashError] = useState(false);
@@ -285,6 +286,7 @@ export function useSessions() {
           if (!present.has(id) || !(outranks(held, cursor) || waiting)) pushed.delete(id);
         }
         setTrashedCount(data.trashed_count ?? 0);
+        setIncomplete(data.incomplete ?? false);
         setState((prev) => {
           // A row last observed at a newer revision of this epoch than this read (a trash read, for one) is not rolled
           // back, whether this read carries it or omits it. Rows of another epoch are not kept: the next read of this
@@ -489,27 +491,32 @@ export function useSessions() {
     // A read sent before the network dropped may never answer, so its return retries at once, banner shown or not.
     const stopOnline = listen(retry, [window, "online"]);
     // A read still in flight through a suspend is the same: drop it on return before its deadline marks offline.
-    // With no read in flight, the status stream's own resume refetches the list.
+    // With no read in flight, an unreachable read already marked the page down, so return retries that too.
     let hiddenAt = 0;
+    const hide = () => {
+      if (hiddenAt === 0) hiddenAt = Date.now();
+    };
     const onResume = () => {
       if (document.visibilityState !== "visible") return;
       const suspended = hiddenLongEnough(hiddenAt);
       hiddenAt = 0;
-      if (suspended && controller) retry();
+      if (suspended && (controller || isServerDown())) retry();
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        hiddenAt = Date.now();
+        hide();
         return;
       }
       onResume();
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopPagehide = listen(hide, [window, "pagehide"]);
     const stopPageshow = listen(onResume, [window, "pageshow"]);
     void readList(true);
     return () => {
       stopOnline();
       stopVisibility();
+      stopPagehide();
       stopPageshow();
       refreshList.current = null;
       retryList.current = null;
@@ -631,6 +638,7 @@ export function useSessions() {
     error,
     loaded,
     trashedCount,
+    incomplete,
     // A restart installs a new epoch whose trash is unread, so a link to a trashed session must wait for it.
     trashLoaded: trashEpoch !== null && trashEpoch === state.epoch,
     trashError,

@@ -104,6 +104,23 @@ describe("object_list", () => {
   });
 });
 
+describe("dynamic_select", () => {
+  const agent = { kind: "dynamic_select", source: "acp_agents" } as const;
+  it.each([
+    ["top level", [descriptor("agent", agent)], { agent: "codex" }, ""],
+    ["optional item field", jobs(itemField("agent", agent)), { jobs: [job("id-1")] }, [{ ...job("id-1"), agent: "" }]],
+    ["required item field", jobs(itemField("agent", agent, true)), { jobs: [job("id-1")] }, null],
+  ])("a set value goes back to blank unless required: %s", async (_name, schema, values, saved) => {
+    const { lastValue } = renderSection(schema, values);
+    await screen.findByText("Claude Code");
+    const select = screen.getByRole<HTMLSelectElement>("combobox");
+    expect([...select.options].some((o) => o.value === "")).toBe(saved !== null);
+    if (saved === null) return;
+    fireEvent.change(select, { target: { value: "" } });
+    expect(await lastValue()).toEqual(saved);
+  });
+});
+
 describe("dynamic_multi_select", () => {
   it.each([
     [[], ["claude-code"]],

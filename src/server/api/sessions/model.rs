@@ -100,7 +100,13 @@ pub(super) fn session_response_from_instance_with_plan(
         command: row.command.to_string(),
         extra_args: inst.extra_args.clone(),
         status: status.wire_str().to_string(),
-        lifecycle_reservation: inst.lifecycle_reservation.clone(),
+        // Only the Daemon's host can check the owner.
+        lifecycle_reservation: inst.lifecycle_reservation.clone().map(|reservation| {
+            crate::session::LifecycleReservation {
+                owner: None,
+                ..reservation
+            }
+        }),
         lifecycle_generation: inst.lifecycle_generation,
         dormant: inst.is_shown_dormant(),
         idle_dormant_since: inst.idle_dormant_since.map(|t| t.to_rfc3339()),
@@ -256,6 +262,14 @@ pub(super) fn session_response_from_instance_with_plan(
             .as_ref()
             .map(|w| w.created_at.to_rfc3339()),
         workspace_cleanup_on_delete: inst.workspace_info.as_ref().map(|w| w.cleanup_on_delete),
+        suggestion: inst.suggestion.as_ref().map(|origin| SessionSuggestion {
+            provider_id: origin.provider_id.clone(),
+            provider_name: crate::plugin::suggestions::provider_name(&origin.provider_id)
+                .unwrap_or_else(|| origin.provider_id.clone()),
+            id: origin.id.clone(),
+            profile: origin.profile.clone(),
+            source_url: origin.source_url.clone(),
+        }),
         warnings: Vec::new(),
         plan_summary,
         next_wakeup_at,

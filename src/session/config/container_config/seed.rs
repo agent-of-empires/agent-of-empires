@@ -14,7 +14,7 @@ use crate::session::anchored_fs::AnchoredDir;
 use crate::session::capture;
 use crate::session::config::SessionConfig;
 
-use super::{AgentConfigMount, AGENT_CONFIG_MOUNTS, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR};
+use super::{agent_config_mounts, AgentConfigMount, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR};
 
 mod guard;
 mod hermes;
@@ -50,7 +50,7 @@ pub(super) struct NativeStateBoundary {
     patterns: Vec<(PathBuf, Arc<NativeRule>, StateOrigin)>,
     routes: Vec<(PathBuf, PathBuf)>,
     hermes: hermes::Scopes,
-    host_process_markers: &'static [&'static str],
+    host_process_markers: Vec<String>,
 }
 
 impl NativeStateBoundary {
@@ -67,7 +67,7 @@ impl NativeStateBoundary {
             patterns: Vec::new(),
             routes: Vec::new(),
             hermes: hermes::Scopes::default(),
-            host_process_markers: &[],
+            host_process_markers: Vec::new(),
         })
     }
 
@@ -93,8 +93,8 @@ impl NativeStateBoundary {
     ) -> Result<Self> {
         let mut boundary = Self::for_source(source, destination)?;
         boundary.hermes.default_root = Some(canonical_expected_path(&home.join(".hermes"))?);
-        for registered in AGENT_CONFIG_MOUNTS {
-            boundary.add_root(&home.join(registered.host_rel), registered)?;
+        for registered in agent_config_mounts() {
+            boundary.add_root(&home.join(&registered.host_rel), registered)?;
         }
         boundary.add_declared_roots(config, home, mount)?;
         for profile in crate::session::list_profiles()? {
@@ -160,7 +160,7 @@ impl NativeStateBoundary {
         Ok(self)
     }
     fn add_seeded_source(&mut self, source: &Path, mount: &AgentConfigMount) -> Result<()> {
-        self.host_process_markers = mount.host_process_markers;
+        self.host_process_markers = mount.host_process_markers.clone();
         if mount.tool_name == "hermes" {
             hermes::register_source(self, source)
         } else {
@@ -180,7 +180,7 @@ impl NativeStateBoundary {
             };
             let mut classified = false;
             if let Some(agent) = super::resolve_executed_agent(tool, None, config) {
-                for mount in AGENT_CONFIG_MOUNTS
+                for mount in agent_config_mounts()
                     .iter()
                     .filter(|mount| mount.tool_name == agent.name)
                 {
@@ -198,7 +198,7 @@ impl NativeStateBoundary {
                 && canonical_expected_path(&root)?
                     == canonical_expected_path(self.source_root.path())?
             {
-                for mount in AGENT_CONFIG_MOUNTS
+                for mount in agent_config_mounts()
                     .iter()
                     .filter(|mount| mount.tool_name == active_mount.tool_name)
                 {
@@ -217,7 +217,7 @@ impl NativeStateBoundary {
             return Ok(());
         }
         self.add_storage_root(root)?;
-        for name in mount.native_state_paths {
+        for name in &mount.native_state_paths {
             self.add_state_rule(
                 root,
                 Arc::new(NativeRule::new(name, None)?),
@@ -993,7 +993,7 @@ pub(super) fn carry_selected_sandbox_state(
                     boundary,
                     &resume.id,
                     cwd,
-                    mount.container_suffix,
+                    &mount.container_suffix,
                 )? {
                     kimi_records.push((resume.tool.clone(), record));
                 }
@@ -1071,6 +1071,10 @@ fn seed_directory(
     let result = copy
         .entries(&source, Path::new(""), &stage, entries, discovery_links)
         .and_then(|()| stage.sync())
+        // The stage's files and directories were each pushed to the drive as
+        // they were written; one barrier orders them all ahead of the rename
+        // that publishes the tree, instead of a full flush per file (#7327).
+        .and_then(|()| stage.barrier())
         .and_then(|()| copy.guard.validate())
         .and_then(|()| {
             if private.anchor.child(&stage_name)?.identity()? != stage.identity()? {
@@ -1105,7 +1109,7 @@ impl ResourceCopy<'_> {
                 .boundary
                 .host_process_markers
                 .iter()
-                .any(|marker| name == *marker)
+                .any(|marker| name == marker.as_str())
             {
                 continue;
             }
@@ -1132,13 +1136,7 @@ impl ResourceCopy<'_> {
                 Ok(Some(mut file)) => {
                     if self.guard.record_file(&canonical, &file)? {
                         let permissions = file.metadata()?.permissions();
-                        destination.publish_file(
-                            Path::new(&name),
-                            &mut file,
-                            permissions,
-                            false,
-                            None,
-                        )?;
+                        destination.stage_file(Path::new(&name), &mut file, permissions)?;
                     }
                     continue;
                 }
@@ -1211,7 +1209,7 @@ impl ResourceCopy<'_> {
         if let Some(mut file) = open_canonical_file(canonical, self.guard.access)? {
             if self.guard.record_file(canonical, &file)? {
                 let permissions = file.metadata()?.permissions();
-                destination.publish_file(leaf, &mut file, permissions, false, None)?;
+                destination.stage_file(leaf, &mut file, permissions)?;
             }
         } else if !self
             .guard
@@ -1546,7 +1544,7 @@ pub(super) fn seed_configured_resources(
             if let Some(settings) =
                 read_document(&destination, Path::new("agent/settings.json"), false)?
             {
-                let base = home.join(mount.container_suffix).join("agent");
+                let base = home.join(&mount.container_suffix).join("agent");
                 for kind in ["extensions", "skills", "prompts", "themes"] {
                     for entry in settings
                         .get(kind)
@@ -1621,9 +1619,6 @@ pub(super) fn seed_configured_resources(
                     resources.seed(&relative, true)?;
                 }
             }
-            for name in ["agent/AGENTS.md", "agent/WATCHDOG.md"] {
-                resources.follow_file_imports(Path::new(name), 0, &mut HashSet::new())?;
-            }
             // These are native instruction fields, not a walk over every
             // path-looking string in advisor configuration.
             for name in ["agent/WATCHDOG.yml", "agent/WATCHDOG.yaml"] {
@@ -1671,7 +1666,7 @@ pub(super) fn seed_configured_resources(
             if let Some(settings) = read_document(&destination, Path::new("settings.json"), false)?
             {
                 if let Some(names) = settings.pointer("/context/fileName") {
-                    let base = home.join(mount.container_suffix);
+                    let base = home.join(&mount.container_suffix);
                     for name in names.as_str().into_iter().chain(
                         names
                             .as_array()
@@ -1715,10 +1710,10 @@ pub(super) fn seed_configured_resources(
                 )?;
             }
         }
-        "claude" => {
-            resources.follow_file_imports(Path::new("CLAUDE.md"), 0, &mut HashSet::new())?
-        }
         _ => {}
+    }
+    for name in &mount.follow_imports_in {
+        resources.follow_file_imports(Path::new(name), 0, &mut HashSet::new())?;
     }
     Ok(())
 }
@@ -1783,8 +1778,8 @@ impl ResourceSeed<'_> {
             base.join(raw)
         };
         let resolved = lexical_normalize(&resolved);
-        let host_native = self.home.join(self.mount.container_suffix);
-        let container_native = Path::new("/root").join(self.mount.container_suffix);
+        let host_native = self.home.join(&self.mount.container_suffix);
+        let container_native = Path::new("/root").join(&self.mount.container_suffix);
         let relative = resolved
             .strip_prefix(&host_native)
             .or_else(|_| resolved.strip_prefix(&container_native))
@@ -2070,7 +2065,7 @@ mod tests {
         fs::hard_link(&authored, source.join("settings.json")).unwrap();
         fs::write(active.join("auth.json"), b"LOCAL_AUTH").unwrap();
         let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "hermes")
             .unwrap();
@@ -2106,7 +2101,7 @@ mod tests {
         fs::create_dir_all(source.join("plugins")).unwrap();
         std::os::unix::fs::symlink(outside.join("secret"), source.join("plugins/leak.json"))
             .unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2155,7 +2150,7 @@ mod tests {
         fs::write(source.join("settings.json"), b"{}").unwrap();
         fs::write(&host_file, b"HOST_BYTES").unwrap();
         std::os::unix::fs::symlink(&host_file, active.join("settings.json")).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2218,7 +2213,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret"), source.join("CLAUDE.md")).unwrap();
         std::os::unix::fs::symlink(outside.join("tree"), source.join("plugins")).unwrap();
         std::os::unix::fs::symlink(outside.join("tree"), source.join("workspace")).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2245,7 +2240,7 @@ mod tests {
             "a declared directory that leaves the store must not be walked"
         );
 
-        let hermes = AGENT_CONFIG_MOUNTS
+        let hermes = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "hermes")
             .unwrap();
@@ -2316,7 +2311,7 @@ mod tests {
         )
         .unwrap();
 
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2384,7 +2379,7 @@ mod tests {
         let input = original.join("auth.json");
         fs::write(&input, b"OTHER_INSTANCE_CONTEXT").unwrap();
         fs::hard_link(&input, nested.join("sessions/foreign.json")).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "hermes")
             .unwrap();
@@ -2419,7 +2414,7 @@ mod tests {
         let marker = version.join(".in_use/4242");
         fs::write(&marker, b"").unwrap();
         fs::write(source.join("plugins/.last_inuse_sweep"), b"").unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2460,6 +2455,69 @@ mod tests {
         fs::remove_dir(version.join(".in_use")).unwrap();
         fs::write(source.join("plugins/.last_inuse_sweep"), b"swept").unwrap();
         copy.guard.validate().unwrap();
+    }
+
+    /// A resource tree is staged and published as a whole, so its files are
+    /// not each flushed to the media: one barrier covers the tree (#7327).
+    #[test]
+    fn resource_tree_copy_flushes_once_and_keeps_content_and_modes() {
+        use crate::session::anchored_fs::{BARRIERS, FILE_FLUSHES};
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        let active = temporary.path().join("active");
+        let tree = source.join("plugins/marketplaces/official");
+        fs::create_dir_all(tree.join("nested")).unwrap();
+        fs::create_dir_all(&active).unwrap();
+        let files: Vec<(PathBuf, String, u32)> = (0..24)
+            .map(|index| {
+                let relative = if index % 2 == 0 {
+                    PathBuf::from(format!("file-{index}.json"))
+                } else {
+                    PathBuf::from(format!("nested/file-{index}.md"))
+                };
+                let mode = if index % 3 == 0 { 0o755 } else { 0o640 };
+                (relative, format!("content {index}"), mode)
+            })
+            .collect();
+        for (relative, content, mode) in &files {
+            let path = tree.join(relative);
+            fs::write(&path, content).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        let mount = agent_config_mounts()
+            .iter()
+            .find(|mount| mount.tool_name == "claude")
+            .unwrap();
+        let boundary = NativeStateBoundary::for_fixture(&source, &active, mount).unwrap();
+        FILE_FLUSHES.set(0);
+        BARRIERS.set(0);
+        seed_directory(
+            &source.join("plugins"),
+            &AnchoredDir::open(&active).unwrap(),
+            Path::new("plugins"),
+            &boundary,
+            true,
+            ReadAccess::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            FILE_FLUSHES.get(),
+            0,
+            "no copied file is flushed on its own"
+        );
+        assert_eq!(BARRIERS.get(), 1, "one barrier covers the copied tree");
+        let copied = active.join("plugins/marketplaces/official");
+        for (relative, content, mode) in &files {
+            let path = copied.join(relative);
+            assert_eq!(fs::read_to_string(&path).unwrap(), *content);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                *mode,
+                "{} keeps its mode",
+                relative.display()
+            );
+        }
     }
 
     #[test]

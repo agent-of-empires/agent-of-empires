@@ -1103,6 +1103,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                 }
                 drop(workers);
                 worker_registry::clear_restart_marker(session_id);
+                if let Some(identity) = identity {
+                    self.process_control.capture_stop(identity);
+                }
                 retire_registered_clients(&self.lifecycle, &lease).await;
                 let settlement = tear_down_lease(&*self.process_control, &lease, false).await;
                 self.settle_sweeping_if_owed(&lease, settlement).await;
@@ -1170,6 +1173,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 drop(workers);
                 worker_registry::clear_restart_marker(session_id);
                 if let Some(lease) = lease {
+                    self.process_control.capture_stop(identity);
                     retire_registered_clients(&self.lifecycle, &lease).await;
                     let settlement = tear_down_lease(&*self.process_control, &lease, false).await;
                     self.settle_sweeping_if_owed(&lease, settlement).await;

@@ -556,6 +556,7 @@ pub async fn plugin_ui_state(
     };
     body["pages"] = json!(pages);
     mark_lazy_panes(&mut body);
+    annotate_entry_plugin_names(&mut body);
     // The snapshot is ordered, so equal state serializes to equal bytes. `no-cache` makes the browser revalidate
     // and reuse its stored body on a 304.
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
@@ -601,6 +602,31 @@ fn mark_lazy_panes(body: &mut serde_json::Value) {
         if lazy {
             entry["lazy"] = json!(true);
         }
+    }
+}
+
+/// Adds each entry's plugin display name and whether its row links may open.
+fn annotate_entry_plugin_names(body: &mut serde_json::Value) {
+    let Some(entries) = body["entries"].as_array_mut() else {
+        return;
+    };
+    let registry = plugin::registry();
+    for entry in entries {
+        let id = entry["plugin_id"].as_str().unwrap_or_default();
+        let plugin = registry.get(id);
+        let name = plugin
+            .map(|p| p.manifest.name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id);
+        let links_openable = plugin.is_some_and(|p| {
+            p.active()
+                && p.manifest
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability.as_str() == "browser_open")
+        });
+        entry["plugin_name"] = json!(name);
+        entry["links_openable"] = json!(links_openable);
     }
 }
 
@@ -2779,7 +2805,7 @@ id = "voice"
 
     fn install_lazy_plugin(id: &str) {
         let manifest = format!(
-            "id = \"{id}\"\nname = \"Lazy\"\nversion = \"1.0.0\"\napi_version = 29\n\n\
+            "id = \"{id}\"\nname = \"Lazy\"\nversion = \"1.0.0\"\napi_version = 29\ncapabilities = [\"browser_open\"]\n\n\
              [[ui]]\nslot = \"pane\"\nid = \"lazy\"\nlazy = true\n\n[[ui]]\nslot = \"pane\"\nid = \"eager\"\n"
         );
         let dir = crate::plugin::plugins_dir().unwrap().join(id);
@@ -2791,7 +2817,7 @@ id = "voice"
                 PluginConfig {
                     grant: Some(CapabilityGrant {
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
-                        capabilities: Vec::new(),
+                        capabilities: vec!["browser_open".into()],
                         env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
@@ -2977,6 +3003,11 @@ id = "voice"
             ]
             .into()
         );
+        assert!(snapshot["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["plugin_name"] == "Lazy" && entry["links_openable"] == true));
 
         for (path, code) in [
             (
@@ -3413,5 +3444,27 @@ id = "voice"
             let resp = get(&format!("/api/plugins/{id}/sessions")).await.unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{id}");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plugin_reads_answer_while_an_operation_runs() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let _operation = plugin::install::begin_operation().unwrap();
+        let reads = async {
+            let list = list_plugins(State(state.clone())).await;
+            let job = plugin_job_status(
+                State(state.clone()),
+                Path("absent".into()),
+                Query(JobLogQuery { tail: None }),
+            )
+            .await;
+            (list.status(), job.status())
+        };
+        let statuses = tokio::time::timeout(std::time::Duration::from_secs(5), reads)
+            .await
+            .unwrap();
+        assert_eq!(statuses, (StatusCode::OK, StatusCode::NOT_FOUND));
     }
 }

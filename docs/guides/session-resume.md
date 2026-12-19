@@ -142,7 +142,11 @@ AoE reports this fresh result only after the new association, or the cleared ass
 
 To retry the original conversation through the restart cascade, first restore its original configuration and store, then run `aoe session set-session-id <session> <native-id>`, using `--store` with the exact store or transcript where required. That assertion clears the failure marker. An intentional configured-fresh restart remains available; use the empty-ID command below for a one-shot fresh conversation.
 
-Direct `aoe session start` keeps its separate policy: it may retry a previously failed ID when native execution and target validation succeed. It performs that shared preflight before replacing an ordinary dead pane, but does not run the cascade's final resume probe. A successful start therefore does not prove that the native conversation loaded.
+`aoe session start` reuses a ready Terminal pane without relaunching it. AoE runs the resume probe when it attempts native resume and also checks some fresh launches pinned to an ID. An ordinary fresh launch does not run the resume probe. Under `Default`, Start normally skips an ID that already failed the probe. It reports the previous ID when AoE replaces that association; it does not infer a new conversation from a custom command. To retry the original conversation, stop any ready pane, restore its execution context, and assert its ID with `set-session-id` as described above before running Start.
+
+Sandboxed Pi and OMP cannot rebind the transcript this way. When automatic resume is enabled, restore the original sandbox and run Start with no ready pane. Start attempts the stored ID even with an earlier failure marker, but only if native preflight validates the target. Restart and send-driven revival keep their existing policy. With `auto_resume_on_restart = false`, Start follows the configured fresh-launch policy.
+
+For host Terminal launches, the Daemon resolves allowed environment passthrough values, including variables referenced by profile entries. Exporting a variable only in the calling shell does not supply it to an already-running Daemon. Configure the variable where the Daemon runs, then restart it through its launcher or service manager.
 
 If AoE cannot prove that a switch to Terminal launched its own pane, it leaves the switch pending and preserves the existing pane and conversation.
 

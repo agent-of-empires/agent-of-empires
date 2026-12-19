@@ -623,6 +623,15 @@ impl Shared {
         {
             events.extend(map_update_to_events(notification.update, self.profile));
         }
+        // The event log is seeded from a conversation that predates it. The replay may
+        // outlast the reply, so this holds until the first local prompt.
+        if self.seed_user_replay.load(Ordering::Relaxed) {
+            for event in &mut events {
+                if let Event::UserPromptSent { origin, .. } = event {
+                    *origin = crate::daemon::PromptOrigin::History;
+                }
+            }
+        }
         // Signals go first: if the event send backpressures, the watchdog must
         // not evaluate without a suppression-bearing signal.
         forward_lifecycle_signals(
@@ -1086,6 +1095,23 @@ mod tests {
                     [Event::UserPromptSent { text, .. }] if text == "hello"
                 ),
                 "seed={seed} in_flight={in_flight}"
+            );
+        }
+    }
+
+    /// A replay may reach us before or after the load or fork reply.
+    #[tokio::test]
+    async fn prompts_seeding_the_log_are_recorded_as_history() {
+        use crate::daemon::PromptOrigin;
+        for (seed, live, want) in [
+            (true, false, PromptOrigin::History),
+            (true, true, PromptOrigin::History),
+            (false, true, PromptOrigin::Unknown),
+        ] {
+            let events = user_echo_events(seed, false, live).await;
+            assert!(
+                matches!(events.as_slice(), [Event::UserPromptSent { origin, .. }] if *origin == want),
+                "seed={seed} live={live}: {events:?}"
             );
         }
     }

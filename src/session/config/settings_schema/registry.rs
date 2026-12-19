@@ -102,6 +102,7 @@ mod tests {
                 "node_path",
                 "show_tool_durations",
                 "wrap_tool_output",
+                "show_message_times",
                 "compaction_reminder",
                 "compaction_reminder_percent",
                 "notice_display",

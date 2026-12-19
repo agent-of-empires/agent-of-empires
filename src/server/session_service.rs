@@ -1270,7 +1270,12 @@ impl SessionService {
     /// stay hidden under the operator's own keystrokes. Only the marker and recency change,
     /// and only while the canonical row is still ignored and startable, so the write happens
     /// once rather than per keystroke.
-    pub(crate) async fn touch_after_direct_input(&self, id: &str) -> anyhow::Result<()> {
+    pub(crate) async fn touch_after_direct_input_if(
+        &self,
+        id: &str,
+        selected: impl Fn(&Instance) -> bool + Send + 'static,
+        mut still_bound: impl FnMut() -> anyhow::Result<bool> + Send + 'static,
+    ) -> anyhow::Result<()> {
         // The snapshot lags a peer's commit, so an already-ignored row is the only case
         // that needs no store read here; anything else asks the canonical store.
         if !self
@@ -1297,14 +1302,27 @@ impl SessionService {
             use crate::session::SessionStore;
             let native = super::session_store::NativeSessionStore::open(state, &profile, None)?;
             let store: &dyn SessionStore = &native;
+            let mut lifecycle = store.storage().acquire_instance_lifecycle_lock(&id)?;
+            let bound = match still_bound() {
+                Ok(bound) => bound,
+                Err(_) => {
+                    drop(lifecycle);
+                    lifecycle = store.storage().acquire_instance_lifecycle_lock(&id)?;
+                    still_bound()?
+                }
+            };
+            if !bound {
+                return Ok(());
+            }
             store.update(|rows, _| {
-                if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == id && selected(row)) {
                     if row.is_ignored() {
                         row.touch_after_input();
                     }
                 }
                 Ok(())
             })?;
+            drop(lifecycle);
             Ok(())
         })
         .await?
@@ -1974,10 +1992,16 @@ impl SessionService {
             // The waits ran before these guards; what is on screen now decides.
             // Check, capture and type address the pane the process check saw.
             let tmux = target.tmux_session()?;
+            let receipt = tmux.observe_input_pane(&pane)?;
             if !pane_accepts_automatic_input(&target, &tmux, &pane)? {
                 return Ok(false);
             }
-            tmux.send_keys_to_pane(&pane, &typed, target.send_keys_enter_delay())?;
+            crate::tmux::Session::send_keys_to_observed_pane(
+                &receipt,
+                &typed,
+                target.send_keys_enter_delay(),
+                || {},
+            )?;
             Ok(true)
         })
         .await
@@ -2063,7 +2087,11 @@ impl SessionService {
         let code = error
             .downcast_ref::<TerminalPromptBlocker>()
             .map(|blocker| blocker.code());
-        if code == Some("agent_folder_not_trusted") && waited.suggestion.is_some() {
+        if matches!(
+            code,
+            Some("agent_folder_not_trusted" | "agent_folder_trust_refused")
+        ) && waited.suggestion.is_some()
+        {
             crate::telemetry::feature_use::record(
                 crate::telemetry::feature_use::FeatureUse::SuggestFailTrust,
             );
@@ -3739,6 +3767,9 @@ const TERMINAL_INITIAL_TURN_READY_BUDGET: std::time::Duration = std::time::Durat
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TerminalPromptBlocker {
     FolderNotTrusted,
+    /// The trust dialog although pre-trust was in effect: AoE's trust write was
+    /// refused or missed, so a new Session would ask again.
+    FolderTrustRefused,
     BypassNotAccepted,
     /// A status rule shows the agent on a dialog or question for a person.
     AgentWaiting,
@@ -3751,13 +3782,22 @@ pub(crate) enum TerminalPromptBlocker {
 
 impl TerminalPromptBlocker {
     /// Recognizes the dialogs from the plain-text screen of a Claude Code pane.
-    pub(crate) fn detect(tool: &str, screen: &str) -> Option<Self> {
+    /// `pre_trusted` is asked only when the trust dialog shows.
+    pub(crate) fn detect(
+        tool: &str,
+        screen: &str,
+        pre_trusted: impl FnOnce() -> bool,
+    ) -> Option<Self> {
         if tool != "claude" {
             return None;
         }
         let screen = screen.to_lowercase();
         if screen.contains("yes, i trust this folder") {
-            Some(Self::FolderNotTrusted)
+            Some(if pre_trusted() {
+                Self::FolderTrustRefused
+            } else {
+                Self::FolderNotTrusted
+            })
         } else if screen.contains("yes, i accept") && screen.contains("bypass permissions mode") {
             Some(Self::BypassNotAccepted)
         } else {
@@ -3780,6 +3820,7 @@ impl TerminalPromptBlocker {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::FolderNotTrusted => "agent_folder_not_trusted",
+            Self::FolderTrustRefused => "agent_folder_trust_refused",
             Self::BypassNotAccepted => "agent_bypass_not_accepted",
             Self::AgentWaiting => "agent_waiting",
             Self::InputLineBusy => crate::daemon::ApiErrorCode::InputLineBusy.as_str(),
@@ -3796,6 +3837,12 @@ impl std::fmt::Display for TerminalPromptBlocker {
                  Turn on `pre_trust_agent_folders` (Settings, Agents, \"Skip the Agent's trust this \
                  folder prompt\", or `[session] pre_trust_agent_folders = true` in config.toml) to \
                  start new sessions trusted, or open the session once and trust the folder.",
+            ),
+            Self::FolderTrustRefused => f.write_str(
+                "Claude Code is asking whether to trust this folder although pre-trust is on, so \
+                 the prompt was not typed. AoE could not mark the folder trusted; the Daemon log \
+                 may say why (often an invalid ~/.claude.json, or a before_session hook that moves \
+                 CLAUDE_CONFIG_DIR or HOME). Trust the folder in the session, then send the prompt.",
             ),
             Self::BypassNotAccepted => f.write_str(
                 "Claude Code is asking you to accept Bypass Permissions mode, so the prompt was not \
@@ -3831,7 +3878,9 @@ fn pane_accepts_automatic_input(
     #[cfg(test)]
     crate::tmux::test_helpers::after_screen_captured(pane);
     let screen = crate::tmux::utils::strip_ansi(&capture);
-    if let Some(blocker) = TerminalPromptBlocker::detect(&instance.tool, &screen) {
+    if let Some(blocker) =
+        TerminalPromptBlocker::detect(&instance.tool, &screen, || instance.pre_trust_in_effect())
+    {
         return Err(blocker.into());
     }
     if let Some(blocker) = TerminalPromptBlocker::declared(&instance.blocked_markers(), &screen) {
@@ -3911,8 +3960,10 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         let tmux = instance.tmux_session()?;
         let ready = tmux
             .wait_until_ready_unless(remaining, &markers, |screen| {
-                TerminalPromptBlocker::detect(&instance.tool, screen)
-                    .or_else(|| TerminalPromptBlocker::declared(&blocked, screen))
+                TerminalPromptBlocker::detect(&instance.tool, screen, || {
+                    instance.pre_trust_in_effect()
+                })
+                .or_else(|| TerminalPromptBlocker::declared(&blocked, screen))
             })
             .map_err(anyhow::Error::from)?;
         anyhow::ensure!(
@@ -4700,6 +4751,7 @@ mod tests {
             fork_workspace: None,
             session_id: None,
             progress: None,
+            requested: None,
             cli: None,
         }
     }
@@ -5842,7 +5894,8 @@ mod tests {
     );
 
     /// Either dialog stops the wait within seconds, types nothing, and records a
-    /// machine-readable code beside the message.
+    /// machine-readable code beside the message. The trust dialog with pre-trust on
+    /// (#7299) has its own code, so no client starts the Session over.
     #[tokio::test]
     #[serial_test::serial]
     async fn terminal_initial_turn_stops_at_once_on_a_claude_dialog() {
@@ -5852,20 +5905,33 @@ mod tests {
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let fixtures = tempfile::tempdir().unwrap();
-        for (case, capture, code, hint) in [
+        for (case, capture, pre_trust, code, hint) in [
             (
                 "trust",
                 TRUST_DIALOG_CAPTURE,
+                false,
                 "agent_folder_not_trusted",
                 "pre_trust_agent_folders",
             ),
             (
+                "trust-refused",
+                TRUST_DIALOG_CAPTURE,
+                true,
+                "agent_folder_trust_refused",
+                "could not mark",
+            ),
+            (
                 "bypass",
                 BYPASS_DIALOG_CAPTURE,
+                false,
                 "agent_bypass_not_accepted",
                 "accept it",
             ),
         ] {
+            crate::session::config::update_config(|config| {
+                config.session.pre_trust_agent_folders = pre_trust;
+            })
+            .unwrap();
             let id = format!("sess-dialog-{case}");
             let mut inst =
                 terminal_turn_instance(&id, &format!("term-dialog-{case}"), "must-not-type");
@@ -7519,15 +7585,27 @@ blocked_markers = ["reached the concurrent session limit"]
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![ignored]);
         assert!(!state.instances.read().await[0].is_ignored());
 
-        service
-            .touch_after_direct_input("peer-typed")
-            .await
-            .unwrap();
-
-        assert!(
-            !service.is_ignored_on_disk("peer-typed").await.unwrap(),
-            "accepted input must clear the canonical marker"
-        );
+        for same_pane in [false, true] {
+            let mut first = true;
+            service
+                .touch_after_direct_input_if(
+                    "peer-typed",
+                    |_| true,
+                    move || {
+                        if std::mem::take(&mut first) {
+                            anyhow::bail!("pane probe inconclusive");
+                        }
+                        Ok(same_pane)
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                service.is_ignored_on_disk("peer-typed").await.unwrap(),
+                !same_pane,
+                "only the original pane's input may clear the canonical marker"
+            );
+        }
     }
 
     /// Typing in an open pane is user input, so it clears Ignore on a row that can still
@@ -7558,7 +7636,7 @@ blocked_markers = ["reached the concurrent session limit"]
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             state
                 .session_service
-                .touch_after_direct_input(id)
+                .touch_after_direct_input_if(id, |_| true, || Ok(true))
                 .await
                 .unwrap();
 

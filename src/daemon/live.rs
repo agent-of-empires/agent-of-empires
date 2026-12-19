@@ -126,6 +126,9 @@ pub enum LiveServerMessage {
         #[cfg_attr(feature = "typescript", ts(optional))]
         owner: Option<LiveOwnerKind>,
     },
+    /// The Daemon could not confirm delivery of all bytes in an input frame.
+    #[serde(rename = "input_unconfirmed")]
+    InputUnconfirmed,
     /// An OSC 52 copy from the pane, for the viewer's own clipboard.
     #[serde(rename = "clipboard")]
     Clipboard { text: String },

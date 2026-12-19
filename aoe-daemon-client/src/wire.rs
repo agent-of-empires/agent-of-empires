@@ -245,6 +245,22 @@ pub struct SuggestionOrigin {
     pub source_url: Option<String>,
 }
 
+/// Suggestion that started a session, with the provider's display name
+/// resolved by the Daemon for a readable link label.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct SessionSuggestion {
+    pub provider_id: String,
+    /// The provider's manifest name, falling back to `provider_id` when the
+    /// provider is no longer installed.
+    #[serde(default)]
+    pub provider_name: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct CreateSessionBody {
     pub title: Option<String>,
@@ -937,6 +953,26 @@ pub struct StartSessionBody {
     pub size: Option<TerminalSize>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+pub struct StartSessionRequest {
+    #[serde(flatten)]
+    pub start: StartSessionBody,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_terminal_profile: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TerminalStartOutcome {
+    AlreadyReady,
+    Resumed,
+    Started,
+    AssociationReplaced {
+        prior_session_id: String,
+        after_failed_resume: bool,
+    },
+}
+
 /// Explicit relaunch; omitted launch settings preserve the authoritative values.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1135,6 +1171,9 @@ pub struct TerminalTarget {
     /// Foreground identity captured for an already-running, process-confirmed agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_pane_identity: Option<AgentPaneIdentity>,
+    /// Physical pane confirmed by Ensure, independent of foreground recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_pane: Option<crate::LegacyToolObservation>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1697,6 +1736,8 @@ pub enum PromptOrigin {
     Plugin,
     /// AoE itself: a wake-up, continuation or other daemon-generated turn.
     Aoe,
+    /// A past prompt the agent replayed while its conversation was imported or forked.
+    History,
     /// Missing, forged or pre-origin data. Also catches values a newer daemon wrote.
     #[default]
     #[serde(other)]
@@ -1961,8 +2002,8 @@ pub struct SessionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error: Option<String>,
     /// Machine-readable `initial_prompt_error` cause when one applies:
-    /// `agent_folder_not_trusted`, `agent_bypass_not_accepted`, `input_line_busy`
-    /// or `agent_blocked`.
+    /// `agent_folder_not_trusted`, `agent_folder_trust_refused`,
+    /// `agent_bypass_not_accepted`, `input_line_busy` or `agent_blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error_code: Option<String>,
     pub branch: Option<String>,
@@ -2281,6 +2322,10 @@ pub struct SessionResponse {
     /// badge tooltip. Only set when `monitor_active` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor_description: Option<String>,
+    /// Published suggestion this Session started from, so clients can link
+    /// to its associated record. Absent for other Sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<SessionSuggestion>,
     /// The structured session's newest five working subagents, oldest first, for display-only
     /// child rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2361,6 +2406,9 @@ pub struct SessionsEnvelope {
     /// Trashed rows in the whole snapshot, whatever the scope filtered out.
     #[serde(default)]
     pub trashed_count: usize,
+    /// Some stored Sessions may be missing, because a read failed. A missing row is then not a deleted one.
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 /// The companion extension one active plugin offers a tool, as the Daemon answers it.
