@@ -19,10 +19,8 @@ enum ConfigStamp {
         dev: u64,
         ino: u64,
         len: u64,
-        mtime: i64,
-        mtime_nsec: i64,
-        ctime: i64,
-        ctime_nsec: i64,
+        mtime_ns: i128,
+        ctime_ns: i128,
         mode: u32,
     },
 }
@@ -31,26 +29,13 @@ enum ConfigStamp {
 /// that a rewrite cannot hide inside the filesystem's timestamp tick, so a
 /// stamp match proves the content did not change.
 fn settled(stamps: &[ConfigStamp], load_started: SystemTime) -> bool {
-    let at = |secs: i64, nsec: i64| {
-        UNIX_EPOCH
-            + Duration::new(
-                u64::try_from(secs).unwrap_or(0),
-                u32::try_from(nsec).unwrap_or(0),
-            )
-    };
+    let started_ns = load_started
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as i128);
     stamps.iter().all(|stamp| match *stamp {
         ConfigStamp::Readable {
-            mtime,
-            mtime_nsec,
-            ctime,
-            ctime_nsec,
-            ..
-        } => {
-            let newest = at(mtime, mtime_nsec).max(at(ctime, ctime_nsec));
-            load_started
-                .duration_since(newest)
-                .is_ok_and(|age| age > RACY_WINDOW)
-        }
+            mtime_ns, ctime_ns, ..
+        } => started_ns - mtime_ns.max(ctime_ns) > RACY_WINDOW.as_nanos() as i128,
         ConfigStamp::Absent | ConfigStamp::Unreadable => true,
     })
 }
@@ -134,15 +119,14 @@ fn stamp(path: &Path) -> ConfigStamp {
         // it must not share `Absent`'s key with a deleted file.
         Err(_) => return ConfigStamp::Unreadable,
     }
+    let ns = |secs: i64, nanos: i64| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
     match std::fs::metadata(path) {
         Ok(meta) => ConfigStamp::Readable {
             dev: meta.dev(),
             ino: meta.ino(),
             len: meta.len(),
-            mtime: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            ctime: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
+            mtime_ns: ns(meta.mtime(), meta.mtime_nsec()),
+            ctime_ns: ns(meta.ctime(), meta.ctime_nsec()),
             mode: meta.mode(),
         },
         Err(_) => ConfigStamp::Unreadable,
