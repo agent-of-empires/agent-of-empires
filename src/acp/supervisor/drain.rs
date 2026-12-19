@@ -429,7 +429,15 @@ impl<S: BroadcastSink> Drain<S> {
                     end.superseded = true;
                     return (end, rate_limit_write);
                 }
-                event = inbound.recv() => {
+                event = std::future::poll_fn(|cx| {
+                    let busy = &retirement.drain_busy;
+                    busy.store(true, std::sync::atomic::Ordering::Release);
+                    let polled = inbound.poll_recv(cx);
+                    if polled.is_pending() {
+                        busy.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    polled
+                }) => {
                     let Some(event) = event else { break };
                     event
                 }
@@ -1791,13 +1799,13 @@ mod tests {
     use super::*;
     use crate::daemon::AcpWorkerState;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
-    async fn detach_persists_the_event_taken_before_writer_capacity_returns() {
-        let (_home, _temp) = isolate_home();
-        let id = "s-detach-with-full-writer";
-        let (sink, store, _frames, _db) = channel_sink();
-        let supervisor = Supervisor::new(sink.clone());
+    /// A drain that took the first of `events` and waits for room in the writer's queue until the
+    /// returned sender releases it.
+    async fn drain_before_writer_admission(
+        supervisor: &Supervisor<ChannelSink>,
+        id: &str,
+        events: [Event; 2],
+    ) -> (Lease, mpsc::Sender<Event>, std::sync::mpsc::Sender<()>) {
         let lease = supervisor.test_install_stdio(id).await;
         let (started, at_writer) = std::sync::mpsc::channel();
         let (release, held) = std::sync::mpsc::channel();
@@ -1808,7 +1816,8 @@ mod tests {
         at_writer.recv_timeout(Duration::from_secs(5)).unwrap();
         supervisor.test_fill_write_queue();
 
-        let drain = recovery_test_drain(&supervisor, id);
+        let drain = recovery_test_drain(supervisor, id);
+        // The channel holds one event, so sending the second waits until the first is taken.
         let (tx, rx) = mpsc::channel(1);
         supervisor
             .workers
@@ -1817,18 +1826,78 @@ mod tests {
             .get_mut(id)
             .unwrap()
             .drain_task = tokio::spawn(drain.run(lease.clone(), rx));
-        for text in ["received", "not received"] {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                tx.send(Event::AgentMessageChunk {
-                    text: text.into(),
-                    message_id: None,
-                }),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+        for event in events {
+            tokio::time::timeout(Duration::from_secs(5), tx.send(event))
+                .await
+                .unwrap()
+                .unwrap();
         }
+        (lease, tx, release)
+    }
+
+    fn chunk(text: &str) -> Event {
+        Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn an_event_the_drain_took_voids_an_idle_stop_before_it_has_a_seq() {
+        let (_home, _temp) = isolate_home();
+        let id = "s-idle-stop-with-full-writer";
+        let (sink, store, _frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink.clone());
+        let armed = Event::MonitorArmed {
+            description: None,
+            timeout_ms: None,
+            tool_call_id: None,
+        };
+        let (lease, _tx, release) =
+            drain_before_writer_admission(&supervisor, id, [armed, chunk("next")]).await;
+        let idle_stop = || async {
+            let observed = super::super::Observed {
+                lease: &lease,
+                admissions: lease.admissions(),
+                latest_seq: Some(supervisor.latest_seq(id)),
+            };
+            supervisor.shutdown_idle(id, Some(observed)).await
+        };
+
+        assert_eq!(supervisor.latest_seq(id), 0, "the arm has no seq yet");
+        let stopped = idle_stop().await;
+        assert!(
+            matches!(stopped, Err(SupervisorError::Superseded(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(supervisor.worker_state(id).await, AcpWorkerState::Running);
+
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while supervisor.latest_seq(id) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            sink.flush();
+            assert_eq!(store.awaits_background_wake(id, 0), Some(true));
+            // Waiting for its next event, the drain holds nothing back.
+            while idle_stop().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the stored events free the stop");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn detach_persists_the_event_taken_before_writer_capacity_returns() {
+        let (_home, _temp) = isolate_home();
+        let id = "s-detach-with-full-writer";
+        let (sink, store, _frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink.clone());
+        let events = [chunk("received"), chunk("not received")];
+        let (lease, _tx, release) = drain_before_writer_admission(&supervisor, id, events).await;
 
         // The first poll can be waiting for workers, not for the pending publication.
         let held_workers = supervisor.workers.lock().await;

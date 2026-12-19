@@ -668,13 +668,13 @@ pub struct AcpConfig {
         summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on."
     )]
     pub silent_orphan_grace_secs: u32,
-    /// Auto-stop idle acp workers: seconds of inactivity (no acp
-    /// events and no in-flight turn) after which the daemon shuts a
-    /// worker down and marks its session dormant so the reconciler does
-    /// not respawn it. The next user prompt wakes the session and the
-    /// reconciler spawns a fresh worker. Default 3600 (1 hour); `0`
-    /// disables the feature entirely, so no worker is ever stopped for
-    /// inactivity.
+    /// Auto-stop idle acp workers: seconds of inactivity (no acp events, no
+    /// in-flight turn, and no wakeup, Monitor or background work that may
+    /// still wake the agent) after which the daemon shuts a worker down and
+    /// marks its session dormant so the reconciler does not respawn it. The
+    /// next user prompt wakes the session and the reconciler spawns a fresh
+    /// worker. Default 3600 (1 hour); `0` disables the feature entirely, so
+    /// no worker is ever stopped for inactivity.
     #[serde(default = "default_acp_auto_stop_idle_secs")]
     #[setting(
         label = "Stop Idle Structured view Sessions after",

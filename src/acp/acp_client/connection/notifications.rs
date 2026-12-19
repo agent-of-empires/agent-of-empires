@@ -424,8 +424,14 @@ impl Shared {
         };
         for frame in frames {
             // Straight to the log: the `BackgroundTask*` interception in
-            // `handle_adapter_notification` is for Claude's tool results.
-            for event in frame.lifecycle.iter().flat_map(lifecycle_events) {
+            // `handle_adapter_notification` is for Claude's tool results. An end goes last, or
+            // a wait that its own frame arms would outlive it.
+            let (ends, events): (Vec<_>, Vec<_>) = frame
+                .lifecycle
+                .iter()
+                .flat_map(lifecycle_events)
+                .partition(|event| matches!(event, Event::BackgroundTaskFinished { .. }));
+            for event in events {
                 self.emit(event).await;
             }
             self.handle_adapter_notification(
@@ -434,6 +440,9 @@ impl Shared {
                 frame.epoch,
             )
             .await;
+            for event in ends {
+                self.emit(event).await;
+            }
         }
         if let Some((reason, finished)) = lost {
             for event in finished {
@@ -606,14 +615,14 @@ impl Shared {
         // is a Remote Control message from another client.
         let user_echo =
             prompt_active || !local_prompt_signals || self.is_late_echo(&notification.update);
-        let mut events = if matches!(notification.update, SessionUpdate::UserMessageChunk(_))
-            && user_echo
-            && !self.seed_user_replay.load(Ordering::Relaxed)
+        // The arm goes first: the mapped events may name the task it runs as.
+        let mut events: Vec<Event> = restored_wake_event.into_iter().collect();
+        if !matches!(notification.update, SessionUpdate::UserMessageChunk(_))
+            || !user_echo
+            || self.seed_user_replay.load(Ordering::Relaxed)
         {
-            Vec::new()
-        } else {
-            map_update_to_events(notification.update, self.profile)
-        };
+            events.extend(map_update_to_events(notification.update, self.profile));
+        }
         // The event log is seeded from a conversation that predates it. The replay may
         // outlast the reply, so this holds until the first local prompt.
         if self.seed_user_replay.load(Ordering::Relaxed) {
@@ -623,7 +632,6 @@ impl Shared {
                 }
             }
         }
-        events.extend(restored_wake_event);
         // Signals go first: if the event send backpressures, the watchdog must
         // not evaluate without a suppression-bearing signal.
         forward_lifecycle_signals(
@@ -637,6 +645,10 @@ impl Shared {
         .await;
         for mut event in events {
             if failed_main_turn && matches!(event, Event::ThinkingStarted) {
+                continue;
+            }
+            // A proxy ends a monitor by its call id, which Claude's own task id must not replace.
+            if self.aoe.is_proxied() && matches!(event, Event::MonitorTaskStarted { .. }) {
                 continue;
             }
             if let Event::BackgroundAgentLaunched {
@@ -688,6 +700,16 @@ impl Shared {
             } = &event
             {
                 if !matches!(self.bg_transcript_source, TranscriptSource::Host) {
+                    // Nothing here sees the task end, so it gets no status.
+                    let unseen = Event::BackgroundTaskFinished {
+                        task_id: task_id.clone(),
+                        status: None,
+                        exit_code: None,
+                        ended_at: None,
+                    };
+                    if !suppressing && self.event_tx.send(unseen).await.is_err() {
+                        break;
+                    }
                     continue;
                 }
                 spawn_task_tailer(
@@ -711,10 +733,11 @@ impl Shared {
                 }
                 continue;
             }
-            // Only `TaskStop` ends a task here; the tailer publishes the end.
+            // Only `TaskStop` ends a task here; a tailer, if any, publishes the end.
             if let Event::BackgroundTaskFinished { task_id, .. } = &event {
-                self.bg_tasks.stop(task_id);
-                continue;
+                if self.bg_tasks.stop(task_id) || suppressing {
+                    continue;
+                }
             }
             update_tool_context_cache(
                 &self.tool_context_cache,
@@ -844,6 +867,218 @@ mod tests {
             .seed_user_replay
             .store(seed_user_replay, Ordering::Relaxed);
         user_chunk_events(shared, event_rx, local_prompt_signals).await
+    }
+
+    /// Delivers `updates`, stores what the Worker makes of them, and asks whether it still waits.
+    async fn waits_after(
+        shared: &Shared,
+        event_rx: &mut mpsc::Receiver<Event>,
+        store: &crate::acp::event_store::EventStore,
+        updates: impl IntoIterator<Item = serde_json::Value>,
+    ) -> Option<bool> {
+        for update in updates {
+            let update: SessionUpdate = serde_json::from_value(update).unwrap();
+            let admitted = Admitted {
+                notification: SessionNotification::new("native", update),
+                from_child: false,
+                announced: false,
+                delegation: None,
+            };
+            shared.handle_notification(admitted, true).await;
+            while let Ok(event) = event_rx.try_recv() {
+                let seq = store.highest_seq("s") + 1;
+                store.record("s", seq, &event).unwrap();
+            }
+        }
+        store.awaits_background_wake("s", 0)
+    }
+
+    /// One envelope may arm a monitor and end it, on a frame that also has the raw arguments.
+    #[tokio::test]
+    async fn a_monitor_ended_in_its_own_frame_leaves_no_wait() {
+        use serde_json::json;
+        let mut got = Vec::new();
+        for raw in [
+            json!(null),
+            json!({"command": "tail -f log", "persistent": true}),
+        ] {
+            let (shared, mut event_rx) = echo_shared(false);
+            shared.aoe.begin_connection(true);
+            let tmp = tempfile::tempdir().unwrap();
+            let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
+                .unwrap();
+            let call = |id: &str, aoe: serde_json::Value| {
+                json!({
+                    "sessionUpdate": "tool_call", "toolCallId": id, "title": "Monitor",
+                    "rawInput": raw, "_meta": {"aoe": aoe},
+                })
+            };
+            let end = |id: &str| json!({"id": id, "state": "ended"});
+            let mut waits = Vec::new();
+            for update in [
+                call("other", json!({"v": 3, "key": "k1", "monitor": {}})),
+                call(
+                    "short",
+                    json!({"v": 3, "key": "k2", "monitor": {}, "background_task": end("short")}),
+                ),
+                json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "other",
+                    "_meta": {"aoe": {"v": 3, "key": "k3", "background_task": end("other")}},
+                }),
+            ] {
+                waits.push(waits_after(&shared, &mut event_rx, &store, [update]).await);
+            }
+            got.push(waits);
+        }
+        // After the other monitor's arm, the short monitor, and the other's end.
+        assert_eq!(
+            got,
+            [[Some(true), Some(true), Some(false)]; 2],
+            "without and with raw arguments"
+        );
+    }
+
+    /// Claude's private results reach the Worker with and without a proxy. Behind one, the typed
+    /// end names the call; without one, `TaskStop` names Claude's task id.
+    #[tokio::test]
+    async fn a_monitor_ends_by_its_call_behind_a_proxy_and_by_its_task_without_one() {
+        use serde_json::json;
+        for proxied in [true, false] {
+            let (shared, mut event_rx) = echo_shared(false);
+            shared.aoe.begin_connection(proxied);
+            let tmp = tempfile::tempdir().unwrap();
+            let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
+                .unwrap();
+            let started = |call: &str| {
+                let mut update = json!({
+                    "sessionUpdate": "tool_call", "toolCallId": call, "title": "Monitor",
+                    "rawInput": {"command": "tail -f log", "persistent": true},
+                });
+                if proxied {
+                    update["_meta"] = json!({"aoe": {
+                        "v": 3, "key": format!("arm-{call}"), "monitor": {"description": "log"},
+                    }});
+                }
+                update
+            };
+            let answered = |call: &str, tool: &str, response: serde_json::Value| {
+                json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": call,
+                    "_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}},
+                })
+            };
+            let ran = |call: &str, task: &str| {
+                answered(call, "Monitor", json!({"taskId": task, "persistent": true}))
+            };
+            // A monitor that ends by itself leaves no private `TaskStop` beside the typed end.
+            let ended = |call: &str, task: &str| {
+                if proxied {
+                    return json!({
+                        "sessionUpdate": "tool_call_update", "toolCallId": call,
+                        "_meta": {"aoe": {
+                            "v": 3, "key": format!("end-{call}"),
+                            "background_task": {"id": call, "state": "ended"},
+                        }},
+                    });
+                }
+                let message = format!("Successfully stopped task: {task}");
+                let response = json!({"message": message, "task_id": task});
+                answered(&format!("stop-{call}"), "TaskStop", response)
+            };
+            let mut waits = Vec::new();
+            for updates in [
+                vec![
+                    started("call-a"),
+                    started("call-b"),
+                    ran("call-a", "task-a"),
+                    ran("call-b", "task-b"),
+                ],
+                vec![ended("call-a", "task-a")],
+                vec![ended("call-b", "task-b")],
+            ] {
+                waits.push(waits_after(&shared, &mut event_rx, &store, updates).await);
+            }
+            assert_eq!(
+                waits,
+                [Some(true), Some(true), Some(false)],
+                "proxied={proxied}, after both started, after each end"
+            );
+        }
+    }
+
+    /// Nothing sees the task end, so only its own stop may end it, and no monitor is shown.
+    #[tokio::test]
+    async fn a_background_task_in_a_sandbox_has_no_seen_end_until_it_is_stopped() {
+        use crate::acp::state::{AcpState, BackgroundTaskStatus};
+        let (mut shared, mut event_rx) = echo_shared(false);
+        shared.bg_transcript_source = TranscriptSource::Container {
+            runtime: "docker",
+            container: "box".into(),
+        };
+        for meta in [
+            serde_json::json!({
+                "toolName": "Workflow",
+                "toolResponse": {"status": "async_launched", "taskId": "w1", "runId": "r1"},
+            }),
+            serde_json::json!({
+                "toolName": "TaskStop",
+                "toolResponse": {"message": "Successfully stopped task: w1", "task_id": "w1"},
+            }),
+        ] {
+            let mut update = agent_client_protocol::v1::schema::ToolCallUpdate::new(
+                "tc-1",
+                agent_client_protocol::v1::schema::ToolCallUpdateFields::new(),
+            );
+            update.meta = serde_json::json!({ "claudeCode": meta })
+                .as_object()
+                .cloned();
+            shared
+                .handle_notification(
+                    Admitted {
+                        notification: SessionNotification::new(
+                            "native",
+                            SessionUpdate::ToolCallUpdate(update),
+                        ),
+                        from_child: false,
+                        announced: false,
+                        delegation: None,
+                    },
+                    true,
+                )
+                .await;
+        }
+        drop(shared);
+        let mut state = AcpState::default();
+        let armed = Event::MonitorArmed {
+            description: Some("ci".into()),
+            timeout_ms: None,
+            tool_call_id: None,
+        };
+        state.apply_event(1, armed).unwrap();
+        let mut ends = Vec::new();
+        let mut seq = 1;
+        while let Some(event) = event_rx.recv().await {
+            if let Event::BackgroundTaskFinished {
+                task_id, status, ..
+            } = &event
+            {
+                ends.push((task_id.clone(), *status));
+            }
+            seq += 1;
+            state.apply_event(seq, event).unwrap();
+        }
+        assert_eq!(
+            ends,
+            [
+                ("w1".to_string(), None),
+                ("w1".to_string(), Some(BackgroundTaskStatus::Stopped)),
+            ]
+        );
+        assert!(state.background_tasks.is_empty());
+        assert_eq!(
+            state.armed_monitor.and_then(|m| m.description).as_deref(),
+            Some("ci")
+        );
     }
 
     #[tokio::test]
