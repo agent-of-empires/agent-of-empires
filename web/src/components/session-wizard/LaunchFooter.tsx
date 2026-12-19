@@ -55,7 +55,7 @@ export function LaunchFooter({
     const handler = (e: KeyboardEvent) => {
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && canSubmit) {
         e.preventDefault();
-        submit();
+        if (!e.repeat) submit();
       }
     };
     window.addEventListener("keydown", handler);

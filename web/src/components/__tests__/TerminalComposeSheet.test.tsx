@@ -50,6 +50,13 @@ describe("TerminalComposeSheet", () => {
     expect(renderSheet("deliver").text.value).toBe("");
   });
 
+  it("a held Cmd+Enter sends the draft once, also when that send was refused", () => {
+    const { onSubmit, text, type } = renderSheet("held", false);
+    type("fix the bug");
+    for (const repeat of [false, true, true]) fireEvent.keyDown(text, { key: "Enter", metaKey: true, repeat });
+    expect(onSubmit).toHaveBeenCalledOnce();
+  });
+
   it("keeps the draft per terminal and drops the keyboard across minimize, a swipe down, backdrop, and Escape", () => {
     const sheet = renderSheet("keep-a");
     const typingAtClose: boolean[] = [];
