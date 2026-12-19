@@ -373,9 +373,9 @@ export function launchableDefault(agents: AgentInfo[]): string | undefined {
   return (agents.find((a) => a.default && isSelectableAgent(a)) ?? agents.find(isSelectableAgent))?.name;
 }
 
-/** `tool` when the list offers it and its plugin is installed. An unloaded list offers nothing yet, so it keeps the name. */
+/** `tool` when the list offers it and the picker can select it. An unloaded list offers nothing yet, so it keeps the name. */
 function offeredTool(listed: AgentInfo[] | null, tool: string | undefined): string | undefined {
-  return tool && (!listed || listed.some((a) => a.name === tool && !a.unavailable)) ? tool : undefined;
+  return tool && (!listed || listed.some((a) => a.name === tool && isSelectableAgent(a))) ? tool : undefined;
 }
 
 /** The agent list for `profile`: one loaded for another profile reads as still loading. One loaded

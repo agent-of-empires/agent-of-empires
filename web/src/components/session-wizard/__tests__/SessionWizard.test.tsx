@@ -515,6 +515,19 @@ describe("SessionWizard rows", () => {
     expect(payload()).toMatchObject({ tool: "daemon-pick" });
   });
 
+  it("does not adopt a settings default whose plugin is missing", async () => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { default_tool: "featured" } } as never);
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([
+      agent("first"),
+      agent("featured", { installed: false, unavailable: { plugin_id: "acme.featured", install_hint: "x" } }),
+    ]);
+    renderWizard({ path: "/tmp/proj" });
+    await screen.findByText("Install the acme.featured plugin");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload()).toMatchObject({ tool: "first" });
+  });
+
   describe("profile", () => {
     const PROFILES = [
       { name: "default", is_default: true, description: "Stock setup" },
