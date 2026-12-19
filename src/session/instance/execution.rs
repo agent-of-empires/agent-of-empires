@@ -4435,8 +4435,8 @@ name = "Pre"
 version = "1.0.0"
 api_version = 60
 [[agent_integrations]]
-tool = "pre-agent"
-command = "pre-agent"
+tool = "example-helper"
+command = "example-helper"
 [agent_integrations.launch.resume]
 kind = "flag_pair"
 existing = "--resume"
@@ -4462,7 +4462,7 @@ sandbox = "unsupported"
         ]));
         let declared = crate::plugin::agent_integration::declared_agent(
             registry,
-            "pre-agent",
+            "example-helper",
             std::iter::empty(),
         )
         .unwrap();
@@ -4470,7 +4470,7 @@ sandbox = "unsupported"
         let execution = NativeExecution {
             agent: NativeAgent::Declared(declared),
             binding: ExecutionBinding {
-                agent: "pre-agent".into(),
+                agent: "example-helper".into(),
                 stores: Vec::new(),
                 configuration: Vec::new(),
                 cwd: cwd.clone(),
@@ -4492,7 +4492,7 @@ sandbox = "unsupported"
                 pane_env: Vec::new(),
                 identity_extension: None,
             },
-            program: PathBuf::from("pre-agent"),
+            program: PathBuf::from("example-helper"),
             capture: None,
             pi_transcript_path: None,
             namespace_arguments: Vec::new(),
@@ -4504,7 +4504,7 @@ sandbox = "unsupported"
             store_override: None,
         };
         let mut inst = Instance::new("pre", "/tmp/x");
-        inst.tool = "pre-agent".into();
+        inst.tool = "example-helper".into();
         let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);
         assert!(!resumes);
         assert!(crate::session::capture::is_valid_session_id(
