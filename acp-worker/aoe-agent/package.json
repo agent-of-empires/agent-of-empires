@@ -21,6 +21,7 @@
     "@ai-sdk/google": "^4.0.127",
     "@ai-sdk/openai": "^4.0.124",
     "@ai-sdk/openai-compatible": "^3.0.95",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "ai": "^7.0.182",
     "zod": "^4.6.7"
   },

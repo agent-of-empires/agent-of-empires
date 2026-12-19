@@ -24,6 +24,7 @@ import {
   type ModelMessage,
   type FinishReason,
   type StoppedBy,
+  type ToolSet,
 } from "ai";
 import { z } from "zod";
 import { appendHistory, createTranscript, loadTranscript } from "./transcript.ts";
@@ -39,9 +40,13 @@ import {
   discoverSkills,
   readSkill,
   readUnderRoots,
+  resolveSkillCommand,
+  skillInvocationPrompt,
   skillRoots,
   type SkillEntry,
 } from "./skills.ts";
+import { buildSystemPrompt } from "./prompt.ts";
+import { connectMcpServers } from "./mcp.ts";
 import {
   elideOldToolOutput,
   turnMessages,
@@ -57,16 +62,27 @@ interface SessionState {
   messages: ModelMessage[];
   /** Skills found at session start, keyed by their frontmatter name. */
   skills: Map<string, SkillEntry>;
-  /** The skills catalog as a system prompt, or `null` when there are none. */
-  instructions: string | null;
+  /** Always present: base prompt, skill catalog, and MCP instructions. */
+  instructions: string;
   /** The directories `Skill` searches, so `Read` can reach their files. */
   skillDirs: string[];
+  /** Tools exposed by the connected MCP servers. */
+  mcpTools: ToolSet;
+  /** Releases this session's MCP clients. */
+  closeMcp: () => Promise<void>;
 }
 
 // ponytail: one Node process serves exactly one ACP connection, so a
 // module-level session map is equivalent to the old per-connection instance
 // state; no need to thread state through the connect handler.
 const sessions = new Map<string, SessionState>();
+const mcpClosers = new Set<() => Promise<void>>();
+
+async function closeAllMcp(): Promise<void> {
+  const closers = [...mcpClosers];
+  mcpClosers.clear();
+  await Promise.allSettled(closers.map((close) => close()));
+}
 
 async function handlePrompt(
   params: acp.PromptRequest,
@@ -81,10 +97,23 @@ async function handlePrompt(
   session.pendingPrompt = new AbortController();
   const abortSignal = session.pendingPrompt.signal;
 
-  const userText = params.prompt
+  const rawUserText = params.prompt
     .filter((c): c is acp.TextContent & { type: "text" } => c.type === "text")
     .map((c) => c.text)
     .join("\n");
+
+  let userText = rawUserText;
+  const invocation = resolveSkillCommand(rawUserText, session.skills);
+  if (invocation) {
+    const body = readSkill(invocation.entry);
+    if (body !== null) {
+      userText = skillInvocationPrompt(invocation.entry, body, invocation.args);
+    } else {
+      process.stderr.write(
+        `[aoe-agent] skill ${invocation.entry.name} could not be read\n`,
+      );
+    }
+  }
 
   const userMessage: StoredMessage = { role: "user", content: userText };
   session.messages.push(userMessage as unknown as ModelMessage);
@@ -116,9 +145,9 @@ async function handlePrompt(
     const stepBudget = maxSteps();
     const result = streamText({
       model,
-      // A system message is not a valid entry in `messages`, so the catalog
-      // goes here.
-      instructions: session.instructions ?? undefined,
+      // A system message is not a valid entry in `messages`, so the base
+      // prompt goes here.
+      instructions: session.instructions,
       messages: session.messages,
       tools,
       // Model steps allowed in one user turn, so the agent can compose
@@ -307,9 +336,10 @@ function buildTools(
   client: acp.AgentContext,
   session: SessionState,
   signal: AbortSignal,
-) {
+): ToolSet {
   const skills = session.skills;
   return {
+    ...session.mcpTools,
     Read: tool({
       description:
         "Read a text file from the session's working directory or from a skill directory.",
@@ -487,7 +517,12 @@ function serialiseToolOutput(output: unknown): Record<string, unknown> {
   return { value: output };
 }
 
-function startSession(sessionId: string, messages: ModelMessage[]): void {
+async function startSession(
+  sessionId: string,
+  messages: ModelMessage[],
+  cwd: string,
+  mcpServers: acp.McpServer[] = [],
+): Promise<SessionState> {
   // Discovered once per session: a skill added mid-session is picked up by the
   // next session, not by every prompt. The catalog lives in this one message so
   // the tool descriptions stay free of it.
@@ -497,25 +532,59 @@ function startSession(sessionId: string, messages: ModelMessage[]): void {
   for (const skill of skills) {
     if (!catalog.has(skill.name)) catalog.set(skill.name, skill);
   }
-  sessions.set(sessionId, {
+  const previous = sessions.get(sessionId);
+  if (previous) {
+    sessions.delete(sessionId);
+    mcpClosers.delete(previous.closeMcp);
+    await previous.closeMcp();
+  }
+  const mcp = await connectMcpServers(mcpServers, cwd);
+  const state: SessionState = {
     pendingPrompt: null,
     modelId: process.env.AOE_AGENT_MODEL ?? DEFAULT_MODEL,
     messages,
     skills: catalog,
-    instructions: catalog.size ? skillPreamble(catalog) : null,
+    instructions: buildSystemPrompt({
+      cwd,
+      skills: catalog,
+      mcpInstructions: mcp.instructions,
+    }),
     skillDirs: roots,
-  });
+    mcpTools: mcp.tools,
+    closeMcp: mcp.close,
+  };
+  sessions.set(sessionId, state);
+  mcpClosers.add(mcp.close);
+  return state;
 }
 
-/** The catalog message, kept short: it is paid for on every request. */
-function skillPreamble(skills: Map<string, SkillEntry>): string {
-  const lines = [...skills.values()].map(
-    (skill) => `- ${skill.name}: ${skill.description}`,
-  );
-  return [
-    "Skills are available. When a task matches one, call the Skill tool with its name to read the full instructions.",
-    ...lines,
-  ].join("\n");
+function scheduleAnnounceSkills(
+  client: acp.AgentContext,
+  sessionId: string,
+  session: SessionState,
+): void {
+  // Let session/new or session/load return first, so a client that drops
+  // notifications for an unknown session id still receives the commands.
+  setTimeout(() => {
+    const availableCommands = [...session.skills.values()].map((skill) => ({
+      name: skill.name,
+      description: skill.description,
+      input: { hint: "arguments" },
+    }));
+    void client
+      .notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands,
+        } as unknown as Record<string, unknown>,
+      })
+      .catch((err) => {
+        process.stderr.write(
+          `[aoe-agent] available commands notification failed: ${err}\n`,
+        );
+      });
+  }, 50);
 }
 
 function randomHexId(): string {
@@ -535,6 +604,10 @@ function main() {
       protocolVersion: params.protocolVersion ?? acp.PROTOCOL_VERSION,
       agentCapabilities: {
         loadSession: Boolean(process.env.AOE_ARTIFACT_DIR),
+        mcpCapabilities: {
+          http: true,
+          sse: true,
+        },
         promptCapabilities: {
           image: false,
           audio: false,
@@ -542,7 +615,7 @@ function main() {
       },
     }))
     .onRequest("authenticate", () => ({}))
-    .onRequest("session/new", async () => {
+    .onRequest("session/new", async ({ params, client }) => {
       const sessionId = randomHexId();
       const artifactDir = process.env.AOE_ARTIFACT_DIR;
       // Best-effort: a non-writable artifact dir must not block the clear.
@@ -557,20 +630,29 @@ function main() {
           );
         }
       }
-      startSession(sessionId, []);
+      const session = await startSession(
+        sessionId,
+        [],
+        params.cwd,
+        params.mcpServers,
+      );
+      scheduleAnnounceSkills(client, sessionId, session);
       return { sessionId };
     })
-    .onRequest("session/load", async ({ params }) => {
+    .onRequest("session/load", async ({ params, client }) => {
       // AoE replays UI events itself; restore only this native model context.
       const artifactDir = process.env.AOE_ARTIFACT_DIR;
       if (!artifactDir) throw new Error("Session persistence is unavailable");
       const messages = await loadTranscript(artifactDir, params.sessionId);
-      startSession(
+      const session = await startSession(
         params.sessionId,
         elideOldToolOutput(
           messages as unknown as StoredMessage[],
         ) as unknown as ModelMessage[],
+        params.cwd,
+        params.mcpServers,
       );
+      scheduleAnnounceSkills(client, params.sessionId, session);
       return {};
     })
     .onRequest("session/set_mode", () => ({}))
@@ -582,9 +664,16 @@ function main() {
     })
     .connect(stream);
 
-  process.stdin.on("end", () => process.exit(0));
-  process.on("SIGTERM", () => process.exit(0));
-  process.on("SIGINT", () => process.exit(0));
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await closeAllMcp();
+    process.exit(0);
+  };
+  process.stdin.on("end", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGINT", () => void shutdown());
 }
 
 main();

@@ -92,6 +92,45 @@ export function readSkill(entry: SkillEntry): string | null {
   return `${kept}\n\n[instructions truncated at ${MAX_INSTRUCTIONS_BYTES} bytes]`;
 }
 
+/** A slash command naming a discovered skill, with its trailing arguments. */
+export interface SkillCommand {
+  entry: SkillEntry;
+  args: string;
+}
+
+/**
+ * Match a prompt that starts with `/<skill-name>` or `/skill:<skill-name>`
+ * (optional arguments after whitespace) against discovered skills. Unknown
+ * commands return `null`, so they reach the model as ordinary prompts.
+ */
+export function resolveSkillCommand(
+  text: string,
+  skills: Map<string, SkillEntry>,
+): SkillCommand | null {
+  const match = /^\/(?:skill:)?([^\s]+)(?:[\t\r\n ]+([\s\S]*))?$/.exec(
+    text.trimEnd(),
+  );
+  if (!match) return null;
+  const entry = skills.get(match[1]);
+  if (!entry) return null;
+  return { entry, args: (match[2] ?? "").trim() };
+}
+
+/** The user message sent to the model when a skill is invoked directly. */
+export function skillInvocationPrompt(
+  entry: SkillEntry,
+  body: string,
+  args: string,
+): string {
+  return [
+    `The user invoked the skill "${entry.name}".`,
+    `Skill directory: ${path.dirname(entry.path)}`,
+    `User arguments: ${args.length > 0 ? args : "(none)"}`,
+    "",
+    body.trimEnd(),
+  ].join("\n");
+}
+
 /**
  * Read a file that lives under one of `roots`, or `null` when it is outside
  * them or unreadable. The ACP `fs/*` requests are scoped to the session
