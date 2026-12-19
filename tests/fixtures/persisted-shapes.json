@@ -491,7 +491,6 @@
             "string"
           ]
         },
-        "existence": "string",
         "provenance": "string",
         "session_id": "string",
         "transcript_path": "string"
@@ -633,7 +632,6 @@
                 "string"
               ]
             },
-            "existence": "string",
             "provenance": "string",
             "session_id": "string",
             "transcript_path": "string"
@@ -660,7 +658,6 @@
                 "string"
               ]
             },
-            "existence": "string",
             "provenance": "string",
             "session_id": "string",
             "transcript_path": "string"
@@ -763,7 +760,6 @@
                 "string"
               ]
             },
-            "existence": "string",
             "provenance": "string",
             "session_id": "string",
             "transcript_path": "string"
@@ -790,7 +786,6 @@
                 "string"
               ]
             },
-            "existence": "string",
             "provenance": "string",
             "session_id": "string",
             "transcript_path": "string"
@@ -924,7 +919,6 @@
                 "string"
               ]
             },
-            "existence": "string",
             "provenance": "string",
             "session_id": "string",
             "transcript_path": "string"
@@ -975,7 +969,6 @@
             "string"
           ]
         },
-        "existence": "string",
         "provenance": "string",
         "session_id": "string",
         "transcript_path": "string"
@@ -1005,7 +998,6 @@
               "string"
             ]
           },
-          "existence": "string",
           "provenance": "string",
           "session_id": "string",
           "transcript_path": "string"
@@ -1040,7 +1032,6 @@
                 "string"
               ]
             },
-            "existence": "string",
             "provenance": "string",
             "session_id": "string",
             "transcript_path": "string"
@@ -1279,7 +1270,6 @@
                   "string"
                 ]
               },
-              "existence": "string",
               "provenance": "string",
               "session_id": "string",
               "transcript_path": "string"
@@ -1306,7 +1296,6 @@
                   "string"
                 ]
               },
-              "existence": "string",
               "provenance": "string",
               "session_id": "string",
               "transcript_path": "string"
@@ -1409,7 +1398,6 @@
                   "string"
                 ]
               },
-              "existence": "string",
               "provenance": "string",
               "session_id": "string",
               "transcript_path": "string"
@@ -1436,7 +1424,6 @@
                   "string"
                 ]
               },
-              "existence": "string",
               "provenance": "string",
               "session_id": "string",
               "transcript_path": "string"
@@ -1601,7 +1588,6 @@
                 "string"
               ]
             },
-            "existence": "string",
             "provenance": "string",
             "session_id": "string",
             "transcript_path": "string"
@@ -1628,7 +1614,6 @@
                 "string"
               ]
             },
-            "existence": "string",
             "provenance": "string",
             "session_id": "string",
             "transcript_path": "string"
@@ -1721,7 +1706,6 @@
                 "string"
               ]
             },
-            "existence": "string",
             "provenance": "string",
             "session_id": "string",
             "transcript_path": "string"
@@ -1748,7 +1732,6 @@
                 "string"
               ]
             },
-            "existence": "string",
             "provenance": "string",
             "session_id": "string",
             "transcript_path": "string"

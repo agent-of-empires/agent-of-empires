@@ -46,8 +46,7 @@ pub use execution::{
     ActiveExecution, CaptureContext, ConversationKey, ConversationState, SandboxLaunch,
 };
 pub use execution::{
-    ConversationBinding, ConversationExistence, ConversationProvenance, ExecutionBinding,
-    ExecutionLocation,
+    ConversationBinding, ConversationProvenance, ExecutionBinding, ExecutionLocation,
 };
 mod flags;
 mod hooks;

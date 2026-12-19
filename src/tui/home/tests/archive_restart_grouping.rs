@@ -74,7 +74,6 @@ fn restart_refusal_preserves_pending_fork_without_local_launch() {
             exported_default_store: None,
         }),
         transcript_path: None,
-        ..Default::default()
     });
     let id = inst.id.clone();
     let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(

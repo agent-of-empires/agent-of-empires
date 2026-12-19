@@ -1175,7 +1175,6 @@ fn terminal_fork_hides_structured_despite_structured_default() {
             }),
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         }),
         child_session_id: "child".into(),
         unattributed_parent_agent: None,

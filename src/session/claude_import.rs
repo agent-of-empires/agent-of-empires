@@ -112,7 +112,6 @@ impl From<ClaudeSessionSummary> for crate::session::import::ImportableSession {
             }),
             provenance: crate::session::ConversationProvenance::Imported,
             transcript_path: None,
-            ..Default::default()
         };
         Self {
             session_id: s.session_id,

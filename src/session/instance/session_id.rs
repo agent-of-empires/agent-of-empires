@@ -95,7 +95,6 @@ impl Instance {
                         execution: Some(execution.binding.clone()),
                         provenance: ConversationProvenance::Observed,
                         transcript_path: None,
-                        ..Default::default()
                     }),
                     None,
                 );
@@ -250,11 +249,6 @@ impl Instance {
                 );
                 return (Some(stored), false);
             }
-            if self.reported_absent(&stored, execution) {
-                tracing::info!(target: "session.store", sid = %stored, tool = %self.tool,
-                    "worker reported the stored conversation absent; launching it as new");
-                return (Some(stored), false);
-            }
             return (Some(stored), true);
         }
 
@@ -301,7 +295,7 @@ impl Instance {
     }
 
     /// Whether the capture context this launch runs in is a `preassigned` one.
-    pub(super) fn has_preassigned_context(
+    fn has_preassigned_context(
         &self,
         execution: Option<&super::execution::NativeExecution>,
     ) -> bool {
@@ -316,27 +310,6 @@ impl Instance {
             None => self.resolved_session_support().map(|(_, context)| context),
         };
         context == Some(crate::agents::SessionCaptureContext::Preassigned)
-    }
-
-    /// A worker reported the stored conversation missing from this execution's store.
-    /// A container's store counts only when it is a host directory.
-    fn reported_absent(
-        &self,
-        stored: &str,
-        execution: Option<&super::execution::NativeExecution>,
-    ) -> bool {
-        let Some(execution) = execution else {
-            return false;
-        };
-        self.has_preassigned_context(Some(execution))
-            && (execution.inputs.container.is_none() || execution.binding.filesystem == "host")
-            && self.agent_session_binding.as_ref().is_some_and(|binding| {
-                binding.session_id == stored
-                    && binding.existence == crate::session::ConversationExistence::Absent
-                    && binding.execution.as_ref().is_some_and(|bound| {
-                        Self::execution_identity_matches(bound, &execution.binding)
-                    })
-            })
     }
 
     /// Preassignment requires a directly mirrorable host OpenCode launch.
@@ -402,7 +375,6 @@ impl Instance {
                 execution: Some(execution.binding.clone()),
                 provenance: crate::session::ConversationProvenance::Observed,
                 transcript_path: None,
-                ..Default::default()
             }),
             None,
         );
@@ -1407,7 +1379,6 @@ mod tests {
                 execution: None,
                 provenance,
                 transcript_path: None,
-                ..Default::default()
             });
         };
         let fork_intent = |inst: &mut Instance| {
@@ -1431,7 +1402,6 @@ mod tests {
             execution: None,
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         });
         adopt(
             &mut inst,
@@ -1453,7 +1423,6 @@ mod tests {
             execution: None,
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         });
         assert_eq!(
             inst.stored_fork_child(),

@@ -4549,7 +4549,6 @@ fn qualified_parent_binding() -> crate::session::ConversationBinding {
         }),
         provenance: crate::session::ConversationProvenance::Observed,
         transcript_path: None,
-        ..Default::default()
     }
 }
 
@@ -5034,7 +5033,6 @@ fn fork_from_rejects_ambiguous_parent_session_id() {
         }),
         provenance: crate::session::ConversationProvenance::Observed,
         transcript_path: None,
-        ..Default::default()
     };
     let instance = |binding: crate::session::ConversationBinding| {
         let mut instance = crate::session::Instance::new("parent", "/tmp");
@@ -13673,7 +13671,6 @@ fn carry_ready_row(
             filesystem: "host".into(),
             exported_default_store: None,
         }),
-        ..Default::default()
     });
     (row, (app, claude), registry, project)
 }

@@ -1228,7 +1228,6 @@ impl Instance {
             .map(|execution| execution.program.clone());
         self.sandbox_launch = prepared.sandbox_launch.take();
         if let Some(execution) = prepared.execution.take() {
-            let preassigned = self.has_preassigned_context(Some(&execution));
             let attested = self.attested_claude_store_route(&execution);
             let container_cwd = execution
                 .inputs
@@ -1279,12 +1278,8 @@ impl Instance {
                         execution: Some(execution.binding.clone()),
                         provenance: ConversationProvenance::Preallocated,
                         transcript_path: None,
-                        ..Default::default()
                     });
-                // A report names one launch's store, so every launch starts it over.
-                binding.existence = crate::session::ConversationExistence::Unknown;
                 if matches!(prepared.expected_conversation.intent, ResumeIntent::Default)
-                    && !preassigned
                     && super::execution::transcript_confirms_reserved_claude_conversation(
                         &binding,
                         container_cwd.as_deref(),
@@ -1310,9 +1305,6 @@ impl Instance {
                 })
             {
                 self.agent_session_binding = None;
-            }
-            if let Some(binding) = self.agent_session_binding.as_mut() {
-                binding.existence = crate::session::ConversationExistence::Unknown;
             }
         }
     }

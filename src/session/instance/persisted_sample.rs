@@ -21,7 +21,6 @@ pub(crate) fn instance() -> Value {
         "execution": binding,
         "provenance": "observed",
         "transcript_path": "/t.jsonl",
-        "existence": "absent",
     });
     let omp = json!({
         "layout": {

@@ -3094,7 +3094,6 @@ mod tests {
             execution: Some(execution),
             provenance: ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         };
 
         inst.set_agent_conversation(Some(sid.into()), Some(bound(execution.clone())), None);
@@ -3642,7 +3641,6 @@ mod tests {
                     .expect("the recorded entry attests a store")
                     .binding,
             ),
-            ..Default::default()
         });
         inst.resume_intent = crate::session::ResumeIntent::Default;
         let transcript = home

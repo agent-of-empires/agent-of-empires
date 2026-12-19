@@ -3474,7 +3474,6 @@ mod tests {
             execution: None,
             provenance,
             transcript_path: None,
-            ..Default::default()
         };
         let new_id = AcpSessionChange::Assigned("new-id".into());
         for (provenance, pinned, kept) in [
@@ -3980,7 +3979,6 @@ mod tests {
                 }),
                 provenance: crate::session::ConversationProvenance::Observed,
                 transcript_path: None,
-                ..Default::default()
             };
             let mut inst = Instance::new("acp-session", "/tmp/acp");
             inst.view = crate::session::View::Structured;
@@ -4306,7 +4304,6 @@ mod tests {
                 execution: Some(execution.clone()),
                 provenance: ConversationProvenance::Observed,
                 transcript_path: None,
-                ..Default::default()
             });
             let id = inst.id.clone();
             seed_profile_store(profile, vec![inst.clone()]);
@@ -4387,7 +4384,6 @@ mod tests {
                         execution: Some(execution.clone()),
                         provenance: ConversationProvenance::Asserted,
                         transcript_path: None,
-                        ..Default::default()
                     });
                     chosen.import_pending = Some(true);
                 }

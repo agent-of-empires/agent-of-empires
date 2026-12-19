@@ -3507,7 +3507,6 @@ mod tests {
             execution: Some(native_store.clone()),
             provenance: ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         };
         row.agent_session_id = Some(initial_sid.into());
         row.agent_session_binding = Some(observed.clone());
@@ -5209,7 +5208,6 @@ mod tests {
             }),
             provenance: crate::session::ConversationProvenance::Asserted,
             transcript_path: None,
-            ..Default::default()
         }
     }
 

@@ -636,9 +636,9 @@ fn session_meta_set(
 /// keeps the write on the capture path the pollers use, which refuses a sid
 /// another row owns, honours capture excludes and the launch pin.
 ///
-/// The id is stored unscoped, since the report names no execution. A
-/// `conversation` report also names its `launch_id`, so the `conversation` part
-/// of a late one for an earlier launch is refused. See `docs/plugin-api.md` for the worker contract.
+/// The report names no execution and no launch, so the id is stored unscoped
+/// and a late report for an earlier launch is applied to whatever the row holds
+/// now. See `docs/plugin-api.md` for the contract this places on a worker.
 fn session_capture_set(
     state: &HostApiState,
     ctx: &PluginRpcContext,
@@ -651,22 +651,6 @@ fn session_capture_set(
             "\"agent_session_id\" is not a session id",
         ));
     }
-    let existence = match params.get("conversation") {
-        None | Some(Value::Null) => None,
-        Some(value) if plugin_api_version(ctx) >= 56 => Some(
-            serde_json::from_value::<crate::session::ConversationExistence>(value.clone())
-                .map_err(|_| {
-                    DispatchError::invalid_params(
-                        "\"conversation\" must be \"present\", \"absent\" or \"unknown\"",
-                    )
-                })?,
-        ),
-        Some(_) => {
-            return Err(DispatchError::invalid_params(
-                "\"conversation\" requires api_version >= 56",
-            ))
-        }
-    };
     let storage = state
         .storage()
         .map_err(|error| DispatchError::internal(error.to_string()))?;
@@ -698,24 +682,7 @@ fn session_capture_set(
         &expected,
     );
     match commit.outcome {
-        crate::session::SidWrite::Applied => {
-            let Some(existence) = existence else {
-                clear_absent(&storage, &session_id, captured, &expected)
-                    .map_err(|error| DispatchError::internal(error.to_string()))?;
-                return Ok(json!({ "applied": true }));
-            };
-            let launch = params.get("launch_id").and_then(Value::as_str);
-            let recorded = record_existence(
-                &storage,
-                &session_id,
-                captured,
-                &expected,
-                existence,
-                launch,
-            )
-            .map_err(|error| DispatchError::internal(error.to_string()))?;
-            Ok(json!({ "applied": true, "conversation_applied": recorded }))
-        }
+        crate::session::SidWrite::Applied => Ok(json!({ "applied": true })),
         crate::session::SidWrite::PinnedForeign => {
             Ok(json!({ "applied": false, "reason": "pinned" }))
         }
@@ -725,81 +692,6 @@ fn session_capture_set(
         crate::session::SidWrite::Skipped => Ok(json!({ "applied": false, "reason": "stale" })),
         crate::session::SidWrite::Failed => Err(DispatchError::internal("capture write failed")),
     }
-}
-
-/// Records a worker's existence report on the binding of the row's current launch.
-///
-/// Refused when the row no longer holds `captured` or the launch the report was
-/// checked against, `launch` is not the active launch, or its binding is for
-/// another execution. An `Absent` report
-/// also needs a host-filesystem store: a container's own store is not one the
-/// worker can see, so a missing conversation there proves nothing.
-fn record_existence(
-    storage: &dyn crate::session::SessionStore,
-    session_id: &str,
-    captured: &str,
-    expected: &crate::session::ConversationState,
-    existence: crate::session::ConversationExistence,
-    launch: Option<&str>,
-) -> anyhow::Result<bool> {
-    storage.update(|instances, _groups| {
-        let Some(instance) = instances.iter_mut().find(|i| i.id == session_id) else {
-            return Ok(false);
-        };
-        let active = instance.active_execution.clone();
-        if active != expected.active || instance.agent_session_id.as_deref() != Some(captured) {
-            return Ok(false);
-        }
-        let Some(binding) = instance
-            .agent_session_binding
-            .as_mut()
-            .filter(|binding| binding.session_id == captured)
-        else {
-            return Ok(false);
-        };
-        let bound = binding.execution.as_ref();
-        if launch.is_none()
-            || launch != active.as_ref().map(|active| active.launch_id.as_str())
-            || bound != active.as_ref().map(|active| &active.binding)
-            || (existence == crate::session::ConversationExistence::Absent
-                && bound.is_none_or(|bound| bound.filesystem != "host"))
-        {
-            return Ok(false);
-        }
-        binding.existence = existence;
-        // The report is the only confirmation a preassigned id gets.
-        if existence == crate::session::ConversationExistence::Present
-            && binding.provenance == crate::session::ConversationProvenance::Preallocated
-        {
-            binding.provenance = crate::session::ConversationProvenance::Observed;
-        }
-        Ok(true)
-    })
-}
-
-/// A plain re-report of the stored id makes a recorded `Absent` stale, so it
-/// falls back to `Unknown`. `Present` is never touched.
-fn clear_absent(
-    storage: &dyn crate::session::SessionStore,
-    session_id: &str,
-    captured: &str,
-    expected: &crate::session::ConversationState,
-) -> anyhow::Result<()> {
-    storage.update(|instances, _groups| {
-        if let Some(instance) = instances.iter_mut().find(|i| i.id == session_id) {
-            if instance.active_execution == expected.active
-                && instance.agent_session_id.as_deref() == Some(captured)
-            {
-                if let Some(binding) = instance.agent_session_binding.as_mut().filter(|b| {
-                    b.session_id == captured
-                        && b.existence == crate::session::ConversationExistence::Absent
-                }) {
-                    binding.existence = crate::session::ConversationExistence::Unknown;
-                }
-            }
-        }
-        Ok(())
-    })
 }
 
 fn session_meta_cas(
@@ -2359,15 +2251,11 @@ mod tests {
 
     /// Install an approved plugin that declares session-id capture for `tool`.
     fn install_capture_plugin(plugin_id: &str, tool: &str) {
-        install_capture_plugin_at(plugin_id, tool, 22);
-    }
-
-    fn install_capture_plugin_at(plugin_id: &str, tool: &str, api_version: u32) {
         let manifest = format!(
             r#"id = "{plugin_id}"
 name = "Capture"
 version = "1.0.0"
-api_version = {api_version}
+api_version = 22
 capabilities = ["runtime.worker"]
 
 [runtime]
@@ -2472,147 +2360,6 @@ method = "{tool}.session_id"
             "the owner may follow a conversation into a new store entry"
         );
         assert_eq!(row(&id).agent_session_id.as_deref(), Some("session-def"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn existence_report_applies_only_to_the_launch_binding() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        install_capture_plugin_at("acme.capture", "capture-helper", 56);
-        install_capture_plugin("acme.old", "old-helper");
-        let execution = |agent: &str| crate::session::ExecutionBinding {
-            agent: agent.into(),
-            stores: Vec::new(),
-            configuration: Vec::new(),
-            cwd: "/tmp/x".into(),
-            cwd_filesystem: "host".into(),
-            filesystem: "host".into(),
-            exported_default_store: None,
-        };
-        let seed = |tool: &str, bound: &str, sid: &str| {
-            seed_row(tmp.path(), tool, &|inst| {
-                inst.agent_session_id = Some(sid.into());
-                inst.active_execution = Some(crate::session::ActiveExecution {
-                    launch_id: "launch".into(),
-                    binding: execution(tool),
-                    capture: None,
-                    container: None,
-                    container_cwd: None,
-                });
-                inst.agent_session_binding = Some(crate::session::ConversationBinding {
-                    session_id: sid.into(),
-                    execution: Some(execution(bound)),
-                    provenance: crate::session::ConversationProvenance::Preallocated,
-                    ..Default::default()
-                });
-            })
-        };
-        let matching = seed("capture-helper", "capture-helper", "sid-a");
-        let other_execution = seed("capture-helper", "elsewhere", "sid-b");
-        let old_api = seed("old-helper", "old-helper", "sid-c");
-        let state = state(tmp.path());
-        let report = |plugin: &str, id: &str, sid: &str, conversation: &str| {
-            dispatch(
-                &state,
-                &ctx_for(plugin, &[CAP_SESSION_WRITE]),
-                "session.capture.set",
-                &json!({ "session_id": id, "agent_session_id": sid, "conversation": conversation, "launch_id": "launch" }),
-            )
-        };
-
-        assert_eq!(
-            report("acme.capture", &matching, "sid-a", "absent").unwrap(),
-            json!({ "applied": true, "conversation_applied": true })
-        );
-        assert_eq!(
-            row(&matching).agent_session_binding.unwrap().existence,
-            crate::session::ConversationExistence::Absent
-        );
-        assert_eq!(
-            report("acme.capture", &other_execution, "sid-b", "present").unwrap(),
-            json!({ "applied": true, "conversation_applied": false }),
-            "a binding for another execution is not the launch's conversation"
-        );
-        assert!(report("acme.old", &old_api, "sid-c", "absent").is_err());
-        let stale = |launch: Value| {
-            dispatch(
-                &state,
-                &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
-                "session.capture.set",
-                &json!({ "session_id": matching, "agent_session_id": "sid-a", "conversation": "present", "launch_id": launch }),
-            )
-            .unwrap()
-        };
-        let refused = json!({ "applied": true, "conversation_applied": false });
-        assert_eq!(stale(json!("earlier-launch")), refused);
-        assert_eq!(stale(Value::Null), refused, "a report without a launch id");
-        let idle = seed_row(tmp.path(), "capture-helper", &|inst| {
-            inst.agent_session_id = Some("sid-d".into());
-            inst.agent_session_binding = Some(crate::session::ConversationBinding {
-                session_id: "sid-d".into(),
-                provenance: crate::session::ConversationProvenance::Preallocated,
-                ..Default::default()
-            });
-        });
-        let no_launch = dispatch(
-            &state,
-            &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
-            "session.capture.set",
-            &json!({ "session_id": idle, "agent_session_id": "sid-d", "conversation": "present" }),
-        );
-        assert_eq!(no_launch.unwrap(), refused, "no active launch to scope it");
-        assert_eq!(
-            row(&idle).agent_session_binding.unwrap().provenance,
-            crate::session::ConversationProvenance::Preallocated
-        );
-        assert_eq!(
-            row(&matching).agent_session_binding.unwrap().existence,
-            crate::session::ConversationExistence::Absent
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_plain_report_clears_absent_but_keeps_present() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        install_capture_plugin("acme.capture", "capture-helper");
-        let state = state(tmp.path());
-        for (n, (before, after)) in [
-            (
-                crate::session::ConversationExistence::Absent,
-                crate::session::ConversationExistence::Unknown,
-            ),
-            (
-                crate::session::ConversationExistence::Present,
-                crate::session::ConversationExistence::Present,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let sid = format!("sid-plain-{n}");
-            let id = seed_row(tmp.path(), "capture-helper", &|inst| {
-                inst.agent_session_id = Some(sid.clone());
-                inst.agent_session_binding = Some(crate::session::ConversationBinding {
-                    session_id: sid.clone(),
-                    existence: before,
-                    ..Default::default()
-                });
-            });
-            let result = dispatch(
-                &state,
-                &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
-                "session.capture.set",
-                &json!({ "session_id": id, "agent_session_id": sid }),
-            )
-            .unwrap();
-            assert_eq!(result["applied"], true, "{before:?}");
-            assert_eq!(row(&id).agent_session_binding.unwrap().existence, after);
-        }
     }
 
     #[test]

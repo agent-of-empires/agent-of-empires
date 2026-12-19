@@ -583,7 +583,6 @@ mod tests {
                 execution: Some(binding),
                 provenance: crate::session::ConversationProvenance::Preallocated,
                 transcript_path: None,
-                ..Default::default()
             }),
             None,
         );

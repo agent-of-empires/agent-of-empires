@@ -2972,7 +2972,6 @@ mod tests {
             }),
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         };
         let params = InstanceParams {
             title: "Forked".into(),
@@ -3120,7 +3119,6 @@ mod tests {
             }),
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         };
         let mut params = custom_agent_params(&project, "claude-b");
         params.fork_seed = Some(crate::session::ForkSeed::Terminal {

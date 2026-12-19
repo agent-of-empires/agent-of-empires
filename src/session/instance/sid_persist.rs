@@ -634,7 +634,6 @@ mod tests {
                     execution: Some(binding.clone()),
                     provenance: ConversationProvenance::Observed,
                     transcript_path: None,
-                    ..Default::default()
                 }),
                 None,
             );
@@ -709,7 +708,6 @@ mod tests {
             execution: None,
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         };
         inst.resume_intent = ResumeIntent::Fork {
             from: PARENT.into(),
@@ -871,7 +869,6 @@ mod tests {
                     }),
                     provenance: ConversationProvenance::Observed,
                     transcript_path: None,
-                    ..Default::default()
                 }
             };
             parked.prior_tool_session_ids.insert(
@@ -949,7 +946,6 @@ mod tests {
             }),
             provenance: ConversationProvenance::Asserted,
             transcript_path: None,
-            ..Default::default()
         };
         let mut first = make_inst(profile, "first");
         first.set_agent_conversation(Some(sid.into()), Some(binding.clone()), None);

@@ -428,7 +428,6 @@ mod tests {
             }),
             provenance,
             transcript_path: None,
-            ..Default::default()
         }
     }
 

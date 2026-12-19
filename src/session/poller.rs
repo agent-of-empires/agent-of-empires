@@ -370,7 +370,6 @@ impl SessionIdObservation {
                 execution: Some(source.clone()),
                 provenance: crate::session::ConversationProvenance::Observed,
                 transcript_path: self.transcript_path.clone(),
-                ..Default::default()
             })
     }
     pub(crate) fn conversation_key(&self) -> Option<crate::session::instance::ConversationKey<'_>> {

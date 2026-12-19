@@ -1213,7 +1213,6 @@ impl Instance {
             execution: Some(observed.clone()),
             provenance: ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         });
         true
     }
@@ -1254,7 +1253,6 @@ impl Instance {
             execution: Some(worker.clone()),
             provenance: ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         };
         let execution = self.resolve_native_execution(Some((sid, Some(&binding), true)))?;
         Ok(Self::execution_identity_matches(worker, &execution.binding).then_some(binding))
@@ -1434,7 +1432,6 @@ mod tests {
             }),
             provenance: ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         });
 
         assert_eq!(
@@ -1677,7 +1674,6 @@ mod tests {
             }),
             provenance: ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         };
         let observed = ExecutionBinding {
             exported_default_store: Some(true),

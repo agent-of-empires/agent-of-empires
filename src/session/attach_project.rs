@@ -2518,7 +2518,6 @@ mod tests {
             }),
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
-            ..Default::default()
         });
         assert!(conversation_cannot_follow(&inst));
 

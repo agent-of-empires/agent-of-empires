@@ -5008,7 +5008,6 @@ time.sleep(60)
                 }),
                 provenance: crate::session::ConversationProvenance::Observed,
                 transcript_path: None,
-                ..Default::default()
             };
             row.agent_session_binding = Some(binding.clone());
             row.resume_intent = crate::session::ResumeIntent::Use("acp-sid".into());

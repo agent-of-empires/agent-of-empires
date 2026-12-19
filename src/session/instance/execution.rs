@@ -18,23 +18,6 @@ pub enum ConversationProvenance {
     Imported,
 }
 
-/// What a plugin worker reported about a conversation's existence in the
-/// binding's execution. Only `Unknown` is assumed, never inferred from silence.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConversationExistence {
-    #[default]
-    Unknown,
-    Present,
-    Absent,
-}
-
-impl ConversationExistence {
-    fn is_unknown(&self) -> bool {
-        *self == Self::Unknown
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExecutionLocation {
     pub filesystem: String,
@@ -101,7 +84,7 @@ impl ExecutionBinding {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConversationBinding {
     pub session_id: String,
     pub execution: Option<ExecutionBinding>,
@@ -109,9 +92,6 @@ pub struct ConversationBinding {
     pub provenance: ConversationProvenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<PathBuf>,
-    /// Scoped to this binding, so a new id or execution starts `Unknown`.
-    #[serde(default, skip_serializing_if = "ConversationExistence::is_unknown")]
-    pub existence: ConversationExistence,
 }
 
 impl ConversationBinding {
@@ -121,7 +101,6 @@ impl ConversationBinding {
             execution: None,
             provenance: ConversationProvenance::Unknown,
             transcript_path: None,
-            existence: ConversationExistence::Unknown,
         }
     }
 
@@ -3519,27 +3498,6 @@ impl Instance {
     }
 }
 
-/// Equal bindings, tolerating what a worker's `present` or `absent` report changes:
-/// `existence`, and the confirmation of a preallocated id.
-fn binding_survives_report(
-    expected: Option<&ConversationBinding>,
-    stored: Option<&ConversationBinding>,
-) -> bool {
-    match (expected, stored) {
-        (None, None) => true,
-        (Some(expected), Some(stored)) => {
-            expected.session_id == stored.session_id
-                && expected.execution == stored.execution
-                && expected.transcript_path == stored.transcript_path
-                && (expected.provenance == stored.provenance
-                    || (expected.provenance == ConversationProvenance::Preallocated
-                        && stored.provenance == ConversationProvenance::Observed
-                        && stored.existence == ConversationExistence::Present))
-        }
-        _ => false,
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationState {
     pub tool: String,
@@ -3595,10 +3553,7 @@ impl ConversationState {
     fn matches_context(&self, instance: &Instance) -> bool {
         self.tool == instance.tool
             && self.session_id == instance.agent_session_id
-            && binding_survives_report(
-                self.binding.as_ref(),
-                instance.agent_session_binding.as_ref(),
-            )
+            && self.binding == instance.agent_session_binding
             && self.resume_binding == instance.resume_binding
             && self.active == instance.active_execution
             && self.pi_session_path == instance.pi_session_path
@@ -3831,7 +3786,6 @@ impl Instance {
             execution: Some(execution),
             provenance: ConversationProvenance::Asserted,
             transcript_path,
-            ..Default::default()
         })
     }
 
@@ -4473,7 +4427,7 @@ sandbox = "unsupported"
     }
 
     #[test]
-    fn declared_preassigned_capture_mints_and_resumes_unless_reported_absent() {
+    fn declared_preassigned_capture_mints_then_resumes_with_existing() {
         let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
             r#"
 id = "acme.pre"
@@ -4512,18 +4466,18 @@ sandbox = "unsupported"
             std::iter::empty(),
         )
         .unwrap();
-        let binding = ExecutionBinding {
-            agent: "pre-agent".into(),
-            stores: Vec::new(),
-            configuration: Vec::new(),
-            cwd: PathBuf::from("/tmp/x"),
-            cwd_filesystem: "host".into(),
-            filesystem: "host".into(),
-            exported_default_store: None,
-        };
+        let cwd = PathBuf::from("/tmp/x");
         let execution = NativeExecution {
             agent: NativeAgent::Declared(declared),
-            binding: binding.clone(),
+            binding: ExecutionBinding {
+                agent: "pre-agent".into(),
+                stores: Vec::new(),
+                configuration: Vec::new(),
+                cwd: cwd.clone(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            },
             routing: Vec::new(),
             case_insensitive_routing: &[],
             omp: None,
@@ -4531,7 +4485,7 @@ sandbox = "unsupported"
                 launch_id: "launch".into(),
                 environment: Default::default(),
                 raw_environment: Vec::new(),
-                cwd: PathBuf::from("/tmp/x"),
+                cwd,
                 profile: "default".into(),
                 container: None,
                 docker_env: None,
@@ -4556,49 +4510,11 @@ sandbox = "unsupported"
         assert!(crate::session::capture::is_valid_session_id(
             &fresh.expect("a fresh preassigned launch mints an id")
         ));
-        for (existence, resumes) in [
-            (ConversationExistence::Unknown, true),
-            (ConversationExistence::Present, true),
-            (ConversationExistence::Absent, false),
-        ] {
-            inst.agent_session_id = Some("stored-id".into());
-            inst.agent_session_binding = Some(ConversationBinding {
-                session_id: "stored-id".into(),
-                execution: Some(binding.clone()),
-                provenance: ConversationProvenance::Observed,
-                existence,
-                ..Default::default()
-            });
-            assert_eq!(
-                inst.acquire_session_id_with(Some(&execution), &|_| None),
-                (Some("stored-id".into()), resumes),
-                "{existence:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_worker_report_does_not_break_the_launch_fence() {
-        let mut inst = Instance::new("pre", "/tmp/x");
-        inst.agent_session_id = Some("sid".into());
-        inst.agent_session_binding = Some(ConversationBinding {
-            session_id: "sid".into(),
-            provenance: ConversationProvenance::Preallocated,
-            ..Default::default()
-        });
-        let fenced = inst.conversation_state();
-        let edit = |inst: &mut Instance, f: &dyn Fn(&mut ConversationBinding)| {
-            f(inst.agent_session_binding.as_mut().unwrap());
-        };
-        edit(&mut inst, &|b| b.existence = ConversationExistence::Absent);
-        assert!(fenced.matches_context(&inst));
-        edit(&mut inst, &|b| {
-            b.existence = ConversationExistence::Present;
-            b.provenance = ConversationProvenance::Observed;
-        });
-        assert!(fenced.matches_context(&inst));
-        edit(&mut inst, &|b| b.session_id = "other".into());
-        assert!(!fenced.matches_context(&inst));
+        inst.agent_session_id = Some("stored-id".into());
+        assert_eq!(
+            inst.acquire_session_id_with(Some(&execution), &|_| None),
+            (Some("stored-id".into()), true)
+        );
     }
 
     #[test]
@@ -4836,7 +4752,6 @@ sandbox = "pane_scoped"
             execution: Some(recorded.clone()),
             provenance: ConversationProvenance::Observed,
             transcript_path: Some(transcript),
-            ..Default::default()
         });
 
         // A default restart keeps the recorded store and still validates.
@@ -5104,7 +5019,6 @@ sandbox = "unsupported"
             }),
             provenance: ConversationProvenance::Observed,
             transcript_path: Some(temp.path().join("transcript.jsonl")),
-            ..Default::default()
         };
         let marker = |binding: &ConversationBinding| {
             binding
@@ -5294,7 +5208,6 @@ sandbox = "unsupported"
                 }),
                 provenance: provenance.clone(),
                 transcript_path: None,
-                ..Default::default()
             };
             assert_eq!(
                 transcript_confirms_reserved_claude_conversation(&binding, container_cwd),
@@ -5601,7 +5514,6 @@ sandbox = "unsupported"
             execution: Some(binding(vec![location(&config)], vec![config.clone()])),
             provenance: ConversationProvenance::Observed,
             transcript_path: Some(transcript),
-            ..Default::default()
         });
         let launch = |configuration: &std::path::Path| {
             binding(vec![location(configuration)], vec![store.clone()])

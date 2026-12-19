@@ -231,7 +231,6 @@ fn shared_account_roots_carry_the_selected_external_store() {
             filesystem: "host".into(),
             exported_default_store: None,
         }),
-        ..Default::default()
     });
     let swap = classify(&instance, &profile, "b");
     let ToolSwap::KeepConversation(Some(carry)) = swap else {
@@ -317,7 +316,6 @@ fn fork_parent_carry_relocates_a_cross_store_parent() {
             filesystem: "host".into(),
             exported_default_store: None,
         }),
-        ..Default::default()
     };
     let fork = |agent: &str| {
         let mut child = Instance::new("fork", project.to_str().unwrap());
@@ -445,7 +443,6 @@ fn carry_preserves_known_conversation_already_in_destination() {
             filesystem: "host".into(),
             exported_default_store: None,
         }),
-        ..Default::default()
     });
     let ToolSwap::KeepConversation(Some(carry)) = classify(&instance, &profile, "b") else {
         panic!("different configured roots must plan a carry");
@@ -506,7 +503,6 @@ fn carry_refuses_unproven_destination_before_writing() {
             filesystem: "host".into(),
             exported_default_store: None,
         }),
-        ..Default::default()
     });
     let mut violations = Vec::new();
     for (tool, directory, command) in [

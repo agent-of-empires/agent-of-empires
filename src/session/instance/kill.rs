@@ -1273,7 +1273,6 @@ mod tests {
                     execution: Some(pinned),
                     provenance: ConversationProvenance::Asserted,
                     transcript_path: None,
-                    ..Default::default()
                 });
                 instance.set_agent_conversation(
                     Some(sid.clone()),
@@ -1282,7 +1281,6 @@ mod tests {
                         execution: Some(binding.clone()),
                         provenance: ConversationProvenance::Observed,
                         transcript_path: None,
-                        ..Default::default()
                     }),
                     None,
                 );
@@ -1459,7 +1457,6 @@ mod tests {
             execution: Some(execution.clone()),
             provenance: crate::session::ConversationProvenance::Asserted,
             transcript_path: None,
-            ..Default::default()
         });
         execution.cwd = home.path().join("elsewhere");
         inst.set_agent_conversation(
@@ -1469,7 +1466,6 @@ mod tests {
                 execution: Some(execution.clone()),
                 provenance: crate::session::ConversationProvenance::Observed,
                 transcript_path: None,
-                ..Default::default()
             }),
             None,
         );
