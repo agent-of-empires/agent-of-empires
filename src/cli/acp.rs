@@ -636,6 +636,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
+        exit_unless_ok(overall);
         return Ok(());
     }
 
@@ -699,10 +700,14 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     println!();
     println!("Overall: {}", overall);
 
+    exit_unless_ok(overall);
+    Ok(())
+}
+
+fn exit_unless_ok(overall: &str) {
     if overall != "ok" {
         std::process::exit(if overall == "partial" { 2 } else { 1 });
     }
-    Ok(())
 }
 
 fn agent_mark(entry: &AgentDoctorEntry) -> &'static str {
