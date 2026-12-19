@@ -247,6 +247,10 @@ pub(crate) fn tmux_command() -> Command {
         }
         None => {}
     }
+    // The first command starts the server, which gives its environment to every pane.
+    for name in env::SECRET_ENV {
+        cmd.env_remove(name);
+    }
     // Attach runs while aoe ignores SIGINT/SIGQUIT, and SIG_IGN survives exec;
     // restore defaults so Ctrl+C still works in a hung tmux child.
     #[cfg(unix)]

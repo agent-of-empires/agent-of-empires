@@ -28,6 +28,7 @@ pub(crate) use crate::daemon::status::{daemon_status, DaemonStatus};
 use crate::server::exposure_auth::{
     host_is_localhost, validate_auth_combination, validate_remote_passphrase,
 };
+use crate::tmux::env::SECRET_ENV;
 use anyhow::{bail, Context, Result};
 use clap::builder::{EnumValueParser, TypedValueParser};
 use clap::{Args, ValueEnum};
@@ -1425,8 +1426,9 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     let _serve_lock = serve_lock;
 
     let _lifetime = transaction.lifetime()?;
-    clear_tmux_secrets().await;
     apply_cityhall_bundle(args.bundle_token.take()).await?;
+    // After the bundle, which can name the tmux server: the first tmux command settles it.
+    clear_tmux_secrets().await;
 
     tracing::info!(
         target: "serve.daemon",
@@ -1489,13 +1491,6 @@ const BUNDLE_URL_ENV: &str = "AOE_CITYHALL_BUNDLE_URL";
 /// Bearer token for [`BUNDLE_URL_ENV`]. CityHall issues one per workspace.
 const BUNDLE_TOKEN_ENV: &str = "AOE_CITYHALL_BUNDLE_TOKEN";
 const PASSPHRASE_ENV: &str = "AOE_SERVE_PASSPHRASE";
-/// Credentials no process the Daemon spawns may inherit. The last two are for Clients only.
-const SECRET_ENV: [&str; 4] = [
-    PASSPHRASE_ENV,
-    BUNDLE_TOKEN_ENV,
-    "AOE_DAEMON_TOKEN",
-    "AOE_DAEMON_PASSPHRASE",
-];
 
 /// A tmux server that outlived an older Daemon still hands [`SECRET_ENV`] to new panes.
 async fn clear_tmux_secrets() {

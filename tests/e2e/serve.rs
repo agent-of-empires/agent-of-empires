@@ -2112,6 +2112,7 @@ fn serve_keeps_its_secrets_out_of_panes() {
 }
 
 /// The launching command tells when tmux keeps the credentials, and the Daemon still starts.
+/// It asks tmux only once the bundle, which can name the server, is applied.
 #[test]
 #[parallel]
 fn serve_tells_when_tmux_keeps_its_secrets() {
@@ -2119,15 +2120,23 @@ fn serve_tells_when_tmux_keeps_its_secrets() {
     let mut h = TuiTestHarness::new("serve_secrets_kept");
     h.stop_daemon_on_drop();
     let tmux = which::which("tmux").expect("resolve tmux before installing the shim");
+    let bundle = app_dir_in(h.home_path()).join("cityhall-bundle.toml");
+    let first = h.home_path().join("first-asked");
     let shim = h.install_path_command("tmux").join("tmux");
     std::fs::write(
         shim,
         format!(
-            "#!/bin/sh\ncase \"$*\" in *'set-environment -g -u'*) echo refused >&2; exit 1;; esac\nexec '{}' \"$@\"\n",
-            tmux.display()
+            "#!/bin/sh\n[ -e '{first}' ] || {{ [ -e '{bundle}' ] && echo after || echo before; }} > '{first}'\n\
+             case \"$*\" in *'set-environment -g -u'*) echo refused >&2; exit 1;; esac\n\
+             exec '{tmux}' \"$@\"\n",
+            first = first.display(),
+            bundle = bundle.display(),
+            tmux = tmux.display()
         ),
     )
     .expect("write tmux shim");
+    let (bundle_url, _request) = serve_one_bundle();
+    h.set_env("AOE_CITYHALL_BUNDLE_URL", &bundle_url);
     h.set_env("AOE_SERVE_PASSPHRASE", "e2e-made-up-passphrase");
     let port = pick_free_port().to_string();
     let output = h.run_cli(&["serve", "--no-open", "--port", &port]);
@@ -2138,6 +2147,7 @@ fn serve_tells_when_tmux_keeps_its_secrets() {
         "{told}"
     );
     assert!(!told.contains("e2e-made-up-passphrase"));
+    assert_eq!(std::fs::read_to_string(first).unwrap(), "after\n");
     h.run_cli_ok(&["serve", "--stop"]);
 }
 

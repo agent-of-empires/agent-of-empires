@@ -3,6 +3,14 @@
 use anyhow::bail;
 use std::collections::{HashMap, HashSet};
 
+/// Credentials no agent may inherit. The last two are for Clients only.
+pub(crate) const SECRET_ENV: [&str; 4] = [
+    "AOE_SERVE_PASSPHRASE",
+    "AOE_CITYHALL_BUNDLE_TOKEN",
+    "AOE_DAEMON_TOKEN",
+    "AOE_DAEMON_PASSPHRASE",
+];
+
 pub const AOE_INSTANCE_ID_KEY: &str = "AOE_INSTANCE_ID";
 pub const AOE_CAPTURED_SESSION_ID_KEY: &str = "AOE_CAPTURED_SESSION_ID";
 pub const AOE_OMP_CAPTURE_META_KEY: &str = "AOE_OMP_CAPTURE_META";
@@ -313,6 +321,19 @@ mod tests {
 
     fn marked(index: usize, body: &str) -> String {
         format!("{BATCH_MARKER}{index}\n{body}")
+    }
+
+    #[test]
+    fn a_tmux_command_hands_no_secret_to_a_server_it_starts() {
+        let command = crate::tmux::tmux_command();
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name)
+            .collect();
+        for name in SECRET_ENV {
+            assert!(removed.contains(&name.as_ref()), "{name}");
+        }
     }
 
     #[test]
