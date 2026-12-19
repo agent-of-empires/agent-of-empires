@@ -421,10 +421,11 @@ const storeDismissal = (key: string) => safeSetItem(key, JSON.stringify({ savedA
 function syncDismissedLabels(sessionId: string, ids: readonly string[]): void {
   const before = storedDismissals.get(sessionId) ?? [];
   if (ids === before) return;
-  storedDismissals.set(sessionId, ids);
   const key = (id: string) => labelledPrefix(sessionId) + id;
   removePersisted(() => before.filter((id) => !ids.includes(id)).map(key));
-  for (const id of ids) if (!before.includes(id)) storeDismissal(key(id));
+  // Left untracked when the write fails, so the next sync retries it.
+  const failed = ids.filter((id) => !before.includes(id) && !storeDismissal(key(id)));
+  storedDismissals.set(sessionId, failed.length === 0 ? ids : ids.filter((id) => !failed.includes(id)));
 }
 
 /** Reading renews the entries, so they expire only with a Session nobody opens. */

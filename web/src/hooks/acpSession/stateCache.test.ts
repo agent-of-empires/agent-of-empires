@@ -616,6 +616,20 @@ describe("Not sent and Not confirmed rows", () => {
     expect((await reload()).loadPersistedState("dismissed")?.dismissedLabelIds ?? []).toEqual([]);
   });
 
+  it("stores a dismissal on the next sync when the first write finds storage full", async () => {
+    const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), notSent: true }]);
+    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1" });
+    cacheSet("dismissed-full", before);
+    const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw quotaError();
+    });
+    cacheSet("dismissed-full", dismissed);
+    spy.mockRestore();
+    expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabelIds ?? []).toEqual([]);
+    cacheSet("dismissed-full", { ...dismissed, lastSeq: 1 });
+    expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabelIds).toEqual(["p1"]);
+  });
+
   it("keeps a dismissal when another tab drops its Not sent row later", async () => {
     const landed = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), notSent: true }]);
     cacheSet("two-tabs", withOptimistic([labelled("p1", "notSent")]));

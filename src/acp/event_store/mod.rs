@@ -145,6 +145,8 @@ pub struct EventStore {
     floor_fails: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     through_fails: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    handoffs_fail: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
 }
@@ -285,6 +287,8 @@ impl EventStore {
             floor_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             through_fails: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            handoffs_fail: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
             _temp_directory: None,
         })
@@ -416,6 +420,13 @@ impl EventStore {
     #[cfg(test)]
     pub(crate) fn test_fail_through_reads(&self) {
         self.through_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make `handoffs_after` fail while other reads keep working.
+    #[cfg(test)]
+    pub(crate) fn test_fail_handoff_reads(&self) {
+        self.handoffs_fail
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 

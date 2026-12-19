@@ -276,7 +276,8 @@ impl EventStore {
     }
 
     /// The failed handoffs after `seq`, and the prompts sent again after failing, in order.
-    pub fn handoffs_after(&self, session_id: &str, seq: u64) -> Vec<Event> {
+    /// `None` when the read failed.
+    pub fn handoffs_after(&self, session_id: &str, seq: u64) -> Option<Vec<Event>> {
         let what = "handoffs_after";
         let sql = format!(
             "SELECT event_json, seq FROM acp_events
@@ -289,9 +290,20 @@ impl EventStore {
                    WHERE session_id = ?1 AND discriminant = 'PromptHandoffFailed')
              ORDER BY seq"
         );
-        let events = query_strings(&self.reader(), &sql, what, session_id);
+        #[cfg(test)]
+        let sql = if self.handoffs_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            "SELECT injected".into()
+        } else {
+            sql
+        };
+        let rows = self.reader().prepare(&sql).and_then(|mut statement| {
+            statement
+                .query_map(params![session_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        });
+        let events = logged(rows, what, session_id)?;
         let decode = |json: &String| decode_logged(json, session_id, what);
-        events.iter().filter_map(decode).collect()
+        Some(events.iter().filter_map(decode).collect())
     }
 
     /// Text of the session's first `UserPromptSent`.

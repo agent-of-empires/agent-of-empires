@@ -550,7 +550,10 @@ pub async fn acp_replay(
             model.apply_recorded_event(*seq, event, recorded.get(seq).copied());
         }
         if let Some((last, _)) = page.events.last().filter(|(seq, _)| *seq < highest_seq) {
-            for event in state.acp_event_store.handoffs_after(&id, *last) {
+            let Some(later) = state.acp_event_store.handoffs_after(&id, *last) else {
+                return blocking_failed("replay read failed", "later handoffs");
+            };
+            for event in later {
                 model.observe_later_handoff(&event);
             }
         }
@@ -1389,6 +1392,33 @@ done
         .await
         .into_response();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn a_rows_page_fails_when_the_handoffs_after_it_cannot_be_read() {
+        let (state, id) = state_with_log(&numbered(vec![prompt("a"), prompt("b")]));
+        state.acp_event_store.test_fail_handoff_reads();
+        for (limit, status) in [
+            (1, StatusCode::INTERNAL_SERVER_ERROR),
+            // Nothing comes after the last page, so it needs no such read.
+            (2, StatusCode::OK),
+        ] {
+            let q = ReplayQuery {
+                since: 0,
+                limit: Some(limit),
+                before: None,
+                view: Some("rows".into()),
+                history_identity: None,
+            };
+            let resp = acp_replay(
+                State(Arc::clone(&state)),
+                Path(id.clone()),
+                axum::extract::Query(q),
+            )
+            .await
+            .into_response();
+            assert_eq!(resp.status(), status, "limit {limit}");
+        }
     }
 
     #[tokio::test]
