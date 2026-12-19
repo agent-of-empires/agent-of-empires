@@ -436,6 +436,21 @@ impl DaemonClient {
         discard_bounded_body(&mut response).await
     }
 
+    /// `POST /api/daemon/replaced-binary`
+    pub async fn report_replaced_binary(
+        &self,
+        report: &serde_json::Value,
+    ) -> Result<(), DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("daemon/replaced-binary")
+            .map_err(|_| DaemonClientError::Transport)?;
+        let mut response = self
+            .request_response(self.http.post(url).json(report))
+            .await?;
+        discard_bounded_body(&mut response).await
+    }
+
     /// The daemon's own default profile, which can differ from this client's config.
     pub async fn default_profile(&self) -> Result<String, DaemonClientError> {
         let url = self

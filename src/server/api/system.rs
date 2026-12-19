@@ -2490,6 +2490,7 @@ pub struct ServerAbout {
     /// The Daemon's OS from its build target, as `std::env::consts::OS` names it
     /// (`"linux"`, `"macos"`), so a Client can offer settings that apply on one OS only.
     pub platform: &'static str,
+    pub replaced_binary: Option<super::replaced_binary::ReplacedBinaryStatus>,
 }
 
 pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> {
@@ -2497,6 +2498,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
     let passphrase_enabled = state.login_manager.is_enabled();
     let auth_mode =
         crate::server::resolve_auth_mode(&state.token_manager, &state.login_manager).await;
+    let replaced_binary = super::replaced_binary::replaced_binary_status(&state).await;
     let _namespace = state.profile_namespace.read().await;
     let profile = state.served_profile().to_string();
     let acp_cfg = crate::session::config::profile_config::resolve_config_or_warn(&profile).acp;
@@ -2540,6 +2542,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         sleep_inhibit,
         create_boot_id: state.create_progress.boot_id().to_string(),
         platform: std::env::consts::OS,
+        replaced_binary,
     })
 }
 

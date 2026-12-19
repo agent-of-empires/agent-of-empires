@@ -20,6 +20,7 @@ pub(crate) mod plugin_settings;
 pub mod plugins;
 mod projects;
 mod queue;
+pub(crate) mod replaced_binary;
 mod sandbox_image;
 mod sandbox_login;
 pub(crate) mod sessions;
@@ -71,6 +72,7 @@ pub use plugins::{
     start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
+pub use replaced_binary::{report_replaced_binary, restart_daemon};
 #[cfg(test)]
 pub(crate) use sandbox_image::status_generation_for_test as sandbox_image_status_generation_for_test;
 pub(crate) use sandbox_image::{
@@ -638,6 +640,11 @@ mod tests {
             &["create_project", "delete_project", "update_project"],
         ),
         (
+            "replaced_binary.rs",
+            include_str!("replaced_binary.rs"),
+            &["restart_daemon"],
+        ),
+        (
             "sandbox_image.rs",
             include_str!("sandbox_image.rs"),
             &[
@@ -858,6 +865,12 @@ mod tests {
             "/api/suggestions/prepare",
             "api::prepare_suggestion",
             "Resolves a wizard prefill; mutates nothing.",
+        ),
+        (
+            "POST",
+            "/api/daemon/replaced-binary",
+            "api::report_replaced_binary",
+            "The report is held in memory and writes nothing to disk, so read-only accepts it.",
         ),
         (
             "POST",
