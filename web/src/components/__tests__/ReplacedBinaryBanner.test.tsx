@@ -168,12 +168,26 @@ describe("ReplacedBinaryBanner restart", () => {
     expect(restartButton()?.disabled).toBe(true);
   });
 
-  it("hides a refusal once the Daemon reports restarting", async () => {
+  it("drops a refusal once the Daemon reports restarting, even after that restart fails", async () => {
     mockRestart(() => refusal(409, "daemon_restart_unavailable"));
     const { container, rerenderWith } = mount();
     press(/^restart$/i);
     await waitFor(() => expect(container.textContent).toMatch(/didn't start/));
     rerenderWith({ restarting: true });
+    expect(container.textContent).not.toMatch(/didn't start/);
+    rerenderWith({ restarting: false, restart_failure: "exec failed" });
+    expect(container.textContent).not.toMatch(/didn't start/);
+  });
+
+  it("shows a report_changed line on the report its re-read brings, and drops it on a later one", async () => {
+    mockRestart(() => refusal(409, "report_changed"));
+    const refreshed = { replaced_binary: status({ report_id: 8 }) } as ServerAbout;
+    const { container, rerenderWith } = mount({}, true, { refreshed });
+    press(/^restart$/i);
+    await waitFor(() => expect(restartButton()?.disabled).toBe(false));
+    rerenderWith({ report_id: 8 });
+    expect(container.textContent).toMatch(/didn't start because the Daemon changed/);
+    rerenderWith({ report_id: 9 });
     expect(container.textContent).not.toMatch(/didn't start/);
   });
 

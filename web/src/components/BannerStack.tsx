@@ -47,7 +47,6 @@ export function BannerStack({
   else if (about.replaced)
     top = (
       <ReplacedBinaryBanner
-        key={about.replaced.status.report_id}
         replaced={about.replaced}
         restartRequested={restartRequested}
         onRestartAccepted={about.restartAccepted}

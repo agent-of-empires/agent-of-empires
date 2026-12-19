@@ -139,6 +139,7 @@ describe("useAboutWatch restart state", () => {
     const reads = fetchAbout.mock.calls.length;
     act(() => noteDaemonChanged());
     expect(result.current.restartRequested).toBe(false);
+    expect(result.current.replaced).toBeNull();
     expect(fetchAbout).toHaveBeenCalledTimes(reads + 1);
   });
 
@@ -164,6 +165,7 @@ describe("useAboutWatch restart state", () => {
     await advance(0);
     act(() => result.current.restartAccepted());
     expect(fetchAbout).toHaveBeenCalledTimes(2);
+    expect(fetchAbout.mock.calls[1][0]).toBeInstanceOf(AbortSignal);
     await advance(2_000);
     expect(fetchAbout).toHaveBeenCalledTimes(3);
   });

@@ -21,10 +21,6 @@ export interface AboutWatch {
   refresh(): Promise<ServerAbout | null>;
 }
 
-function readIfVisible(read: (force: boolean) => Promise<ServerAbout | null>) {
-  if (document.visibilityState === "visible") void read(true);
-}
-
 export function useAboutWatch(): AboutWatch {
   const [updatedTo, setUpdatedTo] = useState<string | null>(null);
   const [about, setAbout] = useState<ServerAbout | null>(null);
@@ -80,7 +76,9 @@ export function useAboutWatch(): AboutWatch {
       }
       void read(true);
     });
-    const poll = window.setInterval(() => readIfVisible(read), POLL_MS);
+    const poll = window.setInterval(() => {
+      if (document.visibilityState === "visible") void read(true);
+    }, POLL_MS);
     return () => {
       cancelled = true;
       document.removeEventListener("visibilitychange", onVisibility);

@@ -4,11 +4,11 @@ import { isQuickTunnelHost } from "../lib/quickTunnel";
 import { BUTTON_INLINE } from "../lib/surfaces";
 import { CopyCommand, RESTART_COMMAND } from "./UpdateBanner";
 
-type Refusal = "daemon-changed" | "not-started" | "failed" | null;
+type Refusal = "daemon-changed" | "not-started" | "failed";
 
 const GATEWAY_STATUSES = [0, 502, 503, 504];
 
-const REFUSAL_TEXT: Record<NonNullable<Refusal>, string> = {
+const REFUSAL_TEXT: Record<Refusal, string> = {
   "daemon-changed": "The restart didn't start because the Daemon changed. Check the banner and try again.",
   "not-started": "The restart didn't start. Check the banner and try again.",
   failed: "The restart couldn't start. Try again.",
@@ -37,35 +37,41 @@ export function ReplacedBinaryBanner({
 }) {
   const { status, daemonVersion, restartable } = replaced;
   const [sending, setSending] = useState(false);
-  const [asking, setAsking] = useState(false);
+  const [askingFor, setAskingFor] = useState<number | null>(null);
   const [confirmedReport, setConfirmedReport] = useState<number | null>(null);
-  const [refusal, setRefusal] = useState<Refusal>(null);
+  // Held per report: a 409 report_changed belongs to the report its re-read brings, any other refusal to the one sent.
+  const [refusal, setRefusal] = useState<{ kind: Refusal; report: number } | null>(null);
+  if (status.restarting && refusal) setRefusal(null);
   const quickTunnel = isQuickTunnelHost(window.location.hostname);
+  const asking = askingFor === status.report_id;
+  const shownRefusal = refusal?.report === status.report_id ? refusal.kind : null;
 
   const send = async () => {
+    const report = status.report_id;
+    const refuse = (kind: Refusal, about?: ServerAbout | null) =>
+      setRefusal({ kind, report: about?.replaced_binary?.report_id ?? report });
     setRefusal(null);
     setSending(true);
-    const result = await restartDaemon(status.report_id);
+    const result = await restartDaemon(report);
     if (result.ok) onRestartAccepted();
     else if (result.status === 409) {
-      setRefusal(result.code === "report_changed" ? "daemon-changed" : "not-started");
-      void onRefresh();
-    } else if (result.status === 500) setRefusal("failed");
+      refuse(result.code === "report_changed" ? "daemon-changed" : "not-started", await onRefresh());
+    } else if (result.status === 500) refuse("failed");
     else if (GATEWAY_STATUSES.includes(result.status)) {
       const about = await onRefresh();
       if (about?.replaced_binary?.restarting) onRestartAccepted();
-      else if (about) setRefusal("not-started");
+      else if (about) refuse("not-started", about);
     }
     setSending(false);
   };
 
   const onRestart = () => {
-    if (quickTunnel && confirmedReport !== status.report_id) setAsking(true);
+    if (quickTunnel && confirmedReport !== status.report_id) setAskingFor(status.report_id);
     else void send();
   };
 
   const onConfirm = () => {
-    setAsking(false);
+    setAskingFor(null);
     setConfirmedReport(status.report_id);
     void send();
   };
@@ -99,9 +105,9 @@ export function ReplacedBinaryBanner({
               <span>on the machine running AoE.</span>
             </div>
           )}
-          {refusal && !status.restarting && (
+          {shownRefusal && (
             <div data-banner-line className={lineClass}>
-              <span>{REFUSAL_TEXT[refusal]}</span>
+              <span>{REFUSAL_TEXT[shownRefusal]}</span>
             </div>
           )}
           {status.restarting ? (
@@ -118,7 +124,7 @@ export function ReplacedBinaryBanner({
                   <button type="button" onClick={onConfirm} className={BUTTON_INLINE}>
                     Restart anyway
                   </button>
-                  <button type="button" onClick={() => setAsking(false)} className={BUTTON_INLINE}>
+                  <button type="button" onClick={() => setAskingFor(null)} className={BUTTON_INLINE}>
                     Cancel
                   </button>
                 </>
