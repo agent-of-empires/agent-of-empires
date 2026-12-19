@@ -49,7 +49,7 @@ jobs:
       - name: Install agg
         run: |
           AGG_VERSION="1.7.0"
-          curl -fsSL "https://github.com/asciinema/agg/releases/download/v${AGG_VERSION}/agg-x86_64-unknown-linux-gnu" -o /usr/local/bin/agg
+          curl -fsSL --connect-timeout 20 --retry 5 --retry-all-errors "https://github.com/asciinema/agg/releases/download/v${AGG_VERSION}/agg-x86_64-unknown-linux-gnu" -o /usr/local/bin/agg
           chmod +x /usr/local/bin/agg
 
       - name: Verify recording tools

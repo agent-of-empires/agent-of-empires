@@ -51,7 +51,9 @@ jobs:
           MERGE: ${{ github.event.pull_request.merge_commit_sha }}
         run: |
           set -euo pipefail
-          git fetch -q origin "refs/pull/$PR/head"
+          # A stalled connection holds git for 300 s.
+          retry() { timeout 60 "$@" || timeout 60 "$@" || timeout 60 "$@"; }
+          retry git fetch -q origin "refs/pull/$PR/head"
           BASE="$(git merge-base FETCH_HEAD "$MERGE~1")"
           MISSED="$(git log --oneline "$BASE..$MERGE~1")"
           if [ -n "$MISSED" ]; then
