@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::codex::{read_codex_config, with_codex_config_lock, write_codex_config};
 use super::config_io::{
-    object_at, parse_json_or_empty, resolved, with_config_lock_policy, SymlinkPolicy,
+    object_at, parse_json_or_empty, same_destination, with_config_lock_policy, SymlinkPolicy,
 };
 use super::resolve_config_dir_override;
 
@@ -295,18 +295,18 @@ pub fn is_other_builtin_trust_file(
         ),
         ("gemini", home.join(".gemini"), "trustedFolders.json"),
     ];
-    let same = |a: &Path, b: &Path| resolved(a) == resolved(b);
     builtin
         .iter()
         .filter(|(name, ..)| *name != agent_name)
         .any(|(name, dir, file)| {
-            same(path, &dir.join(file))
+            same_destination(path, &dir.join(file))
                 || session
                     .agent_config_dir_for(name, home)
-                    .is_some_and(|dir| same(path, &dir.join(file)))
+                    .is_some_and(|dir| same_destination(path, &dir.join(file)))
         })
         || (agent_name != "gemini"
-            && from_env("GEMINI_CLI_TRUSTED_FOLDERS_PATH").is_some_and(|file| same(path, &file)))
+            && from_env("GEMINI_CLI_TRUSTED_FOLDERS_PATH")
+                .is_some_and(|file| same_destination(path, &file)))
 }
 
 /// Writes a declared (plugin or bundled fallback) trust leaf, with the project path as one object key.
@@ -697,6 +697,7 @@ mod tests {
             ),
             (home.join(".codex/config.toml"), &[][..], "example", true),
             (home.join(".claude.json"), &[][..], "claude", false),
+            (home.join(".CLAUDE.json"), &[][..], "example", true),
             (home.join(".example.json"), &[][..], "example", false),
             // An alias of a built-in's directory, before its file exists.
             (

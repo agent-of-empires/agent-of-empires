@@ -194,7 +194,8 @@ pub(crate) use types::{
 use hooks::host_launch_env_prefix;
 pub(crate) use hooks::{
     host_hook_agent, host_hook_declared_agent, host_hook_disclosure,
-    host_hook_disclosure_config_with_repo, host_hook_post_install_notes, HostHookDisclosure,
+    host_hook_disclosure_config_with_repo, host_hook_post_install_notes,
+    sidecar_host_config_path_for, HostHookDisclosure,
 };
 use launch_command::{
     append_resume_flags, build_fork_flags, parse_launch_command, shell_stdin_command,
