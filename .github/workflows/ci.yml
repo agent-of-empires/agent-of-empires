@@ -278,7 +278,13 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/toolchain-editor"
           "$RUNNER_TEMP/toolchain-editor/bin/python" -m pip install --require-hashes -r .github/scripts/requirements-toolchain.txt
           "$RUNNER_TEMP/toolchain-editor/bin/python" .github/scripts/update-rust-toolchain.py --self-test
+      # The second run decides: the first may have lost its connection while
+      # cloning the advisory database.
       - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+        id: deny
+        continue-on-error: true
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+        if: steps.deny.outcome == 'failure'
 
   docs:
     # Also the skill check: both build xtask.
