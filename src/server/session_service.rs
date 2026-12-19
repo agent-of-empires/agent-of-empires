@@ -3841,7 +3841,7 @@ impl std::fmt::Display for TerminalPromptBlocker {
             Self::FolderTrustRefused => f.write_str(
                 "Claude Code is asking whether to trust this folder although pre-trust is on, so \
                  the prompt was not typed. AoE could not mark the folder trusted; the Daemon log \
-                 says why (often an invalid ~/.claude.json, or a before_session hook that moves \
+                 may say why (often an invalid ~/.claude.json, or a before_session hook that moves \
                  CLAUDE_CONFIG_DIR or HOME). Trust the folder in the session, then send the prompt.",
             ),
             Self::BypassNotAccepted => f.write_str(
