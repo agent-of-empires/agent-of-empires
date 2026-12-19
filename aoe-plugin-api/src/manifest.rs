@@ -960,6 +960,17 @@ fn validate_config_dir_var(
     );
 }
 
+/// A reset or compact alias: `/` then ASCII letters, digits, `-` or `_`, one token.
+fn alias_ok(alias: &str) -> bool {
+    alias.len() <= crate::agent_integration::AGENT_PROFILE_ALIAS_MAX
+        && alias.strip_prefix('/').is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
 fn profile_list_ok(values: &[String], text_ok: impl Fn(&str) -> bool) -> bool {
     values.len() <= crate::agent_integration::AGENT_PROFILE_LIST_MAX
         && values.iter().all(|value| {
@@ -1155,7 +1166,8 @@ fn validate_agent_profile(
 ) {
     use crate::agent_integration::{
         AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_MCP_TITLE_SEPARATOR_MAX,
-        AGENT_PROFILE_LIST_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_PROFILE_ALIASES_MAX, AGENT_PROFILE_ALIAS_MAX, AGENT_PROFILE_LIST_MAX,
+        AGENT_PROFILE_MODE_ID_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
     };
     const AGENT_PROFILE_REGEX_QUANTIFIER_MAX: usize = 2;
     let cards = &profile.card_aliases;
@@ -1182,6 +1194,41 @@ fn validate_agent_profile(
             format!(
                 "agent_integrations[{i}].profile.{field} must hold at most {AGENT_PROFILE_LIST_MAX} \
                  unique, nonempty printable strings of at most {AGENT_PROFILE_STRING_MAX} bytes"
+            ),
+        );
+    }
+    for (field, aliases) in [
+        ("clear_aliases", &profile.clear_aliases),
+        ("compact_aliases", &profile.compact_aliases),
+    ] {
+        check(
+            aliases.len() <= AGENT_PROFILE_ALIASES_MAX && profile_list_ok(aliases, alias_ok),
+            format!(
+                "agent_integrations[{i}].profile.{field} must hold at most {AGENT_PROFILE_ALIASES_MAX} \
+                 unique `/` commands of 2..={AGENT_PROFILE_ALIAS_MAX} bytes, each `/` then ASCII \
+                 letters, digits, `-` or `_`"
+            ),
+        );
+    }
+    check(
+        !profile
+            .clear_aliases
+            .iter()
+            .any(|alias| profile.compact_aliases.contains(alias)),
+        format!(
+            "agent_integrations[{i}].profile.clear_aliases and compact_aliases must not overlap"
+        ),
+    );
+    if let Some(mode) = &profile.yolo_mode_id {
+        check(
+            !mode.is_empty()
+                && mode.len() <= AGENT_PROFILE_MODE_ID_MAX
+                && mode
+                    .chars()
+                    .all(|c| declaration_character_ok(c) && !c.is_whitespace()),
+            format!(
+                "agent_integrations[{i}].profile.yolo_mode_id must be one printable token of \
+                 1..={AGENT_PROFILE_MODE_ID_MAX} bytes"
             ),
         );
     }
@@ -2577,6 +2624,18 @@ impl PluginManifest {
                         "agent_integrations[{i}].profile.mcp_title_separator requires api_version >= 49"
                     ),
                 );
+                if profile.declares_execution() {
+                    check(
+                        self.api_version >= 56,
+                        format!(
+                            "agent_integrations[{i}].profile execution fields require api_version >= 56"
+                        ),
+                    );
+                    check(
+                        integration.acp.is_some(),
+                        format!("agent_integrations[{i}].profile execution fields require acp"),
+                    );
+                }
                 validate_agent_profile(i, profile, &mut check);
             }
             if let Some(acp) = &integration.acp {

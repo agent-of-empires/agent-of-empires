@@ -1122,14 +1122,50 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
         "key = \"x\"\n",
         "oneshot_gate = \"x\"\n",
         "fullscreen_probe = \"x\"\n",
-        "clear_aliases = [\"/clear\"]\n",
-        "compact_aliases = [\"/compact\"]\n",
-        "clear_requires_driven_reset = true\n",
-        "yolo_mode_id = \"bypass\"\n",
+        "native_config_agent = \"x\"\n",
     ] {
         let body = PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}"));
         let err = PluginManifest::from_toml_str(&manifest(32, &body)).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{extra}: {err}");
+    }
+}
+
+#[test]
+fn agent_profile_execution_fields_need_api_53_acp_and_slash_tokens() {
+    const EXECUTION: &str = "[agent_integrations.profile]\nclear_aliases = [\"/reset\"]\n\
+        compact_aliases = [\"/squash\"]\nclear_requires_driven_reset = true\n\
+        yolo_mode_id = \"bypass\"\nlegacy_mode_fallback = false\n";
+    let body = acp_body(&format!("{EXECUTION}{ACP}"));
+    let profile = parse(56, &body).agent_integrations[0]
+        .profile
+        .clone()
+        .unwrap();
+    assert_eq!(profile.clear_aliases, ["/reset"]);
+    assert_eq!(profile.yolo_mode_id.as_deref(), Some("bypass"));
+    assert_eq!(profile.legacy_mode_fallback, Some(false));
+    let errors = invalid(55, &body);
+    let want = "profile execution fields require api_version >= 56";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    let errors = invalid(56, &agent(EXECUTION));
+    let want = "profile execution fields require acp";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    for (fields, want) in [
+        ("clear_aliases = [\"reset\"]", "clear_aliases"),
+        ("clear_aliases = [\"/re set\"]", "clear_aliases"),
+        ("compact_aliases = [\"/\"]", "compact_aliases"),
+        (
+            "clear_aliases = [\"/x\"]\ncompact_aliases = [\"/x\"]",
+            "overlap",
+        ),
+        ("yolo_mode_id = \"by pass\"", "yolo_mode_id"),
+    ] {
+        let body = acp_body(&format!("[agent_integrations.profile]\n{fields}\n{ACP}"));
+        let errors = invalid(56, &body);
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{fields}: {errors:?}"
+        );
     }
 }
 

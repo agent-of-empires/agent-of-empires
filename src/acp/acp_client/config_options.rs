@@ -419,10 +419,12 @@ mod tests {
         let codex = ids(&["read-only", "agent", "agent-full-access"]);
         let session = Some(ModeSetTarget::SessionMode);
         let claude_yolo = agent_profiles::resolve("claude")
+            .execution
             .yolo_mode_id
             .as_deref()
             .unwrap();
         let codex_yolo = agent_profiles::resolve("codex")
+            .execution
             .yolo_mode_id
             .as_deref()
             .unwrap();

@@ -119,6 +119,9 @@ pub struct AcpRunnerArgs {
     /// JSON `DeclaredCompat` the adapter is judged by.
     #[arg(long)]
     pub adapter_compat: Option<String>,
+    /// JSON `Execution` the daemon pinned for this runner.
+    #[arg(long)]
+    pub execution: Option<String>,
     /// Launch config the daemon wrote for the proxy; the runner removes it at exit.
     #[arg(long)]
     pub proxy_launch_config: Option<PathBuf>,
@@ -237,6 +240,12 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         .map(serde_json::from_str)
         .transpose()
         .context("parsing adapter compat")?;
+    record.execution = args
+        .execution
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .context("parsing execution")?;
     let (control_listener, mut agent_child, agent_stdin, agent_stdout, agent_stderr) =
         register_and_spawn_agent(&args, &record)?;
     let agent_started_at = std::time::Instant::now();
@@ -776,6 +785,7 @@ mod tests {
             proxy: None,
             degraded: None,
             adapter_compat: None,
+            execution: None,
             proxy_launch_config: None,
             agent_argv: vec!["sh".into(), "-c".into(), "printf born > agent-born".into()],
         };

@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `55`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `56`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -23,7 +23,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 55
+api_version = 56
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -34,7 +34,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `55`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `56`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -42,7 +42,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 56 and `acp`, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -165,7 +165,7 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 
 `[agent_integrations.profile]` declares how the web dashboard and TUI render the agent's structured view, with the field names of the host's built-in agent profile. It requires `api_version >= 35` and the entry's `command`. Every field is optional.
 
-- Reset and compact aliases, driven reset and the YOLO mode id are not declarable until the resolved ACP implementation (#5319); the daemon executes prompts with the core profile.
+- Execution (API 56, needs `acp` in the same entry): `clear_aliases` and `compact_aliases`, `clear_requires_driven_reset`, `yolo_mode_id`, `legacy_mode_fallback`. See [Execution fields](#execution-fields-api-56).
 - Capabilities: `supports_exit_plan_mode`, `supports_wakeup_tools`, `emits_heartbeat_keepalives`, `supports_subagents`, `todos`, `skills`, `mobile_monitor_only`.
 - Names: `parent_meta_namespaces`, `subagent_tool_names`, `mcp_prefixes`.
 - Tool cards: `card_aliases` with `execute`, `read`, `edit`, `delete`, `search`, `fetch`, `think`; `special_titles` with `skill_names`, `schedule_names`, `harness_names`, `workflow_names`.
@@ -178,11 +178,22 @@ The dashboard runs `memory_path_regex` only over a path of at most 1024 characte
 
 A custom agent the user configures with the same name as a plugin's tool shadows that tool, so the plugin's profile does not apply to it.
 
-The declaration sets the client profile's presentation fields. One it omits takes the neutral default, not a value from the host's profile for that agent: lists are empty, flags are off, and an omitted or empty `mcp_prefixes` is `["mcp__"]`. A plugin that replaces a bundled fallback such as Claude therefore restates every presentation field it needs. Separately, the host-owned fields always come from the host's profile for the agent id, the one the daemon executes with: the reset and compact aliases (including a reset alias the session configures), driven reset, YOLO mode id, legacy mode fallback and fullscreen probe. They are never declared.
+The declaration sets the client profile's presentation fields. One it omits takes the neutral default, not a value from the host's profile for that agent: lists are empty, flags are off, and an omitted or empty `mcp_prefixes` is `["mcp__"]`. A plugin that replaces a bundled fallback such as Claude therefore restates every presentation field it needs. Separately, the execution fields and the fullscreen probe come from the profile the daemon executes the session with, described below.
 
-A profile only changes the payload the web dashboard and TUI receive. The daemon keeps executing prompts (reset aliases, queue batching) with the host's own profile for the agent id, and a profile never makes an agent reviewed or affects approval-mode classification. A plugin profile gains that role once the resolved ACP implementation supplies provenance (#5319).
+The presentation fields only change the payload the web dashboard and TUI receive, and a profile never makes an agent reviewed.
 
-Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, one-shot capture patterns, native config agent and MCP env expansion are daemon-only and not declarable, as are the host-owned fields above.
+Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, one-shot capture patterns, native config agent, MCP handling and fullscreen probe are daemon-only and not declarable.
+
+#### Execution fields (API 56)
+
+The daemon executes a session's prompts with these fields, and the client profile carries the same values:
+
+- `clear_aliases`, `compact_aliases`: at most 8 unique slash commands each, such as `/reset`: `/` then ASCII letters, digits, `-` or `_`, at most 32 bytes. The two lists must not share an alias, and this also holds after an omitted list takes the host's value: when a declared alias is the host's command of the other kind, such as `clear_aliases = ["/compact"]` on Claude, the host ignores every execution field of that declaration and keeps its own. A clear or compact command runs as its own turn and bounds queue batching.
+- `clear_requires_driven_reset`: a clear alias opens a fresh ACP session instead of reaching the agent as a prompt. A message a plugin sends with `sessions.message.send` never does: it reaches the agent as text.
+- `yolo_mode_id`: the ACP mode id that bypasses permission prompts, one printable token of at most 64 bytes. A YOLO session starts and resets in it, unless the user has picked a mode in that session: the picked mode is stored with the session and applied on later starts and resets instead. Approval classification always treats it as `unattended`, as it does the host's own YOLO mode id for that agent.
+- `legacy_mode_fallback`: Clients may offer Claude's mode taxonomy when the agent advertises no modes.
+
+They apply only while the session runs the ACP agent of the same entry's `acp` table, and only when that plugin is featured or compiled in. The host resolves them when the session's worker starts and passes them to the worker, which records them before its agent starts and keeps them across a daemon restart until the worker stops, so installing, disabling or demoting the plugin changes a running session only after its worker restarts. A worker started by an older host, which recorded none, runs the host's own fields after a reattach. A worker that starts on the neutral boot, without the plugin's proxy, runs the host's own fields too. For any other plugin, including a development install in a reserved namespace, the host ignores them and uses its own profile for the agent id. An omitted field, or an empty alias list, keeps the host's value, so a takeover of Claude that declares only `yolo_mode_id` keeps `/clear` and `/compact`. A reset alias the user configures for a custom agent (`session.agent_clear_alias`) is not affected, because such an agent runs the user's own command. It applies only to an agent launched through its own valid `agent_acp_cmd`, not to one that inherits a built-in adapter through `agent_detect_as`, and it is read when each slash command arrives, so a change reaches a running session whose worker that command launched. A worker a plugin's agent launched keeps its fields until it restarts, even if the user configures a command of the same name meanwhile.
 
 ### Display name and icon (API 33)
 
@@ -626,7 +637,7 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 
 **Sandbox (`api_version >= 11`).** `sandbox: true` runs the session in the host's container sandbox, on the host's own configured image. It only narrows what the agent can reach, so it needs no grant beyond `session.create`. The create fails synchronously when no runtime is installed, but the container starts asynchronously, so image-pull problems surface on the session later.
 
-**Approval-mode classification.** The plugin proposes a `mode_id`; the **host** decides its security class. A mode is *interactive* (the agent asks before acting), *guarded* (a reviewed read-only or plan preset), or *unattended* (a bypass or auto-write mode, plus every mode the host does not recognize, which fail closed). A request that omits the mode is classified as the riskiest class the plugin declares for the adapter the host will launch, after the unattended floors (`yolo`, `bypassPermissions`, `acceptEdits`, `agent-full-access`); with no declared modes it is interactive for a reviewed built-in adapter and unattended for an unreviewed one. The class follows the adapter the host actually launches (the picker result, such as the configured default agent, `agent_acp_cmd` or `agent_detect_as`), not the request string alone. An unattended mode requires `session.unattended` on top of `session.create`.
+**Approval-mode classification.** The plugin proposes a `mode_id`; the **host** decides its security class. A mode is *interactive* (the agent asks before acting), *guarded* (a reviewed read-only or plan preset), or *unattended* (a bypass or auto-write mode, plus every mode the host does not recognize, which fail closed). A request that omits the mode is classified as the riskiest class the plugin declares for the adapter the host will launch, after the unattended floors (`yolo`, `bypassPermissions`, `acceptEdits`, `agent-full-access`); with no declared modes it is interactive for a reviewed adapter and unattended for an unreviewed one. An adapter is reviewed when the host has reviewed its mode taxonomy and it runs from core or a featured plugin; a plugin from any other source, including a dev install in a reserved namespace, the user's `agent_acp_cmd` and a custom tool that inherits an adapter through `agent_detect_as` are unreviewed. The class follows the adapter the host actually launches (the picker result, such as the configured default agent, `agent_acp_cmd` or `agent_detect_as`), not the request string alone. An unattended mode requires `session.unattended` on top of `session.create`.
 
 **Repository trust holds regardless of grants.** A session against a repository whose hooks need approval is refused even with `session.unattended`; a plugin cannot pre-approve trust. See [Unattended sessions](development/internals/plugin-system.md#unattended-plugin-sessions).
 

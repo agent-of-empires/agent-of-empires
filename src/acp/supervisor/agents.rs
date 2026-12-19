@@ -128,15 +128,36 @@ pub(crate) enum SessionAgent {
     },
 }
 
-/// The agent a turn was classified for and the profile that classified it.
+/// The agent a turn was classified for and the execution that classified it.
 #[derive(Debug, Clone)]
 pub(crate) struct Classified {
     pub(crate) agent: String,
-    pub(crate) profile: &'static crate::acp::agent_profiles::AgentProfile,
+    pub(crate) execution: crate::acp::agent_profiles::Execution,
+}
+
+impl Classified {
+    /// This pin with [`crate::acp::agent_profiles::live_execution`] applied under the session's
+    /// configuration from `profile` and `project_path`. A built-in agent skips the read.
+    pub(crate) async fn live(self, profile: &str, project_path: &Path) -> Classified {
+        if crate::acp::agent_profiles::is_builtin(&self.agent) {
+            return self;
+        }
+        let fallback = self.clone();
+        with_resolved_config(profile, project_path, move |cfg| Classified {
+            execution: crate::acp::agent_profiles::live_execution(
+                self.execution,
+                &cfg.session,
+                &self.agent,
+            ),
+            agent: self.agent,
+        })
+        .await
+        .unwrap_or(fallback)
+    }
 }
 
 impl SessionAgent {
-    /// The agent and its profile under resolved configuration, with any declared reset alias.
+    /// The agent and its execution under resolved configuration, with any declared reset alias.
     pub(crate) fn classify_with(
         &self,
         registry: &AgentRegistry,
@@ -155,37 +176,39 @@ impl SessionAgent {
                 )
             }
         };
-        let profile = crate::acp::agent_profiles::resolve_with_config(&agent, session_config);
-        Classified { agent, profile }
+        let execution =
+            crate::acp::agent_profiles::resolve_session(registry, session_config, &agent).execution;
+        Classified { agent, execution }
     }
 
     /// [`Self::classify_with`] for a session whose configuration resolves
-    /// from `profile` and `project_path`. A built-in worker skips the configuration read.
+    /// from `profile` and `project_path`. A worker on a built-in row skips the configuration read.
     pub(crate) async fn classify(self, profile: &str, project_path: &Path) -> Classified {
-        use crate::acp::agent_profiles::{is_builtin, resolve};
+        let registry = AgentRegistry::with_defaults();
         let fallback = match &self {
-            Self::Worker(key) if is_builtin(key) => {
+            Self::Worker(key) if registry.builtin_row(key).is_some() => {
                 return Classified {
                     agent: key.clone(),
-                    profile: resolve(key),
+                    execution: crate::acp::agent_profiles::resolve(key).execution.clone(),
                 }
             }
             Self::Worker(key) => Classified {
                 agent: key.clone(),
-                profile: resolve(key),
+                execution: crate::acp::agent_profiles::resolve_session(
+                    &registry,
+                    &crate::session::config::SessionConfig::default(),
+                    key,
+                )
+                .execution,
             },
             Self::Next { .. } => self.classify_with(
-                &AgentRegistry::with_defaults(),
+                &registry,
                 &crate::session::config::SessionConfig::default(),
                 crate::session::config::AcpConfig::default().resolved_default_agent(),
             ),
         };
         with_resolved_config(profile, project_path, move |cfg| {
-            self.classify_with(
-                &AgentRegistry::with_defaults(),
-                &cfg.session,
-                cfg.acp.resolved_default_agent(),
-            )
+            self.classify_with(&registry, &cfg.session, cfg.acp.resolved_default_agent())
         })
         .await
         .unwrap_or(fallback)

@@ -336,17 +336,17 @@ pub(crate) enum EditQueuedOutcome {
 /// unit-tested without a live worker.
 fn queue_drain_batch<'a>(
     queue: &'a [crate::daemon::QueuedPromptEntry],
-    profile: &crate::acp::agent_profiles::AgentProfile,
+    execution: &crate::acp::agent_profiles::Execution,
 ) -> (&'a [crate::daemon::QueuedPromptEntry], String) {
     if queue.is_empty() {
         return (&[], String::new());
     }
-    let batch_end = if profile.is_solo_command(&queue[0].text) {
+    let batch_end = if execution.is_solo_command(&queue[0].text) {
         1
     } else {
         queue
             .iter()
-            .position(|e| profile.is_solo_command(&e.text))
+            .position(|e| execution.is_solo_command(&e.text))
             .unwrap_or(queue.len())
     };
     // One turn has one origin, so a message never merges into another sender's.
@@ -1547,10 +1547,10 @@ impl SessionService {
             return Err(SendTurnError::RevivalRefused);
         }
         let mut receiver = None;
-        let profile = match classified_as {
+        let execution = match classified_as {
             // A turn cut for one agent must not reach a worker a resume started as another.
             Some(cut) => {
-                let (client, receiving, epoch) = self
+                let (client, receiving, epoch, pinned) = self
                     .acp_supervisor
                     .classified_receiver(id)
                     .await
@@ -1565,18 +1565,47 @@ impl SessionService {
                     );
                     return Err(SendTurnError::AgentChanged);
                 }
+                // The next drain cuts the rows again against the worker's pin.
+                let pinned = match pinned {
+                    Some(execution) => Some(
+                        self.live_pin(
+                            id,
+                            crate::acp::supervisor::Classified {
+                                agent: receiving.clone(),
+                                execution,
+                            },
+                        )
+                        .await
+                        .execution,
+                    ),
+                    None => None,
+                };
+                if pinned.is_some_and(|pinned| pinned != cut.execution) {
+                    tracing::info!(
+                        target: "acp.queue",
+                        session = %id,
+                        "the ready worker runs another execution; withholding the turn"
+                    );
+                    return Err(SendTurnError::AgentChanged);
+                }
                 receiver = Some((client, receiving, epoch));
-                Some(cut.profile)
+                Some(cut.execution)
             }
             None => self
                 .agent_profile(id, Some(text))
                 .await
-                .map(|classified| classified.profile),
+                .map(|classified| classified.execution),
         };
-        let profile = match profile {
-            Some(profile) => profile,
-            None => self.acp_supervisor.profile_for_session(id, text).await,
+        let execution = match execution {
+            Some(execution) => execution,
+            None => self.acp_supervisor.execution_for_session(id, text).await,
         };
+        // A plugin's message never drives a reset: it reaches the agent as text.
+        let execution = match caller.message_origin() {
+            Some(_) => execution.without_driven_reset(),
+            None => execution,
+        };
+        let reset_yolo_mode_id = execution.yolo_mode_id.clone();
         let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
         let _handoff;
         if !prompt_ids.is_empty() {
@@ -1615,7 +1644,7 @@ impl SessionService {
                     origin_plugin: caller.message_origin().map(str::to_string),
                     origin_session: origin_session
                         .or_else(|| caller.origin_session().map(str::to_string)),
-                    classified_as: Some(profile),
+                    classified_as: Some(execution),
                 },
             )
             .await;
@@ -1674,12 +1703,12 @@ impl SessionService {
                     }
                 },
                 crate::acp::supervisor::PromptDisposition::ResetContext => match &receiver {
-                    Some((client, agent, _)) => {
+                    Some((client, _, _)) => {
                         self.acp_supervisor
                             .reset_client_context(
                                 client,
                                 id,
-                                agent,
+                                reset_yolo_mode_id.as_deref(),
                                 text,
                                 acp_mode_id.as_deref(),
                                 yolo_mode,
@@ -3285,8 +3314,9 @@ impl SessionService {
         let Some(classified) = self.agent_profile(id, None).await else {
             return;
         };
-        let (sub, combined) = queue_drain_batch(&queue, classified.profile);
-        if classified.profile.is_clear_command(&combined) && control.has_active_background_agent() {
+        let (sub, combined) = queue_drain_batch(&queue, &classified.execution);
+        if classified.execution.is_clear_command(&combined) && control.has_active_background_agent()
+        {
             return;
         }
         let caller = match &sub[0].origin_plugin {
@@ -3587,13 +3617,13 @@ impl SessionService {
     async fn is_solo_command(&self, id: &str, text: &str) -> bool {
         self.agent_profile(id, Some(text))
             .await
-            .is_some_and(|classified| classified.profile.is_solo_command(text))
+            .is_some_and(|classified| classified.execution.is_solo_command(text))
     }
 
-    /// The agent and profile that classify the session's prompts: its worker's agent, else the
+    /// The agent and execution that classify the session's prompts: its worker's agent, else the
     /// agent its next spawn picks. Queue boundaries, solo-command holds, publication and the advertised
-    /// aliases share this identity. Given `text` that cannot match a declared reset alias, a
-    /// worker's profile skips the configuration read. `None` for an unknown session.
+    /// aliases share this identity. Given `text` that is not a slash command, a worker's execution
+    /// skips the configuration read. `None` for an unknown session.
     pub(crate) async fn agent_profile(
         &self,
         id: &str,
@@ -3612,21 +3642,48 @@ impl SessionService {
                 std::path::PathBuf::from(&inst.project_path),
             )
         };
+        if let Some(pinned) = self.acp_supervisor.pinned(id).await {
+            if text.is_some_and(|t| !crate::acp::agent_profiles::could_be_declared_alias(t)) {
+                return Some(pinned);
+            }
+            return Some(pinned.live(&source_profile, &project_path).await);
+        }
         let agent = match self.acp_supervisor.worker_agent_key(id).await {
             Some(key)
                 if text
                     .is_some_and(|t| !crate::acp::agent_profiles::could_be_declared_alias(t)) =>
             {
-                let profile = crate::acp::agent_profiles::resolve(&key);
+                let execution = crate::acp::agent_profiles::resolve(&key).execution.clone();
                 return Some(Classified {
                     agent: key,
-                    profile,
+                    execution,
                 });
             }
             Some(key) => SessionAgent::Worker(key),
             None => next,
         };
         Some(agent.classify(&source_profile, &project_path).await)
+    }
+
+    /// `pinned` under the session's configuration, as [`Self::agent_profile`] reads a pin.
+    async fn live_pin(
+        &self,
+        id: &str,
+        pinned: crate::acp::supervisor::Classified,
+    ) -> crate::acp::supervisor::Classified {
+        let config = {
+            let instances = self.instances.read().await;
+            instances.iter().find(|i| i.id == id).map(|inst| {
+                (
+                    inst.source_profile.clone(),
+                    std::path::PathBuf::from(&inst.project_path),
+                )
+            })
+        };
+        match config {
+            Some((profile, project_path)) => pinned.live(&profile, &project_path).await,
+            None => pinned,
+        }
     }
 
     /// The session's container is gone, so it waits for an explicit start or for the container
@@ -5195,6 +5252,54 @@ mod tests {
         .unwrap();
     }
 
+    /// A custom agent's configured reset alias reaches a worker launched through its own command:
+    /// the daemon drives that reset itself. A worker a plugin row launched keeps its pin.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_custom_agent_alias_configured_while_it_runs_resets() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "bridge-runs";
+        let service = crate::server::test_support::build_test_app_state(vec![structured_idle_row(
+            id, "bridge",
+        )])
+        .session_service
+        .clone();
+        service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let _live = save_agent_record(id, "bridge", true);
+        let mut pin = crate::acp::agent_profiles::resolve("bridge")
+            .execution
+            .clone();
+        pin.compact_aliases = vec!["/squash".into()];
+        declare_custom_reset("/new");
+        let pin_with = |own_command| crate::acp::agent_profiles::Execution {
+            own_command,
+            ..pin.clone()
+        };
+        service
+            .acp_supervisor
+            .test_pin(id, "bridge", pin_with(false))
+            .await;
+        assert!(!service.is_solo_command(id, "/new").await);
+        service
+            .acp_supervisor
+            .test_pin(id, "bridge", pin_with(true))
+            .await;
+        assert!(service.is_solo_command(id, "/new").await);
+        let classified = service.agent_profile(id, Some("/new")).await.unwrap();
+        assert!(classified.execution.drives_reset("/new"));
+        // The pinned compact alias survives the overlay.
+        assert!(classified.execution.is_compact_command("/squash"));
+        let executed = service
+            .acp_supervisor
+            .execution_for_session(id, "/new")
+            .await;
+        assert!(executed.drives_reset("/new"));
+        crate::process::worker_registry::delete(id).ok();
+    }
+
     fn persisted_queue_service(row: Instance) -> Arc<SessionService> {
         crate::server::test_support::seed_instances_on_disk_for_test(
             &row.source_profile,
@@ -5412,22 +5517,26 @@ mod tests {
     async fn the_queue_drain_keeps_a_custom_reset_as_its_own_turn() {
         let _home = crate::session::test_support::isolate_app_dir();
         declare_custom_reset("/new");
-        // (session, queued rows, worker commands, rows left queued)
-        let cases: [(&str, &[&str], &[&str], &[&str]); 2] = [
+        // (session, queued rows, sending plugin, worker commands, rows left queued)
+        let cases: [(&str, &[&str], Option<&str>, &[&str], &[&str]); 3] = [
             (
                 "text-first",
                 &["first", "/new", "after"],
+                None,
                 &["prompt"],
                 &["/new", "after"],
             ),
             (
                 "reset-first",
                 &["/new", "after"],
+                None,
                 &["reset_session"],
                 &["after"],
             ),
+            // A plugin's message never drives a host reset.
+            ("plugin-sent", &["/new"], Some("cron"), &["prompt"], &[]),
         ];
-        for (id, queued, commands, left) in cases {
+        for (id, queued, plugin, commands, left) in cases {
             let service = persisted_queue_service(structured_idle_row(id, "claude"));
             let recorded = service
                 .acp_supervisor
@@ -5442,7 +5551,10 @@ mod tests {
                         text.to_string(),
                         Vec::new(),
                         None,
-                        QueueSender::default(),
+                        QueueSender {
+                            plugin: plugin.map(str::to_string),
+                            ..QueueSender::default()
+                        },
                     )
                     .await
                     .unwrap();
@@ -5564,6 +5676,53 @@ mod tests {
             assert_eq!(rows[0].text, "after");
             crate::process::worker_registry::delete(id).unwrap();
         }
+    }
+
+    /// A batch cut with one execution is withheld from a worker pinned with another, so the
+    /// drain leaves its rows queued and cuts them again against the pin.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_turn_cut_with_one_execution_is_withheld_from_a_worker_pinned_with_another() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "pinned-reset";
+        let service = crate::server::test_support::build_test_app_state(vec![structured_idle_row(
+            id, "claude",
+        )])
+        .session_service
+        .clone();
+        let recorded = service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let _live = save_agent_record(id, "claude", true);
+        let core = crate::acp::agent_profiles::resolve("claude")
+            .execution
+            .clone();
+        let mut pin = core.clone();
+        pin.clear_aliases = vec!["/reset".into()];
+        service.acp_supervisor.test_pin(id, "claude", pin).await;
+        let cut = crate::acp::supervisor::Classified {
+            agent: "claude".into(),
+            execution: core,
+        };
+        let request = SendTurnRequest {
+            resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
+            text: "/reset",
+            attachments: &[],
+            woke_idle_dormant: false,
+            prompt_ids: Vec::new(),
+            synthesized: false,
+            origin_session: None,
+            no_revive: false,
+            origin: crate::daemon::PromptOrigin::Unknown,
+        };
+        let outcome = service
+            .send_classified_turn(&SessionCaller::User, id, request, Some(cut))
+            .await;
+        assert!(matches!(outcome, Err(SendTurnError::AgentChanged)));
+        service.acp_supervisor.test_flush_worker_commands(id).await;
+        assert!(recorded.lock().unwrap().is_empty());
+        crate::process::worker_registry::delete(id).ok();
     }
 
     #[tokio::test]
@@ -8108,7 +8267,7 @@ blocked_markers = ["reached the concurrent session limit"]
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         // claude's profile clears with "/clear".
-        let claude = crate::acp::agent_profiles::resolve("claude");
+        let claude = &crate::acp::agent_profiles::resolve("claude").execution;
         assert!(
             !claude.clear_aliases.is_empty(),
             "test assumes claude has a clear alias"
@@ -8174,7 +8333,7 @@ blocked_markers = ["reached the concurrent session limit"]
             e.origin = origin;
             e
         };
-        let profile = crate::acp::agent_profiles::resolve("claude");
+        let profile = &crate::acp::agent_profiles::resolve("claude").execution;
         let ids = |sub: &[QueuedPromptEntry]| sub.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
         let from = |mut e: QueuedPromptEntry, session: Option<&str>| {
             e.origin_session = session.map(str::to_string);
