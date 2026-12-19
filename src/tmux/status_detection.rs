@@ -2952,6 +2952,11 @@ Allow once
                 Status::Idle,
             ),
             (
+                format!("{CLAUDE_BYPASS_WARNING}\n{CLAUDE_CONFIG_PICKER}"),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
                 format!("{quoted}\n{CLAUDE_CONFIG_PICKER}"),
                 "no_rule",
                 Status::Idle,
