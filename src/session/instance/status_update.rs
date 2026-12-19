@@ -1839,6 +1839,7 @@ contains = "working"
                 op,
                 generation: inst.lifecycle_generation,
                 at,
+                owner: None,
             });
             inst.update_status_with_metadata(None, None);
             assert_eq!(inst.status, want, "{op:?} at {at}");

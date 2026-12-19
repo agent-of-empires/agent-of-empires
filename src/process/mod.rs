@@ -1577,7 +1577,7 @@ pub(crate) fn prime_processes(
     }
 }
 
-pub use aoe_daemon_client::ProcessBirthIdentity;
+pub use aoe_daemon_client::{ProcessBirthIdentity, ReservationOwner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ProcessBirthFingerprint {
@@ -2438,6 +2438,46 @@ pub(crate) fn process_birth_identity(pid: u32) -> anyhow::Result<Option<ProcessB
     {
         let _ = pid;
         anyhow::bail!("process birth identity unsupported on this platform")
+    }
+}
+
+fn pid_namespace() -> anyhow::Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::pid_namespace().map(Some)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(None)
+    }
+}
+
+pub(crate) fn reservation_owner(pid: u32) -> anyhow::Result<ReservationOwner> {
+    Ok(ReservationOwner {
+        pid,
+        birth: process_birth_identity(pid)?
+            .ok_or_else(|| anyhow::anyhow!("process {pid} is gone"))?,
+        pid_namespace: pid_namespace()?,
+    })
+}
+
+/// True only on proof: an owner in another boot or PID namespace, or one that
+/// cannot be probed, counts as running.
+pub(crate) fn reservation_owner_is_gone(owner: &ReservationOwner) -> bool {
+    if boot_id().as_ref() != Some(&owner.birth.boot_id)
+        || !pid_namespace().is_ok_and(|namespace| namespace == owner.pid_namespace)
+    {
+        return false;
+    }
+    if !matches!(process_birth_is_live(owner.pid, &owner.birth), Ok(false)) {
+        return false;
+    }
+    match process_birth_identity(owner.pid) {
+        // `hidepid` also hides a running process of another user.
+        Ok(None) => !worker::is_pid_alive(owner.pid),
+        // The PID was reused, or the owner exited and is not yet reaped.
+        Ok(Some(_)) => true,
+        Err(_) => false,
     }
 }
 
