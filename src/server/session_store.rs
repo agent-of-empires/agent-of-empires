@@ -463,6 +463,7 @@ impl NativeSessionStore {
         let ((), rows, groups) = match result {
             Ok(committed) => committed,
             Err(error) => {
+                // A proven attachment rollback must still be able to restore the agent.
                 if !(rejected || attachment_checks_write && staged)
                     && !error.is::<StopHistoryAdvanced>()
                     && !error.is::<NativeStoreUnavailable>()

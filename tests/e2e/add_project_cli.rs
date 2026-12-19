@@ -40,6 +40,7 @@ fn init_repo(path: &Path) {
 #[test]
 #[parallel]
 fn failed_worktree_checkout_releases_branch_and_restores_agent() {
+    crate::harness::require_tmux!();
     let mut h = TuiTestHarness::new("add_project_checkout_failure");
     h.use_claude_agent();
     let backend = h.home_path().join("backend");

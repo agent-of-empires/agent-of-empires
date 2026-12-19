@@ -758,7 +758,7 @@ fn create_attach_worktree(
     undo: &mut Option<CreatedCheckout>,
 ) -> Result<Vec<String>> {
     let mut created = crate::git::WorktreeCreation::default();
-    let result = git.create_worktree_tracked(branch, path, create_branch, base, &mut created);
+    let result = git.create_worktree_tracked(branch, path, create_branch, base, &mut created, None);
     if created.checkout_uncertain {
         return Err(result
             .err()
@@ -806,6 +806,28 @@ fn verify_checkout(path: &Path, original: &AnchoredDir) -> Result<()> {
     Ok(())
 }
 
+fn remove_created_checkout(git: &GitWorktree, path: &Path, original: &AnchoredDir) -> Result<()> {
+    verify_checkout(path, original)?;
+    // Remove from a private path, never from a public name another Git process can reuse.
+    let holding = tempfile::Builder::new()
+        .prefix(".aoe-attach-rollback-")
+        .tempdir_in(path.parent().context("checkout needs a parent")?)?
+        .keep();
+    let staged = holding.join("checkout");
+    let removed = (|| -> Result<()> {
+        let moved = git.move_worktree(path, &staged)?;
+        verify_checkout(&staged, original)?;
+        if let Some(warning) = moved.into_warning() {
+            bail!("{warning}");
+        }
+        git.remove_worktree(&staged, true)?;
+        Ok(())
+    })();
+    let emptied = std::fs::remove_dir(&holding);
+    removed.with_context(|| format!("checkout rollback at {}", staged.display()))?;
+    emptied.with_context(|| format!("removing {}", holding.display()))
+}
+
 /// Filesystem work done by [`execute`], in the order it has to be undone.
 ///
 /// Record only resources this attachment owns, even when creation fails partway.
@@ -831,12 +853,10 @@ impl Undo {
             match GitWorktree::new(created.main_repo_path.clone()) {
                 Ok(git) => {
                     if let Some(directory) = &created.directory {
-                        let removed = verify_checkout(&created.path, directory).and_then(|()| {
-                            git.remove_worktree(&created.path, true).map_err(Into::into)
-                        });
-                        if let Err(error) = removed {
+                        if let Err(error) = remove_created_checkout(&git, &created.path, directory)
+                        {
                             warnings.push(format!(
-                                "could not remove {}: {error}",
+                                "could not remove {}: {error:#}",
                                 created.path.display()
                             ));
                             continue;
@@ -1813,6 +1833,41 @@ mod tests {
             std::fs::read_to_string(session_wt.join("wip.txt")).unwrap(),
             "in progress"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn attachment_rolls_back_a_checkout_with_failed_submodule_setup() {
+        let root = tempfile::tempdir().unwrap();
+        let _home = isolated_profile(root.path(), "attach-submodule-failure");
+        let primary = root.path().join("primary");
+        let incoming = root.path().join("incoming");
+        init_repo(&primary);
+        init_repo(&incoming);
+        std::fs::write(incoming.join(".gitmodules"), "not a git config\n").unwrap();
+        git_in(&incoming, &["add", ".gitmodules"]);
+        git_in(&incoming, &["commit", "-qm", "broken submodule config"]);
+
+        let instance = Instance::new("Feature", primary.to_str().unwrap());
+        let plan = plan(
+            &instance,
+            "attach-submodule-failure",
+            &incoming,
+            ExistingBranch::Refuse,
+        )
+        .unwrap();
+        let branch = plan.added_branch.branch.clone();
+        let workspace = plan.workspace_dir().to_path_buf();
+        let Err(error) = execute(&instance, plan) else {
+            panic!("the malformed submodule file must fail attachment");
+        };
+        assert!(error.is::<AttachRolledBack>(), "{error:#}");
+        assert!(format!("{error:#}").contains("bad config"), "{error:#}");
+        assert!(!workspace.exists());
+        assert!(!GitWorktree::new(incoming)
+            .unwrap()
+            .branch_exists(&branch)
+            .unwrap());
     }
 
     /// Converting a session into a workspace has to carry its diff base with it.

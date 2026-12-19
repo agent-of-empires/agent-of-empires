@@ -134,9 +134,12 @@ impl GitWorktree {
             create_branch,
             base_branch,
             &mut super::WorktreeCreation::default(),
+            None,
         )
     }
 
+    /// `requested` is when the caller asked for the create; a fetch that started
+    /// before it is never reused. `None` means when the fetch step starts.
     pub(crate) fn create_worktree_tracked(
         &self,
         branch: &str,
@@ -144,9 +147,10 @@ impl GitWorktree {
         create_branch: bool,
         base_branch: Option<&str>,
         created: &mut super::WorktreeCreation,
+        requested: Option<Instant>,
     ) -> Result<Vec<String>> {
         *created = super::WorktreeCreation::default();
-        let total_start = Instant::now();
+        let total_start = requested.unwrap_or_else(Instant::now);
         let mut warnings: Vec<String> = Vec::new();
         tracing::info!(target: "git.worktree",
             "worktree create: start branch={} path={}", branch, path.display());

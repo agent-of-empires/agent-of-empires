@@ -306,16 +306,28 @@ impl GitWorktree {
     pub(crate) fn delete_created_branch(&self, branch: &str, expected: git2::Oid) -> Result<()> {
         let repo = open_repo_at(&self.repo_path)?;
         match repo.find_branch(branch, git2::BranchType::Local) {
-            Ok(current) if current.get().target() == Some(expected) => {}
+            Ok(current) if current.get().target().is_some() => {}
             Ok(_) => {
                 return Err(GitError::WorktreeCommandFailed(format!(
-                    "branch '{branch}' changed after creation"
+                    "branch '{branch}' became a symbolic ref after creation"
                 )))
             }
             Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         }
-        let output = run_git(&self.repo_path, ["branch", "-D", "--", branch])?;
+        if self.worktree_path_for_branch(branch)?.is_some() {
+            return Err(GitError::BranchAlreadyCheckedOut(branch.to_string()));
+        }
+        let output = run_git(
+            &self.repo_path,
+            [
+                "update-ref",
+                "--no-deref",
+                "-d",
+                &format!("refs/heads/{branch}"),
+                &expected.to_string(),
+            ],
+        )?;
         if !output.status.success() {
             return Err(super::command_failed(&output));
         }
@@ -677,6 +689,30 @@ mod tests {
         git.delete_branch("too many open files").unwrap();
         // The checked-out branch is a real failure.
         assert!(git.delete_branch(head.shorthand().unwrap()).is_err());
+    }
+
+    #[test]
+    fn attachment_branch_rollback_preserves_advanced_refs_and_checked_out_branches() {
+        let (dir, repo) = init_repo();
+        let git = GitWorktree::new(dir.path().into()).unwrap();
+        let tip = repo.head().unwrap().target().unwrap();
+        repo.branch("feature", &repo.find_commit(tip).unwrap(), false)
+            .unwrap();
+        let advanced = commit(&repo, Some("refs/heads/feature"), &[], &[tip], None);
+        assert!(git.delete_created_branch("feature", tip).is_err());
+        assert_eq!(repo.refname_to_id("refs/heads/feature").unwrap(), advanced);
+
+        let other = dir.path().join("another-checkout");
+        run_git(
+            dir.path(),
+            &["worktree", "add", other.to_str().unwrap(), "feature"],
+        );
+        assert!(matches!(
+            git.delete_created_branch("feature", advanced),
+            Err(GitError::BranchAlreadyCheckedOut(_))
+        ));
+        assert_eq!(repo.refname_to_id("refs/heads/feature").unwrap(), advanced);
+        assert!(other.join(".git").exists());
     }
 
     /// A relocated, locked worktree whose checkout vanished is reaped so its
