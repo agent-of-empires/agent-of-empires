@@ -6,7 +6,7 @@ vi.mock("../../lib/api", () => ({ fetchSessions: vi.fn() }));
 
 import { useSessions } from "../useSessions";
 import { fetchSessions, type SessionsEnvelope, type RuntimeCursor } from "../../lib/api";
-import { isServerDown, setServerDown } from "../../lib/connectionState";
+import { isServerDown, onServerDownChange, setServerDown } from "../../lib/connectionState";
 import { RESUME_HIDDEN_MIN_MS } from "../domEvents";
 
 const GAP = 3000;
@@ -227,6 +227,26 @@ describe("useSessions polling", () => {
     expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
     await settle();
     expect(ids(result)).toEqual(["fresh"]);
+  });
+
+  it("reads once more at once when a read fails, and marks the Daemon down only when that fails too", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(envelope(["fresh"], 2n))
+      .mockResolvedValue(null);
+    const { result } = renderHook(() => useSessions());
+    const downs: boolean[] = [];
+    const stop = onServerDownChange((down) => downs.push(down));
+    await settle();
+    await settle(GAP);
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(downs).toEqual([]);
+
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(5);
+    expect(downs).toEqual([true]);
+    stop();
   });
 
   it("a returning network drops a hanging read and reads now, before any banner shows", async () => {

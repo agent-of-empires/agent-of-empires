@@ -456,7 +456,7 @@ export function useSessions() {
         timer = setTimeout(() => void readList(true), POLL_INTERVAL);
       }
     };
-    const readList = async (poll: boolean) => {
+    const readList = async (poll: boolean, again = false) => {
       const request = new AbortController();
       controller = request;
       deadline = setTimeout(() => {
@@ -467,6 +467,8 @@ export function useSessions() {
       const data = await fetchSessions(request.signal);
       if (controller !== request) return;
       clearTimeout(deadline);
+      // Firefox reports a read whose connection was cut, where Chromium resends it: read once more before saying down.
+      if (data === null && !again) return readList(poll, true);
       applyResult(data);
       if (poll) void syncTrash();
       scheduleNext();
