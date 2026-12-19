@@ -2855,7 +2855,9 @@ fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
             ApiErrorCode::SessionArchived => "Unarchive the session before attaching a project",
             ApiErrorCode::SessionTrashed => "Restore the session before attaching a project",
             ApiErrorCode::AttachBranchExists | ApiErrorCode::AttachProjectRefused => {
-                return anyhow::anyhow!("{}", super::terminal_text(&error.to_string()));
+                let mut message = error.to_string();
+                message.retain(|ch| ch == '\n' || !ch.is_control());
+                return anyhow::anyhow!(message);
             }
             ApiErrorCode::AttachResumeBound => "The conversation is bound to the current working directory. Clear the resume target before attaching to start a new conversation",
             ApiErrorCode::RuntimeEpochMismatch => "The Daemon changed before the request; no project was attached",

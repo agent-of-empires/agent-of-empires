@@ -591,24 +591,10 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
     } = plan;
     let git_wt = GitWorktree::new(main_repo_path.clone())?.with_init_submodules(init_submodules);
 
-    let created_dir = (|| -> std::io::Result<bool> {
-        if let Some(parent) = workspace_dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        match std::fs::create_dir(&workspace_dir) {
-            Ok(()) => Ok(true),
-            Err(error)
-                if error.kind() == std::io::ErrorKind::AlreadyExists && workspace_dir.is_dir() =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
-    })()
-    .with_context(|| format!("could not create the workspace {}", workspace_dir.display()))?;
-
     let mut undo = Undo {
-        workspace_dir: created_dir.then(|| workspace_dir.clone()),
+        workspace_dir: prepare_workspace_directory(&workspace_dir)
+            .with_context(|| format!("could not create the workspace {}", workspace_dir.display()))?
+            .map(|original| (workspace_dir.clone(), original)),
         ..Undo::default()
     };
 
@@ -745,6 +731,28 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
         },
         undo,
     })
+}
+
+fn prepare_workspace_directory(path: &Path) -> Result<Option<AnchoredDir>> {
+    if path.is_dir() {
+        return Ok(None);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let destination = CheckoutSlot::new(path)?;
+    let staging = CheckoutStaging::new(&destination.parent)?;
+    std::fs::create_dir(staging.path())?;
+    let created = staging.slot.parent.child(&staging.slot.leaf)?;
+    if let Err(error) = staging.slot.move_to(&destination) {
+        staging.slot.parent.remove_empty_dir(&staging.slot.leaf)?;
+        return match error.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(None),
+            _ => Err(error),
+        };
+    }
+    confirm_checkout_at(path, &created)?;
+    Ok(Some(created))
 }
 
 fn create_attach_worktree(
@@ -1048,7 +1056,7 @@ fn remove_created_checkout(git: &GitWorktree, path: &Path, original: &AnchoredDi
 struct Undo {
     /// Only set when [`execute`] created it, so appending to an existing workspace
     /// never removes the directory the session already lives in.
-    workspace_dir: Option<PathBuf>,
+    workspace_dir: Option<(PathBuf, AnchoredDir)>,
     /// `(main_repo, moved_to, original_checkout)`.
     moved_primary: Option<(String, PathBuf, AnchoredDir)>,
     created_primary: Option<CreatedCheckout>,
@@ -1129,14 +1137,20 @@ impl Undo {
                 )),
             }
         }
-        if let Some(dir) = &self.workspace_dir {
-            if let Err(error) = std::fs::remove_dir(dir) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    warnings.push(format!(
-                        "could not remove attachment workspace {}: {error}",
-                        dir.display()
-                    ));
-                }
+        if let Some((path, original)) = &self.workspace_dir {
+            let removed = (|| -> Result<()> {
+                let held = HeldCheckout::take(path, original)?;
+                let slot = &held.staging.slot;
+                slot.parent
+                    .remove_empty_dir(&slot.leaf)
+                    .map_err(|error| held.return_to_source(error))?;
+                Ok(())
+            })();
+            if let Err(error) = removed {
+                warnings.push(format!(
+                    "could not remove attachment workspace {}: {error:#}",
+                    path.display()
+                ));
             }
         }
         warnings
@@ -2067,6 +2081,28 @@ mod tests {
             std::fs::read_to_string(session_wt.join("wip.txt")).unwrap(),
             "in progress"
         );
+    }
+
+    #[test]
+    fn attachment_cleanup_keeps_a_replacement_workspace_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let created = prepare_workspace_directory(&workspace).unwrap().unwrap();
+        let original = root.path().join("elsewhere");
+        let path = workspace.clone();
+        let moved_to = original.clone();
+        BEFORE_CHECKOUT_CLAIM.set(Some(Box::new(move || {
+            std::fs::rename(&path, &moved_to).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        })));
+
+        let undo = Undo {
+            workspace_dir: Some((workspace.clone(), created)),
+            ..Undo::default()
+        };
+        assert!(!undo.run().is_empty());
+        assert!(workspace.is_dir());
+        verify_checkout(&original, &undo.workspace_dir.unwrap().1).unwrap();
     }
 
     #[test]

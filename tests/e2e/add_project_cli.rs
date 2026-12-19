@@ -39,6 +39,46 @@ fn init_repo(path: &Path) {
 
 #[test]
 #[parallel]
+fn add_project_keeps_local_dirty_checkout_diagnostics_multiline() {
+    if which::which("git").is_err() {
+        agent_of_empires::test_require::skip_or_fail("git not available");
+        return;
+    }
+    let mut h = TuiTestHarness::new("add_project_dirty_diagnostic");
+    h.use_claude_agent();
+    let backend = h.home_path().join("backend");
+    let frontend = h.home_path().join("frontend");
+    init_repo(&backend);
+    init_repo(&frontend);
+    h.run_cli_ok(&[
+        "add",
+        backend.to_str().unwrap(),
+        "--cmd",
+        "claude",
+        "-t",
+        "Dirty",
+    ]);
+    std::fs::write(backend.join("README.md"), "work in progress").unwrap();
+    std::fs::write(backend.join("plan\x07.txt"), "untracked").unwrap();
+
+    let stderr = h.run_cli_err(&[
+        "session",
+        "add-project",
+        "Dirty",
+        frontend.to_str().unwrap(),
+    ]);
+    assert!(
+        stderr.contains("leave them behind.\n\nCommit or stash them first, then attach.\n\n"),
+        "{stderr}"
+    );
+    for line in ["  modified README.md", "  untracked plan.txt"] {
+        assert!(stderr.lines().any(|actual| actual == line), "{stderr}");
+    }
+    assert!(!stderr.contains('\x07'));
+}
+
+#[test]
+#[parallel]
 fn failed_worktree_checkout_releases_branch_and_restores_agent() {
     crate::harness::require_tmux!();
     if which::which("git").is_err() {
