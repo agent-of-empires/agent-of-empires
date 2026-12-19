@@ -873,6 +873,22 @@ fn quoted(value: &str) -> String {
     )
 }
 
+/// Whether `tool` always runs in Yolo mode in `view`. A plugin agent's `launch`
+/// declaration decides a terminal launch itself; anything else follows
+/// [`crate::acp::runs_always_yolo`].
+pub(crate) fn runs_always_yolo(
+    launch: Option<&aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
+    tool: &str,
+    view: crate::session::View,
+    agent_acp_cmd: &std::collections::HashMap<String, String>,
+    agent_detect_as: &std::collections::HashMap<String, String>,
+) -> bool {
+    match launch.filter(|_| view == crate::session::View::Terminal) {
+        Some(launch) => matches!(launch.yolo, Some(AgentYoloDeclaration::Always)),
+        None => crate::acp::runs_always_yolo(tool, view, agent_acp_cmd, agent_detect_as),
+    }
+}
+
 /// The quoted `launch.env` map, or `None` when it is empty. The value is quoted
 /// as well as escaped: unquoted, one entry whose value holds `, KEY=` reads as
 /// two, and the approval prompt is the only place the user sees what they approve.

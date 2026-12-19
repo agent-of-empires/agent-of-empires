@@ -77,6 +77,26 @@ pub(super) fn eligible(
         return Err("no Project is linked to it".into());
     };
     let tool = prefill["tool"].as_str().unwrap_or_default();
+    // An override replaces the plugin's command, and its launch declaration with it.
+    let declared = session
+        .agent_command_override
+        .get(tool)
+        .is_none_or(|command| command.trim().is_empty())
+        .then(|| {
+            crate::plugin::agent_integration::declared_agent(
+                crate::plugin::registry(),
+                tool,
+                session
+                    .custom_agents
+                    .iter()
+                    .filter(|(_, command)| !command.trim().is_empty())
+                    .map(|(name, _)| name.as_str()),
+            )
+        })
+        .flatten();
+    let launch = declared
+        .as_ref()
+        .and_then(|agent| agent.contribution().launch.as_ref());
     // Either view, since the spawn may fall back from Structured to Terminal.
     let always_yolo = [
         crate::session::View::Terminal,
@@ -84,7 +104,13 @@ pub(super) fn eligible(
     ]
     .into_iter()
     .any(|view| {
-        crate::acp::runs_always_yolo(tool, view, &session.agent_acp_cmd, &session.agent_detect_as)
+        crate::plugin::agent_integration::runs_always_yolo(
+            launch,
+            tool,
+            view,
+            &session.agent_acp_cmd,
+            &session.agent_detect_as,
+        )
     });
     if prefill["yolo"].as_bool().unwrap_or(false) {
         return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
@@ -639,12 +665,22 @@ mod tests {
     }
 
     /// An agent that always runs in YOLO mode is never started unattended, even
-    /// when its preset leaves YOLO off.
+    /// when its preset leaves YOLO off. A plugin agent says so in its launch declaration.
     #[test]
+    #[serial_test::serial]
     fn an_always_yolo_agent_is_not_auto_started() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::test_support::install_agent_plugin(
+            "acme.yolo",
+            "id = \"acme.yolo\"\nname = \"Y\"\nversion = \"1.0.0\"\napi_version = 21\n\
+             [[agent_integrations]]\ntool = \"zzyolo\"\ncommand = \"zzyolo\"\n\
+             [agent_integrations.launch.yolo]\nkind = \"always\"\n",
+        );
         let prefill = |tool: &str| serde_json::json!({ "project": { "path": "/repo" }, "tool": tool, "yolo": false });
         let session = Default::default();
         assert!(eligible(&prefill("pi"), &session).is_err());
+        assert!(eligible(&prefill("zzyolo"), &session).is_err());
         assert_eq!(eligible(&prefill("claude"), &session), Ok("/repo".into()));
     }
 

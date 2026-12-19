@@ -534,21 +534,15 @@ pub async fn list_agents(
                     .and_then(|(prefix, _)| prefix.last().map(|word| (*word).to_owned()))
                     .unwrap_or_else(|| integration.tool.to_owned()),
                 host_only: launch.is_some_and(|launch| launch.host_only),
-                // A launch declaration decides this itself, matching the new-session
-                // dialog. Only an agent without one inherits the built-in it aliases.
-                always_yolo: match launch {
-                    Some(launch) => matches!(
-                        launch.yolo.as_ref(),
-                        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
-                    ),
-                    None => crate::acp::runs_always_yolo(
-                        integration.tool,
-                        crate::session::View::Terminal,
-                        agent_acp_cmd,
-                        agent_detect_as,
-                    ),
-                },
-                acp_always_yolo: crate::acp::runs_always_yolo(
+                always_yolo: crate::plugin::agent_integration::runs_always_yolo(
+                    launch,
+                    integration.tool,
+                    crate::session::View::Terminal,
+                    agent_acp_cmd,
+                    agent_detect_as,
+                ),
+                acp_always_yolo: crate::plugin::agent_integration::runs_always_yolo(
+                    launch,
                     integration.tool,
                     crate::session::View::Structured,
                     agent_acp_cmd,
