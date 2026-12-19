@@ -498,15 +498,39 @@ jobs:
             const pick = require('./.github/scripts/macos-runner.cjs');
             await pick({ github, context, core });
 
+  macos-turn:
+    # On main only the newest commit waits for the Mac; see macos-turn.cjs.
+    name: macOS turn
+    needs: cargo-linux
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-macos-turn-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
+    # The script stops waiting after 60.
+    timeout-minutes: 75
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - id: decide
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const turn = require('./.github/scripts/macos-turn.cjs');
+            await turn({ github, context, core, attempt: Number(process.env.GITHUB_RUN_ATTEMPT) });
+
   cargo-macos:
     # Push runs once the Linux legs finish, whatever they report; a failed
-    # gate also runs it rather than pass unchecked. PR and queue runs need
+    # gate or turn also runs it rather than pass unchecked. PR and queue runs need
     # Linux to pass, so a run that fails or is superseded there never holds
     # one of the few macOS runners.
     # Both Cargo steps share e2e-tests; no frontend build is needed on macOS.
     name: Cargo Test (macos)
-    needs: [macos-gate, macos-runner, cargo-linux]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.macos-gate.result != 'success' || needs.macos-gate.outputs.run == 'true') && (github.event_name == 'push' || needs.cargo-linux.result == 'success' || needs.cargo-linux.result == 'skipped') }}
+    needs: [macos-gate, macos-runner, macos-turn, cargo-linux]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.macos-gate.result != 'success' || needs.macos-gate.outputs.run == 'true') && (needs.macos-turn.result != 'success' || needs.macos-turn.outputs.run == 'true') && (github.event_name == 'push' || needs.cargo-linux.result == 'success' || needs.cargo-linux.result == 'skipped') }}
     # Fork and Dependabot code stays off the self-hosted Mac minis: PRs by
     # head repo, actor and author (re-runs), queue runs by macos-runner.
     # Queue runs read this file and that script from the group commit, so the
