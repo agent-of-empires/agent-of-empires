@@ -232,8 +232,8 @@ fn run_info(id: &str) -> Result<()> {
         println!("  ui:");
         for u in &m.ui {
             println!("    - {} ({})", u.slot.as_str(), u.id);
-            if !u.terminal.is_empty() {
-                println!("      terminal: {}", u.terminal.join(" "));
+            if let Some(command) = crate::plugin::install::terminal_command(u) {
+                println!("      terminal: {command}");
             }
         }
     }

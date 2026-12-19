@@ -673,7 +673,7 @@ pub fn display_command(command: &str) -> String {
 
 /// [`display_command`] of one argv element, single-quoted unless it is plain ASCII, so
 /// `["a b"]` and `["a", "b"]` disclose differently.
-fn display_arg(arg: &str) -> String {
+pub(super) fn display_arg(arg: &str) -> String {
     let shown = display_command(arg);
     if !shown.is_empty()
         && shown

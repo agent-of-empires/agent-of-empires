@@ -586,6 +586,11 @@ fn check_recovery_evidence_inner(allow_live_staging: bool) -> Result<()> {
     Ok(())
 }
 
+/// The plugin whose files and approval are being replaced now, so they need not match each other.
+pub(super) fn plugin_being_published() -> Result<Option<String>> {
+    publication::plugin_id(&crate::session::get_app_dir()?)
+}
+
 pub(crate) fn recover_stale_publication() -> Result<()> {
     let app = crate::session::get_app_dir()?;
     if !publication::exists(&app)? {
@@ -624,6 +629,9 @@ pub fn set_enabled(plugin_id: &str, enabled: bool) -> Result<()> {
     }
     enable_in_config(plugin_id, enabled)?;
     super::reload_registry();
+    if !enabled {
+        super::page_terminal::stop_undeclared();
+    }
     tracing::info!(target: "plugin.host", plugin = %plugin_id, enabled, "plugin toggled");
     Ok(())
 }
@@ -799,9 +807,19 @@ fn ui_views(ui: &[UiContribution]) -> Vec<UiView> {
         .map(|u| UiView {
             slot: u.slot.as_str().to_string(),
             id: u.id.clone(),
-            terminal: (!u.terminal.is_empty()).then(|| u.terminal.join(" ")),
+            terminal: terminal_command(u),
         })
         .collect()
+}
+
+/// The command a page's terminal view runs, quoted so that its arguments can be told apart.
+pub(crate) fn terminal_command(ui: &UiContribution) -> Option<String> {
+    let shown: Vec<_> = ui
+        .terminal
+        .iter()
+        .map(|arg| super::agent_integration::display_arg(arg))
+        .collect();
+    (!shown.is_empty()).then(|| shown.join(" "))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2396,11 +2414,8 @@ fn confirm_capabilities(
         println!("Plugin {id} will add UI elements to these dashboard slots:");
         for u in ui {
             println!("  - {} ({})", u.slot.as_str(), u.id);
-            if !u.terminal.is_empty() {
-                println!(
-                    "    opening it in the terminal runs, as you and unsandboxed: {}",
-                    u.terminal.join(" ")
-                );
+            if let Some(command) = terminal_command(u) {
+                println!("    opening it in the terminal runs, as you and unsandboxed: {command}");
             }
         }
     }
@@ -4344,6 +4359,86 @@ mod tests {
             terminal: Vec::new(),
             lazy: false,
         }
+    }
+
+    #[test]
+    fn a_terminal_command_shows_where_each_argument_ends() {
+        let shown = |words: &[&str]| {
+            let mut page = ui(UiSlot::Page, "board");
+            page.terminal = words.iter().map(|word| word.to_string()).collect();
+            ui_views(&[page]).remove(0).terminal
+        };
+        assert_eq!(shown(&[]), None);
+        assert_eq!(shown(&["bin/view", "--all"]).unwrap(), "bin/view --all");
+        assert_eq!(
+            shown(&["bin/view", "hello  world", ""]).unwrap(),
+            "bin/view 'hello  world' ''"
+        );
+    }
+
+    /// While an update builds, the new files are in place and the old approval doesn't cover them.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_terminal_view_outlives_an_update_but_not_turning_the_plugin_off() {
+        use crate::plugin::page_terminal::{open, stop_undeclared};
+        use crate::tmux::utils::{probe_pane, PaneProbe};
+        use std::os::unix::fs::PermissionsExt;
+        crate::tmux::test_helpers::require_tmux!();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let id = "acme.board";
+        let source = tempfile::tempdir().unwrap();
+        let write_manifest = |version: &str| {
+            std::fs::write(
+                source.path().join("aoe-plugin.toml"),
+                format!(
+                    "id = \"{id}\"\nname = \"Board\"\nversion = \"{version}\"\napi_version = {}\n\
+                     capabilities = [\"process.spawn\"]\n\n[[ui]]\nslot = \"page\"\nid = \"board\"\n\
+                     title = \"Board\"\nentry = \"board.html\"\nterminal = [\"view\"]\n",
+                    aoe_plugin_api::API_VERSION
+                ),
+            )
+            .unwrap();
+        };
+        write_manifest("1.0.0");
+        std::fs::write(source.path().join("board.html"), "<p>board</p>").unwrap();
+        let program = source.path().join("view");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let input = source.path().to_str().unwrap().to_owned();
+        install(&input, true, false).await.unwrap();
+        let (name, _) = open(id, "board", None).unwrap();
+        let _session = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+
+        write_manifest("2.0.0");
+        let fingerprint = match preview_update(id, true).await.unwrap() {
+            UpdatePreview::SafeUpdate { fingerprint, .. } => fingerprint,
+            UpdatePreview::ConsentRequired { consent, .. } => consent.fingerprint,
+            other => panic!("expected an update: {other:?}"),
+        };
+        let final_dir = super::super::plugins_dir().unwrap().join(id);
+        let mut commit = fetch::test_gate::install(&final_dir, "metadata-commit");
+        let mut preparation =
+            fetch::test_gate::install(&super::super::plugins_dir().unwrap(), "source-prepared");
+        let update = tokio::spawn(apply_update(
+            id,
+            Some(fingerprint),
+            true,
+            OperationLog::Inherit,
+        ));
+        preparation.wait_for_preparation().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut commit.entered)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::task::spawn_blocking(stop_undeclared).await.unwrap();
+        assert_eq!(probe_pane(&name), PaneProbe::Alive);
+        commit.release();
+        update.await.unwrap().unwrap();
+
+        set_enabled(id, false).unwrap();
+        assert_eq!(probe_pane(&name), PaneProbe::Missing);
     }
 
     fn manifest_with_aoe_version(range: Option<&str>) -> PluginManifest {

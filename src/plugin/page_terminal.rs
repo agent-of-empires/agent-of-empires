@@ -12,7 +12,10 @@ use super::registry::PluginRegistry;
 use crate::session::environment::shell_escape;
 use crate::session::Config;
 use crate::tmux::utils::{append_session_setup_args, probe_pane, sanitize_session_name, PaneProbe};
-use crate::tmux::{append_session_kind_args, SessionKind, PAGE_PREFIX};
+use crate::tmux::{
+    append_session_kind_args, run_tmux_command_with_timeout, tmux_no_server_running, SessionKind,
+    PAGE_PREFIX,
+};
 
 /// Keeps a start from landing between a cleanup's read of the plugins and its kills.
 static PANES: Mutex<()> = Mutex::new(());
@@ -57,11 +60,15 @@ fn name_prefix() -> Result<String> {
     ))
 }
 
+fn plugin_prefix(prefix: &str, plugin_id: &str) -> String {
+    format!("{prefix}{}", sanitize_session_name(plugin_id))
+}
+
 /// Ends in a digest, since sanitizing can give two pages the same readable part.
 fn session_name(prefix: &str, plugin_id: &str, page_id: &str) -> String {
     format!(
-        "{prefix}{}_{}",
-        sanitize_session_name(plugin_id),
+        "{}_{}",
+        plugin_prefix(prefix, plugin_id),
         digest(&[plugin_id, page_id], 12)
     )
 }
@@ -126,7 +133,7 @@ fn start(name: &str, command: &str, size: Option<(u16, u16)>, config: &Config) -
     let target = format!("={name}:");
     append_session_setup_args(&mut args, &target, config, None);
     append_session_kind_args(&mut args, &target, SessionKind::Page);
-    let output = crate::tmux::tmux_command().args(&args).output()?;
+    let output = run_tmux_command_with_timeout(crate::tmux::tmux_command().args(&args))?;
     if !output.status.success() {
         bail!(
             "tmux could not start the terminal view: {}",
@@ -155,26 +162,52 @@ pub(crate) fn stop_undeclared() {
 
 fn try_stop_undeclared() -> Result<()> {
     let prefix = name_prefix()?;
-    let output = crate::tmux::tmux_query_command()
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .output();
-    // No tmux or no server means no views.
-    let Ok(output) = output else { return Ok(()) };
+    let output = match run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
+        "list-sessions",
+        "-F",
+        "#{session_name}",
+    ])) {
+        Ok(output) if output.status.success() => output,
+        // No tmux or no server means no views.
+        Ok(output) if tmux_no_server_running(&output.stderr) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(output) => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+        Err(error) => return Err(error.into()),
+    };
     let listed = String::from_utf8_lossy(&output.stdout);
     let running: Vec<&str> = listed.lines().filter(|n| n.starts_with(&prefix)).collect();
     if running.is_empty() {
         return Ok(());
     }
+    // An update puts the new files in place before their approval, so the plugins read in between
+    // don't tell whether this one still has its view.
+    let before = super::install::plugin_being_published()?;
     let (_, registry) = plugins_on_disk()?;
+    let updating: Vec<String> = [before, super::install::plugin_being_published()?]
+        .into_iter()
+        .flatten()
+        .map(|id| plugin_prefix(&prefix, &id))
+        .collect();
     let declared: HashSet<String> = registry
         .active()
         .flat_map(|p| p.manifest.ui.iter().map(move |u| (p.id(), u)))
         .filter(|(_, u)| u.slot == UiSlot::Page && !u.terminal.is_empty())
         .map(|(id, u)| session_name(&prefix, id, &u.id))
         .collect();
-    for name in running.into_iter().filter(|name| !declared.contains(*name)) {
-        stop(name)?;
-        tracing::info!(target: "plugin.host", session = name, "stopped plugin terminal view");
+    for name in running.into_iter().filter(|name| {
+        !declared.contains(*name)
+            && !name
+                .rsplit_once('_')
+                .is_some_and(|(plugin, _)| updating.iter().any(|id| id == plugin))
+    }) {
+        match stop(name) {
+            Ok(()) => {
+                tracing::info!(target: "plugin.host", session = name, "stopped plugin terminal view")
+            }
+            Err(error) => {
+                tracing::warn!(target: "plugin.host", session = name, "could not stop plugin terminal view: {error:#}")
+            }
+        }
     }
     crate::tmux::refresh_session_cache();
     Ok(())
@@ -184,6 +217,7 @@ fn try_stop_undeclared() -> Result<()> {
 mod tests {
     use super::*;
     use crate::session::{update_config, CapabilityGrant, PluginConfig};
+    use crate::tmux::fork_probe;
     use crate::tmux::test_helpers::{require_tmux, TmuxTestSession};
     use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -246,6 +280,10 @@ mod tests {
         // Another app dir's view on the same tmux server.
         let foreign = TmuxTestSession::from_name(format!("{PAGE_PREFIX}00000000_x"));
         start(foreign.name(), "exec sleep 600", None, &Config::default()).unwrap();
+        // Both hold `PANES`, so a tmux that hangs must not hang them.
+        let bounded = crate::tmux::TMUX_COMMAND_EXECUTIONS.get();
+        let _ = fork_probe::take();
+        let probe = fork_probe::arm();
         let (name, created) = open(ID, "board", Some((80, 24))).unwrap();
         let _session = TmuxTestSession::from_name(&name);
         assert!(created);
@@ -265,6 +303,11 @@ mod tests {
 
         install(&view, true, false);
         stop_undeclared();
+        drop(probe);
+        assert_eq!(
+            fork_probe::take(),
+            crate::tmux::TMUX_COMMAND_EXECUTIONS.get() - bounded
+        );
         assert_eq!(probe_pane(&name), PaneProbe::Missing);
         assert_eq!(probe_pane(foreign.name()), PaneProbe::Alive);
     }

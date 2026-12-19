@@ -439,10 +439,10 @@ Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; 
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
 of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
-`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it already ran. Errors: 403
-`local_owner_required` for any caller but the Daemon's owner on its Unix socket, 403 `read_only` and
-`cityhall_mode`, 404 `not_found`, 409 `plugin_inactive` when the plugin is off or not approved, and 500
-`terminal_failed`.
+`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. Errors, as
+`AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
+socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
+plugin is off or not approved, and 500 `terminal_failed`.
 
 ## Plugin lifecycle
 

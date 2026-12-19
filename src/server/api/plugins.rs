@@ -1243,6 +1243,7 @@ pub async fn open_plugin_page_terminal(
     Path((id, page_id)): Path<(String, String)>,
     Json(body): Json<PluginPageTerminalBody>,
 ) -> Response {
+    use crate::daemon::ApiErrorCode;
     use plugin::page_terminal::{open, OpenError};
     if state.read_only {
         return super::read_only_response();
@@ -1251,9 +1252,8 @@ pub async fn open_plugin_page_terminal(
         return resp;
     }
     if !authorize(principal.as_deref(), Capability::NativeInteraction) {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "local_owner_required",
+        return super::api_error_with_code_header(
+            ApiErrorCode::LocalOwnerRequired,
             "Only the Daemon's owner on its own machine can open a plugin's terminal view",
         );
     }
@@ -1270,18 +1270,14 @@ pub async fn open_plugin_page_terminal(
         })
         .into_response(),
         Ok(Err(e @ OpenError::Unknown)) => {
-            api_error(StatusCode::NOT_FOUND, "not_found", e.to_string())
+            super::api_error_with_code_header(ApiErrorCode::PluginTerminalNotFound, e.to_string())
         }
         Ok(Err(e @ OpenError::Inactive)) => {
-            api_error(StatusCode::CONFLICT, "plugin_inactive", e.to_string())
+            super::api_error_with_code_header(ApiErrorCode::PluginInactive, e.to_string())
         }
         Ok(Err(OpenError::Failed(e))) => {
             tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "terminal_failed",
-                format!("{e:#}"),
-            )
+            super::api_error_with_code_header(ApiErrorCode::PluginTerminalFailed, format!("{e:#}"))
         }
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     }
@@ -2466,7 +2462,7 @@ mod tests {
                 "local_owner_required",
             ),
             (&cityhall, owner, 403, "cityhall_mode"),
-            (&normal, owner, 404, "not_found"),
+            (&normal, owner, 404, "plugin_terminal_not_found"),
         ] {
             let response = open_plugin_page_terminal(
                 State(state.clone()),
@@ -2476,6 +2472,11 @@ mod tests {
             )
             .await;
             assert_eq!(response.status().as_u16(), status, "{principal:?}");
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                error,
+                "{principal:?}"
+            );
             let body: serde_json::Value = decode(response).await;
             assert_eq!(body["error"], error, "{principal:?}");
         }

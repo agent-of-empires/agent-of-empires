@@ -105,7 +105,7 @@
         "web/src/components/settings/PluginInstallConsentModal.tsx",
         "web/src/components/settings/PluginUpdateConsentModal.tsx"
       ],
-      "notes": "Marketplace install and installed-plugin update previews display agent declarations and escape hostile text before approval."
+      "notes": "Marketplace install and installed-plugin update previews display agent declarations and terminal view commands, spaces included, and escape hostile text before approval."
     },
     {
       "id": "trash.unfinished-recovery",
