@@ -2626,9 +2626,9 @@ impl PluginManifest {
                 );
                 if profile.declares_execution() {
                     check(
-                        self.api_version >= 53,
+                        self.api_version >= 56,
                         format!(
-                            "agent_integrations[{i}].profile execution fields require api_version >= 53"
+                            "agent_integrations[{i}].profile execution fields require api_version >= 56"
                         ),
                     );
                     check(
