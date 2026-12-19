@@ -183,6 +183,7 @@ enum Rearm {
 /// is composited from `capture-pane`, which the single-pane grid cannot do.
 const PANE_COUNT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Consecutive probes that must find the pane's tmux name gone before the grid capture closes.
 #[cfg(unix)]
 const PANE_GONE_PROBES: u32 = 3;
 /// Row patches beyond this fraction of the window are sent as full frames.
@@ -2677,14 +2678,6 @@ struct LiveStats {
     sync_held: u64,
 }
 
-#[cfg(all(unix, test))]
-fn window_pane_probe(tmux_name: &str) -> Option<PaneProbe> {
-    match window_pane_lookup(tmux_name) {
-        PaneLookup::Found(probe) => Some(probe),
-        PaneLookup::Gone | PaneLookup::Unanswered => None,
-    }
-}
-
 #[cfg(unix)]
 enum PaneLookup {
     Found(PaneProbe),
@@ -3465,7 +3458,10 @@ mod tests {
             "24",
             "exec sleep 30",
         ]);
-        let first = window_pane_probe(&name).expect("probe").pane0;
+        let PaneLookup::Found(probe) = window_pane_lookup(&name) else {
+            panic!("session has no pane");
+        };
+        let first = probe.pane0;
         // Moving the only pane out of the session removes the session.
         run(&[
             "break-pane",
@@ -3476,7 +3472,7 @@ mod tests {
             &format!("={}:", keeper.name()),
         ]);
 
-        assert!(window_pane_probe(&name).is_none());
+        assert!(matches!(window_pane_lookup(&name), PaneLookup::Gone));
         // The moved pane is still capturable by id, so only the probe can reveal it.
         run(&["capture-pane", "-p", "-t", &first]);
         // With the cache cleared, the session-scoped lookup fails.
