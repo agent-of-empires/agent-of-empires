@@ -75,13 +75,13 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
     [setOverride],
   );
 
-  // Sessions with a Hide in flight and no pin action since.
-  const hiding = useRef(new Set<string>());
+  // Pin actions per Session, so a Hide can tell whether one came after it.
+  const pinActions = useRef(new Map<string, number>());
 
   const pin = useCallback(
     (ws: Workspace, pinned: boolean) =>
       triage("pin_toggle", ws, { pinned }, { pinned: null }, (id) => {
-        hiding.current.delete(id);
+        pinActions.current.set(id, (pinActions.current.get(id) ?? 0) + 1);
         return setSessionPin(id, pinned);
       }),
     [triage],
@@ -132,12 +132,11 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
         return;
       }
       const hidden = s.hidden_at == null;
-      if (hidden) hiding.current.add(s.id);
+      const pinsBefore = pinActions.current.get(s.id);
       void setSessionHidden(s.id, hidden).then((row) => {
-        const unpinned = hiding.current.delete(s.id);
         if (row == null) reportError(hidden ? "Failed to hide session" : "Failed to unhide session");
         // Hide clears the pin on the Daemon, so no poll would confirm a pin still pending here.
-        else if (hidden && unpinned)
+        else if (hidden && pinActions.current.get(s.id) === pinsBefore)
           setOverlay(
             (prev) =>
               new Map([...prev].map(([k, o]) => [k, o.sessionId === s.id ? withOverride(o, { pinned: null }) : o])),

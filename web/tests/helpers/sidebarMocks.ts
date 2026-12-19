@@ -127,6 +127,16 @@ export async function installSidebarMocks(page: Page, opts: SidebarMockOptions):
       },
     });
   });
+  // Hide clears the pin and pin clears the Session's own hide, as on the Daemon.
+  await page.route(/\/api\/sessions\/[^/]+\/(hidden|pin)$/, (r) => {
+    const [, id, mark] = /sessions\/([^/]+)\/(\w+)$/.exec(new URL(r.request().url()).pathname)!;
+    const s = filled.find((f) => f.id === id)!;
+    const on = Object.values(r.request().postDataJSON() as Record<string, boolean>)[0]!;
+    const now = new Date().toISOString();
+    const hidden = { hidden: mark === "hidden" && on, hidden_at: mark === "hidden" && on ? now : null };
+    s.fields = { ...s.fields, ...hidden, pinned_at: mark === "pin" && on ? now : null };
+    return r.fulfill({ headers: runtime(true), json: toResponse(s) });
+  });
   await page.route("**/api/workspace-ordering", (r: Route) => {
     if (r.request().method() === "PUT") {
       const body = r.request().postDataJSON() as { order?: string[]; repositories?: string[] };

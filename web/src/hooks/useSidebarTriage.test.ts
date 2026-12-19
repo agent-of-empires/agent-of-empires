@@ -73,4 +73,22 @@ describe("useSidebarTriage pending actions", () => {
 
     expect(result.current.optimisticFor(archivedSlice).pinned).toBe(expected);
   });
+
+  it.each([
+    ["first", [null, accepted]],
+    ["second", [accepted, null]],
+  ])("drops a pending pin when the %s of two overlapping Hides fails", async (_name, rows) => {
+    vi.mocked(setSessionPin).mockResolvedValue(accepted);
+    const answers: ((row: SessionResponse | null) => void)[] = [];
+    vi.mocked(setSessionHidden).mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+    const { result } = renderHook(() => useSidebarTriage(slices));
+
+    await act(async () => result.current.pinToggle(archivedSlice, true));
+    await act(async () => {
+      for (const _ of rows) result.current.hideToggle(archivedSlice.sessions[0]!);
+    });
+    for (const [i, row] of rows.entries()) await act(async () => answers[i]!(row));
+
+    expect(result.current.optimisticFor(archivedSlice).pinned).toBeNull();
+  });
 });

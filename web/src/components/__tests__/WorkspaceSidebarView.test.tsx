@@ -225,6 +225,19 @@ describe("the Hidden section", () => {
     expect(rowIds(section), "folding a").toEqual(["two", "alone"]);
   });
 
+  it("lists a snoozed Session in the footer while the one its Group hides with it stays in Hidden", () => {
+    const under = { group_path: "old", hidden: true, hidden_group: "old" };
+    const shared = makeWorkspace("shared", [
+      makeSession({ id: "live", title: "live", ...under }),
+      makeSession({ id: "asleep", title: "asleep", ...under, snoozed_until: "2999-01-01T00:00:00Z" }),
+    ]);
+    renderSidebar([shared], { hiddenGroups: { default: ["old"] } });
+    fireEvent.click(screen.getByTestId("sidebar-hidden-toggle"));
+    fireEvent.click(screen.getByTestId("sidebar-sunk-toggle"));
+    expect(rowIds(screen.getByTestId("sidebar-hidden-section"))).toEqual(["live"]);
+    expect(rowIds(screen.getByTestId("sidebar-sunk-section"))).toEqual(["asleep"]);
+  });
+
   it.each([
     ["a hidden Group", 1, "one"],
     ["a visible Group", 0, "shown"],
@@ -258,6 +271,20 @@ describe("the Hidden section", () => {
     const gone = [ws("last", { group_path: "work", hidden: true, hidden_group: "work" })];
     rerender(sidebar(gone, sidebarProps(gone, { hiddenGroups: { default: ["work"] } })));
     await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-hidden-toggle")));
+  });
+
+  it("leaves focus alone when a row is hidden with the mouse", async () => {
+    const live = [ws("a", {}), ws("b", {})];
+    const { rerender } = render(sidebar(live, sidebarProps(live)));
+    const row = screen.getAllByTestId("sidebar-session-row")[0]!;
+    fireEvent.contextMenu(row);
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-more"));
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-hide"));
+    const moved = [ws("a", { hidden: true, hidden_at: PAST }), ws("b", {})];
+    rerender(sidebar(moved, sidebarProps(moved)));
+    await act(async () => {});
+    expect(row.isConnected).toBe(false);
+    expect(document.activeElement).toBe(document.body);
   });
 
   it("moves focus to the restored header when the only Group, folded, is unhidden", async () => {

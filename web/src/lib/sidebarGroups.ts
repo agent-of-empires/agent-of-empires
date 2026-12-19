@@ -139,9 +139,10 @@ function sliceWorkspace(ws: Workspace, sessions: SessionResponse[], idleDecayWin
 }
 
 /** What lists a Session in the Hidden section: the hidden Group above it or, as "", its own mark. Null when it lists
- *  elsewhere; Archive and Trash outrank Hidden. */
+ *  elsewhere; Archive, Trash and Snooze outrank Hidden. */
 function hiddenUnder(s: SessionResponse): string | null {
-  return s.hidden && s.archived_at == null && s.trashed_at == null ? (s.hidden_group ?? "") : null;
+  const sunk = s.archived_at != null || s.trashed_at != null || s.snoozed_until != null;
+  return s.hidden && !sunk ? (s.hidden_group ?? "") : null;
 }
 
 // Split workspaces by per-session `group_path` and hiding mark; a workspace spanning several appears once for each.
