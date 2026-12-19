@@ -458,8 +458,9 @@ impl Instance {
         })
     }
 
-    /// Whether the declaration that launched this session still stands, so its pane rules
-    /// outrank core's detector (ADR 0008). Reads no config for a session without an owner.
+    /// Whether the declaration that launched this session still stands and has its pane rules
+    /// installed, so they outrank core's detector (ADR 0008). Reads no config for a session
+    /// without a declaration.
     pub(crate) fn declared_detection_wins(&self) -> bool {
         let Some(owner) = &self.launch_declaration else {
             return false;
@@ -472,6 +473,7 @@ impl Instance {
                 declared.plugin_id() == owner.plugin
                     && declared.contribution().command.as_deref() == Some(owner.command.as_str())
             })
+            && crate::tmux::detect::declares_pane_rules(&self.tool, &owner.plugin)
     }
 
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.

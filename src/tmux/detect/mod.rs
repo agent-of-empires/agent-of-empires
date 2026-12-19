@@ -250,6 +250,11 @@ pub fn has_manifest(agent: &str) -> bool {
     MANIFESTS.contains_key(agent)
 }
 
+/// Whether `plugin` has pane rules installed for `agent`.
+pub fn declares_pane_rules(agent: &str, plugin: &str) -> bool {
+    declared::detector_of(agent, plugin).is_some()
+}
+
 /// Whether any pane detector reads `agent`, built-in or declared.
 pub fn has_detector(agent: &str) -> bool {
     detector(agent).is_some()
