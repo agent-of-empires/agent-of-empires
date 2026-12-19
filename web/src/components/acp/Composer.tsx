@@ -53,6 +53,8 @@ import {
   IOS_ACCESSORY_BAR_PX,
 } from "./composerInput";
 import { SessionConfigControls, type ModelDefaultTarget } from "./SessionConfigControls";
+import { MobileComposerControls } from "./MobileComposerControls";
+import { buildMobileOptionRows } from "./mobileComposerOptions";
 import { SwitchAgentModal } from "./SwitchAgentModal";
 import {
   useAttachments,
@@ -171,6 +173,13 @@ export function Composer(props: Props) {
     (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
   const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
+  const phoneOptionsSheet =
+    isMobile &&
+    buildMobileOptionRows({
+      configOptions: props.configOptions,
+      provider: provider.current,
+      includeProvider: !!provider.set,
+    }).length > 0;
 
   const submitComposer = useCallback(() => {
     if (props.blockedReason || clearUnconfirmed) return;
@@ -463,13 +472,13 @@ export function Composer(props: Props) {
                 <ToolbarButton
                   icon={<AtSign className="h-3.5 w-3.5" />}
                   label="Add file context (@)"
-                  hint="@"
+                  hint={isMobile ? undefined : "@"}
                   onClick={() => insertAtCaret(taRef, "@")}
                 />
                 <ToolbarButton
                   icon={<Slash className="h-3.5 w-3.5" />}
                   label="Slash command (/)"
-                  hint="/"
+                  hint={isMobile ? undefined : "/"}
                   onClick={() => insertAtCaret(taRef, "/")}
                 />
                 <ToolbarButton
@@ -505,33 +514,58 @@ export function Composer(props: Props) {
                   />
                 )}
                 <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />
-                <ModePicker
-                  sessionId={sessionId}
-                  availableModes={props.availableModes}
-                  currentModeId={props.currentModeId}
-                  legacyMode={props.legacyMode}
-                  configOptions={props.configOptions}
-                  pendingConfigOption={props.pendingConfigOption}
-                  setConfigOption={props.setConfigOption}
-                />
-                <SessionConfigControls
-                  configOptions={props.configOptions}
-                  pendingConfigOption={props.pendingConfigOption}
-                  onSetConfigOption={props.setConfigOption}
-                  provider={provider.current}
-                  providerPending={provider.pending}
-                  onSetProvider={provider.set}
-                  providerLockedReason={turnActive ? "Switch providers once the turn finishes" : null}
-                  modelDefault={props.modelDefault}
-                />
-                <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />
+                {isMobile ? (
+                  <>
+                    <MobileComposerControls
+                      sessionId={sessionId}
+                      availableModes={props.availableModes}
+                      currentModeId={props.currentModeId}
+                      legacyMode={props.legacyMode}
+                      configOptions={props.configOptions}
+                      pendingConfigOption={props.pendingConfigOption}
+                      setConfigOption={props.setConfigOption}
+                      provider={provider.current}
+                      providerPending={provider.pending}
+                      onSetProvider={provider.set}
+                      providerLockedReason={turnActive ? "Switch providers once the turn finishes" : null}
+                      modelDefault={props.modelDefault}
+                      sessionUsage={props.sessionUsage}
+                      authStatus={props.authStatus}
+                      signIn={props.signIn}
+                    />
+                    {!phoneOptionsSheet && <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />}
+                  </>
+                ) : (
+                  <>
+                    <ModePicker
+                      sessionId={sessionId}
+                      availableModes={props.availableModes}
+                      currentModeId={props.currentModeId}
+                      legacyMode={props.legacyMode}
+                      configOptions={props.configOptions}
+                      pendingConfigOption={props.pendingConfigOption}
+                      setConfigOption={props.setConfigOption}
+                    />
+                    <SessionConfigControls
+                      configOptions={props.configOptions}
+                      pendingConfigOption={props.pendingConfigOption}
+                      onSetConfigOption={props.setConfigOption}
+                      provider={provider.current}
+                      providerPending={provider.pending}
+                      onSetProvider={provider.set}
+                      providerLockedReason={turnActive ? "Switch providers once the turn finishes" : null}
+                      modelDefault={props.modelDefault}
+                    />
+                    <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />
+                  </>
+                )}
                 {/* Last in the wrapping cluster: on a narrow footer it takes its own row instead of pushing Stop and Send off screen. */}
                 <div
                   data-testid="composer-trailing"
                   className="ml-auto flex min-w-0 max-w-full items-center gap-2 pl-2 empty:hidden"
                 >
                   <PluginComposerStatus sessionId={sessionId} />
-                  <UsageHint usage={props.sessionUsage} />
+                  {!phoneOptionsSheet && <UsageHint usage={props.sessionUsage} />}
                 </div>
               </div>
 

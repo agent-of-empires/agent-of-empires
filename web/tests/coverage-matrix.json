@@ -4612,6 +4612,21 @@
       "notes": "Provider requests remain single-flight across keyed session-view remounts and keep controls locked until settlement. Canonical changes observed during a pending request invalidate its late echo, including a return to the previous provider. Open model menus close when turn or provider locks arrive. Model search filters case-insensitively by display name and provider/model id with whitespace-separated terms. Unit tests cover empty results, pending choices, confirmed values, and reset on reopen; the mocked browser spec covers a switch that posts and waits for the adapter. Desktop and short viewports center the current model on open, reopen, and search clearing without moving the page or taking search focus. Before searching, Enter preserves the current model and arrows navigate from it; reopening after a switch reveals the newly confirmed model. Keyboard selection from the search field or from a result returns focus to the chip while pointer clicks are left alone, Escape during IME composition cancels the candidate without closing the menu, and an advertised list with no options reads as unavailable rather than as a failed search. Fast mode and Ultracode arrive as model_config selects with exactly on and off choices and render as switches beside the model and effort pickers: a click sends the opposite value, the switch shows the confirmed value and disables while its request is pending, other model_config options and categories render nothing, and a switch disappears when the adapter stops advertising its option (SessionConfigControls.test.tsx). Persistence, respawn and reset re-apply are covered by the Rust integration tests in tests/integration/acp_model_respawn.rs, and the TUI picker and status line by unit tests in src/tui/structured_view."
     },
     {
+      "id": "acp.mobile-composer-options",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/acp-mobile-composer-options.spec.ts", "src/components/acp/mobileComposerOptions.test.ts"],
+      "components": [
+        "web/src/components/acp/MobileComposerControls.tsx",
+        "web/src/components/acp/mobileComposerOptions.ts",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/ComposerControls.tsx",
+        "web/src/components/acp/SessionConfigControls.tsx",
+        "web/src/lib/acpConfigOptions.ts"
+      ],
+      "notes": "#6990: on a touch-only phone the footer collapses Mode and the config controls into a mode chip and an Options chip that open bottom sheets. Mode and Options sheets reuse the mode channel and config option setters, keep the confirmed value while a pick is pending, lock the provider mid-turn, show the plan line with usage and sign-in, and link to Settings > New Sessions. Each Session seeds a baseline from the first reported values; rows that differ read Changed for this Session and the Options chip carries a dot until they return. Sheets close on swipe down, backdrop tap and Escape, and return focus to their chip. Desktop and fine-pointer layouts keep the existing footer; the pure row and baseline model is unit tested."
+    },
+    {
       "id": "acp.model-default",
       "kind": "mocked-playwright",
       "risk": "medium",
