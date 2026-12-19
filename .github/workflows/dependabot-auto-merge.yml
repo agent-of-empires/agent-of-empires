@@ -24,6 +24,7 @@ jobs:
     name: Check and queue auto-merge
     if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'agent-of-empires/agent-of-empires'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read

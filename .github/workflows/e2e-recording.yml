@@ -31,7 +31,11 @@ jobs:
 
       # The e2e suite drives Node helpers (the fake ACP agent), so Node is
       # needed at run time even though the default build invokes no npm.
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
 
