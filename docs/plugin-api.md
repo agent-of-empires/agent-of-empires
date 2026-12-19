@@ -189,7 +189,7 @@ Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; 
 The daemon executes a session's prompts with these fields, and the client profile carries the same values:
 
 - `clear_aliases`, `compact_aliases`: at most 8 unique slash commands each, such as `/reset`: `/` then ASCII letters, digits, `-` or `_`, at most 32 bytes. The two lists must not share an alias, and this also holds after an omitted list takes the host's value: when a declared alias is the host's command of the other kind, such as `clear_aliases = ["/compact"]` on Claude, the host ignores every execution field of that declaration and keeps its own. A clear or compact command runs as its own turn and bounds queue batching.
-- `clear_requires_driven_reset`: a clear alias opens a fresh ACP session instead of reaching the agent as a prompt.
+- `clear_requires_driven_reset`: a clear alias opens a fresh ACP session instead of reaching the agent as a prompt. A message a plugin sends with `sessions.message.send` never does: it reaches the agent as text.
 - `yolo_mode_id`: the ACP mode id that bypasses permission prompts, one printable token of at most 64 bytes. A YOLO session starts and resets in it, unless the user has picked a mode in that session: the picked mode is stored with the session and applied on later starts and resets instead. Approval classification always treats it as `unattended`, as it does the host's own YOLO mode id for that agent.
 - `legacy_mode_fallback`: Clients may offer Claude's mode taxonomy when the agent advertises no modes.
 
