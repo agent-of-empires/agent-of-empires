@@ -145,7 +145,7 @@ import { reportFeatureUse, type FeatureUse } from "./lib/featureUse";
 import { autoResumeSettingsHref } from "./lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "./lib/agentModelDefault";
 import { getClientCapabilities } from "./lib/clientCapabilities";
-import { onServerDownChange } from "./lib/connectionState";
+import { onDaemonChanged } from "./lib/connectionState";
 import { createAboutRequests } from "./lib/aboutRequests";
 import { ABOUT_RETRY_DELAYS_MS, fetchAboutOnce, fetchAboutRetrying } from "./lib/serverAbout";
 import { normalizeProjectPathKey } from "./lib/registeredProjects";
@@ -1377,15 +1377,21 @@ function AppContent({
   // the tips auto-pop gates on an explicit loaded flag instead.
   const [serverAboutLoaded, setServerAboutLoaded] = useState(false);
   const [servedProfileReady, setServedProfileReady] = useState(false);
+  // After a Daemon change the kept served Profile is unconfirmed until /api/about answers.
+  const [servedProfileCheck, setServedProfileCheck] = useState<"checking" | "failed" | null>(null);
   const [aboutRequests] = useState(() =>
     createAboutRequests(() => fetchAboutOnce(fetchAbout), {
       start: () => setServedProfileReady(false),
       answer: (about) => {
         setServerAbout(about);
         setServedProfileReady(true);
+        setServedProfileCheck(null);
         settleSettingsIntrosReadOnly(about.read_only);
       },
-      settled: () => setServerAboutLoaded(true),
+      settled: () => {
+        setServerAboutLoaded(true);
+        setServedProfileCheck((check) => (check === "checking" ? "failed" : check));
+      },
     }),
   );
   const refreshServerAbout = aboutRequests.refresh;
@@ -1435,13 +1441,16 @@ function AppContent({
     };
   }, [aboutRequests]);
 
-  // A failed /api/about leaves write actions hidden, so ask again once the server answers.
+  // A failed /api/about leaves write actions hidden, and a restarted Daemon may serve another Profile, which an
+  // implicit New Session would use. Ask again whenever the Daemon changes, keeping the last answer meanwhile so an
+  // open form keeps its place when the Profile is the same.
   useEffect(() => {
-    if (!serverAboutLoaded || serverAbout) return;
-    return onServerDownChange((down) => {
-      if (!down) void recoverServerAbout();
+    if (!serverAboutLoaded) return;
+    return onDaemonChanged(() => {
+      setServedProfileCheck("checking");
+      void aboutRequests.revalidate();
     });
-  }, [serverAboutLoaded, serverAbout, recoverServerAbout]);
+  }, [serverAboutLoaded, aboutRequests]);
 
   // Telemetry: report that the acp web UI was opened, folded into the
   // daemon's next opt-in snapshot under the `usage_seen` map's `acp` key.
@@ -3384,6 +3393,7 @@ function AppContent({
                   restore={wizardRestore ?? undefined}
                   onReopenFailure={reopenFailure}
                   servedProfile={servedProfileReady ? serverAbout?.profile : undefined}
+                  servedProfileCheck={servedProfileCheck ?? undefined}
                   onRetryServedProfile={refreshServerAbout}
                   onClose={() => {
                     setShowSessionWizard(false);
