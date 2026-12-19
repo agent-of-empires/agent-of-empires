@@ -1542,17 +1542,12 @@ contains = "working"
     #[test]
     #[serial_test::serial]
     fn an_owned_session_keeps_its_hook_status_ahead_of_declared_pane_rules() {
+        use crate::plugin::agent_integration::tests::takeover_plugin;
         use crate::tmux::{detect::HookObservation, status_detection::LEGACY_RUNNING_HOOK_MAX_AGE};
         let temp = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let _registry = crate::plugin::install_test_registry(
-            crate::plugin::agent_integration::tests::takeover_plugin(
-                "aoe.takeover",
-                "claude",
-                true,
-                true,
-            ),
-        );
+        let plugins = takeover_plugin("aoe.takeover", "claude", true, true);
+        let _registry = crate::plugin::install_test_registry(plugins);
         let cache = crate::tmux::SessionCacheGuard::capture();
         let mut inst = Instance::new("aoe_test_owned_hook_wins", "/tmp");
         inst.tool = "claude".into();
@@ -1577,31 +1572,30 @@ contains = "working"
         let plan =
             tmux::DetectionPlan::for_instance(&inst, &inst.source_profile, "claude", "claude")
                 .unwrap();
+        let stale = LEGACY_RUNNING_HOOK_MAX_AGE + Duration::from_secs(1);
         let hook = |status, age| {
             Some(HookObservation {
                 status,
                 age: Some(age),
             })
         };
-        let read = |screen, hook| {
-            plan.detect(screen, &tmux::Observation::new("", hook, true))
-                .status
-        };
-        let stale = LEGACY_RUNNING_HOOK_MAX_AGE + Duration::from_secs(1);
-        let busy = "plugin-says-busy";
-        assert_eq!(
-            read(busy, hook(Status::Waiting, stale)),
-            Some(Status::Waiting)
-        );
-        assert_eq!(
-            read("quiet", hook(Status::Running, Duration::ZERO)),
-            Some(Status::Running)
-        );
-        assert_eq!(
-            read("quiet", hook(Status::Running, stale)),
-            Some(Status::Idle)
-        );
-        assert_eq!(read(busy, None), Some(Status::Running));
+        for (screen, observed, expected) in [
+            (
+                "plugin-says-busy",
+                hook(Status::Waiting, stale),
+                Status::Waiting,
+            ),
+            (
+                "quiet",
+                hook(Status::Running, Duration::ZERO),
+                Status::Running,
+            ),
+            ("quiet", hook(Status::Running, stale), Status::Idle),
+            ("plugin-says-busy", None, Status::Running),
+        ] {
+            let read = plan.detect(screen, &tmux::Observation::new("", observed, true));
+            assert_eq!(read.status, Some(expected), "{screen}");
+        }
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 
