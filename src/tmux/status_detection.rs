@@ -167,16 +167,19 @@ impl<'a> DetectionPlan<'a> {
             .chain(self.owned.then_some(LEGACY_RUNNING_HOOK_MAX_AGE))
     }
 
-    /// For an owned plan, what core's detector reads from `clean` for an input check: its idle
-    /// prompt-box rule, or a dialog it reads as waiting that the declared rules miss (ADR 0008).
-    pub fn owned_input_read(&self, clean: &str) -> Option<(Status, &'static str)> {
+    /// For an owned plan, what core's detector reads from the `visible` rows for an input check:
+    /// a dialog it reads as waiting whatever the declared status, or, when the declared read is
+    /// `idle`, its prompt-box rule (ADR 0008).
+    pub fn owned_input_read(&self, visible: &str, idle: bool) -> Option<(Status, &'static str)> {
         let core = self
             .mode_detector
-            .detect(clean, &Observation::new("", None, true));
+            .detect(visible, &Observation::new("", None, true));
         let status = core.status?;
         (self.owned
             && (status == Status::Waiting
-                || (status == Status::Idle && core.rule != Detection::idle_by_default().rule)))
+                || (idle
+                    && status == Status::Idle
+                    && core.rule != Detection::idle_by_default().rule)))
             .then_some((status, core.rule))
     }
 

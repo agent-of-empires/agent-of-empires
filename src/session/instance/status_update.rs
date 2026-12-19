@@ -960,6 +960,17 @@ impl Instance {
         reuse: Option<(&str, usize)>,
         pane: Option<&str>,
     ) -> Option<(Option<Status>, &'static str)> {
+        self.detect_pane_frame(profile, session, reuse, pane).0
+    }
+
+    /// [`Self::detect_pane_now`] plus the fresh capture that decided it, when it took one.
+    fn detect_pane_frame(
+        &self,
+        profile: &str,
+        session: &tmux::Session,
+        reuse: Option<(&str, usize)>,
+        pane: Option<&str>,
+    ) -> (Option<(Option<Status>, &'static str)>, Option<String>) {
         let dead = match pane {
             Some(pane) => tmux::utils::is_pane_dead_at(pane),
             None => session.is_pane_dead(),
@@ -971,12 +982,16 @@ impl Instance {
             } else {
                 crate::plugin::agent_integration::OWNED_UNAVAILABLE_RULE
             };
-            return Some((Some(status), rule));
+            return (Some((Some(status), rule)), None);
         }
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
         let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
-        let plan = tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)?;
+        let Some(plan) =
+            tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)
+        else {
+            return (None, None);
+        };
         let policy = plan.capture_policy();
         let fresh = match reuse {
             Some((_, lines)) if policy.scope.can_reuse(lines) => None,
@@ -987,7 +1002,7 @@ impl Instance {
             .ok(),
         };
         let Some(content) = detection_content(fresh.as_deref(), reuse) else {
-            return Some((None, CAPTURE_FAILED_RULE));
+            return (Some((None, CAPTURE_FAILED_RULE)), None);
         };
         let hook =
             crate::hooks::read_hook_status(&self.id).map(|status| tmux::detect::HookObservation {
@@ -1003,12 +1018,14 @@ impl Instance {
         let observation = tmux::Observation::new(&title, hook, owned);
         let clean = tmux::utils::strip_ansi(content);
         let detection = plan.detect(&clean, &observation);
-        Some((detection.status, detection.rule))
+        (Some((detection.status, detection.rule)), fresh)
     }
 
-    /// [`Self::detect_pane_now`] for a check before typing into `pane`. An owned Session's
-    /// declared rules can miss a dialog or prompt box that core's manifest reads, so those win
-    /// when the declared read is idle. The displayed status stays on the plain read.
+    /// [`Self::detect_pane_now`] for a check before typing into `pane`. For an owned Session,
+    /// core's manifest wins where the declared rules miss: a dialog it reads as waiting refuses
+    /// input whatever the declared status, and its prompt box counts when the declared read is
+    /// idle. Core reads the visible rows of the frame that decided the declared status. The
+    /// displayed status stays on the plain read.
     pub(crate) fn detect_pane_for_input(
         &self,
         profile: &str,
@@ -1016,15 +1033,23 @@ impl Instance {
         capture: (&str, usize),
         pane: &str,
     ) -> Option<(Option<Status>, &'static str)> {
-        let status = self.detect_pane_now(profile, session, Some(capture), Some(pane));
-        if !matches!(status, Some((Some(Status::Idle), _))) {
-            return status;
-        }
+        let (status, fresh) = self.detect_pane_frame(profile, session, Some(capture), Some(pane));
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
         let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
         let plan = tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)?;
-        plan.owned_input_read(&tmux::utils::strip_ansi(capture.0))
+        let (frame, lines) = match fresh.as_deref() {
+            Some(fresh) => (fresh, plan.capture_policy().scope.lines()),
+            None => capture,
+        };
+        let visible = if lines == 0 {
+            Some(frame)
+        } else {
+            tmux::utils::pane_height_at(pane).map(|height| visible_rows(frame, height))
+        };
+        let idle = matches!(status, Some((Some(Status::Idle), _)));
+        visible
+            .and_then(|rows| plan.owned_input_read(&tmux::utils::strip_ansi(rows), idle))
             .map_or(status, |(read, rule)| Some((Some(read), rule)))
     }
 
@@ -1627,11 +1652,20 @@ contains = "working"
                 .status,
             Some(Status::Idle)
         );
-        assert_eq!(
-            plan.owned_input_read(dialog).map(|read| read.0),
-            Some(Status::Waiting)
-        );
-        assert_eq!(plan.owned_input_read("quiet"), None);
+        // A dialog refuses input whatever the declared status; a prompt box only when it reads idle.
+        let busy_dialog = format!("plugin-says-busy\n{dialog}");
+        for (screen, idle, expected) in [
+            (dialog, true, Some(Status::Waiting)),
+            (dialog, false, Some(Status::Waiting)),
+            (busy_dialog.as_str(), false, Some(Status::Waiting)),
+            ("quiet", true, None),
+        ] {
+            assert_eq!(
+                plan.owned_input_read(screen, idle).map(|read| read.0),
+                expected,
+                "{screen}"
+            );
+        }
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 
