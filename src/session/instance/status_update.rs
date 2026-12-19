@@ -761,7 +761,12 @@ impl Instance {
                 })
             }
         } else {
-            tmux::detect_status_from_content_in(&self.source_profile, &pane_content, &pane_tool)
+            tmux::detect_status_from_content_for(
+                self,
+                &self.source_profile,
+                &pane_content,
+                &pane_tool,
+            )
         };
         tracing::trace!(target: "session.store",
             "status '{}': detected={:?}, cmd_override={}, custom_cmd={}",
@@ -975,7 +980,7 @@ impl Instance {
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
         let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
-        let plan = tmux::DetectionPlan::for_manifest(profile, &rules_tool, manifest_tool)?;
+        let plan = tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)?;
         let policy = plan.capture_policy();
         let fresh = match reuse {
             Some((_, lines)) if policy.scope.can_reuse(lines) => None,
@@ -1014,7 +1019,7 @@ impl Instance {
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
         let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
-        let plan = tmux::DetectionPlan::for_manifest(profile, &rules_tool, manifest_tool)?;
+        let plan = tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)?;
         if !plan.screen_can_read_idle() {
             return None;
         }
@@ -1048,7 +1053,7 @@ impl Instance {
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
         let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
-        let plan = tmux::DetectionPlan::for_manifest(profile, &rules_tool, manifest_tool);
+        let plan = tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool);
         let lines = plan
             .as_ref()
             .map_or(0, |plan| plan.capture_policy().scope.lines());
@@ -1145,7 +1150,8 @@ impl Instance {
             }
         }
         let activity = metadata.and_then(|m| m.window_activity);
-        let Some(plan) = tmux::DetectionPlan::for_manifest(&self.source_profile, rules_tool, agent)
+        let Some(plan) =
+            tmux::DetectionPlan::for_instance(self, &self.source_profile, rules_tool, agent)
         else {
             // A plugin reload withdrew the declaration between selection and this read, so
             // nothing describes the screen now: keep the last verdict and let the next poll

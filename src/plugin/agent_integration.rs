@@ -1723,7 +1723,7 @@ pub fn hook_declaring_tools(registry: &super::PluginRegistry) -> Vec<String> {
 /// makes the name ambiguous.
 pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
     let mut claims: HashMap<&str, usize> = HashMap::new();
-    let mut declared: Vec<(&str, Vec<crate::tmux::detect::DeclaredRule>)> = Vec::new();
+    let mut declared: Vec<(&str, &str, Vec<crate::tmux::detect::DeclaredRule>)> = Vec::new();
     for plugin in registry.active() {
         for entry in &plugin.manifest.agent_integrations {
             if entry.command.is_none()
@@ -1741,14 +1741,14 @@ pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
                 continue;
             };
             let rules = pane.iter().filter_map(pane_rule).collect();
-            declared.push((entry.tool.as_str(), rules));
+            declared.push((entry.tool.as_str(), plugin.id(), rules));
         }
     }
     crate::tmux::detect::install_declared_pane_rules(
         declared
             .into_iter()
-            .filter(|(tool, _)| claims[tool] == 1)
-            .map(|(tool, rules)| (tool.to_string(), rules))
+            .filter(|(tool, _, _)| claims[tool] == 1)
+            .map(|(tool, plugin, rules)| (tool.to_string(), plugin.to_string(), rules))
             .collect(),
     );
 }

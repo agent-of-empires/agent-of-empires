@@ -1262,7 +1262,7 @@ fn prepare_terminal_rename(
     let detect_tool =
         crate::tmux::status_rules::detection_tool(profile, &instance.tool, &instance.detect_as);
     if let Ok(content) = tmux.capture_pane(50) {
-        if crate::tmux::detect_status_from_content_in(profile, &content, &detect_tool)
+        if crate::tmux::detect_status_from_content_for(&instance, profile, &content, &detect_tool)
             == crate::session::Status::Running
         {
             return Ok(None);

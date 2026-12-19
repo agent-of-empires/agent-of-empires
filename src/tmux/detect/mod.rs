@@ -208,16 +208,35 @@ pub(super) fn detector(agent: &str) -> Option<&'static Detector> {
     MANIFESTS.get(agent).or_else(|| declared::detector(agent))
 }
 
+/// As [`detector`], except that the rules `owner` declared for `agent` outrank the built-in
+/// manifest: `owner` is the plugin id a Session's launch owner names (ADR 0008).
+pub(super) fn detector_preferring_declared(
+    agent: &str,
+    owner: Option<&str>,
+) -> Option<&'static Detector> {
+    owner
+        .and_then(|plugin| declared::detector_of(agent, plugin))
+        .or_else(|| detector(agent))
+}
+
 /// Replaces the pane rules plugins declared for their agents. An agent left out
 /// stops being read from its pane.
-pub fn install_declared_pane_rules(declarations: Vec<(String, Vec<DeclaredRule>)>) {
+pub fn install_declared_pane_rules(declarations: Vec<(String, String, Vec<DeclaredRule>)>) {
     declared::install(declarations);
 }
 
 /// Detection from an agent's declared pane rules alone, `None` when it declares
-/// none, so a caller can keep its own detector for every other agent.
-pub fn declared_detection<'a>(agent: &str, screen: &'a str) -> Option<Detection<'a>> {
-    let detector = declared::detector(agent)?;
+/// none, so a caller can keep its own detector for every other agent. With `owner`, only
+/// the rules that plugin declared count.
+pub fn declared_detection<'a>(
+    agent: &str,
+    owner: Option<&str>,
+    screen: &'a str,
+) -> Option<Detection<'a>> {
+    let detector = match owner {
+        Some(plugin) => declared::detector_of(agent, plugin)?,
+        None => declared::detector(agent)?,
+    };
     Some(detector.detect(screen, &Observation::new("", None, true)))
 }
 
