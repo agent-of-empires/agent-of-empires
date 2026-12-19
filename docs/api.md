@@ -435,6 +435,15 @@ Native clients classify errors from the status and one `AoE-Error-Code` response
 
 Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
 
+## Plugin terminal views
+
+`POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
+of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
+`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. Errors, as
+`AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
+socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
+plugin is off or not approved, and 500 `terminal_failed`.
+
 ## Plugin lifecycle
 
 Install uses `POST /api/plugins/install/preview` with `source` and optional

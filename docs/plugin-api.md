@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `60`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `61`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -23,7 +23,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 60
+api_version = 61
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -34,7 +34,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `60`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `61`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -402,7 +402,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.write` | Mutating any session of the profile: `session.meta.set`/`cas`, `session.capture.set` for a tool the plugin owns and declares `session_id` for, and archive/trash from a plugin page. |
 | `config.read` | Reading host or other-plugin configuration (not the plugin's own settings). |
 | `config.write` | Writing host or other-plugin configuration. |
-| `process.spawn` | Spawning processes beyond the plugin's own worker. |
+| `process.spawn` | Spawning processes beyond the plugin's own worker, and a page's [terminal view](#terminal-view). |
 | `net` | Outbound network access. |
 | `fs.read` | Filesystem reads outside the plugin directory. |
 | `fs.write` | Filesystem writes outside the plugin directory. |
@@ -1100,6 +1100,7 @@ id = "my_pane"
 | `placement` | string | no | Page only. `"header"` (default) or `"sidebar"`, which requires `api_version >= 41`. Where the page is listed, and how the open page is framed. See [Pages](#pages). |
 | `split_view` | bool | no | Page only; requires `api_version >= 43`. On a wide screen, `openSession` shows the session in a pane below the page or beside it, as the viewer chooses, until the viewer closes it. See [Page bridge](#page-bridge). |
 | `visible_when` | string | no | Page only; requires `api_version >= 50`. The key of one of this plugin's `bool` settings. While it is off, the dashboard leaves the page out of its lists. See [Pages](#pages). |
+| `terminal` | array of strings | no | Page only; requires `api_version >= 61` and the `process.spawn` capability. The program and arguments of the page's terminal view. See [Terminal view](#terminal-view). |
 | `lazy` | bool | no | Pane only; requires `api_version >= 29`. The pane's content is rendered by the worker when the pane is opened instead of being pushed. See [Lazy panes](#lazy-panes). |
 
 | Slot | Scope | Renders |
@@ -1118,6 +1119,12 @@ id = "my_pane"
 | `composer-action` | per-session | A button beside the ACP composer controls (requires `api_version >= 8`). |
 | `page` | global | A full dashboard view rendered from a plugin HTML file (requires `api_version >= 16`). Optional pushed state is opaque to the host. See [Pages](#pages). |
 | `notification` | n/a | A transient notification pushed via `ui.notify`; gated by the `notifications` capability, not a slot declaration. |
+
+### Terminal view
+
+`terminal = [".aoe-build/bin/board", "--all"]` on a page names a program that shows the page in a terminal. The first entry is a path inside the plugin's folder, symlinks resolved; the rest are passed as they are. Every entry is printable ASCII, at most 512 characters. Installing or updating shows the command before approval, and an update that changes the manifest asks again.
+
+The program runs on the host as the user, without a sandbox, in its own tmux session, starting in the user's home folder. `POST /api/plugins/{id}/pages/{page_id}/terminal` starts it, or returns the one already running: there is one per page, and it is not an aoe session. It keeps running when nobody looks at it and through a plugin update, so a program that holds unsent text decides itself when to start its new version. It is stopped when the plugin is turned off, loses its approval or is removed, or when an update drops the page's `terminal`.
 
 ### Pages
 
