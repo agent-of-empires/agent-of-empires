@@ -438,27 +438,32 @@ impl EventStore {
     }
 
     /// Whether `before` falls in a conversation an import or a fork replayed, for a page
-    /// folded without a stored state.
-    pub fn imported_before(&self, session_id: &str, before: u64) -> bool {
-        let read = || -> Result<bool> {
+    /// folded without a stored state. `None` before the first prompt or assignment.
+    pub fn imported_before(&self, session_id: &str, before: u64) -> Option<bool> {
+        let read = || -> Result<Option<bool>> {
             let conn = self.reader();
             let newest = newest_of(&conn, session_id, IMPORT_BOUNDARIES, before)?;
-            let Some((seq, "UserPromptSent")) = newest else {
-                return Ok(false);
+            let Some((seq, discriminant)) = newest else {
+                // The replay of a compacted conversation opens with the compaction.
+                let compacted = newest_seq(&conn, session_id, "ConversationCompacted", before)?;
+                return Ok(compacted.map(|_| true));
             };
+            if discriminant != "UserPromptSent" {
+                return Ok(Some(false));
+            }
             let raw: String =
                 conn.query_row(EVENT_AT_SQL, params![session_id, seq], |row| row.get(0))?;
-            Ok(matches!(
+            Ok(Some(matches!(
                 serde_json::from_str(&raw)?,
                 Event::UserPromptSent {
                     origin: crate::daemon::PromptOrigin::History,
                     ..
                 }
-            ))
+            )))
         };
         read().unwrap_or_else(|e| {
             warn!(target: "acp.event_store", session = %session_id, "read imported history: {e}");
-            false
+            None
         })
     }
 }
@@ -734,12 +739,28 @@ mod tests {
         let store = EventStore::temporary_for_test(0).unwrap();
         record_log(
             &store,
-            &[replayed.clone(), assigned, replayed, prompt("live")],
+            &[
+                Event::ConversationCompacted,
+                replayed.clone(),
+                assigned,
+                replayed,
+                prompt("live"),
+            ],
         );
-        let imported: Vec<_> = (1..=5)
+        let imported: Vec<_> = (1..=6)
             .map(|before| store.imported_before(SESSION, before))
             .collect();
-        assert_eq!(imported, [false, true, false, true, false]);
+        assert_eq!(
+            imported,
+            [
+                None,
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false)
+            ]
+        );
     }
 
     #[test]

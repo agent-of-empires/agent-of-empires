@@ -614,10 +614,9 @@ impl Shared {
         } else {
             map_update_to_events(notification.update, self.profile)
         };
-        // The event log is seeded from a conversation that predates it.
-        if self.seed_user_replay.load(Ordering::Relaxed)
-            && (self.aoe.is_loading_history() || !local_prompt_signals)
-        {
+        // The event log is seeded from a conversation that predates it. The replay may
+        // outlast the reply, so this holds until the first local prompt.
+        if self.seed_user_replay.load(Ordering::Relaxed) {
             for event in &mut events {
                 if let Event::UserPromptSent { origin, .. } = event {
                     *origin = crate::daemon::PromptOrigin::History;
@@ -865,22 +864,19 @@ mod tests {
         }
     }
 
-    /// Prompts replayed by a load or with a fork are history; one typed elsewhere after that is not.
+    /// A replay may reach us before or after the load or fork reply.
     #[tokio::test]
-    async fn replayed_prompts_are_recorded_as_history() {
+    async fn prompts_seeding_the_log_are_recorded_as_history() {
         use crate::daemon::PromptOrigin;
-        for (loading, live, want) in [
+        for (seed, live, want) in [
+            (true, false, PromptOrigin::History),
             (true, true, PromptOrigin::History),
-            (false, false, PromptOrigin::History),
             (false, true, PromptOrigin::Unknown),
         ] {
-            let (shared, event_rx) = echo_shared(false);
-            shared.seed_user_replay.store(true, Ordering::Relaxed);
-            shared.aoe.set_loading_history(loading);
-            let events = user_chunk_events(shared, event_rx, live).await;
+            let events = user_echo_events(seed, false, live).await;
             assert!(
                 matches!(events.as_slice(), [Event::UserPromptSent { origin, .. }] if *origin == want),
-                "loading={loading} live={live}: {events:?}"
+                "seed={seed} live={live}: {events:?}"
             );
         }
     }

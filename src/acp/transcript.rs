@@ -205,7 +205,7 @@ pub struct TranscriptPrefixState {
     steering: bool,
     unprompted_turn: Option<u64>,
     #[serde(default)]
-    imported: bool,
+    imported: Option<bool>,
 }
 
 /// The fields that decide which group and message start a chunk row gets.
@@ -222,7 +222,7 @@ pub struct TranscriptGrouping {
     steering: bool,
     unprompted_turn: Option<u64>,
     #[serde(default)]
-    imported: bool,
+    imported: Option<bool>,
 }
 
 /// Folds the ACP `Event` stream into an ordered [`TranscriptRow`] list.
@@ -262,7 +262,8 @@ pub struct TranscriptModel {
     /// The seq that opened the running Turn when no prompt did, stamped on its rows.
     unprompted_turn: Option<u64>,
     /// Whether the events being folded are a replayed conversation, stamped on its rows.
-    imported: bool,
+    /// `None` before the log's first prompt or session assignment.
+    imported: Option<bool>,
     /// The client holds no rows below this model's, so an open tool's terminal needs a start.
     prior_rows_unseen: bool,
     /// When the event being folded was recorded, for rows rebuilt from the log.
@@ -487,19 +488,23 @@ impl TranscriptModel {
     }
 
     /// [`Self::set_unprompted_turn`] for whether the page starts in imported history.
-    pub(crate) fn set_imported(&mut self, imported: bool) {
+    pub(crate) fn set_imported(&mut self, imported: Option<bool>) {
         self.imported = imported;
     }
 
     /// Imported history runs from a replayed prompt to the next live one. An import assigns
     /// the session after its replay, so a Turn the agent then starts by itself is live too.
+    /// The replay of a compacted conversation opens with the compaction.
     fn observe_import(&mut self, event: &Event) {
         match event {
             Event::UserPromptSent { origin, .. } => {
-                self.imported = *origin == crate::daemon::PromptOrigin::History
+                self.imported = Some(*origin == crate::daemon::PromptOrigin::History)
             }
             Event::UserDiffCommentsPrompt { .. } | Event::AcpSessionAssigned { .. } => {
-                self.imported = false
+                self.imported = Some(false)
+            }
+            Event::ConversationCompacted => {
+                self.imported.get_or_insert(true);
             }
             _ => {}
         }
@@ -1246,7 +1251,7 @@ impl TranscriptModel {
     fn append(&mut self, mut row: TranscriptRow) -> TranscriptDelta {
         self.stamp(&mut row);
         row.unprompted_turn = self.unprompted_turn;
-        row.imported = self.imported;
+        row.imported = self.imported == Some(true);
         self.row_ids.insert(row.id.clone());
         self.row_seq.insert(row.id.clone(), self.last_seq);
         self.rows.push(row.clone());
@@ -1679,10 +1684,13 @@ mod tests {
             acp_session_id: "native".into(),
         };
         let log = [
+            (Event::ConversationCompacted, true),
+            (chunk("after compaction"), true),
             (replayed("loaded"), true),
             (chunk("loaded reply"), true),
             (assigned, false),
             (chunk("woke up"), false),
+            (Event::ConversationCompacted, false),
             (replayed("forked"), true),
             (chunk("forked reply"), true),
             (prompt("live"), false),
@@ -1696,7 +1704,7 @@ mod tests {
             whole.apply_event(seq, event);
             page.apply_event(seq, event);
             prior.observe_prior(seq, event);
-            assert_eq!(whole.imported, *imported, "{event:?}");
+            assert_eq!(whole.imported, Some(*imported), "{event:?}");
             for row in page.rows() {
                 assert_eq!(row.imported, *imported, "{row:?}");
             }
@@ -1704,10 +1712,19 @@ mod tests {
         let marked: Vec<_> = whole
             .rows()
             .iter()
-            .filter(|row| row.imported)
+            .filter(|row| row.imported && row.kind != TranscriptRowKind::Compacted)
             .map(|row| row.text.as_str())
             .collect();
-        assert_eq!(marked, ["loaded", "loaded reply", "forked", "forked reply"]);
+        assert_eq!(
+            marked,
+            [
+                "after compaction",
+                "loaded",
+                "loaded reply",
+                "forked",
+                "forked reply"
+            ]
+        );
     }
 
     /// A batch merge is the per-row upsert the snapshot path used, in the same
