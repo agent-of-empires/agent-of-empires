@@ -1917,7 +1917,8 @@ mod tests {
     fn fake_agent_stays_hidden_without_the_e2e_harness() {
         assert!(!builtin_tool_names().any(|name| name == "fake-agent"));
         assert!(native_definition("fake-agent").is_none());
-        let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
+        let plugins = crate::plugin::PluginRegistry::from_test_plugins(Vec::new());
+        let registry = crate::acp::agent_registry::AgentRegistry::with_snapshot(&plugins);
         assert!(registry.get("fake-agent").is_none());
     }
 
