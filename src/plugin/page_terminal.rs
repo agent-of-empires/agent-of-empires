@@ -191,14 +191,14 @@ fn try_stop_undeclared() -> Result<bool> {
     if running.is_empty() {
         return Ok(false);
     }
-    // An update puts the new files in place before their approval, so the plugins read in between
-    // don't tell whether this one still has its view.
-    let before = super::install::plugin_being_published()?;
-    let (_, registry) = plugins_on_disk()?;
-    let updating: Vec<String> = [before, super::install::plugin_being_published()?]
-        .into_iter()
-        .flatten()
-        .map(|id| plugin_prefix(&prefix, &id))
+    // The plugins read during an update don't tell whether the one it replaces still has its view.
+    let mut updating = super::install::plugins_being_updated()?;
+    let (config, registry) = plugins_on_disk()?;
+    updating.extend(super::install::plugins_being_updated()?);
+    let updating: Vec<String> = updating
+        .iter()
+        .filter(|id| config.plugins.get(*id).is_some_and(|p| p.enabled))
+        .map(|id| plugin_prefix(&prefix, id))
         .collect();
     let declared: HashSet<String> = registry
         .active()

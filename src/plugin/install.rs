@@ -586,9 +586,20 @@ fn check_recovery_evidence_inner(allow_live_staging: bool) -> Result<()> {
     Ok(())
 }
 
-/// The plugin whose files and approval are being replaced now, so they need not match each other.
-pub(super) fn plugin_being_published() -> Result<Option<String>> {
-    publication::plugin_id(&crate::session::get_app_dir()?)
+/// Plugins whose old version is set aside: an update puts the new files in place before their approval.
+pub(super) fn plugins_being_updated() -> Result<Vec<String>> {
+    let entries = match std::fs::read_dir(super::plugins_dir()?) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        if let Some(id) = entry?.file_name().to_string_lossy().strip_suffix(".bak") {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
 }
 
 pub(crate) fn recover_stale_publication() -> Result<()> {
@@ -4432,11 +4443,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // Folder order decides whether the old version, still approved, is loaded for the new one.
+        let old = final_dir.with_file_name(format!("{id}.bak"));
+        std::fs::remove_file(old.join("aoe-plugin.toml")).unwrap();
         tokio::task::spawn_blocking(stop_undeclared).await.unwrap();
         assert_eq!(probe_pane(&name), PaneProbe::Alive);
         commit.release();
         update.await.unwrap().unwrap();
 
+        // An old version that could not be removed must not keep the view of a plugin turned off.
+        std::fs::create_dir(&old).unwrap();
         set_enabled(id, false).unwrap();
         assert_eq!(probe_pane(&name), PaneProbe::Missing);
     }

@@ -76,14 +76,6 @@ pub(super) fn exists(app: &Path) -> Result<bool> {
     marker_exists(app, MARKER)
 }
 
-pub(super) fn plugin_id(app: &Path) -> Result<Option<String>> {
-    match AnchoredDir::open(app).and_then(|dir| read(&dir)) {
-        Ok(journal) => Ok(Some(journal.id)),
-        Err(_) if !exists(app)? => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 fn marker_exists(app: &Path, name: &str) -> Result<bool> {
     match std::fs::symlink_metadata(app.join(name)) {
         Ok(_) => Ok(true),
