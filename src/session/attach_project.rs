@@ -601,17 +601,54 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
         added_name: repo_name,
         added_main_repo: main_repo_path,
         added_branch: plan,
-        added_worktree: worktree_path,
+        added_worktree,
         init_submodules,
         ..
     } = plan;
     let git_wt = GitWorktree::new(main_repo_path.clone())?.with_init_submodules(init_submodules);
 
+    let workspace_error = |error: anyhow::Error| {
+        rollback_error(error, Vec::new(), true).context(format!(
+            "could not prepare the workspace {}",
+            workspace_dir.display()
+        ))
+    };
+    let placement_parent = if workspace_dir.is_dir() {
+        workspace_dir.as_path()
+    } else {
+        let parent = workspace_dir
+            .parent()
+            .context("workspace needs a parent directory")?;
+        std::fs::create_dir_all(parent).map_err(|error| workspace_error(error.into()))?;
+        parent
+    };
+    let portable = !supports_exclusive_placement(placement_parent).map_err(workspace_error)?;
+    let retain_primary = match &conversion {
+        Conversion::MoveIn { from, .. } => {
+            portable
+                || !supports_exclusive_placement(
+                    from.parent()
+                        .context("primary checkout needs a parent directory")?,
+                )
+                .map_err(workspace_error)?
+        }
+        _ => false,
+    };
+    let owned_workspace = if portable && !workspace_dir.is_dir() {
+        Some(reserve_private_directory(placement_parent, &workspace_dir).map_err(workspace_error)?)
+    } else {
+        prepare_workspace_directory(&workspace_dir).map_err(workspace_error)?
+    };
+    let workspace_dir = owned_workspace
+        .as_ref()
+        .map_or(workspace_dir, |directory| directory.path().to_path_buf());
+    let worktree_path = workspace_dir.join(
+        added_worktree
+            .file_name()
+            .context("missing checkout name")?,
+    );
     let mut undo = Undo {
-        workspace_dir: prepare_workspace_directory(&workspace_dir)
-            .with_context(|| format!("could not create the workspace {}", workspace_dir.display()))
-            .map_err(|error| rollback_error(error, Vec::new(), true))?
-            .map(|original| (workspace_dir.clone(), original)),
+        workspace_dir: owned_workspace.map(|directory| (workspace_dir.clone(), directory)),
         ..Undo::default()
     };
 
@@ -624,6 +661,11 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
     let mut move_warning = None;
     let primary = match &conversion {
         Conversion::Append { .. } => None,
+        Conversion::MoveIn { primary, from, .. } if retain_primary => {
+            let mut primary = primary.clone();
+            primary.worktree_path = from.to_string_lossy().into_owned();
+            Some(primary)
+        }
         Conversion::MoveIn { primary, from, .. } => {
             let to = PathBuf::from(&primary.worktree_path);
             let moved = (|| -> Result<_> {
@@ -656,14 +698,18 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
             base,
             ..
         } => {
-            let to = PathBuf::from(&primary.worktree_path);
+            let to = workspace_dir.join(
+                Path::new(&primary.worktree_path)
+                    .file_name()
+                    .context("missing checkout name")?,
+            );
             let primary_git = GitWorktree::new(PathBuf::from(&primary.main_repo_path))
                 .map_err(|error| undo.rejection(error.into(), true))?
                 .with_init_submodules(init_submodules);
             if let Err(error) = create_attach_worktree(
                 &primary_git,
                 Path::new(&primary.main_repo_path),
-                &to,
+                (&to, portable),
                 &primary.branch,
                 *create_branch,
                 base.as_deref(),
@@ -677,14 +723,22 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
                     )
                 });
             }
-            Some(primary.clone())
+            let mut primary = primary.clone();
+            primary.worktree_path = undo
+                .created_primary
+                .as_ref()
+                .expect("prepared primary checkout")
+                .path
+                .to_string_lossy()
+                .into_owned();
+            Some(primary)
         }
     };
 
     let mut warnings = match create_attach_worktree(
         &git_wt,
         &main_repo_path,
-        &worktree_path,
+        (&worktree_path, portable),
         &plan.branch,
         plan.create,
         plan.base.as_deref(),
@@ -707,7 +761,13 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
         name: repo_name,
         source_path: main_repo_path.to_string_lossy().to_string(),
         branch: plan.branch.clone(),
-        worktree_path: worktree_path.to_string_lossy().to_string(),
+        worktree_path: undo
+            .added
+            .as_ref()
+            .expect("prepared added checkout")
+            .path
+            .to_string_lossy()
+            .into_owned(),
         main_repo_path: main_repo_path.to_string_lossy().to_string(),
         managed_by_aoe: true,
         // True when the branch was already there and the caller opted into
@@ -751,6 +811,37 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
     })
 }
 
+fn reserve_private_directory(parent: &Path, preferred: &Path) -> Result<AnchoredDir> {
+    let name = preferred.file_name().context("missing directory name")?;
+    let mut prefix = name.to_os_string();
+    prefix.push("-");
+    let directory = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempdir_in(parent)?;
+    let anchor = AnchoredDir::open_traversal(directory.path())?;
+    let _ = directory.keep();
+    Ok(anchor)
+}
+
+fn supports_exclusive_placement(path: &Path) -> Result<bool> {
+    let parent = AnchoredDir::open_traversal(path)?;
+    let staging = CheckoutStaging::new(&parent)?;
+    std::fs::create_dir(staging.path())?;
+    let destination = CheckoutSlot::new(&staging.slot.parent.path().join("probe"))?;
+    let result = staging.slot.move_to(&destination);
+    let slot = if result.is_ok() {
+        &destination
+    } else {
+        &staging.slot
+    };
+    slot.parent.remove_empty_dir(&slot.leaf)?;
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if exclusive_rename_unsupported(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn prepare_workspace_directory(path: &Path) -> Result<Option<AnchoredDir>> {
     if path.is_dir() {
         return Ok(None);
@@ -763,12 +854,7 @@ fn prepare_workspace_directory(path: &Path) -> Result<Option<AnchoredDir>> {
     std::fs::create_dir(staging.path())?;
     let created = staging.slot.parent.child(&staging.slot.leaf)?;
     match staging.publish(&destination, &created) {
-        Ok((placed, copied)) => {
-            if copied {
-                staging.slot.parent.remove_empty_dir(&staging.slot.leaf)?;
-            }
-            Ok(Some(placed))
-        }
+        Ok(placed) => Ok(Some(placed)),
         Err(error)
             if error_is(&error, std::io::ErrorKind::AlreadyExists)
                 && destination.occupied_directory()? =>
@@ -787,12 +873,15 @@ fn prepare_workspace_directory(path: &Path) -> Result<Option<AnchoredDir>> {
 fn create_attach_worktree(
     git: &GitWorktree,
     repo: &Path,
-    path: &Path,
+    (path, portable): (&Path, bool),
     branch: &str,
     create_branch: bool,
     base: Option<&str>,
     undo: &mut Option<CreatedCheckout>,
 ) -> Result<Vec<String>> {
+    if portable {
+        return create_reserved_worktree(git, repo, path, branch, create_branch, base, undo);
+    }
     match path.symlink_metadata() {
         Ok(_) => {
             return Err(crate::git::error::GitError::WorktreeAlreadyExists(path.into()).into())
@@ -805,7 +894,7 @@ fn create_attach_worktree(
     let staged = staging.path();
     let mut created = crate::git::WorktreeCreation::default();
     let result =
-        git.prepare_attachment_worktree(branch, &staged, create_branch, base, &mut created);
+        git.prepare_attachment_worktree(branch, &staged, create_branch, base, &mut created, false);
     if created.checkout_uncertain {
         return Err(result
             .err()
@@ -850,9 +939,9 @@ fn create_attach_worktree(
         }
         Err(error) => return Err(error),
     };
-    let (placed, copied) = placement.expect("relocated checkout has a placement");
+    let placed = placement.expect("relocated checkout has a placement");
     confirm_checkout_at(path, &placed)?;
-    warnings.extend(staging.finish(moved.into_warning(), copied)?);
+    warnings.extend(moved.into_warning());
     *undo = Some(CreatedCheckout {
         path: path.to_path_buf(),
         main_repo_path: repo.to_path_buf(),
@@ -860,6 +949,57 @@ fn create_attach_worktree(
         branch: deferred_tip.map(|tip| NewBranch::Pending(branch.to_owned(), tip)),
     });
     Ok(warnings)
+}
+
+fn create_reserved_worktree(
+    git: &GitWorktree,
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    create_branch: bool,
+    base: Option<&str>,
+    undo: &mut Option<CreatedCheckout>,
+) -> Result<Vec<String>> {
+    let directory =
+        reserve_private_directory(path.parent().context("missing checkout parent")?, path)?;
+    let path = directory.path().to_path_buf();
+    let mut created = crate::git::WorktreeCreation::default();
+    let result =
+        git.prepare_attachment_worktree(branch, &path, create_branch, base, &mut created, true);
+    if created.checkout_uncertain {
+        return Err(result
+            .err()
+            .map(anyhow::Error::new)
+            .unwrap_or_else(|| anyhow::anyhow!("could not confirm Git registration"))
+            .context(AttachRollbackIncomplete(format!(
+                "checkout retained at {}",
+                path.display()
+            ))));
+    }
+    if created.checkout_created {
+        confirm_checkout_at(&path, &directory)?;
+        let branch = result
+            .as_ref()
+            .ok()
+            .and_then(|(_, tip)| *tip)
+            .map(|tip| NewBranch::Pending(branch.to_owned(), tip));
+        *undo = Some(CreatedCheckout {
+            path,
+            main_repo_path: repo.to_owned(),
+            directory,
+            branch,
+        });
+    } else if path.exists() {
+        let held = HeldCheckout::take(&path, &directory)?;
+        let slot = &held.staging.slot;
+        slot.parent.remove_empty_dir(&slot.leaf).map_err(|error| {
+            AttachRollbackIncomplete(format!(
+                "directory retained at {}: {error:#}",
+                held.staging.path().display()
+            ))
+        })?;
+    }
+    result.map(|(warnings, _)| warnings).map_err(Into::into)
 }
 
 enum NewBranch {
@@ -931,7 +1071,6 @@ fn confirm_checkout_at(path: &Path, original: &AnchoredDir) -> Result<()> {
 thread_local! {
     static BEFORE_CHECKOUT_CLAIM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static CHECKOUT_RENAME_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
-    static BEFORE_PORTABLE_COPY: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 const STAGED_CHECKOUT: &str = "checkout";
@@ -1005,73 +1144,17 @@ impl CheckoutStaging {
         self.slot.path()
     }
 
-    fn publish(
-        &self,
-        destination: &CheckoutSlot,
-        original: &AnchoredDir,
-    ) -> Result<(AnchoredDir, bool)> {
+    fn publish(&self, destination: &CheckoutSlot, original: &AnchoredDir) -> Result<AnchoredDir> {
+        self.slot.move_to(destination)?;
         let path = destination.path();
-        match self.slot.move_to(destination) {
-            Ok(()) => {
-                let placed = destination
-                    .parent
-                    .child(&destination.leaf)
-                    .with_context(|| {
-                        AttachRollbackIncomplete(format!("could not open {}", path.display()))
-                    })?;
-                confirm_checkout_at(&path, original)?;
-                Ok((placed, false))
-            }
-            Err(error) if exclusive_rename_unsupported(&error) => {
-                use nix::sys::stat::Mode;
-                destination.parent.make_new_directory(
-                    &destination.leaf,
-                    Mode::S_IRWXU | Mode::S_IRWXG | Mode::S_IRWXO,
-                )?;
-                let copied = (|| -> Result<AnchoredDir> {
-                    let placed = destination.parent.child(&destination.leaf)?;
-                    #[cfg(test)]
-                    if let Some(hook) = BEFORE_PORTABLE_COPY.take() {
-                        hook(&path);
-                    }
-                    original.copy_new_tree(&placed)?;
-                    destination.parent.sync()?;
-                    confirm_checkout_at(&path, &placed)?;
-                    Ok(placed)
-                })();
-                copied.map(|placed| (placed, true)).with_context(|| {
-                    AttachRollbackIncomplete(format!(
-                        "could not finish placing {}; original checkout retained at {}",
-                        path.display(),
-                        self.path().display()
-                    ))
-                })
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn finish(&self, warning: Option<String>, copied: bool) -> Result<Option<String>> {
-        if !copied {
-            return Ok(warning);
-        }
-        if let Some(warning) = warning {
-            return Err(AttachRollbackIncomplete(format!(
-                "{warning}; original checkout retained at {}",
-                self.path().display()
-            ))
-            .into());
-        }
-        self.slot
+        let placed = destination
             .parent
-            .remove_staged_dir(&self.slot.leaf)
+            .child(&destination.leaf)
             .with_context(|| {
-                AttachRollbackIncomplete(format!(
-                    "could not remove private checkout at {}",
-                    self.path().display()
-                ))
+                AttachRollbackIncomplete(format!("could not open {}", path.display()))
             })?;
-        Ok(None)
+        confirm_checkout_at(&path, original)?;
+        Ok(placed)
     }
 }
 
@@ -1149,21 +1232,12 @@ impl HeldCheckout {
         }
     }
 
-    fn publish(&self, to: &CheckoutSlot, original: &AnchoredDir) -> Result<(AnchoredDir, bool)> {
+    fn publish(&self, to: &CheckoutSlot, original: &AnchoredDir) -> Result<AnchoredDir> {
         self.staging.publish(to, original).map_err(|error| {
             if error.is::<AttachRollbackIncomplete>() {
-                return error;
-            }
-            // Only a proved checkout can be restored by materializing its contents.
-            match self.staging.publish(&self.source, original) {
-                Ok((_, copied)) => match self.staging.finish(None, copied) {
-                    Ok(_) => error,
-                    Err(cleanup) => error.context(AttachRollbackIncomplete(format!("{cleanup:#}"))),
-                },
-                Err(restore) => error.context(AttachRollbackIncomplete(format!(
-                    "checkout retained at {}: {restore:#}",
-                    self.staging.path().display()
-                ))),
+                error
+            } else {
+                self.return_to_source(error)
             }
         })
     }
@@ -1185,13 +1259,12 @@ fn move_owned_checkout(
     let mut placement = None;
     let moved = git.relocate_attachment_checkout(from, to, || {
         let held = HeldCheckout::take(from, original)?;
-        let (placed, copied) = held.publish(&destination, original)?;
-        placement = Some((held, placed, copied));
+        placement = Some(held.publish(&destination, original)?);
         Ok(())
     })?;
-    let (held, placed, copied) = placement.expect("relocated checkout has a placement");
+    let placed = placement.expect("relocated checkout has a placement");
     confirm_checkout_at(to, &placed)?;
-    Ok((placed, held.staging.finish(moved.into_warning(), copied)?))
+    Ok((placed, moved.into_warning()))
 }
 
 fn remove_created_checkout(git: &GitWorktree, path: &Path, original: &AnchoredDir) -> Result<()> {
@@ -2265,7 +2338,8 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn attachment_moves_and_restores_a_checkout_without_exclusive_rename() {
+    fn attachment_preserves_original_and_uses_reserved_paths_without_exclusive_rename() {
+        use std::os::unix::fs::MetadataExt;
         let _fallback = PortablePlacement::new();
         let root = tempfile::tempdir().unwrap();
         let profile = "attach-portable-placement";
@@ -2279,7 +2353,9 @@ mod tests {
         git.create_worktree("feature", &old, true, None).unwrap();
         std::fs::create_dir(old.join("nested")).unwrap();
         std::fs::write(old.join("nested/work"), "uncommitted").unwrap();
-        std::os::unix::fs::symlink("nested/work", old.join("keep-link")).unwrap();
+        let external_link = root.path().join("keep-link");
+        std::fs::hard_link(old.join("nested/work"), &external_link).unwrap();
+        let original_inode = std::fs::metadata(&external_link).unwrap().ino();
         let mut instance = Instance::new("Feature", old.to_str().unwrap());
         instance.worktree_info = Some(WorktreeInfo {
             branch: "feature".into(),
@@ -2289,28 +2365,28 @@ mod tests {
             base_branch: None,
         });
         let planned = plan(&instance, profile, &incoming, ExistingBranch::Refuse).unwrap();
-        let workspace = planned.workspace_dir().to_owned();
+        let preferred = planned.workspace_dir().to_owned();
         let prepared = execute(&instance, planned).unwrap();
-        assert!(!old.exists());
+        let added = PathBuf::from(&prepared.outcome.repo.worktree_path);
+        let workspace = added.parent().unwrap();
+        assert_ne!(workspace, preferred);
+        assert!(preferred.symlink_metadata().is_err());
         assert_eq!(
-            GitWorktree::get_current_branch(&workspace.join("primary")).unwrap(),
-            "feature"
+            prepared.outcome.workspace_info.repos[0].worktree_path,
+            old.to_str().unwrap()
         );
+        assert_eq!(GitWorktree::get_current_branch(&added).unwrap(), "feature");
         assert_eq!(
-            GitWorktree::get_current_branch(&workspace.join("incoming")).unwrap(),
-            "feature"
-        );
-        assert_eq!(
-            std::fs::read_to_string(workspace.join("primary/keep-link")).unwrap(),
-            "uncommitted"
+            std::fs::metadata(old.join("nested/work")).unwrap().ino(),
+            original_inode
         );
         let warnings = prepared.rollback();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(!workspace.exists());
         assert_eq!(GitWorktree::get_current_branch(&old).unwrap(), "feature");
         assert_eq!(
-            std::fs::read_to_string(old.join("keep-link")).unwrap(),
-            "uncommitted"
+            std::fs::metadata(old.join("nested/work")).unwrap().ino(),
+            original_inode
         );
     }
 
@@ -2330,71 +2406,38 @@ mod tests {
     }
 
     #[test]
-    fn attachment_portable_move_restores_source_if_a_destination_appears() {
+    fn attachment_portable_checkout_leaves_the_preferred_directory_untouched() {
         let _fallback = PortablePlacement::new();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         init_repo(&repo);
-        let git = GitWorktree::new(repo).unwrap();
-        let old = root.path().join("original");
-        let target = root.path().join("target");
-        git.create_worktree("feature", &old, true, None).unwrap();
-        std::fs::write(old.join("work"), "uncommitted").unwrap();
-        let source = AnchoredDir::open_traversal(&old).unwrap();
-        let concurrent = target.clone();
-        BEFORE_CHECKOUT_CLAIM.set(Some(Box::new(move || {
-            std::fs::create_dir(&concurrent).unwrap();
-            std::fs::write(concurrent.join("keep"), "concurrent").unwrap();
-        })));
-
-        let error = move_owned_checkout(&git, &old, &target, &source).unwrap_err();
-        assert!(
-            error_is(&error, std::io::ErrorKind::AlreadyExists),
-            "{error:#}"
-        );
-        assert!(!error.is::<AttachRollbackIncomplete>(), "{error:#}");
+        let git = GitWorktree::new(repo.clone()).unwrap();
+        let preferred = root.path().join("incoming");
+        std::fs::create_dir(&preferred).unwrap();
+        std::fs::write(preferred.join("keep"), "concurrent").unwrap();
+        let mut undo = Undo::default();
+        create_attach_worktree(
+            &git,
+            &repo,
+            (&preferred, true),
+            "feature",
+            true,
+            None,
+            &mut undo.added,
+        )
+        .unwrap();
+        let placed = &undo.added.as_ref().unwrap().path;
+        assert_ne!(placed, &preferred);
+        assert!(placed.join(".git").is_file());
         assert_eq!(
-            std::fs::read_to_string(target.join("keep")).unwrap(),
+            std::fs::read_to_string(preferred.join("keep")).unwrap(),
             "concurrent"
         );
+        assert!(undo.run().is_empty());
+        assert!(!placed.exists());
         assert_eq!(
-            std::fs::read_to_string(old.join("work")).unwrap(),
-            "uncommitted"
-        );
-        assert_eq!(GitWorktree::get_current_branch(&old).unwrap(), "feature");
-    }
-
-    #[test]
-    fn attachment_portable_placement_preserves_concurrent_directory_and_file() {
-        let _fallback = PortablePlacement::new();
-        let root = tempfile::tempdir().unwrap();
-        let parent = AnchoredDir::open_traversal(root.path()).unwrap();
-        let staging = CheckoutStaging::new(&parent).unwrap();
-        std::fs::create_dir(staging.path()).unwrap();
-        std::fs::write(staging.path().join("file"), "staged contents").unwrap();
-        let original = staging.slot.parent.child(&staging.slot.leaf).unwrap();
-        let target = root.path().join("target");
-        let destination = CheckoutSlot::new(&target).unwrap();
-
-        std::fs::create_dir(&target).unwrap();
-        let occupied = AnchoredDir::open_traversal(&target).unwrap();
-        let error = staging.publish(&destination, &original).unwrap_err();
-        assert!(error_is(&error, std::io::ErrorKind::AlreadyExists));
-        verify_checkout(&target, &occupied).unwrap();
-        std::fs::remove_dir(&target).unwrap();
-
-        BEFORE_PORTABLE_COPY.set(Some(|dir| {
-            std::fs::write(dir.join("file"), "concurrent contents").unwrap()
-        }));
-        let error = staging.publish(&destination, &original).unwrap_err();
-        assert!(error.is::<AttachRollbackIncomplete>(), "{error:#}");
-        assert_eq!(
-            std::fs::read_to_string(target.join("file")).unwrap(),
-            "concurrent contents"
-        );
-        assert_eq!(
-            std::fs::read_to_string(staging.path().join("file")).unwrap(),
-            "staged contents"
+            std::fs::read_to_string(preferred.join("keep")).unwrap(),
+            "concurrent"
         );
     }
 

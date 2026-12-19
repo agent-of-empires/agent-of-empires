@@ -999,68 +999,6 @@ impl AnchoredDir {
             .context("claiming entry in private staging")
     }
 
-    pub(crate) fn make_new_directory(&self, relative: &Path, mode: Mode) -> Result<()> {
-        let (parent, leaf) = self.open_parent(relative)?;
-        mkdirat(&parent, leaf.as_os_str(), mode)
-            .map_err(std::io::Error::from)
-            .with_context(|| format!("creating directory {}", self.root.join(relative).display()))
-    }
-
-    /// Materialize a private tree without replacing any destination entry.
-    pub(crate) fn copy_new_tree(&self, destination: &Self) -> Result<()> {
-        for name in self.read_dir_complete(Path::new(""), usize::MAX)? {
-            let leaf = Path::new(&name);
-            let stat = self.entry_stat(leaf)?.with_context(|| {
-                format!(
-                    "{} disappeared from staging",
-                    self.root.join(leaf).display()
-                )
-            })?;
-            let kind = stat.st_mode & libc::S_IFMT;
-            if kind == libc::S_IFDIR {
-                destination.make_new_directory(leaf, Mode::S_IRWXU)?;
-                let child = destination.child(leaf)?;
-                self.child(leaf)?.copy_new_tree(&child)?;
-                continue;
-            }
-
-            // Copy regular files rather than linking: the staging copy remains
-            // intact if repair or a concurrent writer changes the destination.
-            if kind == libc::S_IFREG {
-                let mut source = self
-                    .open_regular(leaf, usize::MAX)?
-                    .context("missing staged file")?;
-                let output = openat(
-                    &destination.fd,
-                    leaf,
-                    OFlag::O_WRONLY
-                        | OFlag::O_CREAT
-                        | OFlag::O_EXCL
-                        | OFlag::O_NOFOLLOW
-                        | OFlag::O_CLOEXEC,
-                    Mode::S_IRUSR | Mode::S_IWUSR,
-                )?;
-                let metadata = source.metadata()?;
-                let mut file = File::from(output);
-                std::io::copy(&mut source, &mut file)?;
-                file.set_permissions(metadata.permissions())?;
-                file.set_times(std::fs::FileTimes::new().set_modified(metadata.modified()?))?;
-                file.sync_all()?;
-            } else if kind == libc::S_IFLNK {
-                let target = self.read_link(leaf)?.context("missing staged link")?;
-                anyhow::ensure!(
-                    destination.create_symlink(leaf, &target)?,
-                    "destination link already exists"
-                );
-            } else {
-                linkat(&self.fd, leaf, &destination.fd, leaf, AtFlags::empty())?;
-            }
-        }
-        let mode = Mode::from_bits_truncate(fstat(&self.fd)?.st_mode);
-        nix::sys::stat::fchmod(&destination.fd, mode)?;
-        destination.sync()
-    }
-
     pub(crate) fn remove_empty_dir(&self, relative: &Path) -> Result<()> {
         let (parent, leaf) = self.open_parent(relative)?;
         unlinkat(&parent, leaf.as_os_str(), UnlinkatFlags::RemoveDir)
