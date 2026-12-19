@@ -93,6 +93,13 @@ impl FeaturedIndex {
             .map(|(id, entry)| (id.as_str(), entry))
     }
 
+    /// Every agent id a featured entry provides.
+    pub fn provided_agents(&self) -> impl Iterator<Item = &str> {
+        self.plugins
+            .values()
+            .flat_map(|entry| entry.provides_agents.iter().map(String::as_str))
+    }
+
     pub fn get(&self, id: &str) -> Option<&FeaturedEntry> {
         self.plugins.get(id)
     }

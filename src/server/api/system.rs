@@ -143,6 +143,66 @@ pub struct AgentInfo {
     /// Clients must not select it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub held_by_remote: bool,
+    /// A featured plugin provides this agent and is not installed. Clients must not select it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<AgentUnavailable>,
+}
+
+#[derive(Serialize)]
+pub struct AgentUnavailable {
+    pub plugin_id: String,
+    pub install_hint: String,
+}
+
+/// Rows for featured agents whose plugin is missing. A name already `listed` keeps its own row.
+fn unavailable_agent_infos<'a>(
+    registry: &crate::plugin::PluginRegistry,
+    featured: &crate::plugin::featured::FeaturedIndex,
+    listed: impl IntoIterator<Item = &'a str>,
+) -> Vec<AgentInfo> {
+    let listed: std::collections::HashSet<&str> = listed.into_iter().collect();
+    featured
+        .provided_agents()
+        .filter(|tool| !listed.contains(tool))
+        .filter_map(|tool| {
+            let availability =
+                crate::plugin::agent_integration::agent_availability(registry, featured, tool);
+            let install_hint = availability.install_hint()?;
+            let crate::plugin::agent_integration::AgentAvailability::Unavailable {
+                plugin_id, ..
+            } = availability
+            else {
+                return None;
+            };
+            Some(AgentInfo {
+                kind: "plugin".to_string(),
+                name: tool.to_string(),
+                display_name: tool.to_string(),
+                icon: None,
+                binary: tool.to_string(),
+                host_only: false,
+                always_yolo: false,
+                acp_always_yolo: false,
+                installed: false,
+                install_hint: install_hint.clone(),
+                oneshot_capable: false,
+                acp_capable: false,
+                acp_installed: false,
+                acp_create_ready: false,
+                acp_allowed: false,
+                acp_command: None,
+                acp_args: Vec::new(),
+                lifecycle: crate::agents::AgentLifecycle::Active,
+                acp_install_command: None,
+                structured_only: false,
+                held_by_remote: false,
+                unavailable: Some(AgentUnavailable {
+                    plugin_id,
+                    install_hint,
+                }),
+            })
+        })
+        .collect()
 }
 
 /// Rows for the agents of dev plugins that `aoe serve --remote` keeps inactive: not
@@ -181,6 +241,7 @@ fn remote_held_agent_infos<'a>(
         acp_install_command: None,
         structured_only: false,
         held_by_remote: true,
+        unavailable: None,
     })
     .collect()
 }
@@ -222,6 +283,7 @@ fn bundled_agent_info(
         acp_install_command: None,
         structured_only: true,
         held_by_remote: false,
+        unavailable: None,
     })
 }
 
@@ -316,6 +378,7 @@ fn build_custom_agent_infos(
                 acp_install_command: None,
                 structured_only: false,
                 held_by_remote: false,
+                unavailable: None,
             }
         })
         .collect();
@@ -413,6 +476,7 @@ pub async fn list_agents(
                     acp_install_command: None,
                     structured_only: false,
                     held_by_remote: false,
+                    unavailable: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -496,6 +560,7 @@ pub async fn list_agents(
                 acp_install_command: None,
                 structured_only: false,
                 held_by_remote: false,
+                unavailable: None,
             });
         }
         agents.extend(build_custom_agent_infos(
@@ -543,6 +608,14 @@ pub async fn list_agents(
         let held =
             remote_held_agent_infos(&registry, agents.iter().map(|agent| agent.name.as_str()));
         agents.extend(held);
+        if let Ok(featured) = crate::plugin::featured::FeaturedIndex::load() {
+            let missing = unavailable_agent_infos(
+                &registry,
+                &featured,
+                agents.iter().map(|agent| agent.name.as_str()),
+            );
+            agents.extend(missing);
+        }
         agents.extend(bundled_agent_info(
             &config,
             &policy,

@@ -577,6 +577,50 @@ pub(crate) fn owns_capture(instance: &Instance, plugin: &str) -> bool {
         .is_some_and(|agent| agent.contribution().session_id.is_some())
 }
 
+/// Whether `tool` can be launched, or only a featured plugin that is not installed provides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentAvailability {
+    Available,
+    Unavailable { plugin_id: String, source: String },
+}
+
+impl AgentAvailability {
+    /// The command that installs the missing plugin.
+    pub(crate) fn install_hint(&self) -> Option<String> {
+        match self {
+            Self::Available => None,
+            Self::Unavailable { source, .. } => Some(format!("aoe plugin install {source}")),
+        }
+    }
+}
+
+/// `Unavailable` only when no native agent or bundled fallback has `tool`, no installed
+/// plugin declares it (a disabled or unapproved one is held, not missing), and the featured
+/// index names a provider. Callers rule out a configured custom agent first.
+pub(crate) fn agent_availability(
+    registry: &super::PluginRegistry,
+    featured: &super::featured::FeaturedIndex,
+    tool: &str,
+) -> AgentAvailability {
+    if crate::agents::native_definition(tool).is_some() {
+        return AgentAvailability::Available;
+    }
+    let declared = registry.all().iter().any(|plugin| {
+        plugin
+            .manifest
+            .agent_integrations
+            .iter()
+            .any(|entry| entry.tool == tool)
+    });
+    match featured.provider_of_agent(tool) {
+        Some((plugin_id, entry)) if !declared => AgentAvailability::Unavailable {
+            plugin_id: plugin_id.to_owned(),
+            source: entry.source.clone(),
+        },
+        _ => AgentAvailability::Available,
+    }
+}
+
 pub(crate) fn declared_agent<'a>(
     registry: std::sync::Arc<super::PluginRegistry>,
     tool: &str,
@@ -4766,6 +4810,33 @@ api_version = 36
             })
             .collect();
         std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(loaded))
+    }
+
+    #[test]
+    fn only_a_missing_featured_provider_makes_an_agent_unavailable() {
+        let featured = super::super::featured::FeaturedIndex::from_toml_str(
+            "[plugins.\"acme.x\"]\nsource = \"gh:acme/x\"\nversions = {}\nprovides_agents = [\"xagent\", \"claude\"]\n",
+        )
+        .unwrap();
+        let declaration = bundled_manifest("acme.x", 28, "xagent", "launch command");
+        let cases = [
+            ("xagent", vec![], true),
+            // A bundled fallback keeps the agent launchable.
+            ("claude", vec![], false),
+            ("xagent", vec![(declaration.clone(), true)], false),
+            // Installed but disabled: held, not missing.
+            ("xagent", vec![(declaration, false)], false),
+            ("unlisted", vec![], false),
+        ];
+        for (tool, plugins, unavailable) in cases {
+            let got = agent_availability(&test_registry(&plugins), &featured, tool);
+            assert_eq!(got != AgentAvailability::Available, unavailable, "{tool}");
+        }
+        let missing = agent_availability(&test_registry(&[]), &featured, "xagent");
+        assert_eq!(
+            missing.install_hint().as_deref(),
+            Some("aoe plugin install gh:acme/x")
+        );
     }
 
     /// One predicate gates takeover for the catalog, declaration lookup, the
