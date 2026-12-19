@@ -70,6 +70,7 @@ jobs:
       - run: python3 .github/scripts/classify-cachix-failure.py --self-test
       - run: python3 .github/scripts/nightly-notes.py --self-test
       - run: .github/scripts/release-pr-fresh.sh --self-test
+      - run: .github/actions/fetch-tool/fetch-tool.sh --self-test
       - run: python3 scripts/check-no-claude-in-core.py --self-test
       # #6339: shipped migrations stay an exact prefix of the table. Lists tags with
       # ls-remote and fetches only the newest stable and nightly tag (depth 1).
@@ -247,6 +248,9 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
         timeout-minutes: 8
         with:
@@ -520,6 +524,9 @@ jobs:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
       - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
         timeout-minutes: 8
         with:
