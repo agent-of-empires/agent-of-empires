@@ -41,8 +41,9 @@ pub struct PurgeClaim {
 
 #[derive(Default)]
 pub(crate) struct WorktreeCreation {
-    pub branch_created: bool,
+    pub branch_created: Option<git2::Oid>,
     pub checkout_created: bool,
+    pub checkout_uncertain: bool,
 }
 #[derive(Clone)]
 pub struct WorktreeEntry {

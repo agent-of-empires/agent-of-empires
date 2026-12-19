@@ -590,6 +590,7 @@ impl HomeView {
                 crate::daemon::AttachProjectBody {
                     project,
                     attach_existing_branch: false,
+                    expected_profile: None,
                 },
             ),
         )

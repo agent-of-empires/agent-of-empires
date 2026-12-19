@@ -1423,6 +1423,7 @@ async fn add_project_admission_refuses_second_attach_until_canonical_completion(
             crate::daemon::AttachProjectBody {
                 project: project.to_string_lossy().into_owned(),
                 attach_existing_branch: false,
+                expected_profile: None,
             },
         );
         let result = super::pickers_groups_sort::settle_row_command(

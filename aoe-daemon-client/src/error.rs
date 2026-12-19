@@ -64,6 +64,9 @@ pub enum ApiErrorCode {
     WorkingDirMissing,
     /// A worktree checkout named a branch that exists neither locally nor on a remote.
     BranchNotFound,
+    AttachBranchExists,
+    AttachResumeBound,
+    AttachProjectRefused,
     /// A sandbox image request named an image no profile configures.
     UnknownImage,
     AgentHooksNotApproved,
@@ -181,6 +184,9 @@ impl ApiErrorCode {
             Self::QueueClearNotSaved => "queue_clear_not_saved",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
+            Self::AttachBranchExists => "attach_branch_exists",
+            Self::AttachResumeBound => "attach_resume_bound",
+            Self::AttachProjectRefused => "attach_project_refused",
             Self::UnknownImage => "unknown_image",
             Self::AgentHooksNotApproved => "agent_hooks_not_approved",
             Self::SmartRenameSkipped => "smart_rename_skipped",
@@ -288,6 +294,8 @@ impl ApiErrorCode {
             | Self::PullReplaced
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
+            | Self::AttachBranchExists
+            | Self::AttachResumeBound
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
@@ -303,6 +311,7 @@ impl ApiErrorCode {
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::AttachProjectRefused
             | Self::UnknownImage
             | Self::WorktreeNotManaged
             | Self::WorktreeNameUnchanged
@@ -419,6 +428,9 @@ impl ApiErrorCode {
             b"create_hook_failed" => Self::CreateHookFailed,
             b"working_dir_missing" => Self::WorkingDirMissing,
             b"branch_not_found" => Self::BranchNotFound,
+            b"attach_branch_exists" => Self::AttachBranchExists,
+            b"attach_resume_bound" => Self::AttachResumeBound,
+            b"attach_project_refused" => Self::AttachProjectRefused,
             b"unknown_image" => Self::UnknownImage,
             b"smart_rename_skipped" => Self::SmartRenameSkipped,
             b"smart_rename_failed" => Self::SmartRenameFailed,
@@ -821,6 +833,9 @@ mod tests {
             QueueClearNotSaved,
             WorkingDirMissing,
             BranchNotFound,
+            AttachBranchExists,
+            AttachResumeBound,
+            AttachProjectRefused,
             UnknownImage,
             AgentHooksNotApproved,
             SmartRenameSkipped,
