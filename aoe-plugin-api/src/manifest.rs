@@ -535,7 +535,7 @@ pub struct StatusContribution {
 pub const MAX_SCREENSHOTS: usize = 8;
 
 /// The first schema with `terminal` on a page.
-const PAGE_TERMINAL_API_VERSION: u32 = 60;
+const PAGE_TERMINAL_API_VERSION: u32 = 61;
 
 const SCREENSHOT_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
