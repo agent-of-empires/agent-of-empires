@@ -218,13 +218,15 @@ test("archiving, snoozing, trashing and restoring a Session from the keyboard ke
   await expect(sunkToggle).toHaveCount(0);
   await expect(row).toBeFocused();
 
+  // Each action has to keep focus by itself, not through the watch that the one before left on its target.
+  await page.reload();
+  await row.focus();
   await pick("snooze");
   await tabTo(page, page.getByTestId("snooze-modal-cancel"));
   await expect(row).toBeFocused();
   await pick("snooze");
   await tabTo(page, page.getByTestId("snooze-modal-preset-60"));
   await expect(sunkToggle).toBeFocused();
-  // Waking the row has to keep focus by itself, not through the watch that Snooze left on the toggle.
   await page.reload();
   if ((await sunkToggle.getAttribute("aria-expanded")) === "false") await sunkToggle.click();
   await sunkRow.focus();
@@ -232,6 +234,8 @@ test("archiving, snoozing, trashing and restoring a Session from the keyboard ke
   await expect(sunkToggle).toHaveCount(0);
   await expect(row).toBeFocused();
 
+  await page.reload();
+  await row.focus();
   await pick("delete");
   await expect(page.getByTestId("delete-session-confirm")).toBeFocused();
   await page.keyboard.press("Enter");
@@ -240,10 +244,27 @@ test("archiving, snoozing, trashing and restoring a Session from the keyboard ke
   await page.keyboard.press("Enter");
   const restore = page.getByTestId("sidebar-trash-restore");
   await expect(restore).toHaveCount(2);
-  await tabTo(page, restore.first());
+  await page.getByTestId("sidebar-trash-row").first().click({ button: "right" });
+  await tabTo(page, page.getByTestId("sidebar-trash-context-menu-restore"));
   await expect(restore).toHaveCount(1);
   await expect(restore).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(trashToggle).toHaveCount(0);
   await expect(row.first()).toBeFocused();
+});
+
+test("archiving several selected Sessions from the keyboard moves focus to the row that stays", async ({ page }) => {
+  await installSidebarMocks(page, { sessions: threeSessionsInOneRepo(), view: { group_by: "group", sort: "custom" } });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/");
+  const rows = page.getByTestId("sidebar-session-row");
+  const last = (await rows.nth(2).getAttribute("href"))!;
+  await rows.nth(0).click({ modifiers: ["ControlOrMeta"] });
+  await rows.nth(1).click({ modifiers: ["ControlOrMeta"] });
+  await rows.nth(0).focus();
+  await page.keyboard.press("Shift+F10");
+  await tabTo(page, page.getByTestId("sidebar-context-menu-bulk-archive"));
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toHaveAttribute("href", last);
+  await expect(rows).toBeFocused();
 });

@@ -69,6 +69,7 @@ export function TrashMenu({
     y: number;
     ws: Workspace;
     epoch: string | null;
+    row: HTMLElement;
   }>();
 
   // The Empty Trash confirm portals outside both refs and owns dismissal while it is up; the
@@ -205,7 +206,7 @@ export function TrashMenu({
                       onOpen={() => openWorkspace(ws)}
                       onRestore={(button) => restoreFrom(ws, button)}
                       onDelete={() => deleteWorkspace(ws)}
-                      onContextMenu={(x, y) => openMenu({ x, y, ws, epoch: runtimeEpoch })}
+                      onContextMenu={(x, y, row) => openMenu({ x, y, ws, epoch: runtimeEpoch, row })}
                     />
                   ))}
               </div>
@@ -251,8 +252,12 @@ export function TrashMenu({
               <>
                 <MenuItem
                   onClick={() => {
+                    // The menu closes under the focus, so the row's own button takes it and passes it on.
+                    const button = menu.row.querySelector<HTMLElement>('[data-testid="sidebar-trash-restore"]');
                     closeMenu();
-                    restoreWorkspace(menu.ws);
+                    button?.focus({ preventScroll: true });
+                    if (button) restoreFrom(menu.ws, button);
+                    else restoreWorkspace(menu.ws);
                   }}
                   testId="sidebar-trash-context-menu-restore"
                   icon={<RotateCcw />}
@@ -308,7 +313,7 @@ function TrashRow({
   onOpen: () => void;
   onRestore: (button: HTMLElement) => void;
   onDelete: () => void;
-  onContextMenu: (x: number, y: number) => void;
+  onContextMenu: (x: number, y: number, row: HTMLElement) => void;
 }) {
   const sessionCount = ws.sessions.length;
   const pendingSessions = ws.sessions.filter(hasPendingTrash);
@@ -319,7 +324,7 @@ function TrashRow({
         e.preventDefault();
         // Every row shares one menu, whose document listener would close the menu just opened.
         e.stopPropagation();
-        onContextMenu(e.clientX, e.clientY);
+        onContextMenu(e.clientX, e.clientY, e.currentTarget);
       }}
       className="rounded-md border border-surface-700/30 bg-surface-900/20 px-3 py-2.5 text-[13px] md:text-body text-text-secondary"
     >

@@ -273,17 +273,20 @@ describe("the Hidden section", () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-hidden-toggle")));
   });
 
-  it("moves focus to the Snoozed & archived toggle when Archive all takes the only Group", async () => {
+  it("moves focus to Snoozed & archived, not Hidden, when Archive all takes the only visible Group", async () => {
     vi.stubGlobal("confirm", () => true);
-    const live = [ws("last", { group_path: "work" })];
-    const { rerender } = render(sidebar(live, sidebarProps(live)));
+    const hidden = ws("other", { group_path: "old", hidden: true, hidden_group: "old" });
+    const over = { hiddenGroups: { default: ["old"] } };
+    const live = [ws("last", { group_path: "work" }), hidden];
+    const { rerender } = render(sidebar(live, sidebarProps(live, over)));
     const header = within(screen.getByTestId("sidebar-group-header")).getByRole("button", { expanded: true });
     header.focus();
     fireEvent.keyDown(header, { key: "F10", shiftKey: true });
     fireEvent.click(screen.getByTestId("sidebar-group-context-menu-archive-all"));
 
-    const sunk = [ws("last", { group_path: "work", archived_at: PAST })];
-    rerender(sidebar(sunk, sidebarProps(sunk)));
+    const sunk = [ws("last", { group_path: "work", archived_at: PAST }), hidden];
+    rerender(sidebar(sunk, sidebarProps(sunk, over)));
+    expect(screen.queryByTestId("sidebar-hidden-toggle")).not.toBeNull();
     await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-sunk-toggle")));
   });
 

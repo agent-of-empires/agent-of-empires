@@ -10,7 +10,10 @@ const GROUP_HEADER = '[data-testid="sidebar-group-header"]';
 const SESSION_ROW = '[data-testid="sidebar-session-row"]';
 const SUNK_SECTION = '[data-testid="sidebar-sunk-section"]';
 const HIDDEN_SECTION = '[data-testid="sidebar-hidden-section"]';
-const SECTION_TOGGLES = ["hidden", "sunk", "trash"].map((s) => `[data-testid="sidebar-${s}-toggle"]`).join(", ");
+/** The sections below the list that can take a row or Group from it. */
+export type Section = "hidden" | "sunk" | "trash";
+const toggleOf = (section: Section) => `[data-testid="sidebar-${section}-toggle"]`;
+const SECTION_TOGGLES = [toggleOf("hidden"), toggleOf("sunk"), toggleOf("trash")].join(", ");
 
 /** A valid HTML id for the element wrapping `key`'s rows; group keys are paths and may hold spaces. */
 export function rowsId(key: string): string {
@@ -72,9 +75,9 @@ export function onSidebarArrowKey(e: KeyboardEvent<HTMLElement>): void {
  * Once `item`, a Group header button or a session row, leaves the sidebar while it holds focus (as after Archive all
  * or Hide), move focus to the nearest one still there: the next ones first, then the previous ones nearest first. A
  * header looks only at Group headers, a row at its own list first. With none left, focus goes to a Group header or
- * live row that came back (Unhide), or to the toggle of the section below that took it.
+ * live row that came back (Unhide), or to the toggle of `to`, the section that takes it.
  */
-export function refocusNearbyWhenRemoved(item: HTMLElement, timeoutMs = 10_000): void {
+export function refocusNearbyWhenRemoved(item: HTMLElement, to?: Section, timeoutMs = 10_000): void {
   const sidebar = item.closest<HTMLElement>(SIDEBAR);
   if (!sidebar) return;
   // The Snoozed & archived toggle is a header for the arrow keys, not a Group.
@@ -84,7 +87,7 @@ export function refocusNearbyWhenRemoved(item: HTMLElement, timeoutMs = 10_000):
   // A parent can go with its last subgroup, so every candidate is kept and checked when it's time.
   const near = nearest(items, item).filter((el) => !rows?.contains(el));
   const candidates = rows ? near : [...near.filter((el) => list?.contains(el)), ...near];
-  refocusWhenRemoved(item, sidebar, candidates, timeoutMs);
+  refocusWhenRemoved(item, sidebar, candidates, to, timeoutMs);
 }
 
 /** The other `items`: the next ones first, then the previous ones nearest first. */
@@ -98,6 +101,7 @@ export function refocusWhenRemoved(
   item: HTMLElement,
   sidebar: HTMLElement,
   candidates: HTMLElement[],
+  to?: Section,
   timeoutMs = 10_000,
 ): void {
   // The item and the buttons beside it, such as a row's ⋯.
@@ -131,10 +135,12 @@ export function refocusWhenRemoved(
       candidates.find((el) => el.isConnected) ??
       firstLive(GROUP_HEADER) ??
       firstLive(SESSION_ROW) ??
+      (to && sidebar.querySelector<HTMLElement>(toggleOf(to))) ??
       sidebar.querySelector<HTMLElement>(SECTION_TOGGLES);
-    target?.focus();
-    // A section's toggle can go too, once the next snapshot counts nothing in it.
-    if (target?.matches(SECTION_TOGGLES)) refocusWhenRemoved(target, sidebar, candidates);
+    if (!target) return;
+    target.focus();
+    // That one can go next: another selected row, or a toggle once a snapshot counts nothing in its section.
+    refocusWhenRemoved(target, sidebar, candidates, to);
   });
   observer.observe(document.body, { childList: true, subtree: true });
   // Read only from the observer's callback and `stop`, which can't run before this line.
