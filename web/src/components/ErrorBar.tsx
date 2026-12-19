@@ -50,18 +50,23 @@ function useFocusHandoff<T extends HTMLElement>() {
   return ref;
 }
 
+const DIM = ".page-dim, .page-dim-image";
+const touchesDim = (node: Node) => node instanceof Element && (node.matches(DIM) || !!node.querySelector(DIM));
+
 /** Whether a dialog or sheet dims the page, and the banners' slot with it. */
 function useDimmed(): boolean {
   const [dimmed, setDimmed] = useState(false);
   useLayoutEffect(() => {
     const read = () =>
-      setDimmed(
-        Array.from(document.querySelectorAll(".page-dim, .page-dim-image")).some(
-          (el) => !el.closest(".invisible, [hidden]"),
-        ),
-      );
+      setDimmed(Array.from(document.querySelectorAll(DIM)).some((el) => !el.closest(".invisible, [hidden]")));
     read();
-    const observer = new MutationObserver(read);
+    // A running Session changes the page all the time, so only a change that holds a dim reads it again.
+    const observer = new MutationObserver((records) => {
+      const changed = records.flatMap((r) =>
+        r.type === "attributes" ? r.target : [...r.addedNodes, ...r.removedNodes],
+      );
+      if (changed.some(touchesDim)) read();
+    });
     observer.observe(document.body, {
       subtree: true,
       childList: true,

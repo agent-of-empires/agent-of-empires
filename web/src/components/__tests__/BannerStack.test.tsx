@@ -184,6 +184,32 @@ describe("BannerStack", () => {
     act(() => setServerDown(false));
   });
 
+  it("lifts the line over a sheet that opens, and reads the page again only for a change that holds a dim", async () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    const { container } = render(page());
+    const sheet = document.createElement("div");
+    sheet.className = "invisible";
+    sheet.innerHTML = '<div class="page-dim"></div>';
+    document.body.append(sheet);
+    act(() => addError("Failed to stop session"));
+    const lifted = () => !container.contains(screen.getByTestId("error-line"));
+    expect(lifted()).toBe(false);
+
+    const composer = screen.getByRole("button", { name: "Composer" });
+    const reads = vi.spyOn(document, "querySelectorAll");
+    await act(async () => {
+      composer.className = "busy";
+      composer.append(document.createElement("span"), "text");
+    });
+    expect(reads).not.toHaveBeenCalled();
+    reads.mockRestore();
+
+    await act(async () => void (sheet.className = ""));
+    expect(lifted()).toBe(true);
+    await act(async () => sheet.remove());
+    expect(lifted()).toBe(false);
+  });
+
   it("moves the open list under the line once it replaces the number", () => {
     forced = { connection: "down", dashboard: false, update: false, sandbox: false };
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
