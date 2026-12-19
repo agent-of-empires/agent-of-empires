@@ -2888,6 +2888,9 @@ mod tests {
         for (query, replayed, live) in [
             ("since=0", vec![1, 3], "Stopped"),
             ("since=0&handoffs=1", vec![1, 2, 3], "PromptHandoffFailed"),
+            // The client holds the failed prompt already: "a", then "b" too.
+            ("since=1&handoffs=1", vec![2, 3], "PromptHandoffFailed"),
+            ("since=3&handoffs=1", vec![], "PromptHandoffFailed"),
             (
                 "since=0&frames=0&handoffs=1",
                 vec![2],

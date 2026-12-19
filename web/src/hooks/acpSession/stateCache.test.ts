@@ -588,6 +588,38 @@ describe("Not sent and Not confirmed rows", () => {
     expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-landed:p1")).toBeNull();
   });
 
+  it("keeps a Not sent label from before the Daemon stored failures, for its remaining retention or until a retry", async () => {
+    const id = "pre-upgrade";
+    const entry = `aoe:acp-unsent:v1:${id}:p1`;
+    const savedAt = Date.now() - 6 * DAY_MS;
+    const { dismissedLabels: _new, ...old } = emptyAcpState();
+    const write = () => {
+      localStorage.setItem(entry, JSON.stringify({ savedAt, row: labelled("p1", "notSent") }));
+      writeEntry(id, { ...old, lastSeq: 9, activity: [server("a1"), server("p1", "user_prompt")] });
+    };
+    const landedAgain = (state: AcpState, promptSeq: number) =>
+      reducer(state, { kind: "transcript_patch", row: { ...server("p1", "user_prompt"), promptSeq } });
+
+    write();
+    const upgraded = await reload();
+    const loaded = upgraded.loadPersistedState(id)!;
+    const refetched = landedAgain(loaded, 5);
+    expect(refetched.optimisticRows).toMatchObject([{ id: "p1", notSent: true }]);
+    upgraded.cacheSet(id, refetched);
+    expect(JSON.parse(localStorage.getItem(entry)!).savedAt).toBe(savedAt);
+    upgraded.cacheSet(id, landedAgain(refetched, 12));
+    expect(localStorage.getItem(entry)).toBeNull();
+
+    write();
+    vi.useFakeTimers({ now: savedAt + 7 * DAY_MS + 1 });
+    try {
+      expect((await reload()).loadPersistedState(id)?.optimisticRows).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+    upgraded.clearAcpCache();
+  });
+
   it("keeps the newest 20 rows of a Session", async () => {
     const rows = Array.from({ length: 21 }, (_, i) =>
       labelled(`p${i}`, "notSent", { at: `2026-12-16T10:${String(10 + i).padStart(2, "0")}:00.000Z` }),
@@ -625,6 +657,24 @@ describe("Not sent and Not confirmed rows", () => {
     expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabels ?? []).toEqual([]);
     cacheSet("dismissed-full", { ...dismissed, lastSeq: 1 });
     expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabels).toEqual(["p1@4"]);
+  });
+
+  it("keeps a dismissal past its marker's expiry while the Session stays in use", async () => {
+    const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
+    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1" });
+    vi.useFakeTimers();
+    try {
+      cacheSet("dismissed-used", dismissed);
+      vi.advanceTimersByTime(8 * DAY_MS);
+      cacheSet("dismissed-used", { ...dismissed, lastSeq: 5 });
+      flushPersist();
+      const reloaded = await reload();
+      reloaded.sweepExpiredStorage();
+      expect(localStorage.getItem("aoe:acp-unsent:v1:dismissed-used:p1@4")).toBeNull();
+      expect(reloaded.loadPersistedState("dismissed-used")?.dismissedLabels).toEqual(["p1@4"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps a dismissal when another tab drops its Not sent row later", async () => {

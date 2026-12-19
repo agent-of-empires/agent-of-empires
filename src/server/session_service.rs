@@ -2922,13 +2922,31 @@ impl SessionService {
     }
 
     async fn retry_failed_handoffs(&self) {
-        let unstored = std::mem::take(&mut *self.unstored_handoffs.lock());
-        for (id, row_id, failure) in unstored {
-            // A write must not bring back a removed Session's log.
-            if self.instances.read().await.iter().any(|i| i.id == id) {
-                self.record_failed_handoff(&id, row_id, failure);
-            }
+        if self.unstored_handoffs.lock().is_empty() {
+            return;
         }
+        let instances = self.instances.read().await;
+        let live: Vec<_> = instances.iter().map(|i| i.id.clone()).collect();
+        drop(instances);
+        // Locked through the writes, so none lands after `forget_failed_handoffs`.
+        self.unstored_handoffs
+            .lock()
+            .retain(|(id, row_id, failure)| {
+                let supervisor = &self.acp_supervisor;
+                live.contains(id)
+                    && !supervisor.publish_prompt_handoff_failed(
+                        id,
+                        row_id.clone(),
+                        failure.clone(),
+                    )
+            });
+    }
+
+    /// Drop the failures kept for a topic about to be deleted: a later write would recreate it.
+    pub(crate) fn forget_failed_handoffs(&self, id: &str) {
+        self.unstored_handoffs
+            .lock()
+            .retain(|(kept, ..)| kept != id);
     }
 
     /// Persist known outcomes even if their workers are now busy or stopped.
@@ -5418,6 +5436,29 @@ mod tests {
             .handoff_failure
             .as_ref()
             .map(|failure| failure.outcome)
+    }
+
+    #[tokio::test]
+    async fn a_failed_handoff_kept_for_a_purged_topic_is_not_written() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let rows = ["switched", "kept"].map(|id| structured_idle_row(id, "claude"));
+        let state = crate::server::test_support::build_test_app_state(rows.into());
+        let (service, store) = (&state.session_service, &state.acp_event_store);
+        store.test_set_writes_failing(true);
+        for id in ["switched", "kept"] {
+            let failure = PromptHandoffFailure {
+                outcome: crate::acp::state::PromptHandoffOutcome::Refused,
+                reason: "worker gone".into(),
+                attempt: 1,
+            };
+            service.record_failed_handoff(id, "first".into(), failure);
+        }
+        store.test_set_writes_failing(false);
+
+        crate::server::api::sessions::forget_structured_topic(&state, "switched", true).unwrap();
+        service.retry_prompt_outcomes().await;
+        assert!(store.replay_from("switched", 0).is_empty());
+        assert_eq!(store.replay_from("kept", 0).len(), 1);
     }
 
     #[tokio::test]

@@ -409,6 +409,13 @@ describe("withOptimisticRows", () => {
   const ids = (rows: ActivityRow[]) => rows.map((r) => r.id);
   const history = [row("hi", "user_prompt", "hi"), row("hi-reply", "message", "hello")];
 
+  it("shows a refused message's landed server row once, labelled Not sent", () => {
+    const refused = { ...sent("hi", "hi", "notSent"), sendFailure: "Refused (403)" };
+    const out = withOptimisticRows(history, history, [refused]);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ id: "hi", notSent: true, sendFailure: "Refused (403)" });
+  });
+
   it("keeps a refused message where it was sent, above a later message and its reply", () => {
     const activity = [...history, row("second", "user_prompt", "second"), row("second-reply", "message", "ok")];
     expect(ids(withOptimisticRows(activity, activity, [sent("first", "hi-reply", "notSent")]))).toEqual([

@@ -5,6 +5,7 @@ import { lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
 import {
   BACKGROUND_TASK_STATUSES,
   emptyAcpState,
+  landedNotSent,
   normaliseTurnState,
   withElicitationMode,
   type AcpState,
@@ -458,7 +459,7 @@ export function sweepOrphanAcpState(sessionIds: ReadonlySet<string>): void {
       clearAcpCache(sessionId);
 }
 
-/** The state with its stored labelled rows back in the transcript, dropping any whose server row has landed. */
+/** The state with its stored labelled rows back in the transcript, dropping any whose server row replaces it. */
 function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
   const rows = readLabelledRows(sessionId);
   const labels = new Map<string, string>();
@@ -470,12 +471,14 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
   const shown = new Set(state.optimisticRows.map((r) => r.id));
   const back: ActivityRow[] = [];
   for (const row of rows) {
-    if (landed.has(row.id)) {
+    const server = state.activity.find((r) => r.id === row.id);
+    const held = server ? landedNotSent(row, server, state.lastSeq) : landed.has(row.id) ? null : row;
+    if (!held) {
       window.localStorage.removeItem(labelledPrefix(sessionId) + row.id);
       continue;
     }
     labels.set(row.id, labelOf(row)!);
-    if (!shown.has(row.id)) back.push(row);
+    if (!shown.has(row.id)) back.push(held);
   }
   return back.length > 0 ? { ...state, optimisticRows: state.optimisticRows.concat(back) } : state;
 }
@@ -525,7 +528,8 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
       }
     }
     // Unconfirmed rows and dismissed labels outlive a missing or evicted transcript.
-    const dismissedLabels = readDismissedLabels(sessionId);
+    // The transcript's own list covers a marker that expired while the Session stayed open.
+    const dismissedLabels = [...new Set([...(base?.dismissedLabels ?? []), ...readDismissedLabels(sessionId)])];
     const loaded = withStoredLabelledRows(
       sessionId,
       adoptPendingRows(sessionId, withStoredPendingRows(sessionId, { ...(base ?? emptyAcpState()), dismissedLabels })),

@@ -1058,7 +1058,8 @@ export interface ActivityRow {
   notSent?: true;
   /** A server `user_prompt` row the agent may have acted on, says the Daemon. */
   outcomeUnknown?: true;
-  /** On a server `user_prompt` row: the seq it was stored at. */
+  /** On a server `user_prompt` row: the seq it was stored at. On a browser's Not sent row whose server row landed: the
+   *  last seq its attempt can have. */
   promptSeq?: number;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
@@ -1152,6 +1153,17 @@ const handoffLabel = (failure: PromptHandoffFailure): Partial<ActivityRow> => ({
 
 /** Names a server prompt row's attempt, so a retry under the same id is another one. */
 export const handoffKey = (row: ActivityRow) => `${row.id}@${row.promptSeq}`;
+
+export const isLabelled = (r: ActivityRow) => r.notSent === true || r.outcomeUnknown === true;
+
+/** A browser's Not sent row once its server row landed. A log from before `PromptHandoffFailed` doesn't say that send
+ *  failed, so the row stays to label it, until the Daemon does or stores a retry. */
+export function landedNotSent(row: ActivityRow, server: ActivityRow, lastSeq: number): ActivityRow | null {
+  if (!row.notSent || isLabelled(server)) return null;
+  // A server row cached before the upgrade has no seq; its attempt is in the log read so far.
+  if (row.promptSeq === undefined) return { ...row, promptSeq: server.promptSeq ?? lastSeq };
+  return (server.promptSeq ?? 0) > row.promptSeq ? null : row;
+}
 
 /** Labels a held prompt whose failed handoff no row update brought: its row lay outside the replayed page. */
 export function labelFailedHandoff(rows: ActivityRow[], event: AcpEvent): ActivityRow[] {

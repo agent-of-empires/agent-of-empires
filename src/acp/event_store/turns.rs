@@ -12,6 +12,7 @@ use crate::acp::state::{
     BackgroundTaskLaunch, Event, Plan, SubagentRecord, TurnIdentity, WorkflowAgents,
 };
 use crate::events;
+use crate::time::Timestamp;
 
 /// A background agent silent this long without completing no longer holds a turn open.
 pub(super) const BACKGROUND_AGENT_STALE_AFTER_MS: i64 = 6 * 60 * 1000;
@@ -275,16 +276,17 @@ impl EventStore {
         )
     }
 
-    /// The failed handoffs and repeated sends after `seq` of the prompts in `row_ids`, in order.
+    /// The failed handoffs and repeated sends after `seq` of the prompts in `row_ids`, in order,
+    /// each with the time it was stored.
     /// `None` when the read failed.
     pub fn handoffs_after(
         &self,
         session_id: &str,
         seq: u64,
         row_ids: &[&str],
-    ) -> Option<Vec<(u64, Event)>> {
+    ) -> Option<Vec<(u64, Event, Option<Timestamp>)>> {
         let what = "handoffs_after";
-        let sql = "SELECT seq, event_json FROM acp_events
+        let sql = "SELECT seq, event_json, created_at FROM acp_events
              WHERE session_id = ?1 AND seq > ?2
                AND discriminant IN ('PromptHandoffFailed', 'UserPromptSent')
                AND coalesce(json_extract(event_json, '$.PromptHandoffFailed.row_id'),
@@ -301,14 +303,20 @@ impl EventStore {
         let rows = self.reader().prepare(sql).and_then(|mut statement| {
             statement
                 .query_map(params![session_id, seq as i64, row_ids], |row| {
-                    Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, i64>(0)? as u64,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
         });
-        let events = logged(rows, what, session_id)?;
-        let decode =
-            |(seq, json): &(u64, String)| Some((*seq, decode_logged(json, session_id, what)?));
-        Some(events.iter().filter_map(decode).collect())
+        let events = logged(rows, what, session_id)?.into_iter();
+        let decoded = events.filter_map(|(seq, json, ms)| {
+            let event = decode_logged(&json, session_id, what)?;
+            Some((seq, event, Timestamp::from_millis(ms)))
+        });
+        Some(decoded.collect())
     }
 
     /// Text of the session's first `UserPromptSent`.

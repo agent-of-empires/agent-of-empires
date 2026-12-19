@@ -287,6 +287,28 @@ describe("a labelled prompt whose row is gone", () => {
     },
   );
 
+  it("keeps a landed unconfirmed send's message when a Not sent row lands with it", () => {
+    const refused: Action = { kind: "keep_not_sent_prompt", id: "p2", text: "refused" };
+    const rows = [row("p1", { text: "lost" }), row("p2", { text: "refused", notSent: true })];
+    const next = sent(unconfirmed, refused, { kind: "frames", frames: [], rows });
+    expect(next.optimisticRows).toEqual([]);
+    expect(next.interactionError?.message).toBe("Not confirmed");
+  });
+
+  it("keeps a refusal on a landed row the Daemon says nothing about, until it does or a retry lands", () => {
+    const at = (promptSeq: number): Action => ({
+      kind: "transcript_patch",
+      row: row("p1", { text: "lost", promptSeq }),
+    });
+    const failed = { row_id: "p1", failure: { outcome: "unknown" as const, reason: "worker gone", attempt: 4 } };
+    const frame: AcpFrame = { session_id: "s", seq: 5, event: { PromptHandoffFailed: failed } };
+    const held = sent(refuse, at(4), at(4));
+    expect(labels(held)).toEqual([["p1", "notSent"]]);
+    expect(labels(run(held, { kind: "frame", frame }))).toEqual([["p1", "outcomeUnknown"]]);
+    expect(labels(run(held, at(7)))).toEqual([]);
+    expect(labels(run(held, { kind: "dismiss_labelled_prompt", id: "p1" }))).toEqual([]);
+  });
+
   it("remembers the dismissed label's attempt through a reset", () => {
     const dismiss: Action = { kind: "dismiss_labelled_prompt", id: "p1" };
     expect(sent(land, label("notSent"), dismiss, { kind: "reset" }).dismissedLabels).toEqual(["p1@4"]);

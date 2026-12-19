@@ -10,7 +10,9 @@ import {
   mergeServerRows,
   mergeSnapshotRows,
   handoffKey,
+  isLabelled,
   labelFailedHandoff,
+  landedNotSent,
   patchServerRow,
   reduceFrames,
   summarizeAnswers,
@@ -176,8 +178,6 @@ function receiptError(state: AcpState, o: ActivityRow): AcpState["interactionErr
     : state.interactionError;
 }
 
-const isLabelled = (r: ActivityRow) => r.notSent === true || r.outcomeUnknown === true;
-
 /** Drops a strip error its prompt's server row now says as a label. */
 function settleLabels(state: AcpState): AcpState {
   const id = state.interactionError?.promptId;
@@ -187,20 +187,23 @@ function settleLabels(state: AcpState): AcpState {
 }
 
 /**
- * Drop overlay rows whose same-id server row has landed in `activity`: the Daemon labels that row itself. A dropped Not
- * confirmed row that carries a receipt message raises it, unless a queue row explains the outcome.
+ * Drop overlay rows whose same-id server row has landed in `activity`, but for a Not sent one the Daemon doesn't label
+ * (`landedNotSent`). A dropped Not confirmed row that carries a receipt message raises it, unless a queue row explains
+ * the outcome.
  */
 function pruneOptimisticRows(state: AcpState): AcpState {
   if (state.optimisticRows.length === 0) return state;
-  const serverIds = new Set(state.activity.map((r) => r.id));
+  const server = new Map(state.activity.map((r) => [r.id, r]));
   let changed = false;
   let interactionError = state.interactionError;
   const kept: ActivityRow[] = [];
   for (const o of state.optimisticRows) {
-    if (!serverIds.has(o.id)) kept.push(o);
-    else {
-      changed = true;
-      interactionError = receiptError(state, o);
+    const row = server.get(o.id);
+    const held = row ? landedNotSent(o, row, state.lastSeq) : o;
+    if (held) kept.push(held);
+    if (held !== o) changed = true;
+    if (!held) {
+      interactionError = receiptError({ ...state, interactionError }, o);
     }
   }
   return changed ? { ...state, optimisticRows: kept, interactionError } : state;
@@ -306,7 +309,7 @@ function labelledPrompt(
 
 function labelFailedHandoffs(state: AcpState, frames: readonly AcpFrame[]): AcpState {
   const activity = frames.reduce((rows, frame) => labelFailedHandoff(rows, frame.event), state.activity);
-  return activity === state.activity ? state : settleLabels({ ...state, activity });
+  return activity === state.activity ? state : settleLabels(pruneOptimisticRows({ ...state, activity }));
 }
 
 export function reducer(state: AcpState, action: Action): AcpState {

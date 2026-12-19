@@ -557,8 +557,9 @@ pub async fn acp_replay(
             let Some(later) = store.handoffs_after(&id, last, &prompts) else {
                 return blocking_failed("replay read failed", "later handoffs");
             };
-            for (seq, event) in later {
-                model.observe_later_handoff(seq, &event);
+            // Each is about a row the page has: a failure labels it, a retry replaces it.
+            for (seq, event, at) in later {
+                model.apply_recorded_event(seq, &event, at);
             }
         }
         (Vec::new(), Some(model.rows().to_vec()), Default::default())
@@ -1227,10 +1228,14 @@ done
                 attempt,
             },
         };
+        let mut edited = sent("retried");
+        if let Event::UserPromptSent { text, .. } = &mut edited {
+            *text = "edited before the retry".into();
+        }
         let log = numbered(vec![
             sent("retried"),
             failed("retried", 1),
-            sent("retried"),
+            edited,
             sent("lost"),
             agent_message("x", None),
             failed("lost", 4),
@@ -1252,6 +1257,11 @@ done
                     let has_lost = rows.iter().any(|r| r.id == "lost");
                     let want: &[&str] = if has_lost { &["lost"] } else { &[] };
                     assert_eq!(labelled(&rows), want, "{cursor:?} limit {limit}");
+                    for row in &rows {
+                        let same = |r: &&TranscriptRow| r.id == row.id;
+                        let whole = fold.rows().iter().find(same).unwrap();
+                        assert_eq!((&row.text, row.prompt_seq), (&whole.text, whole.prompt_seq));
+                    }
                 }
             }
         }
