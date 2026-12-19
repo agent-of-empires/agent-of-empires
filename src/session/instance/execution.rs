@@ -1537,6 +1537,7 @@ impl Instance {
         profile: &str,
         source: Option<&str>,
         config: &crate::session::config::Config,
+        mounts: &[crate::containers::VolumeMount],
     ) -> Result<crate::session::environment::DockerExecEnv> {
         let sandbox = self
             .sandbox_info
@@ -1573,6 +1574,37 @@ impl Instance {
                 .env
                 .push(("AOE_AGENT_BIN".into(), agent.binary.to_owned()));
         }
+        // `container_env` is set on the container itself, so a shared key is
+        // left to it.
+        let sandbox_workdir = self.container_workdir();
+        for (key, value) in
+            super::launch_command::render_declared_launch_env(agent, |name| match name {
+                "cwd" => Some(sandbox_workdir.clone()),
+                "home" => Some(crate::session::config::container_config::CONTAINER_HOME.to_owned()),
+                "instance_dir" => {
+                    let dir = format!(
+                        "{}/{}",
+                        crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
+                        self.id
+                    );
+                    // A container built before the declaration mounted it has no such bind.
+                    mounts
+                        .iter()
+                        .any(|mount| mount.container_path == dir && !mount.read_only)
+                        .then_some(dir)
+                }
+                "instance_id" => Some(self.id.clone()),
+                "launch_id" => source.map(str::to_owned),
+                _ => None,
+            })?
+        {
+            let shared = agent
+                .is_some_and(|agent| agent.container_env.iter().any(|(shared, _)| *shared == key));
+            if !shared {
+                environment.env.retain(|(earlier, _)| *earlier != key);
+                environment.env.push((key, value));
+            }
+        }
         if let Some((key, value)) = agent.and_then(|agent| {
             agent
                 .container_env
@@ -1607,19 +1639,20 @@ impl Instance {
         let profile = self.effective_profile();
         let identity_extension = self.identity_extension_launch();
         if let Some(sandbox) = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled) {
-            let docker_env = self.sandbox_launch_environment(
-                Some(agent),
-                identity_extension.as_ref(),
-                &profile,
-                Some(&launch_id),
-                config,
-            )?;
             let runtime = crate::containers::RuntimeExecutionSnapshot::capture(
                 &crate::containers::get_container_runtime(),
             )?;
             let container = crate::containers::ContainerExecutionSnapshot::capture(
                 runtime,
                 &sandbox.container_name,
+            )?;
+            let docker_env = self.sandbox_launch_environment(
+                Some(agent),
+                identity_extension.as_ref(),
+                &profile,
+                Some(&launch_id),
+                config,
+                &container.mounts,
             )?;
             let cwd = container.runtime.canonical_path(
                 &container.id,
@@ -1657,6 +1690,9 @@ impl Instance {
                     environment.insert(key.to_owned(), value.to_owned());
                 }
             }
+            let cwd = crate::session::capture::canonicalize_or_raw(&self.project_path);
+            // The prefix applies the declared env after the user's, so it wins here too.
+            environment.extend(self.render_host_launch_env(Some(agent), &launch_id, &cwd)?);
             let pane_env = crate::session::environment::resolve_host_environment_pairs(&entries)
                 .into_iter()
                 .map(|(key, value)| crate::tmux::PaneEnvMutation::set(key, value))
@@ -1665,7 +1701,7 @@ impl Instance {
                 launch_id,
                 environment,
                 raw_environment,
-                cwd: crate::session::capture::canonicalize_or_raw(&self.project_path),
+                cwd,
                 container: None,
                 docker_env: None,
                 pane_env,
@@ -3823,6 +3859,29 @@ mod tests {
             assert_eq!(set, Vec::from_iter(want), "{direct}");
             assert_eq!(environment.get("AOE_AGENT_EXE").map(String::as_str), want);
         }
+    }
+
+    /// Native execution must resolve stores under the env the agent actually gets.
+    #[test]
+    #[serial_test::serial]
+    fn host_native_inputs_carry_declared_launch_env() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let inst = Instance::new("native-env", temp.path().to_str().unwrap());
+        let agent = AgentDef {
+            launch_env: &[("PI_CODING_AGENT_DIR", "{home}/pi")],
+            ..crate::agents::agent("test", "test", "test")
+        };
+        let inputs = inst
+            .native_launch_inputs(&agent, &crate::session::config::Config::default())
+            .unwrap();
+        let dir = inputs.environment.get("PI_CODING_AGENT_DIR").unwrap();
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(
+            dir,
+            &std::path::Path::new(&home).join("pi").display().to_string()
+        );
     }
 
     #[test]

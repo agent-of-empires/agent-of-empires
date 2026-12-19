@@ -2293,4 +2293,106 @@ mod tests {
             &inst
         ));
     }
+
+    fn push_test_state(dir: &Path) -> Arc<AppState> {
+        let push = Arc::new(PushState::init(dir).unwrap());
+        crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+            state.push = Some(push);
+            state.read_only = false;
+        })
+    }
+
+    async fn subscribe_as_first_owner(state: &Arc<AppState>, endpoint: &str) -> StatusCode {
+        let body = SubscribeBody {
+            endpoint: endpoint.into(),
+            keys: SubscribeKeys {
+                p256dh: "key".into(),
+                auth: "auth".into(),
+            },
+        };
+        let result = subscribe(
+            State(state.clone()),
+            super::super::peer::ConnectionPeer::Tcp("127.0.0.1:9".parse().unwrap()),
+            Some(Extension(AuthenticatedTokenHash([1; 32]))),
+            None,
+            HeaderMap::new(),
+            Ok(Json(body)),
+        )
+        .await;
+        result.unwrap_or_else(|response| response.status())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn subscribe_refuses_endpoints_that_are_not_public_https() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = push_test_state(tmp.path());
+        for endpoint in [
+            "http://push.example/x",
+            "https://127.0.0.1/x",
+            "https://[::1]/x",
+        ] {
+            let status = subscribe_as_first_owner(&state, endpoint).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}");
+        }
+        let accepted =
+            subscribe_as_first_owner(&state, "https://fcm.googleapis.com/fcm/send/x").await;
+        assert_eq!(accepted, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn another_owner_cannot_test_a_subscription() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = push_test_state(tmp.path());
+        let endpoint = "https://fcm.googleapis.com/fcm/send/x";
+        assert_eq!(
+            subscribe_as_first_owner(&state, endpoint).await,
+            StatusCode::NO_CONTENT
+        );
+        let stranger = || Some(Extension(AuthenticatedTokenHash([2; 32])));
+        let body = || {
+            Ok(Json(EndpointBody {
+                endpoint: endpoint.into(),
+            }))
+        };
+        let tested = test(State(state.clone()), stranger(), body()).await;
+        assert_eq!(tested.err().unwrap().status(), StatusCode::FORBIDDEN);
+        let push = state.push.as_ref().unwrap();
+        assert!(push.store.get(endpoint).await.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vapid_key_and_subscription_store_are_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let vapid = tmp.path().join("push.vapid.json");
+        let subs = tmp.path().join("push.subscriptions.json");
+        for stale in ["push.vapid.json.tmp", "push.subscriptions.json.tmp"] {
+            let stale = tmp.path().join(stale);
+            std::fs::write(&stale, "").unwrap();
+            std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        VapidKeypair::load_or_generate(&vapid).unwrap();
+        let store = SubscriptionStore::load_or_empty(subs.clone());
+        let sub = Subscription {
+            endpoint: "https://push.example/abc".into(),
+            p256dh: "pk".into(),
+            auth: "auth".into(),
+            owner_token_hash: [1u8; 32],
+            user_agent: "UA".into(),
+            created_at: Timestamp::now(),
+            generation: 0,
+            origin: "http://localhost:8080".into(),
+            client: None,
+        };
+        store.upsert(sub).await.unwrap();
+        for path in [vapid, subs] {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        }
+    }
 }

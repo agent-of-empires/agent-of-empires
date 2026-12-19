@@ -620,6 +620,9 @@ impl Instance {
                 false,
             ),
             |(inner, launch_locks, transition, admission, released, failed), instance, config| {
+                if let Some(generation) = launch_generation {
+                    instance.set_launch_owner(store, generation, None)?;
+                }
                 drop(admission.take());
                 drop(transition.take());
                 drop(launch_locks.take());
@@ -2327,6 +2330,8 @@ mod tests {
                         generation,
                         |_: &mut Instance, _: &crate::session::LaunchConfig| {
                             entered = true;
+                            let reservation = store.load()?.remove(0).lifecycle_reservation;
+                            assert!(reservation.is_none_or(|held| held.owner.is_none()));
                             let exclusive = crate::session::try_acquire_storage_flock(
                                 &app,
                                 crate::migrations::v027_isolate_sandbox_stores::LOCK,

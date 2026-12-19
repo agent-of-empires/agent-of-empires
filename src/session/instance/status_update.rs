@@ -1215,8 +1215,9 @@ impl Instance {
             ModeEvidence::Kept { pane: Some(pane) }
         };
 
-        let Some(candidate) = detection.status else {
-            // The screen is an agent-owned viewer; the last known status
+        // Nothing runs behind a dead pane's viewer, so it resolves as any dead pane does below.
+        let Some(candidate) = detection.status.or(is_dead.then_some(Status::Idle)) else {
+            // The screen is a live agent-owned viewer; the last known status
             // stands rather than being overwritten by what a pager shows.
             self.stamp_capture(capture_ok, activity, captured_at, is_dead);
             self.detection.rule = Some(detection.rule);
@@ -1838,6 +1839,7 @@ contains = "working"
                 op,
                 generation: inst.lifecycle_generation,
                 at,
+                owner: None,
             });
             inst.update_status_with_metadata(None, None);
             assert_eq!(inst.status, want, "{op:?} at {at}");

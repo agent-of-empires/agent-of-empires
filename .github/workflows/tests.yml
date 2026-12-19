@@ -12,9 +12,10 @@ on:
 # The event keeps a queue run and the push of its fast-forwarded commit apart.
 # Queue generations have distinct refs; cancel-obsolete-queue-runs handles them.
 concurrency:
-  group: tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  # A push to main runs to completion so macOS results and kache seeds land;
-  # a newer push waits as the single pending run.
+  # One group per commit on main: GitHub keeps only one pending run in a group, so
+  # a shared one drops runs when merges come close together. An admin merge skips
+  # the queue, which makes this its only full run.
+  group: tests-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -37,7 +38,7 @@ jobs:
     name: Change gate
     if: github.event_name == 'pull_request'
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-changes-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -49,7 +50,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
       - id: decide
         uses: actions/github-script@v9.0.0
         env:
@@ -93,7 +93,11 @@ jobs:
           # (zizmor artipacked). Matches the hardened convention in ci.yml and
           # release.yml.
           persist-credentials: false
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -108,6 +112,7 @@ jobs:
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: test-${{ matrix.leg }}
       - uses: taiki-e/install-action@v2.90.11
@@ -188,7 +193,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential bison libevent-dev libncurses-dev pkg-config
           cd "$RUNNER_TEMP"
-          curl -fsSLO --retry 5 --retry-all-errors --retry-delay 3 https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz
+          curl -fsSLO --connect-timeout 20 --retry 5 --retry-all-errors --retry-delay 3 https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz
           echo 'e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e  tmux-3.8.tar.gz' | sha256sum -c -
           tar -xzf tmux-3.8.tar.gz
           cd tmux-3.8
@@ -435,6 +440,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && ((needs.changes.result == 'success' && needs.changes.outputs.skipped_legs != '[]') || (needs.changes.result != 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-plz-'))) }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-cargo-skip-{1}-{2}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, matrix.leg, github.run_attempt) }}
+    timeout-minutes: 5
     permissions: {}
     strategy:
       matrix:
@@ -450,6 +456,7 @@ jobs:
     name: macOS gate
     if: github.event_name != 'push'
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-macos-gate-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     permissions:
       checks: read
       contents: read
@@ -460,7 +467,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
       - id: decide
         uses: actions/github-script@v9.0.0
         env:
@@ -475,7 +481,7 @@ jobs:
     name: macOS runner
     if: github.event_name == 'merge_group' && vars.AOE_MINI_DISABLED != 'true'
     runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-macos-runner-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -485,7 +491,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
       - id: pick
         uses: actions/github-script@v9.0.0
         with:
@@ -536,6 +541,7 @@ jobs:
         run: echo "CARGO_TARGET_DIR=$HOME/cargo-target/$RUNNER_NAME" >> "$GITHUB_ENV"
       - if: runner.environment != 'self-hosted'
         uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: test-macos
       - name: Install tmux
@@ -549,7 +555,11 @@ jobs:
       - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
       - name: Machine (GitHub-hosted)
@@ -594,7 +604,11 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: $/.github/actions/debug-rerun
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -670,6 +684,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.changes.result != 'success' || needs.changes.outputs.web == 'true') }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-bundle-analysis-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
       - uses: runs-on/action@v2.7.1
@@ -680,7 +695,11 @@ jobs:
           # (zizmor artipacked). Matches the hardened convention in ci.yml and
           # release.yml.
           persist-credentials: false
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -717,7 +736,11 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: $/.github/actions/debug-rerun
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -816,7 +839,11 @@ jobs:
           # (zizmor artipacked). Matches the hardened convention in ci.yml and
           # release.yml.
           persist-credentials: false
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
       - uses: actions/setup-node@v7.1.0
+        timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
@@ -824,6 +851,7 @@ jobs:
       - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/kache
+        timeout-minutes: 8
         with:
           manifest-key: playwright-live
       - name: Install tmux

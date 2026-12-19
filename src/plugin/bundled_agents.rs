@@ -71,6 +71,25 @@ pub(crate) fn contains(tool: &str) -> bool {
         .any(|entry| entry.tool == tool)
 }
 
+/// The sandbox mounts each fallback declares, with its tool. Registry-free, so
+/// store layout never depends on which plugins are loaded.
+pub(crate) fn sandbox_mounts() -> impl Iterator<
+    Item = (
+        &'static str,
+        &'static aoe_plugin_api::agent_integration::AgentSandboxMount,
+    ),
+> {
+    [&*CLAUDE_MANIFEST, &*OMP_MANIFEST]
+        .into_iter()
+        .flat_map(|manifest| &manifest.agent_integrations)
+        .flat_map(|entry| {
+            entry
+                .sandbox_mounts
+                .iter()
+                .map(|mount| (entry.tool.as_str(), mount))
+        })
+}
+
 /// Static fallback metadata; callers decide whether an approved declaration takes over.
 pub(crate) fn definitions() -> impl Iterator<Item = &'static AgentDef<'static>> {
     [&*CLAUDE, &*OMP].into_iter()

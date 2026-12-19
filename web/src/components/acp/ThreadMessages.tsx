@@ -58,7 +58,7 @@ export function SendResultStatus({ rows }: { rows: readonly ActivityRow[] }) {
 function labelsOf(rows: readonly ActivityRow[]): Map<string, string> {
   return new Map(
     rows.flatMap((r): [string, string][] =>
-      r.notSent ? [[r.id, "notSent"]] : r.unconfirmed ? [[r.id, "unconfirmed"]] : [],
+      r.restored ? [] : r.notSent ? [[r.id, "notSent"]] : r.unconfirmed ? [[r.id, "unconfirmed"]] : [],
     ),
   );
 }

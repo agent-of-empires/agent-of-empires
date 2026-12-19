@@ -377,6 +377,7 @@ pub(crate) struct NativePreparation {
 pub(crate) struct PreparedTerminal {
     pub tmux_name: String,
     pub recovery: Option<RecoveryPane>,
+    pub input_pane: Option<crate::session::LegacyToolObservation>,
 }
 
 pub(crate) struct RecoveryPane {
@@ -2388,7 +2389,11 @@ impl SessionFeed {
                                     }
                                     None => None,
                                 };
-                                Ok(PreparedTerminal { tmux_name: outcome.tmux_session, recovery })
+                                Ok(PreparedTerminal {
+                                    tmux_name: outcome.tmux_session,
+                                    recovery,
+                                    input_pane: outcome.input_pane,
+                                })
                             });
                             let _ = terminal.send(ready.map_err(str::to_owned));
                         }
@@ -3366,6 +3371,7 @@ mod tests {
                             agent_process_confirmed: false,
                             agent_pane_id: None,
                             agent_pane_identity: None,
+                            input_pane: None,
                             lifecycle_generation: 4,
                             profile: "test".into(),
                         },
@@ -4333,6 +4339,7 @@ mod tests {
                         status: receipt_status,
                         agent_process_confirmed,
                         agent_pane_id: agent_pane_id.map(str::to_owned),
+                        input_pane: None,
                         agent_pane_identity: agent_pane_id
                             .filter(|_| agent_process_confirmed)
                             .map(crate::tmux::test_helpers::test_agent_identity),
@@ -4462,6 +4469,7 @@ mod tests {
                     agent_process_confirmed: false,
                     agent_pane_id: None,
                     agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 4,
                     profile: "test".into(),
                 },
