@@ -1262,7 +1262,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
 
 fn default_agent(profile: &str) -> String {
     let session = crate::session::config::profile_config::resolve_config_or_warn(profile).session;
-    let available = crate::tmux::AvailableTools::detect_on_path().for_session(&session);
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&session);
     crate::agents::resolve_default_tool(session.default_tool, available.available_list())
         .unwrap_or_default()
 }

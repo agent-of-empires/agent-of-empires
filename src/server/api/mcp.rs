@@ -49,7 +49,7 @@ pub struct AgentQuery {
 pub(super) fn resolve_agent(profile: &str, requested: Option<String>) -> String {
     requested.unwrap_or_else(|| {
         let session = profile_config::resolve_config_or_warn(profile).session;
-        let available = crate::tmux::AvailableTools::detect_on_path().for_session(&session);
+        let available = crate::tmux::AvailableTools::detect_with_custom_agents(&session);
         crate::agents::resolve_default_tool(session.default_tool, available.available_list())
             .unwrap_or_default()
     })

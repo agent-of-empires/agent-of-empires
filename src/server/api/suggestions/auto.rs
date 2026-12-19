@@ -3,8 +3,9 @@
 //! path a click takes.
 //!
 //! An item is started only when the Start button would need nothing from the
-//! user: one linked project, no hooks review, no YOLO preset. Anything else stays a suggestion
-//! with a note. Each item is attempted at most once; see `plugin::suggestions::auto`.
+//! user: one linked project, no hooks review, no YOLO preset or always-YOLO agent.
+//! Anything else stays a suggestion with a note. Each item is attempted at most
+//! once; see `plugin::suggestions::auto`.
 use std::collections::HashMap;
 
 use super::*;
@@ -68,11 +69,24 @@ impl Allowance {
 /// What a prefill would need from the user, as the note saying so; `Ok` with the
 /// Project's path when nothing. Read again at the create, because the item or
 /// its preset can change while the sweep awaits a start.
-pub(super) fn eligible(prefill: &serde_json::Value) -> Result<String, String> {
+pub(super) fn eligible(
+    prefill: &serde_json::Value,
+    session: &crate::session::config::SessionConfig,
+) -> Result<String, String> {
     let Some(path) = prefill["project"]["path"].as_str() else {
         return Err("no Project is linked to it".into());
     };
-    if prefill["yolo"].as_bool().unwrap_or(false) {
+    let tool = prefill["tool"].as_str().unwrap_or_default();
+    // Either view, since the spawn may fall back from Structured to Terminal.
+    let always_yolo = [
+        crate::session::View::Terminal,
+        crate::session::View::Structured,
+    ]
+    .into_iter()
+    .any(|view| {
+        crate::acp::runs_always_yolo(tool, view, &session.agent_acp_cmd, &session.agent_detect_as)
+    });
+    if prefill["yolo"].as_bool().unwrap_or(false) || always_yolo {
         return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
     }
     if prefill["extra_projects"]
@@ -82,6 +96,22 @@ pub(super) fn eligible(prefill: &serde_json::Value) -> Result<String, String> {
         return Err("more than one Project is linked to it".into());
     }
     Ok(path.to_string())
+}
+
+/// The settings an auto start launches its agent with: the profile's, with the
+/// linked Project's repo config.
+pub(super) fn launch_session(
+    profile: &str,
+    prefill: &serde_json::Value,
+) -> crate::session::config::SessionConfig {
+    match prefill["project"]["path"].as_str() {
+        Some(path) => crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            profile,
+            std::path::Path::new(path),
+        ),
+        None => crate::session::config::profile_config::resolve_config_or_warn(profile),
+    }
+    .session
 }
 
 /// What Start would need from the user, as the note saying so; `Ok` with the
@@ -108,7 +138,7 @@ fn needs_nothing(
         }
         Err(error) => return Err(error.to_string()),
     };
-    let path = eligible(&prefill)?;
+    let path = eligible(&prefill, &launch_session(profile, &prefill))?;
     let review = super::super::sessions::review_start_trust(profile, std::path::Path::new(&path))
         .map_err(|error| error.to_string())?;
     if review.hooks_need_trust || review.mcp_need_trust {
@@ -603,6 +633,16 @@ mod tests {
         );
         allowance = Allowance::default();
         assert_eq!(*allowance.left(key.clone(), 3), 3, "a publish refills");
+    }
+
+    /// An agent that always runs in YOLO mode is never started unattended, even
+    /// when its preset leaves YOLO off.
+    #[test]
+    fn an_always_yolo_agent_is_not_auto_started() {
+        let prefill = |tool: &str| serde_json::json!({ "project": { "path": "/repo" }, "tool": tool, "yolo": false });
+        let session = Default::default();
+        assert!(eligible(&prefill("pi"), &session).is_err());
+        assert_eq!(eligible(&prefill("claude"), &session), Ok("/repo".into()));
     }
 
     fn running(id: &str, project_path: Option<&str>) -> suggestions::AutoSession {

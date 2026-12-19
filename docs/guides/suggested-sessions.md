@@ -60,7 +60,7 @@ The switch is per kind, not per repo: turning it on covers every source key that
 AoE sweeps the kind as soon as you turn the switch on and again after each provider publish, and starts up to the cap of that kind's items that:
 
 - are not stale or dismissed and have no Session linked yet,
-- resolve to exactly one Start project (a linked repo, a mapped Linear team or project, the Reminders plugin's Start project), need no hooks or MCP review, and use a preset with Yolo off,
+- resolve to exactly one Start project (a linked repo, a mapped Linear team or project, the Reminders plugin's Start project), need no hooks or MCP review, and use a preset with Yolo off and an agent that does not always run in Yolo mode (such as Pi),
 - land in a Project still under its in-flight limit: the Sessions auto start started there that are creating, starting or running (including one waiting on you) count, and so does one whose first prompt is still queued for delivery or was handed to its agent and has not finished; a claim whose create a crash left behind holds nothing, and otherwise a Session frees its slot once its first turn finishes or it is idle, stopped, snoozed, trashed or archived. A structured Session parked after repeated worker start failures keeps its slot while its first turn is still queued, until you retry the Session or stop, snooze, trash or archive it. A terminal first-turn claim that status polling cannot classify stops holding its slot after 60 seconds,
 - were never auto started before (each item is tried once, even if the start fails).
 
@@ -168,4 +168,4 @@ In [CityHall mode](web-dashboard.md#cityhall-client-mode) the suggestion routes 
 - **Setup checks failing.** In the setup sheet, follow each failed check's fix text, then **Check again**.
 - **A kind of suggestion is missing.** Its switch under Settings › Suggestions › Kinds, or the whole source, may be off.
 - **Start is greyed out.** Read-only or offline, see above.
-- **Auto start starts nothing.** It needs its Start project linked (a repo, a mapped Linear team or project, the Reminders plugin's Start project), no hooks or MCP review on it, a preset without Yolo, a Project under its in-flight limit, and a provider that is switched on; while the switch is on, the row says which one is missing. Nothing starts before a suggestion is published, so press Refresh.
+- **Auto start starts nothing.** It needs its Start project linked (a repo, a mapped Linear team or project, the Reminders plugin's Start project), no hooks or MCP review on it, a preset without Yolo and with an agent that does not always run in Yolo mode, a Project under its in-flight limit, and a provider that is switched on; while the switch is on, the row says which one is missing. Nothing starts before a suggestion is published, so press Refresh.
