@@ -1654,6 +1654,124 @@ fn validate_agent_extension(
     }
 }
 
+/// Sandbox mounts name plain relative paths and host-owned seeds, so a plugin
+/// cannot reach outside the home directory or plant credential content.
+fn validate_agent_sandbox_mounts(
+    i: usize,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{AGENT_SANDBOX_LIST_MAX, AGENT_SANDBOX_MOUNTS_MAX};
+    let mounts = &integration.sandbox_mounts;
+    check(
+        mounts.len() <= AGENT_SANDBOX_MOUNTS_MAX,
+        format!("agent_integrations[{i}].sandbox_mounts must declare at most {AGENT_SANDBOX_MOUNTS_MAX} rows"),
+    );
+    for (j, mount) in mounts.iter().enumerate() {
+        let at = format!("agent_integrations[{i}].sandbox_mounts[{j}]");
+        for (field, dir) in [
+            ("host_dir", &mount.host_dir),
+            ("container_dir", &mount.container_dir),
+        ] {
+            check(
+                declaration_rel_path_ok(dir) && dir.is_ascii(),
+                format!(
+                    "{at}.{field} must be an ASCII relative directory with no `.` or `..` segment"
+                ),
+            );
+        }
+        check(
+            !mounts[..j]
+                .iter()
+                .any(|earlier| earlier.container_dir == mount.container_dir)
+                && !mounts[..j]
+                    .iter()
+                    .any(|earlier| earlier.host_dir == mount.host_dir),
+            format!("{at}.host_dir and container_dir must each be unique among the rows"),
+        );
+        if let Some(var) = &mount.config_dir_env_var {
+            validate_config_dir_var(i, &format!("sandbox_mounts[{j}]"), var, integration, check);
+            check(
+                integration
+                    .launch
+                    .as_ref()
+                    .and_then(|launch| launch.container_env.get(var))
+                    .is_some_and(|dir| *dir == format!("/root/{}", mount.container_dir)),
+                format!("{at}.config_dir_env_var must name a launch.container_env key whose value is /root/<container_dir>"),
+            );
+        }
+        let lists: [(&str, &Vec<String>, bool); 6] = [
+            ("copy_files", &mount.copy_files, false),
+            ("copy_dirs", &mount.copy_dirs, false),
+            ("preserve_files", &mount.preserve_files, false),
+            ("native_state", &mount.native_state, true),
+            ("host_process_markers", &mount.host_process_markers, false),
+            ("follow_imports_in", &mount.follow_imports_in, false),
+        ];
+        for (field, list, glob) in lists {
+            check(
+                list.len() <= AGENT_SANDBOX_LIST_MAX,
+                format!("{at}.{field} must hold at most {AGENT_SANDBOX_LIST_MAX} entries"),
+            );
+            for entry in list {
+                let plain =
+                    !entry.contains("**") && !entry.contains(['?', '[', ']', '{', '}', '!']);
+                let wild = glob || !entry.contains('*');
+                check(
+                    declaration_rel_path_ok(entry) && plain && wild,
+                    format!("{at}.{field} entry {entry:?} must be a relative path with no `.` or `..` segment{}", if glob { " and only `*` wildcards" } else { " and no wildcard" }),
+                );
+                check(
+                    entry.is_ascii(),
+                    format!("{at}.{field} entry {entry:?} must be ASCII"),
+                );
+            }
+        }
+        check(
+            mount.copy_files.iter().all(|file| {
+                mount
+                    .copy_dirs
+                    .iter()
+                    .all(|dir| file != dir && !file.starts_with(&format!("{dir}/")))
+            }),
+            format!("{at}.copy_files entries must not equal or sit under a copy_dirs entry"),
+        );
+        check(
+            mount
+                .host_process_markers
+                .iter()
+                .all(|marker| !marker.contains('/')),
+            format!("{at}.host_process_markers entries must be a single file name"),
+        );
+        check(
+            mount
+                .preserve_files
+                .iter()
+                .all(|file| mount.copy_files.contains(file)),
+            format!("{at}.preserve_files must be a subset of copy_files"),
+        );
+        check(
+            mount.follow_imports_in.iter().all(|file| {
+                mount.copy_files.contains(file) && !mount.preserve_files.contains(file)
+            }),
+            format!(
+                "{at}.follow_imports_in entries must be in copy_files and not in preserve_files"
+            ),
+        );
+        for (k, seed) in mount.home_seed_files.iter().enumerate() {
+            check(
+                seed.name == seed.seed.file_name()
+                    && !mount.home_seed_files[..k].iter().any(|earlier| earlier.name == seed.name),
+                format!("{at}.home_seed_files[{k}].name must be unique and the seed's own file name ({})", seed.seed.file_name()),
+            );
+        }
+        check(
+            mount.home_seed_files.len() <= AGENT_SANDBOX_LIST_MAX,
+            format!("{at}.home_seed_files must hold at most {AGENT_SANDBOX_LIST_MAX} entries"),
+        );
+    }
+}
+
 fn validate_agent_declaration(
     i: usize,
     integration: &crate::agent_integration::AgentIntegrationContribution,
@@ -1700,6 +1818,7 @@ fn validate_agent_declaration(
         && integration.hooks.is_none()
         && integration.trust.is_none()
         && integration.extension.is_none()
+        && integration.sandbox_mounts.is_empty()
     {
         return;
     }
@@ -1719,6 +1838,7 @@ fn validate_agent_declaration(
     if let Some(extension) = &integration.extension {
         validate_agent_extension(i, extension, integration, check);
     }
+    validate_agent_sandbox_mounts(i, integration, check);
     if integration.hooks.is_some() && integration.trust.is_some() {
         check(
             integration
@@ -2371,7 +2491,8 @@ impl PluginManifest {
                         && integration.session_id.is_none()
                         && integration.hooks.is_none()
                         && integration.trust.is_none()
-                        && integration.extension.is_none()),
+                        && integration.extension.is_none()
+                        && integration.sandbox_mounts.is_empty()),
                 format!("agent_integrations[{i}] declarations require api_version >= 21"),
             );
             check(
@@ -2430,6 +2551,10 @@ impl PluginManifest {
             check(
                 self.api_version >= 46 || integration.extension.is_none(),
                 format!("agent_integrations[{i}].extension requires api_version >= 46"),
+            );
+            check(
+                self.api_version >= 55 || integration.sandbox_mounts.is_empty(),
+                format!("agent_integrations[{i}].sandbox_mounts requires api_version >= 55"),
             );
             if let Some(profile) = &integration.profile {
                 check(

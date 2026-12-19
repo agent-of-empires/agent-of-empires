@@ -51,6 +51,12 @@ pub struct AgentIntegrationContribution {
     /// agent's own config directory, and only after the user asks for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<AgentExtensionDeclaration>,
+    /// Requires API 55: the config directories the sandbox seeds into its store
+    /// for this agent. Honoured only when a reserved-namespace plugin takes over
+    /// a bundled tool, whose fallback rows it must match on `host_dir` and
+    /// `container_dir`. Omitting it inherits the fallback; a non-empty array replaces it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_mounts: Vec<AgentSandboxMount>,
 }
 
 /// Proxy wire versions the host speaks; `AcpProxy` must declare exactly these.
@@ -638,6 +644,72 @@ pub struct AgentExtensionFileDeclaration {
     /// Path under the agent's config directory the file is written to.
     pub target: String,
 }
+
+/// One agent config directory the sandbox mounts from a seeded store.
+/// Credentials are not declarable: files and directories are plain relative names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSandboxMount {
+    /// Directory under the host home, such as `.claude`.
+    pub host_dir: String,
+    /// Directory under `/root` in the container; the row's unique key.
+    pub container_dir: String,
+    /// A `launch.container_env` key whose value must be `/root/<container_dir>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir_env_var: Option<String>,
+    /// Files refreshed from the host on each launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_files: Vec<String>,
+    /// Directories seeded only while individually absent in the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_dirs: Vec<String>,
+    /// Subset of `copy_files` that is not overwritten once present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserve_files: Vec<String>,
+    /// Guarded native-state globs relative to the mount; `*` is the only wildcard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_state: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_process_markers: Vec<String>,
+    /// Files whose imports are followed, such as `CLAUDE.md`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_imports_in: Vec<String>,
+    /// The agent retains native resume when any of its rows sets this.
+    #[serde(default)]
+    pub retains_native_resume: bool,
+    /// Files written into the container home from a named host seed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub home_seed_files: Vec<AgentHomeSeedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentHomeSeedFile {
+    /// A plain file name in the container home; it must be the seed's own name.
+    pub name: String,
+    pub seed: HomeSeed,
+}
+
+/// Seeds the host owns. A plugin names one; it never supplies the content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeSeed {
+    ClaudeOnboarding,
+    GithubCredentialGitconfig,
+}
+
+impl HomeSeed {
+    /// The only file name the seed may be written to.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::ClaudeOnboarding => ".claude.json",
+            Self::GithubCredentialGitconfig => ".sandbox-gitconfig",
+        }
+    }
+}
+
+pub const AGENT_SANDBOX_MOUNTS_MAX: usize = 4;
+pub const AGENT_SANDBOX_LIST_MAX: usize = 32;
 
 pub const AGENT_EXTENSION_FILES_MAX: usize = 16;
 pub const AGENT_EXTENSION_PATH_MAX: usize = 256;
