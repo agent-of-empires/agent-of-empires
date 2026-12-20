@@ -940,14 +940,14 @@ fn acquire_transition_flocks_for_profile_dirs(profile_dirs: &[&Path]) -> Result<
 }
 
 #[cfg(unix)]
-fn same_filesystem_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+pub(super) fn same_filesystem_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
 
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
 #[cfg(not(unix))]
-fn same_filesystem_identity(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+pub(super) fn same_filesystem_identity(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
     // Non-Unix alias checks use paths; reparse points lack portable stable identity.
     false
 }
