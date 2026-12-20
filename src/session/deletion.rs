@@ -1286,7 +1286,7 @@ fn is_protected_default_branch(main_repo: &Path, branch: &str) -> bool {
 }
 
 /// Finish runtime cleanup after the session row is durably absent.
-pub(crate) fn cleanup_abandoned_session(instance: Instance) {
+pub(crate) fn cleanup_abandoned_session(instance: Instance, keep_container: bool) {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         instance.kill_all_tmux_sessions_without_lifecycle_row()
     })) {
@@ -1298,10 +1298,11 @@ pub(crate) fn cleanup_abandoned_session(instance: Instance) {
             tracing::error!(target: "session.delete", session_id = %instance.id, ?panic, "abandoned purge tmux teardown panicked")
         }
     }
-    if instance
-        .sandbox_info
-        .as_ref()
-        .is_some_and(|sandbox| sandbox.enabled)
+    if !keep_container
+        && instance
+            .sandbox_info
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.enabled)
     {
         let container = DockerContainer::from_session_id(&instance.id);
         if let crate::containers::Teardown::Failed(error) = container.teardown(&instance.id) {

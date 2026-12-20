@@ -131,7 +131,11 @@ pub async fn run(profile: &str, args: RemoveArgs) -> Result<()> {
         }
     }
 
-    if !args.delete_worktree && session.has_cleanable_worktree {
+    let abandoned_attach = session
+        .lifecycle_reservation
+        .as_ref()
+        .is_some_and(|reservation| reservation.op == crate::session::LifecycleOperation::Attach);
+    if !args.delete_worktree && session.has_cleanable_worktree && !abandoned_attach {
         println!(
             "Worktree preserved at: {} (use --delete-worktree to remove)",
             session.project_path

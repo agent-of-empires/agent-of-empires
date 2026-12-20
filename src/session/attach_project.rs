@@ -772,22 +772,32 @@ fn execute_with_intent(
             let to = PathBuf::from(&primary.as_ref().expect("prepared primary").worktree_path);
             let (_, original) = undo.original_checkout.as_ref().expect("original checkout");
             let (_, private) = undo.workspace_dir.as_ref().expect("reserved workspace");
-            let source = CheckoutSlot::new(from)?;
-            let git = GitWorktree::new(PathBuf::from(&planned.main_repo_path))?;
-            let intent = PendingAttachMove {
-                from: from.clone(),
-                to,
-                primary: original.directory_identity()?,
-                source_parent: source.parent.directory_identity()?,
-                workspace: private.directory_identity()?,
-                main_repo: PathBuf::from(&planned.main_repo_path),
-                repair: git.capture_attachment_repair(from)?,
-            };
+            let (source, git, intent) = (|| -> Result<_> {
+                let source = CheckoutSlot::new(from)?;
+                let main_repo = PathBuf::from(&planned.main_repo_path);
+                let git = GitWorktree::new(main_repo.clone())?;
+                let intent = PendingAttachMove {
+                    from: from.clone(),
+                    to,
+                    primary: original.directory_identity()?,
+                    source_parent: source.parent.directory_identity()?,
+                    workspace: private.directory_identity()?,
+                    main_repo,
+                    repair: git.capture_attachment_repair(from)?,
+                };
+                Ok((source, git, intent))
+            })()
+            .map_err(|error| undo.rejection(error, true))?;
             record_intent(intent.clone())
                 .and_then(|()| {
                     move_into_private_workspace(&git, &source, &intent, original, private)
                 })
-                .with_context(|| undo.retained_paths().collect::<Vec<_>>().join("; "))?;
+                .with_context(|| {
+                    undo.retained_paths()
+                        .chain(undo.published_branches())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })?;
         }
     }
 
@@ -1405,18 +1415,8 @@ impl Undo {
 
     fn rejection(&self, mut error: anyhow::Error, confirm: bool) -> anyhow::Error {
         let warnings = self.run();
-        for checkout in [self.created_primary.as_ref(), self.added.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(NewBranch::Published(branch)) = &checkout.branch {
-                // Ref and checkout registration have separate Git locks. A published branch
-                // can be adopted concurrently, so attachment rollback never deletes it.
-                error = error.context(format!(
-                    "published branch '{branch}' was retained in {}",
-                    checkout.main_repo_path.display()
-                ));
-            }
+        for message in self.published_branches() {
+            error = error.context(message);
         }
         if let Some((path, original)) = &self.original_checkout {
             if let Err(identity) = confirm_checkout_at(path, original) {
@@ -1434,6 +1434,22 @@ impl Undo {
             return error;
         }
         rollback_error(error, warnings, confirm)
+    }
+
+    fn published_branches(&self) -> impl Iterator<Item = String> + '_ {
+        // A published ref can be adopted concurrently, so rollback never deletes it.
+        self.created_primary
+            .iter()
+            .chain(self.added.iter())
+            .filter_map(|checkout| {
+                let Some(NewBranch::Published(branch)) = &checkout.branch else {
+                    return None;
+                };
+                Some(format!(
+                    "published branch '{branch}' was retained in {}",
+                    checkout.main_repo_path.display()
+                ))
+            })
     }
 
     fn retained_paths(&self) -> impl Iterator<Item = String> + '_ {
@@ -1623,8 +1639,13 @@ fn recover_pending_move_locked(
         ensure_recovery_path_unclaimed(&rows, Some(id), &path)?;
         for profile in super::list_profiles()? {
             if profile != storage.storage().profile() {
-                let peers = super::Storage::open_unwatched(&profile)?.load()?;
-                ensure_recovery_path_unclaimed(&peers, None, &path)?;
+                match super::Storage::open_unwatched(&profile).and_then(|store| store.load()) {
+                    Ok(peers) => ensure_recovery_path_unclaimed(&peers, None, &path)?,
+                    Err(error) => tracing::warn!(
+                        target: "session.attach", %profile, %error,
+                        "peer profile unreadable during recovery of the verified checkout"
+                    ),
+                }
             }
         }
         let git = GitWorktree::new(intent.main_repo.clone())?;
@@ -1737,6 +1758,37 @@ fn portable_refusal(
             .context(format!("attachment recovery remains pending: {recovery:#}"))
             .context(intent.recovery_error()),
     }
+}
+
+/// Drop the selected session without interpreting either checkout path as a cleanup target.
+pub(crate) fn abandon_pending_move(
+    storage: &dyn super::SessionStore,
+    selected: &super::Instance,
+) -> Result<super::Instance> {
+    let _identity = super::storage::acquire_session_identity_lock()?;
+    let _title = super::acquire_session_title_lock(&selected.id)?;
+    let _lifecycle = storage
+        .storage()
+        .acquire_instance_lifecycle_lock(&selected.id)?;
+    storage.update(|rows, _| {
+        let index = rows
+            .iter()
+            .position(|row| row.id == selected.id)
+            .context(super::SessionGone)?;
+        let row = &rows[index];
+        anyhow::ensure!(
+            row.lifecycle_reservation_is_owned(
+                super::LifecycleOperation::Attach,
+                selected.lifecycle_generation
+            ) && row.project_path == selected.project_path
+                && row.pending_attach_move.is_some()
+                && row.pending_attach_move == selected.pending_attach_move,
+            super::LifecycleReservationError::Superseded
+        );
+        let mut removed = rows.remove(index);
+        removed.source_profile = storage.storage().profile().to_owned();
+        Ok(removed)
+    })
 }
 
 pub(crate) fn recover_pending_move(storage: &dyn super::SessionStore, id: &str) -> Result<()> {
@@ -2814,9 +2866,19 @@ mod tests {
         assert!(verify_restore_target(&old, &old, Some(original_identity)).is_err());
         assert!(before
             .has_fresh_lifecycle_reservation(Timestamp::now() + crate::time::Duration::days(1)));
+        super::super::create_profile("unreadable-attach-peer").unwrap();
+        let peer = super::super::Storage::new_unwatched("unreadable-attach-peer").unwrap();
+        std::fs::write(peer.sessions_path(), "unreadable profile").unwrap();
         let reopened = super::super::Storage::open_unwatched(profile).unwrap();
         recover_pending_move(&reopened, &instance.id).unwrap();
         recover_pending_move(&reopened, &instance.id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(peer.sessions_path()).unwrap(),
+            "unreadable profile"
+        );
+        assert!(abandon_pending_move(&reopened, &before)
+            .unwrap_err()
+            .is::<super::super::LifecycleReservationError>());
         let row = reopened.load().unwrap().remove(0);
         assert_eq!(Path::new(&row.project_path), &moved);
         assert!(row.workspace_info.is_none() && row.pending_attach_move.is_none());
@@ -2889,6 +2951,62 @@ mod tests {
             std::fs::read_to_string(intent.to.join("work")).unwrap(),
             "keep"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn abandon_keeps_an_unverifiable_checkout_and_a_concurrent_original_name() {
+        let _fallback = PortablePlacement::new();
+        let root = tempfile::tempdir().unwrap();
+        let profile = "attach-abandon";
+        let _home = isolated_profile(root.path(), profile);
+        let primary = root.path().join("primary");
+        let incoming = root.path().join("incoming");
+        init_repo(&primary);
+        init_repo(&incoming);
+        let old = root.path().join("original");
+        let git = GitWorktree::new(primary.clone()).unwrap();
+        git.create_worktree("feature", &old, true, None).unwrap();
+        std::fs::write(old.join("work"), "keep").unwrap();
+        let mut row = Instance::new("Feature", old.to_str().unwrap());
+        row.worktree_info = Some(WorktreeInfo {
+            branch: "feature".into(),
+            main_repo_path: primary.to_str().unwrap().into(),
+            managed_by_aoe: true,
+            created_at: Timestamp::now(),
+            base_branch: None,
+        });
+        let store = super::super::Storage::new_unwatched(profile).unwrap();
+        store
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let plan = plan(&row, profile, &incoming, ExistingBranch::Refuse).unwrap();
+        FAIL_PORTABLE_ATTACHMENT_COMMIT.set(true);
+        assert!(attach_planned(&store, &row.id, &row, plan, None)
+            .unwrap_err()
+            .is::<AttachPrimaryRecoveryRequired>());
+        let saved = store.load().unwrap().remove(0);
+        let intent = saved.pending_attach_move.as_deref().unwrap();
+        let displaced = root.path().join("manually-moved");
+        std::fs::rename(&intent.to, &displaced).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        let occupant = AnchoredDir::open_traversal(&old).unwrap();
+
+        assert!(recover_pending_move(&store, &row.id).is_err());
+        abandon_pending_move(&store, &saved).unwrap();
+        assert!(store.load().unwrap().is_empty());
+        verify_checkout(&old, &occupant).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(displaced.join("work")).unwrap(),
+            "keep"
+        );
+        assert!(GitWorktree::new(incoming)
+            .unwrap()
+            .branch_exists("feature")
+            .unwrap());
     }
 
     struct PortablePlacement;
