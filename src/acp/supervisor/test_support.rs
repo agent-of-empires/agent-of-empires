@@ -693,6 +693,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
     SpawnConfig {
         launch_lease: None,
         provider_routing: Vec::new(),
+        agent_providers: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,
         agent_key: "claude".into(),

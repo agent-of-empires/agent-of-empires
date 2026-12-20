@@ -1097,6 +1097,20 @@ pub fn acp_agent_providers(agent: &str) -> Vec<AgentProvider> {
     )
 }
 
+/// The providers a session of `agent` routes through, by its `agent_detect_as` base when
+/// it is a custom agent or wrapper, then the native tool that base runs.
+pub fn session_agent_providers(
+    agent: &str,
+    session: &crate::session::config::SessionConfig,
+) -> Vec<AgentProvider> {
+    acp_agent_providers(
+        session
+            .agent_detect_as
+            .get(agent)
+            .map_or(agent, String::as_str),
+    )
+}
+
 /// Digest of the bundled env every inheriting takeover in `integrations` keeps,
 /// so a grant is bound to it. `None` when no takeover inherits.
 pub(crate) fn inherited_env_policy(

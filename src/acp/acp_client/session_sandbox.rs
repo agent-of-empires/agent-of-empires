@@ -171,7 +171,7 @@ pub(super) fn build_sandbox_docker_argv(
     let mut env_entries = crate::session::environment::collect_environment(
         &sandbox_config,
         sandbox,
-        &config.agent_providers(),
+        &config.agent_providers,
     );
     // Bind-mounted at the fixed container path by build_container_config;
     // export it so the agent writes viewable artifacts there (#2587).

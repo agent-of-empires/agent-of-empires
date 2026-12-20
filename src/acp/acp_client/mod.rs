@@ -724,7 +724,7 @@ impl AcpClient {
                 let (info, cwd, config_path) =
                     (info.clone(), config.cwd.clone(), config.config_path.clone());
                 let profile = config.source_profile.clone();
-                let providers = config.agent_providers();
+                let providers = config.agent_providers.clone();
                 let resolved = tokio::task::spawn_blocking(move || {
                     SessionSandbox::from_info(
                         &info,

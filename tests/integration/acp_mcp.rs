@@ -25,6 +25,7 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
     SpawnConfig {
         launch_lease: None,
         provider_routing: Vec::new(),
+        agent_providers: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,
         agent_key: "claude".into(),

@@ -109,6 +109,9 @@ pub struct SpawnConfig {
     /// outrank both, and a respawn that re-derives `host_environment` from
     /// `base_host_environment` must not drop it.
     pub provider_routing: Vec<(String, String)>,
+    /// The providers the session's agent declares, from
+    /// `plugin::agent_integration::session_agent_providers`.
+    pub agent_providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
     /// `(variable, credential)` pairs the agent's MCP entries reference as `${variable}`.
     /// Recomputed on every launch, and applied only to the agent process environment, which
     /// other local users cannot read, unlike the command line the entries end up on.
@@ -127,21 +130,12 @@ pub struct SpawnConfig {
 }
 
 impl SpawnConfig {
-    /// The adapter that runs: a wrapper's base, else the agent itself.
-    fn native_agent(&self) -> &str {
+    pub(crate) fn uses_native_prime(&self) -> bool {
         self.wrapper_substitution
             .as_ref()
             .map(|(_, base)| base.as_str())
             .unwrap_or(&self.agent_key)
-    }
-
-    pub(crate) fn uses_native_prime(&self) -> bool {
-        self.native_agent() == "prime-agent"
-    }
-
-    /// The providers the launched adapter's agent declares.
-    pub(crate) fn agent_providers(&self) -> Vec<aoe_plugin_api::agent_integration::AgentProvider> {
-        crate::plugin::agent_integration::acp_agent_providers(self.native_agent())
+            == "prime-agent"
     }
 }
 

@@ -1523,10 +1523,24 @@ impl Instance {
                 .or(self.agent_name.as_deref())
                 .unwrap_or(&self.tool)
         });
-        let providers = match structured_agent {
-            Some(agent) => crate::plugin::agent_integration::acp_agent_providers(agent),
-            None => crate::plugin::agent_integration::agent_providers(&self.tool),
+        // A structured launch resolves profile and repository settings, so admission does too.
+        let resolved;
+        let session = match (structured_agent, repo_session) {
+            (None, _) => &launch_config.profile.session,
+            (Some(_), Some(session)) => session,
+            (Some(_), None) => {
+                resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                    profile,
+                    std::path::Path::new(&self.project_path),
+                )
+                .session;
+                &resolved
+            }
         };
+        let providers = crate::plugin::agent_integration::session_agent_providers(
+            structured_agent.unwrap_or(&self.tool),
+            session,
+        );
         let mut env = crate::session::environment::collect_environment(
             launch_config.sandbox(),
             &sandbox,
@@ -1537,20 +1551,6 @@ impl Instance {
         // sandbox environment has claimed its own; the launch's own resolution decides which
         // of them cross, so this sees what the launch will run with.
         if let Some(agent) = structured_agent {
-            // The launch resolves profile and repository settings, so admission does too.
-            let resolved;
-            let session = match repo_session {
-                Some(session) => session,
-                None => {
-                    resolved =
-                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                            profile,
-                            std::path::Path::new(&self.project_path),
-                        )
-                        .session;
-                    &resolved
-                }
-            };
             env = crate::acp::launch_env::effective_launch_env(agent, session, &env, request_env);
         }
         LaunchAuth::from_env(&env)

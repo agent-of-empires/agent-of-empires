@@ -474,7 +474,10 @@ impl Instance {
             let env_info = build_docker_env_args_with_managed_codex_home(
                 config.sandbox(),
                 sandbox,
-                &crate::plugin::agent_integration::agent_providers(&self.tool),
+                &crate::plugin::agent_integration::session_agent_providers(
+                    &self.tool,
+                    &config.profile.session,
+                ),
                 managed_codex_home.as_deref(),
             );
             let env_part = if env_info.docker_args.is_empty() {

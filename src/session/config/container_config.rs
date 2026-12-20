@@ -3629,7 +3629,10 @@ pub(crate) fn build_container_config(
 
     let sandbox_config = launch_config.sandbox();
 
-    let providers = crate::plugin::agent_integration::agent_providers(agent_selection.tool);
+    let providers = crate::plugin::agent_integration::session_agent_providers(
+        agent_selection.tool,
+        profile_session_config,
+    );
     let mut environment = collect_environment(sandbox_config, sandbox_info, &providers);
     // Pin the home used to place agent hooks. Container images may declare a
     // different ENV HOME, so absence is not proof that `/root` is effective.

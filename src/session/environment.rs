@@ -1424,13 +1424,29 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             );
         }
         assert!(provider_routing(claude, Some("anthropic")).is_empty());
-        // The routing an ACP launch writes, through the agent's native tool.
-        let acp = |agent| crate::plugin::agent_integration::acp_agent_providers(agent);
-        assert_eq!(
-            provider_routing(&acp("claude-code"), Some("vertex")),
-            provider_routing(claude, Some("vertex"))
-        );
-        assert!(provider_routing(&acp("codex"), Some("vertex")).is_empty());
+        // A session routes through its native tool, an alias or wrapper through its base.
+        let mut session = crate::session::config::SessionConfig::default();
+        for (wrapper, base) in [("work-claude", "claude"), ("work-codex", "codex")] {
+            session.agent_detect_as.insert(wrapper.into(), base.into());
+        }
+        for (agent, routed) in [
+            ("claude-code", true),
+            ("work-claude", true),
+            ("codex", false),
+            ("work-codex", false),
+        ] {
+            let providers =
+                crate::plugin::agent_integration::session_agent_providers(agent, &session);
+            assert_eq!(
+                provider_routing(&providers, Some("vertex")),
+                if routed {
+                    provider_routing(claude, Some("vertex"))
+                } else {
+                    Vec::new()
+                },
+                "{agent}"
+            );
+        }
     }
 
     /// Helper to find an entry by key and check its value
