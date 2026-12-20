@@ -214,7 +214,7 @@ export function PluginPageView({
 }: Props) {
   const pages = usePluginPages();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
-  const webLinks = page?.capabilities.includes("browser_open") ?? false;
+  const opensLinks = page?.capabilities.includes("browser_open") ?? false;
   const link = page?.deep_link && isDeepLinkValue(rawLink) ? rawLink : null;
   const linkRef = useRef(link);
   const [attempt, setAttempt] = useState(0);
@@ -227,7 +227,7 @@ export function PluginPageView({
     nonce: string;
     /** The page's revision when the ticket was asked for; its frame shows this one or a newer one. */
     revision?: string | null;
-    /** A sandbox applies only to the next document, so a change of this needs a new ticket. */
+    /** Whether its links open by themselves: a sandbox applies only to the next document. */
     webLinks: boolean;
     refused?: boolean;
   } | null>(null);
@@ -250,12 +250,15 @@ export function PluginPageView({
   const roomForBeside = useMediaQuery(BESIDE_MEDIA_QUERY, true);
   const [besidePref, toggleBeside] = usePersistedFlag(`aoe-plugin-page-split-beside:${pluginId}/${pageId}`, false);
   const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
-  const ticket =
-    page && minted?.url === page.url && minted.attempt === attempt && minted.webLinks === webLinks ? minted : null;
+  const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
+  const webLinks = ticket?.webLinks ?? false;
+  // A withdrawn permission ends with its document; a new one waits for the page's own reload.
+  if (webLinks && !opensLinks) setAttempt(attempt + 1);
   const loaded = !!ticket && loadedNonce === ticket.nonce;
   const revision = page?.revision;
   // Without a revision the file could not be read, or the Daemon is an older one.
-  const pageUpdated = !!ticket?.revision && !!revision && ticket.revision !== revision;
+  const newFile = !!ticket?.revision && !!revision && ticket.revision !== revision;
+  const pageUpdated = newFile || (!!ticket && opensLinks && !webLinks);
   // The split lives inside the framed page; an error in its place takes the session pane with it.
   const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
   const framing = framed && !!ticket?.src;
@@ -371,10 +374,10 @@ export function PluginPageView({
     setMenuRequest(null);
   }, []);
 
-  const revisionRef = useRef(revision);
+  const installed = useRef({ revision, webLinks: opensLinks });
   useEffect(() => {
-    revisionRef.current = revision;
-  }, [revision]);
+    installed.current = { revision, webLinks: opensLinks };
+  }, [revision, opensLinks]);
   const reloadRef = useRef<(channel: MessagePort) => Promise<void>>(() => Promise.resolve());
   useEffect(() => {
     reloadRef.current = async (channel) => {
@@ -382,18 +385,18 @@ export function PluginPageView({
       if (!src) throw new BridgeRefusal("failed", "The page could not be opened again.");
       if (port.current !== channel) return;
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision, webLinks });
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision, webLinks: opensLinks });
     };
-  }, [pageUrl, attempt, revision, webLinks]);
+  }, [pageUrl, attempt, revision, opensLinks]);
   // The frame load authenticates with this ticket, so mint before rendering it.
   useEffect(() => {
     if (!pageUrl) return;
     let cancelled = false;
-    const revision = revisionRef.current;
+    const asked = installed.current;
     void mintPluginPageTicket(pageUrl).then((src) => {
       if (cancelled) return;
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision, webLinks });
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, ...asked });
     });
     return () => {
       cancelled = true;
@@ -401,7 +404,7 @@ export function PluginPageView({
       setMinted(null);
       setStalledAttempt(null);
     };
-  }, [pageUrl, attempt, webLinks]);
+  }, [pageUrl, attempt]);
 
   useEffect(() => {
     if (!framing || loaded) return;
