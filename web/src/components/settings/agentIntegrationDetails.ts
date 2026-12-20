@@ -207,6 +207,20 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       }; new stores are also seeded from the bundled ${displayAgentText(agent.tool)} defaults`,
     );
   }
+  for (const provider of agent.providers ?? []) {
+    const parts: string[] = [];
+    const env = Object.keys(provider.env ?? {});
+    if (env.length > 0) parts.push(`sets ${env.join(", ")}`);
+    if (provider.forward?.length) parts.push(`forwards host ${provider.forward.join(", ")} into the sandbox`);
+    for (const mount of provider.mounts ?? []) {
+      const source = [
+        mount.host_path_env !== undefined ? `$${mount.host_path_env}` : null,
+        mount.host_path !== undefined ? `~/${mount.host_path}` : null,
+      ].filter((part) => part !== null);
+      parts.push(`mounts ${source.join(", else ")} read-only at /root/${mount.container_path}`);
+    }
+    details.push(`provider ${provider.id} (${provider.label})${parts.length ? `: ${parts.join("; ")}` : ""}`);
+  }
   const acp = agent.acp;
   if (acp) {
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);

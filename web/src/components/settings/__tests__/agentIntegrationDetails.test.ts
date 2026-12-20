@@ -136,6 +136,30 @@ describe("agentIntegrationDetails", () => {
     ]);
   });
 
+  it("discloses each applied provider", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        providers: [
+          {
+            id: "cloud",
+            label: "Cloud",
+            env: { USE_CLOUD: "1" },
+            forward: ["CLOUD_REGION"],
+            mounts: [
+              { host_path_env: "CLOUD_CREDS", host_path: ".cloud/creds.json", container_path: ".cloud/creds.json" },
+            ],
+          },
+          { id: "plain", label: "Plain" },
+        ],
+      }),
+    ).toEqual([
+      "native replies: no",
+      "provider cloud (Cloud): sets USE_CLOUD; forwards host CLOUD_REGION into the sandbox; mounts $CLOUD_CREDS, else ~/.cloud/creds.json read-only at /root/.cloud/creds.json",
+      "provider plain (Plain)",
+    ]);
+  });
+
   it("discloses declared pane rules", () => {
     expect(
       agentIntegrationDetails({

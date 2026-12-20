@@ -1143,6 +1143,16 @@ export interface PluginAgentSandboxMount {
   home_seed_files?: { name: string; seed: string }[];
 }
 
+export interface PluginAgentProvider {
+  id: string;
+  label: string;
+  description?: string;
+  env?: Record<string, string>;
+  active_when?: string;
+  forward?: string[];
+  mounts?: { host_path_env?: string; host_path?: string; container_path: string }[];
+}
+
 export interface PluginAgentIntegration {
   tool: string;
   acp?: PluginAcpDeclaration;
@@ -1154,6 +1164,8 @@ export interface PluginAgentIntegration {
   profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
   sandbox_mounts?: PluginAgentSandboxMount[];
+  /** The providers the daemon applies once active, not the raw declaration. */
+  providers?: PluginAgentProvider[];
 }
 
 /** Structured disclosure for a capability-expanding plugin update, mirroring the

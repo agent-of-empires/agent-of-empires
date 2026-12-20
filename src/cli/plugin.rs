@@ -324,6 +324,13 @@ fn disclose(
         {
             println!("{line}");
         }
+        // The daemon's disclosure already holds the applied providers.
+        for provider in &integration.providers {
+            println!(
+                "{}",
+                crate::plugin::agent_integration::provider_consent_line(provider)
+            );
+        }
     }
     println!("Only install plugins you trust. Workers and build steps are not contained by capability checks or OS sandboxing.");
 }

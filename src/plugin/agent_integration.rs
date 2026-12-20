@@ -1645,53 +1645,11 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             display_command(&integration.tool)
         ));
     }
-    for provider in &applied_providers(plugin_id, integration) {
-        let shown = |names: &mut dyn Iterator<Item = &String>| {
-            names
-                .map(|name| display_command(name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let mut parts = Vec::new();
-        if !provider.env.is_empty() {
-            parts.push(format!("sets {}", shown(&mut provider.env.keys())));
-        }
-        if !provider.forward.is_empty() {
-            parts.push(format!(
-                "forwards host {} into the sandbox",
-                shown(&mut provider.forward.iter())
-            ));
-        }
-        for mount in &provider.mounts {
-            let source = [
-                mount
-                    .host_path_env
-                    .as_ref()
-                    .map(|var| format!("${}", display_command(var))),
-                mount
-                    .host_path
-                    .as_ref()
-                    .map(|path| format!("~/{}", display_command(path))),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(", else ");
-            parts.push(format!(
-                "mounts {source} read-only at /root/{}",
-                display_command(&mount.container_path)
-            ));
-        }
-        let mut line = format!(
-            "  provider {} ({})",
-            display_command(&provider.id),
-            display_command(&provider.label)
-        );
-        if !parts.is_empty() {
-            line.push_str(&format!(": {}", parts.join("; ")));
-        }
-        lines.push(line);
-    }
+    lines.extend(
+        applied_providers(plugin_id, integration)
+            .iter()
+            .map(provider_consent_line),
+    );
     if let Some(acp) = &integration.acp {
         let inherited = takes_over
             .then(|| crate::acp::AgentRegistry::builtin_env_for(&integration.tool))
@@ -1699,6 +1657,55 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         lines.extend(acp_consent_lines(acp, inherited));
     }
     lines
+}
+
+/// The consent line for one provider a declaration applies.
+pub fn provider_consent_line(provider: &AgentProvider) -> String {
+    let shown = |names: &mut dyn Iterator<Item = &String>| {
+        names
+            .map(|name| display_command(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut parts = Vec::new();
+    if !provider.env.is_empty() {
+        parts.push(format!("sets {}", shown(&mut provider.env.keys())));
+    }
+    if !provider.forward.is_empty() {
+        parts.push(format!(
+            "forwards host {} into the sandbox",
+            shown(&mut provider.forward.iter())
+        ));
+    }
+    for mount in &provider.mounts {
+        let source = [
+            mount
+                .host_path_env
+                .as_ref()
+                .map(|var| format!("${}", display_command(var))),
+            mount
+                .host_path
+                .as_ref()
+                .map(|path| format!("~/{}", display_command(path))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", else ");
+        parts.push(format!(
+            "mounts {source} read-only at /root/{}",
+            display_command(&mount.container_path)
+        ));
+    }
+    let mut line = format!(
+        "  provider {} ({})",
+        display_command(&provider.id),
+        display_command(&provider.label)
+    );
+    if !parts.is_empty() {
+        line.push_str(&format!(": {}", parts.join("; ")));
+    }
+    line
 }
 
 /// `inherited` is the bundled adapter's env a takeover keeps when it declares none.
