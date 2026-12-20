@@ -976,6 +976,89 @@ mod tests {
         store.awaits_background_wake("s", 0)
     }
 
+    /// A proxy that handles `rate_limit` replaces core's Claude meta reading; either way the
+    /// windows share one capture map, so the turn parks once on the latest reset.
+    #[tokio::test]
+    async fn a_handled_rate_limit_skips_the_claude_meta_and_parks_once() {
+        use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
+        use serde_json::json;
+        let claude_reset = 4_070_905_200_i64; // An hour before the primitive's reset.
+        for (handles, want) in [
+            (&[Handled::RateLimit][..], vec!["seven_day"]),
+            (&[][..], vec!["five_hour", "seven_day"]),
+        ] {
+            let (shared, _event_rx) = echo_shared(false);
+            shared.aoe.begin_connection(true, handles);
+            let update: SessionUpdate = serde_json::from_value(json!({
+                "sessionUpdate": "usage_update", "used": 1, "size": 2,
+                "_meta": {
+                    "_claude/rateLimit": {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": claude_reset},
+                    "aoe": {"v": 4, "key": "k", "rate_limit":
+                        {"status": "rejected", "resets_at": "2099-01-01T00:00:00Z", "window": "seven_day"}},
+                },
+            }))
+            .unwrap();
+            let admitted = Admitted {
+                notification: SessionNotification::new("native", update),
+                from_child: false,
+                announced: false,
+                delegation: None,
+            };
+            shared.handle_notification(admitted, true).await;
+            let mut got: Vec<_> = shared
+                .rate_limit_rejections
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            got.sort();
+            assert_eq!(got, want);
+            let now = crate::time::Timestamp::now();
+            let take =
+                || take_rate_limit_from_captured_rejection(&shared.rate_limit_rejections, now);
+            assert_eq!(take().map(|info| info.kind).as_deref(), Some("seven_day"));
+            assert!(take().is_none(), "{handles:?}: parks once");
+        }
+    }
+
+    /// A `turn_error` decides a missing login; without one, only an unhandled proxy reads the text.
+    #[test]
+    fn a_turn_error_decides_auth_required() {
+        let mut claude_text = agent_client_protocol::Error::internal_error();
+        claude_text.message = "Authentication required".into();
+        claude_text.code = agent_client_protocol::ErrorCode::AUTH_REQUIRED;
+        let plain = agent_client_protocol::Error::internal_error();
+        let auth = |kind| TurnError {
+            kind,
+            message: None,
+        };
+        // (handles turn_error, sent turn error, error, needs auth)
+        let cases = [
+            (false, None, &claude_text, true),
+            (true, None, &claude_text, false),
+            (true, Some(auth(TurnErrorKind::AuthRequired)), &plain, true),
+            (false, Some(auth(TurnErrorKind::AuthRequired)), &plain, true),
+            (
+                false,
+                Some(auth(TurnErrorKind::Overloaded)),
+                &claude_text,
+                false,
+            ),
+        ];
+        for (handled, turn_error, error, want) in cases {
+            let (shared, _event_rx) = echo_shared(false);
+            let handles: &[Handled] = if handled { &[Handled::TurnError] } else { &[] };
+            shared.aoe.begin_connection(true, handles);
+            *shared.turn_error.lock().unwrap() = turn_error.clone();
+            assert_eq!(
+                shared.prompt_needs_auth(error),
+                want,
+                "{handled} {turn_error:?}"
+            );
+        }
+    }
+
     /// One envelope may arm a monitor and end it, on a frame that also has the raw arguments.
     #[tokio::test]
     async fn a_monitor_ended_in_its_own_frame_leaves_no_wait() {
