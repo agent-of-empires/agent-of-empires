@@ -1139,7 +1139,7 @@ fn registry_acp_agent_providers(
 
 /// The providers a session of `agent` run with `command` routes through: its own, else
 /// those of the native agent a custom agent or wrapper resolves to. A plugin
-/// agent never inherits them, even when its command runs a native binary.
+/// agent never inherits them, whatever command its session stores.
 pub fn session_agent_providers(
     agent: &str,
     command: Option<&str>,
@@ -1147,7 +1147,7 @@ pub fn session_agent_providers(
 ) -> Vec<AgentProvider> {
     let own = acp_agent_providers(agent, session);
     if !own.is_empty()
-        || crate::session::config::container_config::declared_sandbox_agent(agent, command, session)
+        || crate::session::config::container_config::declared_sandbox_agent(agent, None, session)
             .is_some()
     {
         return own;
@@ -5924,7 +5924,9 @@ api_version = 36
             .custom_agents
             .insert("my-x".into(), "claude --model x".into());
         let command = Some("claude --model x");
-        assert!(session_agent_providers("xagent", command, &session).is_empty());
+        for stored in [command, Some("claude --model y")] {
+            assert!(session_agent_providers("xagent", stored, &session).is_empty());
+        }
         assert!(!session_agent_providers("my-x", command, &session).is_empty());
     }
 
