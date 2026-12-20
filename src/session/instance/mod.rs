@@ -66,6 +66,8 @@ mod prime_capture;
 pub(crate) const SESSION_IDENTITY_EXTENSION: &str =
     include_str!("../../../assets/session/aoe-session-id.js");
 mod lifecycle;
+#[cfg(test)]
+mod managed_argv_parity;
 mod merge;
 mod omp;
 mod pane_status;

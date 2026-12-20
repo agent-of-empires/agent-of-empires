@@ -10,6 +10,45 @@ pub fn generate_id() -> String {
     Uuid::new_v4().to_string().replace("-", "")[..16].to_string()
 }
 
+/// Whether `words`, a whole launch command, leave `agent`'s user hooks enabled.
+pub(super) fn hook_publisher_allowed(agent: &crate::agents::AgentDef, words: &[String]) -> bool {
+    if agent.name != "claude" {
+        return true;
+    }
+    if words.iter().any(|word| {
+        matches!(word.as_str(), "--safe-mode" | "--bare")
+            || word.starts_with("--safe-mode=")
+            || word.starts_with("--bare=")
+    }) {
+        return false;
+    }
+
+    let mut setting_sources: Option<Option<&str>> = None;
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index].as_str();
+        if word == "--setting-sources" {
+            setting_sources = Some(
+                words
+                    .get(index + 1)
+                    .map(String::as_str)
+                    .filter(|value| !value.starts_with('-')),
+            );
+            index += 2;
+            continue;
+        }
+        if let Some(value) = word.strip_prefix("--setting-sources=") {
+            setting_sources = Some(Some(value));
+        }
+        index += 1;
+    }
+    match setting_sources {
+        None => true,
+        Some(Some(value)) => value.split(',').any(|source| source.trim() == "user"),
+        Some(None) => false,
+    }
+}
+
 impl Instance {
     pub fn new(title: &str, project_path: &str) -> Self {
         Self {
@@ -635,12 +674,12 @@ impl Instance {
     /// This is evidence for the identity publisher only. It does not change
     /// native resume support.
     pub(crate) fn hook_session_publisher_allowed_by_argv(&self) -> bool {
-        if !self
+        let Some(agent) = self
             .default_selector_agent()
-            .is_some_and(|agent| agent.name == "claude")
-        {
+            .filter(|agent| agent.name == "claude")
+        else {
             return true;
-        }
+        };
         let Some(parsed_command) = parse_launch_command(&self.get_tool_command()) else {
             return false;
         };
@@ -649,38 +688,7 @@ impl Instance {
             return false;
         };
         words.extend(extra);
-        if words.iter().any(|word| {
-            matches!(word.as_str(), "--safe-mode" | "--bare")
-                || word.starts_with("--safe-mode=")
-                || word.starts_with("--bare=")
-        }) {
-            return false;
-        }
-
-        let mut setting_sources: Option<Option<&str>> = None;
-        let mut index = 0;
-        while index < words.len() {
-            let word = words[index].as_str();
-            if word == "--setting-sources" {
-                setting_sources = Some(
-                    words
-                        .get(index + 1)
-                        .map(String::as_str)
-                        .filter(|value| !value.starts_with('-')),
-                );
-                index += 2;
-                continue;
-            }
-            if let Some(value) = word.strip_prefix("--setting-sources=") {
-                setting_sources = Some(Some(value));
-            }
-            index += 1;
-        }
-        match setting_sources {
-            None => true,
-            Some(Some(value)) => value.split(',').any(|source| source.trim() == "user"),
-            Some(None) => false,
-        }
+        hook_publisher_allowed(agent, &words)
     }
 
     pub(super) fn resolved_session_support(

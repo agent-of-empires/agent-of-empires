@@ -24,6 +24,53 @@ pub(super) fn read_session_settings(
     Ok(serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).ok())
 }
 
+/// The native session selector `words` (program first) carry for `agent`.
+pub(super) fn session_selector(
+    agent: &crate::agents::AgentDef,
+    words: &[String],
+) -> Option<String> {
+    let strategy = agent.session_support.as_ref()?.resume;
+    let flag_present = |flag: &str| {
+        words.iter().skip(1).any(|word| {
+            word == flag
+                || word
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    };
+    if agent.name == "claude" {
+        if let Some(selector) = [
+            "-c",
+            "--continue",
+            "-r",
+            "--from-pr",
+            "--teleport",
+            "--cloud",
+            "--remote",
+            "--fork-session",
+        ]
+        .into_iter()
+        .find(|selector| flag_present(selector))
+        {
+            return Some(selector.to_string());
+        }
+    }
+    match strategy {
+        crate::agents::ResumeStrategy::Flag(flag) => flag_present(flag).then(|| flag.to_string()),
+        crate::agents::ResumeStrategy::FlagPair {
+            existing,
+            new_session,
+        } => [existing, new_session]
+            .into_iter()
+            .find(|flag| flag_present(flag))
+            .map(str::to_string),
+        crate::agents::ResumeStrategy::Subcommand(subcommand) => words
+            .get(1)
+            .is_some_and(|word| word == subcommand)
+            .then(|| subcommand.to_string()),
+    }
+}
+
 impl Instance {
     /// Explicit intents win; default intent keeps a stored id unless its backend rotated.
     /// Returns the id, resume status and whether the native API created a fresh id.
@@ -790,7 +837,6 @@ impl Instance {
         agent: Option<&crate::agents::AgentDef>,
     ) -> Option<String> {
         let agent = agent?;
-        let strategy = agent.session_support.as_ref()?.resume;
         if words.first()
             != parse_launch_command(&self.get_tool_command())?
                 .words
@@ -798,47 +844,7 @@ impl Instance {
         {
             return None;
         }
-        let flag_present = |flag: &str| {
-            words.iter().skip(1).any(|word| {
-                word == flag
-                    || word
-                        .strip_prefix(flag)
-                        .is_some_and(|rest| rest.starts_with('='))
-            })
-        };
-        if agent.name == "claude" {
-            if let Some(selector) = [
-                "-c",
-                "--continue",
-                "-r",
-                "--from-pr",
-                "--teleport",
-                "--cloud",
-                "--remote",
-                "--fork-session",
-            ]
-            .into_iter()
-            .find(|selector| flag_present(selector))
-            {
-                return Some(selector.to_string());
-            }
-        }
-        match strategy {
-            crate::agents::ResumeStrategy::Flag(flag) => {
-                flag_present(flag).then(|| flag.to_string())
-            }
-            crate::agents::ResumeStrategy::FlagPair {
-                existing,
-                new_session,
-            } => [existing, new_session]
-                .into_iter()
-                .find(|flag| flag_present(flag))
-                .map(str::to_string),
-            crate::agents::ResumeStrategy::Subcommand(subcommand) => words
-                .get(1)
-                .is_some_and(|word| word == subcommand)
-                .then(|| subcommand.to_string()),
-        }
+        session_selector(agent, words)
     }
 
     /// Splice resume or fork flags into `cmd`; returns whether this launch resumes.
