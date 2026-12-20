@@ -1510,6 +1510,13 @@ impl App {
                 }
                 needs_full_refresh = true;
             }
+            if let Some(opened) = self.home.take_plugin_page() {
+                use crate::tui::home::plugin_pages::PageOpened;
+                if let PageOpened::Attach { tmux_name, lease } = opened {
+                    self.attach_tmux(&tmux_name, lease, None, terminal)?;
+                }
+                needs_full_refresh = true;
+            }
             needs_full_refresh |= !had_native_error && self.home.info_dialog.is_some();
             needs_full_refresh |= self.home.apply_structured_approval_results();
 
@@ -3790,9 +3797,20 @@ impl App {
         if !ready.lease.is_valid() {
             return Ok(());
         }
-        let target = crate::tmux::Session::from_name(&ready.tmux_name);
-        let lease = ready.lease;
-        self.home.clear_preview_pane_sync(&ready.id);
+        self.attach_tmux(&ready.tmux_name, ready.lease, Some(&ready.id), terminal)
+    }
+
+    /// Full-screen attach, then back to `session`'s row if the pane belongs to one.
+    fn attach_tmux(
+        &mut self,
+        tmux_name: &str,
+        lease: crate::tui::session_feed::NativeLease,
+        session: Option<&str>,
+        terminal: &mut Terminal<TuiBackend>,
+    ) -> Result<()> {
+        self.home
+            .clear_preview_pane_sync(session.unwrap_or(tmux_name));
+        let target = crate::tmux::Session::from_name(tmux_name);
         let attach_result = self.with_raw_mode_disabled(
             terminal,
             Box::new(move || {
@@ -3803,7 +3821,9 @@ impl App {
         )?;
         self.needs_redraw = true;
         self.home.apply_session_feed_before_input();
-        self.home.select_session_by_id(&ready.id);
+        if let Some(id) = session {
+            self.home.select_session_by_id(id);
+        }
         if let Err(error) = attach_result {
             tracing::warn!(target: "tui.input", %error, "Native tmux attach failed");
             self.set_status(format!("Attach failed: {error}"));

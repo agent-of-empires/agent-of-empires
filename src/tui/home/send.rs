@@ -298,7 +298,8 @@ impl HomeView {
             live_send::LiveSendTarget::Agent => inst.send_keys_enter_delay(),
             live_send::LiveSendTarget::Terminal
             | live_send::LiveSendTarget::ContainerTerminal
-            | live_send::LiveSendTarget::Tool(_) => 0,
+            | live_send::LiveSendTarget::Tool(_)
+            | live_send::LiveSendTarget::Page(_) => 0,
         };
         // Rechecks the stored row and keeps a CLI or TUI archive out until the keys land.
         let _input_lock = match &target {
