@@ -1,6 +1,6 @@
 import type { AgentInfo } from "../../../lib/types";
 import type { AgentLifecycleInfo } from "../../../lib/types";
-import type { WizardData } from "../wizardReducer";
+import { isSelectableAgent, type WizardData } from "../wizardReducer";
 import { hasFinePointer } from "../../../lib/platform";
 import { CHOICE, CHOICE_SELECTED } from "../../../lib/surfaces";
 
@@ -18,7 +18,8 @@ function lifecycleWarningText(name: string, lifecycle: Extract<AgentLifecycleInf
 
 /** The always-visible agent picker grid; the structured-view choice lives in `AgentOptions`. */
 export function AgentPickerEssentials({ data, onChange, agents }: Props) {
-  const selectableAgents = agents.filter((agent) => agent.kind === "custom" || agent.installed);
+  const selectableAgents = agents.filter(isSelectableAgent);
+  const missingPlugins = agents.filter((agent) => agent.unavailable);
   const selected = agents.find((agent) => agent.name === data.tool);
   const selectedLifecycle = selected?.lifecycle;
   const selectedDeprecated =
@@ -35,7 +36,7 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
           <p className="text-sm text-text-muted mb-3">Install at least one AI coding agent to create a session.</p>
           <div className="space-y-1.5">
             {agents
-              .filter((a) => ["claude", "codex", "gemini"].includes(a.name))
+              .filter((a) => !a.unavailable && a.install_hint)
               .map((agent) => (
                 <div key={agent.name} className="flex items-baseline gap-2">
                   <span className="text-sm font-medium text-text-primary w-20">{agent.name}</span>
@@ -71,6 +72,22 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
               )}
             </div>
           </button>
+        ))}
+        {missingPlugins.map((agent) => (
+          <div
+            key={agent.name}
+            aria-disabled="true"
+            data-testid={`wizard-agent-unavailable-${agent.name}`}
+            className={`${CHOICE} cursor-not-allowed opacity-50`}
+          >
+            <span className="text-[15px] md:text-sm font-semibold text-text-primary">{agent.name}</span>
+            <p className="text-xs md:text-meta text-text-secondary">
+              Install the {agent.unavailable?.plugin_id} plugin
+            </p>
+            <code className="text-xs md:text-meta text-text-secondary font-mono">
+              {agent.unavailable?.install_hint}
+            </code>
+          </div>
         ))}
       </div>
 

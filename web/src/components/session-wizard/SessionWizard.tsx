@@ -127,7 +127,7 @@ function prefillSetsHiddenRow(prefill: WizardPrefill | undefined): boolean {
 
 // Validated against the loaded agents list, since another install may have written it.
 function loadLastUsedTool(): string {
-  return safeGetItem(LAST_USED_TOOL_KEY) || "claude";
+  return safeGetItem(LAST_USED_TOOL_KEY) || "";
 }
 
 export interface WizardPrefill {
@@ -2207,7 +2207,8 @@ export function SessionWizard({
               (defaultsFailed && !defaultsReady && defaultsFailed === (d.profile || servedProfile) && !retryDefaults
                 ? `Could not load the defaults for profile ${defaultsFailed}. Choose a Profile to retry.`
                 : null) ??
-              (!nameOnly && agentsStatus === "failed" ? AGENTS_UNAVAILABLE_ERROR : null) ??
+              // A name-only form hides Yolo, so the list matters there only while it leaves no Agent to launch.
+              (agentsStatus === "failed" && (!nameOnly || !d.tool) ? AGENTS_UNAVAILABLE_ERROR : null) ??
               (unknownOutcome ? UNKNOWN_OUTCOME_ERROR : null) ??
               (launchDropped ? STALE_REQUEST_ERROR : null)
             }

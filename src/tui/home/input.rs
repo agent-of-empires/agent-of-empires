@@ -2346,11 +2346,7 @@ impl HomeView {
                     return None;
                 }
                 // Check if the tool uses hooks and user hasn't acknowledged yet
-                let tool_name = if data.tool.is_empty() {
-                    "claude".to_string()
-                } else {
-                    data.tool.clone()
-                };
+                let tool_name = self.tool_or_default(&data.tool, &data.profile);
 
                 let resolved_config = crate::session::host_hook_disclosure_config_with_repo(
                     &data.profile,

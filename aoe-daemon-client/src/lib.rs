@@ -279,6 +279,8 @@ fn public_creation_failure(body: &str, local_owner: bool) -> String {
             | "create_outcome_unknown"
             | "creation_cancelled"
             | "creation_trust_changed"
+            | "agent_unavailable"
+            | "default_agent_unresolved"
     );
     if !public && !local_owner {
         return "Session creation refused; inspect the Daemon log".to_owned();

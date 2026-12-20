@@ -9473,6 +9473,115 @@ async fn create_names_the_remote_hold_on_a_dev_plugin_agent() {
             "{tool}: {body}"
         );
     }
+    crate::session::config::update_config(|config| {
+        config.session.default_tool = Some("zzgrok-cli".into());
+    })
+    .unwrap();
+    // (tool, cli, code): a remote client shows only a public code's message.
+    for (tool, cli, code) in [
+        ("zzgrok-cli", serde_json::json!({}), "agent_unavailable"),
+        (
+            "",
+            serde_json::json!({ "command": "zzgrok-cli" }),
+            "agent_unavailable",
+        ),
+        ("", serde_json::json!({}), "default_agent_unresolved"),
+    ] {
+        let (status, body) = post_create(
+            &state,
+            serde_json::json!({
+                "title": "held", "path": "", "tool": tool, "scratch": true,
+                "view": "terminal", "profile": "test", "cli": cli,
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], code, "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("comes from dev plugin"), "{body}");
+        assert_eq!(
+            message.contains("pass --tool <tool>"),
+            code == "default_agent_unresolved",
+            "{body}"
+        );
+    }
+    assert!(state.instances.read().await.is_empty());
+}
+
+/// A featured plugin's agent that is not installed is refused with its install command.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_refuses_an_agent_whose_featured_plugin_is_missing() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("featured.toml");
+    std::fs::write(
+        &index,
+        "[plugins.\"acme.zzmissing\"]\nsource = \"gh:acme/zzmissing\"\nversions = {}\nprovides_agents = [\"zzmissing\"]\n",
+    )
+    .unwrap();
+    let _featured =
+        crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+    let state = crate::server::test_support::build_test_app_state_impl(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        |_| {},
+        |supervisor| supervisor,
+    );
+    let (status, body) = post_create(
+        &state,
+        serde_json::json!({
+            "title": "missing", "path": "", "tool": "zzmissing", "scratch": true, "view": "terminal",
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "agent_unavailable");
+    assert!(body["message"]
+        .as_str()
+        .unwrap()
+        .contains("aoe plugin install gh:acme/zzmissing"));
+    // A command is looked up by its executable's basename.
+    for (tool, cli) in [
+        ("zzmissing", serde_json::json!({})),
+        ("/opt/zzmissing --arg", serde_json::json!({})),
+        ("", serde_json::json!({ "command": "zzmissing" })),
+        ("", serde_json::json!({ "command": "/opt/zzmissing --arg" })),
+        ("", serde_json::json!({ "command": "X=1 zzmissing --arg" })),
+        (
+            "",
+            serde_json::json!({ "command": "X='a b' /opt/zzmissing --arg" }),
+        ),
+    ] {
+        let (status, body) = post_create(
+            &state,
+            serde_json::json!({
+                "title": "missing", "path": "", "tool": tool, "scratch": true,
+                "view": "terminal", "profile": "test", "cli": cli,
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "agent_unavailable", "{body}");
+    }
+    // A configured default is classified before the view is validated.
+    crate::session::config::update_config(|config| {
+        config.session.default_tool = Some("zzmissing".into());
+    })
+    .unwrap();
+    let (status, body) = post_create(
+        &state,
+        serde_json::json!({
+            "title": "missing", "path": "", "tool": "", "scratch": true,
+            "view": "structured", "profile": "test", "cli": {},
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "agent_unavailable", "{body}");
     assert!(state.instances.read().await.is_empty());
 }
 
