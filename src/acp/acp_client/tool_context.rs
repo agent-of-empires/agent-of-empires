@@ -5,7 +5,7 @@ use super::tool_output::full_prompt;
 use crate::acp::acp_client::update_events::is_wake_tool_title;
 use crate::acp::state::Event;
 use agent_client_protocol::v1::schema::{SessionUpdate, ToolCallStatus};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 pub(super) type ToolContextCache = Arc<std::sync::Mutex<ToolCallContextCache>>;
@@ -18,6 +18,8 @@ pub(super) struct ToolCallContextCache {
     insertion_order: VecDeque<String>,
     /// Wake tools only: their later updates may omit the title.
     wake_titles: HashMap<String, String>,
+    /// Calls with a start event and no completion yet, kept to the same limit.
+    started: HashSet<String>,
 }
 
 impl ToolCallContextCache {
@@ -32,11 +34,23 @@ impl ToolCallContextCache {
         self.enforce_limit();
     }
 
+    fn record_started(&mut self, tool_call_id: String) {
+        if self.started.len() >= TOOL_CONTEXT_CACHE_LIMIT {
+            self.started.clear();
+        }
+        self.started.insert(tool_call_id);
+    }
+
+    pub(super) fn is_started(&self, tool_call_id: &str) -> bool {
+        self.started.contains(tool_call_id)
+    }
+
     pub(super) fn get(&self, tool_call_id: &str) -> Option<serde_json::Value> {
         self.raw_inputs.get(tool_call_id).cloned()
     }
 
     fn remove(&mut self, tool_call_id: &str) {
+        self.started.remove(tool_call_id);
         self.raw_inputs.remove(tool_call_id);
         self.insertion_order.retain(|id| id != tool_call_id);
     }
@@ -120,6 +134,10 @@ pub(super) fn update_tool_context_cache(
 ) {
     match event {
         Event::ToolCallStarted { tool_call } => {
+            cache
+                .lock()
+                .expect("tool context cache mutex poisoned")
+                .record_started(tool_call.id.clone());
             if let Some(raw_input) = raw_input_for_tool_event(source_update, &tool_call.id) {
                 cache
                     .lock()

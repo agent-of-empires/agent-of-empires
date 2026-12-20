@@ -2413,8 +2413,8 @@ async fn claimed_primitives_are_not_parsed_twice() {
     fake.connection.abort();
 }
 
-/// An approval request for a tool the proxy already started must not replace
-/// the parent the proxy claimed with Claude's own.
+/// An approval request for a tool the proxy already started adds no second
+/// start, so the proxy's parent survives.
 #[tokio::test]
 async fn approval_keeps_the_parent_a_proxy_claimed() {
     const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":["parent_tool_call"]}}}"#;
@@ -2442,10 +2442,12 @@ async fn approval_keeps_the_parent_a_proxy_claimed() {
         crate::acp::state::AgentName("claude".into()),
         None,
     );
+    let mut starts = 0;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let event = fake.event_rx.recv().await.expect("connection remains open");
             let done = matches!(event, Event::ApprovalRequested { .. });
+            starts += usize::from(matches!(event, Event::ToolCallStarted { .. }));
             state.apply_event(state.last_seq + 1, event).unwrap();
             if done {
                 break;
@@ -2456,6 +2458,7 @@ async fn approval_keeps_the_parent_a_proxy_claimed() {
     .expect("approval requested");
     let tool = state.in_flight_tool.expect("tool in flight");
     assert_eq!(tool.parent_tool_call_id.as_deref(), Some("proxy-parent"));
+    assert_eq!(starts, 1);
     fake.agent.abort();
     fake.connection.abort();
 }

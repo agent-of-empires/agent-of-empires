@@ -199,13 +199,19 @@ pub(super) async fn handle_permission_request(
         diffs: Vec::new(),
     };
     // Gemini sends no standalone `tool_call` start frame, so without this the
-    // approved tool would have no transcript card. The reducer dedupes
-    // tool_start by id, so a later real start frame merges in place (#1713).
-    let _ = event_tx
-        .send(Event::ToolCallStarted {
-            tool_call: tool_call.clone(),
-        })
-        .await;
+    // approved tool would have no transcript card. A call the adapter already
+    // started keeps its own start (#1713).
+    let already_started = tool_context_cache
+        .lock()
+        .expect("tool context cache mutex poisoned")
+        .is_started(&tool_call_id);
+    if !already_started {
+        let _ = event_tx
+            .send(Event::ToolCallStarted {
+                tool_call: tool_call.clone(),
+            })
+            .await;
+    }
     let offered = approval_options(&request.options);
     // A choice list (N same-kind options) must never be answered by kind: a
     // generic client rendered no labels and sent no option id, so by-kind
