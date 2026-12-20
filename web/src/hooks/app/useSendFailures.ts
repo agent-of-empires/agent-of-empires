@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { addError, dismissError, setErrorsSession } from "../../lib/errorLog";
+import { addError, setErrorsSession } from "../../lib/errorLog";
 import { onSendFailure } from "../../lib/sendFailure";
 import { requestOpenSession } from "../../lib/sessionRoute";
 import type { SessionResponse } from "../../lib/types";
@@ -12,10 +12,13 @@ export function useSendFailures(sessions: SessionResponse[], activeSessionId: st
         const title = sessions.find((s) => s.id === id)?.title;
         // The name comes early: a phone cuts the line after about 25 characters.
         const message = `Message to ${title ? `“${title}”` : "a session"} ${refused ? "failed" : "not confirmed"}`;
-        // The path also opens a Session that is not listed, such as one in Trash.
-        const run = () => requestOpenSession(id, `/session/${encodeURIComponent(id)}`);
-        const error = addError(message, { label: "Open session", run, sessionId: id });
-        return () => dismissError(error);
+        const run = () => {
+          // The path also opens a Session that is not listed, such as one in Trash.
+          requestOpenSession(id, `/session/${encodeURIComponent(id)}`);
+          // An unsaved file can keep the user here, so the error goes only once the transcript is in view.
+          return false;
+        };
+        addError(message, { label: "Open session", run, sessionId: id });
       }),
     [sessions],
   );

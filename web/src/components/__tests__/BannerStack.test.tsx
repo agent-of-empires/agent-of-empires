@@ -64,7 +64,7 @@ import { BannerStack as Stack } from "../BannerStack";
 import { ErrorAnnouncer, ErrorCount } from "../ErrorBar";
 import { SandboxImageProvider } from "../SandboxImageProvider";
 import { setServerDown } from "../../lib/connectionState";
-import { addError, clearErrors, dismissError, setErrorsOpen, setErrorsSession } from "../../lib/errorLog";
+import { addError, clearErrors, dismissSessionErrors, setErrorsOpen, setErrorsSession } from "../../lib/errorLog";
 
 function BannerStack(props: Partial<Parameters<typeof Stack>[0]>) {
   return (
@@ -197,17 +197,16 @@ describe("BannerStack", () => {
     render(page());
     const open = (sessionId: string) => ({ label: "Open session", run: vi.fn(), sessionId });
     const buttons = () => screen.queryAllByRole("button", { name: "Open session" }).length;
-    let first = 0;
     act(() => {
       setErrorsSession("a");
-      first = addError("Message to “Docs” failed", open("a"));
+      addError("Message to “Docs” failed", open("a"));
       addError("Message to “Docs” failed", open("b"));
       setErrorsOpen(true);
     });
     expect([line(), buttons()]).toEqual([expect.stringContaining("2 errors"), 1]);
     act(() => setErrorsSession("c"));
     expect(buttons()).toBe(2);
-    act(() => dismissError(first));
+    act(() => dismissSessionErrors("a"));
     expect(buttons()).toBe(1);
   });
 

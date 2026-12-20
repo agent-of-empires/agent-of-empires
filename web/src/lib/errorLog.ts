@@ -48,20 +48,23 @@ function update(next: Partial<ErrorLog>) {
   for (const listener of listeners) listener();
 }
 
-/** Returns the error's id. */
-export function addError(message: string, action?: ErrorAction): number {
+export function addError(message: string, action?: ErrorAction): void {
   // Two errors with an action each lead somewhere of their own, so they never merge.
   const same = action ? undefined : log.errors.find((e) => e.message === message && !e.action);
   const error = { id: same?.id ?? nextId++, message, at: Date.now(), count: (same?.count ?? 0) + 1, action };
   const rest = log.errors.filter((e) => e !== same);
   const errors = [error, ...rest].filter((e, i) => i < MAX_ERRORS || e.action);
   update({ errors, line: true, announced: error });
-  return error.id;
 }
 
 /** The line goes with its error: the next one had its time. */
-export const dismissError = (id: number) =>
-  update({ errors: log.errors.filter((e) => e.id !== id), line: log.line && log.errors[0]?.id !== id });
+function dismissWhere(gone: (error: AppError) => boolean) {
+  if (!log.errors.some(gone)) return;
+  update({ errors: log.errors.filter((e) => !gone(e)), line: log.line && !gone(log.errors[0]!) });
+}
+
+export const dismissError = (id: number) => dismissWhere((e) => e.id === id);
+export const dismissSessionErrors = (sessionId: string) => dismissWhere((e) => e.action?.sessionId === sessionId);
 export const clearErrors = () => update({ errors: [] });
 export const setErrorsOpen = (open: boolean) => update({ open });
 export const setErrorsSession = (sessionId: string | null) => update({ sessionId });
