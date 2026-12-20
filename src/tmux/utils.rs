@@ -940,9 +940,8 @@ fn match_tmux_fields<const N: usize>(initial: String, fields: [(&str, String); N
 }
 
 fn restored_shell_condition(name: &str) -> String {
-    // Older servers expand hook arrays to empty strings even when populated.
     let supported =
-        "#{m/r:^(3[.]([5-9]|[1-9][0-9]+)|([4-9]|[1-9][0-9]+)[.][0-9]+)[a-z]*$,#{version}}";
+        "#{m/r:^(3[.]([4-9]|[1-9][0-9]+)|([4-9]|[1-9][0-9]+)[.][0-9]+)[a-z]*$,#{version}}";
     match_tmux_fields(
         supported.into(),
         [
@@ -950,7 +949,6 @@ fn restored_shell_condition(name: &str) -> String {
                 "session_name",
                 crate::tmux::Session::tmux_format_literal(name),
             ),
-            ("pane_start_command", String::new()),
             ("pane_dead", "0".into()),
             ("session_windows", "1".into()),
             ("session_attached", "0".into()),
@@ -968,12 +966,39 @@ fn restored_shell_condition(name: &str) -> String {
     )
 }
 
+// tmux 3.4 expands hook arrays to empty strings. Check both scopes before renaming.
+fn shell_hooks_clear(socket: &str, session_id: &str) -> Result<bool> {
+    let output = crate::tmux::TmuxCommandDeadline::new().run(
+        crate::tmux::tmux_query_command_for_socket(socket).args([
+            "show-hooks",
+            "-g",
+            ";",
+            "show-hooks",
+            "-t",
+            session_id,
+        ]),
+    )?;
+    anyhow::ensure!(output.status.success(), "shell hook inspection failed");
+    Ok(!std::str::from_utf8(&output.stdout)?.lines().any(|line| {
+        matches!(
+            line.split_once('['),
+            Some((
+                "after-display-message"
+                    | "after-rename-session"
+                    | "session-renamed"
+                    | "command-error",
+                _
+            ))
+        )
+    }))
+}
+
 impl RestoredShell {
     pub fn observe(name: &str) -> Result<Option<Self>> {
         let target = format!("={name}:");
         let quote = crate::tmux::Session::tmux_command_format_string;
         let probe = format!(
-            "display-message -p -t {} -F {}",
+            "list-panes -t {} -F {}",
             quote(&target),
             quote(PHYSICAL_PANE_FORMAT)
         );
@@ -1000,7 +1025,7 @@ impl RestoredShell {
             return Ok(None);
         }
         let pid = observation.identity.pane_pid.expect("live shell");
-        if !crate::process::shell_owns_foreground_alone(pid)? {
+        if !crate::process::shell_leads_foreground_session(pid)? {
             return Ok(None);
         }
         let birth = crate::process::process_birth_identity(pid)?
@@ -1030,10 +1055,11 @@ impl RestoredShell {
         let pane = &self.observation;
         let pid = pane.identity.pane_pid.expect("live shell");
         anyhow::ensure!(
-            crate::process::process_birth_is_live(pane.server.pid, &pane.server.birth)?
+            shell_hooks_clear(&pane.server.socket, &pane.identity.session_id)?
+                && crate::process::process_birth_is_live(pane.server.pid, &pane.server.birth)?
                 && crate::process::process_birth_is_live(pid, &self.birth)?
                 && crate::process::foreground_image_identity(pid)? == self.image
-                && crate::process::shell_owns_foreground_alone(pid)?,
+                && crate::process::shell_leads_foreground_session(pid)?,
             crate::tmux::InputTargetChanged
         );
         let quote = crate::tmux::Session::tmux_command_string_literal;

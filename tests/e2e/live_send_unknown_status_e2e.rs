@@ -128,7 +128,7 @@ fn assert_restored_shell_recovery(name: &str, action: impl FnOnce(&mut TuiTestHa
     if !agent_of_empires::tmux::tmux_shell_move_version_supported(&String::from_utf8_lossy(
         &version.stdout,
     )) {
-        eprintln!("Skipping PTY move: tmux cannot expose effective hook arrays");
+        eprintln!("Skipping automatic recovery: tmux 3.4 or newer required");
         return;
     }
 

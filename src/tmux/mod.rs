@@ -40,7 +40,7 @@ pub use session_kind::{append_session_kind_args, SessionKind};
 pub fn tmux_shell_move_version_supported(version: &str) -> bool {
     #[cfg(unix)]
     {
-        vt::parse_tmux_version(version).is_some_and(|version| version >= (3, 5))
+        vt::parse_tmux_version(version).is_some_and(|version| version >= (3, 4))
     }
     #[cfg(not(unix))]
     {

@@ -38,9 +38,11 @@ the preview and input stay on that one pane, even in a split window.
 Agent clipboard writes are not forwarded until you leave pinned Live Send.
 
 If tmux restores a shell in place of the agent, **Open**, **Start**, and
-**Send** can recover automatically on tmux 3.5 or later. AoE checks that the
-shell is idle, alone and detached, then renames its tmux session and resumes
-the agent normally. Find the preserved shell with `tmux list-sessions` on the
+**Send** can recover automatically on tmux 3.4 or later. When the shell owns
+the foreground of the only pane and no client is attached, AoE can rename
+the tmux session and resume the agent. Background helpers keep running.
+[Sandboxed sessions are excluded](../api.md#restored-shells-on-start-ensure-agent-and-send).
+Find the preserved shell with `tmux list-sessions` on the
 same socket under `restored-shell-<server-pid>-<shell-pid>`. If AoE refuses,
 inspect the pane before choosing **Restart**. Restart can discard work in it.
 

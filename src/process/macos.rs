@@ -1700,10 +1700,6 @@ pub(super) fn processes_matching(
 }
 
 pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
-    scope_executing(super::CensusScope::RunnerGroup(group))
-}
-
-pub(super) fn scope_executing(scope: super::CensusScope) -> anyhow::Result<bool> {
     let mut command = Command::new("ps");
     command
         .args(["-A", "-o", "pid=,pgid=,stat="])
@@ -1716,7 +1712,7 @@ pub(super) fn scope_executing(scope: super::CensusScope) -> anyhow::Result<bool>
     )?;
     for line in std::str::from_utf8(&output)?.lines() {
         let mut fields = line.split_ascii_whitespace();
-        let pid = fields
+        fields
             .next()
             .context("missing process PID")?
             .parse::<u32>()?;
@@ -1725,19 +1721,8 @@ pub(super) fn scope_executing(scope: super::CensusScope) -> anyhow::Result<bool>
             .context("missing process group")?
             .parse::<u32>()?;
         let state = fields.next().context("missing process state")?;
-        if state.starts_with('Z') {
-            continue;
-        }
-        match scope {
-            super::CensusScope::RunnerGroup(group) if process_group == group => return Ok(true),
-            super::CensusScope::ShellSession(shell) if pid != shell => {
-                match nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(pid as i32))) {
-                    Ok(sid) if sid.as_raw() as u32 == shell => return Ok(true),
-                    Ok(_) | Err(nix::errno::Errno::ESRCH) => continue,
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            _ => {}
+        if process_group == group && !state.starts_with('Z') {
+            return Ok(true);
         }
     }
     Ok(false)

@@ -2376,6 +2376,10 @@ mod restored_shell_recovery {
 
     impl Fixture {
         async fn new() -> anyhow::Result<Option<Self>> {
+            Self::with_default_command("").await
+        }
+
+        async fn with_default_command(command: &str) -> anyhow::Result<Option<Self>> {
             if !crate::tmux::is_tmux_available() {
                 crate::test_require::skip_or_fail("tmux not available");
                 return Ok(None);
@@ -2391,6 +2395,7 @@ mod restored_shell_recovery {
             tmux(&["new-session", "-d", "-s", name])?;
             let original = only_pane_id(name);
             tmux(&["set-option", "-t", name, "default-shell", "/bin/sh"])?;
+            tmux(&["set-option", "-t", name, "default-command", command])?;
             // Respawn reuses the shell recorded when tmux created the pane.
             let pane = tmux(&[
                 "new-window",
@@ -2471,13 +2476,10 @@ mod restored_shell_recovery {
             Ok(())
         }
 
-        async fn background_child(&self, mode: &str) -> anyhow::Result<i32> {
-            let ack = self
-                .home
-                .path()
-                .join(format!("restored-shell-child-{mode}"));
+        async fn background_child(&self) -> anyhow::Result<nix::unistd::Pid> {
+            let ack = self.home.path().join("restored-shell-child");
             let start = format!(
-                "set {mode}; sleep 60 & eval 'printf \"%s\\n\" \"$!\"' > {}",
+                "set -m; sleep 60 </dev/null >/dev/null 2>&1 & eval 'printf \"%s\\n\" \"$!\"' > {}",
                 shell_words::quote(ack.to_str().context("fixture path must be UTF-8")?)
             );
             self.send_command(&start)?;
@@ -2488,7 +2490,7 @@ mod restored_shell_recovery {
                         .and_then(|value| value.trim().parse::<i32>().ok())
                         .filter(|pid| *pid > 0)
                     {
-                        return pid;
+                        return nix::unistd::Pid::from_raw(pid);
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
@@ -2506,10 +2508,15 @@ mod restored_shell_recovery {
     #[tokio::test]
     #[serial_test::serial]
     async fn moves_renamed_row_shell_only_to_a_free_destination() -> anyhow::Result<()> {
-        let Some(fixture) = Fixture::new().await? else {
+        let Some(fixture) = Fixture::with_default_command("exec /bin/sh -i").await? else {
             return Ok(());
         };
+        assert!(!pane_field(&fixture.pane, "#{pane_start_command}").is_empty());
         let identity = fixture.identity();
+        let pid = pane_field(&fixture.pane, "#{pane_pid}").parse::<i32>()?;
+        let child = fixture.background_child().await?;
+        assert_ne!(nix::unistd::getpgid(Some(child))?.as_raw(), pid);
+        assert_eq!(nix::unistd::getsid(Some(child))?.as_raw(), pid);
         let before = std::fs::read(fixture.storage.sessions_path())?;
         let captured = fixture.observe().await?;
         let destination = captured.destination();
@@ -2549,6 +2556,8 @@ mod restored_shell_recovery {
         )?);
         assert_eq!(pane_field(&fixture.pane, "#{session_name}"), destination);
         assert_eq!(fixture.identity(), identity);
+        assert_eq!(nix::unistd::getsid(Some(child))?.as_raw(), pid);
+        fixture.send_command(&format!("kill {child}; wait {child}"))?;
         assert_eq!(only_pane_id(&neighbor_name), neighbor_pane);
         assert!(crate::tmux::unique_agent_session_name(&fixture.row.id)?.is_none());
         assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
@@ -2621,33 +2630,39 @@ mod restored_shell_recovery {
         let captured = fixture.observe().await?;
         let destination = captured.destination();
         let name = fixture.target.name();
-        let pid = pane_field(&fixture.pane, "#{pane_pid}").parse::<u32>()?;
-
         let identity = fixture.identity();
-        for mode in ["+m", "-m"] {
-            let child = fixture.background_child(mode).await?;
-            let child_pid = nix::unistd::Pid::from_raw(child);
-            assert_eq!(
-                nix::unistd::getpgid(Some(child_pid))?.as_raw() == pid as i32,
-                mode == "+m"
-            );
-            assert_eq!(nix::unistd::getsid(Some(child_pid))?.as_raw(), pid as i32);
-            assert_eq!(crate::process::foreground_group_leader(pid)?, Some(pid));
-            assert!(captured
-                .move_aside(name, &destination)
-                .unwrap_err()
-                .is::<crate::tmux::InputTargetChanged>());
-            fixture.refuse_ensure("restored_shell_collision").await;
-            fixture.send_command(&format!("kill {child}; wait {child}"))?;
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !crate::process::shell_owns_foreground_alone(pid)? {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                anyhow::Ok(())
-            })
-            .await
-            .context("shell session did not become idle")??;
-        }
+        let split = tmux(&[
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            &fixture.pane,
+        ])?;
+        wait_for_pane_shell(&split);
+        assert!(captured
+            .move_aside(name, &destination)
+            .unwrap_err()
+            .is::<crate::tmux::InputTargetChanged>());
+        fixture.refuse_ensure("restored_shell_collision").await;
+        tmux(&["kill-pane", "-t", &split])?;
+        fixture.observe().await?;
+
+        fixture.send_command("set -m; sleep 60")?;
+        crate::tmux::test_helpers::wait_for_pane_command(&fixture.pane, "sleep");
+        assert!(captured
+            .move_aside(name, &destination)
+            .unwrap_err()
+            .is::<crate::tmux::InputTargetChanged>());
+        fixture.refuse_ensure("restored_shell_collision").await;
+        assert_eq!(
+            pane_field(&fixture.pane, "#{pane_current_command}"),
+            "sleep"
+        );
+        tmux(&["send-keys", "-t", &fixture.pane, "C-c"])?;
+        wait_for_pane_shell(&fixture.pane);
+        fixture.observe().await?;
 
         let peer = TmuxTestSession::new("restore-sharing-peer");
         tmux(&["new-session", "-d", "-s", peer.name(), "-t", name])?;
@@ -2696,19 +2711,32 @@ mod restored_shell_recovery {
         tmux(&["set-option", "-t", name, "@aoe_kind", "unknown-owner"])?;
         fixture.refuse_ensure("restored_shell_collision").await;
         tmux(&["set-option", "-u", "-t", name, "@aoe_kind"])?;
+        let session = pane_field(&fixture.pane, "#{session_id}");
+        let supported = tmux(&["show-hooks", "-g"])?;
         for hook in [
             "session-renamed[13]",
             "after-display-message[7]",
             "after-rename-session[9]",
             "command-error[11]",
         ] {
+            if hook == "command-error[11]"
+                && !supported
+                    .lines()
+                    .any(|line| line.starts_with("command-error"))
+            {
+                continue;
+            }
             tmux(&[
                 "set-hook",
                 "-t",
                 name,
                 hook,
-                "set-option @unexpected-restore-hook fired",
+                &format!("set-option -t '{session}' @unexpected-restore-hook fired"),
             ])?;
+            assert!(captured
+                .move_aside(name, &captured.destination())
+                .unwrap_err()
+                .is::<crate::tmux::InputTargetChanged>());
             fixture.refuse_ensure("restored_shell_collision").await;
             tmux(&["set-hook", "-u", "-t", name, hook])?;
             assert!(

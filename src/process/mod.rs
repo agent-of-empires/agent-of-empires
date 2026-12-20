@@ -2872,18 +2872,11 @@ pub fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Clone, Copy)]
-enum CensusScope {
-    RunnerGroup(u32),
-    ShellSession(u32),
-}
-
-pub fn shell_owns_foreground_alone(pid: u32) -> anyhow::Result<bool> {
+/// Check that the shell leads both the session and the terminal's foreground group.
+pub fn shell_leads_foreground_session(pid: u32) -> anyhow::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        Ok(platform::shell_leads_foreground_session(pid)?
-            && !platform::scope_executing(CensusScope::ShellSession(pid))?)
+        platform::shell_leads_foreground_session(pid)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

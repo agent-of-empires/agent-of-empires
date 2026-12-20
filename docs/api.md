@@ -1489,10 +1489,14 @@ curl -sS -X POST \
 
 ### Restored shells on Start, Ensure Agent and Send
 
-With tmux 3.5 or later, the Daemon can rename a verified idle shell in a
-single detached pane, then continue normal conversation resume and readiness
-checks. The original request needs no separate action. The shell keeps its
-process and scrollback. Send with `revive: false` does not request recovery.
+With tmux 3.4 or later, the Daemon can rename a detached session whose only
+pane has a shell in the foreground, then continue normal conversation resume
+and readiness checks. The shell keeps its process, background jobs and scrollback.
+Send with `revive: false` does not request recovery.
+
+Sandboxed sessions are excluded. An idle host shell cannot prove that the
+agent inside a running container exited. Launching again could start a second
+agent in the same container.
 
 On `409` with `aoe-error-code: restored_shell_collision`, ask the user to
 inspect the pane before choosing Restart. Never restart automatically.
