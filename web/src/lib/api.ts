@@ -1843,7 +1843,6 @@ export async function fetchSound(event: string): Promise<ArrayBuffer | null> {
 
 export interface ReplacedBinaryStatus {
   report_id: number;
-  exe?: string;
   app_version: string;
   build_version: string;
   schema_version: number;
