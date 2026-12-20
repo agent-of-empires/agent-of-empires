@@ -1919,9 +1919,14 @@ export interface ServerAbout {
 
 export type RestartDaemonResult = { ok: true } | { ok: false; status: number; code: string | null };
 
+const RESTART_REQUEST_DEADLINE_MS = 10_000;
+
 export async function restartDaemon(reportId: number): Promise<RestartDaemonResult> {
   try {
-    const res = await fetch("/api/daemon/restart", jsonInit("POST", { report_id: reportId }));
+    const res = await fetch("/api/daemon/restart", {
+      ...jsonInit("POST", { report_id: reportId }),
+      signal: AbortSignal.timeout(RESTART_REQUEST_DEADLINE_MS),
+    });
     return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };
   } catch {
     return { ok: false, status: 0, code: null };

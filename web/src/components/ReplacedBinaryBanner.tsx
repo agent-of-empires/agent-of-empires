@@ -4,7 +4,7 @@ import { isQuickTunnelHost } from "../lib/quickTunnel";
 import { BUTTON_INLINE } from "../lib/surfaces";
 import { CopyCommand, RESTART_COMMAND } from "./UpdateBanner";
 
-type Refusal = "daemon-changed" | "not-started" | "failed";
+type Refusal = "daemon-changed" | "not-started" | "failed" | "unconfirmed";
 
 const GATEWAY_STATUSES = [0, 502, 503, 504];
 
@@ -12,6 +12,7 @@ const REFUSAL_TEXT: Record<Refusal, string> = {
   "daemon-changed": "The restart didn't start because the Daemon changed. Check the banner and try again.",
   "not-started": "The restart didn't start. Check the banner and try again.",
   failed: "The restart couldn't start. Try again.",
+  unconfirmed: "The Daemon didn't answer, so the restart may have begun. If this banner stays, try again.",
 };
 
 function versions(status: ReplacedBinaryStatus, daemonVersion: string): string {
@@ -60,7 +61,7 @@ export function ReplacedBinaryBanner({
     else if (GATEWAY_STATUSES.includes(result.status)) {
       const about = await onRefresh();
       if (about?.replaced_binary?.restarting) onRestartAccepted();
-      else if (about) refuse("not-started", about);
+      else refuse(about ? "not-started" : "unconfirmed", about);
     }
     setSending(false);
   };

@@ -134,10 +134,10 @@ describe("ReplacedBinaryBanner restart", () => {
       /The restart didn't start\. Check the banner/,
     ],
     ["500", () => refusal(500, "daemon_restart_failed"), false, /(couldn't|could not) start/i],
-    ["network error", () => HttpResponse.error(), true, null],
-    ["502", () => refusal(502), true, null],
-    ["503", () => refusal(503), true, null],
-    ["504", () => refusal(504), true, null],
+    ["network error", () => HttpResponse.error(), true, /may have begun/],
+    ["502", () => refusal(502), true, /may have begun/],
+    ["503", () => refusal(503), true, /may have begun/],
+    ["504", () => refusal(504), true, /may have begun/],
     ["403 elevation_required", () => refusal(403, "elevation_required"), false, null],
   ])("handles %s without a second request", async (_name, answer, refreshes, line) => {
     const bodies = mockRestart(answer);
@@ -161,6 +161,19 @@ describe("ReplacedBinaryBanner restart", () => {
     if (restarting) await waitFor(() => expect(onRestartAccepted).toHaveBeenCalledOnce());
     else await waitFor(() => expect(container.textContent).toMatch(/The restart didn't start\./));
     expect(onRestartAccepted).toHaveBeenCalledTimes(restarting ? 1 : 0);
+  });
+
+  it("gives up on a restart request with no answer and re-reads About", async () => {
+    const deadline = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    const bodies = mockRestart(() => new Promise<Response>(() => {}));
+    const { onRefresh, container } = mount();
+    press(/^restart$/i);
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    deadline.abort();
+    await waitFor(() => expect(restartButton()?.disabled).toBe(false));
+    expect(onRefresh).toHaveBeenCalledOnce();
+    expect(container.textContent).toMatch(/may have begun/);
   });
 
   it("keeps Restart disabled while a restart this page asked for runs", () => {
