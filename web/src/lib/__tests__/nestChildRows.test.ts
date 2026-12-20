@@ -77,4 +77,27 @@ describe("nestChildRows", () => {
       ["b-match", 0],
     ]);
   });
+  it("names each child's parent row, and a filter that drops the parent drops the name too", () => {
+    const nested = nestChildRows([view("c", "p"), view("p"), view("g", "c")]);
+    expect(nested.map((v) => [v.key, v.parentKey])).toEqual([
+      ["p", undefined],
+      ["c", "p"],
+      ["g", "c"],
+    ]);
+    expect(nestChildRows(nested.filter((v) => v.key !== "p")).map((v) => [v.key, v.depth ?? 0, v.parentKey])).toEqual([
+      ["c", 0, undefined],
+      ["g", 1, "c"],
+    ]);
+  });
+
+  it("keeps a hidden row and a child of a hidden parent top level, since they list apart", () => {
+    expect(
+      shape([view("p"), view("h", "p", { hidden: true }), view("q", undefined, { hidden: true }), view("c", "q")]),
+    ).toEqual([
+      ["p", 0],
+      ["h", 0],
+      ["q", 0],
+      ["c", 0],
+    ]);
+  });
 });

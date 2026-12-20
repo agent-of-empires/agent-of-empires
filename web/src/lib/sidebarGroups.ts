@@ -28,13 +28,18 @@ export interface SidebarWorkspaceView {
   /** Position under the sidebar sort, before nesting. Nesting orders rows by it, so a filter that nests the rows it
    *  keeps again restores the sort instead of the previous tree order. List order when absent. */
   sortRank?: number;
+  /** `key` of the parent row this one nests under; absent for a top-level row. A child moves only among the rows that
+   *  share it, since nesting puts it back under its parent wherever the order lists it. */
+  parentKey?: string;
 }
 
-/** Moves each child Session's row right under its parent's. Only live, unpinned rows nest, under a live, unpinned
- *  parent shown in this list, so nesting never moves a row across the pinned, live and sunk tiers; any other row stays
- *  top level. Siblings and top-level rows follow `sortRank`. With `rollUp`, as under Newest first and Last activity, a
- *  parent ranks by the best of itself and its descendants, so a waiting child lifts its quiet parent, as Sessions lift
- *  their Group header. */
+const nestable = (ws: Workspace) => workspaceTriageTier(ws) === 1 && workspaceIsListed(ws);
+
+/** Moves each child Session's row right under its parent's. Only live, unpinned, listed rows nest, under a live,
+ *  unpinned, listed parent shown in this list, so nesting never moves a row across the pinned, live and sunk tiers nor
+ *  between a header and the Hidden section; any other row stays top level. Siblings and top-level rows follow
+ *  `sortRank`. With `rollUp`, as under Newest first and Last activity, a parent ranks by the best of itself and its
+ *  descendants, so a waiting child lifts its quiet parent, as Sessions lift their Group header. */
 export function nestChildRows(views: SidebarWorkspaceView[], rollUp = false): SidebarWorkspaceView[] {
   const rank = new Map(views.map((v, i) => [v, v.sortRank ?? i] as const));
   const bySession = new Map<string, SidebarWorkspaceView>();
@@ -44,8 +49,7 @@ export function nestChildRows(views: SidebarWorkspaceView[], rollUp = false): Si
   for (const v of views) {
     const parentId = v.workspace.sessions[0]?.parent_session_id;
     const parent = parentId ? bySession.get(parentId) : undefined;
-    const nests =
-      parent && parent !== v && workspaceTriageTier(v.workspace) === 1 && workspaceTriageTier(parent.workspace) === 1;
+    const nests = parent && parent !== v && nestable(v.workspace) && nestable(parent.workspace);
     if (nests) children.set(parent, [...(children.get(parent) ?? []), v]);
     else roots.push(v);
   }
@@ -63,11 +67,13 @@ export function nestChildRows(views: SidebarWorkspaceView[], rollUp = false): Si
   const byBest = (list: SidebarWorkspaceView[]) => [...list].sort((a, b) => bestOf(a) - bestOf(b));
   const out: SidebarWorkspaceView[] = [];
   const placed = new Set<SidebarWorkspaceView>();
-  const place = (v: SidebarWorkspaceView, depth: number) => {
+  const place = (v: SidebarWorkspaceView, depth: number, parentKey?: string) => {
     if (placed.has(v)) return;
     placed.add(v);
-    out.push((v.depth ?? 0) === depth ? v : { ...v, depth });
-    for (const child of byBest(children.get(v) ?? [])) place(child, depth + 1);
+    // A filter nests the rows it keeps again: a row whose parent it hides loses both its depth and its parent.
+    const same = (v.depth ?? 0) === depth && v.parentKey === parentKey;
+    out.push(same ? v : { ...v, depth, parentKey });
+    for (const child of byBest(children.get(v) ?? [])) place(child, depth + 1, v.key);
   };
   for (const v of byBest(roots)) place(v, 0);
   // Only a parent cycle leaves rows unplaced; list them rather than drop them.

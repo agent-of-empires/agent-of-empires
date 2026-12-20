@@ -26,3 +26,19 @@ export function keepUnshown(shown: readonly string[], saved: readonly string[]):
   }
   return out;
 }
+
+/** `saved` after `active` moves next to `over` in `shown`, the order on screen, which a sort tier or nesting can make
+ *  differ from `saved`. The ids of `shown` take back the places they held in `saved`, in their moved order; every other
+ *  id keeps its own. Each id of `shown` must be in `saved`. */
+export function moveInShown(
+  saved: readonly string[],
+  shown: readonly string[],
+  active: string,
+  over: string,
+  after: boolean,
+): string[] {
+  const moved = moveId(shown, active, over, after);
+  const inShown = new Set(shown);
+  let next = 0;
+  return saved.map((id) => (inShown.has(id) ? (moved[next++] ?? id) : id));
+}

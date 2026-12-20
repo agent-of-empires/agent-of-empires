@@ -136,6 +136,64 @@ test.describe("desktop rows", () => {
   });
 });
 
+test.describe("nested child rows", () => {
+  // Saved [child, other, parent]: nesting shows [other, parent, child].
+  const nested = (): MockSessionInput[] => [
+    { id: "s-c", title: "child", project_path: "/tmp/repo", branch: "c", fields: { parent_session_id: "s-p" } },
+    { id: "s-o", title: "other", project_path: "/tmp/repo", branch: "o" },
+    { id: "s-p", title: "parent", project_path: "/tmp/repo", branch: "p" },
+  ];
+
+  test("a drop reads the order on screen, not the saved order", async ({ page }) => {
+    const sessions = nested();
+    const handle = await openDesktop(page, sessions, { persistPutOrdering: true });
+    await expect.poll(() => readVisibleSessionTitles(page), { timeout: 8_000 }).toEqual(["other", "parent", "child"]);
+    const wrappers = page.locator(WRAPPERS);
+    // Straight down, so the closest row is child itself and not the wider parent next to it.
+    const from = (await wrappers.nth(0).boundingBox())!;
+    const to = (await wrappers.nth(2).boundingBox())!;
+    const x = to.x + to.width - 4;
+    await page.mouse.move(x, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.waitForTimeout(250);
+    await page.mouse.move(x, to.y + to.height / 2, { steps: 12 });
+    await page.mouse.up();
+    await expect
+      .poll(() => handle.puts.map((p) => p.order), { timeout: 8_000 })
+      .toEqual([[sessions[2]!, sessions[0]!, sessions[1]!].map(workspaceId)]);
+    await expect.poll(() => readVisibleSessionTitles(page), { timeout: 4_000 }).toEqual(["parent", "child", "other"]);
+  });
+
+  test("a child dropped beside a row that is not its sibling stays put and says why", async ({ page }) => {
+    const handle = await openDesktop(page, nested());
+    await expect.poll(() => readVisibleSessionTitles(page), { timeout: 8_000 }).toEqual(["other", "parent", "child"]);
+    const wrappers = page.locator(WRAPPERS);
+    await dragRow(page, wrappers.nth(2), wrappers.nth(0));
+    await expect(page.getByText("A child session moves only among its siblings")).toBeVisible();
+    await expectNoOrderingPut(page, handle, 300);
+    expect(await readVisibleSessionTitles(page)).toEqual(["other", "parent", "child"]);
+  });
+
+  test("a lifted child keeps its indent and guide line, which ride on the row that moves", async ({ page }) => {
+    await openDesktop(page, nested());
+    await expect.poll(() => readVisibleSessionTitles(page), { timeout: 8_000 }).toEqual(["other", "parent", "child"]);
+    const wrappers = page.locator(WRAPPERS);
+    const child = wrappers.nth(2);
+    await expect(child).toHaveAttribute("data-depth", "1");
+    const top = (await wrappers.nth(0).boundingBox())!;
+    const rest = (await child.boundingBox())!;
+    expect(rest.x).toBeGreaterThan(top.x);
+    // Up onto its parent: the child lifts and slides, a refused drop that still shows the lift mid-gesture.
+    await dragRow(page, child, wrappers.nth(1), { release: false });
+    // The lifted node is the one dnd-kit moves, and it carries the indent and the guide line itself.
+    expect((await child.boundingBox())!.y).toBeLessThan(rest.y);
+    expect(await child.getAttribute("class")).toContain("ring-2");
+    expect(await child.getAttribute("class")).toContain("border-l");
+    await expect(child).toHaveCSS("margin-left", "18px");
+    await page.mouse.up();
+  });
+});
+
 test.describe("touch rows", () => {
   const { defaultBrowserType: _, ...iPhone } = devices["iPhone 13"];
   test.use(iPhone);

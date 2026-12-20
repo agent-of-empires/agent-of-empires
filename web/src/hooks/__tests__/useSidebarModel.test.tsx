@@ -445,6 +445,22 @@ describe("the shared Custom order", () => {
     expect(writes[2]!.body).toEqual({ sort: "name" });
   });
 
+  it("reads a drop where a nested child shows, not where the order saves it", async () => {
+    // Saved [child, other, parent]; nesting shows [other, parent, child].
+    const parent = row("p", "/r/beta", "parent");
+    const child = { ...row("c", "/r/beta", "child"), parent_session_id: "p" };
+    const other = row("o", "/r/beta", "other");
+    daemon.sessions = [child, other, parent];
+    daemon.workspace_ordering = daemon.sessions.map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    const { result } = mount();
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::o", "/r/beta::p", "/r/beta::c"]));
+    await act(async () => result.current.model.moveWorkspace("/r/beta::o", "/r/beta::c", true, shown()));
+    expect(writes).toEqual([{ method: "PUT", body: { order: ["/r/beta::p", "/r/beta::c", "/r/beta::o"] } }]);
+    expect(shown()).toEqual(["/r/beta::p", "/r/beta::c", "/r/beta::o"]);
+  });
+
   it("a header drag keeps the place of a saved repository with no header", async () => {
     daemon.repository_order = ["/r/beta", "/r/gone", "/r/Alpha"];
     const { result } = mount();
