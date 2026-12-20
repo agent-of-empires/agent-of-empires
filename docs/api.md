@@ -877,6 +877,10 @@ A featured agent declared in `provides_agents` whose plugin is not installed
 gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
 must not select it. A create naming such an agent returns `400` with
 `aoe-error-code: agent_unavailable` and the install hint in its message.
+A row's `providers` lists the `id`, `label` and optional `description` of each
+LLM provider the agent declares; `POST /api/sessions/{id}/acp/switch-provider`
+accepts only those ids (`400 unknown_provider`), and refuses an agent that
+declares none (`409 provider_switch_unsupported`).
 
 ## POST /api/sessions
 

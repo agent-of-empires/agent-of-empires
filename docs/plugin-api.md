@@ -430,7 +430,7 @@ mounts = [{ host_path_env = "GOOGLE_APPLICATION_CREDENTIALS", host_path = ".conf
 - While a provider is in effect, a sandbox inherits each `forward` host variable that is set, and mounts each `mounts` file read-only: the file `host_path_env` names when that variable is set (a missing file then mounts nothing), else `host_path` under the home directory. `container_path` is under `/root`. Paths are ASCII and relative, with no `.` or `..` segment. At most 16 entries in each list.
 - Every variable name passes the same denylist as `acp.env`.
 
-`forward` and `mounts` pull host secrets into a container, unlike `sandbox_mounts`, which cannot name credentials. They apply only when a reserved-namespace plugin takes over a bundled tool with a launch declaration; for any other plugin the host drops them and keeps `env`. The consent prompt lists each provider's routing keys, and for a takeover the forwarded variable names and mounted paths. The host never logs or returns a forwarded value or a mounted path: `/api/agents` reports only each provider's `id`, `label` and `description`.
+`forward` and `mounts` pull host secrets into a container, unlike `sandbox_mounts`, which cannot name credentials. They apply only when a reserved-namespace plugin takes over a bundled tool with a launch declaration; for any other plugin the host drops them and keeps `env`. The consent prompt lists each provider's routing keys, and for a takeover the forwarded variable names and mounted paths. The host never logs or returns a forwarded value, and `/api/agents` reports only each provider's `id`, `label` and `description`.
 
 ### Report and reply files
 
