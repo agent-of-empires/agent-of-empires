@@ -33,6 +33,10 @@ impl HomeView {
             self.selected_group_profile = None;
             self.needs_you_kept = None;
             self.sessions_filter_kept = None;
+            if left.is_some() {
+                // Only a row's menu goes; the empty list has one of its own.
+                self.context_menu = None;
+            }
             return;
         }
         let restored = match (&self.selected_session, &self.selected_group) {

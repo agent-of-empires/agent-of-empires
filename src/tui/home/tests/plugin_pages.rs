@@ -110,6 +110,16 @@ fn a_rows_menu_ends_live_mode_and_goes_when_the_row_does() {
     env.view.plugin_ui.snapshot.terminal_pages.pop();
     env.view.refresh_projection_presentation();
     assert!(env.view.context_menu.is_none());
+
+    // So does the last row; the menu of the empty list then stays.
+    env.view.instances.clear();
+    assert!(env.view.handle_right_click(5, 1));
+    env.view.plugin_ui.snapshot.terminal_pages.clear();
+    env.view.refresh_projection_presentation();
+    assert!(env.view.flat_items.is_empty() && env.view.context_menu.is_none());
+    assert!(env.view.handle_right_click(5, 1));
+    env.view.refresh_projection_presentation();
+    assert!(env.view.context_menu.is_some());
 }
 
 #[test]
