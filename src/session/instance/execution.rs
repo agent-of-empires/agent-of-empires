@@ -4793,6 +4793,13 @@ sandbox = "unsupported"
             "a same-named directory elsewhere is a different execution context"
         );
 
+        let mut other_agent = host.clone();
+        other_agent.agent = "codex".into();
+        assert!(
+            !Instance::execution_identity_matches(&host, &other_agent),
+            "a fork child on another agent is a different execution context"
+        );
+
         let mut runtime_cwd = host.clone();
         runtime_cwd.cwd_filesystem = "runtime:docker:test".into();
         let mut runtime_cwd_alias = runtime_cwd.clone();
