@@ -59,35 +59,9 @@ pub(super) fn web_plugin_disabled() -> bool {
 }
 
 impl HomeView {
-    /// Tools the new-session dialog and the project form offer. A runnable bundled adapter is
-    /// offered alongside the terminal agents, so a machine with none still gets
-    /// a dialog rather than the no-agents pointer, and the wizard's choice stays
-    /// selectable where native tools exist.
+    /// Tools the new-session dialog and the project form offer.
     pub(super) fn dialog_tools(&self) -> crate::tmux::AvailableTools {
-        self.dialog_tools_with_bundle(self.bundle_ready())
-    }
-
-    /// Whether the dialog offers the bundled adapter, by the rule the web form
-    /// uses. The readiness itself comes from the detection worker: probing node
-    /// here would spawn a process on the UI thread every time the dialog opens.
-    fn bundle_ready(&self) -> bool {
-        let config = load_config().ok().flatten().unwrap_or_default();
-        crate::acp::quickstart::bundled_offered(
-            &config,
-            &crate::acp::agent_policy::AgentPolicy::load(),
-            || self.bundled_ready,
-        )
-    }
-
-    pub(super) fn dialog_tools_with_bundle(
-        &self,
-        bundle_ready: bool,
-    ) -> crate::tmux::AvailableTools {
-        if !bundle_ready {
-            return self.available_tools.clone();
-        }
-        self.available_tools
-            .with_tool(crate::acp::quickstart::BUNDLED_AGENT)
+        self.available_tools.clone()
     }
 }
 
@@ -6266,8 +6240,7 @@ impl HomeView {
         self.open_new_session_dialog_with(self.dialog_tools());
     }
 
-    /// The dialog itself, for a toolset already resolved: the gate has to see
-    /// the bundled adapter the dialog can offer, not only the native tools.
+    /// The dialog itself, for a toolset already resolved.
     pub(super) fn open_new_session_dialog_with(&mut self, tools: crate::tmux::AvailableTools) {
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(

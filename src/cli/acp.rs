@@ -33,7 +33,7 @@ pub enum AcpCommands {
         #[arg(long, requires = "fix", conflicts_with = "adapter")]
         all_adapters: bool,
     },
-    /// List configured agents (claude-code, aoe-agent, etc.).
+    /// List configured agents (claude, pi, etc.).
     Agents,
     /// Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per
     /// line) against the `_meta.aoe` primitive contract. Exits 1 on any

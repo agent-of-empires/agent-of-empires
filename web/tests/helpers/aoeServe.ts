@@ -499,7 +499,7 @@ function writeFakeAcpShim(
   for (const [key, value] of Object.entries(extraEnv ?? {})) {
     scriptLines.push(`export ${key}=${JSON.stringify(value)}`);
   }
-  for (const name of ["claude", "claude-agent-acp", "aoe-agent", "opencode", "codex", "codex-acp"]) {
+  for (const name of ["claude", "claude-agent-acp", "opencode", "codex", "codex-acp"]) {
     // The version gate keys off the binary name, so impersonate that agent's handshake. The native
     // `codex` shim makes the wizard offer codex even though the supervisor spawns `codex-acp`.
     const perName =

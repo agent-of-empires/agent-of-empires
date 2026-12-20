@@ -668,7 +668,7 @@ last_seen_version = "{}"
     }
 
     /// Install the shared Node fake-ACP agent as the `fake-agent`, `claude`,
-    /// `claude-agent-acp`, and `aoe-agent` commands on PATH, and as the prebuilt adapters. The structured view
+    /// `claude-agent-acp` commands on PATH, and as the prebuilt adapters. The structured view
     /// supervisor resolves a tool key to its ACP command via `AgentRegistry`
     /// (`fake-agent` falls back to `claude-agent-acp`), so every name must
     /// point at the fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
@@ -718,7 +718,7 @@ last_seen_version = "{}"
             node.display(),
             fake_agent.display(),
         );
-        for name in ["fake-agent", "claude", "claude-agent-acp", "aoe-agent"] {
+        for name in ["fake-agent", "claude", "claude-agent-acp"] {
             let path = bin.join(name);
             std::fs::write(&path, &script).expect("write acp shim");
             #[cfg(unix)]

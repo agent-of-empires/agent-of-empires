@@ -1096,16 +1096,15 @@ pub struct Instance {
     /// bypassed for this session.
     #[serde(default, skip_serializing_if = "View::is_terminal")]
     pub view: View,
-    /// Optional structured view agent name (e.g., "claude-code", "aoe-agent",
+    /// Optional structured view agent name (e.g., "claude-code", "pi",
     /// "gemini"). When None, the structured view picks the default for the
     /// session's tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
-    /// Optional model id, injected at spawn as `AOE_AGENT_MODEL` (e.g.,
-    /// "claude-opus-4-7", "gpt-5", "gemini-2.5-pro"). Only `aoe-agent` reads
-    /// it: it routes Anthropic, OpenAI and Google ids by bare prefix or an
-    /// explicit `anthropic:`/`openai:`/`google:` prefix, and
-    /// `openai-compatible:<vendor>/<model>` to an OpenAI-compatible gateway.
+    /// Optional model id, passed at spawn as `AOE_AGENT_MODEL` (e.g.,
+    /// "claude-opus-4-7", "gpt-5"). The value is forwarded to the agent and
+    /// also applied through the adapter's advertised ACP model option.
+    /// Accepted model ids depend on the agent and its adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_model: Option<String>,
     /// LLM backend this session is pinned to, one of

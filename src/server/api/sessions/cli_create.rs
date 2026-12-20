@@ -221,13 +221,61 @@ pub(super) async fn resolve_cli_creation(
 /// The agent a configured default names exactly, by name or alias. Substring
 /// matching is for commands: a default of "retired-agent" must not launch Cursor.
 fn configured_tool(name: &str) -> Option<String> {
-    let name = name.trim();
-    if name == crate::acp::quickstart::BUNDLED_AGENT {
-        return Some(name.to_owned());
-    }
-    crate::agents::canonical_agent_name(name)
+    crate::agents::canonical_agent_name(name.trim())
         .and_then(crate::agents::get_agent)
         .map(|agent| agent.name.to_owned())
+}
+
+/// The refusal for a retired bundled agent name that no custom or plugin
+/// agent supplies.
+fn retired_agent_refusal(name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the bundled agent '{}' was retired; pick another agent, for example with --tool pi",
+        name.trim()
+    )
+}
+
+/// Whether the resolved config defines a custom tool under the retired name.
+/// Such a choice stays valid for terminal and structured launches.
+pub(crate) fn custom_agent_named_retired(config: &crate::session::Config) -> bool {
+    let named = |command: &String| !command.trim().is_empty();
+    config
+        .session
+        .custom_agents
+        .get(crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
+        .is_some_and(named)
+        || config
+            .session
+            .agent_acp_cmd
+            .get(crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
+            .is_some_and(named)
+        || config
+            .session
+            .agent_detect_as
+            .get(crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
+            .is_some_and(named)
+}
+
+/// Whether `command` launches the retired bundled agent, by its program's
+/// file name after any `NAME=value` prefix. Matches `agents::launched_agent`
+/// so arguments or a path cannot hide the name from the refusal.
+fn is_retired_agent_command(command: &str) -> bool {
+    let is_assignment = |word: &str| {
+        word.split_once('=').is_some_and(|(key, _)| {
+            let mut chars = key.chars();
+            matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    let Ok(words) = shell_words::split(command) else {
+        return command.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT;
+    };
+    words
+        .iter()
+        .find(|word| !is_assignment(word))
+        .and_then(|program| std::path::Path::new(program).file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
 }
 
 /// The configured default tool name, trimmed; a blank one is unset.
@@ -246,14 +294,7 @@ pub(crate) fn resolve_offer_tool(
     inherited_tool: Option<&str>,
     config: &crate::session::Config,
 ) -> Result<String> {
-    let bundled_tool = |name: &str| name.trim() == crate::acp::quickstart::BUNDLED_AGENT;
-    let normalize_tool = |name: &str| {
-        if bundled_tool(name) {
-            Some(crate::acp::quickstart::BUNDLED_AGENT.to_string())
-        } else {
-            crate::agents::resolve_tool_name(name).map(str::to_owned)
-        }
-    };
+    let normalize_tool = |name: &str| crate::agents::resolve_tool_name(name).map(str::to_owned);
     let plugin_registry = crate::plugin::registry();
     let configured_custom_agents: Vec<&str> = config
         .session
@@ -279,12 +320,18 @@ pub(crate) fn resolve_offer_tool(
     };
     let explicit = explicit_tool.trim();
     if !explicit.is_empty() {
-        let resolved = if config
+        let configured_custom = config
             .session
             .custom_agents
             .get(explicit)
-            .is_some_and(|command| !command.trim().is_empty())
-        {
+            .is_some_and(|command| !command.trim().is_empty());
+        if explicit == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT && !configured_custom {
+            return match plugin_tool(explicit) {
+                Ok(tool) => Ok(tool),
+                Err(_) => Err(retired_agent_refusal(explicit)),
+            };
+        }
+        let resolved = if configured_custom {
             explicit.to_owned()
         } else if let Some(tool) = normalize_tool(explicit) {
             tool
@@ -317,6 +364,11 @@ pub(crate) fn resolve_offer_tool(
     if !config.session.custom_agents.contains_key(&resolved) {
         if let Some(name) = configured_tool(&resolved) {
             resolved = name;
+        } else if resolved.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
+            return match plugin_name(&resolved) {
+                Ok(tool) => Ok(tool),
+                Err(_) => Err(retired_agent_refusal(&resolved)),
+            };
         }
     }
     Ok(resolved)
@@ -373,8 +425,18 @@ fn resolve_host_creation(
             std::path::Path::new(&body.path),
         )? {
             if let Some(tool) = project.overrides.default_tool {
-                config.session.default_tool = Some(tool);
-                default_source = format!("The default_tool of project '{}'", project.name);
+                if tool.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT
+                    && !custom_agent_named_retired(&config)
+                {
+                    warnings.push(format!(
+                        "The default_tool of project '{}' names the retired agent 'aoe-agent'; \
+                         using the profile default instead.",
+                        project.name
+                    ));
+                } else {
+                    config.session.default_tool = Some(tool);
+                    default_source = format!("The default_tool of project '{}'", project.name);
+                }
             }
             if let Some(enabled) = project.overrides.sandbox_enabled {
                 config.sandbox.enabled_by_default = enabled;
@@ -520,7 +582,14 @@ fn resolve_host_creation(
         } else {
             ""
         };
-        let message = if config.session.custom_agents.contains_key(name) {
+        let message = if name.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT
+            && !config.session.custom_agents.contains_key(name)
+        {
+            format!(
+                "the bundled agent '{}' was retired; pick another agent{fix}",
+                name.trim()
+            )
+        } else if config.session.custom_agents.contains_key(name) {
             format!("custom agent '{name}' has an empty command{fix}")
         } else if let Some(message) = missing_plugin(name, !from_default) {
             return anyhow::Error::new(AgentUnavailable(format!("{message}{fix}")));
@@ -555,29 +624,37 @@ fn resolve_host_creation(
     };
     // The bundled agent is not a registered tool, so the substring match below would
     // turn its name into the agent that owns its alias. Name it exactly first.
-    let bundled_tool = |name: &str| name.trim() == crate::acp::quickstart::BUNDLED_AGENT;
-    let normalize_tool = |name: &str| {
-        if bundled_tool(name) {
-            Some(crate::acp::quickstart::BUNDLED_AGENT.to_string())
-        } else {
-            crate::agents::resolve_tool_name(name).map(str::to_owned)
-        }
-    };
+    let normalize_tool = |name: &str| crate::agents::resolve_tool_name(name).map(str::to_owned);
     let explicit_tool = !body.tool.trim().is_empty() || options.command.is_some();
     if let Some(command) = options.command.as_deref() {
-        body.tool = match normalize_tool(command) {
-            Some(tool) => tool,
-            None => plugin_tool(command).map_err(|held| match held {
-                Some(held) => anyhow::Error::new(AgentUnavailable(held)),
-                None => missing_plugin(command, true)
-                    .map(|message| anyhow::Error::new(AgentUnavailable(message)))
-                    .unwrap_or_else(|| {
-                        anyhow::Error::msg(unknown_tool(&format!(
-                            "Unknown tool in command: {command}"
-                        )))
-                    }),
-            })?,
-        };
+        if config
+            .session
+            .custom_agents
+            .get(command.trim())
+            .is_some_and(|configured| !configured.trim().is_empty())
+        {
+            body.tool = command.trim().to_owned();
+        } else if is_retired_agent_command(command) {
+            body.tool = match plugin_tool(command) {
+                Ok(tool) => tool,
+                Err(Some(held)) => return Err(anyhow::Error::new(AgentUnavailable(held))),
+                Err(None) => return Err(retired_agent_refusal(command)),
+            };
+        } else {
+            body.tool = match normalize_tool(command) {
+                Some(tool) => tool,
+                None => plugin_tool(command).map_err(|held| match held {
+                    Some(held) => anyhow::Error::new(AgentUnavailable(held)),
+                    None => missing_plugin(command, true)
+                        .map(|message| anyhow::Error::new(AgentUnavailable(message)))
+                        .unwrap_or_else(|| {
+                            anyhow::Error::msg(unknown_tool(&format!(
+                                "Unknown tool in command: {command}"
+                            )))
+                        }),
+                })?,
+            };
+        }
         if command.trim().contains(' ')
             && body.command_override.is_empty()
             && config.session.resolve_tool_command(&body.tool).is_empty()
@@ -608,6 +685,12 @@ fn resolve_host_creation(
                 );
             }
             body.tool = name.to_owned();
+        } else if name == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
+            body.tool = match plugin_tool(name) {
+                Ok(tool) => tool,
+                Err(Some(held)) => return Err(anyhow::Error::new(AgentUnavailable(held))),
+                Err(None) => return Err(retired_agent_refusal(name)),
+            };
         } else if let Some(tool) = normalize_tool(name) {
             body.tool = tool;
         } else {
@@ -682,20 +765,6 @@ fn resolve_host_creation(
             );
         }
     }
-    let bundled_identity =
-        super::session_tool_identity(&body.tool, profile, std::path::Path::new(&body.path))
-            == Some(super::ToolIdentity::Bundled);
-    if bundled_identity {
-        if body.view.is_none() {
-            body.view = Some(crate::session::View::Structured);
-        } else {
-            anyhow::ensure!(
-                body.view == Some(crate::session::View::Structured),
-                "{} runs only in Structured view",
-                body.tool
-            );
-        }
-    }
     body.yolo_mode |= config.session.yolo_mode_default;
     if let Some(source_sandbox) = inherited_sandbox {
         match source_sandbox {
@@ -758,9 +827,7 @@ fn resolve_host_creation(
                 bail!("{error}");
             }
             warnings.push(format!("{error}; using terminal view"));
-            if !bundled_identity {
-                body.view = Some(crate::session::View::Terminal);
-            }
+            body.view = Some(crate::session::View::Terminal);
         }
     }
     if body
@@ -927,59 +994,6 @@ provider_versions = ["^18"]
         assert_eq!(created(home.path()), "profile-agent");
     }
 
-    /// A project default of the bundled agent stays that agent, not the agent
-    /// that owns a substring of its name, and an explicit unknown tool is refused.
-    #[test]
-    #[serial_test::serial]
-    fn a_project_default_of_the_bundled_agent_creates_structured_not_cursor() {
-        let home = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
-        let repo = home.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        crate::session::update_config(|config| {
-            config.session.default_tool = Some("claude".into());
-            config.acp.structured_view = crate::session::config::StructuredView::Terminal;
-        })
-        .unwrap();
-        let scope = crate::session::ProjectScope::Global;
-        let mut project = crate::session::Project::new("repo", repo.to_string_lossy(), scope);
-        project.overrides.default_tool = Some(crate::acp::quickstart::BUNDLED_AGENT.into());
-        crate::session::projects::add("default", scope, project, false).unwrap();
-
-        let body: CreateSessionBody =
-            serde_json::from_value(serde_json::json!({ "path": repo, "tool": "" })).unwrap();
-        let (body, _) = resolve_host_creation(body, Default::default(), None, None, "default")
-            .expect("a project default of the bundled agent resolves");
-        assert_eq!(body.tool, crate::acp::quickstart::BUNDLED_AGENT);
-        assert_eq!(body.view, Some(crate::session::View::Structured));
-
-        let body: CreateSessionBody = serde_json::from_value(
-            serde_json::json!({ "path": repo, "tool": crate::acp::quickstart::BUNDLED_AGENT }),
-        )
-        .unwrap();
-        let (body, _) = resolve_host_creation(body, Default::default(), None, None, "default")
-            .expect("an explicit bundled agent resolves");
-        assert_eq!(body.tool, crate::acp::quickstart::BUNDLED_AGENT);
-        assert_eq!(body.view, Some(crate::session::View::Structured));
-
-        let body: CreateSessionBody = serde_json::from_value(
-            serde_json::json!({ "path": repo, "tool": "definitely-unknown-tool" }),
-        )
-        .unwrap();
-        let refused = match resolve_host_creation(body, Default::default(), None, None, "default") {
-            Ok(_) => panic!("an unknown tool is refused"),
-            Err(error) => format!("{error:#}"),
-        };
-        assert!(
-            refused.contains("Unknown tool: definitely-unknown-tool"),
-            "{refused}"
-        );
-        assert!(
-            refused.contains("Supported built-in and configured custom agents:"),
-            "{refused}"
-        );
-    }
-
     /// A configured default names an agent exactly, ignoring surrounding blanks; one
     /// that only contains an agent's name or alias is kept as typed.
     #[test]
@@ -1001,6 +1015,45 @@ provider_versions = ["^18"]
             config.session.default_tool = Some(default.into());
             let resolved = resolve_offer_tool("", None, &config).unwrap();
             assert_eq!(resolved, tool, "{default}");
+        }
+    }
+
+    /// The retired bundled agent name must not fall through to Cursor's
+    /// `agent` alias, and must be refused for tool, command and default paths.
+    #[test]
+    #[serial_test::serial]
+    fn retired_bundled_agent_is_refused_instead_of_matching_cursor() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let config = crate::session::Config::default();
+        let err = resolve_offer_tool("aoe-agent", None, &config).unwrap_err();
+        assert!(err.to_string().contains("retired"), "{err}");
+
+        let body: CreateSessionBody =
+            serde_json::from_value(serde_json::json!({ "path": home.path(), "tool": "aoe-agent" }))
+                .unwrap();
+        let err = resolve_host_creation(body, Default::default(), None, None, "default")
+            .err()
+            .expect("retired tool is refused");
+        assert!(err.to_string().contains("retired"), "{err}");
+
+        for command in [
+            "aoe-agent",
+            "aoe-agent --flag",
+            "/usr/local/bin/aoe-agent",
+            "FOO=1 aoe-agent --flag",
+        ] {
+            let body: CreateSessionBody =
+                serde_json::from_value(serde_json::json!({ "path": home.path(), "tool": "" }))
+                    .unwrap();
+            let options = crate::daemon::CliCreationOptions {
+                command: Some(command.into()),
+                ..Default::default()
+            };
+            let err = resolve_host_creation(body, options, None, None, "default")
+                .err()
+                .expect("retired command is refused");
+            assert!(err.to_string().contains("retired"), "{command}: {err}");
         }
     }
 
