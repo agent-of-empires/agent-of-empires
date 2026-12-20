@@ -1190,7 +1190,7 @@ In the entry, write the folder as `/plugin-page-files/`; aoe puts the real addre
 <script type="module" src="/plugin-page-files/board.js"></script>
 ```
 
-- Served are `.js`, `.mjs`, `.css`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.woff` and `.woff2`, at most 2,000 files and 64 MiB. Links are skipped. Load everything else through the [bridge](#page-bridge).
+- Served are `.js`, `.mjs`, `.css`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.woff` and `.woff2`, at most 2,000 files and 64 MiB, in a folder of at most 10,000 entries with all subfolders and other files. Links are skipped. An install or update whose folder breaks these limits, is missing or is a link fails. Load everything else through the [bridge](#page-bridge).
 - The address has a key, since the page's document cannot sign in. Whoever has it can read these files, so put no secrets in the folder. It works until the plugin changes, is turned off or uninstalled, or the Daemon restarts.
 - A page that stays open after that can no longer load its other parts. When an `import()` fails, ask for a [`reload`](#page-updates).
 - aoe lists the folder once, when a page first needs it. A file that changes or appears later is not served until aoe loads its plugins again.

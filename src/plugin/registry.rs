@@ -245,21 +245,23 @@ impl PluginRegistry {
 
     /// The files a page's document may load. Reads the folder the first time, so call it where blocking is fine.
     pub fn page_folder(&self, plugin: &LoadedPlugin, folder: &str) -> Option<Arc<PageFolder>> {
-        let mut folders = self
-            .page_folders
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        folders
-            .entry((plugin.id().to_string(), folder.to_string()))
-            .or_insert_with(|| {
-                PageFolder::list(plugin.id(), plugin.dir.as_ref()?, folder)
-                    .inspect_err(|error| {
-                        tracing::warn!(target: "plugin.page", plugin = plugin.id(), folder, "page files are not served: {error:#}");
-                    })
-                    .ok()
-                    .map(Arc::new)
+        let folders = || {
+            self.page_folders
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        };
+        let key = (plugin.id().to_string(), folder.to_string());
+        if let Some(listed) = folders().get(&key) {
+            return listed.clone();
+        }
+        // Listed without the lock, which every page and file request takes.
+        let listed = PageFolder::list(plugin.id(), plugin.dir.as_ref()?, folder)
+            .inspect_err(|error| {
+                tracing::warn!(target: "plugin.page", plugin = plugin.id(), folder, "page files are not served: {error:#}");
             })
-            .clone()
+            .ok()
+            .map(Arc::new);
+        folders().entry(key).or_insert(listed).clone()
     }
 }
 

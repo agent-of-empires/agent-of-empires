@@ -2841,6 +2841,11 @@ fn build_in_place(
         )
         .context("release-binary worker is not runnable after install")?;
     }
+    for folder in manifest.page_folders() {
+        super::page_folder::PageFolder::list(plugin_id, dir, folder).with_context(|| {
+            format!("plugin {plugin_id}: page files in {folder} cannot be served")
+        })?;
+    }
     Ok(())
 }
 
@@ -4386,6 +4391,35 @@ mod tests {
             shown(&["bin/view", "hello  world", ""]).unwrap(),
             "bin/view 'hello  world' ''"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_install_whose_page_files_cannot_be_served_fails_and_leaves_nothing() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(
+            source.path().join("aoe-plugin.toml"),
+            format!(
+                "id = \"acme.board\"\nname = \"Board\"\nversion = \"1.0.0\"\napi_version = {}\n\n\
+                 [[ui]]\nslot = \"page\"\nid = \"board\"\ntitle = \"Board\"\n\
+                 entry = \"board.html\"\nfiles = \"dist\"\n",
+                aoe_plugin_api::API_VERSION
+            ),
+        )
+        .unwrap();
+        std::fs::write(source.path().join("board.html"), "<p>board</p>").unwrap();
+        let input = source.path().to_str().unwrap().to_owned();
+        let error = install(&input, true, false).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("page files in dist cannot be served"),
+            "{error:#}"
+        );
+        assert!(!super::super::plugins_dir()
+            .unwrap()
+            .join("acme.board")
+            .exists());
     }
 
     /// While an update builds, the new files are in place and the old approval doesn't cover them.
