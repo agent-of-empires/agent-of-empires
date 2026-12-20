@@ -78,7 +78,7 @@ const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
-    #[error("`{0}` is not a bundled ACP adapter")]
+    #[error("aoe has no connector of its own named `{0}`")]
     UnknownAdapter(String),
     #[error("no usable npm found for the resolved Node at {0}")]
     NpmUnavailable(PathBuf),
@@ -86,7 +86,7 @@ pub enum AdapterError {
     NpmFailed(String),
     #[error("npm ci did not finish within {}s", .0.as_secs())]
     NpmTimedOut(std::time::Duration),
-    #[error("adapter binary `{0}` missing after install")]
+    #[error("connector `{0}` is missing after its install")]
     BinaryMissing(String),
     #[error("`{adapter}` needs Node {major}.{minor} or newer to run its sources; found {found}")]
     NodeTooOld {
@@ -128,6 +128,14 @@ fn log_npm_output(binary: &str, output: &std::process::Output) {
 
 pub fn lookup(binary: &str) -> Option<&'static BundledAdapter> {
     BUNDLED_ADAPTERS.iter().find(|a| a.binary == binary)
+}
+
+/// How a message names `binary`: by the Agent it connects, else by its own name.
+pub fn connector_label(binary: &str) -> String {
+    match lookup(binary).and_then(|adapter| adapter.agent_cli.as_ref()) {
+        Some(cli) => format!("the {} connector", cli.display_name),
+        None => format!("the {} connector", binary.trim_end_matches("-acp")),
+    }
 }
 
 /// `package@version` for an adapter's single pinned npm dependency.
@@ -909,6 +917,17 @@ mod tests {
             .map(|p| p.to_string_lossy())
             .collect::<Vec<_>>()
             .join("/")
+    }
+
+    #[test]
+    fn connectors_are_named_by_the_agent_they_connect() {
+        for (binary, label) in [
+            ("claude-agent-acp", "the Claude Code connector"),
+            ("pi-acp", "the pi connector"),
+            ("aoe-agent", "the aoe-agent connector"),
+        ] {
+            assert_eq!(connector_label(binary), label);
+        }
     }
 
     #[test]

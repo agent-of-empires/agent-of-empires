@@ -1485,7 +1485,7 @@ pub mod structured {
         let hint = crate::acp::install_hints::install_hint_for(&command)
             .unwrap_or("install via your package manager and retry");
         Err(StructuredChoiceError::AdapterMissing(format!(
-            "ACP adapter `{command}` is not installed or not on $PATH. Install: {hint}. \
+            "Connector `{command}` is not installed or not on $PATH. Install: {hint}. \
              Or run `aoe acp doctor --fix`, or turn Structured off for a terminal session."
         )))
     }

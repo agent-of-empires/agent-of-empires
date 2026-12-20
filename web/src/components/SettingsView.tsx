@@ -764,7 +764,7 @@ export function SettingsView({
                 />
                 <SettingsGroup
                   title="Structured view"
-                  description="Defaults for structured-view (ACP) sessions: which agent starts, how many workers run at once, how much history is replayed on reconnect, and the per-agent model, mode, and thinking defaults below. These apply when a session renders in the structured view instead of a raw terminal."
+                  description="Defaults for Structured view sessions: which agent starts, how many workers run at once, how much history is replayed on reconnect, and the per-agent model, mode, and thinking defaults below. These apply when a session renders in the structured view instead of a raw terminal."
                 >
                   <StructuredViewDisplaySettings />
                   <SchemaSection

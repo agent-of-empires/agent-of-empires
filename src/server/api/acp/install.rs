@@ -303,20 +303,20 @@ fn refusal(block: InstallBlock, adapter: Option<&str>) -> Response {
         InstallBlock::Managed => api_error(
             StatusCode::BAD_REQUEST,
             "not_npm_installable",
-            "aoe installs its own copy of this adapter when the Session starts. Retry instead.",
+            "aoe installs its own copy of this connector when the Session starts. Retry instead.",
         ),
         InstallBlock::AutoInstallOff => api_error(
             StatusCode::BAD_REQUEST,
             "not_npm_installable",
             format!(
-                "aoe runs its own copy of this adapter, and acp.auto_install_adapters is off. Run {}, then retry.",
+                "aoe runs its own copy of this connector, and acp.auto_install_adapters is off. Run {}, then retry.",
                 doctor_command(adapter.unwrap_or("<adapter>"))
             ),
         ),
         InstallBlock::Prebuilt => api_error(
             StatusCode::BAD_REQUEST,
             "not_npm_installable",
-            "aoe runs this adapter from AOE_ACP_ADAPTERS_DIR. Replace it there, or unset the variable, then retry.",
+            "aoe runs this connector from AOE_ACP_ADAPTERS_DIR. Replace it there, or unset the variable, then retry.",
         ),
     }
 }

@@ -268,7 +268,7 @@ impl StartupErrorDetail {
                 install_command,
                 ..
             } => format!(
-                "Adapter did not report its package version. aoe requires {expected_package} >={CLAUDE_AGENT_ACP_MIN_VERSION}. Run: {install_command}",
+                "The connector did not report its package version. aoe requires {expected_package} >={CLAUDE_AGENT_ACP_MIN_VERSION}. Run: {install_command}",
             ),
             Self::MismatchedAgentName {
                 expected,
@@ -276,7 +276,7 @@ impl StartupErrorDetail {
                 install_command,
                 ..
             } => format!(
-                "Adapter reported package name `{received}` but aoe expected `{expected}`. Run: {install_command}",
+                "The connector reported package name `{received}` but aoe expected `{expected}`. Run: {install_command}",
             ),
             Self::UnparseableAgentVersion {
                 package_name,
@@ -293,9 +293,9 @@ impl StartupErrorDetail {
                 install_command,
             } => match install_command {
                 Some(install_command) => format!(
-                    "Adapter speaks ACP protocol {received}; aoe requires {expected}. Run: {install_command}",
+                    "The connector speaks protocol {received}; aoe requires {expected}. Run: {install_command}",
                 ),
-                None => format!("Adapter speaks ACP protocol {received}; aoe requires {expected}."),
+                None => format!("The connector speaks protocol {received}; aoe requires {expected}."),
             },
             Self::InvalidProxyHello { reason } => {
                 format!("The agent proxy's hello was rejected: {reason}")

@@ -12,7 +12,7 @@ vi.mock("../../../lib/clipboard", () => ({
 }));
 
 const NATIVE_BINARY_MSG =
-  'agent spawn failed: ACP connection failed: Internal error: { "details": "Claude Code native binary at /usr/lib/node_modules/.../claude exists but failed to launch." }';
+  'agent spawn failed: Agent connection failed: Internal error: { "details": "Claude Code native binary at /usr/lib/node_modules/.../claude exists but failed to launch." }';
 const SPAWN_MSG =
   'Failed to start structured view agent "claude": acp client error: agent spawn failed: runner closed before Hello';
 const CLAUDE_NPM = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
@@ -209,7 +209,7 @@ describe("StartupErrorBanner layout", () => {
     {
       label: "the short native-binary form gets the same remediation",
       info: claude({ install_allowed: true }),
-      message: "ACP connection failed: native binary failed to launch",
+      message: "Agent connection failed: native binary failed to launch",
       headline: "Claude couldn't start in Structured view",
       command: null,
       texts: ["Architecture mismatch"],
