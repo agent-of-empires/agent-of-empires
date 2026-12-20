@@ -1168,7 +1168,7 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
     await expect.poll(() => linkReports(page)).toEqual(["context:ab12"]);
   });
 
-  test("a notification toast with a link keeps its tone and opens the page on that item", async ({ page }) => {
+  test("a danger notification with a link goes to the error bar and opens the page on that item", async ({ page }) => {
     const seed = { seq: 1, plugin_id: "acme.kit", tone: "info", title: "seed" };
     const alert = {
       seq: 2,
@@ -1193,9 +1193,8 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
     );
 
     await page.goto("/session/sess-a");
-    const toast = page.getByRole("alert").filter({ hasText: "Approve?" });
-    await expect(toast).toBeVisible({ timeout: 10_000 });
-    await toast.click();
+    const line = page.getByTestId("error-line").filter({ hasText: "Approve?" });
+    await line.getByRole("button", { name: "Open" }).click({ timeout: 10_000 });
     await expect(page).toHaveURL("/plugins/acme.kit/board?link=ab12");
     await expect.poll(() => linkReports(page)).toEqual(["context:ab12"]);
   });

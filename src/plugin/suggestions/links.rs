@@ -11,10 +11,10 @@ use std::sync::Mutex;
 static STARTING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Keeps a Session id in the in-flight set until the start settles or is dropped.
-pub(crate) struct Starting(String);
+pub struct Starting(String);
 
 /// Marks `session_id` as being provisioned by this process.
-pub(crate) fn mark_starting(session_id: &str) -> Starting {
+pub fn mark_starting(session_id: &str) -> Starting {
     STARTING
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -29,7 +29,7 @@ impl Drop for Starting {
     }
 }
 
-pub(crate) fn is_starting(session_id: &str) -> bool {
+pub fn is_starting(session_id: &str) -> bool {
     STARTING
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -39,7 +39,7 @@ pub(crate) fn is_starting(session_id: &str) -> bool {
 
 /// How the Session behind a link was started.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StartedVia {
+pub enum StartedVia {
     /// `POST /api/suggestions/start`: the preset's own prompt, agent and project.
     /// Holds the exact prompt it sent, so a preset edited later cannot change it.
     Start(Option<String>),
@@ -48,7 +48,7 @@ pub(crate) enum StartedVia {
 }
 
 impl StartedVia {
-    pub(crate) fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Start(_) => "start",
             Self::Wizard => "wizard",
@@ -65,7 +65,7 @@ impl StartedVia {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Claim {
+pub enum Claim {
     Won,
     /// A live Session already holds the link.
     Session(String),
@@ -76,13 +76,13 @@ pub(crate) enum Claim {
 /// Where an auto-started Session came from: the kind that asked for it, and
 /// the Project path it was admitted under, which is what its limit counts.
 #[derive(Clone, Debug)]
-pub(crate) struct AutoOrigin {
+pub struct AutoOrigin {
     pub criterion: String,
     pub project_path: String,
 }
 
 /// The Session a create claims a link for, and how it came to exist.
-pub(crate) struct Start<'a> {
+pub struct Start<'a> {
     /// Named before the Session is created.
     pub session_id: &'a str,
     pub via: StartedVia,
@@ -94,7 +94,7 @@ pub(crate) struct Start<'a> {
 /// over when its Session is not `is_live` (trashed or gone; asked inside the
 /// claim, so the answer is not older than the row) and its claim is no longer in
 /// flight.
-pub(crate) fn claim_link(
+pub fn claim_link(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -194,7 +194,7 @@ fn record_auto(
 }
 
 /// A primary link: the item, its Session and how that Session was started.
-pub(crate) struct Link {
+pub struct Link {
     pub provider_id: String,
     pub item_id: String,
     pub session_id: String,
@@ -203,7 +203,7 @@ pub(crate) struct Link {
 
 /// Every primary link of `profile`. A claim still provisioning names a Session
 /// that is not recorded yet, so a join to live Sessions drops it.
-pub(crate) fn links(conn: &Connection, profile: &str) -> rusqlite::Result<Vec<Link>> {
+pub fn links(conn: &Connection, profile: &str) -> rusqlite::Result<Vec<Link>> {
     conn.prepare(
         "SELECT provider_id, item_id, holder, started_via, started_prompt
          FROM suggestion_links WHERE profile = ?1",
@@ -225,7 +225,7 @@ pub(crate) fn links(conn: &Connection, profile: &str) -> rusqlite::Result<Vec<Li
 }
 
 /// Marks the claim of `session_id` as a created Session.
-pub(crate) fn settle_link(
+pub fn settle_link(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -245,7 +245,7 @@ pub(crate) fn settle_link(
 }
 
 /// Frees the claim of `session_id` after its start failed, so Try again can take it.
-pub(crate) fn release_link(
+pub fn release_link(
     conn: &Connection,
     profile: &str,
     provider_id: &str,

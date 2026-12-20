@@ -135,14 +135,14 @@ pub enum TranscriptDelta<
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct UnfinishedToolOutput<Text = String> {
+pub struct UnfinishedToolOutput<Text = String> {
     pub tool_call_id: Text,
     pub text: Text,
     pub(crate) first_seq: u64,
 }
 
-#[derive(Default)]
-pub(crate) struct RetainedTranscript {
+#[derive(Debug, Default)]
+pub struct RetainedTranscript {
     pub rows: Vec<TranscriptRow>,
     pub row_seq: std::collections::HashMap<String, u64>,
     pub tool_start_seq: std::collections::HashMap<String, u64>,
@@ -237,7 +237,7 @@ impl TranscriptModel {
         }
     }
 
-    pub(crate) fn hold_no_prior_rows(&mut self) {
+    pub fn hold_no_prior_rows(&mut self) {
         self.inner.prior_rows_unseen = true;
     }
 
@@ -253,11 +253,11 @@ impl TranscriptModel {
         reducer::infallible(self.inner.observe_prior(seq, event::memory(event)));
     }
 
-    pub(crate) fn set_unprompted_turn(&mut self, turn: Option<u64>) {
+    pub fn set_unprompted_turn(&mut self, turn: Option<u64>) {
         self.inner.unprompted_turn = turn;
     }
 
-    pub(crate) fn set_imported(&mut self, imported: Option<bool>) {
+    pub fn set_imported(&mut self, imported: Option<bool>) {
         self.inner.imported = imported;
     }
 
@@ -311,7 +311,7 @@ pub(crate) fn merge_tool_start(prev: &ToolCall, incoming: &ToolCall) -> ToolCall
 
 /// Reconcile one server-folded row into a client's rows by id, merging a
 /// repeated tool start (the twin of the web's `mergeServerRows` step).
-pub(crate) fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: TranscriptRow) {
+pub fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: TranscriptRow) {
     let Some(idx) = rows.iter().position(|r| r.id == incoming.id) else {
         if let Some(start) = placeholder_start(&incoming) {
             if !rows.iter().any(|r| r.id == start.id) {
@@ -329,7 +329,7 @@ pub(crate) fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: Tra
 /// already held, so merging N rows costs one scan instead of N. A connect
 /// replays the session's entire transcript, so the per-row scan made every
 /// structured mount quadratic in the session's length.
-pub(crate) fn merge_transcript_rows(
+pub fn merge_transcript_rows(
     rows: &mut Vec<TranscriptRow>,
     incoming: impl IntoIterator<Item = TranscriptRow>,
 ) {
@@ -394,7 +394,7 @@ fn placeholder_start(row: &TranscriptRow) -> Option<TranscriptRow> {
 /// precedes it in the older page, as in a page overlapping the held rows;
 /// otherwise it is a placeholder the newer page synthesized, and moves to its
 /// older page position. Any other repeat keeps the held row where it is.
-pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<TranscriptRow>) {
+pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<TranscriptRow>) {
     use std::collections::{HashMap, HashSet};
 
     let mut seen = HashSet::new();
@@ -484,7 +484,7 @@ fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
 }
 
 /// Replace the row with `row.id` by the server's full row, appending when absent.
-pub(crate) fn patch_transcript_row(rows: &mut Vec<TranscriptRow>, row: TranscriptRow) {
+pub fn patch_transcript_row(rows: &mut Vec<TranscriptRow>, row: TranscriptRow) {
     match rows.iter().position(|r| r.id == row.id) {
         Some(idx) => rows[idx] = row,
         None => rows.push(row),

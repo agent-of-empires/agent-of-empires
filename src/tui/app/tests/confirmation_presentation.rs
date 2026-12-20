@@ -416,16 +416,12 @@ async fn home_visible_mouse_discard_restores_the_actual_theme_preview() {
 #[tokio::test]
 #[serial_test::serial]
 async fn home_pending_frame_cannot_route_mouse_to_reordered_sessions() {
-    use crate::session::config::{ClickAction, GroupByMode, SortOrder};
+    use crate::session::config::{GroupByMode, SortOrder};
     use crate::session::{Instance, Item, Status, Storage, View};
 
     let root = tempfile::tempdir().unwrap();
     let _home = crate::session::test_support::isolate_app_dir_at(root.path());
     crate::session::get_profile_dir("test").unwrap();
-    crate::session::config::update_config(|config| {
-        config.session.click_action = ClickAction::SelectOnly;
-    })
-    .unwrap();
     let rows: Vec<_> = ["Painted A", "Painted B", "Painted C"]
         .into_iter()
         .enumerate()
@@ -549,7 +545,10 @@ async fn home_pending_frame_cannot_route_mouse_to_reordered_sessions() {
     crate::tui::terminal_output::request_redraw();
     app.draw(&mut terminal).unwrap();
     present(&mut app, &mut terminal, &mut master, &mut emitted);
-    assert!(app.home.handle_click(col, screen_row).is_none());
+    assert_eq!(
+        app.home.handle_click(col, screen_row),
+        Some(Action::EnterLiveSend(rows[1].id.clone()))
+    );
     assert_eq!(
         app.home.selected_session.as_deref(),
         Some(rows[1].id.as_str())

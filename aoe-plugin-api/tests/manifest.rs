@@ -1501,6 +1501,107 @@ fn hooks_declarations_are_validated() {
 }
 
 #[test]
+fn named_group_hooks_need_api_58_and_refuse_waiting_tools() {
+    let named = HOOKS
+        .replace("json_settings", "json_named_groups")
+        .replace("waiting_tools = [\"AskUserQuestion\"]\n", "");
+    // A json_settings declaration, so only the identity field needs API 58.
+    let root = HOOKS.replace(
+        "status = \"waiting\"",
+        "status = \"waiting\"\nidentity_field = \"root_conversation_id\"",
+    );
+    let invocation = HOOKS.replace("\"PreToolUse\"", "\"PreInvocation\"");
+    for body in [&named, &root, &invocation] {
+        let errors = invalid(57, &agent(body)).join("\n");
+        assert!(
+            errors.contains("require api_version >= 58"),
+            "{body}: {errors}"
+        );
+        parse(58, &agent(body));
+    }
+    let waiting = invalid(
+        58,
+        &agent(&HOOKS.replace("json_settings", "json_named_groups")),
+    );
+    assert!(
+        waiting
+            .iter()
+            .any(|error| error.contains("waiting_tools is not supported")),
+        "{waiting:?}"
+    );
+}
+
+#[test]
+fn home_trust_files_and_list_appends_need_api_59() {
+    let home = TRUST
+        .replace("config_dir_or_home", "home")
+        .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", "")
+        .replace(".example.json", ".example/cli/settings.json");
+    let append = TRUST
+        .replace("/projects/{path}/trusted", "/trustedWorkspaces/-")
+        .replace("value = true", "value = \"{path}\"");
+    for body in [&home, &append] {
+        let errors = invalid(58, &agent(body)).join("\n");
+        assert!(
+            errors.contains("require api_version >= 59"),
+            "{body}: {errors}"
+        );
+        parse(59, &agent(body));
+    }
+    for (body, want) in [
+        (
+            TRUST.replace("config_dir_or_home", "home"),
+            "not supported with location",
+        ),
+        (home.replace(".example/cli", "../cli"), "trust.file"),
+        (
+            append.replace("value = \"{path}\"", "value = true"),
+            "trust.value must be",
+        ),
+        (
+            append.replace("/trustedWorkspaces/-", "/-"),
+            "trust.pointer",
+        ),
+    ] {
+        let errors = invalid(59, &agent(&body)).join("\n");
+        assert!(errors.contains(want), "{want}: {errors}");
+    }
+
+    // In either direction, with the hooks file moved by its variable (so only the host
+    // paths meet) or not (so the sandbox paths meet too).
+    for variable in ["config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", ""] {
+        for (hooks, trust, ok) in [
+            ("a/hooks.json", "a/hooks.json/trust.json", false),
+            ("a/b.json/hooks.json", "a/b.json", false),
+            ("a/hooks.json", "a/hooks.json", false),
+            ("a/hooks.json", "a/hooks.json.d/trust.json", true),
+            ("a/hooks.json", "a/trust.json", true),
+        ] {
+            let hooks_table = HOOKS
+                .replace(".example/settings.json", hooks)
+                .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", variable);
+            let trust_table = home.replace(".example/cli/settings.json", trust);
+            let body = agent(&format!("{hooks_table}{trust_table}"));
+            match PluginManifest::from_toml_str(&manifest(59, &body)) {
+                Ok(_) => assert!(ok, "{hooks} and {trust} overlap"),
+                Err(error) => {
+                    assert!(!ok, "{hooks} and {trust}: {error}");
+                    assert!(
+                        error.to_string().contains("or one below the other"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Only the default paths meet here: one variable moves both files into one directory.
+    let relocated =
+        format!("{HOOKS}{TRUST}").replace(".example/settings.json", ".example.json/settings.json");
+    parse(28, &agent(&relocated));
+}
+
+#[test]
 fn trust_declarations_are_validated() {
     let with = |from: &str, to: &str| agent(&TRUST.replace(from, to));
     let pointers = [
@@ -1587,14 +1688,14 @@ fn declaration_bounds_each_reject() {
     let cases: Vec<(String, &str)> = vec![
         (
             home_relative(".example.json/settings.json"),
-            "must not be, or contain, the sandbox path",
+            "or one below the other",
         ),
         (
             agent(&format!(
                 "{HOOKS}{}",
                 TRUST.replace(".example.json", "settings.json")
             )),
-            "must not be, or contain, the sandbox path",
+            "or one below the other",
         ),
         (
             hooks_with(".example/settings.json", &long_path),
@@ -1835,7 +1936,7 @@ fn acp_declaration_is_gated_and_round_trips() {
 
 #[test]
 fn acp_declaration_rejects_bad_fields() {
-    let cases: [(&str, &str, &str); 41] = [
+    let cases: [(&str, &str, &str); 42] = [
         ("id = \"example\"", "id = \"Bad Id\"", "acp.id"),
         ("id = \"example\"", "id = \"\"", "acp.id"),
         ("[\"example-cli\"]", "[\"example\"]", "aliases"),
@@ -1877,6 +1978,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("steering = \"1.1.0\"", "fork = \"1.1.0\"", "capability_min_versions"),
         ("id = \"plan\"", "id = \"\"", "profile.modes"),
         ("approval_class = \"guarded\"\n", "approval_class = \"guarded\"\n[[agent_integrations.acp.profile.modes]]\nid = \"plan\"\napproval_class = \"interactive\"\n", "profile.modes"),
+        ("[[agent_integrations.acp.profile.modes]]", "[agent_integrations.acp.profile]\ninitial_mode = \"build\"\n[[agent_integrations.acp.profile.modes]]", "must name a declared"),
     ];
     for (from, to, want) in cases {
         assert!(ACP.contains(from), "{from}");
@@ -1886,6 +1988,19 @@ fn acp_declaration_rejects_bad_fields() {
             "{to}: {errors:?}"
         );
     }
+}
+
+#[test]
+fn acp_initial_mode_requires_api_60() {
+    let body = acp_body(&ACP.replace(
+        "[[agent_integrations.acp.profile.modes]]",
+        "[agent_integrations.acp.profile]\ninitial_mode = \"plan\"\n[[agent_integrations.acp.profile.modes]]",
+    ));
+    let acp = parse(60, &body).agent_integrations[0].acp.clone().unwrap();
+    assert_eq!(acp.profile.initial_mode.as_deref(), Some("plan"));
+    let errors = invalid(59, &body);
+    let want = "acp.profile.initial_mode requires api_version >= 60";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
 }
 
 #[test]

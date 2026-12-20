@@ -171,7 +171,7 @@ pub fn commands_for_transition(old: Status, new: Status, config: &StatusHookConf
 }
 
 #[derive(Default)]
-pub(crate) struct StatusHooks {
+pub struct StatusHooks {
     state: Arc<Mutex<DebounceState>>,
 }
 
@@ -183,7 +183,7 @@ struct DebounceState {
 }
 
 impl StatusHooks {
-    pub(crate) fn reconcile(
+    pub fn reconcile(
         &self,
         rows: &[crate::daemon::SessionResponse],
         configs: &HashMap<String, StatusHookConfig>,
@@ -214,7 +214,7 @@ impl StatusHooks {
         }
     }
 
-    pub(crate) fn prepare_transition(
+    pub fn prepare_transition(
         &self,
         mut context: StatusHookContext,
         config: &StatusHookConfig,
@@ -349,7 +349,6 @@ fn run_hook_command_blocking(
         &mut build_command(command, context, project_path),
         HOOK_COMMAND_TIMEOUT,
         Some(shutdown),
-        crate::process::ProcessGroupCleanup::Always,
     )? {
         Some(status) if status.success() => Ok(status),
         Some(status) => Err(std::io::Error::other(format!(
@@ -398,7 +397,7 @@ fn recorded_launches() -> &'static std::sync::Mutex<Vec<RecordedLaunch>> {
     LAUNCHES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub fn take_recorded_launches() -> Vec<RecordedLaunch> {
     std::mem::take(&mut *recorded_launches().lock().unwrap())
 }

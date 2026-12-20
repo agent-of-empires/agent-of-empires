@@ -111,7 +111,7 @@ impl DeletionResult {
     }
 }
 
-pub(crate) struct TrashPurgeConsent {
+pub struct TrashPurgeConsent {
     pub trashed_at: crate::time::Timestamp,
     pub trash_lifecycle_id: String,
     pub lifecycle_generation: u64,
@@ -126,7 +126,7 @@ impl TrashPurgeConsent {
     }
 }
 
-pub(crate) fn drop_failed_purge(
+pub fn drop_failed_purge(
     store: &dyn SessionStore,
     id: &str,
     consent: &TrashPurgeConsent,
@@ -156,7 +156,7 @@ pub(crate) fn drop_failed_purge(
 }
 
 /// Membership captured by a successful group-ungroup commit, before claiming purge.
-pub(crate) struct PurgeSelection {
+pub struct PurgeSelection {
     pub profile: String,
     pub group_path: String,
     pub lifecycle_generation: u64,
@@ -171,7 +171,7 @@ impl PurgeSelection {
 /// Owned purge transition. The durable reservation spans hooks, teardown, and
 /// final commit. The lifecycle flock is deliberately released around hooks and
 /// reacquired before any irreversible work.
-pub(crate) struct PurgeTransaction<S: SessionStore + 'static> {
+pub struct PurgeTransaction<S: SessionStore + 'static> {
     store: Option<S>,
     request: Option<DeletionRequest>,
     selection: Option<PurgeSelection>,
@@ -185,7 +185,7 @@ pub(crate) struct PurgeTransaction<S: SessionStore + 'static> {
 /// A purge whose journal ownership and row removal are durable. Exclusion
 /// is released while its captured producer retires, then reacquired for cleanup.
 #[must_use = "committed purge sidecars must be finished"]
-pub(crate) struct CommittedPurge<S: SessionStore> {
+pub struct CommittedPurge<S: SessionStore> {
     store: S,
     request: DeletionRequest,
     owner: super::purge_owners::PurgeOwner,
@@ -336,8 +336,14 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
             .expect("active purge owns its request")
     }
 
-    pub(crate) fn instance(&self) -> &Instance {
+    pub fn instance(&self) -> &Instance {
         &self.request().instance
+    }
+
+    pub fn retained_worktree_path(&self) -> Option<&str> {
+        let request = self.request();
+        (!request.delete_worktree && request.instance.has_managed_worktree_or_workspace())
+            .then_some(request.instance.project_path.as_str())
     }
 
     fn adopt_row(&mut self, mut row: Instance) {
@@ -349,7 +355,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         request.instance = row;
     }
 
-    pub(crate) fn reserve_selected_trash(
+    pub fn reserve_selected_trash(
         backend: S,
         request: DeletionRequest,
         selection: Option<PurgeSelection>,
@@ -367,7 +373,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
     }
 
     /// Transfer only this creation's launch reservation into rollback ownership.
-    pub(crate) fn reserve_failed_creation(
+    pub fn reserve_failed_creation(
         backend: S,
         request: DeletionRequest,
         generation: u64,
@@ -553,7 +559,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         Ok(Ok(transaction))
     }
     /// Resolve defaults after reservation from the complete authoritative snapshot.
-    pub(crate) fn resolve_cleanup_defaults(mut self) -> Result<Self> {
+    pub fn resolve_cleanup_defaults(mut self) -> Result<Self> {
         let config = self.effective_cleanup_config()?;
         let instance = &self.request().instance;
         let managed = instance.has_managed_worktree_or_workspace();
@@ -570,7 +576,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
     }
 
     /// Resolve cleanup from the reserved row's effective config, honoring the caller's explicit intent.
-    pub(crate) fn resolve_cleanup_intent(mut self, intent: &CleanupIntent) -> Result<Self> {
+    pub fn resolve_cleanup_intent(mut self, intent: &CleanupIntent) -> Result<Self> {
         let config = self.effective_cleanup_config()?;
         let instance = &self.request().instance;
         let managed = instance.has_managed_worktree_or_workspace();
@@ -600,7 +606,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         Ok(config)
     }
 
-    pub(crate) fn with_additional_protection(mut self, protection: CleanupProtection) -> Self {
+    pub fn with_additional_protection(mut self, protection: CleanupProtection) -> Self {
         self.additional_protection = Some(protection);
         self
     }
@@ -980,7 +986,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         self.complete_inner(|_, _| Ok(()))
     }
 
-    pub(crate) fn complete_creation_rollback<'a>(
+    pub fn complete_creation_rollback<'a>(
         self,
         created: impl IntoIterator<Item = &'a super::builder::CreatedWorktree>,
     ) -> DeletionResult {
@@ -1010,7 +1016,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
 
 impl<S: SessionStore> CommittedPurge<S> {
     /// The callback owns native bookkeeping cleanup only after physical exit and authority checks.
-    pub(crate) fn finish(mut self, cleanup: impl FnOnce(&str, &S) -> Result<()>) -> DeletionResult {
+    pub fn finish(mut self, cleanup: impl FnOnce(&str, &S) -> Result<()>) -> DeletionResult {
         self.release_retirement_exclusion();
         let exclusion = (|| -> Result<_> {
             let identity = super::acquire_session_identity_lock()?;
@@ -1080,12 +1086,12 @@ impl<S: SessionStore> CommittedPurge<S> {
     }
 
     /// Recovery retains its short preparation fence until the caller freezes its retirement target.
-    pub(crate) fn release_retirement_exclusion(&mut self) {
+    pub fn release_retirement_exclusion(&mut self) {
         drop(self.retirement_exclusion.take());
     }
 
     /// Freeze recovery retirement while its absent-row and owner preparation fence still holds.
-    pub(crate) fn capture_retirement_target(
+    pub fn capture_retirement_target(
         &mut self,
         capture: impl FnOnce(&str) -> Result<crate::acp::supervisor::RetirementTarget>,
     ) -> Result<crate::acp::supervisor::RetirementTarget> {
@@ -1095,22 +1101,22 @@ impl<S: SessionStore> CommittedPurge<S> {
         Ok(target)
     }
 
-    pub(crate) fn session_id(&self) -> &str {
+    pub fn session_id(&self) -> &str {
         &self.request.session_id
     }
 
-    pub(crate) fn is_structured(&self) -> bool {
+    pub fn is_structured(&self) -> bool {
         self.request.instance.is_structured()
     }
 
-    pub(crate) fn ensure_retirement_target(
+    pub fn ensure_retirement_target(
         &self,
         target: &mut crate::acp::supervisor::RetirementTarget,
     ) -> Result<()> {
         self.owner.ensure_retirement_target(target)
     }
 
-    pub(crate) fn complete_retirement(
+    pub fn complete_retirement(
         &mut self,
         target: &crate::acp::supervisor::RetirementTarget,
     ) -> Result<()> {
@@ -1119,7 +1125,7 @@ impl<S: SessionStore> CommittedPurge<S> {
 
     /// Durable journal token of the owner backing this purge, so a caller can
     /// record that it already attempted this owner during a recovery pass.
-    pub(crate) fn owner_token(&self) -> &str {
+    pub fn owner_token(&self) -> &str {
         self.owner.token()
     }
 }
@@ -1127,7 +1133,7 @@ impl<S: SessionStore> CommittedPurge<S> {
 /// Rebuild the first committed owner whose row is absent and token unattempted.
 /// Hold identity and lifecycle exclusion only through synchronous retirement target capture.
 /// Both are released before retirement awaits; cleanup reacquires and revalidates them.
-pub(crate) fn recover_committed_purge(
+pub fn recover_committed_purge(
     attempted: &mut HashSet<String>,
 ) -> Result<Option<CommittedPurge<Storage>>> {
     for plan in super::purge_owners::recovery_plans()? {
@@ -1286,7 +1292,7 @@ fn is_protected_default_branch(main_repo: &Path, branch: &str) -> bool {
 }
 
 /// Finish runtime cleanup after the session row is durably absent.
-pub(crate) fn cleanup_abandoned_session(instance: Instance) {
+pub fn cleanup_abandoned_session(instance: Instance, keep_container: bool) {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         instance.kill_all_tmux_sessions_without_lifecycle_row()
     })) {
@@ -1298,10 +1304,11 @@ pub(crate) fn cleanup_abandoned_session(instance: Instance) {
             tracing::error!(target: "session.delete", session_id = %instance.id, ?panic, "abandoned purge tmux teardown panicked")
         }
     }
-    if instance
-        .sandbox_info
-        .as_ref()
-        .is_some_and(|sandbox| sandbox.enabled)
+    if !keep_container
+        && instance
+            .sandbox_info
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.enabled)
     {
         let container = DockerContainer::from_session_id(&instance.id);
         if let crate::containers::Teardown::Failed(error) = container.teardown(&instance.id) {
@@ -1331,14 +1338,14 @@ fn other_sessions_paths(instances: &[Instance], except_ids: &[&str]) -> Vec<Path
 }
 
 /// The paths sessions outside a deletion use, across every profile.
-pub(crate) enum PathsInUse {
+pub enum PathsInUse {
     Known(Vec<PathBuf>),
     /// Some store could not be read, so every path must be assumed in use.
     Unknown(String),
 }
 
 impl PathsInUse {
-    pub(crate) fn covers(&self, root: &Path) -> bool {
+    pub fn covers(&self, root: &Path) -> bool {
         match self {
             Self::Known(paths) => {
                 let canonical_root = canonicalize_or_raw(root);
@@ -1395,7 +1402,7 @@ fn scan_paths_in_use(storages: &[Storage], except_ids: &[&str]) -> PathsInUse {
 }
 
 /// Unlocked snapshot of [`PathsInUse`], for a preflight that the teardown re-checks under lock.
-pub(crate) fn paths_in_use_except(except_ids: &[&str]) -> PathsInUse {
+pub fn paths_in_use_except(except_ids: &[&str]) -> PathsInUse {
     match all_profile_storages() {
         Ok((_, storages)) => scan_paths_in_use(&storages, except_ids),
         Err(reason) => PathsInUse::Unknown(reason),

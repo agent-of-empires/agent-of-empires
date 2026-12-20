@@ -52,7 +52,8 @@ enum ReplayKind {
     RetainedSnapshot,
 }
 
-pub(crate) struct RetainedReplay {
+#[derive(Debug)]
+pub struct RetainedReplay {
     pub transcript: crate::acp::transcript::RetainedTranscript,
     pub highest_seq: u64,
     pub incomplete: bool,
@@ -69,7 +70,7 @@ pub struct PromptDispatchWire {
     /// The queue row's id, present only on `queued`.
     #[serde(default)]
     pub queued_id: Option<String>,
-    pub(crate) outcome: Option<PromptReplayOutcome>,
+    pub outcome: Option<PromptReplayOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
@@ -84,7 +85,7 @@ pub enum PromptDispositionWire {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PromptReplayOutcome {
+pub enum PromptReplayOutcome {
     Queued,
     Delivered,
     Cleared,
@@ -436,7 +437,7 @@ impl HttpClient {
     }
 
     /// Read through the first page's high-water mark, tolerating live appends.
-    pub(crate) async fn replay_retained_snapshot_since(
+    pub async fn replay_retained_snapshot_since(
         &self,
         session_id: &str,
         since: u64,
@@ -1178,11 +1179,11 @@ impl HttpClient {
         }
     }
 
-    pub(crate) async fn daemon_client(&self) -> Result<crate::daemon::DaemonClient, HttpError> {
+    pub async fn daemon_client(&self) -> Result<crate::daemon::DaemonClient, HttpError> {
         self.daemon_client_with(false).await
     }
 
-    pub(crate) async fn runtime_mutation_client(
+    pub async fn runtime_mutation_client(
         &self,
     ) -> Result<
         (

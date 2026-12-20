@@ -66,11 +66,11 @@ pub use mcp_auth::{
 pub use plugin_settings::resolve_options;
 pub use plugins::{
     apply_plugin_update, dismiss_plugin_update, invoke_plugin_action, invoke_plugin_command,
-    invoke_plugin_provider_call, list_plugins, mint_plugin_page_ticket, plugin_commands,
-    plugin_details, plugin_discover, plugin_job_status, plugin_pane, plugin_sessions,
-    plugin_ui_state, plugin_update_preview, plugin_updates, preview_plugin_install,
-    restart_plugin_worker, serve_plugin_icon, serve_plugin_page, set_plugin_enabled,
-    start_plugin_install, start_plugin_uninstall,
+    invoke_plugin_provider_call, list_plugins, mint_plugin_page_ticket, open_plugin_page_terminal,
+    plugin_commands, plugin_details, plugin_discover, plugin_job_status, plugin_pane,
+    plugin_sessions, plugin_ui_state, plugin_update_preview, plugin_updates,
+    preview_plugin_install, restart_plugin_worker, serve_plugin_icon, serve_plugin_page,
+    set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
 pub use replaced_binary::{report_replaced_binary, restart_daemon};
@@ -770,6 +770,7 @@ mod tests {
                 "invoke_plugin_action",
                 "invoke_plugin_command",
                 "invoke_plugin_provider_call",
+                "open_plugin_page_terminal",
                 "preview_plugin_install",
                 "restart_plugin_worker",
                 "set_plugin_enabled",
@@ -1868,6 +1869,7 @@ mod tests {
             ("PUT", "/api/suggestions/mappings"),
             ("POST", "/api/plugins/missing/action"),
             ("POST", "/api/plugins/missing/provider-calls/x"),
+            ("POST", "/api/plugins/missing/pages/x/terminal"),
             ("PATCH", "/api/setup"),
             ("POST", "/api/app-state/dismiss-update"),
             ("PATCH", "/api/app-state/web-ui-state"),

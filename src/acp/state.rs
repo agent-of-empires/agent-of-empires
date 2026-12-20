@@ -165,7 +165,7 @@ pub use aoe_daemon_client::RateLimitInfo;
 pub(super) const AGENT_TEXT_MAX_CHARS: usize = 200;
 
 /// Recognize a provider quota notice without interpreting its reset time.
-pub(crate) fn rate_limit_from_agent_text(text: &str) -> Option<RateLimitInfo> {
+pub fn rate_limit_from_agent_text(text: &str) -> Option<RateLimitInfo> {
     let text = text.trim();
     if text.is_empty() || text.contains('\n') || text.chars().count() > AGENT_TEXT_MAX_CHARS {
         return None;
@@ -1064,7 +1064,7 @@ pub struct DiffComment {
 }
 
 /// Terminal park reason once rate-limit auto-resume exhausts its redelivery budget.
-pub(crate) const RATE_LIMIT_EXHAUSTED_RETRIES_REASON: &str = "rate_limit_exhausted_retries";
+pub const RATE_LIMIT_EXHAUSTED_RETRIES_REASON: &str = "rate_limit_exhausted_retries";
 
 /// A state mutation, persisted verbatim in the event log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1533,7 +1533,7 @@ impl AcpState {
         }
     }
 
-    pub(crate) fn prompt_failed(&self) -> bool {
+    pub fn prompt_failed(&self) -> bool {
         matches!(
             self.sidebar_phase,
             SidebarPhase::PromptFailed | SidebarPhase::PromptFailedDisconnected
@@ -2058,7 +2058,7 @@ impl AcpState {
         self.session_notices.retain(|n| n.id == degraded);
     }
 
-    pub(crate) fn clear_turn_token(&mut self) {
+    pub fn clear_turn_token(&mut self) {
         self.turn_seq = None;
         self.turn_identity = None;
     }
@@ -2306,11 +2306,11 @@ fn replace_if_some<T>(slot: &mut Option<T>, value: Option<T>) {
 }
 
 /// Event fixtures shared by every module that folds the log.
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     use super::Event;
 
-    pub(crate) fn prompt(text: &str) -> Event {
+    pub fn prompt(text: &str) -> Event {
         Event::UserPromptSent {
             merged_prompt_ids: Vec::new(),
             prompt_id: None,
@@ -2323,20 +2323,21 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn chunk(text: &str) -> Event {
+    pub fn chunk(text: &str) -> Event {
         Event::AgentMessageChunk {
             text: text.into(),
             message_id: None,
         }
     }
 
-    pub(crate) fn stopped(reason: &str) -> Event {
+    pub fn stopped(reason: &str) -> Event {
         Event::Stopped {
             reason: reason.into(),
             initiator: None,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn tool_started(id: &str) -> Event {
         Event::ToolCallStarted {
             tool_call: super::ToolCall {
@@ -2353,6 +2354,7 @@ pub(crate) mod test_support {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn form_elicitation(tool_call_id: &str) -> Event {
         Event::ElicitationRequested {
             elicitation: crate::acp::elicitations::Elicitation {
@@ -2372,6 +2374,7 @@ pub(crate) mod test_support {
 
     /// Every field of a fold, with `updated_at` (the wall clock of the last
     /// apply) cleared.
+    #[cfg(test)]
     pub(crate) fn comparable(state: &super::AcpState) -> String {
         let mut state = state.clone();
         state.updated_at = crate::time::Timestamp::default();

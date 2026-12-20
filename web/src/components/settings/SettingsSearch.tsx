@@ -9,6 +9,8 @@ interface Props {
   schema: SettingsFieldDescriptor[];
   /** The pages Settings shows, which give every hit its location. */
   sidebar: readonly SidebarItem[];
+  /** The installed plugins, each with a page of its own. */
+  plugins?: readonly { id: string; name: string }[];
   loading: boolean;
   onJump: (hit: SettingsSearchHit) => void;
 }
@@ -24,6 +26,16 @@ function filter(value: string, search: string, keywords?: string[]): number {
   const query = search.trim().toLowerCase();
   const key = value.slice(0, value.indexOf(" "));
   if (query && key.toLowerCase() === query) return 2;
+  // A plugin's name leads to its page, ahead of the settings that carry the name in their keys.
+  if (
+    query &&
+    key.startsWith("page:plugins/") &&
+    value
+      .slice(key.length + 1)
+      .toLowerCase()
+      .startsWith(query)
+  )
+    return 1.5;
   const score = defaultFilter(value, search, keywords);
   return /^(page|row):/.test(key) && score < PAGE_AND_ROW_FLOOR ? 0 : score;
 }
@@ -85,9 +97,12 @@ function SearchEmpty({ query, onClear }: { query: string; onClear: () => void })
 }
 
 // Fuzzy settings search over pages, hand-written rows and schema fields; selecting a hit jumps to it.
-export function SettingsSearch({ schema, sidebar, loading, onJump }: Props) {
+export function SettingsSearch({ schema, sidebar, plugins, loading, onJump }: Props) {
   const [query, setQuery] = useState("");
-  const index = useMemo(() => buildSettingsSearchIndex(schema, sidebar), [schema, sidebar]);
+  const index = useMemo(
+    () => buildSettingsSearchIndex(schema, sidebar, undefined, plugins),
+    [schema, sidebar, plugins],
+  );
   const open = query.trim().length > 0;
   const countId = useId();
   const input = useRef<HTMLInputElement>(null);

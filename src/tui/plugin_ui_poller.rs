@@ -129,8 +129,7 @@ impl PluginUiPoller {
 /// Ephemeral view of the active daemon's plugin contributions. The poller
 /// clears it when the daemon is genuinely gone, keeps the last good snapshot on
 /// transient failures, and stops on a rejected bearer token. The worker thread
-/// and its runtime spawn lazily on the first refresh, so a `HomeView` with no
-/// sessions (and any test fixture) never spawns one.
+/// and its runtime spawn lazily on the first refresh, so a test fixture never spawns one.
 pub(crate) struct PluginUiState {
     pub(crate) snapshot: UiSnapshot,
     poller: Option<PluginUiPoller>,
@@ -140,12 +139,8 @@ pub(crate) struct PluginUiState {
 }
 
 impl PluginUiState {
-    pub(crate) fn request_refresh(&mut self, has_sessions: bool) {
-        if self.stopped
-            || !has_sessions
-            || self.pending
-            || self.last_refresh.elapsed() < REFRESH_INTERVAL
-        {
+    pub(crate) fn request_refresh(&mut self) {
+        if self.stopped || self.pending || self.last_refresh.elapsed() < REFRESH_INTERVAL {
             return;
         }
         self.poller
@@ -164,7 +159,8 @@ impl PluginUiState {
                 self.pending = false;
                 match update.status {
                     PluginUiFetch::Snapshot(snapshot) => {
-                        let changed = self.snapshot.entries != snapshot.entries;
+                        let changed = self.snapshot.entries != snapshot.entries
+                            || self.snapshot.terminal_pages != snapshot.terminal_pages;
                         self.snapshot = snapshot;
                         changed
                     }
@@ -174,9 +170,10 @@ impl PluginUiState {
                     // The daemon is genuinely gone; drop row badges rather than
                     // keep stale ones for a dead local daemon.
                     PluginUiFetch::NoDaemon => {
-                        let had_entries = !self.snapshot.entries.is_empty();
+                        let shown = !self.snapshot.entries.is_empty()
+                            || !self.snapshot.terminal_pages.is_empty();
                         self.snapshot = UiSnapshot::default();
-                        had_entries
+                        shown
                     }
                     // A rejected bearer token cannot recover here; stop instead
                     // of hammering the auth path every 3 seconds.

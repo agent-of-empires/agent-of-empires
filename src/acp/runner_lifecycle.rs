@@ -66,7 +66,7 @@ impl RunnerIdentity {
 /// Frozen authority for native processes outside the runner's process group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub(crate) enum PrimeOwnership {
+pub enum PrimeOwnership {
     #[default]
     Unresolved,
     NotPrime,
@@ -159,7 +159,7 @@ pub(crate) struct StopCompletion {
 
 /// Who publishes a stop's closing `Stopped`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopTerminal {
+pub enum StopTerminal {
     Publish,
     /// A restart carries the pending prompts to its replacement worker, which
     /// ends the turn. A later real stop takes this over.
@@ -252,7 +252,7 @@ pub(crate) struct AdapterRetirementRoute {
 }
 
 /// Holds an admission unsettled until its prompt's publication ends.
-pub(crate) struct AdmissionGuard(Arc<Construction>);
+pub struct AdmissionGuard(Arc<Construction>);
 
 impl Drop for AdmissionGuard {
     fn drop(&mut self) {
@@ -264,13 +264,13 @@ impl Drop for AdmissionGuard {
 
 impl Lease {
     /// When this epoch was admitted or last became running, in ms since the Unix epoch.
-    pub(crate) fn idle_baseline_ms(&self) -> i64 {
+    pub fn idle_baseline_ms(&self) -> i64 {
         self.construction
             .idle_baseline_ms
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn admissions(&self) -> u64 {
+    pub fn admissions(&self) -> u64 {
         self.construction
             .admissions
             .load(std::sync::atomic::Ordering::Acquire)
@@ -279,23 +279,23 @@ impl Lease {
     /// Whether an admitted prompt is still being published. Read after
     /// [`Self::admissions`]: an admission that count missed fails a stop
     /// observed with it, and one it saw is either settled or reported here.
-    pub(crate) fn has_unsettled_admission(&self) -> bool {
+    pub fn has_unsettled_admission(&self) -> bool {
         self.construction
             .unsettled_admissions
             .load(std::sync::atomic::Ordering::Acquire)
             > 0
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_backdate_idle_baseline(&self, ms: i64) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_backdate_idle_baseline(&self, ms: i64) {
         self.construction
             .idle_baseline_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The closing `Stopped` reason a stop asked for, published or not.
-    #[cfg(test)]
-    pub(crate) fn test_stop_reason(&self) -> Option<String> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_stop_reason(&self) -> Option<String> {
         self.construction
             .stop_completion
             .lock()
@@ -305,8 +305,8 @@ impl Lease {
     }
 
     /// Whether the stop's closing `Stopped` is owed to the log, finished or not.
-    #[cfg(test)]
-    pub(crate) fn test_stop_publishes(&self) -> Option<bool> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_stop_publishes(&self) -> Option<bool> {
         self.construction
             .stop_completion
             .lock()
@@ -329,7 +329,7 @@ impl Lease {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub(crate) fn retirement(&self) -> &crate::acp::supervisor::RetirementResources {
+    pub fn retirement(&self) -> &crate::acp::supervisor::RetirementResources {
         &self.construction.retirement
     }
 
@@ -406,7 +406,7 @@ impl Lease {
         }
     }
 
-    pub(crate) fn carried_prompts(&self) -> Option<crate::acp::acp_client::CarriedPrompts> {
+    pub fn carried_prompts(&self) -> Option<crate::acp::acp_client::CarriedPrompts> {
         self.construction
             .carried_prompts
             .lock()
@@ -414,7 +414,7 @@ impl Lease {
             .clone()
     }
 
-    pub(crate) fn set_carried_prompts(&self, carried: crate::acp::acp_client::CarriedPrompts) {
+    pub fn set_carried_prompts(&self, carried: crate::acp::acp_client::CarriedPrompts) {
         *self
             .construction
             .carried_prompts
@@ -649,13 +649,13 @@ impl Lease {
         self.construction.id
     }
 
-    pub(crate) fn cancellation(&self) -> &CancellationToken {
+    pub fn cancellation(&self) -> &CancellationToken {
         &self.construction.cancellation
     }
 
     /// A rate limit rejecting this launch publishes no park and wakes nothing: the caller owns
     /// the outcome. Only this lease's launch is affected, never a newer one of the session.
-    pub(crate) fn defer_rate_limit_rejection(&self) {
+    pub fn defer_rate_limit_rejection(&self) {
         self.construction
             .defers_rate_limit_rejection
             .store(true, std::sync::atomic::Ordering::Release);
@@ -667,7 +667,7 @@ impl Lease {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn set_admission(&self, admission: Option<crate::acp::supervisor::LaunchAdmission>) {
+    pub fn set_admission(&self, admission: Option<crate::acp::supervisor::LaunchAdmission>) {
         *self
             .construction
             .admission
@@ -675,7 +675,7 @@ impl Lease {
             .unwrap_or_else(|error| error.into_inner()) = admission;
     }
 
-    pub(crate) fn admission(&self) -> Option<crate::acp::supervisor::LaunchAdmission> {
+    pub fn admission(&self) -> Option<crate::acp::supervisor::LaunchAdmission> {
         self.construction
             .admission
             .lock()
@@ -683,7 +683,7 @@ impl Lease {
             .clone()
     }
 
-    pub(crate) fn record_scope(&self, scope: crate::process::worker_registry::ScopeOwnership) {
+    pub fn record_scope(&self, scope: crate::process::worker_registry::ScopeOwnership) {
         let mut scopes = self
             .construction
             .scopes
@@ -694,7 +694,7 @@ impl Lease {
         }
     }
 
-    pub(crate) fn scopes(&self) -> Vec<crate::process::worker_registry::ScopeOwnership> {
+    pub fn scopes(&self) -> Vec<crate::process::worker_registry::ScopeOwnership> {
         self.construction
             .scopes
             .lock()
@@ -712,7 +712,7 @@ impl Lease {
     }
 
     /// Freeze adopted identity; metadata cannot upgrade an existing birth.
-    pub(crate) fn record_runner(&self, identity: RunnerIdentity) -> bool {
+    pub fn record_runner(&self, identity: RunnerIdentity) -> bool {
         let mut runner = self
             .construction
             .runner
@@ -727,7 +727,7 @@ impl Lease {
         }
     }
 
-    pub(crate) fn spawned_runner(&self) -> Option<RunnerIdentity> {
+    pub fn spawned_runner(&self) -> Option<RunnerIdentity> {
         let _birth = self.lock_birth();
         *self
             .construction
@@ -747,7 +747,7 @@ impl Lease {
         }
     }
 
-    pub(crate) fn prime(&self) -> PrimeOwnership {
+    pub fn prime(&self) -> PrimeOwnership {
         self.construction
             .prime
             .lock()
@@ -789,7 +789,7 @@ impl Lease {
         true
     }
 
-    pub(crate) fn was_cancelled_before_birth(&self) -> bool {
+    pub fn was_cancelled_before_birth(&self) -> bool {
         self.construction
             .cancelled_before_birth
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1057,7 +1057,7 @@ impl LifecycleTable {
                 }
         })
     }
-    pub(crate) fn current_lease(&self, session_id: &str) -> Option<Lease> {
+    pub fn current_lease(&self, session_id: &str) -> Option<Lease> {
         self.entries
             .get(session_id)
             .map(|entry| self.lease(session_id, entry.epoch))
@@ -1344,7 +1344,7 @@ impl LifecycleTable {
     /// Cancel an admitted constructor before the caller waits for its request
     /// guards. Keep the phase and retirement ownership intact until the caller
     /// captures and commits the stop.
-    pub(crate) fn request_stop(
+    pub fn request_stop(
         &mut self,
         session_id: &str,
         reason: &str,
@@ -1400,7 +1400,7 @@ impl LifecycleTable {
     }
 
     /// The caller has durably acknowledged this exact completed construction.
-    pub(crate) fn acknowledge_retirement(&mut self, lease: &Lease) -> bool {
+    pub fn acknowledge_retirement(&mut self, lease: &Lease) -> bool {
         match self.entries.get(lease.session_id()) {
             None => return true,
             Some(entry)
@@ -1834,8 +1834,8 @@ impl LifecycleTable {
 }
 
 /// Scripted process control for lifecycle tests.
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     use super::{ProcessControl, RunnerIdentity, WorkerPhase};
     use std::collections::HashSet;
     use std::sync::Mutex;
@@ -1844,7 +1844,7 @@ pub(crate) mod test_support {
     type ForgetProbe = Box<dyn FnOnce(RunnerIdentity) + Send + Sync>;
 
     #[derive(Default)]
-    pub(crate) struct FakeProcessControl {
+    pub struct FakeProcessControl {
         alive: Mutex<HashSet<u32>>,
         /// Pids that ignore SIGTERM and SIGKILL.
         immortal: Mutex<HashSet<u32>>,
@@ -1859,32 +1859,33 @@ pub(crate) mod test_support {
     }
 
     impl FakeProcessControl {
-        pub(crate) fn alive(&self, pid: u32) -> &Self {
+        pub fn alive(&self, pid: u32) -> &Self {
             self.alive.lock().unwrap().insert(pid);
             self
         }
 
-        pub(crate) fn immortal(&self, pid: u32) -> &Self {
+        pub fn immortal(&self, pid: u32) -> &Self {
             self.alive(pid);
             self.immortal.lock().unwrap().insert(pid);
             self
         }
 
         /// Let an immortal process finally exit.
-        pub(crate) fn exit(&self, pid: u32) {
+        pub fn exit(&self, pid: u32) {
             self.alive.lock().unwrap().remove(&pid);
         }
 
-        pub(crate) fn signals(&self) -> Vec<(u32, &'static str)> {
+        pub fn signals(&self) -> Vec<(u32, &'static str)> {
             self.signals.lock().unwrap().clone()
         }
 
         /// Resolves once a group was sent SIGTERM since the last call.
-        pub(crate) async fn terminated(&self) {
+        pub async fn terminated(&self) {
             self.terminated.notified().await;
         }
 
         /// Record the lifecycle phase each release observes.
+        #[cfg(test)]
         pub(crate) fn probe_phase(
             &self,
             probe: impl Fn(&str) -> WorkerPhase + Send + Sync + 'static,
@@ -1892,6 +1893,7 @@ pub(crate) mod test_support {
             *self.phase_probe.lock().unwrap() = Some(Box::new(probe));
         }
 
+        #[cfg(test)]
         pub(crate) fn probe_forget(
             &self,
             probe: impl FnOnce(RunnerIdentity) + Send + Sync + 'static,
@@ -1899,16 +1901,20 @@ pub(crate) mod test_support {
             *self.forget_probe.lock().unwrap() = Some(Box::new(probe));
         }
 
+        #[cfg(test)]
         pub(crate) fn releases(&self) -> Vec<(String, Option<WorkerPhase>)> {
             self.releases.lock().unwrap().clone()
         }
 
+        #[cfg(test)]
         pub(crate) fn fail_scope(&self, unit: &str) {
             self.failed_scopes.lock().unwrap().insert(unit.to_owned());
         }
+        #[cfg(test)]
         pub(crate) fn exit_scope(&self, unit: &str) {
             self.failed_scopes.lock().unwrap().remove(unit);
         }
+        #[cfg(test)]
         pub(crate) fn scope_units(&self) -> Vec<String> {
             self.scope_units.lock().unwrap().clone()
         }

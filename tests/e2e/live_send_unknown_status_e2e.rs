@@ -72,7 +72,6 @@ exec cat -v
     );
     h.append_config(
         r#"[session]
-default_attach_mode = "live_send"
 default_tool = "offline-probe"
 custom_agents = { offline-probe = "omp" }
 agent_detect_as = { offline-probe = "omp" }"#,

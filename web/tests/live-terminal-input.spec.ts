@@ -378,7 +378,9 @@ test.describe("Live terminal image drop (desktop)", () => {
 
   test("a screenshot the Daemon refuses as too large says so and types nothing", async ({ page }) => {
     const handle = await dropScreenshot(page, null);
-    await expect(page.getByText("Screenshot.png not attached: images over 5 MiB are refused.")).toBeVisible();
+    await expect(page.getByTestId("error-line")).toContainText(
+      "Screenshot.png not attached: images over 5 MiB are refused.",
+    );
     expect(pasted(handle)).toEqual([]);
   });
 });

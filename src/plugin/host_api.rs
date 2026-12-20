@@ -24,7 +24,7 @@ pub(crate) const EVENTS_DB: &str = "plugin_events.db";
 const CAP_WORKER: &str = "runtime.worker";
 pub(crate) const CAP_SESSION_READ: &str = "session.read";
 const CAP_SESSION_WRITE: &str = "session.write";
-pub(crate) const CAP_NOTIFICATIONS: &str = "notifications";
+pub const CAP_NOTIFICATIONS: &str = "notifications";
 const CAP_COMPOSER_WRITE: &str = "composer.write";
 const CAP_BROWSER_OPEN: &str = "browser_open";
 
@@ -181,14 +181,14 @@ impl HostApiState {
     }
 
     /// The profile key suggestions are stored and read under.
-    pub(crate) fn suggestions_profile(&self) -> String {
+    pub fn suggestions_profile(&self) -> String {
         crate::session::config::effective_profile(&self.profile)
     }
 
     /// Run `f` on the plugin database with the profile key suggestions are
     /// stored and read under. The key is resolved before the shared lock is
     /// taken, and `f` must stay a short query: every worker RPC waits behind it.
-    pub(crate) fn with_suggestions_db<T>(&self, f: impl FnOnce(&Connection, &str) -> T) -> T {
+    pub fn with_suggestions_db<T>(&self, f: impl FnOnce(&Connection, &str) -> T) -> T {
         let profile = self.suggestions_profile();
         let conn = self.events.lock().unwrap_or_else(|p| p.into_inner());
         f(&conn, &profile)
@@ -243,7 +243,7 @@ impl HostApiState {
     }
 
     /// Publishes session-scoped UI entries as one live worker generation of the plugin would.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn set_ui_entries_for_test(
         &self,
         plugin_id: &str,
@@ -283,7 +283,7 @@ pub struct PluginRpcContext {
 }
 
 impl PluginRpcContext {
-    pub(crate) fn require(&self, capability: &str) -> Result<(), DispatchError> {
+    pub fn require(&self, capability: &str) -> Result<(), DispatchError> {
         if self.granted_capabilities.iter().any(|c| c == capability) {
             Ok(())
         } else {
@@ -310,14 +310,14 @@ pub struct DispatchError {
 }
 
 impl DispatchError {
-    pub(crate) fn invalid_params(msg: impl Into<String>) -> Self {
+    pub fn invalid_params(msg: impl Into<String>) -> Self {
         Self {
             code: codes::INVALID_PARAMS,
             message: msg.into(),
             data: None,
         }
     }
-    pub(crate) fn internal(msg: impl Into<String>) -> Self {
+    pub fn internal(msg: impl Into<String>) -> Self {
         Self {
             code: codes::INTERNAL_ERROR,
             message: msg.into(),
@@ -332,7 +332,7 @@ impl DispatchError {
         }
     }
 
-    pub(crate) fn with_kind(code: i64, kind: &str, message: impl Into<String>) -> Self {
+    pub fn with_kind(code: i64, kind: &str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -798,7 +798,7 @@ fn sessions_list(state: &HostApiState, params: &Value) -> Result<Value, Dispatch
 
 /// Per-session summary shared by `sessions.list` and any plugin event that
 /// describes a session, so the two payloads cannot drift.
-pub(crate) fn session_summary(i: &crate::session::Instance) -> Value {
+pub fn session_summary(i: &crate::session::Instance) -> Value {
     let mut row = json!({
         "id": i.id,
         "title": i.title,

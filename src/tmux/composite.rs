@@ -69,8 +69,8 @@ impl PaneGeom {
 }
 
 /// A pane's rectangle plus its rows, each already padded to `geom.width`
-/// display columns by [`crate::tmux::vt::capture_rows_padded`].
-pub(crate) struct CapturedPane {
+/// display columns by `crate::tmux::vt::capture_rows_padded`.
+pub struct CapturedPane {
     pub id: String,
     pub geom: PaneGeom,
     pub rows: Vec<String>,
@@ -82,14 +82,14 @@ pub(crate) struct CapturedPane {
 /// the user is only *watching* refresh on a lazy cadence, while pane 0 (the
 /// one receiving input, whose latency is the only one that can be felt) is
 /// re-rendered every frame from its VT grid.
-pub(crate) struct WindowLayout {
+pub struct WindowLayout {
     pub window_width: u16,
     pub window_height: u16,
     pub panes: Vec<CapturedPane>,
 }
 
 impl WindowLayout {
-    pub(crate) fn composite(&self) -> String {
+    pub fn composite(&self) -> String {
         composite_window(self.window_width, self.window_height, &self.panes)
     }
 
@@ -97,17 +97,17 @@ impl WindowLayout {
     /// top-left pane can still have a non-zero origin when window chrome
     /// reserves rows or columns. Keep that origin as geometry, not an assumed
     /// `(0, 0)`.
-    pub(crate) fn first_pane(&self) -> Option<PaneGeom> {
+    pub fn first_pane(&self) -> Option<PaneGeom> {
         self.panes.first().map(|p| p.geom)
     }
 
-    pub(crate) fn first_pane_id(&self) -> Option<&str> {
+    pub fn first_pane_id(&self) -> Option<&str> {
         self.panes.first().map(|pane| pane.id.as_str())
     }
 
     /// Composite with the first pane's rows swapped for `rows`, for the live
     /// path's fresh VT-grid frame over a cached layout.
-    pub(crate) fn composite_with_first_pane_rows(&self, pane_id: &str, rows: &[String]) -> String {
+    pub fn composite_with_first_pane_rows(&self, pane_id: &str, rows: &[String]) -> String {
         let Some(first) = self.panes.first().filter(|first| first.id == pane_id) else {
             return self.composite();
         };

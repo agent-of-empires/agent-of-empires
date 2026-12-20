@@ -533,7 +533,8 @@ async function postQueuedRow(
   row: Parameters<typeof enqueueServerPrompt>[1] & { pendingEdit?: boolean },
   fresh = false,
 ): Promise<QueuePostResult> {
-  if (entry.posted.has(row.id) || entry.removed.has(row.id)) return "confirmed";
+  if (entry.posted.has(row.id)) return "confirmed";
+  if (entry.removed.has(row.id)) return "cleared";
   const clearing = queueAdmissionOrder.get(sessionId)?.clear;
   if (clearing?.ids.has(row.id)) {
     clearing.deferred.add(row.id);
@@ -552,7 +553,7 @@ async function postQueuedRow(
   const saved = await enqueueServerPrompt(sessionId, { ...row, text: sent }, controller.signal);
   clearTimeout(timer);
   entry.posting = undefined;
-  if (saved === "refused" || saved === "unconfirmed") return entry.removed.has(row.id) ? "confirmed" : "post_failed";
+  if (saved === "refused" || saved === "unconfirmed") return entry.removed.has(row.id) ? "cleared" : "post_failed";
   entry.posted.add(row.id);
   if ("delivered" in saved || "cleared" in saved || "delivery_unknown" in saved) {
     dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
@@ -567,8 +568,7 @@ async function postQueuedRow(
   }
   // A removal can reach the server before the POST.
   if (entry.removed.has(row.id)) {
-    await removeServerQueuedPrompt(sessionId, row.id);
-    return "confirmed";
+    return (await removeServerQueuedPrompt(sessionId, row.id)) ? "cleared" : "confirmed";
   }
   // A replay can return a row committed before the local edit.
   let storedText = "text" in saved ? saved.text : sent;

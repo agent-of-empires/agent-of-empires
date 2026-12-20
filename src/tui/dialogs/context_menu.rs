@@ -37,6 +37,10 @@ pub enum ContextMenuAction {
     AddProject,
     /// Open the group-by mode picker (`'g'`).
     OpenGroupPicker,
+    /// Open the selected plugin row's page in the web dashboard.
+    OpenPluginPage,
+    /// Open the plugin manager on the selected row's plugin.
+    PluginSettings,
     /// Pin or unpin the project header (project view only, `'p'`).
     TogglePin,
     /// Purge every trashed session (`aoe session empty-trash`). Confirmed
@@ -349,6 +353,17 @@ impl ContextMenuDialog {
                 (ContextMenuAction::NewFromSelection, "New Session"),
                 (ContextMenuAction::Rename, "Rename Group"),
                 (ContextMenuAction::Delete, "Delete Group"),
+            ],
+        )
+    }
+
+    /// Menu for a plugin page's row.
+    pub fn for_plugin_page(anchor: (u16, u16)) -> Self {
+        Self::new(
+            anchor,
+            vec![
+                (ContextMenuAction::OpenPluginPage, "Open in browser"),
+                (ContextMenuAction::PluginSettings, "Plugin settings"),
             ],
         )
     }

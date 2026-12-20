@@ -13,6 +13,7 @@ import { CornerCount } from "../CornerCount";
 import { EmptyTrashConfirm } from "../EmptyTrashConfirm";
 import { useContextMenu } from "../useContextMenu";
 import { useOutsideDismiss } from "../useOutsideDismiss";
+import { nearest, refocusWhenRemoved } from "./keyboardNav";
 import type { RowActivate } from "./types";
 
 const ACTION =
@@ -68,6 +69,7 @@ export function TrashMenu({
     y: number;
     ws: Workspace;
     epoch: string | null;
+    row: HTMLElement;
   }>();
 
   // The Empty Trash confirm portals outside both refs and owns dismissal while it is up; the
@@ -83,6 +85,15 @@ export function TrashMenu({
   const restoreWorkspace = (ws: Workspace) => {
     const ids = sessionIds(ws);
     if (ids.length > 0) onRestore(ids);
+  };
+  /** Restore takes its row away: focus goes to the next row's Restore, else Trash, else the list. */
+  const restoreFrom = (ws: Workspace, button: HTMLElement) => {
+    restoreWorkspace(ws);
+    const sidebar = ref.current?.closest<HTMLElement>('[role="navigation"]');
+    const toggle = ref.current?.querySelector<HTMLElement>("button");
+    if (!sidebar || !toggle) return;
+    const restores = panelRef.current?.querySelectorAll<HTMLElement>('[data-testid="sidebar-trash-restore"]') ?? [];
+    refocusWhenRemoved(button, sidebar, [...nearest([...restores], button), toggle]);
   };
   const deleteWorkspace = (ws: Workspace) => {
     setOpen(false);
@@ -193,9 +204,9 @@ export function TrashMenu({
                       runtimeEpoch={runtimeEpoch}
                       onRetryTrash={onRetryTrash}
                       onOpen={() => openWorkspace(ws)}
-                      onRestore={() => restoreWorkspace(ws)}
+                      onRestore={(button) => restoreFrom(ws, button)}
                       onDelete={() => deleteWorkspace(ws)}
-                      onContextMenu={(x, y) => openMenu({ x, y, ws, epoch: runtimeEpoch })}
+                      onContextMenu={(x, y, row) => openMenu({ x, y, ws, epoch: runtimeEpoch, row })}
                     />
                   ))}
               </div>
@@ -241,8 +252,12 @@ export function TrashMenu({
               <>
                 <MenuItem
                   onClick={() => {
+                    // The menu closes under the focus, so the row's own button takes it and passes it on.
+                    const button = menu.row.querySelector<HTMLElement>('[data-testid="sidebar-trash-restore"]');
                     closeMenu();
-                    restoreWorkspace(menu.ws);
+                    button?.focus({ preventScroll: true });
+                    if (button) restoreFrom(menu.ws, button);
+                    else restoreWorkspace(menu.ws);
                   }}
                   testId="sidebar-trash-context-menu-restore"
                   icon={<RotateCcw />}
@@ -296,9 +311,9 @@ function TrashRow({
   runtimeEpoch: string | null;
   onRetryTrash: (target: TrashRecoveryTarget) => Promise<void>;
   onOpen: () => void;
-  onRestore: () => void;
+  onRestore: (button: HTMLElement) => void;
   onDelete: () => void;
-  onContextMenu: (x: number, y: number) => void;
+  onContextMenu: (x: number, y: number, row: HTMLElement) => void;
 }) {
   const sessionCount = ws.sessions.length;
   const pendingSessions = ws.sessions.filter(hasPendingTrash);
@@ -309,7 +324,7 @@ function TrashRow({
         e.preventDefault();
         // Every row shares one menu, whose document listener would close the menu just opened.
         e.stopPropagation();
-        onContextMenu(e.clientX, e.clientY);
+        onContextMenu(e.clientX, e.clientY, e.currentTarget);
       }}
       className="rounded-md border border-surface-700/30 bg-surface-900/20 px-3 py-2.5 text-[13px] md:text-body text-text-secondary"
     >
@@ -342,7 +357,7 @@ function TrashRow({
           <>
             <button
               type="button"
-              onClick={onRestore}
+              onClick={(e) => onRestore(e.currentTarget)}
               data-testid="sidebar-trash-restore"
               title="Restore"
               aria-label="Restore"

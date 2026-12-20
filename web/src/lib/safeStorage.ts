@@ -8,8 +8,11 @@
 // keep their own rethrow contracts.
 
 function getStorage(): Storage | null {
-  const ls = (globalThis as { localStorage?: Storage }).localStorage;
-  return ls ?? null;
+  try {
+    return (globalThis as { localStorage?: Storage }).localStorage ?? null;
+  } catch {
+    return null;
+  }
 }
 
 // Optional sync chokepoint registered by webUiSync.ts; removals report `value === null`.

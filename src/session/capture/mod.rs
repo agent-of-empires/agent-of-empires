@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-pub(crate) use crate::session::path_identity::canonicalize_or_raw;
+pub use crate::session::path_identity::canonicalize_or_raw;
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
@@ -21,9 +21,9 @@ mod opencode;
 mod pi;
 mod prime;
 
-pub(crate) use claude::encode_claude_project_path;
-pub(crate) use claude::exports_claude_store;
-pub(crate) use claude::{
+pub use claude::encode_claude_project_path;
+pub use claude::exports_claude_store;
+pub use claude::{
     claude_home_for_host_environment, claude_host_transcript_confirmed_absent,
     claude_host_transcript_lookup, claude_transcript_confirmed_absent_in,
     claude_transcript_lookup_in, is_default_claude_store, is_explicit_claude_store_route,
@@ -42,7 +42,7 @@ pub(crate) use gemini::{
 };
 pub(crate) use hermes::hermes_poll_fn_sandboxed_store;
 pub(crate) use kimi::{kimi_poll_fn_sandboxed_store, selected_index_record, KIMI_INDEX_MAX_BYTES};
-pub(crate) use omp::*;
+pub use omp::*;
 pub(crate) use opencode::{fork_opencode_session_id, preassign_opencode_session_id};
 pub(crate) use pi::{
     extract_pi_header_fields, find_pi_transcript, pi_sidecar_poll_fn, read_pi_session_observation,
@@ -81,13 +81,13 @@ pub(crate) fn validated_session_id(id: String) -> Option<String> {
 }
 
 /// A UUID v4 for pinning an agent session id at launch.
-pub(crate) fn generate_session_uuid() -> String {
+pub fn generate_session_uuid() -> String {
     Uuid::new_v4().to_string()
 }
 
 pub(crate) const MAX_SESSION_ID_LEN: usize = 256;
 
-pub(crate) fn is_valid_session_id(id: &str) -> bool {
+pub fn is_valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('-')
         && id.len() <= MAX_SESSION_ID_LEN

@@ -9,7 +9,7 @@ use super::{now_ms, AgentLogin, CredentialState, HomeSeed, LaunchAuth};
 /// The helper's `~/.claude.json`: onboarding is skipped. The sandboxes' own seed uses the same.
 pub(crate) const ONBOARDING_SEED: &str = r#"{"hasCompletedOnboarding":true}"#;
 
-pub(crate) static LOGIN: AgentLogin = AgentLogin {
+pub static LOGIN: AgentLogin = AgentLogin {
     argv: &["claude", "auth", "login"],
     home_seed: HomeSeed {
         path: ".claude.json",
@@ -442,11 +442,11 @@ mod tests {
 }
 
 /// Credential files in the native format, for the tests of everything that fills or reads one.
-#[cfg(test)]
-pub(crate) mod fixtures {
+#[cfg(any(test, debug_assertions))]
+pub mod fixtures {
     /// Fields in the order `serde_json` writes them back, so a fold that re-serializes a
     /// credential produces this string again.
-    pub(crate) fn credential(expires_at: u64) -> String {
+    pub fn credential(expires_at: u64) -> String {
         format!(
             r#"{{"claudeAiOauth":{{"accessToken":"access-{expires_at}","expiresAt":{expires_at},"refreshToken":"refresh-{expires_at}"}}}}"#
         )
@@ -454,6 +454,7 @@ pub(crate) mod fixtures {
 
     /// What Claude Code leaves behind when its credential fails to authenticate: both tokens
     /// emptied in place, the rest of the block kept.
+    #[cfg(test)]
     pub(crate) fn blanked_credential(expires_at: u64) -> String {
         format!(
             r#"{{"claudeAiOauth":{{"accessToken":"","expiresAt":{expires_at},"refreshToken":"","scopes":["user:inference"],"subscriptionType":"max"}}}}"#
@@ -467,6 +468,7 @@ pub(crate) mod fixtures {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn refresh_only(expires_at: u64) -> String {
         format!(
             r#"{{"claudeAiOauth":{{"accessToken":"","refreshToken":"fake-refresh","expiresAt":{expires_at}}}}}"#
@@ -475,6 +477,7 @@ pub(crate) mod fixtures {
 
     /// Written in an order and spacing a re-serializing merge would change, with data of
     /// another client beside the login.
+    #[cfg(test)]
     pub(crate) fn beside_other_data() -> String {
         format!(
             "{{ \"designOauth\": {{\"k\": \"v\"}}, \"claudeAiOauth\": {} }}\n",

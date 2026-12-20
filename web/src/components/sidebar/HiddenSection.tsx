@@ -1,6 +1,7 @@
 import { FoldChevron } from "../icons";
 import { groupDisplayName, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import { compareNames, workspaceWaitingCount } from "../../lib/sidebarSort";
+import { useSidebarCountsShown } from "../../lib/sidebarCounts";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
 import { GroupHeader, type ListContext } from "./GroupLists";
 import { hiddenRows } from "./filterGroups";
@@ -54,6 +55,7 @@ export function HiddenSection({
   onToggleGroup: (path: string) => void;
 }) {
   const compact = useSidebarCompact();
+  const countsShown = useSidebarCountsShown();
   const section = hiddenRows(groups);
   const rows = [...section.groups.flatMap((h) => h.views), ...section.loose];
   const hiddenIn = (path: string) => Object.keys(hiddenGroups).filter((p) => hiddenGroups[p]!.includes(path));
@@ -84,7 +86,7 @@ export function HiddenSection({
         <FoldChevron className={`shrink-0 transition-transform duration-75 ${open ? "" : "-rotate-90"}`} />
         {/* Only a folded section counts; the counts do not fit the compact rail. */}
         <span className="truncate">Hidden{compact || open || rows.length === 0 ? "" : ` (${rows.length})`}</span>
-        {!compact && !open && waiting > 0 && (
+        {countsShown && !compact && !open && waiting > 0 && (
           <span className="shrink-0 text-status-waiting" data-testid="sidebar-hidden-waiting">
             · {waiting} waiting
           </span>

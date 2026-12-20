@@ -32,4 +32,4 @@ pub use mcp::{
     MCP_SERVE_CAPABILITY, MCP_SERVE_MAX_PER_PLUGIN,
 };
 
-pub const API_VERSION: u32 = 57;
+pub const API_VERSION: u32 = 61;

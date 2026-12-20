@@ -187,7 +187,7 @@ fn trash_retained_transcript_is_read_only() {
     require_tmux!();
     let mut h = TuiTestHarness::new("trash_retained");
     h.stop_daemon_on_drop();
-    h.append_config("[session]\nlive_send_on_view_switch = true\nshow_diagnostics_pane = true");
+    h.append_config("[session]\nshow_diagnostics_pane = true");
     let project = h.project_path();
     let mut retained = Instance::new("TrashRetained", project.to_str().unwrap());
     retained.tool = "fake-agent".to_string();

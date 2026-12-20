@@ -66,6 +66,8 @@ describe("SessionWizard prefill.worktreeEnabled (project override on quick-creat
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    // With an empty agent list the form keeps the remembered agent, the only one it has.
+    localStorage.setItem("aoe-acp-last-tool", "claude");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchProjects.mockResolvedValue([]);
     fetchDockerStatus.mockResolvedValue({
@@ -109,6 +111,8 @@ describe("project sandbox override on the remembered last-used path", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    // With an empty agent list the form keeps the remembered agent, the only one it has.
+    localStorage.setItem("aoe-acp-last-tool", "claude");
     localStorage.setItem("aoe-new-session-last-project", "/repo/alpha");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchSettings.mockResolvedValue({ sandbox: { enabled_by_default: false } });

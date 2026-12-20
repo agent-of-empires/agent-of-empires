@@ -216,7 +216,7 @@ fn truncate(s: &str, max_chars: usize) -> String {
 }
 
 /// A plugin takeover or proxied row launches another adapter, so stock Claude's store would not resume under it.
-pub(crate) fn disk_import_allowed(registry: &crate::acp::AgentRegistry, agent: &str) -> bool {
+pub fn disk_import_allowed(registry: &crate::acp::AgentRegistry, agent: &str) -> bool {
     registry.resolved(agent).is_none_or(|row| {
         row.source == crate::acp::resolved_agent::AcpAgentSource::Builtin && row.proxy.is_none()
     })

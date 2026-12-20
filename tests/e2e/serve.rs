@@ -3282,6 +3282,8 @@ fn an_invalid_lock_file_leaves_the_daemon_running() {
         ("serve.lock", "--restart"),
         ("daemon/lifetime.lock", "--restart"),
         ("daemon/lifetime.lock", "--stop"),
+        ("serve.lock", "--rollback"),
+        ("daemon/lifetime.lock", "--rollback"),
     ] {
         let path = app.join(lock);
         let valid = std::fs::metadata(&path).expect("lock file").permissions();

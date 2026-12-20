@@ -1,6 +1,6 @@
 //! A granted suggestion provider for tests.
 
-pub(crate) const PROVIDER: &str = "acme.gh";
+pub const PROVIDER: &str = "acme.gh";
 
 const MANIFEST: &str = r#"
 id = "acme.gh"
@@ -23,7 +23,7 @@ variables = ["number"]
 "#;
 
 /// Installs and grants the fixture provider in the isolated app dir.
-pub(crate) fn register_provider() -> crate::plugin::ReloadRegistryOnDrop {
+pub fn register_provider() -> crate::plugin::ReloadRegistryOnDrop {
     let dir = crate::plugin::plugins_dir().unwrap().join(PROVIDER);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("aoe-plugin.toml"), MANIFEST).unwrap();
