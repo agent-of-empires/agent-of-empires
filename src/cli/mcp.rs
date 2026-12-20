@@ -1261,10 +1261,10 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
 }
 
 fn default_agent(profile: &str) -> String {
-    crate::session::config::profile_config::resolve_config_or_warn(profile)
-        .session
-        .default_tool
-        .unwrap_or_else(|| "claude".to_string())
+    let session = crate::session::config::profile_config::resolve_config_or_warn(profile).session;
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&session);
+    crate::agents::resolve_default_tool(session.default_tool, available.available_list())
+        .unwrap_or_default()
 }
 
 /// Turns a write failure into the CLI error, saying "read-only" when another layer owns the name.

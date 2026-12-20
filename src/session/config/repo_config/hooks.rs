@@ -332,6 +332,8 @@ fn build_hook_command(
             command
         }
     };
+    // A hook can leave a process running, such as a dev server.
+    crate::process::close_descriptors_on_exec(&mut command);
     if opts.detach_tty {
         command.stdin(std::process::Stdio::null());
     }

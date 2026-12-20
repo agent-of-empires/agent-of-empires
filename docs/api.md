@@ -435,6 +435,15 @@ Native clients classify errors from the status and one `AoE-Error-Code` response
 
 Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
 
+## Plugin terminal views
+
+`POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
+of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
+`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. Errors, as
+`AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
+socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
+plugin is off or not approved, and 500 `terminal_failed`.
+
 ## Plugin lifecycle
 
 Install uses `POST /api/plugins/install/preview` with `source` and optional
@@ -823,6 +832,18 @@ consuming both surfaces must not compare the two directly.
 | `Deleting` | Session delete is in progress. |
 | `Creating` | Session create is in progress, before `Starting`. |
 
+## GET /api/agents
+
+Lists the agents a new session can use. At most one row carries
+`default: true`: the agent a create with no tool launches for the served
+profile and no project, and none when that agent is not installed or its plugin
+is missing. It is a picker hint. A client preselects that row and sends its
+`name` back as `tool`; `POST /api/sessions` without `cli` does not apply it.
+A featured agent declared in `provides_agents` whose plugin is not installed
+gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
+must not select it. A create naming such an agent returns `400` with
+`aoe-error-code: agent_unavailable` and the install hint in its message.
+
 ## POST /api/sessions
 
 Create a session. The web dashboard uses this endpoint for the new-session
@@ -884,6 +905,10 @@ CLI agent selection also resolves approved plugin agents on the Daemon host.
 Nonblank configured custom commands take precedence over plugin commands; blank
 custom commands allow built-in or plugin fallback. Plugin `--tool` selections
 reject command overrides, matching configured custom-agent selections.
+A configured default that names no agent this Daemon can launch is refused
+with `400 default_agent_unresolved`; its message names the setting and the fix.
+A `--tool` or `--cmd` naming an agent whose dev plugin `--remote` holds is
+refused with `400 agent_unavailable` and that cause.
 A terminal creation with `cli` runs creation hooks and finishes **Stopped**, without
 launching the agent. Launch is a separate epoch-checked request. The CLI client
 allows up to 30 minutes for creation and launch, including host hooks. Requests without
@@ -1737,6 +1762,14 @@ Answer a plugin prompt: what a plugin's MCP tool asked the session's user from i
 ## DELETE /api/sessions/{id}/mcp-links/{peer}
 
 End the link between two sessions, from either side. It only narrows reach, so it needs no passphrase.
+
+## PATCH /api/sessions/{id}
+
+Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitted fields are left unchanged. For a tied worktree, `rename_branch: true` also renames the branch to match the title. See [Worktree naming](guides/worktrees.md#naming).
+
+When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
+
+A successful response includes the published Session, its runtime cursor headers, and `outcome.warnings`. For a CLI request `outcome.cli` records `old_title` and `title`. It includes `new_branch` if the request renamed the branch and `new_path` only if the request moved the directory. Use the published Session's `project_path` for the recorded path, including when the Daemon recovers a checkout moved outside AoE. Do not retry after an unconfirmed response without inspecting the Session and checkout.
 
 ## PATCH /api/sessions/{id}/diff-base
 

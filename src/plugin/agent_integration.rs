@@ -357,6 +357,24 @@ pub(crate) fn resolve_declared_tool<'a>(
     command: &str,
     custom_names: impl IntoIterator<Item = &'a str> + Clone,
 ) -> Result<String, Option<String>> {
+    resolve_declared(registry, command, custom_names, false)
+}
+
+/// As [`resolve_declared_tool`], but `name` must be a tool name or launch alias, not a command.
+pub(crate) fn resolve_declared_name<'a>(
+    registry: &super::PluginRegistry,
+    name: &str,
+    custom_names: impl IntoIterator<Item = &'a str> + Clone,
+) -> Result<String, Option<String>> {
+    resolve_declared(registry, name.trim(), custom_names, true)
+}
+
+fn resolve_declared<'a>(
+    registry: &super::PluginRegistry,
+    command: &str,
+    custom_names: impl IntoIterator<Item = &'a str> + Clone,
+    exact: bool,
+) -> Result<String, Option<String>> {
     let builtins = crate::agents::builtin_tool_names;
     let active = catalog(registry, builtins(), custom_names.clone());
     let lifted = lifted_catalog(registry, builtins(), custom_names);
@@ -365,30 +383,47 @@ pub(crate) fn resolve_declared_tool<'a>(
         return Ok(command.to_owned());
     }
     if !named(&lifted) {
-        if let Some(agent) = resolve_among(registry, active, command) {
+        if let Some(agent) = resolve_among(registry, active, command, exact) {
             return Ok(agent.tool.to_owned());
         }
     }
-    Err(resolve_among(registry, lifted, command)
+    Err(resolve_among(registry, lifted, command, exact)
         .filter(|agent| held_by_remote(registry, agent))
         .map(|agent| remote_held_reason(&agent)))
+}
+
+/// The basename of the executable `command` runs, past any `NAME=value` words.
+pub(crate) fn command_executable(command: &str) -> Option<String> {
+    let words = shell_words::split(command).ok()?;
+    let executable = words.iter().find(|word| {
+        !word
+            .split_once('=')
+            .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
+    })?;
+    Some(
+        std::path::Path::new(executable)
+            .file_name()?
+            .to_str()?
+            .to_owned(),
+    )
 }
 
 fn resolve_among<'r>(
     registry: &'r super::PluginRegistry,
     candidates: Vec<PluginAgent<'r>>,
     command: &str,
+    exact: bool,
 ) -> Option<PluginAgent<'r>> {
     if let Some(named) = candidates.iter().find(|agent| agent.tool == command) {
         return Some(*named);
     }
-    let words = shell_words::split(command).ok()?;
-    let prefix = aoe_plugin_api::agent_integration::launch_prefix(command);
-    let executable = prefix
-        .as_ref()
-        .and_then(|(words, _)| words.last().copied())
-        .or_else(|| words.first().map(String::as_str))?;
-    let basename = std::path::Path::new(executable).file_name()?.to_str()?;
+    let executable;
+    let basename = if exact {
+        command
+    } else {
+        executable = command_executable(command)?;
+        executable.as_str()
+    };
     let mut best: Option<(PluginAgent<'r>, usize)> = None;
     let mut ambiguous = false;
     for candidate in candidates {
@@ -408,7 +443,7 @@ fn resolve_among<'r>(
             .iter()
             .flat_map(|launch| launch.aliases.iter().map(String::as_str));
         for token in std::iter::once(candidate.tool)
-            .chain(declared_executable)
+            .chain(declared_executable.filter(|_| !exact))
             .chain(aliases)
         {
             if !basename.eq_ignore_ascii_case(token) {
@@ -577,6 +612,92 @@ pub(crate) fn owns_capture(instance: &Instance, plugin: &str) -> bool {
         .is_some_and(|agent| agent.contribution().session_id.is_some())
 }
 
+/// Whether `tool` can be launched, or only a featured plugin that is not installed provides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentAvailability {
+    Available,
+    Unavailable { plugin_id: String, source: String },
+}
+
+impl AgentAvailability {
+    /// The command that installs the missing plugin.
+    pub(crate) fn install_hint(&self) -> Option<String> {
+        match self {
+            Self::Available => None,
+            Self::Unavailable { source, .. } => Some(format!("aoe plugin install {source}")),
+        }
+    }
+}
+
+/// `Unavailable` only when no native agent or bundled fallback has `tool`, no installed
+/// plugin declares it (a disabled or unapproved one is held, not missing), the featured
+/// index names a provider, and that provider plugin is not installed, loaded or skipped at
+/// load. Callers rule out a configured custom agent first.
+pub(crate) fn agent_availability(
+    registry: &super::PluginRegistry,
+    featured: &super::featured::FeaturedIndex,
+    tool: &str,
+) -> AgentAvailability {
+    if crate::agents::native_definition(tool).is_some() {
+        return AgentAvailability::Available;
+    }
+    let declared = registry.all().iter().any(|plugin| {
+        plugin
+            .manifest
+            .agent_integrations
+            .iter()
+            .any(|entry| entry.tool == tool)
+    });
+    match featured.provider_of_agent(tool) {
+        Some((plugin_id, entry))
+            if !declared && registry.get(plugin_id).is_none() && !installed_on_disk(plugin_id) =>
+        {
+            AgentAvailability::Unavailable {
+                plugin_id: plugin_id.to_owned(),
+                source: entry.source.clone(),
+            }
+        }
+        _ => AgentAvailability::Available,
+    }
+}
+
+/// Why an installed plugin that declares `tool` does not offer it: it is
+/// disabled, or awaits approval of its capabilities.
+pub(crate) fn inactive_provider_message(
+    registry: &super::PluginRegistry,
+    tool: &str,
+) -> Option<String> {
+    registry.all().iter().find_map(|plugin| {
+        if !plugin
+            .manifest
+            .agent_integrations
+            .iter()
+            .any(|entry| entry.tool == tool)
+        {
+            return None;
+        }
+        let id = plugin.id();
+        if !plugin.enabled {
+            Some(format!(
+                "Agent '{tool}' comes from plugin {id}, which is disabled. \
+                 Enable it with: aoe plugin enable {id}"
+            ))
+        } else if plugin.needs_reapproval() {
+            Some(format!(
+                "Agent '{tool}' comes from plugin {id}, which awaits approval. \
+                 Approve it with: aoe plugin update {id}"
+            ))
+        } else {
+            None
+        }
+    })
+}
+
+/// A plugin directory the loader may have skipped (host_compat, reserved namespace, id collision).
+fn installed_on_disk(plugin_id: &str) -> bool {
+    super::plugins_dir().is_ok_and(|dir| dir.join(plugin_id).join("aoe-plugin.toml").is_file())
+}
+
 pub(crate) fn declared_agent<'a>(
     registry: std::sync::Arc<super::PluginRegistry>,
     tool: &str,
@@ -673,7 +794,7 @@ pub fn display_command(command: &str) -> String {
 
 /// [`display_command`] of one argv element, single-quoted unless it is plain ASCII, so
 /// `["a b"]` and `["a", "b"]` disclose differently.
-fn display_arg(arg: &str) -> String {
+pub(super) fn display_arg(arg: &str) -> String {
     let shown = display_command(arg);
     if !shown.is_empty()
         && shown
@@ -750,6 +871,22 @@ fn quoted(value: &str) -> String {
         "\"{}\"",
         display_command(&value.replace('\\', "\\\\").replace('"', "\\\""))
     )
+}
+
+/// Whether `tool` always runs in Yolo mode in `view`. A plugin agent's `launch`
+/// declaration decides a terminal launch itself; anything else follows
+/// [`crate::acp::runs_always_yolo`].
+pub(crate) fn runs_always_yolo(
+    launch: Option<&aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
+    tool: &str,
+    view: crate::session::View,
+    agent_acp_cmd: &std::collections::HashMap<String, String>,
+    agent_detect_as: &std::collections::HashMap<String, String>,
+) -> bool {
+    match launch.filter(|_| view == crate::session::View::Terminal) {
+        Some(launch) => matches!(launch.yolo, Some(AgentYoloDeclaration::Always)),
+        None => crate::acp::runs_always_yolo(tool, view, agent_acp_cmd, agent_detect_as),
+    }
 }
 
 /// The quoted `launch.env` map, or `None` when it is empty. The value is quoted
@@ -1228,6 +1365,12 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
                 .map(|mode| format!("{} ({:?})", display_command(&mode.id), mode.approval_class))
                 .collect::<Vec<_>>()
                 .join(", ")
+        ));
+    }
+    if let Some(initial) = &acp.profile.initial_mode {
+        lines.push(format!(
+            "    ACP initial mode: {}",
+            display_command(initial)
         ));
     }
     lines.push(format!(
@@ -2459,6 +2602,16 @@ deny = [{ kind = "literal", value = "n" }]
             resolve_declared_tool(&registry, "unrelated other-helper", std::iter::empty()),
             Err(None)
         );
+        for (name, by_command, by_name) in [
+            ("other-helper", true, true),
+            ("/tmp/example-helper --arg", true, false),
+        ] {
+            let resolved = |found: Result<String, _>| found == Ok("example-helper".to_string());
+            let tool = resolve_declared_tool(&registry, name, std::iter::empty());
+            let named = resolve_declared_name(&registry, name, std::iter::empty());
+            assert_eq!(resolved(tool), by_command, "{name}");
+            assert_eq!(resolved(named), by_name, "{name}");
+        }
         let models = [("example-helper".to_string(), "model x".to_string())]
             .into_iter()
             .collect();
@@ -4244,6 +4397,7 @@ api_version = 36
                         id: "auto".into(),
                         approval_class: aoe_plugin_api::acp::ApprovalClass::Unattended,
                     }],
+                    initial_mode: None,
                 },
                 failure_policy: AcpFailurePolicy::Refuse,
             }),
@@ -4759,6 +4913,55 @@ api_version = 36
             })
             .collect();
         std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(loaded))
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn only_a_missing_featured_provider_makes_an_agent_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+        ]);
+        let featured = super::super::featured::FeaturedIndex::from_toml_str(
+            "[plugins.\"acme.x\"]\nsource = \"gh:acme/x\"\nversions = {}\nprovides_agents = [\"xagent\", \"claude\"]\n",
+        )
+        .unwrap();
+        let declaration = bundled_manifest("acme.x", 28, "xagent", "launch command");
+        let cases = [
+            ("xagent", vec![], true),
+            // A bundled fallback keeps the agent launchable.
+            ("claude", vec![], false),
+            ("xagent", vec![(declaration.clone(), true)], false),
+            // Installed but disabled: held, not missing.
+            ("xagent", vec![(declaration, false)], false),
+            ("unlisted", vec![], false),
+            // The provider is installed but does not declare the agent: not missing.
+            (
+                "xagent",
+                vec![(
+                    bundled_manifest("acme.x", 28, "other", "launch command"),
+                    false,
+                )],
+                false,
+            ),
+        ];
+        for (tool, plugins, unavailable) in cases {
+            let got = agent_availability(&test_registry(&plugins), &featured, tool);
+            assert_eq!(got != AgentAvailability::Available, unavailable, "{tool}");
+        }
+        let missing = agent_availability(&test_registry(&[]), &featured, "xagent");
+        assert_eq!(
+            missing.install_hint().as_deref(),
+            Some("aoe plugin install gh:acme/x")
+        );
+        // Installed on disk but skipped at load: not missing.
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.x");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), "").unwrap();
+        let skipped = agent_availability(&test_registry(&[]), &featured, "xagent");
+        assert_eq!(skipped, AgentAvailability::Available);
     }
 
     /// One predicate gates takeover for the catalog, declaration lookup, the

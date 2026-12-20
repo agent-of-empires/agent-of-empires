@@ -390,6 +390,11 @@ impl PluginHost {
         self.api.ui_snapshot()
     }
 
+    /// Plugins whose worker used up its restarts.
+    pub(crate) async fn crashed_workers(&self) -> HashSet<String> {
+        self.state.lock().await.crashed.clone()
+    }
+
     /// The UI mutation counter for one `(plugin, session)` scope. The action
     /// endpoint reads this for the clicked pane's session before forwarding, so
     /// the dashboard can hold that pane's spinner until its re-pushed state
@@ -769,6 +774,7 @@ impl PluginHost {
         for id in uninstalled {
             self.settle_owed_cleanup(&id, true).await;
         }
+        let _ = tokio::task::spawn_blocking(super::page_terminal::stop_undeclared).await;
     }
 
     /// Clear what a plugin gone from the registry published. Runs after its
@@ -1109,6 +1115,7 @@ impl PluginHost {
                 Ok(())
             });
         }
+        crate::process::close_descriptors_on_exec(cmd.as_std_mut());
 
         if !plugin.builtin() {
             if let Err(error) = super::install::check_recovery_evidence() {
@@ -3414,6 +3421,51 @@ rl.on('line', (line) => {
                 WorkerRequestError::WorkerGone
             ))
         ));
+        host.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worker_does_not_inherit_a_descriptor_that_was_open_when_it_started() {
+        use nix::fcntl::{fcntl, FcntlArg};
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", temp.path().to_path_buf()),
+            ("HOME", temp.path().to_path_buf()),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        // Inheritable, as every pipe is for a moment on macOS. The number is one no shell uses.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let fd = fcntl(&null, FcntlArg::F_DUPFD(200)).unwrap();
+        // SAFETY: `fd` is new and owned here only.
+        let _open = unsafe { OwnedFd::from_raw_fd(fd) };
+        let report = temp.path().join("report");
+        let command = [
+            "sh",
+            "-c",
+            r#"if [ -e "/dev/fd/$1" ]; then echo inherited; else echo clean; fi > "$2"; sleep 60"#,
+            "sh",
+            &fd.to_string(),
+            report.to_str().unwrap(),
+        ]
+        .map(|arg| toml::Value::String(arg.into()));
+        install_worker("acme.fds", &toml::Value::Array(command.into()).to_string());
+        let registry = crate::plugin::reload_registry();
+        let host = PluginHost::new(
+            &temp.path().join("host"),
+            "default",
+            None,
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
+        )
+        .unwrap();
+        host.start(&registry).await;
+        let read = || std::fs::read_to_string(&report).unwrap_or_default();
+        wait_until("the worker's report", || async { read().ends_with('\n') }).await;
+        assert_eq!(read(), "clean\n");
         host.shutdown().await;
     }
 

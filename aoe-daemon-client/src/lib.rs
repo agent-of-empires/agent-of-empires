@@ -181,9 +181,20 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::WorktreeNotManaged) =>
             "This worktree is not managed by aoe; its workdir name cannot be edited".into(),
         Some(ApiErrorCode::WorktreeNameUnchanged) => "The workdir name is unchanged".into(),
+        Some(ApiErrorCode::RenameBranchExists) =>
+            "Target branch already exists. Choose a different branch name.".into(),
+        Some(ApiErrorCode::RenameBranchShared) =>
+            "Another session or Git checkout shares this branch. Resolve the shared checkout before renaming.".into(),
+        Some(ApiErrorCode::RenameBranchInvalid) => "Provide an exact valid Git branch name.".into(),
+        Some(ApiErrorCode::RenameBranchProtected) => "The default branch cannot be renamed as a task.".into(),
+        Some(ApiErrorCode::RenameBranchNotManaged) => "Branch-only rename requires an AoE-managed worktree.".into(),
+        Some(ApiErrorCode::RenameBranchNotTied) =>
+            "--rename-branch requires an AoE-managed worktree tied to the session title. Use --branch to give an exact branch name.".into(),
         Some(ApiErrorCode::WorktreeEditConflict) if body.is_empty() =>
             "The worktree directory or branch conflicts with the requested edit".into(),
         Some(ApiErrorCode::PinNamespaceBusy) => "Profile namespace is busy; no pin change was made.".into(),
+        Some(ApiErrorCode::RenameNotApplied) =>
+            "The Daemon could not verify the rename prerequisites. No rename was applied.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
             "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
@@ -279,6 +290,8 @@ fn public_creation_failure(body: &str, local_owner: bool) -> String {
             | "create_outcome_unknown"
             | "creation_cancelled"
             | "creation_trust_changed"
+            | "agent_unavailable"
+            | "default_agent_unresolved"
     );
     if !public && !local_owner {
         return "Session creation refused; inspect the Daemon log".to_owned();

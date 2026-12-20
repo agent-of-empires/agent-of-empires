@@ -50,6 +50,7 @@ impl Instance {
             pre_trash_project_path: None,
             lifecycle_reservation: None,
             terminal_handoff: None,
+            pending_attach_move: None,
             plugin_meta: std::collections::BTreeMap::new(),
             created_by_plugin: None,
             plugin_create_idempotency: None,

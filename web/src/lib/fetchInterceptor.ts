@@ -44,17 +44,15 @@ export function isLoginAttemptPath(path: string): boolean {
   );
 }
 
-/** GETs whose failure Home, /suggestions and the plugin views show inline; the sidebar group just hides. */
+/** GETs whose failure Home, /suggestions, the plugin views and the server settings banner show themselves; the
+ *  sidebar group just hides. */
 // `/api/sessions` is the poll that raises the Daemon unreachable banner, so its own failure is that banner.
-const SELF_REPORTED = new Set(["/api/sessions", "/api/suggestions", "/api/plugins/discover", "/api/about"]);
+const SELF_REPORTED = new Set(["/api/sessions", "/api/about", "/api/suggestions", "/api/plugins/discover"]);
 
-// A restart that stops the Daemon fails its own request, and the banner shows a refusal.
-const SELF_REPORTED_POSTS = new Set(["/api/daemon/restart"]);
-
-function isSelfReported(method: string, path: string): boolean {
-  const bare = path.split("?")[0]!;
-  return (method === "GET" && SELF_REPORTED.has(bare)) || (method === "POST" && SELF_REPORTED_POSTS.has(bare));
-}
+/** Actions whose every caller says itself what failed, so the general message would be a second one. A restart
+ *  that stops the Daemon fails its own request, and the banner shows a refusal. */
+const SELF_REPORTED_ACTIONS =
+  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership)|groups\/hide|daemon\/restart)$/;
 
 const ACP_PROMPT_PATH = /^\/api\/sessions\/[^/]+\/acp\/prompt$/;
 
@@ -85,7 +83,8 @@ export function installFetchErrorToasts(): void {
     const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-    const toastFailures = isApi && !isSelfReported(method, path);
+    const toastFailures =
+      isApi && !(method === "GET" ? SELF_REPORTED.has(path.split("?")[0]!) : SELF_REPORTED_ACTIONS.test(path));
 
     // `init.headers` replaces a Request's own headers, as in fetch.
     const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
@@ -142,7 +141,13 @@ export function installFetchErrorToasts(): void {
         if (await isTransientWorkerNotReady(res, path)) {
           return res;
         }
-        reportError(`Server error ${res.status} from ${path}`);
+        // The bar cuts a long line, so the one everyone can hit names what failed first.
+        const prompt = ACP_PROMPT_PATH.test(path);
+        reportError(
+          prompt
+            ? `Could not send your message (server error ${res.status})`
+            : `Server error ${res.status} from ${path}`,
+        );
       }
       return res;
     } catch (err) {

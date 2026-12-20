@@ -279,6 +279,7 @@ pub(super) async fn settle_rename(
             group: group.map(str::to_owned),
             profile: profile.map(str::to_owned),
             rename_branch: branch,
+            cli: None,
         });
     settle_row_command(state, view, &id, expected, |view| {
         view.rename_selected(title, group, profile, branch)
@@ -2149,7 +2150,7 @@ fn repository_mode_orders_and_moves_nested_groups_by_the_group_order() {
             .into_iter()
             .filter_map(|item| match item {
                 Item::Group { path, .. } => Some(path),
-                Item::Session { .. } | Item::Suggested { .. } => None,
+                Item::Session { .. } | Item::Suggested { .. } | Item::PluginPage { .. } => None,
             })
             .collect();
         assert_eq!(headers, expected, "{sort:?}");

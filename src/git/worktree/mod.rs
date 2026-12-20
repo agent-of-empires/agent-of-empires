@@ -4,6 +4,7 @@
 mod branch;
 mod create;
 mod relocate;
+pub(crate) use relocate::AttachmentRepair;
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

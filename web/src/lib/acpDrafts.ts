@@ -309,8 +309,9 @@ export function storedDraftSessionIds(): string[] {
   return ids;
 }
 
-// Remove drafts for sessions not in the active set (deleted in another tab or device).
-export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>): void {
+// Remove drafts for sessions not in the active set (deleted in another tab or device). `cutoff` is when the stored
+// Sessions were recorded, before the first session list: an attachment record saved since then stays.
+export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>, cutoff = Date.now()): void {
   if (typeof window === "undefined") return;
   const toRemove: string[] = [];
   const legacy: string[] = [];
@@ -330,21 +331,19 @@ export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>): void {
     // localStorage blocked; the sweep is best-effort.
   }
   if (toRemove.length > 0) notify(null);
-  void sweepOrphanAttachmentRecords(activeSessionIds);
+  void sweepOrphanAttachmentRecords(activeSessionIds, cutoff);
   void deleteLegacyDatabase().catch(() => {});
 }
 
-async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string>): Promise<void> {
+async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string>, cutoff: number): Promise<void> {
+  // A gone Session's record predates the load. One saved since has a newer revision, even while its marker has yet
+  // to reach this tab (a tie goes to its tab id), so the delete leaves it.
+  const upTo = [cutoff, ""] as const;
   try {
     for (const sid of await listAttachmentSessionIds()) {
-      // Read before the marker check: a save whose marker lands after the check took its revision no earlier, and
-      // the delete leaves a record that new (a tie goes to its tab id). A clock set back leaves a gone Session's
-      // record for a later sweep, rather than risk a newer save whose revision the step put below it.
-      const upTo = [Date.now(), ""] as const;
       // A marker means a Session first stored after the keep set was built; a gone one's went just before.
       if (activeSessionIds.has(sid) || readMarker(sid)) continue;
-      // Asked again inside the delete: a save writes its marker before its record, so this also keeps one that took
-      // its revision before the cutoff, as far as another tab's localStorage write has reached this one.
+      // Asked again inside the delete, for a save whose revision a clock set back put below the cutoff.
       await chainAttachmentWrite(sid, () => deleteAttachmentsUpTo(sid, upTo, () => readMarker(sid) !== null));
     }
   } catch {

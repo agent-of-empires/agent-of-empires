@@ -14,6 +14,7 @@ async fn native_admission_preserves_degraded_reads_without_relaxing_identity() {
         app_version: None,
         cli_creation: true,
         cli_set_base_selection: true,
+        cli_rename: true,
         cli_set_worktree_name: true,
         cli_attach_project: true,
         cli_no_sandbox: true,

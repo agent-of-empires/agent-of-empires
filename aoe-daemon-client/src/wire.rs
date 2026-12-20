@@ -384,11 +384,34 @@ pub struct RenameSessionBody {
     pub profile: Option<String>,
     #[serde(default)]
     pub rename_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<CliRenameOptions>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliRenameOptions {
+    pub expected_profile: String,
+    /// Exact branch name, independent of the title and worktree directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RenameOutcome {
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<CliRenameOutcome>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CliRenameOutcome {
+    pub old_title: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_branch: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1158,6 +1181,20 @@ pub struct AgentPaneIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground_image: Option<String>,
     pub foreground_command: String,
+}
+
+/// Opens a plugin page's terminal view.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginPageTerminalBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<TerminalSize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PluginPageTerminal {
+    pub tmux_session: String,
+    pub status: TerminalTargetStatus,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

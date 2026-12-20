@@ -17,7 +17,7 @@ use crate::git::open_repo_at;
 enum BranchMode {
     Reuse,
     Create,
-    Defer,
+    Attach { create_branch: bool, reserved: bool },
 }
 
 /// Redacts the userinfo of `scheme://user:token@host` URLs, which git echoes
@@ -319,11 +319,11 @@ impl GitWorktree {
         create_branch: bool,
         base_branch: Option<&str>,
         created: &mut super::WorktreeCreation,
+        reserved: bool,
     ) -> Result<(Vec<String>, Option<git2::Oid>)> {
-        let mode = if create_branch {
-            BranchMode::Defer
-        } else {
-            BranchMode::Reuse
+        let mode = BranchMode::Attach {
+            create_branch,
+            reserved,
         };
         self.prepare_worktree(branch, path, mode, base_branch, created, None)
     }
@@ -343,7 +343,9 @@ impl GitWorktree {
         tracing::info!(target: "git.worktree",
             "worktree create: start branch={} path={}", branch, path.display());
 
+        let reserved = matches!(mode, BranchMode::Attach { reserved: true, .. });
         match path.symlink_metadata() {
+            Ok(metadata) if reserved && metadata.is_dir() && path.read_dir()?.next().is_none() => {}
             Ok(_) => return Err(GitError::WorktreeAlreadyExists(path.to_path_buf())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -356,7 +358,14 @@ impl GitWorktree {
         self.prune_worktrees()?;
         tracing::info!(target: "git.worktree", "worktree create: prune done in {:?}", t.elapsed());
 
-        let create_branch = !matches!(mode, BranchMode::Reuse);
+        let create_branch = matches!(
+            mode,
+            BranchMode::Create
+                | BranchMode::Attach {
+                    create_branch: true,
+                    ..
+                }
+        );
         let mut deferred_tip = None;
         let t = Instant::now();
         let requested = requested.unwrap_or(t);
@@ -387,10 +396,10 @@ impl GitWorktree {
         let confirmed = match self.add_worktree(target, path, &mut warnings) {
             Ok(confirmed) => confirmed,
             Err(error) => {
-                created.checkout_uncertain = !matches!(
-                    path.symlink_metadata(),
-                    Err(probe) if probe.kind() == std::io::ErrorKind::NotFound
-                );
+                created.checkout_uncertain = path
+                    .read_dir()
+                    .map(|mut entries| entries.next().is_some() || !reserved)
+                    .unwrap_or_else(|probe| probe.kind() != std::io::ErrorKind::NotFound);
                 return Err(error);
             }
         };

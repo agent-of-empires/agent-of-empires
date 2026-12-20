@@ -534,6 +534,9 @@ pub struct StatusContribution {
 
 pub const MAX_SCREENSHOTS: usize = 8;
 
+/// The first schema with `terminal` on a page.
+const PAGE_TERMINAL_API_VERSION: u32 = 61;
+
 const SCREENSHOT_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -556,6 +559,13 @@ pub fn page_entry_path_ok(path: &str) -> bool {
 }
 
 fn relative_path_ok(path: &str, extensions: &[&str]) -> bool {
+    in_tree_path_ok(path)
+        && path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| extensions.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+fn in_tree_path_ok(path: &str) -> bool {
     if path.is_empty() || path.len() > 512 {
         return false;
     }
@@ -565,13 +575,7 @@ fn relative_path_ok(path: &str, extensions: &[&str]) -> bool {
     if path.chars().any(char::is_control) {
         return false;
     }
-    if path.split('/').any(|seg| seg == ".." || seg.is_empty()) {
-        return false;
-    }
-    match path.rsplit('.').next() {
-        Some(ext) if ext != path => extensions.contains(&ext.to_ascii_lowercase().as_str()),
-        _ => false,
-    }
+    !path.split('/').any(|seg| seg == ".." || seg.is_empty())
 }
 
 pub fn lucide_icon_name_ok(name: &str) -> bool {
@@ -673,6 +677,9 @@ pub struct UiContribution {
     /// `page` only: the plugin's own `bool` setting that, while off, keeps the page out of the dashboard's lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_when: Option<String>,
+    /// `page` only: the program, relative to the plugin, and arguments of the page's terminal view. Always runs on the host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal: Vec<String>,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazy: bool,
@@ -1660,6 +1667,12 @@ fn validate_acp_declaration(
             ),
         );
     }
+    if let Some(initial) = &acp.profile.initial_mode {
+        check(
+            modes.contains(initial.as_str()),
+            format!("{at}.profile.initial_mode {initial:?} must name a declared profile.modes id"),
+        );
+    }
 }
 
 /// A companion extension names readable files under its own config directory,
@@ -2241,6 +2254,14 @@ impl PluginManifest {
             .and_then(|u| u.entry.as_deref())
     }
 
+    /// The command of page `id`'s terminal view, program first.
+    pub fn page_terminal(&self, id: &str) -> Option<&[String]> {
+        self.ui
+            .iter()
+            .find(|u| u.slot == UiSlot::Page && u.id == id && !u.terminal.is_empty())
+            .map(|u| u.terminal.as_slice())
+    }
+
     /// Whether page `id` opted in to receive deep-link values.
     pub fn page_deep_link(&self, id: &str) -> bool {
         self.ui
@@ -2675,6 +2696,12 @@ impl PluginManifest {
                         .any(|capability| capability.as_str() == "acp.agent.provide"),
                     format!(
                         "agent_integrations[{i}].acp requires the acp.agent.provide capability"
+                    ),
+                );
+                check(
+                    self.api_version >= 60 || acp.profile.initial_mode.is_none(),
+                    format!(
+                        "agent_integrations[{i}].acp.profile.initial_mode requires api_version >= 60"
                     ),
                 );
                 validate_acp_declaration(i, acp, &mut check);
@@ -3243,9 +3270,10 @@ impl PluginManifest {
                         && !u.deep_link
                         && u.placement.is_none()
                         && !u.split_view
-                        && u.visible_when.is_none(),
+                        && u.visible_when.is_none()
+                        && u.terminal.is_empty(),
                     format!(
-                        "ui[{i}]: title, icon, entry, deep_link, placement, split_view and visible_when are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, deep_link, placement, split_view, visible_when and terminal are only valid on a page slot"
                     ),
                 );
                 continue;
@@ -3262,6 +3290,31 @@ impl PluginManifest {
                         .map(|s| s.value_type)
                         .eq([SettingType::Bool]),
                     format!("ui[{i}].visible_when {key:?} must name a bool setting this plugin declares once"),
+                );
+            }
+            if let Some(program) = u.terminal.first() {
+                check(
+                    self.api_version >= PAGE_TERMINAL_API_VERSION,
+                    format!("ui[{i}].terminal requires api_version >= {PAGE_TERMINAL_API_VERSION}"),
+                );
+                check(
+                    self.capabilities
+                        .iter()
+                        .any(|c| c.as_str() == "process.spawn"),
+                    format!("ui[{i}].terminal requires the process.spawn capability"),
+                );
+                check(
+                    in_tree_path_ok(program),
+                    format!("ui[{i}].terminal must start with a path inside the plugin, not {program:?}"),
+                );
+                // The approval shows the command, so nothing in it may be invisible there.
+                check(
+                    u.terminal.iter().all(|arg| {
+                        arg.len() <= 512 && arg.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+                    }),
+                    format!(
+                        "ui[{i}].terminal must be printable ASCII, at most 512 characters each"
+                    ),
                 );
             }
             // The id is a URL path segment of the page route.
@@ -3806,6 +3859,52 @@ mod tests {
         ] {
             assert!(!deep_link_value_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_page_terminal_is_a_visible_command_inside_the_plugin() {
+        let ui = |api: u32, caps: &str, slot: &str, terminal: &str| {
+            let page = if slot == "page" {
+                "title = \"B\"\nentry = \"x.html\"\n"
+            } else {
+                ""
+            };
+            format!(
+                "{HEAD}{api}\ncapabilities = [{caps}]\n\n[[ui]]\nslot = \"{slot}\"\nid = \"b\"\n{page}terminal = {terminal}\n"
+            )
+        };
+        const SPAWN: &str = "\"process.spawn\"";
+        const API: u32 = PAGE_TERMINAL_API_VERSION;
+        let m = PluginManifest::from_toml_str(&ui(API, SPAWN, "page", r#"[".b/view", "--x y"]"#))
+            .expect("parses");
+        assert_eq!(m.page_terminal("b").unwrap(), [".b/view", "--x y"]);
+        assert_eq!(m.page_terminal("other"), None);
+        let page = |terminal: &str| ui(API, SPAWN, "page", terminal);
+        let inside = "must start with a path inside the plugin";
+        rejects(&[
+            (
+                "before its api_version",
+                ui(API - 1, SPAWN, "page", r#"["v"]"#),
+                "terminal requires api_version >= ",
+            ),
+            (
+                "without process.spawn",
+                ui(API, "", "page", r#"["v"]"#),
+                "requires the process.spawn capability",
+            ),
+            (
+                "on another slot",
+                ui(API, SPAWN, "card", r#"["v"]"#),
+                "only valid on a page slot",
+            ),
+            ("an absolute path", page(r#"["/bin/sh"]"#), inside),
+            ("a parent path", page(r#"["bin/../../x"]"#), inside),
+            (
+                "text the approval would hide",
+                page(r#"["v", "a\u202eb"]"#),
+                "must be printable ASCII",
+            ),
+        ]);
     }
 
     #[test]
