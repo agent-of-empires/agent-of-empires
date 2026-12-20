@@ -667,10 +667,10 @@ last_seen_version = "{}"
         self.extra_path_dirs.push(dir.to_path_buf());
     }
 
-    /// Install the shared Node fake-ACP agent as the `fake-agent`, `claude`,
+    /// Install the shared Node fake-ACP agent as the `fake-agent` and
     /// `claude-agent-acp` commands on PATH, and as the prebuilt adapters. The structured view
     /// supervisor resolves a tool key to its ACP command via `AgentRegistry`
-    /// (`fake-agent` falls back to `claude-agent-acp`), so every name must
+    /// (`fake-agent` falls back to `claude-agent-acp`), so both names must
     /// point at the fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
     /// shim (the daemon -> runner -> node spawn chain does not reliably
     /// propagate process env). Also sets the runner-socket timeout high
@@ -718,7 +718,7 @@ last_seen_version = "{}"
             node.display(),
             fake_agent.display(),
         );
-        for name in ["fake-agent", "claude", "claude-agent-acp"] {
+        for name in ["fake-agent", "claude-agent-acp"] {
             let path = bin.join(name);
             std::fs::write(&path, &script).expect("write acp shim");
             #[cfg(unix)]
@@ -755,14 +755,6 @@ last_seen_version = "{}"
         }
         self.extra_path_dirs.push(bin.clone());
         bin
-    }
-
-    /// Install a no-op `claude` and make it the default tool. For tests that
-    /// need an agent allowed in worktrees or sandboxes, which the host-only
-    /// `fake-agent` refuses.
-    pub fn use_claude_agent(&mut self) {
-        self.install_path_command("claude");
-        self.append_config("[session]\ndefault_tool = \"claude\"");
     }
 
     /// Install a PATH stub that records the argv it was invoked with to
