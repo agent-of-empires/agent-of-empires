@@ -2,7 +2,7 @@
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { CLAUDE_AGENT, launch, openPanel, openWizard, showMoreOptions, startWizard, wizard } from "./helpers/wizard";
+import { FAKE_AGENT, launch, openPanel, openWizard, showMoreOptions, startWizard, wizard } from "./helpers/wizard";
 
 const option = (page: Page, text: string) => page.getByRole("option").filter({ hasText: text });
 
@@ -86,11 +86,11 @@ test.describe("project tabs", () => {
 
 test.describe("project new session", () => {
   test("a project with no sessions opens on the profile default agent (#5008)", async ({ page }) => {
-    const vibe = { ...CLAUDE_AGENT, name: "vibe", binary: "vibe" };
+    const vibe = { ...FAKE_AGENT, name: "vibe", binary: "vibe" };
     await startWizard(page, {
       sessions: [],
       projects: [{ name: "example", path: "/work/example", scope: "global", pinned: false }],
-      agents: [CLAUDE_AGENT, vibe],
+      agents: [FAKE_AGENT, vibe],
       settings: { session: { default_tool: "vibe" } },
       project: false,
     });
@@ -180,7 +180,7 @@ test.describe("scratch sessions", () => {
     // The server provisions the directory, so no path is sent.
     await expect.poll(() => created[0]?.scratch).toBe(true);
     expect(created[0]?.path).toBe("");
-    expect(created[0]?.tool).toBe("claude");
+    expect(created[0]?.tool).toBe("fake-agent");
   });
 });
 

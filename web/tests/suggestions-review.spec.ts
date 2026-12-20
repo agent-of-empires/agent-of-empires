@@ -1,6 +1,6 @@
 import { test, expect } from "./helpers/mockedTest";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
-import { CLAUDE_AGENT, showMoreOptions } from "./helpers/wizard";
+import { FAKE_AGENT, showMoreOptions } from "./helpers/wizard";
 
 const item = {
   id: "issue-1",
@@ -58,7 +58,7 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
         initial_prompt: item.draft.prompt,
         source_ref: item.source_ref,
         project: { name: "aoe", path: "/work/aoe" },
-        tool: "claude",
+        tool: "fake-agent",
         yolo: false,
         sandbox: false,
         worktree: false,
@@ -70,7 +70,7 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
   await page.route("**/api/git/is-repo**", (route) => route.fulfill({ json: { is_git_repo: true } }));
   await page.route(
     (url) => url.pathname === "/api/agents",
-    (route) => route.fulfill({ json: [CLAUDE_AGENT] }),
+    (route) => route.fulfill({ json: [FAKE_AGENT] }),
   );
   await page.goto("/suggestions");
 
@@ -300,7 +300,7 @@ test("a started suggestion offers Open, and Start another sends no suggestion re
         initial_prompt: item.draft.prompt,
         source_ref: item.source_ref,
         project: { name: "aoe", path: "/work/aoe" },
-        tool: "claude",
+        tool: "fake-agent",
         yolo: false,
         sandbox: false,
         worktree: false,
@@ -312,7 +312,7 @@ test("a started suggestion offers Open, and Start another sends no suggestion re
   await page.route("**/api/git/is-repo**", (route) => route.fulfill({ json: { is_git_repo: true } }));
   await page.route(
     (url) => url.pathname === "/api/agents",
-    (route) => route.fulfill({ json: [CLAUDE_AGENT] }),
+    (route) => route.fulfill({ json: [FAKE_AGENT] }),
   );
   await page.goto("/suggestions");
 

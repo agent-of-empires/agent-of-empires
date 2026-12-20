@@ -18,6 +18,7 @@ const agent = (name: string) => ({
 test("a limited Session switches account in the background and reports a refusal", async ({ page }) => {
   const resetsAt = new Date(Date.now() + 2 * 3600_000 + 30_000).toISOString();
   const mock = await mockAcpSession(page, {
+    agent: "claude",
     title: "story-switch-account",
     rateLimitAutoResume: false,
     reducedState: {

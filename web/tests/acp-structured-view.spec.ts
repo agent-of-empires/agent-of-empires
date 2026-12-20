@@ -112,6 +112,7 @@ test.use({ viewport: { width: 360, height: 740 } });
 
 test("mobile composer footer keeps the Send action reachable when config controls are present", async ({ page }) => {
   const mock = await mockAcpSession(page, {
+    agent: "claude",
     title: "story-footer-actions",
     initialEvents: [
       configOptionsUpdated([

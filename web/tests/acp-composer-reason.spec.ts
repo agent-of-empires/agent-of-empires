@@ -8,7 +8,7 @@ import { mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMoc
 
 test.use({ ...devices["iPhone 13"] });
 
-const STOPPED = "Claude Code is stopped: Send starts it, then sends.";
+const STOPPED = "Fake Agent is stopped: Send starts it, then sends.";
 const DAEMON_DOWN =
   "Can't reach the Daemon right now. If a message doesn't go through, it will be marked in the transcript.";
 const composer = (page: Page) => page.locator("[data-session-composer]");
@@ -18,7 +18,7 @@ test("a stopped Session says Send starts it, and Send does", async ({ page }) =>
     title: "stopped",
     workerState: "absent",
     acpSessionId: "acp-1",
-    sessionFields: { acp_agent: "claude" },
+    sessionFields: { acp_agent: "fake-agent" },
   });
   await openStructuredSession(page, mock);
   const line = page.getByTestId("composer-reason");
@@ -47,7 +47,7 @@ test("a read-only Daemon blocks Send and says why, where a send would otherwise 
     about: { read_only: true },
     workerState: "absent",
     acpSessionId: "acp-1",
-    sessionFields: { acp_agent: "claude" },
+    sessionFields: { acp_agent: "fake-agent" },
   });
   await openStructuredSession(page, mock);
   const field = composer(page).locator("textarea");
@@ -67,7 +67,7 @@ test("a container that is gone blocks Send and shows no delayed-send line, thoug
     title: "gone",
     workerState: "absent",
     acpSessionId: "acp-1",
-    sessionFields: { is_sandboxed: true, acp_agent: "claude" },
+    sessionFields: { is_sandboxed: true, acp_agent: "fake-agent" },
     initialEvents: [{ AgentStartupError: { message: "gone", cause: { kind: "container_missing" } } }],
   });
   await openStructuredSession(page, mock);
@@ -83,7 +83,7 @@ test("a rate-limit park shows no line, though its Worker is gone: Send tries aga
     title: "parked",
     workerState: "absent",
     acpSessionId: "acp-1",
-    sessionFields: { acp_agent: "claude" },
+    sessionFields: { acp_agent: "fake-agent" },
     initialEvents: [{ Stopped: { reason: "rate_limited" } }],
   });
   await openStructuredSession(page, mock);
@@ -96,9 +96,13 @@ test("a rate-limit park shows no line, though its Worker is gone: Send tries aga
 });
 
 test("a running Worker never assigned an Agent session names Send by the wait", async ({ page }) => {
-  const mock = await mockAcpSession(page, { title: "new", unassigned: true, sessionFields: { acp_agent: "claude" } });
+  const mock = await mockAcpSession(page, {
+    title: "new",
+    unassigned: true,
+    sessionFields: { acp_agent: "fake-agent" },
+  });
   await openStructuredSession(page, mock);
-  const waiting = "Sends when Claude Code is ready.";
+  const waiting = "Sends when Fake Agent is ready.";
   await expect(page.getByTestId("composer-reason")).toHaveText(waiting);
   await expect(composer(page).getByRole("button", { name: waiting })).toBeVisible();
 });
@@ -110,7 +114,7 @@ test("with the Daemon unreachable, Send says a failed message is marked, and the
     title: "unreachable",
     workerState: "absent",
     acpSessionId: "acp-1",
-    sessionFields: { acp_agent: "claude" },
+    sessionFields: { acp_agent: "fake-agent" },
     initialEvents: [stopped("user_stopped")],
   });
   await openStructuredSession(page, mock);

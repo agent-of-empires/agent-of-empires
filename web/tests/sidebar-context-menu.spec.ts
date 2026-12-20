@@ -143,10 +143,10 @@ test.describe("Sidebar Switch view (#2252)", () => {
     group: "/tmp/repo",
     branch: null,
     fields: {
-      acp_agent: "claude",
+      acp_agent: "fake-agent",
       view,
       acp_capable: acpCapable,
-      // Server-computed context-preservation gate: `claude` resumes its
+      // Server-computed context-preservation gate: `fake-agent` resumes its
       // conversation in both directions, so the daemon reports true here.
       keeps_context: true,
       smart_rename: "inactive",
@@ -180,13 +180,13 @@ test.describe("Sidebar Switch view (#2252)", () => {
       return r.fulfill({ json: { session_id: m[1], view: m[2] === "enable" ? "structured" : "terminal" } });
     });
     await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
-      r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
+      r.fulfill({ json: { context: "continues", reason: null, agent: "fake-agent", container: null } }),
     );
 
     await openSwitchMenu(page, "Switch sess-1");
     const dialog = page.locator("[data-testid='switch-view-dialog']");
     await expect(dialog).toBeVisible();
-    // Claude keeps context: the confirm copy must say so, not threaten loss.
+    // The agent keeps context: the confirm copy must say so, not threaten loss.
     await expect(dialog).toContainText("continues in the terminal");
     await page.locator("[data-testid='switch-view-confirm']").click();
     await expect.poll(() => posted).toEqual(["sess-1/disable"]);

@@ -7,7 +7,7 @@ async function openStarting(page: import("@playwright/test").Page) {
   const mock = await mockAcpSession(page, { title: "story-starting", workerStarting: true });
   await openStructuredSession(page, mock);
   const line = page.getByTestId("startup-wait-line");
-  await expect(line).toContainText("Starting Claude Code… You can type now.");
+  await expect(line).toContainText("Starting Fake Agent… You can type now.");
   return line;
 }
 

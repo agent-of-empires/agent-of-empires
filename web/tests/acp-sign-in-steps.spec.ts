@@ -7,6 +7,7 @@ test.use({ permissions: ["clipboard-read", "clipboard-write"] });
 
 test("the keyboard opens the steps, Copy takes the command, Open Terminal opens the host shell", async ({ page }) => {
   const mock = await mockAcpSession(page, {
+    agent: "claude",
     title: "story-sign-in",
     initialEvents: [{ AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } }],
   });
@@ -91,6 +92,7 @@ for (const [server, about] of [
 ] as const) {
   test(`a ${server} server shows only the command`, async ({ page }) => {
     const mock = await mockAcpSession(page, {
+      agent: "claude",
       title: "story-sign-in",
       about,
       initialEvents: [{ AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } }],

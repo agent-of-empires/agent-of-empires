@@ -3,7 +3,7 @@
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import {
-  CLAUDE_AGENT,
+  FAKE_AGENT,
   closePanel,
   launch,
   openPanel,
@@ -29,7 +29,7 @@ test.describe("essentials", () => {
     await expect(page.getByRole("button", { name: "Next" })).toHaveCount(0);
     await setTitle(page, "kbd-launch");
     await page.keyboard.press("ControlOrMeta+Enter");
-    await expect.poll(() => created[0]?.tool).toBe("claude");
+    await expect.poll(() => created[0]?.tool).toBe("fake-agent");
     expect(created[0]?.path).toBe("/tmp/example");
     expect(created[0]?.worktree_enabled).toBe(true);
     // The branch derives server-side from the title unless edited.
@@ -122,11 +122,11 @@ test.describe("companion extension offer", () => {
   const OFFER = {
     plugin_id: "dev.example.greeter",
     plugin_version: "1.0.0",
-    tool: "claude",
-    display_name: "Claude",
+    tool: "fake-agent",
+    display_name: "Fake Agent",
     targets: [
-      "/home/somebody/.config/claude/agent/extensions/session-id.js",
-      "/home/somebody/.config/claude/agent/extensions/status.js",
+      "/home/somebody/.config/fake-agent/agent/extensions/session-id.js",
+      "/home/somebody/.config/fake-agent/agent/extensions/status.js",
     ],
     is_update: false,
   };
@@ -149,7 +149,10 @@ test.describe("companion extension offer", () => {
 
   test("a second Enter decides nothing, and focus stays in the offer until Skip is answered", async ({ page }) => {
     const { answers, created, launchButton, dialog } = await startWithOffer(page);
-    const targets = Array.from({ length: 12 }, (_, i) => `/home/somebody/.config/claude/agent/extensions/part-${i}.js`);
+    const targets = Array.from(
+      { length: 12 },
+      (_, i) => `/home/somebody/.config/fake-agent/agent/extensions/part-${i}.js`,
+    );
     await page.route("**/api/plugins/agent-extensions/offer**", (r) =>
       r.fulfill({ json: { offer: { ...OFFER, targets } } }),
     );
@@ -298,9 +301,9 @@ test.describe("worktree and branch", () => {
 
 test.describe("agents and presets", () => {
   test("wizard remembers the last-picked agent across reloads", async ({ page }) => {
-    // A non-default tool, so a broken restore cannot pass via the claude fallback.
+    // A non-default tool, so a broken restore cannot pass via the default-agent fallback.
     const created = await startWizard(page, {
-      agents: [CLAUDE_AGENT, { ...CLAUDE_AGENT, name: "codex", binary: "codex" }],
+      agents: [FAKE_AGENT, { ...FAKE_AGENT, name: "codex", binary: "codex" }],
     });
     await selectAgent(page, /^codex/i);
     await launch(page);
@@ -331,7 +334,7 @@ test.describe("agents and presets", () => {
       profileSettings: {
         "yolo-sandbox": {
           sandbox: { enabled_by_default: true, environment: ["FOO=bar"] },
-          session: { yolo_mode_default: true, default_tool: "claude" },
+          session: { yolo_mode_default: true, default_tool: "fake-agent" },
         },
       },
     });
@@ -364,8 +367,8 @@ test.describe("agents and presets", () => {
     };
     const created = await startWizard(page, {
       agents: [
-        { ...CLAUDE_AGENT, kind: "builtin", installed: false, install_hint: "install claude" },
-        { ...CLAUDE_AGENT, name: "remote-helper", kind: "custom", binary: hidden[0], acp_capable: false },
+        { ...FAKE_AGENT, kind: "builtin", installed: false, install_hint: "install fake-agent" },
+        { ...FAKE_AGENT, name: "remote-helper", kind: "custom", binary: hidden[0], acp_capable: false },
       ],
     });
     await showMoreOptions(page);
@@ -373,8 +376,8 @@ test.describe("agents and presets", () => {
     await openPanel(page, "Agent");
     await expect(w.getByText("No agents installed")).toHaveCount(0);
     await expect(w.getByRole("button", { name: /remote-helper/ })).toContainText("Custom");
-    // Anchored: the recent-project row's label also mentions the seed's claude tool.
-    await expect(w.getByRole("button", { name: /^claude/ })).toHaveCount(0);
+    // Anchored: the recent-project row's label also mentions the seed's fake-agent tool.
+    await expect(w.getByRole("button", { name: /^fake-agent/ })).toHaveCount(0);
     await closePanel(page);
 
     await selectAgent(page, /remote-helper/);

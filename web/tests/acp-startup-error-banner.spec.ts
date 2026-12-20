@@ -11,6 +11,7 @@ const MESSAGE =
 /** A Structured view Session whose agent failed to start, with install from the dashboard off. */
 async function openFailedSession(page: Page) {
   const mock = await mockAcpSession(page, {
+    agent: "claude",
     title: "story-startup-error",
     initialEvents: [{ AgentStartupError: { message: MESSAGE } }],
   });
@@ -68,6 +69,7 @@ test.describe("Retry", () => {
   /** A Session that ran before, so only the Retry can put up the startup line. */
   async function retryFailedSession(page: Page) {
     const mock = await mockAcpSession(page, {
+      agent: "claude",
       title: "story-startup-error-retry",
       acpSessionId: "acp-1",
       initialEvents: [{ AgentStartupError: { message: MESSAGE } }],
