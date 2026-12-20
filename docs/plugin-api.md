@@ -1208,9 +1208,15 @@ Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scrip
 An open page keeps running its old code when its plugin is updated. Within a few seconds the dashboard pushes `context` with `pageUpdated: true`. The page then picks a moment, for example when no text is unsent, saves what it needs through its worker, and sends `reload`:
 
 ```ts
-handlers.context = (ctx) => {
-  if (ctx.pageUpdated && !hasUnsentText()) call("reload").catch(() => {});
+let updated = false;
+const loadUpdate = () => {
+  if (updated && !hasUnsentText()) call("reload").catch(() => {});
 };
+handlers.context = (ctx) => {
+  updated = ctx.pageUpdated;
+  loadUpdate();
+};
+// The dashboard does not push again when the text is sent: call `loadUpdate()` then too.
 ```
 
 The dashboard opens the new version in a new frame, with the same deep link, and keeps a session in the split pane open. The page's channel closes with the old frame, so the reply may not arrive. `reload` is refused with `failed` while `pageUpdated` is `false`, and when the server can't be reached; the page then stays as it is and can ask again. A change to the page's file in place, without `aoe plugin update`, counts only once the daemon loads its plugins again.

@@ -505,6 +505,10 @@ describe("PluginPageView", () => {
     expect(await reload()).toBe("failed");
     expect(h.mint).toHaveBeenCalledTimes(1);
 
+    // The page's file could not be read: no new version to load.
+    h.pages = [{ ...board, revision: null }];
+    rerender(<Host />);
+    expect(updated()).toEqual([false]);
     h.pages = [{ ...board, revision: "two" }];
     rerender(<Host />);
     expect(updated()).toEqual([false, true]);
@@ -513,7 +517,12 @@ describe("PluginPageView", () => {
     expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
 
     const session = screen.getByText("session s");
+    h.sessions.mockResolvedValue({ sessions: [{ id: "s" }] });
+    h.renderSessionMenu.mockReturnValue(<div data-testid="host-menu" />);
+    await request({ aoeBridge: 1, id: "m", method: "session.contextMenu", params: { id: "s", x: 0, y: 0 } });
+    await screen.findByTestId("host-menu");
     await reload();
+    expect(screen.queryByTestId("host-menu")).toBeNull();
     const next = screen.getByTestId("plugin-page-frame") as HTMLIFrameElement;
     expect(next).not.toBe(frame);
     expect(next.src).not.toBe(frame.src);

@@ -243,7 +243,8 @@ export function PluginPageView({
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
   const loaded = !!ticket && loadedNonce === ticket.nonce;
   const revision = page?.revision;
-  const pageUpdated = !!ticket && ticket.revision !== revision;
+  // Without a revision the file could not be read, or the Daemon is an older one.
+  const pageUpdated = !!ticket?.revision && !!revision && ticket.revision !== revision;
   // The split lives inside the framed page; an error in its place takes the session pane with it.
   const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
   const framing = framed && !!ticket?.src;
@@ -366,6 +367,8 @@ export function PluginPageView({
       const src = pageUrl && (await mintPluginPageTicket(pageUrl));
       if (!src) throw new BridgeRefusal("failed", "The page could not be opened again.");
       if (port.current !== channel) return;
+      menuResolve.current?.(null);
+      setMenuRequest(null);
       nonce.current = newNonce();
       setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision });
     };
