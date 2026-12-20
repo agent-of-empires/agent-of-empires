@@ -6208,7 +6208,7 @@ impl HomeView {
             ContextMenuAction::AddProject => self.open_add_project_for_selected(),
             ContextMenuAction::OpenGroupPicker => self.show_group_picker(),
             ContextMenuAction::OpenPluginPage => self.open_plugin_page_in_browser(),
-            ContextMenuAction::PluginSettings => self.open_plugin_at_cursor(),
+            ContextMenuAction::PluginSettings => self.open_plugin_settings_at_cursor(),
             ContextMenuAction::TogglePin => {
                 // The right-click already moved the cursor onto the project header, so
                 // the toggle acts on the project the menu was opened for.
