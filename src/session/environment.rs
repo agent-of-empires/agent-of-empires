@@ -1424,6 +1424,13 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             );
         }
         assert!(provider_routing(claude, Some("anthropic")).is_empty());
+        // The routing an ACP launch writes, through the agent's native tool.
+        let acp = |agent| crate::plugin::agent_integration::acp_agent_providers(agent);
+        assert_eq!(
+            provider_routing(&acp("claude-code"), Some("vertex")),
+            provider_routing(claude, Some("vertex"))
+        );
+        assert!(provider_routing(&acp("codex"), Some("vertex")).is_empty());
     }
 
     /// Helper to find an entry by key and check its value
