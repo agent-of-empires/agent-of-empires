@@ -1,4 +1,4 @@
-import { isServerDown } from "./connectionState";
+import { isServerDown, noteAuthRejection, setAuthLockout } from "./connectionState";
 import { getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { newRandomId } from "./randomId";
 import { reportError } from "./toastBus";
@@ -75,6 +75,7 @@ export function installFetchErrorToasts(): void {
     const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const toastFailures =
       isApi && !(method === "GET" ? SELF_REPORTED.has(path.split("?")[0]!) : SELF_REPORTED_ACTIONS.test(path));
 
@@ -109,13 +110,34 @@ export function installFetchErrorToasts(): void {
         const rotated = res.headers.get("x-aoe-token");
         if (rotated && !ownAuth && getToken() === sentToken) saveToken(rotated);
       }
+      if (isApi && res.ok) setAuthLockout(null);
       if (res.status === 401 && isApi) {
+        noteAuthRejection(signal);
         const authError = await classifyAuthError(res);
         if (authError === "login_required") {
           handleLoginRequired();
         } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && !ownAuth && getToken() === sentToken) {
           // A generic 401 outside login attempts means the token is dead.
           handleTokenAuthFailure();
+        }
+      }
+      if (res.status === 429 && isApi) {
+        let payload: { error?: unknown; message?: unknown } | null = null;
+        try {
+          payload = (await res.clone().json()) as { error?: unknown; message?: unknown } | null;
+        } catch {
+          // Body not JSON; only a `rate_limited` payload identifies an auth lockout.
+        }
+        const retryHeader = res.headers.get("retry-after");
+        const retryAfterSecs = retryHeader && /^\d+$/.test(retryHeader.trim()) ? Number(retryHeader.trim()) : null;
+        if (payload?.error === "rate_limited") {
+          noteAuthRejection(signal);
+          const fallback =
+            retryAfterSecs !== null
+              ? `Too many failed attempts. Try again in ${retryAfterSecs} seconds.`
+              : "Too many failed attempts. Try again later.";
+          const message = typeof payload.message === "string" && payload.message.trim() ? payload.message : fallback;
+          setAuthLockout({ message, retryAfterSecs });
         }
       }
       if (res.status === 403 && isApi) {

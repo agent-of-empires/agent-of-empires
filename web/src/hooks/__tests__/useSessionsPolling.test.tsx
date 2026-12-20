@@ -6,7 +6,14 @@ vi.mock("../../lib/api", () => ({ fetchSessions: vi.fn() }));
 
 import { useSessions } from "../useSessions";
 import { fetchSessions, type SessionsEnvelope, type RuntimeCursor } from "../../lib/api";
-import { isServerDown, onServerDownChange, setServerDown } from "../../lib/connectionState";
+import {
+  isServerDown,
+  noteAuthRejection,
+  onServerDownChange,
+  setAuthLockout,
+  setServerDown,
+  useAuthLockout,
+} from "../../lib/connectionState";
 import { RESUME_HIDDEN_MIN_MS } from "../domEvents";
 
 const GAP = 3000;
@@ -27,11 +34,13 @@ async function settle(ms = 0) {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.mocked(fetchSessions).mockReset();
+  setAuthLockout(null);
   setServerDown(false);
 });
 afterEach(() => {
   cleanup();
   Reflect.deleteProperty(document, "visibilityState");
+  setAuthLockout(null);
   vi.clearAllTimers();
   vi.useRealTimers();
   setServerDown(false);
@@ -247,6 +256,59 @@ describe("useSessions polling", () => {
     expect(fetchSessions).toHaveBeenCalledTimes(5);
     expect(downs).toEqual([true]);
     stop();
+  });
+
+  it("does not mark the Daemon down when a failed read was an auth rejection (401/429)", async () => {
+    vi.mocked(fetchSessions).mockImplementation(async (signal) => {
+      noteAuthRejection(signal);
+      return null;
+    });
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+    expect(result.current.error).toBe(true);
+    expect(isServerDown()).toBe(false);
+  });
+
+  it("does not retry an auth-rejected read or clear its lockout", async () => {
+    setAuthLockout({ message: "Too many failed attempts. Try again in 60 seconds.", retryAfterSecs: 60 });
+    vi.mocked(fetchSessions).mockImplementation(async (signal) => {
+      noteAuthRejection(signal);
+      return null;
+    });
+    const { result } = renderHook(() => {
+      const sessions = useSessions();
+      return { error: sessions.error, lockout: useAuthLockout() };
+    });
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+    expect(result.current.error).toBe(true);
+    expect(isServerDown()).toBe(false);
+    expect(result.current.lockout?.message).toBe("Too many failed attempts. Try again in 60 seconds.");
+  });
+
+  it("marks a connectivity failure down even when an unrelated request was auth-rejected", async () => {
+    vi.mocked(fetchSessions).mockImplementation(async () => {
+      noteAuthRejection(new AbortController().signal);
+      return null;
+    });
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    expect(result.current.error).toBe(true);
+    expect(isServerDown()).toBe(true);
+  });
+
+  it("clears a stale auth lockout when a connectivity failure marks the Daemon down", async () => {
+    setAuthLockout({ message: "Too many failed attempts. Try again in 60 seconds.", retryAfterSecs: 60 });
+    vi.mocked(fetchSessions).mockResolvedValue(null);
+    const { result } = renderHook(() => {
+      const sessions = useSessions();
+      return { error: sessions.error, lockout: useAuthLockout() };
+    });
+    await settle();
+    expect(result.current.error).toBe(true);
+    expect(isServerDown()).toBe(true);
+    expect(result.current.lockout).toBeNull();
   });
 
   it("marks the Daemon down at the first read's deadline when its repeat hangs", async () => {
