@@ -50,8 +50,17 @@ export function useAgentDisplayNames(): (agent: string | null | undefined) => st
   return (agent) => resolveAgentDisplayName(agent, known);
 }
 
+/** The providers `agent` declares; a legacy `claude-code` Session runs the `claude` row's. */
+export function resolveAgentProviders(
+  agent: string | null | undefined,
+  known: ReadonlyMap<string, AgentProviderInfo[]>,
+): AgentProviderInfo[] {
+  const key = agent === "claude-code" ? "claude" : agent;
+  return (key && known.get(key)) || NO_PROVIDERS;
+}
+
 /** The providers `agent` declares, re-rendering once the server's list arrives. */
 export function useAgentProviders(agent: string | null | undefined): AgentProviderInfo[] {
   const known = useSyncExternalStore(subscribe, () => providers);
-  return (agent && known.get(agent)) || NO_PROVIDERS;
+  return resolveAgentProviders(agent, known);
 }
