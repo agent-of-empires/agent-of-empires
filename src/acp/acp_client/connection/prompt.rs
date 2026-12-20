@@ -419,7 +419,7 @@ impl Session {
             turn.flags.shutdown = true;
             return Ok(Flow::Break);
         }
-        let e = match res {
+        let mut e = match res {
             Ok(_) => return Ok(Flow::Break),
             Err(e) => e,
         };
@@ -450,6 +450,10 @@ impl Session {
         // A login needs a fresh adapter, which the startup error's sign-in
         // steps and its Retry respawn provide.
         let auth_required = self.shared.prompt_needs_auth(&e);
+        // Text consumers classify a missing login by this phrase.
+        if auth_required && !crate::acp::acp_client::is_authentication_failure(&e.message) {
+            e.message = format!("Authentication required: {}", e.message);
+        }
         if dropped_session || auth_required || !rejected {
             return Err(e);
         }
