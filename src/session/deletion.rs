@@ -1338,8 +1338,9 @@ fn other_sessions_paths(instances: &[Instance], except_ids: &[&str]) -> Vec<Path
         .collect()
 }
 
-/// Where a purge or an unfinished trash may hold the checkout while the row names its old path.
-fn relocated_checkouts(instance: &Instance) -> impl Iterator<Item = PathBuf> {
+/// Where a purge, an unfinished trash or an unfinished attach may hold the checkout while the row
+/// names its old path.
+fn relocated_checkouts(instance: &Instance) -> impl Iterator<Item = PathBuf> + '_ {
     let holding = instance.has_pending_trash().then(|| {
         let original = instance
             .pre_trash_project_path
@@ -1347,9 +1348,15 @@ fn relocated_checkouts(instance: &Instance) -> impl Iterator<Item = PathBuf> {
             .unwrap_or(&instance.project_path);
         crate::session::trash::trash_holding_path(Path::new(original), &instance.id)
     });
+    // The workspace folder also holds the checkout being attached, which no row names yet.
+    let attaching = instance.pending_attach_move.iter().flat_map(|pending| {
+        let (_, to) = pending.paths();
+        [Some(to), to.parent()].into_iter().flatten()
+    });
     super::orphans::purge_aside_path(instance)
         .into_iter()
         .chain(holding.flatten())
+        .chain(attaching.map(Path::to_path_buf))
 }
 
 /// Compares canonical paths. On Linux, `canonicalize` keeps the typed upper/lower case even where
@@ -1392,7 +1399,8 @@ impl PathsInUse {
 
     /// [`Self::covers`], or a session works in the folder that holds `checkout`. A session opened at
     /// a workspace folder may not record its repos, and an attach creates the checkout before it
-    /// records it. A repository is no workspace folder.
+    /// records it. Only the direct parent counts, or a session in a home folder would keep every
+    /// checkout below it. A repository is no workspace folder.
     pub fn covers_checkout(&self, checkout: &Path) -> bool {
         if self.covers(checkout) {
             return true;
@@ -2751,6 +2759,20 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An interrupted attach leaves the row on the old path, with both checkouts in the workspace.
+    #[test]
+    fn unfinished_attach_keeps_the_checkouts_in_its_workspace() {
+        let sample: Instance =
+            serde_json::from_value(crate::session::persisted_instance_sample()).unwrap();
+        let mut row = Instance::new("attaching", "/work/primary");
+        row.pending_attach_move = sample.pending_attach_move;
+
+        let in_use = PathsInUse::by(&[row]);
+
+        assert!(in_use.covers(Path::new("/workspace/primary")));
+        assert!(in_use.covers_checkout(Path::new("/workspace/added")));
+    }
 
     #[test]
     fn cleanup_intent_honors_repo_sandbox_retention_over_profile_default() {
