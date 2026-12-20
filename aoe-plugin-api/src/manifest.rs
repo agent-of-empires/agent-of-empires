@@ -2982,6 +2982,29 @@ impl PluginManifest {
                             "agent_integrations[{i}].launch.managed_argv declares an option as both a switch and a value option"
                         ),
                     );
+                    // A selector that validates as an argument would let a managed launch
+                    // open a conversation AoE did not attest.
+                    use crate::agent_integration::AgentResumeDeclaration;
+                    let resume_flags = match &launch.resume {
+                        Some(AgentResumeDeclaration::Flag { flag }) => vec![flag],
+                        Some(AgentResumeDeclaration::FlagPair {
+                            existing,
+                            new_session,
+                        }) => vec![existing, new_session],
+                        _ => Vec::new(),
+                    };
+                    check(
+                        !argv
+                            .selector_flags
+                            .iter()
+                            .chain(resume_flags)
+                            .any(|flag| {
+                                argv.switches.contains(flag) || argv.value_options.contains(flag)
+                            }),
+                        format!(
+                            "agent_integrations[{i}].launch.managed_argv lists a selector or resume flag as a switch or value option"
+                        ),
+                    );
                 }
                 if let Some(model) = &launch.oneshot_cheap_model {
                     check(

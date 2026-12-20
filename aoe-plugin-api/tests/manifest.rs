@@ -2138,7 +2138,7 @@ fn managed_argv_requires_api_63_and_strict_tokens() {
              [agent_integrations.launch.managed_argv]\n{table}\n"
         )
     };
-    let valid = "value_options = [\"--model\", \"-m\"]\nselector_flags = [\"--model\"]\n\
+    let valid = "value_options = [\"--model\", \"-m\"]\nselector_flags = [\"--continue\"]\n\
                  hook_disabling_unless = [{ option = \"--setting-sources\", contains = \"user\" }]";
     let argv = parse(63, &declaration(valid)).agent_integrations[0]
         .launch
@@ -2176,6 +2176,10 @@ fn managed_argv_requires_api_63_and_strict_tokens() {
         (
             "switches = [\"--x\"]\nvalue_options = [\"--x\"]",
             "both a switch",
+        ),
+        (
+            "switches = [\"--continue\"]\nselector_flags = [\"--continue\"]",
+            "selector or resume flag",
         ),
     ] {
         let errors = invalid(63, &declaration(bad));
