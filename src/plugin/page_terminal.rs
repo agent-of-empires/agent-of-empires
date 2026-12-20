@@ -27,7 +27,7 @@ fn lock() -> MutexGuard<'static, bool> {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum OpenError {
+pub enum OpenError {
     #[error("No installed plugin declares this terminal view")]
     Unknown,
     #[error("The plugin is off or needs approval")]
@@ -40,7 +40,7 @@ pub(crate) enum OpenError {
 /// it, and the grant has to match the manifest whose command runs.
 fn plugins_on_disk() -> Result<(Config, PluginRegistry)> {
     let config = Config::load()?;
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     super::fetch::test_gate::reach(&super::plugins_dir()?, "terminal-config-read");
     let registry = PluginRegistry::load(&config);
     Ok((config, registry))
@@ -82,7 +82,7 @@ fn session_name(prefix: &str, plugin_id: &str, page_id: &str) -> String {
 }
 
 /// The page's tmux session, and whether this call started it. A view that ended starts again.
-pub(crate) fn open(
+pub fn open(
     plugin_id: &str,
     page_id: &str,
     size: Option<(u16, u16)>,
@@ -177,9 +177,11 @@ fn views(prefix: &str) -> Result<Option<HashMap<String, bool>>> {
         Ok(output) => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
         Err(error) => return Err(error.into()),
     };
-    // An agent's title can give it a name with this prefix.
+    // An agent's title can give it a name with this prefix. The program has the first pane, as in
+    // `probe_pane`; reversed, so that it is the one kept.
     let views = String::from_utf8_lossy(&output.stdout)
         .lines()
+        .rev()
         .filter_map(|line| line.split_once('|'))
         .filter(|(kind, _)| SessionKind::from_marker(kind) == Some(SessionKind::Page))
         .filter_map(|(_, view)| view.split_once('|'))
@@ -190,7 +192,7 @@ fn views(prefix: &str) -> Result<Option<HashMap<String, bool>>> {
 }
 
 /// Mark the pages whose program ended. Clients poll this, so it asks tmux only when a view may run.
-pub(crate) fn mark_stopped(pages: &mut [TerminalPage]) {
+pub fn mark_stopped(pages: &mut [TerminalPage]) {
     if !*lock() {
         return;
     }
@@ -409,6 +411,10 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        // A pane the person added does not stand in for the program.
+        let shell = ["new-window", "-d", "-t", &name, "exec sleep 600"];
+        let added = run_tmux_command_with_timeout(crate::tmux::tmux_command().args(shell));
+        assert!(added.unwrap().status.success());
         assert_eq!(state(), TerminalPageState::Stopped);
 
         install(&view, true, false);

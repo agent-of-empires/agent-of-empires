@@ -221,7 +221,7 @@ fn gc_stale_boot_ledgers(dir: &Path, keep: Option<&std::ffi::OsStr>) {
 ///
 /// A client that has not answered within `limit` is left running: a server without a client and
 /// without a session can exit when a `run-shell` in its config ends, and skip the rest of it.
-pub(crate) fn warm_tmux_server(limit: Duration) {
+pub fn warm_tmux_server(limit: Duration) {
     use std::process::Stdio;
     let client = crate::tmux::tmux_command()
         .arg("start-server")

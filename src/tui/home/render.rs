@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use rattles::presets::prelude as spinners;
 
 use super::bindings::ActionId;
+use super::hover_preview::HoverBody;
 use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
@@ -250,7 +251,7 @@ pub(super) fn split_preview_rects(inner: Rect, terminal_percent: u16) -> Option<
 
 /// Pane lines to capture for the preview, accounting for the scrollback offset plus a
 /// buffer so moderate scrolls don't force a fresh capture on every wheel tick.
-fn capture_lines_for(height: u16, scroll_offset: u16) -> usize {
+pub(super) fn capture_lines_for(height: u16, scroll_offset: u16) -> usize {
     // Off the live edge: capture the whole scrollback once so the snapshot stays put. A
     // window that grew per notch was re-anchored to the advancing live edge on every
     // capture, yanking the text under the reader toward the tail. `scroll_exceeds_cache`
@@ -1359,6 +1360,8 @@ impl HomeView {
         {
             self.handle_drag_end();
         }
+        // The prompt is the selected Session's, so a hover preview leaves the row blank.
+        let last_prompt = last_prompt.filter(|_| self.hover_preview.shown.is_none());
         if let (Some(idx), Some(text)) = (last_prompt_idx, last_prompt.as_deref()) {
             self.render_last_prompt_footer(frame, main_chunks[idx], theme, text);
         }
@@ -1391,17 +1394,12 @@ impl HomeView {
 
         // Render dialogs on top
         if self.show_help {
-            let live_on_enter = self.help_live_on_enter().unwrap_or(matches!(
-                self.profile_default_attach_mode,
-                crate::session::AttachMode::LiveSend
-            ));
             HelpOverlay::render(
                 frame,
                 area,
                 theme,
                 self.sort_order,
                 self.strict_hotkeys,
-                live_on_enter,
                 &mut self.help_scroll,
             );
         }
@@ -1742,7 +1740,9 @@ impl HomeView {
         }
         self.render_web_link(frame, area, borders, title_end, theme);
 
-        if !self.has_instances() && !self.has_any_groups() && self.flat_items.is_empty() {
+        let plugin_rows_only =
+            (self.flat_items.iter()).all(|i| matches!(i, Item::PluginPage { .. }));
+        if !self.has_instances() && !self.has_any_groups() && plugin_rows_only {
             let empty_text = vec![
                 Line::from(""),
                 Line::from("No sessions yet").style(Style::default().fg(theme.dimmed)),
@@ -1751,8 +1751,16 @@ impl HomeView {
                 Line::from("or 'aoe add .'").style(Style::default().fg(theme.hint)),
             ];
             let para = Paragraph::new(empty_text).alignment(Alignment::Center);
-            frame.render_widget(para, inner);
-            return;
+            let rows = (self.flat_items.len() as u16).min(inner.height);
+            let below = Rect {
+                y: inner.y + rows,
+                height: inner.height - rows,
+                ..inner
+            };
+            frame.render_widget(para, below);
+            if rows == 0 {
+                return;
+            }
         }
 
         // Split the inner area into the scrolling workspace list, an optional
@@ -2629,7 +2637,11 @@ impl HomeView {
         if let Some(state) = &self.live_send {
             return Some(state.tmux_name.clone());
         }
-        let id = self.selected_session.as_ref()?;
+        self.pane_tmux_name(self.selected_session.as_deref()?)
+    }
+
+    /// The tmux session the current view mode shows for `id`.
+    pub(super) fn pane_tmux_name(&self, id: &str) -> Option<String> {
         let inst = self.get_instance(id)?;
         let name = match &self.view_mode {
             ViewMode::Structured => {
@@ -3510,8 +3522,170 @@ impl HomeView {
         self.active_preview_cache().captured_lines
     }
 
+    /// The view on screen, unless it is the agent's.
+    fn preview_view_label(&self) -> Option<String> {
+        match &self.view_mode {
+            ViewMode::Structured => None,
+            ViewMode::Terminal => Some("terminal".to_owned()),
+            ViewMode::Tool(name) => Some(name.clone()),
+        }
+    }
+
+    /// The preview's title: the session with its status icon, plus the view.
+    fn preview_title(
+        &self,
+        inst: &crate::session::Instance,
+        title_color: Color,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let idle_age = inst.idle_age();
+        let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
+        // An archived/trashed row is parked and its body renders the
+        // placeholder, so force the title icon to the stopped glyph:
+        // a stale pre-poll status could otherwise show a live spinner.
+        // Error/Deleting are live delete-op states and keep their icon.
+        let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
+            && !matches!(inst.status, Status::Error | Status::Deleting)
+        {
+            (ICON_STOPPED, theme.dimmed)
+        } else if inst.is_shown_dormant() {
+            // Dormant (idle-reaped, resumable) structured worker;
+            // distinct glyph + dim amber. See #2250.
+            (ICON_DORMANT, theme.dormant())
+        } else {
+            match inst.status {
+                Status::Running => (spinner_running(&inst.created_at), theme.running),
+                Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
+                Status::Idle if is_fresh_idle => (
+                    spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
+                    theme.idle_color_at_age(idle_age, self.idle_decay_window),
+                ),
+                Status::Idle => (
+                    ICON_IDLE,
+                    theme.idle_color_at_age(idle_age, self.idle_decay_window),
+                ),
+                Status::Unknown => (ICON_UNKNOWN, theme.waiting),
+                Status::Stopped => (ICON_STOPPED, theme.dimmed),
+                Status::Error => (ICON_ERROR, theme.error),
+                Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
+                Status::Deleting => (ICON_DELETING, theme.waiting),
+                Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
+            }
+        };
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled(icon, Style::default().fg(icon_color)),
+            Span::raw(" "),
+            Span::styled(inst.title.clone(), Style::default().fg(title_color).bold()),
+        ];
+        if let Some(view) = self.preview_view_label() {
+            spans.push(Span::styled(
+                format!(" \u{00b7} {view}"),
+                Style::default().fg(title_color),
+            ));
+        }
+        spans.push(Span::raw(" "));
+        Line::from(spans)
+    }
+
+    /// Paint the row under the pointer instead of the selected Session. The geometry that
+    /// clicks, scrolling and selection read keeps describing the selected one.
+    fn render_hover_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) -> bool {
+        let Some(id) = self.hover_preview_session() else {
+            return false;
+        };
+        let Some((title, body, info_height)) = self.get_instance(&id).map(|inst| {
+            (
+                self.preview_title(inst, theme.title, theme),
+                self.hover_preview_body(inst),
+                match self.view_mode {
+                    ViewMode::Structured => preview::agent_info_height(inst),
+                    ViewMode::Terminal | ViewMode::Tool(_) => preview::terminal_info_height(inst),
+                },
+            )
+        }) else {
+            return false;
+        };
+        let compact = responsive::is_narrow(area.width, self.narrow_breakpoint);
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border))
+            .padding(Padding::horizontal(1));
+        const HINT: &str = " pointer preview ";
+        if title.width() + HINT.len() + 3 <= area.width as usize {
+            let hint = Span::styled(HINT, Style::default().fg(theme.dimmed).italic());
+            block = block.title_top(Line::from(hint).right_aligned());
+        }
+        let inner = block.inner(area);
+        frame.render_widget(block.title(title), area);
+
+        let pane = match body {
+            HoverBody::Pane(pane) => pane,
+            HoverBody::Note(heading, body) => {
+                self.stop_hover_capture();
+                render_placeholder(
+                    frame,
+                    inner,
+                    theme,
+                    Placeholder {
+                        heading,
+                        body: body.into(),
+                        inst: None,
+                        hint: None,
+                        wrap: true,
+                    },
+                );
+                return true;
+            }
+        };
+        let show_info = self.show_preview_info;
+        let output = preview::PreviewLayout::compute(inner, compact, show_info, info_height).output;
+        self.refresh_hover_capture(&id, &pane, output);
+        let Some(inst) = self.get_instance(&id) else {
+            return true;
+        };
+        let cache = &self.hover_preview.cache;
+        let lines = cache
+            .parsed_text
+            .as_ref()
+            .map_or(0, |text| text.lines.len());
+        let scroll = passive_capture_scroll_offset(lines, output.height as usize, cache.cursor);
+        let cached = CachedPreview::new(cache.parsed_text.as_ref(), cache.is_pending_for(&id));
+        if matches!(self.view_mode, ViewMode::Structured) {
+            Preview::render_with_cache(
+                frame,
+                inner,
+                inst,
+                cached,
+                scroll,
+                theme,
+                self.idle_decay_window,
+                compact,
+                show_info,
+            );
+        } else {
+            Preview::render_terminal_preview(
+                frame,
+                inner,
+                inst,
+                self.auxiliary_presence_for_view(inst),
+                cached,
+                scroll,
+                theme,
+                compact,
+                show_info,
+                &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
+            );
+        }
+        true
+    }
+
     /// Paint the preview and refresh geometry used by selection and live-send.
     fn render_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        if self.render_hover_preview(frame, area, theme) {
+            return;
+        }
         self.structured_transcript_painted = false;
         if self.system_health_open {
             self.preview_outer_area = area;
@@ -3574,67 +3748,13 @@ impl HomeView {
 
         // The title names the selected session with its status icon, plus the view when it
         // isn't the agent's; with no session selected, just the view.
-        let view_label = match &self.view_mode {
-            ViewMode::Structured => None,
-            ViewMode::Terminal => Some("terminal".to_owned()),
-            ViewMode::Tool(name) => Some(name.clone()),
-        };
         let session_title: Option<Line> = self
             .selected_session
             .as_ref()
             .and_then(|id| self.get_instance(id))
-            .map(|inst| {
-                let idle_age = inst.idle_age();
-                let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
-                // An archived/trashed row is parked and its body renders the
-                // placeholder, so force the title icon to the stopped glyph:
-                // a stale pre-poll status could otherwise show a live spinner.
-                // Error/Deleting are live delete-op states and keep their icon.
-                let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
-                    && !matches!(inst.status, Status::Error | Status::Deleting)
-                {
-                    (ICON_STOPPED, theme.dimmed)
-                } else if inst.is_shown_dormant() {
-                    // Dormant (idle-reaped, resumable) structured worker;
-                    // distinct glyph + dim amber. See #2250.
-                    (ICON_DORMANT, theme.dormant())
-                } else {
-                    match inst.status {
-                        Status::Running => (spinner_running(&inst.created_at), theme.running),
-                        Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
-                        Status::Idle if is_fresh_idle => (
-                            spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
-                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                        ),
-                        Status::Idle => (
-                            ICON_IDLE,
-                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                        ),
-                        Status::Unknown => (ICON_UNKNOWN, theme.waiting),
-                        Status::Stopped => (ICON_STOPPED, theme.dimmed),
-                        Status::Error => (ICON_ERROR, theme.error),
-                        Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
-                        Status::Deleting => (ICON_DELETING, theme.waiting),
-                        Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
-                    }
-                };
-                let mut spans = vec![
-                    Span::raw(" "),
-                    Span::styled(icon, Style::default().fg(icon_color)),
-                    Span::raw(" "),
-                    Span::styled(inst.title.clone(), Style::default().fg(title_color).bold()),
-                ];
-                if let Some(view) = &view_label {
-                    spans.push(Span::styled(
-                        format!(" \u{00b7} {view}"),
-                        Style::default().fg(title_color),
-                    ));
-                }
-                spans.push(Span::raw(" "));
-                Line::from(spans)
-            })
+            .map(|inst| self.preview_title(inst, title_color, theme))
             .or_else(|| {
-                view_label
+                self.preview_view_label()
                     .map(|view| Line::styled(format!(" {view} "), Style::default().fg(title_color)))
             });
         let title_width = session_title.as_ref().map_or(0, Line::width);
@@ -4907,13 +5027,9 @@ impl HomeView {
                 }
             }
 
-            // On a session row Enter and Tab are complements: `default_attach_mode` routes
-            // Enter to live-send or tmux attach and Tab does the other, so both labels resolve
-            // here and can never advertise the same action. Acp rows ignore the setting and
-            // keep the plain "Attach" label. The Suggested row takes both keys into its pane,
-            // so it advertises only Enter and the hints never repeat a label. Mirrors
-            // `HelpOverlay`'s wording.
-            // Neither row is a session: view, tool and group keys do not apply.
+            // A structured view keeps the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
+            // The Suggested row and a plugin row open with both keys, so they advertise only
+            // Enter. Neither is a session: view, tool and group keys do not apply.
             let no_session_keys = self.on_suggested_row() || self.plugin_page_at_cursor().is_some();
             let (enter_action_text, tab_action_text) = match self.flat_items.get(self.cursor) {
                 Some(Item::Group {
@@ -4923,18 +5039,10 @@ impl HomeView {
                     collapsed: false, ..
                 }) => (Some("Collapse"), None),
                 Some(Item::Session { id, .. }) => {
-                    if self
-                        .get_instance(id)
-                        .is_some_and(|inst| inst.is_structured())
-                    {
+                    if self.structured_view_selected(id) {
                         (Some("Attach"), None)
-                    } else if matches!(
-                        self.default_attach_mode(id),
-                        Some(crate::session::AttachMode::LiveSend)
-                    ) {
-                        (Some("Live"), Some("Attach"))
                     } else {
-                        (Some("Attach"), Some("Live"))
+                        (Some("Live"), Some("Attach"))
                     }
                 }
                 Some(Item::Suggested { .. }) => (Some("Browse"), None),
@@ -4954,7 +5062,8 @@ impl HomeView {
                 .as_ref()
                 .filter(|taken| self.selected_session.as_deref() == Some(taken.session_id.as_str()))
                 .map(|taken| taken.taker);
-            let live_key = takeover.and_then(|taker| {
+            let mut taken_back = false;
+            if let Some(taker) = takeover {
                 groups.push((
                     0,
                     None,
@@ -4963,27 +5072,23 @@ impl HomeView {
                         Style::default().fg(theme.text).bold(),
                     )],
                 ));
-                // No key hint where neither key enters live mode; the row's hints stay.
-                let (click, key) = match self.live_key(self.selected_session.as_deref()?)? {
-                    live_send::LiveKey::Tab => (
-                        ktab,
-                        super::bindings::label(ActionId::ActivateAlt, strict).replace("Ctrl+", "^"),
-                    ),
-                    live_send::LiveKey::Enter => (kenter, enter_label.clone()),
-                };
-                click?;
-                groups.push((0, click, mk(&key, "take control")));
-                Some(click)
-            });
+                // No key hint on a structured row, which has no live mode; the row's hints stay.
+                taken_back = kenter.is_some()
+                    && self
+                        .selected_session
+                        .as_deref()
+                        .is_some_and(|id| !self.structured_view_selected(id));
+                if taken_back {
+                    groups.push((0, kenter, mk(&enter_label, "take control")));
+                }
+            }
             if let (Some(enter_action_text), Some(_)) = (enter_action_text, kenter) {
-                if live_key != Some(kenter) {
+                if !taken_back {
                     groups.push((0, kenter, mk(&enter_label, enter_action_text)));
                 }
             }
             if let (Some(tab_action_text), Some(_)) = (tab_action_text, ktab) {
-                if live_key != Some(ktab) {
-                    groups.push((2, ktab, mk(&tab_label, tab_action_text)));
-                }
+                groups.push((2, ktab, mk(&tab_label, tab_action_text)));
             }
 
             if !no_session_keys {

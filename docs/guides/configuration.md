@@ -59,12 +59,14 @@ Updates use a locked read-modify-write operation, preserving concurrent changes.
 ```toml
 [theme]
 name = "zinc"             # see the picker or `aoe theme list`
+web_name = ""             # the dashboard's own theme; empty follows name
 color_mode = "truecolor"  # truecolor | palette (TUI only)
 ```
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `name` | `""` | Theme for the TUI and web dashboard. Builtins: `zinc` and `light`, which the dashboard's pickers list first as `dark` and `light`, then `empire`, `phosphor`, `tokyo-night-storm`, `catppuccin-latte`, `dracula`, `rose-pine`, `deep-ocean`. Custom TOML themes appear in the picker. Empty means `zinc`. |
+| `name` | `""` | Theme for the TUI, and for the web dashboard unless `web_name` is set. Builtins: `zinc` and `light`, which the dashboard's pickers list first as `dark` and `light`, then `empire`, `phosphor`, `tokyo-night-storm`, `catppuccin-latte`, `dracula`, `rose-pine`, `deep-ocean`. Custom TOML themes appear in the picker. Empty means `zinc`. |
+| `web_name` | `""` | Theme for the web dashboard only, in every browser. Empty follows `name`. |
 | `color_mode` | `"truecolor"` | TUI only. `palette` downsamples to xterm-256 for transports that mangle 24-bit RGB (e.g. some `mosh` setups). The web dashboard always renders truecolor. |
 | `idle_decay_minutes` | `0` | TUI only. Minutes a freshly idle session keeps its highlight and breathing icon. 0 turns it off. |
 
@@ -601,7 +603,7 @@ move-row-up = []
 activate = ["C-Enter"]
 ```
 
-`activate` (Enter) opens the selected session the way `default_attach_mode` says, and `activate-alt` (Tab) does the other of live mode and tmux attach. Ctrl+Enter reaches AoE only in terminals with the kitty keyboard protocol enabled; elsewhere it arrives as Enter.
+`activate` (Enter) opens the selected session in [live mode](live-mode.md), and `activate-alt` (Tab) attaches its tmux pane; give each the other's key to swap them. Ctrl+Enter reaches AoE only in terminals with the kitty keyboard protocol enabled; elsewhere it arrives as Enter.
 
 **Settings > Global > TUI keys & live-send** lists every action name with its current keys, read-only, checked against the hotkey mode, leader and exit chord the TUI uses for the current profile. An entry is ignored, with a warning on that page and when the TUI loads config, if it names an unknown action, has a key that does not parse, or adds a key already in use: another action's key in the current hotkey mode, a tool hotkey, `Ctrl+C`, `Ctrl+L`, or the navigation keys (arrows, `j` `k` `h` `l`, `G`, `{` `}`, `<` `>`, Home, End, Page Up/Down, Esc). Keeping one of the action's own default keys is always allowed. `cancel-image-pull` cannot use a bare `y`, which confirms the cancel. `quit` takes its key under every modifier, so no other action or tool hotkey can use that key with Ctrl or Alt, and `quit` itself cannot use Ctrl or Alt, or Shift on a key other than a letter, such as `S-F10` or `S-Space`. The actions live mode keeps from the Agent (`preview-scroll-up`, `preview-scroll-down`) also cannot use the live-send leader or exit chord, or a character key, Enter, Tab, Backspace, Delete or Shift+Tab without Ctrl or Alt. An ignored entry leaves its action on the default keys. Dialog keys are not configurable. Global only: a `[keybinds]` table in a profile's `config.toml` is ignored.
 

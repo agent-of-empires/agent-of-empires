@@ -541,9 +541,9 @@ After upgrading the CLI, a `protocol_mismatch` means the target daemon uses a di
 
 Without an HTTP endpoint, the CLI acquires the local Daemon through the [shared local auto-start policy](adr/0004-cli-writes-through-the-daemon.md), which starts one only when the API Unix socket is proven absent, then reads through that socket with peer-UID verification on Linux and macOS. A Client without a local backend requires a remote URL.
 
-An implicit local read can still refuse after acquisition if the Daemon does not serve runtime reads. Check its mode and version compatibility; CityHall intentionally disables these reads on both transports.
+An implicit local read can still refuse after acquisition if the Daemon does not serve runtime reads. Check its mode and version compatibility.
 
-A `403` carrying a valid `AoE-Error-Code: cityhall_mode` produces the CLI refusal code `cityhall_mode`, not `unauthorized`. This is a deployment-mode restriction; retrying authentication does not enable runtime reads. The refusal does not trigger login retries, a different target or local startup.
+A `403` carrying a valid `AoE-Error-Code: cityhall_mode` produces the CLI refusal code `cityhall_mode`, not `unauthorized`. CityHall refuses these reads over HTTP and answers them only from its own OS user on the Unix socket. This is a deployment-mode restriction; retrying authentication does not enable runtime reads. The refusal does not trigger login retries, a different target or local startup.
 
 Identity refusals such as `peer_identity` require checking the expected Daemon, app/build namespace, versions and socket ownership through its manager. Do not start another Daemon while ownership is uncertain.
 
@@ -1762,6 +1762,14 @@ Answer a plugin prompt: what a plugin's MCP tool asked the session's user from i
 ## DELETE /api/sessions/{id}/mcp-links/{peer}
 
 End the link between two sessions, from either side. It only narrows reach, so it needs no passphrase.
+
+## PATCH /api/sessions/{id}
+
+Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitted fields are left unchanged. For a tied worktree, `rename_branch: true` also renames the branch to match the title. See [Worktree naming](guides/worktrees.md#naming).
+
+When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
+
+A successful response includes the published Session, its runtime cursor headers, and `outcome.warnings`. For a CLI request `outcome.cli` records `old_title` and `title`. It includes `new_branch` if the request renamed the branch and `new_path` only if the request moved the directory. Use the published Session's `project_path` for the recorded path, including when the Daemon recovers a checkout moved outside AoE. Do not retry after an unconfirmed response without inspecting the Session and checkout.
 
 ## PATCH /api/sessions/{id}/diff-base
 

@@ -9,6 +9,8 @@ pub(super) use super::unix::{
     restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
+use super::unix::mark_close_on_exec;
+
 pub(super) fn supervisor_signals() -> super::SupervisorSignals {
     super::SupervisorSignals {
         xpc_service_name: std::env::var_os("XPC_SERVICE_NAME"),
@@ -375,7 +377,7 @@ impl StagingVolume {
                     return Err(std::io::Error::from_raw_os_error(libc::EBADF));
                 }
                 let ceiling = ceiling.map_err(std::io::Error::from_raw_os_error)?;
-                staging_cloexec_descriptors(ceiling)
+                mark_close_on_exec(ceiling)
             });
         }
         command
@@ -913,27 +915,6 @@ fn staging_fd_ceiling() -> std::io::Result<i32> {
     i32::try_from(ceiling).map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
 }
 
-fn staging_cloexec_descriptors(ceiling: i32) -> std::io::Result<()> {
-    for fd in 3..ceiling {
-        // SAFETY: fcntl accepts arbitrary descriptor numbers and is
-        // async-signal-safe. Preserve all existing flags and open descriptors.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::EBADF) {
-                continue;
-            }
-            return Err(error);
-        }
-        if flags & libc::FD_CLOEXEC == 0
-            && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
 /// System disk-image tools are trusted, but their completion still has a
 /// deadline. Any failure leaves the backing image and caller's recovery marker.
 fn staging_tool(command: &mut Command) -> anyhow::Result<Vec<u8>> {
@@ -1353,12 +1334,12 @@ mod staging_volume_tests {
             .arg("-c")
             .arg(format!("test ! -e /dev/fd/{}", duplicate.as_raw_fd()));
         unsafe {
-            probe.pre_exec(move || staging_cloexec_descriptors(ceiling));
+            probe.pre_exec(move || mark_close_on_exec(ceiling));
         }
         success(&mut probe);
         let mut missing = Command::new("/aoe-missing-executable-for-cloexec-test");
         unsafe {
-            missing.pre_exec(move || staging_cloexec_descriptors(ceiling));
+            missing.pre_exec(move || mark_close_on_exec(ceiling));
         }
         assert_eq!(
             missing.spawn().unwrap_err().kind(),
@@ -1367,7 +1348,7 @@ mod staging_volume_tests {
         let mut rejected = Command::new("/usr/bin/true");
         unsafe {
             rejected.pre_exec(move || {
-                staging_cloexec_descriptors(ceiling)?;
+                mark_close_on_exec(ceiling)?;
                 Err(std::io::Error::from_raw_os_error(libc::EACCES))
             });
         }
@@ -1488,7 +1469,7 @@ pub(super) fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<s
         .open(path)
 }
 
-pub(super) fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+pub fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (metadata.dev(), metadata.ino())
 }
@@ -1552,11 +1533,11 @@ fn rename_with_flags(
 }
 
 /// tokio reads the peer through `LOCAL_PEERCRED`, the macOS counterpart of Linux `SO_PEERCRED`.
-pub(crate) fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
+pub fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
     Ok(stream.peer_cred()?.uid())
 }
 
-pub(crate) fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+pub fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
     nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
         .ok()
         .and_then(|pid| u32::try_from(pid).ok())

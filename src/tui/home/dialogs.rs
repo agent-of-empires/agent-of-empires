@@ -350,6 +350,14 @@ impl HomeView {
 
 fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option<String> {
     use crate::session::config::settings_schema::{descriptor, WidgetKind};
+    if notice.key == crate::session::config::SettingNotice::SESSION_OPENING {
+        // Two rows of 80 columns is all a notice gets.
+        return Some(format!(
+            "From {} Enter or a click opens live mode, Tab opens tmux, a click outside leaves. \
+             Swap keys: activate, activate-alt in the global [keybinds].",
+            notice.version,
+        ));
+    }
     let (section, field) = notice.key.split_once('.')?;
     let descriptor = descriptor(section, field)?;
     let shown = |value: &str| match &descriptor.widget {

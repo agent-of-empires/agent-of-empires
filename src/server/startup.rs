@@ -668,10 +668,10 @@ pub(crate) async fn start_server(
     }
 
     let token_lifetime = test_token_lifetime_override().unwrap_or_else(|| {
-        if remote || tailnet {
+        if remote {
             Duration::from_secs(4 * 60 * 60) // 4 hours
         } else {
-            Duration::from_secs(24 * 60 * 60) // 24 hours (existing behavior)
+            Duration::from_secs(24 * 60 * 60) // 24 hours
         }
     });
     let token_grace = test_token_grace_override().unwrap_or(DEFAULT_TOKEN_GRACE);
@@ -1312,6 +1312,7 @@ pub(crate) async fn start_server(
         if pending_tool_retirements.is_some() {
             crate::server::api::sessions::recover_pending_purges(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_trashed_worktrees(&state).await);
+            super::attach_project::recover_pending_moves(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_worktree_paths(&state).await);
             crate::server::api::recover_pending_terminal_handoffs(
                 &state,
@@ -1584,15 +1585,17 @@ pub(crate) async fn start_server(
                 serve_url.follow_funnel(state.token_manager.clone(), state.shutdown.clone()),
             );
         }
-        state.runtime.work.spawn(
-            "server.token_rotation",
-            remote_rotation_loop(
-                state.token_manager.clone(),
-                state.push.clone(),
-                state.shutdown.clone(),
-                remote_serve_url,
-            ),
-        );
+        if remote {
+            state.runtime.work.spawn(
+                "server.token_rotation",
+                remote_rotation_loop(
+                    state.token_manager.clone(),
+                    state.push.clone(),
+                    state.shutdown.clone(),
+                    remote_serve_url,
+                ),
+            );
+        }
     } else if test_token_lifetime_override().is_some() && auth_token.is_some() {
         // Debug-build test path.
         token_manager.spawn_rotation_task();

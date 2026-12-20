@@ -399,6 +399,34 @@ describe("VoiceMode", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("offers words the engine never finalized for review instead of sending them after a resume", async () => {
+    window.localStorage.setItem(AUTO_SEND_KEY, "true");
+    const onSend = acceptsAs("u1");
+    vi.useFakeTimers();
+    const base = props({ onSend });
+    const { rerender } = render(<VoiceMode {...base} active />);
+
+    speakParts([
+      { text: "restart the worker", final: true },
+      { text: " after the", final: false },
+    ]);
+    rerender(<VoiceMode {...base} active={false} />);
+    act(() => recognition?.onend?.());
+    rerender(<VoiceMode {...base} active />);
+    // The resumed session hears nothing and ends.
+    act(() => recognition?.onend?.());
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByTestId("voice-candidate").textContent).toBe("restart the worker after the");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+    expect(onSend).toHaveBeenCalledWith("restart the worker after the");
+  });
+
   it("keeps finalized words across a covered panel and prefixes the resumed result", () => {
     window.localStorage.setItem(AUTO_SEND_KEY, "true");
     const onSend = acceptsAs("u1");
@@ -417,6 +445,34 @@ describe("VoiceMode", () => {
     });
 
     expect(onSend).toHaveBeenCalledWith("deploy the staging branch");
+  });
+
+  it("stops when its queued command was removed before the send id arrived", async () => {
+    const { promise, resolve } = Promise.withResolvers<PromptSendOutcome>();
+    render(<VoiceMode {...props({ onSend: () => promise })} />);
+    speakResult("run the tests", true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+
+    act(() => drops.get("s1")?.(new Set(["u1"])));
+    await act(async () => resolve({ kind: "accepted", promptId: "u1", queued: true }));
+
+    expect(screen.getByText("The queued command was removed, so voice mode stopped.")).toBeTruthy();
+  });
+
+  it("keeps waiting when another queued prompt was removed before the send id arrived", async () => {
+    const { promise, resolve } = Promise.withResolvers<PromptSendOutcome>();
+    render(<VoiceMode {...props({ onSend: () => promise })} />);
+    speakResult("run the tests", true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+
+    act(() => drops.get("s1")?.(new Set(["other"])));
+    await act(async () => resolve({ kind: "accepted", promptId: "u1", queued: true }));
+
+    expect(screen.getByText("Waiting for the agent to finish the turn.")).toBeTruthy();
   });
 
   it("reads a turn that finished before the send id arrived", async () => {

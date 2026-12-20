@@ -21,19 +21,6 @@ use crate::session::config::settings_schema::validate_project_plugin_setting;
 use crate::session::projects::{self, ProjectPatch, RegistryError};
 use crate::session::{Project, ProjectScope};
 
-impl From<Project> for ProjectResponse {
-    fn from(project: Project) -> Self {
-        Self {
-            name: project.name,
-            path: projects::canonical_key(project.path),
-            scope: project.scope,
-            default_base_branch: project.default_base_branch,
-            pinned: project.pinned,
-            overrides: project.overrides,
-        }
-    }
-}
-
 #[derive(Deserialize)]
 pub struct ProjectQuery {
     pub scope: Option<String>,

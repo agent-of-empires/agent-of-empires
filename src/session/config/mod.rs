@@ -1,7 +1,7 @@
 //! User configuration management: the app `Config` plus the profile, repo,
 //! container, and settings-schema layers that derive from it.
 
-pub(crate) mod container_config;
+pub mod container_config;
 #[cfg(test)]
 pub(crate) mod persisted_sample;
 pub mod profile_config;
@@ -1099,6 +1099,11 @@ pub struct SettingNotice {
     pub version: String,
 }
 
+impl SettingNotice {
+    /// The one notice about how a Session opens. The setting it is named after is gone.
+    pub const SESSION_OPENING: &str = "session.default_attach_mode";
+}
+
 /// Whether a scratch session (no repo, so never repo-config-overridden) follows the global
 /// `smart_rename` toggle or forces its own value, since scratch sessions have no stable path to
 /// key a per-project override on the way a registered repo does.
@@ -1865,60 +1870,6 @@ pub struct SessionConfig {
     )]
     pub live_send_leader: String,
 
-    /// How the TUI activates an existing terminal-mode session when you press
-    /// Enter or double-click its row; Tab does the other. `LiveSend` (default)
-    /// keeps the home list visible and sends keystrokes to the agent. `Tmux`
-    /// opens the tmux attach view. Acp sessions ignore this setting.
-    #[serde(default)]
-    #[setting(
-        label = "Open a Session with",
-        widget = "select",
-        options = "tmux:Tmux,live_send:Live mode",
-        category = "Interaction",
-        tui_only,
-        summary = "What Enter or a double-click does on a Terminal view Session."
-    )]
-    pub default_attach_mode: AttachMode,
-
-    /// How the TUI opens a terminal-mode session after it is created.
-    #[serde(default)]
-    #[setting(
-        label = "Open a new Session with",
-        widget = "select",
-        options = "match_default:Match default attach,tmux:Tmux,live_send:Live mode",
-        category = "Interaction",
-        tui_only
-    )]
-    pub new_session_mode: NewSessionMode,
-
-    /// Automatically start live-send when switching into Terminal or Tool
-    /// view, instead of requiring a separate Enter/Tab/click.
-    #[serde(default)]
-    #[setting(
-        label = "Live-send when switching view",
-        widget = "toggle",
-        category = "Interaction",
-        tui_only,
-        summary = "Start live-send as soon as you switch to Terminal view."
-    )]
-    pub live_send_on_view_switch: bool,
-
-    /// What a single mouse click on a session row does in the Agent view. Live
-    /// mode (default) enters live-send for the clicked row, the historical
-    /// behavior. Select only just moves the cursor so you can read the preview
-    /// without entering live-send. Double-click still activates via Default
-    /// Attach Mode regardless of this setting.
-    #[serde(default)]
-    #[setting(
-        label = "Clicking a row",
-        widget = "select",
-        options = "live_send:Live mode,select_only:Select only",
-        category = "Interaction",
-        tui_only,
-        summary = "Live mode types into the Session. Select opens the preview without typing into it."
-    )]
-    pub click_action: ClickAction,
-
     /// Warn before quitting aoe when you press `q` on the home screen (the
     /// dialog can also turn this off). Ctrl+C quits without asking, except
     /// while a session is being created.
@@ -2195,34 +2146,6 @@ pub fn resolve_spawn_model_effort(
     (model, effort)
 }
 
-/// What a single mouse click on a session row does in the Agent view.
-/// See `SessionConfig::click_action`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClickAction {
-    /// Single-click enters live-send mode for the clicked session
-    /// (the historical behavior on `main` before this setting landed).
-    #[default]
-    LiveSend,
-    /// Single-click only moves the cursor to the clicked row, so the
-    /// user can browse session previews without entering live-send.
-    /// Double-click still activates the session via the configured
-    /// `default_attach_mode`.
-    SelectOnly,
-}
-
-/// How the TUI opens a terminal-mode session after creation. `MatchDefault`
-/// preserves the historical behavior by using
-/// `SessionConfig::default_attach_mode`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NewSessionMode {
-    #[default]
-    MatchDefault,
-    Tmux,
-    LiveSend,
-}
-
 /// See `AcpConfig::structured_view`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2283,19 +2206,6 @@ impl NoticePolicy {
             }
         }
     }
-}
-
-/// How the TUI activates an existing terminal-mode session. See
-/// `SessionConfig::default_attach_mode`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttachMode {
-    /// Attach to the session's tmux pane; the user lands inside tmux.
-    Tmux,
-    /// Enter live-send mode against the session's pane: the TUI stays on the
-    /// home view and keystrokes pipe straight to the agent.
-    #[default]
-    LiveSend,
 }
 
 /// Side of the session list in the TUI's horizontal layout.
@@ -2398,10 +2308,6 @@ impl Default for SessionConfig {
             hide_snoozed_with_stopped: false,
             live_send_exit_chord: default_live_send_exit_chord(),
             live_send_leader: default_live_send_leader(),
-            default_attach_mode: AttachMode::default(),
-            new_session_mode: NewSessionMode::default(),
-            live_send_on_view_switch: false,
-            click_action: ClickAction::default(),
             confirm_before_quit: true,
             unread_indicator: true,
             show_tips: true,
@@ -2851,6 +2757,19 @@ pub struct WebConfig {
     )]
     pub auto_open_plugin_panes: bool,
 
+    /// Show how many Sessions need attention on the dashboard's sidebar button
+    /// and on the sidebar's headers.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Show counts in the sidebar",
+        widget = "toggle",
+        web_only,
+        web_tab = "layout",
+        global_only,
+        summary = "How many Sessions need you, on the sidebar button and headers. The Needs you chip and a folded Group's count stay."
+    )]
+    pub show_sidebar_counts: bool,
+
     /// When the phone key row shows in the live terminal: always, or only
     /// while the soft keyboard is open.
     #[serde(default)]
@@ -2887,6 +2806,7 @@ impl Default for WebConfig {
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
+            show_sidebar_counts: true,
             mobile_key_bar: MobileKeyBar::default(),
         }
     }
@@ -2959,7 +2879,7 @@ impl Default for AuthConfig {
 
 /// Debug builds use 8081 so a `cargo run` daemon does not collide with an
 /// installed release `aoe` on 8080.
-pub(crate) const DEFAULT_SERVE_PORT: u16 = if cfg!(debug_assertions) { 8081 } else { 8080 };
+pub const DEFAULT_SERVE_PORT: u16 = if cfg!(debug_assertions) { 8081 } else { 8080 };
 
 const fn default_serve_port() -> u16 {
     DEFAULT_SERVE_PORT
@@ -3115,12 +3035,12 @@ impl FunnelPort {
 
 impl ServeConfig {
     /// Read only `[serve]`, so an error in another section cannot block `aoe serve`.
-    pub(crate) fn load() -> Result<Self> {
+    pub fn load() -> Result<Self> {
         Self::from_table(&Self::load_table())
     }
 
     /// Loads the configured port or calls the fallback when the key is absent.
-    pub(crate) fn load_port(fallback: impl FnOnce() -> u16) -> Result<u16> {
+    pub fn load_port(fallback: impl FnOnce() -> u16) -> Result<u16> {
         let table = Self::load_table();
         let config = Self::from_table(&table)?;
         let configured = table
@@ -3132,7 +3052,7 @@ impl ServeConfig {
 
     /// Like [`ServeConfig::load`], but propagates read and parse errors, for callers that act on
     /// the result destructively. An absent config.toml still yields the defaults.
-    pub(crate) fn load_strict() -> Result<Self> {
+    pub fn load_strict() -> Result<Self> {
         Self::from_table(&Config::load_raw_table()?)
     }
 
@@ -3183,17 +3103,27 @@ pub enum ColorMode {
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "theme", category = "Theme")]
 pub struct ThemeConfig {
-    /// Color theme for the TUI. A global preference: one theme paints every
-    /// surface regardless of the active session profile, so it is not
-    /// profile-overridable.
+    /// Color theme for the TUI, and for the dashboard unless it has its own.
+    /// A global preference: it ignores the active session profile, so it is
+    /// not profile-overridable.
     #[serde(default)]
     #[setting(
         label = "Theme",
         widget = "custom:theme-name",
         global_only,
-        summary = "Used by the Web dashboard and the terminal app."
+        summary = "Used by the terminal app, and by the Web dashboard unless it has its own."
     )]
     pub name: String,
+    /// The dashboard's own theme. Empty follows Theme.
+    #[serde(default)]
+    #[setting(
+        label = "Use a different theme on the web",
+        widget = "custom:web-theme",
+        web_only,
+        global_only,
+        summary = "The Web dashboard gets its own theme, in every browser. The terminal app keeps the one above."
+    )]
+    pub web_name: String,
     /// Truecolor (24-bit RGB) or palette (xterm-256). Use palette if your
     /// terminal mangles RGB escapes. Global, like the theme itself.
     #[serde(default)]
@@ -3226,6 +3156,7 @@ impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
             name: String::new(),
+            web_name: String::new(),
             color_mode: ColorMode::default(),
             idle_decay_minutes: default_idle_decay_minutes(),
         }
@@ -4538,7 +4469,7 @@ fn user_tmux_config_sets_any(options: &[&str]) -> bool {
     })
 }
 
-pub(crate) fn config_path() -> Result<PathBuf> {
+pub fn config_path() -> Result<PathBuf> {
     Ok(get_app_dir()?.join("config.toml"))
 }
 
@@ -4562,17 +4493,17 @@ fn config_save_lock() -> &'static Mutex<()> {
 
 /// One read of a config file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FileRead {
+pub struct FileRead {
     /// The file's canonical directory, so a retargeted directory link reads as a change.
     pub(crate) dir: Option<PathBuf>,
     /// On error, whether the path itself exists: a dangling link is not an absent file.
-    pub(crate) content: std::result::Result<std::sync::Arc<[u8]>, (std::io::ErrorKind, bool)>,
+    pub content: std::result::Result<std::sync::Arc<[u8]>, (std::io::ErrorKind, bool)>,
 }
 
 /// How config resolution reads its files, so a caller can resolve from bytes it already holds.
 pub(crate) type ReadFile<'a> = &'a dyn Fn(&Path) -> FileRead;
 
-pub(crate) fn read_file(path: &Path) -> FileRead {
+pub fn read_file(path: &Path) -> FileRead {
     FileRead {
         dir: path.parent().and_then(|dir| fs::canonicalize(dir).ok()),
         ..read_file_bytes(path)
@@ -4581,7 +4512,7 @@ pub(crate) fn read_file(path: &Path) -> FileRead {
 
 /// [`read_file`] without the directory identity, for a file whose location is compared
 /// only through its bytes.
-pub(crate) fn read_file_bytes(path: &Path) -> FileRead {
+pub fn read_file_bytes(path: &Path) -> FileRead {
     FileRead {
         dir: None,
         content: fs::read(path)
@@ -4712,6 +4643,15 @@ impl Config {
         }
     }
 
+    /// The theme the dashboard paints: its own, else the TUI's.
+    pub fn effective_web_theme_name(&self) -> String {
+        if self.theme.web_name.is_empty() {
+            self.effective_theme_name()
+        } else {
+            self.theme.web_name.clone()
+        }
+    }
+
     /// Whether the theme requests xterm-256 palette downsampling.
     pub fn theme_palette_mode(&self) -> bool {
         matches!(self.theme.color_mode, ColorMode::Palette)
@@ -4771,7 +4711,7 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     Ok(result)
 }
 
-pub(crate) fn state_path() -> Result<PathBuf> {
+pub fn state_path() -> Result<PathBuf> {
     Ok(get_app_dir()?.join("state.toml"))
 }
 
@@ -5664,36 +5604,6 @@ mod tests {
     }
 
     #[test]
-    fn test_new_session_mode_in_settings_schema() {
-        // The single-source schema must expose the select so the TUI and
-        // web settings both render it (docs/development/adding-settings.md).
-        // The option values are hand-written in the `#[setting(...)]`
-        // attribute, so each one is round-tripped through `NewSessionMode`:
-        // a typo would offer a choice that the config layer rejects on save.
-        let schema = crate::session::config::settings_schema::schema();
-        let field = schema
-            .iter()
-            .find(|f| f.section == "session" && f.field == "new_session_mode")
-            .expect("new_session_mode field in session schema section");
-        let settings_schema::WidgetKind::Select { options } = &field.widget else {
-            panic!("new_session_mode must render as a select");
-        };
-        let values: Vec<&str> = options.iter().map(|o| o.value.as_str()).collect();
-        assert_eq!(values, ["match_default", "tmux", "live_send"]);
-        for value in values {
-            let parsed: NewSessionMode = serde_json::from_str(&format!("\"{value}\""))
-                .unwrap_or_else(|e| {
-                    panic!("select option {value:?} must deserialize into NewSessionMode: {e}")
-                });
-            assert_eq!(
-                serde_json::to_string(&parsed).unwrap(),
-                format!("\"{value}\""),
-                "select option {value:?} must round-trip"
-            );
-        }
-    }
-
-    #[test]
     fn shared_credential_is_an_elevated_repo_denied_select() {
         let field = settings_schema::descriptor("sandbox", "shared_credential")
             .expect("sandbox.shared_credential descriptor");
@@ -6214,12 +6124,12 @@ mod tests {
 
     /// Missing Web entries mean enabled. Refuse effective state changes atomically,
     /// without blocking unrelated writes or writes that preserve that state.
-    #[cfg(feature = "web")]
     #[test]
     #[serial_test::serial]
     fn web_plugin_changes_do_not_cross_lifecycle_transactions() {
         let _home = crate::session::test_support::isolate_app_dir();
         let _registry = crate::plugin::ReloadRegistryOnDrop;
+        let _web = crate::plugin::registry::WebRegistered::register();
         crate::plugin::reload_registry();
         for initial in [None, Some(false)] {
             update_config(|config| match initial {

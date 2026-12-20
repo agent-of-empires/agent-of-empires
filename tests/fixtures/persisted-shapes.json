@@ -1,5 +1,5 @@
 {
-  "current_version": 83,
+  "current_version": 85,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -258,14 +258,12 @@
         "agent_hooks": "boolean",
         "auto_resume_on_restart": "boolean",
         "auto_stop_idle_secs": "number",
-        "click_action": "string",
         "confirm_before_quit": "boolean",
         "confirm_delete": "boolean",
         "conversation_summary": "boolean",
         "custom_agents": {
           "mine": "string"
         },
-        "default_attach_mode": "string",
         "default_instructions": "string",
         "default_tool": "string",
         "delete_to_trash": "boolean",
@@ -274,13 +272,11 @@
         "inherit_host_environment": "boolean",
         "live_send_exit_chord": "string",
         "live_send_leader": "string",
-        "live_send_on_view_switch": "boolean",
         "merge_hooks_into_selected_agent": "boolean",
         "mouse_capture": "boolean",
         "name_agent_session": "boolean",
         "narrow_breakpoint": "number",
         "narrow_layout": "string",
-        "new_session_mode": "string",
         "opencode_preassign_session_id": "boolean",
         "plugin_staging_sandbox": "boolean",
         "pre_trust_agent_folders": "boolean",
@@ -355,7 +351,8 @@
       "theme": {
         "color_mode": "string",
         "idle_decay_minutes": "number",
-        "name": "string"
+        "name": "string",
+        "web_name": "string"
       },
       "tmux": {
         "clipboard": "string",
@@ -388,7 +385,8 @@
         "notify_on_idle": "boolean",
         "notify_on_waiting": "boolean",
         "notify_on_wake_fire": "boolean",
-        "notify_wait_for_response_secs": "number"
+        "notify_wait_for_response_secs": "number",
+        "show_sidebar_counts": "boolean"
       },
       "worktree": {
         "auto_cleanup": "boolean",
@@ -818,6 +816,60 @@
       "notify_on_waiting": "boolean",
       "omp_capture_generation": "string",
       "parent_session_id": "string",
+      "pending_attach_move": {
+        "from": "string",
+        "main_repo": "string",
+        "primary": {
+          "dev": "number",
+          "ino": "number"
+        },
+        "repair": {
+          "admin": "string",
+          "admin_identity": {
+            "dev": "number",
+            "ino": "number"
+          },
+          "backlink": [
+            "number"
+          ],
+          "gitfile": [
+            "number"
+          ],
+          "relative": "boolean",
+          "submodules": [
+            {
+              "admin_identity": {
+                "dev": "number",
+                "ino": "number"
+              },
+              "checkout": {
+                "gitdir": [
+                  "number"
+                ],
+                "relative": [
+                  "number"
+                ]
+              },
+              "gitfile": [
+                "number"
+              ],
+              "worktree_identity": {
+                "dev": "number",
+                "ino": "number"
+              }
+            }
+          ]
+        },
+        "source_parent": {
+          "dev": "number",
+          "ino": "number"
+        },
+        "to": "string",
+        "workspace": {
+          "dev": "number",
+          "ino": "number"
+        }
+      },
       "pending_initial_turn": {
         "attachments": [
           {

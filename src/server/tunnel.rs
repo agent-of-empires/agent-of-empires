@@ -125,16 +125,8 @@ impl TunnelHandle {
 impl TunnelHandle {
     /// Spawn a quick tunnel (zero-config, random subdomain, no account needed).
     pub async fn spawn_quick(local_port: u16) -> anyhow::Result<Self> {
-        let mut child = Command::new("cloudflared")
-            .args([
-                "tunnel",
-                "--url",
-                &format!("http://localhost:{}", local_port),
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
+        let mut child = cloudflared_tunnel(local_port, None)
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
             .spawn()
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -180,18 +172,7 @@ impl TunnelHandle {
         tunnel_url: &str,
         local_port: u16,
     ) -> anyhow::Result<Self> {
-        let child = Command::new("cloudflared")
-            .args([
-                "tunnel",
-                "run",
-                "--url",
-                &format!("http://localhost:{}", local_port),
-                tunnel_name,
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
+        let child = cloudflared_tunnel(local_port, Some(tunnel_name))
             .spawn()
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -690,33 +671,28 @@ impl TunnelHandle {
     }
 }
 
+/// `cloudflared` runs as long as the tunnel: a quick one, or the named one.
+fn cloudflared_tunnel(local_port: u16, name: Option<&str>) -> Command {
+    let mut cmd = Command::new("cloudflared");
+    cmd.arg("tunnel");
+    if name.is_some() {
+        cmd.arg("run");
+    }
+    cmd.args(["--url", &format!("http://localhost:{local_port}")])
+        .args(name)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    crate::process::close_descriptors_on_exec(cmd.as_std_mut());
+    cmd
+}
+
 async fn restart_tunnel(kind: &TunnelKind, port: u16) -> anyhow::Result<Child> {
     match kind {
-        TunnelKind::Quick => {
-            let child = Command::new("cloudflared")
-                .args(["tunnel", "--url", &format!("http://localhost:{}", port)])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
-            Ok(child)
-        }
+        TunnelKind::Quick => Ok(cloudflared_tunnel(port, None).spawn()?),
         TunnelKind::Named { tunnel_name } => {
-            let child = Command::new("cloudflared")
-                .args([
-                    "tunnel",
-                    "run",
-                    "--url",
-                    &format!("http://localhost:{}", port),
-                    tunnel_name,
-                ])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
-            Ok(child)
+            Ok(cloudflared_tunnel(port, Some(tunnel_name)).spawn()?)
         }
         TunnelKind::Tailscale | TunnelKind::Tailnet => {
             // Unreachable in practice.

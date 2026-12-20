@@ -7,7 +7,7 @@ use crate::time::Timestamp;
 
 use super::{Instance, SessionBucket, Status, WorkspaceRepo, WorktreeInfo};
 
-pub(crate) struct SessionProjection<'a> {
+pub struct SessionProjection<'a> {
     pub id: &'a str,
     pub title: &'a str,
     pub project_path: &'a str,
@@ -40,7 +40,7 @@ pub(crate) struct SessionProjection<'a> {
 }
 
 impl<'a> SessionProjection<'a> {
-    pub(crate) fn new(inst: &'a Instance, profile: &'a str) -> Self {
+    pub fn new(inst: &'a Instance, profile: &'a str) -> Self {
         Self {
             id: &inst.id,
             title: &inst.title,
@@ -72,7 +72,7 @@ impl<'a> SessionProjection<'a> {
         }
     }
 
-    pub(crate) fn has_managed_worktree(&self) -> bool {
+    pub fn has_managed_worktree(&self) -> bool {
         self.worktree
             .is_some_and(|worktree| worktree.managed_by_aoe)
     }

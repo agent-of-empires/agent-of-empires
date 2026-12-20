@@ -615,7 +615,7 @@ impl Session {
                     message: "a turn is in flight; stop it before clearing the conversation".into(),
                 });
             }
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             Some(ClientCmd::FlushForTest(done)) => {
                 let _ = done.send(());
             }

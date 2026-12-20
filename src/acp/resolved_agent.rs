@@ -203,7 +203,7 @@ impl ResolvedAcpAgent {
         })
     }
 
-    pub(crate) fn answers_to(&self, name: &str) -> bool {
+    pub fn answers_to(&self, name: &str) -> bool {
         self.id == name || self.aliases.iter().any(|alias| alias == name)
     }
 }

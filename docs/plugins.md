@@ -10,7 +10,7 @@ Manage plugins through these surfaces:
 
 - **CLI**: `aoe plugin list | info <id> | logs <id> | enable <id> | disable <id> | install <source> | update <id> | uninstall <id>`.
 - **TUI**: "Manage plugins" in the command palette applies Space toggles immediately. In the Plugins settings tab, Space stages a change and Ctrl-S saves it.
-- **Web**: the Plugins settings tab. Enabling or disabling needs an elevated (passphrase) session when login is enabled and is blocked in read-only mode.
+- **Web**: the Plugins settings tab; pick a plugin there to open its page, which holds its settings. Enabling or disabling needs an elevated (passphrase) session when login is enabled and is blocked in read-only mode.
 
 A plugin's enable-state lives under `[plugins."<id>"]` in `config.toml`.
 
@@ -22,7 +22,7 @@ A repeated Boolean write is idempotent, but a configuration lock does not enforc
 
 `aoe plugin enable` and `aoe plugin disable` also report daemon errors without a local fallback. If the CLI fails to acquire an endpoint for a live owner with a missing socket, it reports the acquisition error without adding the stop/retry hint. The command-palette manager can instead reach the failed request and show the hint.
 
-The TUI Plugins settings tab remains an explicit local configuration save, separate from the command-palette manager's immediate daemon request.
+The TUI Plugins settings tab remains an explicit local configuration save, separate from the command-palette manager's immediate daemon request. Enter opens a plugin's settings there, and Esc returns to the list.
 
 Settings saves merge staged plugin toggles and settings into fresh persisted state.
 Edits for removed external entries, or entries whose source, development marker,
@@ -49,7 +49,7 @@ Featured plugins are first-party plugins whose release hashes are pinned in `plu
 - **Desks** (`agent-of-empires.desks`): desks for GitHub work, each with an orchestrator session that asks you for decisions on its own page. Install with `aoe plugin install gh:agent-of-empires/plugin-desks`; it needs Python 3.11 or newer, and `git` and a signed-in [`gh`](https://cli.github.com) on the daemon's `PATH`. If you installed it as `dev.njbrake.desks`, run `aoe plugin uninstall dev.njbrake.desks` first.
 - **Reminders** (`agent-of-empires.reminders`): your open iOS/macOS Reminders as suggested sessions, so the ones already due show up where sessions start. Install with `aoe plugin install gh:agent-of-empires/plugin-reminders`; it needs [`remindctl`](https://github.com/steipete/remindctl) on the daemon's `PATH`, and publishes nothing off macOS.
 - **Grok Build** (`agent-of-empires.grok`): xAI's Grok Build as an agent, with status and resume. Install with `aoe plugin install gh:agent-of-empires/plugin-grok`; it needs the [`grok` CLI](https://x.ai/cli) installed and signed in (`grok login`) on the daemon's machine.
-- **Pi** (`agent-of-empires.pi`): Pi as an agent, with Pi-native status and prompt replies from a companion Pi extension. Install with `aoe plugin install gh:agent-of-empires/plugin-pi`; it needs the `pi` CLI 1.x on the daemon's machine, and offers to install the extension into Pi's config directory on the first Pi session.
+- **Pi** (`agent-of-empires.pi`): Pi as an agent, with pane detection from a companion Pi extension. Native status and prompt replies are not available on Pi yet. Install with `aoe plugin install gh:agent-of-empires/plugin-pi`; it needs the `pi` CLI 1.x on the daemon's machine, and offers to install the extension into Pi's config directory on the first Pi session.
 
 ## Installing external plugins
 

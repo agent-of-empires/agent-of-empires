@@ -409,7 +409,7 @@ fn credential_line(host: &str, username: &str, token: &str) -> String {
 }
 
 /// Write a secret owner-only, replacing `path` atomically so a failure keeps the old file.
-pub(crate) fn write_owner_only(path: &Path, contents: &str) -> std::io::Result<()> {
+pub fn write_owner_only(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
 
     let dir = path

@@ -59,7 +59,7 @@ pub(super) struct PendingAgentCall {
 /// A handshake response whose following stdout dispatch waits for publication.
 pub(super) struct HandshakeResponse {
     pub(super) value: serde_json::Value,
-    pub(super) release: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -270,7 +270,7 @@ pub(super) async fn write_control_frame(
 pub(super) const MAX_OUTSTANDING_REQUESTS: usize = 1024;
 
 impl RunnerShared {
-    pub(super) fn new(registry_owner: Option<(String, u32)>) -> Self {
+    pub fn new(registry_owner: Option<(String, u32)>) -> Self {
         Self {
             prompt_requests: Mutex::new(HashSet::new()),
             control: Mutex::new(ControlChannel::default()),

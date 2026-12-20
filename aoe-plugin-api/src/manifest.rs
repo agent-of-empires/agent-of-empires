@@ -2074,6 +2074,23 @@ fn validate_agent_declaration(
                     ),
                 format!("agent_integrations[{i}].launch.capture combination is not supported"),
             );
+            if capture.preassign {
+                check(
+                    matches!(
+                        &launch.resume,
+                        Some(AgentResumeDeclaration::FlagPair { .. })
+                    ),
+                    format!(
+                        "agent_integrations[{i}].launch.capture.preassign requires resume kind = \"flag_pair\""
+                    ),
+                );
+                check(
+                    capture.backend == crate::agent_integration::AgentCaptureBackend::ExtensionSidecar,
+                    format!(
+                        "agent_integrations[{i}].launch.capture.preassign requires backend = \"extension_sidecar\"; omp resume needs a transcript path a minted id lacks"
+                    ),
+                );
+            }
         }
     }
     if integration.detection.is_some() {
@@ -2628,6 +2645,17 @@ impl PluginManifest {
                         }),
                 format!(
                     "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 34"
+                ),
+            );
+            check(
+                self.api_version >= 62
+                    || !integration
+                        .launch
+                        .as_ref()
+                        .and_then(|launch| launch.capture.as_ref())
+                        .is_some_and(|capture| capture.preassign),
+                format!(
+                    "agent_integrations[{i}].launch.capture.preassign requires api_version >= 62"
                 ),
             );
             let pane_rules = integration

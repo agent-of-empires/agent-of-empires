@@ -60,7 +60,7 @@ impl Execution {
         matches_alias(&self.clear_aliases, text)
     }
 
-    pub(crate) fn drives_reset(&self, text: &str) -> bool {
+    pub fn drives_reset(&self, text: &str) -> bool {
         self.clear_requires_driven_reset && self.is_clear_command(text)
     }
 
@@ -76,7 +76,7 @@ impl Execution {
     }
 
     /// This execution where a clear alias drives a reset only when `core` drives it too.
-    pub(crate) fn resets_only_as(mut self, core: &Self) -> Self {
+    pub fn resets_only_as(mut self, core: &Self) -> Self {
         if self.clear_requires_driven_reset {
             self.clear_aliases.retain(|alias| core.drives_reset(alias));
         }
@@ -226,7 +226,7 @@ impl AgentProfile {
     }
 }
 
-pub(crate) fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileWire {
+pub fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileWire {
     let cards = &profile.card_aliases;
     let titles = &profile.special_titles;
     let execution = &profile.execution;
@@ -712,7 +712,7 @@ impl SessionProfile {
 /// through the custom agent's own `agent_acp_cmd` takes the reset alias `session` configures now, since the daemon drives
 /// that reset itself and no adapter can disagree with it. Every other field, and every other
 /// agent, keeps its pin.
-pub(crate) fn live_execution(
+pub fn live_execution(
     mut pinned: Execution,
     session: &crate::session::config::SessionConfig,
     agent: &str,
@@ -808,7 +808,7 @@ pub fn resolve_for<'a>(
 }
 
 /// The wire form of [`client_profile`]. Every endpoint that serves `agent_profile` builds it here.
-pub(crate) fn wire_for(
+pub fn wire_for(
     registry: Arc<crate::plugin::PluginRegistry>,
     agents: &crate::acp::AgentRegistry,
     key: &str,
@@ -820,7 +820,7 @@ pub(crate) fn wire_for(
 }
 
 /// True when `text` is a clear or compact command of the client profile `wire`.
-pub(crate) fn wire_is_solo(wire: &AgentProfileWire, text: &str) -> bool {
+pub fn wire_is_solo(wire: &AgentProfileWire, text: &str) -> bool {
     matches_alias(&wire.clear_aliases, text) || matches_alias(&wire.compact_aliases, text)
 }
 

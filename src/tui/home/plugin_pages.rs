@@ -49,7 +49,7 @@ impl HomeView {
     pub(super) fn activate_plugin_page(&mut self) -> bool {
         match self.plugin_page_at_cursor().map(|page| page.state) {
             None => return false,
-            Some(TerminalPageState::NeedsApproval) => self.open_plugin_at_cursor(),
+            Some(TerminalPageState::NeedsApproval) => self.open_plugin_manager_at_cursor(),
             Some(_) => self.open_plugin_page_in_browser(),
         }
         true
@@ -69,12 +69,22 @@ impl HomeView {
         self.open_dashboard_url(url.as_str(), &page.title);
     }
 
-    pub(super) fn open_plugin_at_cursor(&mut self) {
+    pub(super) fn open_plugin_manager_at_cursor(&mut self) {
         let Some(id) = self.plugin_page_at_cursor().map(|p| p.plugin_id.clone()) else {
             return;
         };
         let mut dialog = crate::tui::dialogs::PluginManagerDialog::new();
         dialog.select_plugin(&id);
         self.plugin_manager_dialog = Some(dialog);
+    }
+
+    pub(super) fn open_plugin_settings_at_cursor(&mut self) {
+        let Some(id) = self.plugin_page_at_cursor().map(|p| p.plugin_id.clone()) else {
+            return;
+        };
+        self.open_settings();
+        if let Some(settings) = &mut self.settings_view {
+            settings.show_plugin(&id);
+        }
     }
 }

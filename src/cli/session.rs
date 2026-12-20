@@ -7,16 +7,11 @@ use std::collections::HashSet;
 
 use crate::daemon::{
     ApiErrorCode, DaemonClient, DaemonClientError, RestartSessionBody, RestoreOutcome,
-    RuntimeHealth, RuntimeInfo, SessionMutation, SessionResponse, UpdateArchiveBody,
-    UpdateHiddenBody, UpdateSnoozeBody, RUNTIME_PROTOCOL_VERSION,
-};
-use crate::session::rename_transaction::{
-    apply_worktree_edit, ensure_unique, rekey_tmux, rekey_warning, worktree_edit_gate,
-    WorktreeChange,
+    RuntimeContents, RuntimeHealth, RuntimeInfo, SessionMutation, SessionResponse,
+    UpdateArchiveBody, UpdateHiddenBody, UpdateSnoozeBody, RUNTIME_PROTOCOL_VERSION,
 };
 use crate::session::{
-    acquire_session_identity_lock, is_terminated, GroupTree, Instance, ResumeIntent, StartOutcome,
-    Status, Storage,
+    is_terminated, GroupTree, Instance, ResumeIntent, StartOutcome, Status, Storage,
 };
 
 #[derive(Subcommand)]
@@ -1832,596 +1827,170 @@ fn captured_status(
     }
 }
 
-fn rename_success_message(
-    persisted_old_title: &str,
-    committed_title: &str,
-    title_requested: bool,
-) -> String {
-    if title_requested && persisted_old_title != committed_title {
-        format!("✓ Renamed session: {persisted_old_title} → {committed_title}")
-    } else {
-        format!("✓ Updated session: {committed_title}")
-    }
-}
-
 async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
-    if args.title.is_none() && args.group.is_none() && args.branch.is_none() {
-        bail!("At least one of --title, --group or --branch must be specified");
-    }
+    use crate::acp::client::{discovery::discover_env, HttpClient};
+    use crate::cli::daemon_start::require_local_read_daemon;
+    use crate::daemon::{CliRenameOptions, RenameSessionBody};
 
-    let storage = Storage::open_unwatched(profile)?;
-
-    let (instances, _groups) = storage.load_with_groups()?;
-    let inst = if let Some(id) = &args.identifier {
-        super::resolve_session(id, &instances)?.clone()
-    } else {
-        let current_session = std::env::var("TMUX_PANE")
-            .ok()
-            .and_then(|_| crate::tmux::get_current_session_name());
-
-        if let Some(session_name) = current_session {
-            instances
-                .iter()
-                .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Current tmux session is not an Agent of Empires session")
-                })?
-        } else {
-            bail!("Not in a tmux session. Specify a session ID or run inside tmux.");
+    anyhow::ensure!(
+        args.title.is_some() || args.group.is_some() || args.branch.is_some(),
+        "At least one of --title, --group or --branch must be specified"
+    );
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let endpoint = match discover_env() {
+        Some(endpoint) => {
+            anyhow::ensure!(
+                args.identifier.is_some(),
+                "Specify a session ID or title when using a remote Daemon."
+            );
+            endpoint
         }
+        None => require_local_read_daemon().await?,
     };
-
-    let id = inst.id.clone();
-    let title_requested = args.title.is_some();
-    let session_lock_required = title_requested || args.rename_branch || args.branch.is_some();
-
-    let _identity_lock = acquire_session_identity_lock()?;
-    let _session_title_lock = if session_lock_required {
-        Some(
-            crate::session::acquire_session_title_lock(&id)
-                .context("failed to acquire session title lock")?,
-        )
-    } else {
-        None
-    };
-    let _lifecycle_lock = if session_lock_required {
-        Some(
-            storage
-                .acquire_instance_lifecycle_lock(&id)
-                .context("failed to acquire session lifecycle lock")?,
-        )
-    } else {
-        None
-    };
-    let (authoritative_instances, _groups) = storage.load_with_groups()?;
-    let inst = authoritative_instances
-        .iter()
-        .find(|instance| instance.id == id)
-        .ok_or_else(|| anyhow::anyhow!("Session not found: {}", id))?;
-    let mut inst = inst.clone();
-    if let Err(error) = crate::session::worktree_reconcile::reconcile_and_persist_locked(
-        &storage,
-        &mut inst,
-        &mut Default::default(),
-    ) {
-        tracing::warn!(target: "cli.session", session = %id, "worktree path reconciliation skipped: {error}");
-    }
-    let old_title = inst.title.clone();
-    let effective_title = args
-        .title
-        .clone()
-        .unwrap_or_else(|| old_title.clone())
-        .trim()
-        .to_string();
-    let new_group = args.group.as_ref().map(|g| g.trim().to_string());
-
-    let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
-    let tied = inst.tie_workdir_applies(config.session.tie_workdir_to_name);
-    let tied_edit = args.branch.is_none() && tied && (args.title.is_some() || args.rename_branch);
-    let duplicate_path = if tied_edit {
-        crate::session::worktree_edit::derived_worktree_path(
-            std::path::Path::new(&inst.project_path),
-            &effective_title,
-        )
-    } else {
-        inst.project_path.clone()
-    };
-    let mut renamed = inst.clone();
-    renamed.title = effective_title.clone();
-    renamed.project_path = duplicate_path;
-    ensure_unique(&authoritative_instances, &inst, &renamed)?;
-
-    let mut new_path: Option<String> = None;
-    let mut new_branch: Option<String> = None;
-    if let Some(branch) = &args.branch {
-        let info = inst
-            .worktree_info
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Branch-only rename requires a managed worktree"))?;
-        if branch != &info.branch {
-            let path = std::path::Path::new(&inst.project_path).canonicalize()?;
-            let repo = std::path::Path::new(&info.main_repo_path).canonicalize()?;
-            let same_branch = |main_repo: &str, name: &str| {
-                name == info.branch
-                    && std::path::Path::new(main_repo).canonicalize().ok().as_ref() == Some(&repo)
-            };
-            for other_profile in crate::session::list_profiles()? {
-                let rows = Storage::open_unwatched(&other_profile)?.load()?;
-                if rows.iter().any(|other| {
-                    other.id != id
-                        && !other.is_trashed()
-                        && (std::path::Path::new(&other.project_path)
-                            .canonicalize()
-                            .ok()
-                            .as_ref()
-                            == Some(&path)
-                            || other
-                                .worktree_info
-                                .as_ref()
-                                .is_some_and(|wt| same_branch(&wt.main_repo_path, &wt.branch))
-                            || other.workspace_info.as_ref().is_some_and(|workspace| {
-                                workspace
-                                    .repos
-                                    .iter()
-                                    .any(|wt| same_branch(&wt.main_repo_path, &wt.branch))
-                            }))
-                }) {
-                    bail!("Another session shares this branch or worktree in profile {other_profile}; rename is not isolated");
-                }
-            }
-        }
-        if crate::session::worktree_edit::rename_worktree_branch(
-            info,
-            std::path::Path::new(&inst.project_path),
-            branch,
-        )? {
-            new_branch = Some(branch.clone());
-        }
-    } else if tied_edit {
-        let current_path = inst.project_path.clone();
-        let worktree_info = inst
-            .worktree_info
-            .clone()
-            .expect("tie_workdir_applies implies worktree_info is Some");
-        let leaf = crate::session::worktree_edit::worktree_leaf_from_title(&effective_title);
-        let moves_worktree = crate::session::worktree_edit::worktree_move_required(
-            std::path::Path::new(&current_path),
-            &leaf,
-        );
-        let renames_branch = crate::session::worktree_edit::worktree_branch_rename_required(
-            &worktree_info,
-            &leaf,
-            args.rename_branch,
-        );
-        let is_sandboxed = inst.is_sandboxed();
-        if moves_worktree || renames_branch {
-            let mut live = inst.clone();
-            live.source_profile = profile.to_string();
-            crate::tmux::refresh_session_cache();
-            live.update_status_with_metadata(None, None);
-            worktree_edit_gate(
-                &id,
-                is_sandboxed,
-                live.status.blocks_worktree_edit(),
-                WorktreeChange {
-                    moves_dir: moves_worktree,
-                    renames_branch,
-                },
-                false,
-            )?;
-        }
-        match apply_worktree_edit(
-            crate::session::worktree_edit::WorktreeEditRequest {
-                worktree_info: &worktree_info,
-                current_path: std::path::Path::new(&current_path),
-                new_name: &leaf,
-                rename_branch: args.rename_branch,
-            },
-            &id,
-            is_sandboxed,
-        ) {
-            Ok(outcome) => {
-                if let Some(warning) = &outcome.warning {
-                    eprintln!("Warning: {warning}");
-                }
-                new_path = Some(outcome.new_path.to_string_lossy().to_string());
-                new_branch = outcome.new_branch;
-            }
-            Err(crate::session::worktree_edit::WorktreeEditError::Unchanged) => {}
-            Err(e) => return Err(e.into()),
-        }
-    } else if args.rename_branch {
-        bail!("--rename-branch only applies to a tied aoe-managed worktree session (session.tie_workdir_to_name)");
-    }
-
-    let persist = storage.update(|instances, groups| {
-        let inst = instances
-            .iter_mut()
-            .find(|i| i.id == id)
-            .ok_or_else(|| anyhow::anyhow!("Session not found: {}", id))?;
-        let persisted_old_title = inst.title.clone();
-        if title_requested {
-            inst.title = effective_title.clone();
-        }
-        if let Some(path) = &new_path {
-            inst.project_path = path.clone();
-        }
-        if let Some(branch) = &new_branch {
-            if let Some(wt) = inst.worktree_info.as_mut() {
-                wt.branch = branch.clone();
-            }
-        }
-        if let Some(group) = &new_group {
-            inst.group_path = group.clone();
-        }
-        let committed_title = inst.title.clone();
-        let group_path = inst.group_path.clone();
-        if !group_path.is_empty() {
-            let mut group_tree = GroupTree::new_with_groups(instances, groups);
-            group_tree.create_group(&group_path);
-            *groups = group_tree.get_all_groups();
-        }
-        Ok((persisted_old_title, committed_title))
-    });
-    let (persisted_old_title, committed_title) = match persist {
-        Ok(titles) => titles,
-        Err(error) => {
-            if args.branch.is_some() {
-                if let Some(branch) = &new_branch {
-                    let info = inst
-                        .worktree_info
-                        .as_ref()
-                        .expect("branch rename checked worktree metadata");
-                    let stored = storage.load().map_err(|_| anyhow::anyhow!("Session metadata write failed ({error}) and its state cannot be read. Branch is {branch}; directory unchanged. Inspect before retrying."))?;
-                    let persisted_branch = stored
-                        .iter()
-                        .find(|row| row.id == id)
-                        .and_then(|row| row.worktree_info.as_ref())
-                        .map(|wt| wt.branch.as_str());
-                    if persisted_branch == Some(info.branch.as_str()) {
-                        if let Err(rollback) =
-                            crate::session::worktree_edit::rollback_worktree_branch(
-                                info,
-                                std::path::Path::new(&inst.project_path),
-                                branch,
-                            )
-                        {
-                            bail!("Session metadata failed: {error}; branch rollback also failed: {rollback}. The directory is unchanged; inspect Git and session metadata before continuing.");
-                        }
-                    } else if persisted_branch != Some(branch.as_str()) {
-                        bail!("Session metadata failed: {error}; its branch changed concurrently. Directory unchanged; inspect before continuing.");
-                    }
-                }
-            }
-            if let Some(path) = &new_path {
-                bail!("Worktree was moved on disk to {path}, but persisting the new session metadata failed: {error}. Re-run to retry.");
-            }
-            return Err(error);
-        }
-    };
-    drop(_identity_lock);
-
-    let committed_title_changed = title_requested && persisted_old_title != committed_title;
-    if committed_title_changed {
-        let rekey_id = id.clone();
-        let rekey_old_title = persisted_old_title.clone();
-        let rekey_new_title = committed_title.clone();
-        let warning = match tokio::task::spawn_blocking(move || {
-            rekey_tmux(&rekey_id, &rekey_old_title, &rekey_new_title)
-        })
-        .await
-        {
-            Ok(warning) => warning,
-            Err(error) => Some(rekey_warning(&error)),
-        };
-        if let Some(warning) = warning {
-            eprintln!("Warning: {warning}");
-        }
-    }
-
-    if args.branch.is_some() {
-        if let Some(branch) = &new_branch {
-            println!("✓ Branch renamed to: {branch} (worktree directory unchanged)");
-        }
-    }
-    if let Some(path) = &new_path {
-        println!("✓ Worktree moved to: {}", path);
-        if let Some(branch) = &new_branch {
-            println!("  Branch renamed to: {}", branch);
-        }
-    }
-    println!(
-        "{}",
-        rename_success_message(&persisted_old_title, &committed_title, title_requested,)
+    let local = endpoint.unix_path().is_some();
+    let (client, info, _) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
+    anyhow::ensure!(
+        info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
+        "Daemon runtime is not ready"
+    );
+    anyhow::ensure!(
+        info.cli_rename,
+        "Daemon does not support profile-fenced session rename; upgrade the Daemon"
+    );
+    anyhow::ensure!(!info.read_only, "Daemon is read-only; request refused");
+    anyhow::ensure!(
+        info.interaction_capabilities.mutations,
+        "Daemon does not allow mutations"
     );
 
+    let contents = client.runtime_snapshot(&info.epoch).await?.contents;
+    let row = select_name_edit_target(profile, args.identifier.as_deref(), local, &info, contents)
+        .await?;
+    let explicit_branch = args.branch.is_some();
+    let outcome = client
+        .rename_session(
+            &row.id,
+            &RenameSessionBody {
+                title: args.title,
+                group: args.group.map(|group| group.trim().to_owned()),
+                profile: None,
+                rename_branch: args.rename_branch,
+                cli: Some(CliRenameOptions {
+                    expected_profile: row.profile,
+                    branch: args.branch,
+                }),
+            },
+            &info.epoch,
+        )
+        .await
+        .map_err(rename_mutation_error)?
+        .outcome;
+    let receipt = outcome.cli.context(RENAME_UNCONFIRMED)?;
+    use super::terminal_text;
+    for warning in outcome.warnings {
+        eprintln!("Warning: {}", terminal_text(&warning));
+    }
+    if let Some(path) = receipt.new_path {
+        println!("✓ Worktree moved to: {}", terminal_text(&path));
+    }
+    if let Some(branch) = receipt.new_branch {
+        let branch = terminal_text(&branch);
+        if explicit_branch {
+            println!("✓ Branch renamed to: {branch} (worktree directory unchanged)");
+        } else {
+            println!("  Branch renamed to: {branch}");
+        }
+    }
+    let title = terminal_text(&receipt.title);
+    if receipt.old_title != receipt.title {
+        println!(
+            "✓ Renamed session: {} → {title}",
+            terminal_text(&receipt.old_title)
+        );
+    } else {
+        println!("✓ Updated session: {title}");
+    }
     Ok(())
 }
 
-#[cfg(test)]
-mod rename_tests {
-    use super::{rename_session, RenameArgs};
-    use crate::session::{Instance, Status, Storage};
-    use serial_test::serial;
+const RENAME_UNCONFIRMED: &str =
+    "Rename outcome unconfirmed; check the session and worktree before retrying";
 
-    fn args(
-        id: &str,
-        title: Option<&str>,
-        group: Option<&str>,
-        branch: Option<&str>,
-    ) -> RenameArgs {
-        RenameArgs {
-            identifier: Some(id.to_string()),
-            title: title.map(str::to_owned),
-            group: group.map(str::to_owned),
-            rename_branch: false,
-            branch: branch.map(str::to_owned),
+fn rename_mutation_error(error: DaemonClientError) -> anyhow::Error {
+    use reqwest::StatusCode;
+
+    match &error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ProfileMismatch),
+            ..
+        } => anyhow::anyhow!(
+            "Session no longer belongs to the selected profile; nothing was renamed"
+        ),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::RuntimeEpochMismatch),
+            ..
+        } => anyhow::anyhow!("Daemon changed before the rename. Reconnect before sending changes."),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::OutcomeUnconfirmed),
+            ..
+        } => anyhow::anyhow!(RENAME_UNCONFIRMED),
+        DaemonClientError::Status { status, code, .. }
+            if *code == Some(ApiErrorCode::RenameNotApplied)
+                || (status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT) =>
+        {
+            anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
         }
+        _ => anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
+            .context(RENAME_UNCONFIRMED),
     }
+}
 
-    #[tokio::test]
-    #[serial]
-    async fn branch_rename_preserves_worktree_and_updates_metadata() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        let _tie_guard = crate::session::test_support::TieWorkdirToNameGuard::set(true);
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        let worktree = dir.path().join("agent-fixed");
-        std::fs::create_dir(&repo).unwrap();
-        let git = |path: &std::path::Path, args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .current_dir(path)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        };
-        git(&repo, &["init", "-b", "main"]);
-        git(
-            &repo,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "initial",
-            ],
-        );
-        git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "agent-old",
-                worktree.to_str().unwrap(),
-            ],
-        );
-        let head = git(&worktree, &["rev-parse", "HEAD"]);
-        std::fs::write(worktree.join("uncommitted.txt"), "keep me").unwrap();
-        let storage = Storage::new_unwatched("branch-only").unwrap();
-        let mut target = Instance::new("Old Title", worktree.to_str().unwrap());
-        target.status = Status::Running;
-        target.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "agent-old".into(),
-            main_repo_path: repo.to_str().unwrap().into(),
-            managed_by_aoe: true,
-            created_at: crate::time::Timestamp::now(),
-            base_branch: Some("main".into()),
-        });
-        let id = target.id.clone();
-        storage
-            .update(|instances, _| {
-                instances.push(target);
-                Ok(())
-            })
-            .unwrap();
-        let external = dir.path().join("external");
-        git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "--force",
-                external.to_str().unwrap(),
-                "agent-old",
-            ],
-        );
-        std::fs::write(external.join("external.txt"), "keep external").unwrap();
-        let before = serde_json::to_value(storage.load().unwrap()).unwrap();
-        let shared = rename_session(
-            "branch-only",
-            args(&id, Some("Must not apply"), None, Some("blocked-shared")),
-        )
-        .await
-        .unwrap_err();
-        assert!(shared.to_string().contains("another Git worktree"));
-        assert_eq!(
-            serde_json::to_value(storage.load().unwrap()).unwrap(),
-            before
-        );
-        for path in [&worktree, &external] {
-            assert_eq!(git(path, &["branch", "--show-current"]), "agent-old");
-            assert_eq!(git(path, &["rev-parse", "HEAD"]), head);
-        }
-        assert_eq!(
-            std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
-            "keep me"
-        );
-        assert_eq!(
-            std::fs::read_to_string(external.join("external.txt")).unwrap(),
-            "keep external"
-        );
-        assert!(git(&repo, &["branch", "--list", "blocked-shared"]).is_empty());
-        git(
-            &repo,
-            &["worktree", "remove", "--force", external.to_str().unwrap()],
-        );
-        for branch in ["olof/bemlo-123-task", "olof/bemlo-123-task"] {
-            rename_session("branch-only", args(&id, Some(branch), None, Some(branch)))
-                .await
-                .unwrap();
-        }
-        let target = storage.load().unwrap().pop().unwrap();
-        assert_eq!(target.project_path, worktree.to_str().unwrap());
-        assert_eq!(target.title, "olof/bemlo-123-task");
-        assert_eq!(target.worktree_info.unwrap().branch, "olof/bemlo-123-task");
-        assert_eq!(
-            git(&worktree, &["branch", "--show-current"]),
-            "olof/bemlo-123-task"
-        );
-        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
-        assert_eq!(
-            std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
-            "keep me"
-        );
-        for branch in ["bad name", "-option", "bad..name", "refs/heads/"] {
-            assert!(rename_session(
-                "branch-only",
-                args(&id, Some("Must not apply"), None, Some(branch)),
-            )
-            .await
-            .is_err());
-        }
-        git(&repo, &["remote", "add", "origin", "."]);
-        git(
-            &repo,
-            &[
-                "symbolic-ref",
-                "refs/remotes/origin/HEAD",
-                "refs/remotes/origin/olof/bemlo-123-task",
-            ],
-        );
-        for title in [Some("Updated title"), None, Some("olof/bemlo-123-task")] {
-            rename_session(
-                "branch-only",
-                RenameArgs {
-                    identifier: Some(id.clone()),
-                    title: title.map(str::to_owned),
-                    group: None,
-                    rename_branch: false,
-                    branch: Some("olof/bemlo-123-task".into()),
-                },
-            )
-            .await
-            .unwrap();
-            let current = storage.load().unwrap().pop().unwrap();
-            assert_eq!(current.title, title.unwrap_or("Updated title"));
-            assert_eq!(current.project_path, worktree.to_str().unwrap());
-            assert_eq!(current.worktree_info.unwrap().branch, "olof/bemlo-123-task");
-            assert_eq!(
-                git(&worktree, &["branch", "--show-current"]),
-                "olof/bemlo-123-task"
-            );
-            assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
-            assert_eq!(
-                std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
-                "keep me"
-            );
-        }
-        let protected = rename_session(
-            "branch-only",
-            args(&id, None, None, Some("blocked-default")),
-        )
-        .await
-        .unwrap_err();
-        assert!(protected.to_string().contains("default branch"));
-        git(
-            &repo,
-            &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
-        );
-        let peer_storage = Storage::new_unwatched("branch-peer").unwrap();
-        for with_worktree_info in [true, false] {
-            let mut peer = Instance::new("Peer", worktree.join(".").to_str().unwrap());
-            if with_worktree_info {
-                peer.worktree_info = storage.load().unwrap()[0].worktree_info.clone();
-                peer.worktree_info.as_mut().unwrap().managed_by_aoe = false;
-            }
-            peer_storage
-                .update(|rows, _| {
-                    *rows = vec![peer];
-                    Ok(())
-                })
-                .unwrap();
-            let shared = rename_session(
-                "branch-only",
-                args(&id, Some("Must not apply"), None, Some("would-change-peer")),
-            )
-            .await
-            .unwrap_err();
-            assert!(shared.to_string().contains("profile branch-peer"));
-            assert_eq!(
-                git(&worktree, &["branch", "--show-current"]),
-                "olof/bemlo-123-task"
-            );
-            assert_eq!(storage.load().unwrap()[0].title, "olof/bemlo-123-task");
-        }
-        peer_storage
-            .update(|rows, _| {
-                rows.clear();
-                Ok(())
-            })
-            .unwrap();
-        let error = rename_session(
-            "branch-only",
-            args(&id, Some("collision"), None, Some("main")),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("already exists"));
-        assert_eq!(storage.load().unwrap()[0].title, "olof/bemlo-123-task");
-        assert_eq!(
-            git(&worktree, &["branch", "--show-current"]),
-            "olof/bemlo-123-task"
-        );
-
-        let info = storage.load().unwrap()[0].worktree_info.clone().unwrap();
-        git(&worktree, &["branch", "-m", "rollback-source"]);
-        git(&worktree, &["checkout", "-b", "external-checkout"]);
-        let refs = git(&repo, &["show-ref", "--heads"]);
-        let error = crate::session::worktree_edit::rollback_worktree_branch(
-            &info,
-            &worktree,
-            "rollback-source",
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("changed concurrently"));
-        assert_eq!(git(&repo, &["show-ref", "--heads"]), refs);
-        assert_eq!(
-            git(&worktree, &["branch", "--show-current"]),
-            "external-checkout"
-        );
-        assert_eq!(
-            storage.load().unwrap()[0]
-                .worktree_info
-                .as_ref()
-                .unwrap()
-                .branch,
-            info.branch
-        );
-        git(&worktree, &["checkout", "rollback-source"]);
-        crate::session::worktree_edit::rollback_worktree_branch(
-            &info,
-            &worktree,
-            "rollback-source",
-        )
-        .unwrap();
-        assert_eq!(git(&worktree, &["branch", "--show-current"]), info.branch);
-        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
-        assert_eq!(
-            std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
-            "keep me"
-        );
+async fn select_name_edit_target(
+    profile: &str,
+    identifier: Option<&str>,
+    local: bool,
+    info: &RuntimeInfo,
+    mut contents: RuntimeContents,
+) -> Result<SessionResponse> {
+    let profile = runtime_profile(profile, &contents.default_profile, &contents.profiles)?;
+    if let Some(identifier) = identifier {
+        contents.sessions.retain(|row| row.profile == profile);
+        return super::resolve_session(identifier, &contents.sessions).cloned();
     }
+    anyhow::ensure!(
+        local && info.local_owner,
+        "Specify a session ID or title when using a remote Daemon."
+    );
+    let socket = info
+        .tmux_socket
+        .clone()
+        .context("Daemon has no local tmux socket. Specify a session ID or title.")?;
+    let caller = tokio::task::spawn_blocking(move || {
+        crate::tmux::current_session_for_current_pane_on(Some(&socket))
+    })
+    .await??
+    .context("Not in a managed tmux session. Specify a session ID or run inside tmux.")?;
+    let mut matches = contents.sessions.into_iter().filter(|row| {
+        crate::tmux::agent_session_belongs_to_marked(&caller.name, caller.kind, &row.id)
+    });
+    let row = matches
+        .next()
+        .context("Current tmux session is not an Agent of Empires session")?;
+    anyhow::ensure!(
+        matches.next().is_none(),
+        "Current tmux session matches multiple sessions. Specify a full session ID."
+    );
+    anyhow::ensure!(
+        row.profile == profile,
+        "Current tmux session is not in the selected profile"
+    );
+    Ok(row)
 }
 
 async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<()> {
@@ -2460,51 +2029,20 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
         "Daemon does not support CLI worktree name edits; upgrade the Daemon"
     );
 
-    let mut contents = client
+    let contents = client
         .runtime_snapshot(&info.epoch)
         .await
         .map_err(worktree_name_terminal_error)?
         .contents;
-    let profile = runtime_profile(profile, &contents.default_profile, &contents.profiles)?;
-    let row = if let Some(identifier) = &args.identifier {
-        contents.sessions.retain(|row| row.profile == profile);
-        super::resolve_session(identifier, &contents.sessions)?
-    } else {
-        anyhow::ensure!(
-            local && info.local_owner,
-            "Specify a session ID or title when using a remote Daemon."
-        );
-        let socket = info
-            .tmux_socket
-            .context("Daemon has no local tmux socket. Specify a session ID or title.")?;
-        let caller = tokio::task::spawn_blocking(move || {
-            crate::tmux::current_session_for_current_pane_on(Some(&socket))
-        })
-        .await??
-        .context("Not in a managed tmux session. Specify a session ID or run inside tmux.")?;
-        let mut matches = contents.sessions.iter().filter(|row| {
-            crate::tmux::agent_session_belongs_to_marked(&caller.name, caller.kind, &row.id)
-        });
-        let row = matches
-            .next()
-            .context("Current tmux session is not an Agent of Empires session")?;
-        anyhow::ensure!(
-            matches.next().is_none(),
-            "Current tmux session matches multiple sessions. Specify a full session ID."
-        );
-        anyhow::ensure!(
-            row.profile == profile,
-            "Current tmux session is not in the selected profile"
-        );
-        row
-    };
+    let row = select_name_edit_target(profile, args.identifier.as_deref(), local, &info, contents)
+        .await?;
     let outcome = client
         .set_worktree_name(
             &row.id,
             &crate::daemon::SetWorktreeNameBody {
                 name: args.name,
                 rename_branch: args.rename_branch,
-                expected_profile: Some(row.profile.clone()),
+                expected_profile: Some(row.profile),
             },
             &info.epoch,
         )
@@ -2913,7 +2451,7 @@ fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
 fn unknown_add_project_outcome(id: &str) -> anyhow::Error {
     let id = super::terminal_text(id);
     anyhow::anyhow!(
-        "Project attachment outcome unconfirmed for session '{id}'; inspect it with `aoe session show --json {}` on the same Daemon and profile before retrying",
+        "Project attachment outcome unconfirmed for session '{id}'; inspect it with `aoe session show --json {}` on the same Daemon and profile before retrying. Check the Daemon log for any retained checkout path",
         shell_words::quote(&id),
     )
 }
