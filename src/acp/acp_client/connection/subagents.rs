@@ -304,11 +304,7 @@ impl Shared {
                 let Some(record) = subagents.get_mut(&id) else {
                     continue;
                 };
-                record.cancel_capable = false;
-                if record.state.is_active() {
-                    record.state = SubagentState::Idle;
-                    record.stop_reason = Some("cancelled".into());
-                }
+                record.settle_without_adapter();
                 record.clone()
             };
             self.emit(Event::SubagentUpdated {

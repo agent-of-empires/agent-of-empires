@@ -775,6 +775,17 @@ pub struct SubagentRecord {
     pub runs: u32,
 }
 
+impl SubagentRecord {
+    /// A child whose adapter is gone: never cancellable, and one still working counts as cancelled.
+    pub fn settle_without_adapter(&mut self) {
+        self.cancel_capable = false;
+        if self.state.is_active() {
+            self.state = SubagentState::Idle;
+            self.stop_reason = Some("cancelled".into());
+        }
+    }
+}
+
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }
