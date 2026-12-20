@@ -1118,6 +1118,7 @@ export interface PluginAcpDeclaration {
     upstream_package: string;
     upstream_pin: string;
     package_dir: string;
+    agent_cli?: { binary: string; env: string; display_name?: string };
     binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
   };
   adapter_args?: string[];
