@@ -354,7 +354,7 @@ fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option
         // Two rows of 80 columns is all a notice gets.
         return Some(format!(
             "From {} Enter or a click opens live mode, Tab opens tmux, a click outside leaves. \
-             To swap keys, set activate and activate-alt in [keybinds].",
+             Swap keys: activate, activate-alt in the global [keybinds].",
             notice.version,
         ));
     }
