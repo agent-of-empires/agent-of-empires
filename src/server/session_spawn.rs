@@ -1033,7 +1033,10 @@ pub(crate) async fn spawn_structured_session(
                     instance.command.clone(),
                     instance.import_pending == Some(true),
                     instance.fork_pending.clone(),
-                    instance.fork_parent_session_id.clone(),
+                    instance
+                        .fork_parent_session_id
+                        .clone()
+                        .map(|id| (id, instance.created_at.as_millis())),
                     instance.workspace_info.clone(),
                 ))
             } else {
@@ -1060,7 +1063,7 @@ pub(crate) async fn spawn_structured_session(
                 command,
                 seed_history_replay,
                 fork_from,
-                fork_parent_session_id,
+                fork_parent,
                 workspace_info,
             )) = acp_spawn_target
             {
@@ -1190,7 +1193,7 @@ pub(crate) async fn spawn_structured_session(
                                     model_config: Default::default(),
                                     stored_acp_session_id,
                                     fork_from,
-                                    fork_parent_session_id,
+                                    fork_parent,
                                     sandbox_continuation:
                                         crate::acp::supervisor::SandboxContinuation::Persisted,
                                     sandbox_info,

@@ -1248,8 +1248,7 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_pending: Option<String>,
 
-    /// AoE session that owns `fork_pending`'s conversation, so the fork's launch
-    /// can copy that session's subagent children. Cleared with `fork_pending`.
+    /// AoE session whose subagent children a fork launch copies; read only with `fork_pending`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_parent_session_id: Option<String>,
 

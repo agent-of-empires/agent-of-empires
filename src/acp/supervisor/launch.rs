@@ -32,10 +32,9 @@ use tokio_util::sync::CancellationToken;
 
 impl<S: BroadcastSink> Supervisor<S> {
     /// Show a fork the parent's subagent children as idle rows, each once.
-    fn copy_parent_subagents(&self, session_id: &str, parent: Option<&str>) {
-        let Some(parent) = parent else { return };
+    fn copy_parent_subagents(&self, session_id: &str, parent: &str, fork_at_ms: i64) {
         let logged = self.sink.logged_subagent_ids(session_id);
-        for mut subagent in self.sink.latest_subagents(parent) {
+        for mut subagent in self.sink.latest_subagents(parent, fork_at_ms) {
             if logged.contains(&subagent.session_id) {
                 continue;
             }
@@ -417,8 +416,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.publish_next(session_id, notice);
         }
 
-        if config.fork_from.is_some() {
-            self.copy_parent_subagents(session_id, req.fork_parent_session_id.as_deref());
+        if let Some((parent, fork_at_ms)) = req
+            .fork_parent
+            .as_ref()
+            .filter(|_| config.fork_from.is_some())
+        {
+            self.copy_parent_subagents(session_id, parent, *fork_at_ms);
         }
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         // The client observes the Lease cancellation during its handshake.
@@ -2496,8 +2499,8 @@ time.sleep(60)
                     self.0.lock().unwrap().push(subagent.clone());
                 }
             }
-            fn latest_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
-                assert_eq!(session_id, "parent");
+            fn latest_subagents(&self, session_id: &str, at_ms: i64) -> Vec<SubagentRecord> {
+                assert_eq!((session_id, at_ms), ("parent", 7));
                 let child = |id: &str, state, stop: &str| SubagentRecord {
                     session_id: id.into(),
                     parent_session_id: "root".into(),
@@ -2524,9 +2527,7 @@ time.sleep(60)
         }
         let sink = std::sync::Arc::new(Sink::default());
         let supervisor = Supervisor::new(sink.clone());
-        supervisor.copy_parent_subagents("fork", None);
-        assert!(sink.0.lock().unwrap().is_empty());
-        supervisor.copy_parent_subagents("fork", Some("parent"));
+        supervisor.copy_parent_subagents("fork", "parent", 7);
         let copied: Vec<_> = sink
             .0
             .lock()

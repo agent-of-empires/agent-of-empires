@@ -480,7 +480,7 @@ async fn build_spawn_request(
         cwd,
         seed_history_replay,
         fork_from,
-        fork_parent_session_id,
+        fork_parent,
         acp_mode_id,
         acp_effort,
         acp_model_config,
@@ -506,7 +506,9 @@ async fn build_spawn_request(
             PathBuf::from(&inst.project_path),
             inst.import_pending == Some(true),
             inst.fork_pending.clone(),
-            inst.fork_parent_session_id.clone(),
+            inst.fork_parent_session_id
+                .clone()
+                .map(|id| (id, inst.created_at.as_millis())),
             inst.acp_mode_id.clone(),
             inst.acp_effort.clone(),
             inst.acp_model_config.clone(),
@@ -604,7 +606,7 @@ async fn build_spawn_request(
         model_config: acp_model_config,
         stored_acp_session_id: target.stored_acp_session_id.clone(),
         fork_from,
-        fork_parent_session_id,
+        fork_parent,
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Persisted,
         sandbox_info,
         workspace_info,

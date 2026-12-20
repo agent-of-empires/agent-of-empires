@@ -429,7 +429,10 @@ async fn spawn_worker(
             stored_acp_session_id: inst.acp_session_id.clone(),
             // Threaded for the same continuity reason as the stored session id.
             fork_from: inst.fork_pending.clone(),
-            fork_parent_session_id: inst.fork_parent_session_id.clone(),
+            fork_parent: inst
+                .fork_parent_session_id
+                .clone()
+                .map(|id| (id, inst.created_at.as_millis())),
             sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Persisted,
             sandbox_info: inst.sandbox_info.clone(),
             workspace_info: inst.workspace_info.clone(),
