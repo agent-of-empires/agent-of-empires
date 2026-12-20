@@ -1124,12 +1124,15 @@ impl Instance {
         let (_, execution) = self.selected_claude_conversation()?;
         let mut pin = crate::session::capture::ClaudeStorePin::of(execution)?;
         if pin.exported_default_store.is_none() {
+            let store = crate::session::capture::store::declared_store(&execution.agent)?;
             let host_env = self.resolved_host_environment();
             let declared = self.declared_agent_config_dir_for(&self.tool);
-            let ambient = crate::hooks::resolve_config_dir_override("CLAUDE_CONFIG_DIR", &host_env)
-                .map(std::path::PathBuf::from);
+            let ambient =
+                crate::hooks::resolve_config_dir_override(&store.config_dir_env, &host_env)
+                    .map(std::path::PathBuf::from);
             let explicit = super::hooks::host_home(&host_env).is_some_and(|home| {
-                crate::session::capture::is_explicit_claude_store_route(
+                crate::session::capture::store::is_explicit_route(
+                    store,
                     &pin.store,
                     &home,
                     declared.as_deref(),

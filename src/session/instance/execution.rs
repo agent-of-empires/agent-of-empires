@@ -150,10 +150,11 @@ impl ConversationBinding {
 /// The marker records what a worker was actually launched with, so only an
 /// observed launch may write it: a request never persists a guess about the
 /// configuration as it stands, and a marker already written is never
-/// overwritten. The observation must be a single-store host Claude launch
-/// carrying its own marker, and it must name the same store as the target, so
-/// a different agent, filesystem, or store attests nothing. Stores are compared
-/// canonically because two spellings of one directory are one store.
+/// overwritten. The observation must be a single-store host launch of an agent
+/// that declares a store, carrying its own marker, and it must name the same
+/// store as the target, so a different agent, filesystem, or store attests
+/// nothing. Stores are compared canonically because two spellings of one
+/// directory are one store.
 ///
 /// Nothing else about the binding moves — not the session id, the provenance,
 /// the transcript path, the store, the cwd — which is what keeps the
@@ -163,7 +164,9 @@ pub(crate) fn attest_observed_default_store(
     binding: &mut ConversationBinding,
     observed: Option<&ExecutionBinding>,
 ) -> bool {
-    let Some(observed) = observed.filter(|o| o.agent == "claude" && o.filesystem == "host") else {
+    let Some(observed) = observed.filter(|o| {
+        crate::session::capture::store::declared_store(&o.agent).is_some() && o.filesystem == "host"
+    }) else {
         return false;
     };
     let Some(observed_store) = single_store(&observed.stores) else {
@@ -2191,16 +2194,11 @@ impl Instance {
                 inputs.cwd.join(path)
             })
         };
-        // A container routes to an isolated store, so the declaration does not
-        // select its root and is filtered out below. It still names a store
-        // otherwise, though, and the default-store route rule reads the
-        // declaration whether or not a container is in play.
-        let declared_store = config
+        // A container routes to an isolated store, so the declaration does not select its root.
+        let declared = config
             .session
             .agent_config_dir_for(&self.tool, &home)
-            .map(absolute);
-        let declared = declared_store
-            .clone()
+            .map(absolute)
             .filter(|_| inputs.container.is_none());
         let config_home = absolute(
             value("XDG_CONFIG_HOME")
@@ -2235,79 +2233,59 @@ impl Instance {
             capture_backend == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
         let mut roots = if omp_backend || sidecar_backend {
             Vec::new()
+        } else if let Some(store) = agent.native_store {
+            let recorded_execution = (inputs.container.is_none())
+                .then(|| {
+                    target
+                        .and_then(|(_, binding, _)| binding)
+                        .filter(|binding| binding.is_known())
+                        .and_then(|binding| binding.execution.as_ref())
+                        .filter(|execution| !execution.stores.is_empty())
+                })
+                .flatten();
+            let recorded = recorded_execution
+                .map(|execution| inputs.canonical_path(&absolute(execution.stores[0].clone())))
+                .transpose()?;
+            // The routed root is the one recorded on the binding below, so
+            // both name one canonical path. A recorded store that differs from
+            // a new session's is reported, never what decides.
+            let ambient = value(&store.config_dir_env)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
+            let route = crate::session::capture::store::resolve(
+                store,
+                &crate::session::capture::store::StoreInputs {
+                    recorded: recorded.as_deref().map(|root| {
+                        (
+                            root,
+                            recorded_execution
+                                .and_then(|execution| execution.exported_default_store),
+                        )
+                    }),
+                    declared: declared.as_deref(),
+                    ambient: ambient.as_deref(),
+                    home: Some(&home),
+                    container: inputs.container.is_some(),
+                },
+                |path| inputs.canonical_path(&absolute(path.to_path_buf())),
+            )
+            .context("the configured native store cannot be resolved")?;
+            if recorded.is_some() {
+                store_override = route
+                    .selected
+                    .filter(|selected| *selected != route.dir)
+                    .map(|selected| (route.dir.clone(), selected, route.source));
+            }
+            exported_default_store = Some(route.export && route.default);
+            let pinned = route
+                .dir
+                .to_str()
+                .context("native store is not UTF-8")?
+                .to_owned();
+            routing.push((store.config_dir_env.clone(), route.export.then_some(pinned)));
+            vec![route.dir]
         } else {
             match agent.name {
-            "claude" => {
-                let recorded_execution = (inputs.container.is_none())
-                    .then(|| {
-                        target
-                            .and_then(|(_, binding, _)| binding)
-                            .filter(|binding| binding.is_known())
-                            .and_then(|binding| binding.execution.as_ref())
-                            .filter(|execution| !execution.stores.is_empty())
-                    })
-                    .flatten();
-                let recorded = recorded_execution.and_then(|execution| execution.stores.first().cloned());
-                // The same root is exported here and recorded on the binding
-                // below, and the binding canonicalizes it either way: resolve
-                // it now so the routed value and the stored one name one path,
-                // as the sibling namespaces already do. A new session takes
-                // that chain without the recorded store, and the difference
-                // between the two is a diagnostic, never what decides.
-                let ambient_raw = value("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty());
-                let declared_spelling = absolute(declared
-                    .clone()
-                    .or_else(|| ambient_raw.clone().map(PathBuf::from))
-                    .unwrap_or_else(|| home.join(".claude")));
-                let resolved = inputs.canonical_path(&declared_spelling);
-                let root = match recorded.as_ref() {
-                    Some(recorded) => {
-                        let root = inputs.canonical_path(&absolute(recorded.clone()))?;
-                        // A selector that cannot be resolved still differs
-                        // from where this launch runs, and that is the one
-                        // case a user can act on, so report the spelling they
-                        // wrote rather than dropping the line.
-                        let new_session = resolved
-                            .as_ref()
-                            .ok()
-                            .cloned()
-                            .unwrap_or_else(|| declared_spelling.clone());
-                        let source = if declared.is_some() {
-                            "agent_config_dir"
-                        } else if ambient_raw.is_some() {
-                            "environment"
-                        } else {
-                            "default"
-                        };
-                        store_override =
-                            (root != new_session).then_some((root.clone(), new_session, source));
-                        root
-                    }
-                    None => resolved
-                        .context("the configured Claude store cannot be resolved")?,
-                };
-                let default = crate::session::capture::is_default_claude_store(&root, &home);
-                let explicit = recorded_execution
-                    .and_then(|execution| execution.exported_default_store)
-                    .unwrap_or_else(|| {
-                        let ambient = value("CLAUDE_CONFIG_DIR")
-                            .filter(|value| !value.is_empty())
-                            .and_then(|value| {
-                                inputs.canonical_path(&absolute(PathBuf::from(value))).ok()
-                            });
-                        crate::session::capture::is_explicit_claude_store_route(
-                            &root,
-                            &home,
-                            declared_store.as_deref(),
-                            ambient.as_deref(),
-                        )
-                    });
-                let export = inputs.container.is_some() || explicit || !default;
-                exported_default_store = Some(export && default);
-                let pinned = root.to_str().context("native store is not UTF-8")?.to_owned();
-                routing.push(("CLAUDE_CONFIG_DIR".into(), export.then_some(pinned)));
-                vec![root]
-            }
             "codex" => {
                 let unverifiable = |reason: String| UnattestedCodexPolicy { reason, store: None, sandbox_store: None };
                 for key in CODEX_ROUTING_ENV_KEYS {
