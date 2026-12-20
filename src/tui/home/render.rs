@@ -5016,7 +5016,7 @@ impl HomeView {
                 }
             }
 
-            // Structured rows keep the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
+            // A structured view keeps the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
             // The Suggested row and a plugin row open with both keys, so they advertise only
             // Enter. Neither is a session: view, tool and group keys do not apply.
             let no_session_keys = self.on_suggested_row() || self.plugin_page_at_cursor().is_some();
@@ -5028,10 +5028,7 @@ impl HomeView {
                     collapsed: false, ..
                 }) => (Some("Collapse"), None),
                 Some(Item::Session { id, .. }) => {
-                    if self
-                        .get_instance(id)
-                        .is_some_and(|inst| inst.is_structured())
-                    {
+                    if self.structured_view_selected(id) {
                         (Some("Attach"), None)
                     } else {
                         (Some("Live"), Some("Attach"))
