@@ -4,6 +4,8 @@ name: Push to Cachix
 # and pushes the results to the Cachix binary cache so users can install
 # without compiling. macOS runners are scarce, so a push builds macOS only when
 # flake.nix, flake.lock or Cargo.lock change; a nightly run covers the rest.
+# A release tag builds both systems and pins them, so stable releases stay
+# cached; a manual run with a tag rebuilds that release.
 #
 # Requires two repository secrets:
 #   CACHIX_AUTH_TOKEN  - from cachix.org (Settings > Auth Tokens)
@@ -12,6 +14,8 @@ name: Push to Cachix
 on:
   push:
     branches: [main]
+    # Path filters do not apply to tag pushes.
+    tags: ['v*']
     paths:
       - 'flake.nix'
       - 'flake.lock'
@@ -35,11 +39,17 @@ on:
   schedule:
     - cron: '13 3 * * *'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and pin (e.g. v1.30.0); empty builds main'
+        required: false
+        default: ''
 
-# The event keeps a push from cancelling the nightly macOS build.
+# The event keeps a push from cancelling the nightly macOS build. A release
+# build is never cancelled.
 concurrency:
-  group: cachix-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: cachix-${{ github.event_name }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && !inputs.tag }}
 
 jobs:
   plan:
@@ -50,9 +60,10 @@ jobs:
       contents: read
     outputs:
       systems: ${{ steps.pick.outputs.systems }}
+      tag: ${{ steps.pick.outputs.tag }}
     steps:
       - uses: actions/checkout@v7.0.1
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'branch'
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -60,8 +71,28 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          tag=""
+          if [ -n "$INPUT_TAG" ]; then
+            if ! [[ "$INPUT_TAG" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]] \
+              || ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$INPUT_TAG" --silent; then
+              echo "::error::$INPUT_TAG is not a release tag of this repository"
+              exit 1
+            fi
+            tag="$INPUT_TAG"
+          elif [ "$REF_TYPE" = tag ]; then
+            tag="$REF_NAME"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$tag" ]; then
+            echo 'systems=["linux","macos"]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           case "$EVENT_NAME" in
             schedule) systems='["macos"]' ;;
             push)
@@ -92,6 +123,9 @@ jobs:
       - if: matrix.system == 'linux'
         uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.tag && format('refs/tags/{0}', needs.plan.outputs.tag) || '' }}
+          persist-credentials: false
 
       - uses: $/.github/actions/install-nix
 
@@ -105,15 +139,28 @@ jobs:
         run: nix build .#aoe-with-web
 
       - name: Push to Cachix
-        run: cachix push ${{ secrets.CACHIX_CACHE_NAME }} ./result
+        env:
+          CACHE: ${{ secrets.CACHIX_CACHE_NAME }}
+        run: cachix push "$CACHE" ./result
+
+      # A pinned path survives garbage collection; one rolling pin per system
+      # keeps the last five releases.
+      - name: Pin the release build
+        if: needs.plan.outputs.tag != ''
+        env:
+          CACHE: ${{ secrets.CACHIX_CACHE_NAME }}
+        run: |
+          set -euo pipefail
+          system="$(nix eval --raw --impure --expr builtins.currentSystem)"
+          cachix pin "$CACHE" "aoe-with-web-$system" "$(readlink -f result)" --keep-revisions 5
 
   notify-on-failure:
     name: Report a failed build on main
     needs: [plan, cachix]
     # This is the only CI that compiles the Nix package on main, so a red push
     # or nightly run here otherwise goes unseen (#3217). A dispatch failure is
-    # already in front of whoever started it.
-    if: failure() && github.event_name != 'workflow_dispatch'
+    # already in front of whoever started it, and a release run is not main.
+    if: failure() && github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
     runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-cachix-notify-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
     permissions:
       actions: read
