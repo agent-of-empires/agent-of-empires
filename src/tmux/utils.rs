@@ -1055,13 +1055,17 @@ impl RestoredShell {
         );
         let quote = crate::tmux::Session::tmux_command_string_literal;
         let target = quote(&pane.identity.session_id);
+        let literal = crate::tmux::Session::tmux_format_literal;
+        let destination = literal(aside);
         let aside = quote(aside);
         let effect = format!(
             "rename-session -t {target} {aside} ; display-message -t {target} -p aoe-shell-moved"
         );
-        let literal = crate::tmux::Session::tmux_format_literal;
         let condition = match_tmux_fields(
-            restored_shell_condition(name),
+            format!(
+                "#{{&&:{},#{{==:#{{N/s:{destination}}},0}}}}",
+                restored_shell_condition(name)
+            ),
             [
                 ("session_id", literal(&pane.identity.session_id)),
                 ("pane_id", literal(&pane.identity.pane_id)),
