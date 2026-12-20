@@ -463,7 +463,7 @@ async function waitForServer(
   throw new Error(`aoe serve at ${baseUrl} not ready: ${lastErr}`);
 }
 
-function writeFakeClaudeShim(binDir: string): void {
+function writeFakeAgentShims(binDir: string): void {
   // The wizard only offers agents whose binary is on PATH.
   const script = "#!/bin/bash\nexec tail -f /dev/null\n";
   for (const name of ["fake-agent", "claude", "codex", "gemini", "opencode"]) {
@@ -580,7 +580,7 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
       typeof opts.extraEnv === "function" ? opts.extraEnv(home) : opts.extraEnv,
     );
   } else {
-    writeFakeClaudeShim(shimBin);
+    writeFakeAgentShims(shimBin);
   }
 
   const authMode: AuthMode = opts.authMode ?? "none";
