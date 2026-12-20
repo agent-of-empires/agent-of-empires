@@ -206,6 +206,8 @@ test.describe("nested child rows", () => {
     await page.mouse.down();
     await page.waitForTimeout(250);
     await page.mouse.move(x, to.y + to.height / 2, { steps: 12 });
+    // The parent is lifted, so the missing write below comes from the drop, not from a drag that never started.
+    await expect(wrappers.nth(1)).toHaveClass(/ring-2/);
     await page.mouse.up();
     await expectNoOrderingPut(page, handle, 300);
     expect(await readVisibleSessionTitles(page)).toEqual(["first", "parent", "child"]);
