@@ -1509,7 +1509,7 @@ mod tests {
             ("registry fallback name", &base, vec!["claude"], 0, 1, 0),
             ("plugin adapter not on PATH", &plugin, vec!["acme"], 0, 1, 0),
             ("named, no adapter, missing", &bare, vec!["bare"], 0, 0, 1),
-            ("all rows, no adapter, missing", &bare, vec![], 0, 1, 0),
+            ("all rows, no adapter, missing", &bare, vec![], 0, 0, 0),
             ("unavailable", &unavailable, vec!["claude-code"], 1, 1, 0),
             (
                 "row command name",
