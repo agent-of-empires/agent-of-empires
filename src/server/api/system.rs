@@ -143,6 +143,74 @@ pub struct AgentInfo {
     /// Clients must not select it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub held_by_remote: bool,
+    /// A featured plugin provides this agent and is not installed. Clients must not select it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<AgentUnavailable>,
+    /// The agent a new session launches when the caller names none, for this profile and no
+    /// project, resolved as a create does. At most one row; none when that agent is not
+    /// selectable (not installed, or its plugin is missing).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+}
+
+#[derive(Serialize)]
+pub struct AgentUnavailable {
+    pub plugin_id: String,
+    pub install_hint: String,
+}
+
+/// Rows for featured agents whose plugin is missing. A name already `listed` keeps its own row.
+fn unavailable_agent_infos<'a>(
+    registry: &crate::plugin::PluginRegistry,
+    featured: &crate::plugin::featured::FeaturedIndex,
+    listed: impl IntoIterator<Item = &'a str>,
+) -> Vec<AgentInfo> {
+    let listed: std::collections::HashSet<&str> = listed.into_iter().collect();
+    featured
+        .provided_agents()
+        .filter(|tool| !listed.contains(tool))
+        .filter_map(|tool| {
+            let availability =
+                crate::plugin::agent_integration::agent_availability(registry, featured, tool);
+            let (
+                Some(install_hint),
+                crate::plugin::agent_integration::AgentAvailability::Unavailable {
+                    plugin_id, ..
+                },
+            ) = (availability.install_hint(), availability)
+            else {
+                return None;
+            };
+            Some(AgentInfo {
+                kind: "plugin".to_string(),
+                name: tool.to_string(),
+                display_name: tool.to_string(),
+                icon: None,
+                binary: tool.to_string(),
+                host_only: false,
+                always_yolo: false,
+                acp_always_yolo: false,
+                installed: false,
+                install_hint: install_hint.clone(),
+                oneshot_capable: false,
+                acp_capable: false,
+                acp_installed: false,
+                acp_create_ready: false,
+                acp_allowed: false,
+                acp_command: None,
+                acp_args: Vec::new(),
+                lifecycle: crate::agents::AgentLifecycle::Active,
+                acp_install_command: None,
+                structured_only: false,
+                held_by_remote: false,
+                unavailable: Some(AgentUnavailable {
+                    plugin_id,
+                    install_hint,
+                }),
+                default: false,
+            })
+        })
+        .collect()
 }
 
 /// Rows for the agents of dev plugins that `aoe serve --remote` keeps inactive: not
@@ -181,6 +249,8 @@ fn remote_held_agent_infos<'a>(
         acp_install_command: None,
         structured_only: false,
         held_by_remote: true,
+        unavailable: None,
+        default: false,
     })
     .collect()
 }
@@ -222,6 +292,8 @@ fn bundled_agent_info(
         acp_install_command: None,
         structured_only: true,
         held_by_remote: false,
+        unavailable: None,
+        default: false,
     })
 }
 
@@ -316,6 +388,8 @@ fn build_custom_agent_infos(
                 acp_install_command: None,
                 structured_only: false,
                 held_by_remote: false,
+                unavailable: None,
+                default: false,
             }
         })
         .collect();
@@ -413,6 +487,8 @@ pub async fn list_agents(
                     acp_install_command: None,
                     structured_only: false,
                     held_by_remote: false,
+                    unavailable: None,
+                    default: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -458,21 +534,15 @@ pub async fn list_agents(
                     .and_then(|(prefix, _)| prefix.last().map(|word| (*word).to_owned()))
                     .unwrap_or_else(|| integration.tool.to_owned()),
                 host_only: launch.is_some_and(|launch| launch.host_only),
-                // A launch declaration decides this itself, matching the new-session
-                // dialog. Only an agent without one inherits the built-in it aliases.
-                always_yolo: match launch {
-                    Some(launch) => matches!(
-                        launch.yolo.as_ref(),
-                        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
-                    ),
-                    None => crate::acp::runs_always_yolo(
-                        integration.tool,
-                        crate::session::View::Terminal,
-                        agent_acp_cmd,
-                        agent_detect_as,
-                    ),
-                },
-                acp_always_yolo: crate::acp::runs_always_yolo(
+                always_yolo: crate::plugin::agent_integration::runs_always_yolo(
+                    launch,
+                    integration.tool,
+                    crate::session::View::Terminal,
+                    agent_acp_cmd,
+                    agent_detect_as,
+                ),
+                acp_always_yolo: crate::plugin::agent_integration::runs_always_yolo(
+                    launch,
                     integration.tool,
                     crate::session::View::Structured,
                     agent_acp_cmd,
@@ -496,6 +566,8 @@ pub async fn list_agents(
                 acp_install_command: None,
                 structured_only: false,
                 held_by_remote: false,
+                unavailable: None,
+                default: false,
             });
         }
         agents.extend(build_custom_agent_infos(
@@ -543,12 +615,27 @@ pub async fn list_agents(
         let held =
             remote_held_agent_infos(&registry, agents.iter().map(|agent| agent.name.as_str()));
         agents.extend(held);
+        if let Ok(featured) = crate::plugin::featured::FeaturedIndex::load() {
+            let missing = unavailable_agent_infos(
+                &registry,
+                &featured,
+                agents.iter().map(|agent| agent.name.as_str()),
+            );
+            agents.extend(missing);
+        }
         agents.extend(bundled_agent_info(
             &config,
             &policy,
             data_dir.as_deref(),
             crate::acp::quickstart::bundled_ready_cached,
         ));
+        // Marked as a create resolves it, and only when a client could select that row.
+        if let Ok(name) = super::sessions::resolve_offer_tool("", None, &config) {
+            if let Some(agent) = agents.iter_mut().find(|agent| agent.name == name) {
+                agent.default =
+                    agent.unavailable.is_none() && (agent.kind == "custom" || agent.installed);
+            }
+        }
         agents
     })
     .await
@@ -4073,6 +4160,40 @@ mod tests {
             panic!("an unknown profile must not list agents");
         };
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn agents_list_a_missing_featured_agent_and_one_selectable_default() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("featured.toml");
+        std::fs::write(
+            &index,
+            "[plugins.\"acme.zzmissing\"]\nsource = \"gh:acme/zzmissing\"\nversions = {}\nprovides_agents = [\"zzmissing\"]\n",
+        )
+        .unwrap();
+        let _featured =
+            crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("wrapper".into(), "pi".into());
+            config.session.default_tool = Some("wrapper".into());
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Ok(Json(agents)) = list_agents(State(state), Default::default()).await else {
+            panic!("list_agents failed");
+        };
+        let missing: Vec<_> = agents.iter().filter(|a| a.name == "zzmissing").collect();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].unavailable.is_some() && !missing[0].default);
+        let defaults: Vec<_> = agents.iter().filter(|a| a.default).collect();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].name, "wrapper");
+        assert!(defaults[0].unavailable.is_none());
     }
 
     #[tokio::test]

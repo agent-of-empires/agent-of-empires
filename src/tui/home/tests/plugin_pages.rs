@@ -1,0 +1,73 @@
+//! The rows of plugin pages with a terminal view.
+
+use super::suggested_group::recorded_opens;
+use super::*;
+use crate::session::Item;
+
+/// One session below two rows: Desks, with a count, and a plugin that needs approval.
+fn env_with_rows() -> TestEnv {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+        "entries": [{ "plugin_id": "acme.desks", "slot": "page", "id": "desks",
+                      "payload": { "aoe": { "count": 120 } } }],
+        "notifications": [],
+        "terminal_pages": [
+            { "plugin_id": "acme.desks", "id": "desks", "title": "Desks", "state": "ready" },
+            { "plugin_id": "acme.board", "id": "board", "title": "Board", "state": "needs_approval" }
+        ]
+    }))
+    .unwrap();
+    env
+}
+
+#[test]
+#[serial]
+fn rows_lead_the_list_and_leave_the_cursor_on_the_session() {
+    let mut env = env_with_rows();
+    let session = env.view.selected_session.clone();
+    assert!(session.is_some());
+    env.view.refresh_projection_presentation();
+    assert_eq!(env.view.selected_session, session);
+    let screen = render_home_to_string(&mut env.view, 160, 14);
+    let rows: Vec<&str> = screen.lines().filter(|line| line.contains('⊞')).collect();
+    assert!(
+        rows[0].contains("Board") && rows[0].contains("needs approval"),
+        "{screen}"
+    );
+    assert!(
+        rows[1].contains("Desks") && rows[1].contains("99+"),
+        "{screen}"
+    );
+
+    // At startup the rows can come before the first session does.
+    env.view.flat_items = env.view.plugin_page_rows();
+    env.view.cursor = 0;
+    env.view.update_selected();
+    env.view.refresh_projection_presentation();
+    assert_eq!(env.view.selected_session, session);
+}
+
+#[test]
+#[serial]
+fn enter_opens_the_page_or_the_plugin_that_needs_approval() {
+    let mut env = env_with_rows();
+    let _runtime = env.view.session_feed.terminal_driver_for_test();
+    env.view
+        .set_sidebar_source(crate::tui::session_feed::SidebarSource::Daemon, None);
+    env.view.serve_running = true;
+    env.view.serve_url = Some("http://127.0.0.1:8080/?token=secret".to_owned());
+    env.view.refresh_projection_presentation();
+    let mut enter_on = |title: &str| {
+        let is_row =
+            |item: &Item| matches!(item, Item::PluginPage { page, .. } if page.title == title);
+        env.view.cursor = env.view.flat_items.iter().position(is_row).unwrap();
+        env.view.update_selected();
+        let opened = recorded_opens(|| {
+            env.view.handle_key(key(KeyCode::Enter), None);
+        });
+        (opened, env.view.plugin_manager_dialog.is_some())
+    };
+    let url = "http://127.0.0.1:8080/plugins/acme.desks/desks?token=secret";
+    assert_eq!(enter_on("Desks"), (vec![url.to_owned()], false));
+    assert_eq!(enter_on("Board"), (Vec::new(), true));
+}

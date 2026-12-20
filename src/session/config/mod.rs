@@ -1135,8 +1135,9 @@ impl ScratchSmartRenameMode {
 // someone marks it `repo = "allow"` (#3154).
 #[setting_section(name = "session", category = "Session", repo_default = "deny")]
 pub struct SessionConfig {
-    /// Default coding tool for new sessions. If not set or the tool is
-    /// unavailable, falls back to the first available tool. Repo-denied: the
+    /// Default coding tool for new sessions. If not set, the first available
+    /// tool is used; a name that is unknown or whose plugin is missing is
+    /// refused by name. Repo-denied: the
     /// launch path exact-matches the user's `custom_agents` before built-ins,
     /// so a repo could name a user-defined host command, and validating
     /// against built-in names would not help because custom agents may

@@ -106,6 +106,11 @@ pub enum ApiErrorCode {
     HostOnlyAgentWorkerStopped,
     ModelPinned,
     UnknownAgent,
+    /// The requested agent cannot run: its featured plugin is not installed, or
+    /// `aoe serve --remote` holds its dev plugin.
+    AgentUnavailable,
+    /// The configured default agent names no agent the Daemon can launch.
+    DefaultAgentUnresolved,
     /// A sandbox image cancel named a pull that has ended; another pull of the image runs.
     PullReplaced,
     /// `sandbox.allow_image_pull` is off, so the Daemon won't pull a sandbox image for a client.
@@ -227,6 +232,8 @@ impl ApiErrorCode {
             Self::HostOnlyAgentWorkerStopped => "host_only_agent_worker_stopped",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
+            Self::AgentUnavailable => "agent_unavailable",
+            Self::DefaultAgentUnresolved => "default_agent_unresolved",
             Self::PullReplaced => "pull_replaced",
             Self::PullDisabled => "pull_disabled",
             Self::ProviderPluginInactive => "provider_plugin_inactive",
@@ -342,6 +349,8 @@ impl ApiErrorCode {
             | Self::SetBaseRepoRefused
             | Self::GroupSessionsRequired
             | Self::UnknownAgent
+            | Self::AgentUnavailable
+            | Self::DefaultAgentUnresolved
             | Self::InvalidSnoozeDuration
             | Self::InvalidMcpToggleKey
             | Self::McpServerUnsupported
@@ -486,6 +495,8 @@ impl ApiErrorCode {
             b"host_only_agent_worker_stopped" => Self::HostOnlyAgentWorkerStopped,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
+            b"agent_unavailable" => Self::AgentUnavailable,
+            b"default_agent_unresolved" => Self::DefaultAgentUnresolved,
             b"pull_replaced" => Self::PullReplaced,
             b"pull_disabled" => Self::PullDisabled,
             b"provider_plugin_inactive" => Self::ProviderPluginInactive,
@@ -892,6 +903,8 @@ mod tests {
             AccountSwapUnavailable,
             ModelPinned,
             UnknownAgent,
+            AgentUnavailable,
+            DefaultAgentUnresolved,
             ProviderPluginInactive,
             ProviderCallUndeclared,
             ProviderRequestTooLarge,

@@ -1124,7 +1124,9 @@ id = "my_pane"
 
 `terminal = [".aoe-build/bin/board", "--all"]` on a page names a program that shows the page in a terminal. The first entry is a path inside the plugin's folder, symlinks resolved; the rest are passed as they are. Every entry is printable ASCII, at most 512 characters. Installing or updating shows the command before approval, and an update that changes the manifest asks again.
 
-The program runs on the host as the user, without a sandbox, in its own tmux session, starting in the user's home folder. `POST /api/plugins/{id}/pages/{page_id}/terminal` starts it, or returns the one already running: there is one per page, and it is not an aoe session. It keeps running when nobody looks at it and through a plugin update, so a program that holds unsent text decides itself when to start its new version. It is stopped when the plugin is turned off, loses its approval or is removed, or when an update drops the page's `terminal`.
+The program runs on the host as the user, without a sandbox, in its own tmux session, starting in the user's home folder. `POST /api/plugins/{id}/pages/{page_id}/terminal` starts it, or returns the one already running: there is one per page, and it is not an aoe session. It keeps running when nobody looks at it and through a plugin update, so a program that holds unsent text decides itself when to start its new version. A view started while an update lands can run the new program with the old arguments once, so a new version must still accept them. It is stopped when the plugin is turned off, loses its approval or is removed, or when an update drops the page's `terminal`.
+
+The terminal app lists such a page in a row of its own above the sessions, marked ⊞, with the page's `title` and, as in the dashboard, the `aoe.count` it pushed. `visible_when` hides the row too. A plugin that needs approval keeps a dim row, and the row says "stopped" once the program ended or the worker used up its restarts.
 
 ### Pages
 
@@ -1162,7 +1164,7 @@ visible_when = "show_board"
 
 A worker may push state for a page with `ui.state.set` (`slot = "page"`, `id` = the page id, no `session_id`). The payload is any JSON object up to 64 KiB, stored unvalidated; `ui.state.remove` clears it. It appears in `GET /api/plugins/ui-state` as a global entry, `{ "plugin_id", "slot": "page", "id", "payload" }`, which the page reads through `plugins.uiState`.
 
-The top-level key `aoe` of that payload is reserved for the dashboard, the only part of it the dashboard reads. `"aoe": { "count": 7, "label": "7 need you" }` shows a count on the page's sidebar row, its row in a phone's session drawer and its TopBar button, also while the page is closed. `count` is a whole number; 0 shows nothing, and over 99 shows "99+". `label`, up to 80 characters, joins the page's title in the tooltip and accessible name ("Desks, 7 need you"); the number when left out. A malformed `aoe` is ignored.
+The top-level key `aoe` of that payload is reserved for AoE, the only part of it that AoE reads. `"aoe": { "count": 7, "label": "7 need you" }` shows a count on the page's sidebar row, its row in a phone's session drawer and its TopBar button, also while the page is closed. `count` is a whole number; 0 shows nothing, and over 99 shows "99+". `label`, up to 80 characters, joins the page's title in the tooltip and accessible name ("Desks, 7 need you"); the number when left out. A malformed `aoe` is ignored.
 
 #### Page bridge
 

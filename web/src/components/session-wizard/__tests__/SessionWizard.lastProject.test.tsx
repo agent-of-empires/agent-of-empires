@@ -86,6 +86,8 @@ describe("SessionWizard last-project memory", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    // With an empty agent list the form keeps the remembered agent, the only one it has.
+    localStorage.setItem("aoe-acp-last-tool", "claude");
     keepFolded();
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchSettings.mockResolvedValue({});

@@ -832,6 +832,18 @@ consuming both surfaces must not compare the two directly.
 | `Deleting` | Session delete is in progress. |
 | `Creating` | Session create is in progress, before `Starting`. |
 
+## GET /api/agents
+
+Lists the agents a new session can use. At most one row carries
+`default: true`: the agent a create with no tool launches for the served
+profile and no project, and none when that agent is not installed or its plugin
+is missing. It is a picker hint. A client preselects that row and sends its
+`name` back as `tool`; `POST /api/sessions` without `cli` does not apply it.
+A featured agent declared in `provides_agents` whose plugin is not installed
+gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
+must not select it. A create naming such an agent returns `400` with
+`aoe-error-code: agent_unavailable` and the install hint in its message.
+
 ## POST /api/sessions
 
 Create a session. The web dashboard uses this endpoint for the new-session
@@ -893,6 +905,10 @@ CLI agent selection also resolves approved plugin agents on the Daemon host.
 Nonblank configured custom commands take precedence over plugin commands; blank
 custom commands allow built-in or plugin fallback. Plugin `--tool` selections
 reject command overrides, matching configured custom-agent selections.
+A configured default that names no agent this Daemon can launch is refused
+with `400 default_agent_unresolved`; its message names the setting and the fix.
+A `--tool` or `--cmd` naming an agent whose dev plugin `--remote` holds is
+refused with `400 agent_unavailable` and that cause.
 A terminal creation with `cli` runs creation hooks and finishes **Stopped**, without
 launching the agent. Launch is a separate epoch-checked request. The CLI client
 allows up to 30 minutes for creation and launch, including host hooks. Requests without
