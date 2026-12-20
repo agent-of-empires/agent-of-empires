@@ -390,6 +390,11 @@ impl PluginHost {
         self.api.ui_snapshot()
     }
 
+    /// Plugins whose worker used up its restarts.
+    pub(crate) async fn crashed_workers(&self) -> HashSet<String> {
+        self.state.lock().await.crashed.clone()
+    }
+
     /// The UI mutation counter for one `(plugin, session)` scope. The action
     /// endpoint reads this for the clicked pane's session before forwarding, so
     /// the dashboard can hold that pane's spinner until its re-pushed state
