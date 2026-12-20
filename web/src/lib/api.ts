@@ -1141,6 +1141,7 @@ export interface PluginAgentSandboxMount {
   preserve_files?: string[];
   follow_imports_in?: string[];
   home_seed_files?: { name: string; seed: string }[];
+  rewrite_home_paths?: { files: string[]; keys: string[] };
 }
 
 export interface PluginAgentIntegration {

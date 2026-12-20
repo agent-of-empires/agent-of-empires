@@ -1,14 +1,14 @@
 //! The sandbox login: how an agent whose sandboxes share one rotating credential gets that
 //! credential without reading the host's.
 //!
-//! An agent opts in by declaring an [`AgentLogin`] on its config mount. Everything native to
-//! the agent (credential format, login command, its output) stays behind that descriptor;
-//! the helper container, the gate and the CLI only call through it.
+//! An agent opts in by declaring its credential and login in its manifest. The helper
+//! container, the gate and the CLI only call through the [`AgentLogin`] built from it.
 
 use crate::containers::EnvEntry;
 
 pub mod claude;
 pub mod code;
+pub mod credential;
 pub mod helper;
 #[cfg(any(test, debug_assertions))]
 pub mod test_fake;
@@ -58,24 +58,9 @@ pub struct HomeSeed {
     pub content: &'static str,
 }
 
-/// The login integration of one agent. Only the agent's own module builds one.
-pub struct AgentLogin {
-    /// The command run in the helper container.
-    pub argv: &'static [&'static str],
-    /// Mounted privately into the helper so the client skips its first-run flow.
-    pub home_seed: HomeSeed,
-    /// The expiry (ms since the epoch) of a credential a container could use, `None` when the
-    /// content is not one. The second argument is the current time in ms. Seeding folds the
-    /// freshest credential by it.
-    pub credential_expires_at: fn(&str, u64) -> Option<u64>,
-    /// `winner` with what `existing` holds beside the credential kept, so seeding does not
-    /// drop what the agent stored in the file.
-    pub merge_credential: fn(Option<&str>, &str) -> String,
-    /// Reads the native credential file.
-    pub credential_state: fn(&str) -> CredentialState,
-    /// Whether the launch uses the shared credential at all: another auth route (a cloud
-    /// provider, an API key) does not, so the launch is not held for the login.
-    pub needs_credential: fn(&LaunchAuth) -> bool,
+/// The host-owned reading of one login command's output.
+#[derive(Debug)]
+pub struct LoginOutput {
     /// The sign-in link in the client's output so far.
     pub login_url: fn(&str) -> Option<String>,
     /// The part of the client's output worth showing after a failure, with `secrets`
@@ -85,12 +70,16 @@ pub struct AgentLogin {
     pub rejected_code: fn(&str) -> bool,
 }
 
-impl std::fmt::Debug for AgentLogin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AgentLogin")
-            .field("argv", &self.argv)
-            .finish()
-    }
+/// The sandbox login of one agent, built from its declaration.
+#[derive(Debug)]
+pub struct AgentLogin {
+    /// The command run in the helper container.
+    pub argv: Vec<String>,
+    /// Mounted privately into the helper so the client skips its first-run flow.
+    pub home_seed: HomeSeed,
+    /// The credential the login fills.
+    pub credential: &'static credential::Credential,
+    pub output: &'static LoginOutput,
 }
 
 /// Milliseconds since the epoch.
@@ -102,43 +91,46 @@ pub(crate) fn now_ms() -> u64 {
 
 impl AgentLogin {
     pub(crate) fn state(&self, content: Option<&str>) -> CredentialState {
-        content.map_or(CredentialState::Unusable, |c| (self.credential_state)(c))
+        self.credential.state(content)
     }
 
     pub(crate) fn usable(&self, content: Option<&str>) -> bool {
-        matches!(self.state(content), CredentialState::Usable { .. })
+        self.credential.usable(content)
     }
 }
 
 /// A second integration with nothing in common with Claude's: another command, credential
-/// format, output and auth route. The generic gate, seeding and helper run through it in
-/// their tests without touching `claude.rs`.
+/// layout, expiry unit, output and auth route. The generic gate, seeding and helper run
+/// through it in their tests without touching `claude.rs`.
 #[cfg(test)]
 pub(crate) mod fake {
+    use std::sync::LazyLock;
+
+    use aoe_plugin_api::agent_integration::{AgentCredentialDeclaration, CredentialTimeUnit};
+
+    use super::credential::Credential;
     use super::*;
 
-    pub(crate) const CREDENTIAL_FILE: &str = "auth.token";
+    pub(crate) const CREDENTIAL_FILE: &str = "auth.json";
 
-    /// `TOKEN:<expires_at>` is a login; anything else is none.
-    fn credential_expires_at(content: &str, _now_ms: u64) -> Option<u64> {
-        content.strip_prefix("TOKEN:")?.trim().parse().ok()
-    }
+    static CREDENTIAL: LazyLock<Credential> = LazyLock::new(|| {
+        Credential::new(AgentCredentialDeclaration {
+            mount: ".fake-agent".into(),
+            file: CREDENTIAL_FILE.into(),
+            expires_at_pointer: "/fake/expires".into(),
+            expires_at_unit: CredentialTimeUnit::Seconds,
+            required_nonblank_any: vec!["/fake/token".into()],
+            merge_pointer: "/fake".into(),
+            refresh_expires_at_pointer: None,
+            max_days: 1,
+            other_auth_env: vec!["FAKE_AGENT_API_KEY".into()],
+            keychain: None,
+            login: None,
+        })
+        .unwrap()
+    });
 
-    pub static LOGIN: AgentLogin = AgentLogin {
-        argv: &["fake-agent", "signin", "--device"],
-        home_seed: HomeSeed {
-            path: ".fake-agent/seed.txt",
-            content: "seeded",
-        },
-        credential_expires_at,
-        merge_credential: |_existing, winner| winner.to_string(),
-        credential_state: |content| match credential_expires_at(content, 0) {
-            Some(expires) => CredentialState::Usable {
-                refresh_expires_at: Some(expires),
-            },
-            None => CredentialState::Unusable,
-        },
-        needs_credential: |auth| auth.var("FAKE_AGENT_API_KEY").is_none(),
+    static OUTPUT: LoginOutput = LoginOutput {
         login_url: |output| {
             output
                 .lines()
@@ -148,4 +140,14 @@ pub(crate) mod fake {
         failure_message: |output, _secrets| output.trim().to_string(),
         rejected_code: |output| output.contains("BAD CODE"),
     };
+
+    pub static LOGIN: LazyLock<AgentLogin> = LazyLock::new(|| AgentLogin {
+        argv: vec!["fake-agent".into(), "signin".into(), "--device".into()],
+        home_seed: HomeSeed {
+            path: ".fake-agent/seed.txt",
+            content: "seeded",
+        },
+        credential: &CREDENTIAL,
+        output: &OUTPUT,
+    });
 }

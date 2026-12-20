@@ -1,4 +1,4 @@
-# Offline launch, reply, hook, trust, store and sandbox mount contract; an approved plugin declaration supersedes it.
+# Offline launch, reply, hook, trust, store, sandbox mount and credential contract; an approved plugin declaration supersedes it.
 id = "aoe.claude-fallback"
 name = "Claude offline fallback"
 version = "1.0.0"
@@ -90,6 +90,43 @@ home_seed_files = [
 config_dir_env = "CLAUDE_CONFIG_DIR"
 default_dir = ".claude"
 pin_per_conversation = true
+
+# Installed plugins record their host path.
+[agent_integrations.sandbox_mounts.rewrite_home_paths]
+files = [
+    "plugins/known_marketplaces.json",
+    "plugins/installed_plugins.json",
+    "plugins/marketplaces/known_marketplaces.json",
+    "plugins/marketplaces/installed_plugins.json",
+]
+keys = ["installLocation", "installPath"]
+
+[agent_integrations.credential]
+mount = ".claude"
+file = ".credentials.json"
+expires_at_pointer = "/claudeAiOauth/expiresAt"
+expires_at_unit = "ms"
+# Claude Code empties both tokens in place when its credential fails (#3860).
+required_nonblank_any = ["/claudeAiOauth/accessToken", "/claudeAiOauth/refreshToken"]
+merge_pointer = "/claudeAiOauth"
+refresh_expires_at_pointer = "/claudeAiOauth/refreshTokenExpiresAt"
+max_days = 400
+# Routes other than the shared OAuth login. aoe writes the flags as "1" or "",
+# but Claude Code's own reading is unverified, so any non-empty value counts.
+other_auth_env = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+]
+keychain = { service = "Claude Code-credentials" }
+
+[agent_integrations.credential.login]
+argv = ["claude", "auth", "login"]
+home_seed = "claude_onboarding"
+output_parser = "claude"
 
 [agent_integrations.reply_fallback]
 allow = [{ kind = "literal", value = "1" }]

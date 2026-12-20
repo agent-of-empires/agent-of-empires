@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use crate::containers::{ContainerConfig, EnvEntry, NamedVolumeMount, RunPolicy, VolumeMount};
 use crate::git::GitWorktree;
 use crate::session::config::{SharedCredentialMode, VolumeIgnoresStrategy};
+use crate::session::sandbox_login::credential::{bundled_credential, bundled_login, Credential};
 use crate::session::sandbox_login::{claude, now_ms, AgentLogin, CredentialState, LaunchAuth};
 
 use crate::hooks::SymlinkPolicy;
@@ -53,13 +54,13 @@ struct AgentConfigMount {
     seed_files: &'static [(&'static str, &'static str)],
     /// Approved code/resource collections, seeded only while individually absent.
     copy_dirs: Vec<String>,
-    keychain_credential: Option<(&'static str, &'static str)>,
     home_seed_files: Vec<(&'static str, &'static str)>,
     preserve_files: Vec<String>,
-    /// Shared rotating credentials retain their existing separately locked flow.
-    shared_credential_files: &'static [&'static str],
+    /// The shared rotating credential, kept to its own separately locked flow.
+    credential: Option<&'static Credential>,
     /// The agent's sandbox login, when it has one.
     login: Option<&'static AgentLogin>,
+    rewrite_home_paths: Option<aoe_plugin_api::agent_integration::AgentRewriteHomePaths>,
     /// Portable encrypted credentials are published as complete seed-once pairs.
     credential_pairs: &'static [(&'static str, &'static str)],
     /// Seed-once consistent snapshots, not raw database/sidecar copies.
@@ -104,11 +105,11 @@ impl From<&BuiltinMount> for AgentConfigMount {
             copy_files: owned(row.copy_files),
             seed_files: row.seed_files,
             copy_dirs: owned(row.copy_dirs),
-            keychain_credential: None,
             home_seed_files: Vec::new(),
             preserve_files: owned(row.preserve_files),
-            shared_credential_files: &[],
+            credential: None,
             login: None,
+            rewrite_home_paths: None,
             credential_pairs: row.credential_pairs,
             sqlite_seed_files: row.sqlite_seed_files,
             native_state_paths: owned(row.native_state_paths),
@@ -119,12 +120,20 @@ impl From<&BuiltinMount> for AgentConfigMount {
     }
 }
 
-/// A declared row; credentials come only from [`CREDENTIAL_RESIDUE`].
+/// What a named home seed writes.
+pub(crate) fn home_seed_content(seed: aoe_plugin_api::agent_integration::HomeSeed) -> &'static str {
+    use aoe_plugin_api::agent_integration::HomeSeed;
+    match seed {
+        HomeSeed::ClaudeOnboarding => claude::ONBOARDING_SEED,
+        HomeSeed::GithubCredentialGitconfig => SANDBOX_GITCONFIG_SEED,
+    }
+}
+
+/// A declared row; its credential is attached in [`MOUNT_REGISTRY`].
 fn declared_mount(
     tool_name: &'static str,
     row: &aoe_plugin_api::agent_integration::AgentSandboxMount,
 ) -> AgentConfigMount {
-    use aoe_plugin_api::agent_integration::HomeSeed;
     AgentConfigMount {
         tool_name,
         host_rel: row.host_dir.clone(),
@@ -133,21 +142,15 @@ fn declared_mount(
         copy_files: row.copy_files.clone(),
         seed_files: &[],
         copy_dirs: row.copy_dirs.clone(),
-        keychain_credential: None,
         home_seed_files: row
             .home_seed_files
             .iter()
-            .map(|file| {
-                let content = match file.seed {
-                    HomeSeed::ClaudeOnboarding => claude::ONBOARDING_SEED,
-                    HomeSeed::GithubCredentialGitconfig => SANDBOX_GITCONFIG_SEED,
-                };
-                (file.seed.file_name(), content)
-            })
+            .map(|file| (file.seed.file_name(), home_seed_content(file.seed)))
             .collect(),
         preserve_files: row.preserve_files.clone(),
-        shared_credential_files: &[],
+        credential: None,
         login: None,
+        rewrite_home_paths: row.rewrite_home_paths.clone(),
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: row.native_state.clone(),
@@ -157,36 +160,15 @@ fn declared_mount(
     }
 }
 
-/// Credentials a declaration cannot carry (#5317), merged onto their tool's rows.
-struct CredentialResidue {
-    tool_name: &'static str,
-    /// Keychain credentials seed the existing shared OAuth-token mount.
-    keychain_credential: Option<(&'static str, &'static str)>,
-    shared_credential_files: &'static [&'static str],
-    login: Option<&'static AgentLogin>,
-}
-
-const CREDENTIAL_RESIDUE: &[CredentialResidue] = &[CredentialResidue {
-    tool_name: "claude",
-    keychain_credential: Some(("Claude Code-credentials", ".credentials.json")),
-    shared_credential_files: &[".credentials.json"],
-    login: Some(&claude::LOGIN),
-}];
-
 static MOUNT_REGISTRY: LazyLock<Vec<AgentConfigMount>> = LazyLock::new(|| {
     let mut rows: Vec<AgentConfigMount> = crate::plugin::bundled_agents::sandbox_mounts()
         .map(|(tool, row)| declared_mount(tool, row))
         .chain(BUILTIN_MOUNTS.iter().map(AgentConfigMount::from))
         .collect();
     for row in &mut rows {
-        if let Some(residue) = CREDENTIAL_RESIDUE
-            .iter()
-            .find(|residue| residue.tool_name == row.tool_name)
-        {
-            row.keychain_credential = residue.keychain_credential;
-            row.shared_credential_files = residue.shared_credential_files;
-            row.login = residue.login;
-        }
+        row.credential = bundled_credential(row.tool_name)
+            .filter(|credential| credential.declaration().mount == row.container_suffix);
+        row.login = row.credential.and(bundled_login(row.tool_name));
     }
     rows
 });
@@ -204,12 +186,79 @@ fn declares_bundled_mounts(entry: &Declaration) -> bool {
     !entry.sandbox_mounts.is_empty() && crate::plugin::bundled_agents::contains(&entry.tool)
 }
 
+/// The first field where a takeover's `declared` credential differs from the
+/// bundled fallback's. Omitting it inherits the fallback's; only an identical
+/// restatement is honoured, so no plugin points the Keychain read, the shared
+/// file or the login elsewhere. A tool without a bundled credential honours none.
+fn credential_mismatch(
+    declared: Option<&aoe_plugin_api::agent_integration::AgentCredentialDeclaration>,
+    bundled: Option<&aoe_plugin_api::agent_integration::AgentCredentialDeclaration>,
+) -> Option<&'static str> {
+    let declared = declared?;
+    let Some(bundled) = bundled else {
+        return Some(if declared.keychain.is_some() {
+            "keychain"
+        } else {
+            "credential"
+        });
+    };
+    let aoe_plugin_api::agent_integration::AgentCredentialDeclaration {
+        mount,
+        file,
+        expires_at_pointer,
+        expires_at_unit,
+        required_nonblank_any,
+        merge_pointer,
+        refresh_expires_at_pointer,
+        max_days,
+        other_auth_env,
+        keychain,
+        login,
+    } = declared;
+    [
+        ("mount", *mount == bundled.mount),
+        ("file", *file == bundled.file),
+        (
+            "expires_at_pointer",
+            *expires_at_pointer == bundled.expires_at_pointer,
+        ),
+        (
+            "expires_at_unit",
+            *expires_at_unit == bundled.expires_at_unit,
+        ),
+        (
+            "required_nonblank_any",
+            *required_nonblank_any == bundled.required_nonblank_any,
+        ),
+        ("merge_pointer", *merge_pointer == bundled.merge_pointer),
+        (
+            "refresh_expires_at_pointer",
+            *refresh_expires_at_pointer == bundled.refresh_expires_at_pointer,
+        ),
+        ("max_days", *max_days == bundled.max_days),
+        ("other_auth_env", *other_auth_env == bundled.other_auth_env),
+        ("keychain", *keychain == bundled.keychain),
+        ("login", *login == bundled.login),
+    ]
+    .into_iter()
+    .find_map(|(field, same)| (!same).then_some(field))
+}
+
 /// The rows `entry` declares, each merged onto the fallback row it pins to.
 /// Every row must keep the directories of a row the bundled fallback declares
 /// (core rows never qualify), so stores never move, use plain relative paths,
-/// and leave out the credential and home seed files core owns, and follow
-/// imports only in copied files that are not preserved; otherwise `None`.
-fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
+/// leave out the credential and home seed files core owns from its copy and
+/// rewrite lists, and follow imports only in copied files that are not
+/// preserved; its credential must restate the fallback's. `Err` says why not.
+fn pinned_declared_rows(entry: &Declaration) -> Result<Vec<AgentConfigMount>, String> {
+    if let Some(field) = credential_mismatch(
+        entry.credential.as_ref(),
+        bundled_credential(&entry.tool).map(Credential::declaration),
+    ) {
+        return Err(format!(
+            "its credential.{field} differs from the bundled fallback's"
+        ));
+    }
     let rows = agent_config_mounts();
     let plain = |path: &String| {
         path.is_ascii()
@@ -219,16 +268,23 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
     };
     let mut declared_rows = Vec::new();
     for row in &entry.sandbox_mounts {
-        let pinned = rows.iter().find(|pinned| {
-            pinned.tool_name == entry.tool
-                && pinned.host_rel == row.host_dir
-                && pinned.container_suffix == row.container_dir
-                && crate::plugin::bundled_agents::sandbox_mounts().any(|(tool, declared)| {
-                    tool == entry.tool
-                        && declared.host_dir == row.host_dir
-                        && declared.container_dir == row.container_dir
-                })
-        })?;
+        let pinned = rows
+            .iter()
+            .find(|pinned| {
+                pinned.tool_name == entry.tool
+                    && pinned.host_rel == row.host_dir
+                    && pinned.container_suffix == row.container_dir
+                    && crate::plugin::bundled_agents::sandbox_mounts().any(|(tool, declared)| {
+                        tool == entry.tool
+                            && declared.host_dir == row.host_dir
+                            && declared.container_dir == row.container_dir
+                    })
+            })
+            .ok_or("a sandbox mount must keep a fallback row's directories")?;
+        let rewritten = row
+            .rewrite_home_paths
+            .as_ref()
+            .map_or(&[][..], |rewrite| &rewrite.files[..]);
         let lists = [
             &row.copy_files,
             &row.copy_dirs,
@@ -238,17 +294,19 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
             &row.follow_imports_in,
         ];
         if !lists.iter().all(|list| list.iter().all(plain))
+            || !rewritten.iter().all(plain)
             || !row
                 .follow_imports_in
                 .iter()
                 .all(|file| row.copy_files.contains(file) && !row.preserve_files.contains(file))
         {
-            return None;
+            return Err("sandbox mount paths must be plain ASCII relative paths, and imports followed only in refreshed copy files".into());
         }
         let owned_name = |name: &str| {
             let is = |owned: &str| owned.eq_ignore_ascii_case(name);
-            pinned.shared_credential_files.iter().any(|f| is(f))
-                || pinned.keychain_credential.is_some_and(|(_, file)| is(file))
+            pinned
+                .credential
+                .is_some_and(|credential| is(credential.file()))
                 || pinned.credential_pairs.iter().any(|(a, b)| is(a) || is(b))
                 || pinned.sqlite_seed_files.iter().any(|f| is(f))
                 || pinned.home_seed_files.iter().any(|(file, _)| is(file))
@@ -256,6 +314,7 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
         let names_owned = [&row.copy_files, &row.copy_dirs, &row.preserve_files]
             .into_iter()
             .flatten()
+            .chain(rewritten)
             .any(|entry| {
                 let path = Path::new(entry);
                 [path.components().next(), path.components().next_back()]
@@ -264,7 +323,9 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
                     .any(|part| owned_name(&part.as_os_str().to_string_lossy()))
             });
         if names_owned {
-            return None;
+            return Err(
+                "a sandbox mount must not copy or rewrite a credential or home seed file".into(),
+            );
         }
         let mut mount = declared_mount(pinned.tool_name, row);
         // Fallback markers stay skipped, so a takeover only widens the fence.
@@ -274,8 +335,7 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
             }
         }
         declared_rows.push(AgentConfigMount {
-            keychain_credential: pinned.keychain_credential,
-            shared_credential_files: pinned.shared_credential_files,
+            credential: pinned.credential,
             login: pinned.login,
             seed_files: pinned.seed_files,
             credential_pairs: pinned.credential_pairs,
@@ -283,13 +343,13 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
             ..mount
         });
     }
-    Some(declared_rows)
+    Ok(declared_rows)
 }
 
 /// Whether a takeover's `sandbox_mounts` would replace the fallback's rows at
 /// launch, which is what consent may list as copied.
 pub(crate) fn sandbox_mounts_apply(entry: &Declaration) -> bool {
-    declares_bundled_mounts(entry) && pinned_declared_rows(entry).is_some()
+    declares_bundled_mounts(entry) && pinned_declared_rows(entry).is_ok()
 }
 
 /// The rows a launch seeds: [`agent_config_mounts`], with the rows `declared`
@@ -302,10 +362,13 @@ fn launch_config_mounts(
     let Some(entry) = declared.filter(|entry| declares_bundled_mounts(entry)) else {
         return rows.into();
     };
-    let Some(mut declared_rows) = pinned_declared_rows(entry) else {
-        tracing::warn!(target: "plugin.agents", tool = %entry.tool,
-            "a takeover's sandbox mount must keep a fallback row's directories, use plain ASCII relative paths, not name a credential or home seed file and follow imports only in refreshed copy files; ignoring its sandbox_mounts");
-        return rows.into();
+    let mut declared_rows = match pinned_declared_rows(entry) {
+        Ok(declared_rows) => declared_rows,
+        Err(reason) => {
+            tracing::warn!(target: "plugin.agents", tool = %entry.tool,
+                "ignoring a takeover's sandbox_mounts: {reason}");
+            return rows.into();
+        }
     };
     let mut merged = Vec::with_capacity(rows.len());
     for row in rows {
@@ -734,99 +797,104 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
     },
 ];
 
-fn rewrite_claude_plugin_paths(sandbox_dir: &Path, host_home: &Path) -> Result<()> {
-    let plugins_dir = sandbox_dir.join("plugins");
-    if !plugins_dir.exists() {
-        return Ok(());
-    }
+/// The largest file the store rewrites or a credential read accepts.
+const STORE_FILE_READ_MAX: u64 = 1024 * 1024;
 
-    let host_home_str = host_home.to_string_lossy();
-    let targets = [
-        plugins_dir.join("known_marketplaces.json"),
-        plugins_dir.join("installed_plugins.json"),
-        plugins_dir
-            .join("marketplaces")
-            .join("known_marketplaces.json"),
-        plugins_dir
-            .join("marketplaces")
-            .join("installed_plugins.json"),
-    ];
-
-    for path in targets {
-        if !path.exists() {
+/// Rewrites, in each declared JSON file of the store, every string under a
+/// declared key that starts with the host home so it starts with the container
+/// home. The store is container-writable: no link is followed, and the
+/// credential file, anything but a regular file and a file over
+/// [`STORE_FILE_READ_MAX`] are left alone.
+fn rewrite_home_paths(
+    sandbox_dir: &Path,
+    host_home: &Path,
+    rewrite: &aoe_plugin_api::agent_integration::AgentRewriteHomePaths,
+    credential_file: Option<&str>,
+) {
+    let host_home = host_home.to_string_lossy();
+    for file in &rewrite.files {
+        let rel = Path::new(file);
+        let names_credential = credential_file.is_some_and(|name| {
+            rel.components().any(|part| {
+                part.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(name)
+            })
+        });
+        let oversized = std::fs::symlink_metadata(sandbox_dir.join(rel))
+            .is_ok_and(|metadata| metadata.len() > STORE_FILE_READ_MAX);
+        if names_credential || oversized {
+            tracing::warn!(target: "session.profile", "Not rewriting home paths in {file}");
             continue;
         }
-
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
+        let content = match crate::session::read_file_no_follow(sandbox_dir, rel) {
+            Ok(Some(content)) if content.len() as u64 <= STORE_FILE_READ_MAX => content,
+            Ok(_) => continue,
             Err(e) => {
-                tracing::warn!(target: "session.profile", "Failed to read {}: {}", path.display(), e);
+                tracing::warn!(target: "session.profile", "Failed to read {file}: {e:#}");
                 continue;
             }
         };
-
         let mut value: serde_json::Value = match serde_json::from_str(&content) {
-            Ok(v) => v,
+            Ok(value) => value,
             Err(e) => {
-                tracing::warn!(target: "session.profile", "Failed to parse {}: {}", path.display(), e);
+                tracing::warn!(target: "session.profile", "Failed to parse {file}: {e}");
                 continue;
             }
         };
-
-        let mut changed = false;
-        rewrite_plugin_value_paths(&mut value, &host_home_str, CONTAINER_HOME, &mut changed);
-
-        if changed {
-            let serialized = serde_json::to_string(&value)?;
-            if let Err(e) = std::fs::write(&path, serialized) {
-                tracing::warn!(target: "session.profile", "Failed to write {}: {}", path.display(), e);
+        if rewrite_value_home_paths(&mut value, &rewrite.keys, &host_home) {
+            let written = serde_json::to_vec(&value)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| crate::session::replace_file_no_follow(sandbox_dir, rel, &bytes));
+            if let Err(e) = written {
+                tracing::warn!(target: "session.profile", "Failed to write {file}: {e:#}");
             }
         }
     }
-
-    Ok(())
 }
 
-fn rewrite_plugin_value_paths(
+/// Whether any string under one of `keys` was rewritten.
+fn rewrite_value_home_paths(
     value: &mut serde_json::Value,
+    keys: &[String],
     host_home: &str,
-    container_home: &str,
-    changed: &mut bool,
-) {
+) -> bool {
+    let mut changed = false;
     match value {
         serde_json::Value::Object(map) => {
             for (key, val) in map.iter_mut() {
-                if key == "installLocation" || key == "installPath" {
+                if keys.contains(key) {
                     if let serde_json::Value::String(path) = val {
-                        if path.starts_with(host_home) {
-                            *path = format!("{}{}", container_home, &path[host_home.len()..]);
-                            *changed = true;
+                        if let Some(rest) = path.strip_prefix(host_home) {
+                            *path = format!("{CONTAINER_HOME}{rest}");
+                            changed = true;
                         }
                     }
                 }
-                rewrite_plugin_value_paths(val, host_home, container_home, changed);
+                changed |= rewrite_value_home_paths(val, keys, host_home);
             }
         }
         serde_json::Value::Array(values) => {
             for val in values {
-                rewrite_plugin_value_paths(val, host_home, container_home, changed);
+                changed |= rewrite_value_home_paths(val, keys, host_home);
             }
         }
         _ => {}
     }
+    changed
 }
 
 /// Decide whether an incoming credential should overwrite the existing one,
-/// based on `expiresAt` timestamps. Returns `true` if the incoming credential
+/// based on their declared expiries. Returns `true` if the incoming credential
 /// should be written.
 fn should_overwrite_credential(
-    login: &AgentLogin,
+    credential: &Credential,
     existing_content: &str,
     incoming_content: &str,
 ) -> bool {
     let now = now_ms();
-    let existing_exp = (login.credential_expires_at)(existing_content, now);
-    let incoming_exp = (login.credential_expires_at)(incoming_content, now);
+    let existing_exp = credential.expires_at(existing_content, now);
+    let incoming_exp = credential.expires_at(incoming_content, now);
 
     match (existing_exp, incoming_exp) {
         (Some(existing), Some(incoming)) => incoming > existing,
@@ -851,9 +919,8 @@ fn read_keychain_credential(service: &str) -> Result<Option<String>> {
     if !output.status.success() {
         let code = output.status.code().unwrap_or(-1);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        // Exit code 36 = errSecInteractionNotAllowed (keychain locked or ACL denied)
-        // Exit code 44 = errSecItemNotFound
-        if code == 36 {
+        let miss = keychain_miss(code);
+        if miss == KeychainMiss::Denied {
             tracing::warn!(target: "session.profile",
                 "Keychain access denied for service '{}' (exit code 36). \
                  The keychain may be locked. Run 'security unlock-keychain' and restart. \
@@ -861,7 +928,7 @@ fn read_keychain_credential(service: &str) -> Result<Option<String>> {
                 service,
                 stderr.trim()
             );
-        } else if code == 44 {
+        } else if miss == KeychainMiss::NotFound {
             tracing::debug!(target: "session.profile",
                 "No keychain entry found for service '{}' (account '{}')",
                 service,
@@ -880,6 +947,14 @@ fn read_keychain_credential(service: &str) -> Result<Option<String>> {
         return Ok(None);
     }
 
+    if output.stdout.len() as u64 > STORE_FILE_READ_MAX {
+        tracing::warn!(target: "session.profile",
+            "Keychain entry for service '{}' is larger than {} bytes",
+            service,
+            STORE_FILE_READ_MAX
+        );
+        return Ok(None);
+    }
     let content = String::from_utf8_lossy(&output.stdout);
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -897,6 +972,26 @@ fn read_keychain_credential(_service: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Why `security find-generic-password` found no credential.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum KeychainMiss {
+    /// 36, errSecInteractionNotAllowed: the keychain is locked or its ACL denies the read.
+    Denied,
+    /// 44, errSecItemNotFound.
+    NotFound,
+    Failed,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn keychain_miss(code: i32) -> KeychainMiss {
+    match code {
+        36 => KeychainMiss::Denied,
+        44 => KeychainMiss::NotFound,
+        _ => KeychainMiss::Failed,
+    }
+}
+
 /// The shared credential file for the store root `sandbox_dir` sits under, or
 /// `None` for the legacy single shared store, whose parent is the host config.
 fn shared_credential_path(sandbox_dir: &Path, name: &str) -> Option<PathBuf> {
@@ -911,6 +1006,16 @@ fn shared_credential_path(sandbox_dir: &Path, name: &str) -> Option<PathBuf> {
 /// there is not followed; the host file is the user's own.
 fn read_credential_file(dir: &Path, name: &str, follow: SymlinkPolicy) -> Result<Option<String>> {
     let path = dir.join(name);
+    let metadata = match follow {
+        SymlinkPolicy::Follow => std::fs::metadata(&path),
+        SymlinkPolicy::Never => std::fs::symlink_metadata(&path),
+    };
+    if metadata.is_ok_and(|metadata| metadata.len() > STORE_FILE_READ_MAX) {
+        anyhow::bail!(
+            "{} is larger than {STORE_FILE_READ_MAX} bytes",
+            path.display()
+        );
+    }
     if let Some(content) = follow.read(&path)? {
         return Ok(Some(content).filter(|content| !content.trim().is_empty()));
     }
@@ -984,7 +1089,7 @@ fn sync_shared_credential(
     name: &str,
     fold: CredentialFold,
 ) -> Result<Option<PathBuf>> {
-    let Some(login) = mount.login else {
+    let Some(credential) = mount.credential else {
         return Ok(None);
     };
     let Some(shared) = shared_credential_path(sandbox_dir, name) else {
@@ -1008,14 +1113,15 @@ fn sync_shared_credential(
     // so another come-up or a container's own refresh in between is seen.
     crate::hooks::with_config_lock_policy(&shared, "lock", SymlinkPolicy::Never, || {
         let existing = read_credential_file(root, name, SymlinkPolicy::Never)?;
-        let existing_usable = login.usable(existing.as_deref());
+        let existing_usable = credential.usable(existing.as_deref());
         let mut winner: Option<&str> = None;
         for (candidate, sandbox_chain) in &candidates {
             if existing_usable && !(*sandbox_chain && fold == CredentialFold::Freshest) {
                 continue;
             }
             let current = winner.or(existing.as_deref());
-            if current.is_none_or(|current| should_overwrite_credential(login, current, candidate))
+            if current
+                .is_none_or(|current| should_overwrite_credential(credential, current, candidate))
             {
                 winner = Some(candidate);
             }
@@ -1024,7 +1130,7 @@ fn sync_shared_credential(
             (None, None) => write_credential_in_place(&shared, "{}"),
             (_, None) => Ok(()),
             (existing, Some(winner)) => {
-                write_credential_in_place(&shared, &(login.merge_credential)(existing, winner))
+                write_credential_in_place(&shared, &credential.merge(existing, winner))
             }
         }
     })?;
@@ -1051,9 +1157,10 @@ fn credential_candidates(
     candidates.extend(
         read_credential_candidate(host_dir, name, SymlinkPolicy::Follow).map(|c| (c, false)),
     );
-    if let Some((service, _)) = mount
-        .keychain_credential
-        .filter(|(_, filename)| *filename == name)
+    if let Some(service) = mount
+        .credential
+        .filter(|credential| credential.file() == name)
+        .and_then(Credential::keychain_service)
     {
         match read_keychain(service) {
             Ok(content) => candidates.extend(content.map(|c| (c, false))),
@@ -1122,23 +1229,25 @@ pub(crate) fn place_shadowed_credential_mountpoints(config: &ContainerConfig) {
 /// the only chain there is, and a plain file already serves as the
 /// mountpoint. Either side that cannot be read keeps the copy.
 fn shadowed_copy_is_folded(shared_root: &Path, store: &Path, name: &str) -> bool {
-    let Some(login) = login_for_credential_file(name) else {
+    let Some(credential) = credential_for_file(name) else {
         return false;
     };
     let shared = read_credential_file(shared_root, name, SymlinkPolicy::Never);
     let copy = read_credential_file(store, name, SymlinkPolicy::Never);
     match (shared, copy) {
-        (Ok(Some(shared)), Ok(Some(copy))) => !should_overwrite_credential(login, &shared, &copy),
+        (Ok(Some(shared)), Ok(Some(copy))) => {
+            !should_overwrite_credential(credential, &shared, &copy)
+        }
         _ => false,
     }
 }
 
-/// The login of the agent whose shared credential file is called `name`.
-fn login_for_credential_file(name: &str) -> Option<&'static AgentLogin> {
+/// The credential of the agent whose shared credential file is called `name`.
+fn credential_for_file(name: &str) -> Option<&'static Credential> {
     agent_config_mounts()
         .iter()
-        .find(|mount| mount.shared_credential_files.contains(&name))
-        .and_then(|mount| mount.login)
+        .filter_map(|mount| mount.credential)
+        .find(|credential| credential.file() == name)
 }
 
 /// A plain file at `path` for the runtime to mount over, emptied when
@@ -1522,7 +1631,7 @@ fn seed_content_roles(
                 if stopped {
                     boundary = boundary.for_stopped_original(&root.host, mount)?;
                     files.extend(mount.home_seed_files.iter().map(|(name, _)| *name));
-                    files.extend(mount.shared_credential_files.iter().copied());
+                    files.extend(mount.credential.map(Credential::file));
                 }
                 let preserve: Vec<&str> = if matches!(mode, ContentSeedMode::OwnedExtension) {
                     files.clone()
@@ -1819,20 +1928,19 @@ fn seed_sandbox_dir_from(
             }
         }
 
-        if mount.tool_name == "claude" {
-            if let Err(e) = rewrite_claude_plugin_paths(&sandbox_dir, home) {
-                tracing::warn!(target: "session.profile",
-                    "Failed to rewrite Claude plugin paths in {}: {}",
-                    sandbox_dir.display(),
-                    e
-                );
-            }
+        if let Some(rewrite) = &mount.rewrite_home_paths {
+            rewrite_home_paths(
+                &sandbox_dir,
+                home,
+                rewrite,
+                mount.credential.map(Credential::file),
+            );
         }
     } else {
         std::fs::create_dir_all(&sandbox_dir)?;
     }
 
-    for &name in mount.shared_credential_files {
+    if let Some(name) = mount.credential.map(Credential::file) {
         if let Err(e) = sync_shared_credential(mount, &host_dir, &sandbox_dir, name, fold) {
             tracing::warn!(target: "session.profile",
                 "Failed to sync shared credential {} for {}: {}", name, mount.host_rel, e);
@@ -2154,7 +2262,7 @@ pub(crate) fn agent_shares_credential_file(
 fn agent_mounts_share_credential_file(agent: &str) -> bool {
     agent_config_mounts()
         .iter()
-        .any(|mount| mount.tool_name == agent && !mount.shared_credential_files.is_empty())
+        .any(|mount| mount.tool_name == agent && mount.credential.is_some())
 }
 
 /// Compatibility input for refresh callers: the daemon poller still carries the
@@ -2219,13 +2327,14 @@ fn login_target_in(
     let mount = mounts
         .iter()
         .find(|m| m.tool_name == agent.name && m.login.is_some())?;
-    let name = mount.shared_credential_files.first()?;
+    let login = mount.login?;
+    let name = login.credential.file();
     let declared = session.agent_config_dir_for(tool, &home);
     let root = sandbox_store_roots(agent.name, &home, declared.as_deref())
         .into_iter()
         .next()?;
     Some(LoginTarget {
-        login: mount.login?,
+        login,
         credential: root.join(name),
         credential_in_container: format!(
             "{}/{name}",
@@ -2373,7 +2482,7 @@ pub(crate) fn login_gate(
     auth: &LaunchAuth,
     read_shared: impl FnOnce() -> Option<String>,
 ) -> LoginGate {
-    if mode != SharedCredentialMode::SeparateLogin || !(login.needs_credential)(auth) {
+    if mode != SharedCredentialMode::SeparateLogin || !login.credential.needs(auth) {
         return LoginGate::Proceed;
     }
     if login.usable(read_shared().as_deref()) {
@@ -3777,10 +3886,9 @@ pub(crate) fn build_container_config(
             sandbox_dir.display(),
             container_path
         );
-        for &name in mount.shared_credential_files {
-            let Some(shared) = shared_credential_path(&sandbox_dir, name) else {
-                continue;
-            };
+        if let Some((name, shared)) = mount.credential.map(Credential::file).and_then(|name| {
+            shared_credential_path(&sandbox_dir, name).map(|shared| (name, shared))
+        }) {
             if shared.is_file() {
                 let container_path = format!("{container_path}/{name}");
                 shared_credential_mounts.push(container_path.clone());
@@ -5312,7 +5420,9 @@ mod tests {
 
     #[test]
     fn the_freshest_credential_wins_an_overwrite() {
-        let far = credential(now_ms() + 2 * claude::CREDENTIAL_EXPIRY_HORIZON.as_millis() as u64);
+        let claude = bundled_credential("claude").unwrap();
+        let horizon_ms = u64::from(claude.declaration().max_days) * 24 * 60 * 60 * 1000;
+        let far = credential(now_ms() + 2 * horizon_ms);
         let cases = [
             (credential(2000), credential(1000), false),
             (credential(1000), credential(2000), true),
@@ -5330,7 +5440,7 @@ mod tests {
         ];
         for (existing, incoming, overwrite) in cases {
             assert_eq!(
-                should_overwrite_credential(&claude::LOGIN, &existing, &incoming),
+                should_overwrite_credential(claude, &existing, &incoming),
                 overwrite,
                 "{existing} -> {incoming}"
             );
@@ -5387,7 +5497,9 @@ mod tests {
             .find(|mount| mount.tool_name == "claude")
             .unwrap()
             .clone();
-        mount.keychain_credential = None;
+        mount.credential = mount
+            .credential
+            .map(|credential| &*Box::leak(Box::new(credential.without_keychain())));
         mount
     }
 
@@ -5633,7 +5745,10 @@ mod tests {
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
-        assert!(mount.keychain_credential.is_some());
+        assert!(mount
+            .credential
+            .and_then(Credential::keychain_service)
+            .is_some());
         // (fold, Keychain read expected, candidates expected)
         for (fold, keychain_read, candidates) in [
             (
@@ -5884,8 +5999,13 @@ mod tests {
                 }])
             };
             assert_eq!(
-                login_gate(mode, RuntimeKind::Docker, &claude::LOGIN, &auth, || shared
-                    .map(str::to_string)),
+                login_gate(
+                    mode,
+                    RuntimeKind::Docker,
+                    claude::fixtures::login(),
+                    &auth,
+                    || shared.map(str::to_string)
+                ),
                 expected,
                 "{mode:?} {oauth} {shared:?}"
             );
@@ -7727,6 +7847,90 @@ sandbox = "pane_scoped"
         assert!(mounts
             .iter()
             .all(|m| m.home_seed_files.is_empty() || m.tool_name != "omp"));
+    }
+
+    /// A takeover may only restate the fallback's credential: any other value,
+    /// a Keychain service above all, ignores its whole declaration.
+    #[test]
+    fn a_takeover_credential_must_restate_the_fallback() {
+        use aoe_plugin_api::agent_integration::{
+            AgentCredentialDeclaration as Declared, AgentCredentialKeychain,
+        };
+        let manifest =
+            aoe_plugin_api::PluginManifest::from_toml_str(&claude_takeover(55, ".claude", ""))
+                .unwrap();
+        let bundled = bundled_credential("claude").unwrap().declaration();
+        let with = |change: fn(&mut Declared)| {
+            let mut entry = manifest.agent_integrations[0].clone();
+            let mut credential = bundled.clone();
+            change(&mut credential);
+            entry.credential = Some(credential);
+            pinned_declared_rows(&entry).err()
+        };
+        assert_eq!(with(|_| {}), None);
+        let keychain = with(|c| {
+            c.keychain = Some(AgentCredentialKeychain {
+                service: "other".into(),
+            })
+        });
+        assert!(keychain.unwrap().contains("credential.keychain"));
+        assert!(with(|c| c.max_days = 300)
+            .unwrap()
+            .contains("credential.max_days"));
+        // A tool without a bundled credential honours none, a Keychain read least of all.
+        assert_eq!(credential_mismatch(Some(bundled), None), Some("keychain"));
+    }
+
+    /// The store is container-writable: a rewrite never follows a link out of
+    /// it or touches the credential file.
+    #[test]
+    fn a_home_path_rewrite_refuses_the_credential_file_and_links() {
+        let home = TempDir::new().unwrap();
+        let store = home.path().join("store");
+        fs::create_dir_all(store.join("plugins")).unwrap();
+        let body = serde_json::json!({
+            "installPath": format!("{}/.claude/plugins/x", home.path().display())
+        })
+        .to_string();
+        let outside = home.path().join("outside.json");
+        for path in [
+            &store.join("plugins/own.json"),
+            &store.join(".credentials.json"),
+            &outside,
+        ] {
+            fs::write(path, &body).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, store.join("plugins/linked.json")).unwrap();
+        let rewrite = aoe_plugin_api::agent_integration::AgentRewriteHomePaths {
+            files: [
+                "plugins/own.json",
+                ".credentials.json",
+                "plugins/linked.json",
+            ]
+            .map(String::from)
+            .to_vec(),
+            keys: vec!["installPath".into()],
+        };
+        rewrite_home_paths(&store, home.path(), &rewrite, Some(".credentials.json"));
+        let own: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.join("plugins/own.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            own["installPath"],
+            format!("{CONTAINER_HOME}/.claude/plugins/x")
+        );
+        assert_eq!(
+            fs::read_to_string(store.join(".credentials.json")).unwrap(),
+            body
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), body);
+    }
+
+    #[test]
+    fn keychain_exit_codes_36_and_44_are_a_denied_and_a_missing_entry() {
+        assert_eq!(keychain_miss(36), KeychainMiss::Denied);
+        assert_eq!(keychain_miss(44), KeychainMiss::NotFound);
+        assert_eq!(keychain_miss(1), KeychainMiss::Failed);
     }
 
     /// A takeover that declares its Claude mount gets it at the native path,

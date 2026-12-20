@@ -477,7 +477,15 @@ fn restore_or_remove(key: &str, prev: Option<OsString>) {
 /// Unsets every variable that gives a Claude launch an auth route other than the shared
 /// login, so a test of the login gate does not depend on the developer's shell.
 pub fn unset_claude_auth_routes() -> EnvGuard {
-    EnvGuard::unset(crate::session::sandbox_login::claude::OTHER_AUTH_ROUTES)
+    let routes: Vec<&'static str> =
+        crate::session::sandbox_login::credential::bundled_credential("claude")
+            .map_or(&[][..], |credential| {
+                &credential.declaration().other_auth_env[..]
+            })
+            .iter()
+            .map(String::as_str)
+            .collect();
+    EnvGuard::unset(&routes)
 }
 
 /// Variables that move an agent's config dir away from HOME. The guards that isolate HOME unset them, or a

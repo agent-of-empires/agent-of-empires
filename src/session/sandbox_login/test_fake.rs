@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use super::claude::LOGIN;
+use super::claude::fixtures::login;
 use super::helper::{HelperTimeouts, LoginError, LoginHelper};
 
 // Measured shape (Task 0), `state`/`code_challenge` replaced by SAMPLE values.
@@ -101,7 +101,7 @@ impl Fake {
         timeouts: HelperTimeouts,
     ) -> Result<Arc<LoginHelper>, LoginError> {
         bounded(LoginHelper::start_with(
-            &LOGIN,
+            login(),
             self.argv(hang_on_eof),
             self.shared.clone(),
             self.cleanup(),

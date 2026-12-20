@@ -1442,6 +1442,13 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             list("kept once present", &mount.preserve_files),
             list("imports followed in", &mount.follow_imports_in),
             list("home files", &home),
+            list(
+                "home paths rewritten in",
+                mount
+                    .rewrite_home_paths
+                    .as_ref()
+                    .map_or(&[][..], |rewrite| &rewrite.files[..]),
+            ),
         ]
         .into_iter()
         .flatten()
@@ -4672,6 +4679,7 @@ api_version = 36
                 name: ".claude.json".into(),
                 seed: HomeSeed::ClaudeOnboarding,
             }],
+            rewrite_home_paths: None,
         };
         let integration = |tool: &str, dir: &str| AgentIntegrationContribution {
             tool: tool.into(),

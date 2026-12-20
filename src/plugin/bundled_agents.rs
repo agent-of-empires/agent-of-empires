@@ -91,6 +91,19 @@ pub(crate) fn sandbox_mounts() -> impl Iterator<
         })
 }
 
+/// The shared credential each fallback declares, with its tool.
+pub(crate) fn credentials() -> impl Iterator<
+    Item = (
+        &'static str,
+        &'static aoe_plugin_api::agent_integration::AgentCredentialDeclaration,
+    ),
+> {
+    [&*CLAUDE_MANIFEST, &*OMP_MANIFEST]
+        .into_iter()
+        .flat_map(|manifest| &manifest.agent_integrations)
+        .filter_map(|entry| Some((entry.tool.as_str(), entry.credential.as_ref()?)))
+}
+
 /// Static fallback metadata; callers decide whether an approved declaration takes over.
 pub(crate) fn definitions() -> impl Iterator<Item = &'static AgentDef<'static>> {
     [&*CLAUDE, &*OMP].into_iter()

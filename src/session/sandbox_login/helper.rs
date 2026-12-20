@@ -185,7 +185,7 @@ pub(crate) fn helper_argv(
     ]
     .map(str::to_string)
     .to_vec();
-    argv.extend(login.argv.iter().map(|arg| (*arg).to_string()));
+    argv.extend(login.argv.iter().cloned());
     Ok(argv)
 }
 
@@ -636,13 +636,13 @@ impl LoginHelper {
             // Read the exit before the text: once exited, the drained text is final.
             let exited = *exit.borrow_and_update();
             let stdout = lock(&self.stdout).text.clone();
-            if let Some(url) = (self.login.login_url)(&stdout) {
+            if let Some(url) = (self.login.output.login_url)(&stdout) {
                 let _ = self.url.set(url);
                 return Ok(());
             }
             if let Some(exited) = exited {
                 let note = exited.note()?;
-                let text = (self.login.failure_message)(&lock(&self.output).text, &[]);
+                let text = (self.login.output.failure_message)(&lock(&self.output).text, &[]);
                 return Err(LoginError::NoUrl {
                     output: format!("{text} ({note})"),
                 });
@@ -750,9 +750,10 @@ impl LoginHelper {
             // Measured: a rejected code is reported on the terminal and the client then
             // keeps running without ever exiting, so the text has to end the wait.
             let since = lock(&self.output).since(mark).to_string();
-            if (self.login.rejected_code)(&since) {
+            if (self.login.output.rejected_code)(&since) {
                 self.kill_and_cleanup().await;
-                let text = (self.login.failure_message)(&since, &[code.as_str(), self.url()]);
+                let text =
+                    (self.login.output.failure_message)(&since, &[code.as_str(), self.url()]);
                 return Err(LoginError::Failed { message: text });
             }
             tokio::select! {
@@ -776,7 +777,7 @@ impl LoginHelper {
         let note = exited.note()?;
         if !exited.success() {
             let since = lock(&self.output).since(mark).to_string();
-            let text = (self.login.failure_message)(&since, &[code.as_str(), self.url()]);
+            let text = (self.login.output.failure_message)(&since, &[code.as_str(), self.url()]);
             return Err(LoginError::Failed {
                 message: format!("{text} ({note})"),
             });
@@ -907,7 +908,8 @@ impl LoginHelper {
         match exited.note() {
             Err(reason) => reason,
             Ok(note) => {
-                let text = (self.login.failure_message)(&lock(&self.output).text, &[self.url()]);
+                let text =
+                    (self.login.output.failure_message)(&lock(&self.output).text, &[self.url()]);
                 LoginError::Failed {
                     message: format!("{text} ({note})"),
                 }
@@ -1127,7 +1129,7 @@ fn write_home_seed(path: &Path, content: &str) -> Result<(), LoginError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::claude::LOGIN;
+    use super::super::claude::fixtures::login;
     use super::*;
     use crate::session::config::container_config::login_target;
     use crate::session::sandbox_login::test_fake::{bounded, Fake, DEADLINE, MEASURED_URL};
@@ -1166,7 +1168,7 @@ mod tests {
             "img:tag",
             name,
             &mounts(),
-            &LOGIN,
+            login(),
             false,
         )
         .unwrap();
@@ -1218,7 +1220,7 @@ mod tests {
             "img:tag",
             name,
             &mounts(),
-            &LOGIN,
+            login(),
             true,
         )
         .unwrap();
@@ -1238,7 +1240,7 @@ mod tests {
                 "img:tag",
                 name,
                 &mounts(),
-                &LOGIN,
+                login(),
                 false
             ),
             Err(LoginError::Unsupported(
@@ -1251,7 +1253,7 @@ mod tests {
             "--privileged",
             name,
             &mounts(),
-            &LOGIN,
+            login(),
             false,
         ) {
             Err(LoginError::Other(e)) => {
@@ -1275,7 +1277,7 @@ mod tests {
                 "img:tag",
                 name,
                 &mounts,
-                &LOGIN,
+                login(),
                 false,
             ) {
                 Err(LoginError::Other(e)) => {
@@ -1299,7 +1301,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new().unwrap();
         let seed = tmp.path().join(".login-helper").join("claude.json");
-        write_home_seed(&seed, LOGIN.home_seed.content).unwrap();
+        write_home_seed(&seed, login().home_seed.content).unwrap();
         assert_eq!(
             std::fs::read_to_string(&seed).unwrap(),
             r#"{"hasCompletedOnboarding":true}"#
@@ -1311,7 +1313,7 @@ mod tests {
         let planted = TempDir::new().unwrap();
         let linked = tmp.path().join("linked");
         std::os::unix::fs::symlink(planted.path(), &linked).unwrap();
-        assert!(write_home_seed(&linked.join("claude.json"), LOGIN.home_seed.content).is_err());
+        assert!(write_home_seed(&linked.join("claude.json"), login().home_seed.content).is_err());
         assert!(!planted.path().join("claude.json").exists());
     }
 
@@ -1325,7 +1327,7 @@ mod tests {
         let shared = tmp.path().join("sandbox-v2").join(fake::CREDENTIAL_FILE);
         std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
         std::fs::write(&shared, "{}").unwrap();
-        let script = r#"echo "starting"; echo "SIGNIN https://example.test/device"; IFS= read -r code; case "$code" in good*) printf TOKEN:9999999999999 > "$CRED"; exit 0 ;; *) echo "BAD CODE"; exec sleep 3600 ;; esac"#;
+        let script = r#"echo "starting"; echo "SIGNIN https://example.test/device"; IFS= read -r code; case "$code" in good*) printf '{"fake":{"token":"t","expires":1000}}' > "$CRED"; exit 0 ;; *) echo "BAD CODE"; exec sleep 3600 ;; esac"#;
         let argv = |script: &str| {
             vec![
                 "/usr/bin/env".to_string(),
@@ -1350,10 +1352,13 @@ mod tests {
             .await
             .unwrap();
         let content = read_shared_credential(&shared).unwrap();
-        assert_eq!(content.as_deref(), Some("TOKEN:9999999999999"));
+        assert_eq!(
+            content.as_deref(),
+            Some(r#"{"fake":{"token":"t","expires":1000}}"#)
+        );
         assert!(fake::LOGIN.usable(content.as_deref()));
         assert!(
-            !LOGIN.usable(content.as_deref()),
+            !login().usable(content.as_deref()),
             "not a login of the other integration"
         );
 
@@ -1385,7 +1390,7 @@ mod tests {
             .await
             .unwrap();
         let content = read_shared_credential(&fake.shared).unwrap();
-        assert!(LOGIN.usable(content.as_deref()));
+        assert!(login().usable(content.as_deref()));
         assert!(helper.is_finished());
         assert!(fake.cleaned().exists(), "cleanup runs after every exit");
         assert!(matches!(
@@ -1460,7 +1465,7 @@ mod tests {
         .map(str::to_string)
         .to_vec();
         let result = bounded(LoginHelper::start_with(
-            &LOGIN,
+            login(),
             argv,
             fake.shared.clone(),
             fake.cleanup(),
@@ -1540,7 +1545,7 @@ mod tests {
         let next = bounded(async {
             loop {
                 match LoginHelper::start_with(
-                    &LOGIN,
+                    login(),
                     fake.argv(true),
                     fake.shared.clone(),
                     None,
@@ -1641,7 +1646,7 @@ esac
         timeouts: HelperTimeouts,
     ) -> Arc<LoginHelper> {
         bounded(LoginHelper::start_with(
-            &LOGIN,
+            login(),
             fake.argv(true),
             fake.shared.clone(),
             Some(vec!["sh".into(), "-c".into(), cleanup.into()]),
@@ -1726,7 +1731,7 @@ esac
         .map(str::to_string)
         .to_vec();
         let helper = bounded(LoginHelper::start_with(
-            &LOGIN,
+            login(),
             argv,
             fake.shared.clone(),
             fake.cleanup(),

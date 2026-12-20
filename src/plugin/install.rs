@@ -1329,6 +1329,7 @@ fn disclosure_integrations(
             }
             if !super::agent_integration::applies_sandbox_mounts(plugin_id, integration) {
                 out.sandbox_mounts.clear();
+                out.credential = None;
             }
             if let Some(acp) = &mut out.acp {
                 if acp.env == AcpEnv::default()
@@ -4715,6 +4716,7 @@ mod tests {
             follow_imports_in: vec![],
             retains_native_resume: false,
             home_seed_files: vec![],
+            rewrite_home_paths: None,
         };
         let launch = AgentIntegrationContribution {
             tool: "claude".into(),
