@@ -107,7 +107,7 @@ describe("useAboutWatch restart state", () => {
     vi.restoreAllMocks();
   });
 
-  it("holds restartRequested past a read started before the accept, and clears it on reconnect", async () => {
+  it("holds restartRequested past a read started before the accept and a reconnect to the same Daemon", async () => {
     let answerEarly!: (about: ServerAbout) => void;
     const early = new Promise<ServerAbout>((resolve) => (answerEarly = resolve));
     vi.spyOn(api, "fetchAbout")
@@ -125,22 +125,23 @@ describe("useAboutWatch restart state", () => {
     expect(result.current.replaced?.status.restarting).toBe(true);
 
     act(() => setServerDown(true));
-    expect(result.current.restartRequested).toBe(true);
     act(() => setServerDown(false));
-    expect(result.current.restartRequested).toBe(false);
-    expect(result.current.replaced).toBeNull();
+    await advance(0);
+    expect(result.current.restartRequested).toBe(true);
   });
 
-  it("clears restartRequested and re-reads when only the Daemon epoch changes", async () => {
+  it("re-reads when only the Daemon epoch changes, and clears restartRequested on the new Daemon's answer", async () => {
     const fetchAbout = vi.spyOn(api, "fetchAbout").mockResolvedValue(aboutWith(reportWith({ restarting: true })));
     const { result } = renderHook(() => useAboutWatch());
     act(() => result.current.restartAccepted());
     await advance(0);
+    fetchAbout.mockResolvedValue(aboutWith(null));
     const reads = fetchAbout.mock.calls.length;
     act(() => noteDaemonChanged());
+    expect(fetchAbout).toHaveBeenCalledTimes(reads + 1);
+    await advance(0);
     expect(result.current.restartRequested).toBe(false);
     expect(result.current.replaced).toBeNull();
-    expect(fetchAbout).toHaveBeenCalledTimes(reads + 1);
   });
 
   it("applies a restart failure when every About read takes longer than the 2 s poll", async () => {

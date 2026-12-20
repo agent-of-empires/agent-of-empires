@@ -69,13 +69,7 @@ export function useAboutWatch(): AboutWatch {
     window.addEventListener("online", onOnline);
     window.addEventListener("vite:preloadError", onPreloadError);
     // A reconnect or a new Daemon epoch: the Daemon may have restarted and serve a new bundle.
-    const offDaemonChanged = onDaemonChanged(() => {
-      if (restartRequestedRef.current) {
-        setRestartRequested(false);
-        setAbout(null);
-      }
-      void read(true);
-    });
+    const offDaemonChanged = onDaemonChanged(() => void read(true));
     const poll = window.setInterval(() => {
       if (document.visibilityState === "visible") void read(true);
     }, POLL_MS);
