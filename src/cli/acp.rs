@@ -1450,9 +1450,20 @@ mod tests {
             binary: None,
             agent_cli: None,
         });
+        plugin.spec.plugin_adapter = Some(crate::acp::adapters::PluginAdapter {
+            plugin_id: "acme".into(),
+            plugin_dir: "/nonexistent".into(),
+            binary: plugin.spec.command.clone(),
+            upstream_package: "@acme/acme-acp".into(),
+            upstream_pin: "1.2.3".into(),
+            package_dir: "adapter".into(),
+            agent_cli: None,
+            granted_digest: None,
+        });
         let mut bare = plugin.clone();
         bare.id = "bare".into();
         bare.adapter = None;
+        bare.spec.plugin_adapter = None;
         let mut unavailable = base.clone();
         unavailable.unavailable = Some("cannot launch".into());
         let cases = [
@@ -1484,6 +1495,7 @@ mod tests {
         }
         let mut foreign = plugin.clone();
         foreign.spec.command = "pi-acp".into();
+        foreign.spec.plugin_adapter.as_mut().unwrap().binary = "pi-acp".into();
         assert!(bundled_owner(&foreign).is_none() && bundled_owner(&base).is_some());
         let mut clash = bare.clone();
         clash.id = "claude-agent-acp".into();

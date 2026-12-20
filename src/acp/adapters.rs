@@ -240,6 +240,18 @@ impl AdapterRef {
         }
     }
 
+    /// Why a plugin's adapter can't install: its grant covers no lock for it.
+    pub fn unapproved(&self) -> Option<String> {
+        match self {
+            Self::Plugin(adapter) if adapter.granted_digest.is_none() => Some(format!(
+                "plugin `{}` must be approved again before aoe installs `{}`: its grant \
+                 does not cover the adapter's lock",
+                adapter.plugin_id, adapter.binary
+            )),
+            _ => None,
+        }
+    }
+
     pub fn install_command(&self) -> String {
         match self {
             Self::Core(binary) => format!("aoe acp doctor --fix --adapter {binary}"),
@@ -496,22 +508,28 @@ pub fn install(
             &[][..]
         },
     };
-    let installed = build_version(&build, node, timeout, |staged| {
-        if let Some(entry) = adapter.entry {
-            write_entry_wrapper(staged, binary, entry)?;
-        }
-        let produced = staged.join("node_modules").join(".bin").join(binary);
-        let produced = if cfg!(windows) {
-            produced.with_extension("cmd")
-        } else {
-            produced
-        };
-        if produced.is_file() {
-            Ok(())
-        } else {
-            Err(AdapterError::BinaryMissing(binary.to_string()))
-        }
-    })?;
+    let installed = build_version(
+        &build,
+        node,
+        timeout,
+        || installation_is_current(app_dir, binary),
+        |staged| {
+            if let Some(entry) = adapter.entry {
+                write_entry_wrapper(staged, binary, entry)?;
+            }
+            let produced = staged.join("node_modules").join(".bin").join(binary);
+            let produced = if cfg!(windows) {
+                produced.with_extension("cmd")
+            } else {
+                produced
+            };
+            if produced.is_file() {
+                Ok(())
+            } else {
+                Err(AdapterError::BinaryMissing(binary.to_string()))
+            }
+        },
+    )?;
     if installed {
         remove_legacy_install(app_dir, binary);
     }
@@ -553,9 +571,14 @@ pub fn install_plugin(
         ],
         npm_flags: &["--ignore-scripts"],
     };
-    build_version(&build, node, timeout, |staged| {
-        adapter.package_bin(staged).map(drop)
-    })?;
+    let final_dir = build.parent.join(&build.digest[..16]);
+    build_version(
+        &build,
+        node,
+        timeout,
+        || adapter.package_bin(&final_dir).is_ok(),
+        |staged| adapter.package_bin(staged).map(drop),
+    )?;
     Ok(())
 }
 
@@ -570,11 +593,13 @@ struct VersionBuild<'a> {
 }
 
 /// Run `npm ci` for `build` in a staging dir, check it with `verify`, then publish it as
-/// its version dir. `Ok(false)` when another install already published it.
+/// its version dir. `Ok(false)` when another install already published a version that
+/// carries its digest and passes `installed`.
 fn build_version(
     build: &VersionBuild<'_>,
     node: &ResolvedNode,
     timeout: Option<std::time::Duration>,
+    installed: impl Fn() -> bool,
     verify: impl FnOnce(&Path) -> Result<(), AdapterError>,
 ) -> Result<bool, AdapterError> {
     static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -591,7 +616,7 @@ fn build_version(
     install_lock.lock()?;
     let current = std::fs::read_to_string(final_dir.join(DIGEST_FILE))
         .is_ok_and(|marker| marker.trim() == build.digest);
-    if current {
+    if current && installed() {
         return Ok(false);
     }
     sweep_stale(parent);
@@ -678,6 +703,9 @@ pub async fn ensure(
     if adapter.runtime_is_ready(app_dir) {
         return Ok(());
     }
+    if let Some(reason) = adapter.unapproved() {
+        return Err(AdapterError::LockMismatch(reason));
+    }
     let sources = adapter.ships_sources();
     let dir = app_dir.to_path_buf();
     let resolved =
@@ -707,13 +735,9 @@ pub async fn ensure(
     let (dir, adapter) = (app_dir.to_path_buf(), adapter.clone());
     tokio::task::spawn_blocking(move || match &adapter {
         AdapterRef::Core(binary) => install(&dir, &node, binary, timeout),
+        // Checked above; an empty digest matches no inputs.
         AdapterRef::Plugin(plugin) => {
-            let granted = plugin.granted_digest.as_deref().ok_or_else(|| {
-                AdapterError::LockMismatch(format!(
-                    "plugin `{}` has no approved lock for `{}`",
-                    plugin.plugin_id, plugin.binary
-                ))
-            })?;
+            let granted = plugin.granted_digest.as_deref().unwrap_or_default();
             install_plugin(&dir, &node, plugin, granted, timeout)
         }
     })
@@ -744,6 +768,9 @@ pub fn pinned_launch_block(
                 dir.display()
             )
         });
+    }
+    if let Some(reason) = adapter.unapproved() {
+        return Some(reason);
     }
     if let Some(Err(error)) = adapter
         .agent_cli()

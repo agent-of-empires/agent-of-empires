@@ -175,14 +175,19 @@ impl AcpError {
                 ),
                 _ => unavailable(
                     Why::AutoInstallOff,
-                    format!(
-                        "aoe's copy of `{command}` isn't installed, and \
+                    adapter
+                        .as_ref()
+                        .and_then(AdapterRef::unapproved)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "aoe's copy of `{command}` isn't installed, and \
                          acp.auto_install_adapters is off. Install it with: {}",
-                        adapter.map_or_else(
-                            || format!("aoe acp doctor --fix --adapter {command}"),
-                            |adapter| adapter.install_command()
-                        )
-                    ),
+                                adapter.map_or_else(
+                                    || format!("aoe acp doctor --fix --adapter {command}"),
+                                    |adapter| adapter.install_command()
+                                )
+                            )
+                        }),
                 ),
             },
         }
