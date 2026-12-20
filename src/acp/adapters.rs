@@ -246,9 +246,10 @@ impl AdapterRef {
     pub fn unapproved(&self) -> Option<String> {
         match self {
             Self::Plugin(adapter) if adapter.granted_digest.is_none() => Some(format!(
-                "plugin `{}` must be approved again before aoe installs `{}`: its grant \
-                 does not cover the adapter's lock",
-                adapter.plugin_id, adapter.binary
+                "plugin `{}` must be approved again before aoe installs `{}`: its \
+                 package.json or package-lock.json is missing, unreadable or not covered by \
+                 the plugin's approval; check the files in `{}`, then approve the plugin again",
+                adapter.plugin_id, adapter.binary, adapter.package_dir
             )),
             _ => None,
         }

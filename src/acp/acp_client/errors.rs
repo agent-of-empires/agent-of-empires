@@ -173,27 +173,25 @@ impl AcpError {
                         dir.display()
                     ),
                 ),
-                _ => unavailable(
-                    Why::AutoInstallOff,
-                    adapter
-                        .as_ref()
-                        .and_then(AdapterRef::unapproved)
-                        .unwrap_or_else(|| {
-                            let (label, install) = adapter.as_ref().map_or_else(
-                                || {
-                                    (
-                                        format!("aoe's copy of `{command}`"),
-                                        format!("aoe acp doctor --fix --adapter {command}"),
-                                    )
-                                },
-                                |adapter| (adapter.copy_label(), adapter.install_command()),
-                            );
-                            format!(
-                                "{label} isn't installed, and acp.auto_install_adapters is off. \
+                _ => match adapter.as_ref().and_then(AdapterRef::unapproved) {
+                    // doctor cannot approve a plugin, so no doctor hint for this case.
+                    Some(message) => unavailable(Why::Unknown, message),
+                    None => unavailable(Why::AutoInstallOff, {
+                        let (label, install) = adapter.as_ref().map_or_else(
+                            || {
+                                (
+                                    format!("aoe's copy of `{command}`"),
+                                    format!("aoe acp doctor --fix --adapter {command}"),
+                                )
+                            },
+                            |adapter| (adapter.copy_label(), adapter.install_command()),
+                        );
+                        format!(
+                            "{label} isn't installed, and acp.auto_install_adapters is off. \
                                  Install it with: {install}"
-                            )
-                        }),
-                ),
+                        )
+                    }),
+                },
             },
         }
     }
