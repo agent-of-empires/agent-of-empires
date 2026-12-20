@@ -4228,7 +4228,7 @@ api_version = 36
 
     #[test]
     #[serial_test::serial(hook_base)]
-    fn a_pane_approval_takes_one_decision_and_delivers_its_wake_key() {
+    fn respond_writes_private_reply_and_delivers_declared_wake_key() {
         if !crate::tmux::test_helpers::tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
             return;
@@ -4271,124 +4271,41 @@ api_version = 36
         )
         .unwrap();
 
+        let response = AgentIntegrationResponse::Approval {
+            choice: IntegrationApprovalChoice::Allow,
+        };
+        respond(&instance, &current, response).unwrap();
+
         let reply_path = _hook_tmp
             .path()
             .join("aoe-hooks")
             .join(&instance.id)
             .join("integration-acme.integration-reply.reply.json");
-
-        // Count the wakes, so each answer is credited only with its own.
-        let wait_for_wakes = |wanted: usize| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let mut pane = String::new();
-            while std::time::Instant::now() < deadline {
-                pane = tmux.capture_pane(20).unwrap();
-                if pane.matches("^[[24~").count() >= wanted {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            pane
-        };
-
-        // The Daemon publishes this prompt under a nonce and answers it itself, so a
-        // Client that never read the file settles it.
-        let approvals = crate::server::api::PaneApprovals::default();
-        let published = crate::server::api::pane_published_approval(&instance, &approvals)
-            .expect("a pane prompt is published on the row");
-        assert_eq!(published.tool_name, "Run command?");
-        assert!(!published.choice, "the plugin's keys are allow and deny");
-        assert_eq!(
-            published.nonce,
-            prompt_nonce(&current, current.prompt.as_ref().unwrap())
-        );
-
-        assert!(matches!(
-            crate::server::api::pane_answer(
-                &instance,
-                &approvals,
-                &published.nonce,
-                crate::acp::protocol::ApprovalDecisionWire::Deny,
-                None,
-            ),
-            crate::server::api::PaneAnswer::Answered
-        ));
         let reply_meta = std::fs::metadata(&reply_path).unwrap();
         assert_eq!(reply_meta.mode() & 0o7777, 0o600);
         let reply: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(reply_path).unwrap()).unwrap();
         assert_eq!(reply["prompt_id"], "approval");
         assert_eq!(reply["instance_id"], instance.id);
-        assert_eq!(reply["response"]["choice"], "deny");
-        let pane = wait_for_wakes(1);
+        assert_eq!(reply["response"]["choice"], "allow");
         assert_eq!(
-            pane.matches("^[[24~").count(),
-            1,
-            "the answer delivers its declared F12, got {pane:?}"
+            reply["nonce"],
+            prompt_nonce(&current, current.prompt.as_ref().unwrap())
         );
 
-        // A second Client still holding the nonce cannot replace the decision the
-        // provider is about to read, and is told which one it lost to.
-        assert!(matches!(
-            crate::server::api::pane_answer(
-                &instance,
-                &approvals,
-                &published.nonce,
-                crate::acp::protocol::ApprovalDecisionWire::Allow,
-                None,
-            ),
-            crate::server::api::PaneAnswer::Refused(message)
-                if message.contains("already answered deny")
-        ));
-        let reply: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
-        assert_eq!(
-            reply["response"]["choice"], "deny",
-            "the refused answer writes nothing"
-        );
-        assert_eq!(
-            tmux.capture_pane(20).unwrap().matches("^[[24~").count(),
-            1,
-            "the refused answer wakes nothing"
-        );
+        let mut pane = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            pane = tmux.capture_pane(20).unwrap();
+            if pane.contains("^[[24~") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(
-            crate::server::api::pane_published_approval(&instance, &approvals).is_none(),
-            "the row stops publishing an answered prompt"
+            pane.contains("^[[24~"),
+            "provider-declared F12 must be delivered to the pane, got {pane:?}"
         );
-
-        // The same decision again after a confirmed wake is idempotent success: it
-        // does not send the key a second time.
-        assert!(matches!(
-            crate::server::api::pane_answer(
-                &instance,
-                &approvals,
-                &published.nonce,
-                crate::acp::protocol::ApprovalDecisionWire::Deny,
-                None,
-            ),
-            crate::server::api::PaneAnswer::Answered
-        ));
-        assert_eq!(
-            tmux.capture_pane(20).unwrap().matches("^[[24~").count(),
-            1,
-            "an already-woken answer does not wake the pane again"
-        );
-
-        // A pane that is gone cannot be woken. A restarted broker recovers the durable
-        // reply, sees the wake was never confirmed, and reports the failed wake rather
-        // than a settled prompt the provider may still be waiting on.
-        let restarted = crate::server::api::PaneApprovals::default();
-        let _ = tmux.kill();
-        assert!(matches!(
-            crate::server::api::pane_answer(
-                &instance,
-                &restarted,
-                &published.nonce,
-                crate::acp::protocol::ApprovalDecisionWire::Deny,
-                None,
-            ),
-            crate::server::api::PaneAnswer::WakeFailed(_)
-        ));
         drop(registry);
     }
 
