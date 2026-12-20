@@ -102,11 +102,11 @@ pub fn open(
     super::install::check_recovery_evidence()
         .context("plugin terminal view fenced pending manual recovery")?;
     let name = session_name(&name_prefix()?, plugin_id, page_id);
-    match probe_pane(&name) {
+    let pane = probe_pane(&name);
+    match pane {
         PaneProbe::Alive if !restart => return Ok((name, false)),
-        PaneProbe::Alive | PaneProbe::Dead => stop(&name)?,
-        PaneProbe::Missing => {}
         PaneProbe::Unknown => return Err(anyhow::anyhow!("tmux did not answer").into()),
+        _ => {}
     }
     // Accepted: tmux runs the path, so an update landing after this check gets its new, approved
     // program started with the old arguments.
@@ -126,6 +126,9 @@ pub fn open(
         .chain(&command[1..])
         .map(|word| shell_escape(word))
         .collect();
+    if pane != PaneProbe::Missing {
+        stop(&name)?;
+    }
     *may_run = true;
     start(&name, &format!("exec {}", words.join(" ")), size, &config)?;
     tracing::info!(target: "plugin.host", plugin = plugin_id, page = page_id, "started plugin terminal view");
@@ -414,7 +417,14 @@ mod tests {
 
         let first = input_pane(&name).unwrap();
         assert_eq!(open(ID, "board", None, true).unwrap(), (name.clone(), true));
-        assert_ne!(input_pane(&name).unwrap(), first);
+        let second = input_pane(&name).unwrap();
+        assert_ne!(second, first);
+
+        // A restart that cannot start the program leaves the running one alone.
+        std::fs::rename(bin.join("view"), bin.join("gone")).unwrap();
+        assert!(open(ID, "board", None, true).is_err());
+        assert_eq!(input_pane(&name).unwrap(), second);
+        std::fs::rename(bin.join("gone"), bin.join("view")).unwrap();
 
         // An approved update to another command keeps the running view.
         install(&["bin/view", "new"], true, true);

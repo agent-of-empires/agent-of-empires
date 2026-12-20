@@ -2916,6 +2916,16 @@ impl SessionFeed {
     }
 
     #[cfg(test)]
+    pub(crate) fn connect_for_test(&self, client: crate::daemon::DaemonClient) {
+        set_grant(&self.native_grant, true);
+        self.quit_control.send_replace(Some(QuitCancellationHandle {
+            client,
+            epoch: "test".into(),
+            grant: self.grant.clone(),
+        }));
+    }
+
+    #[cfg(test)]
     pub(crate) fn publish_for_test(&self, result: SessionFeedResult) {
         self.sender.send_replace(Some(result));
     }
