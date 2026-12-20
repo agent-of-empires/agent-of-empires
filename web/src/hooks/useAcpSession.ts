@@ -42,6 +42,7 @@ import {
 } from "./acpSession/stateCache";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
 import { newRandomId } from "../lib/randomId";
+import { reportSendFailure } from "../lib/sendFailure";
 import { reportError } from "../lib/toastBus";
 import { useLatestRef } from "./useLatestRef";
 
@@ -860,6 +861,7 @@ export function useAcpSession(
           dispatchQueueAction(sessionId, { kind: settle, id: promptId });
           if (workerNotReady) return { kind: "worker_not_ready" };
           const failure = `Could not send prompt (${res.status}). ${detail}`.trim();
+          reportSendFailure(sessionId, rejected);
           const said = detail.trim() ? `: ${detail.trim()}` : "";
           return rejected
             ? { kind: "non_retryable_failure", message: failure, reason: `Refused (${res.status})${said}` }
@@ -882,6 +884,7 @@ export function useAcpSession(
           if (body.outcome === "delivery_unknown") {
             const message = "The Daemon could not confirm delivery of this prompt.";
             refreshQueue();
+            reportSendFailure(sessionId, false);
             return { kind: "unconfirmed", message, reason: "The Daemon could not confirm delivery" };
           }
           dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: promptId });
@@ -896,6 +899,7 @@ export function useAcpSession(
       } catch (e) {
         // Settling is the safe direction: a false idle converges on the next frame, a false active never does.
         dispatchQueueAction(sessionId, { kind: "settle_inflight_prompt", id: promptId });
+        reportSendFailure(sessionId, false);
         const message = `Network error sending prompt: ${describeError(e)}`;
         return { kind: "retryable_failure", message, reason: "No answer from the Daemon" };
       } finally {

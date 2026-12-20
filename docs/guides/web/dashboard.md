@@ -31,6 +31,8 @@ An Error row's tooltip shows the first line of the error AoE recorded for the se
 
 When something fails, a red line under the top bar says so for about 10 seconds. After that a red number stays in the top bar, beside the **⋯** menu. Click the line or the number to see every error with its time and how often it happened; **×** closes one and **Clear all** closes them all. Reloading the page or signing out clears them too. The list keeps the newest 50, plus older ones that still offer a button such as **Reopen**. When the connection drops, the network errors from just before it are removed, since the **Disconnected** bar says the same.
 
+A message that could not be sent is marked in its session. If you have left that session by then, the red line names it and has **Open session**. The sign-in pages show their errors themselves, not in the red line.
+
 ## Editing project files
 
 Editing is off by default. Enable **Settings > Layout > Edit project text files** in the browser, then open an existing file in **Files** and select **Edit**.

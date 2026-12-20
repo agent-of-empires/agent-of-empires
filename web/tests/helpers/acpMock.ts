@@ -41,6 +41,8 @@ export interface AcpSessionMockOptions {
   reducedState?: Record<string, unknown>;
   /** Extra `SessionResponse` fields, such as `agent_profile` (Claude's by default). */
   sessionFields?: Record<string, unknown>;
+  /** A second listed session, to leave the first one for. */
+  otherTitle?: string;
 }
 
 export interface AcpSessionMock {
@@ -239,41 +241,43 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   });
   await page.route(/\/api\/sessions(\?.*)?$/, (r) => {
     if (r.request().method() === "POST") return r.fulfill({ status: 400 });
+    const session = {
+      id: sessionId,
+      title,
+      project_path: `/tmp/${title}`,
+      group_path: "/tmp",
+      tool: "claude",
+      status: opts.trashedAt || opts.archivedAt ? "Stopped" : "Running",
+      yolo_mode: false,
+      created_at: new Date().toISOString(),
+      last_accessed_at: null,
+      last_error: null,
+      branch: null,
+      main_repo_path: null,
+      is_sandboxed: false,
+      has_terminal: true,
+      profile: "default",
+      trashed_at: opts.trashedAt ?? null,
+      archived_at: opts.archivedAt ?? null,
+      workspace_repos: [],
+      view: "structured",
+      acp_worker_state:
+        opts.workerState ??
+        (opts.trashedAt || opts.archivedAt ? "stopped" : opts.workerStarting ? "resuming" : "running"),
+      ...(opts.workerStarting ? { acp_agent: "claude" } : {}),
+      ...(opts.acpSessionId || !(opts.unassigned || opts.workerStarting)
+        ? { acp_session_id: opts.acpSessionId ?? "acp-mock" }
+        : {}),
+      ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
+      agent_profile: CLAUDE_PROFILE,
+      ...opts.sessionFields,
+    };
     return r.fulfill({
       headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
       json: {
         sessions: [
-          {
-            id: sessionId,
-            title,
-            project_path: `/tmp/${title}`,
-            group_path: "/tmp",
-            tool: "claude",
-            status: opts.trashedAt || opts.archivedAt ? "Stopped" : "Running",
-            yolo_mode: false,
-            created_at: new Date().toISOString(),
-            last_accessed_at: null,
-            last_error: null,
-            branch: null,
-            main_repo_path: null,
-            is_sandboxed: false,
-            has_terminal: true,
-            profile: "default",
-            trashed_at: opts.trashedAt ?? null,
-            archived_at: opts.archivedAt ?? null,
-            workspace_repos: [],
-            view: "structured",
-            acp_worker_state:
-              opts.workerState ??
-              (opts.trashedAt || opts.archivedAt ? "stopped" : opts.workerStarting ? "resuming" : "running"),
-            ...(opts.workerStarting ? { acp_agent: "claude" } : {}),
-            ...(opts.acpSessionId || !(opts.unassigned || opts.workerStarting)
-              ? { acp_session_id: opts.acpSessionId ?? "acp-mock" }
-              : {}),
-            ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
-            agent_profile: CLAUDE_PROFILE,
-            ...opts.sessionFields,
-          },
+          session,
+          ...(opts.otherTitle ? [{ ...session, id: `${sessionId}-other`, title: opts.otherTitle }] : []),
         ],
         workspace_ordering: [],
       },
