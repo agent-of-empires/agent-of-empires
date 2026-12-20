@@ -101,6 +101,11 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
+/// For detector sources installed outside this module, such as plugin-declared rules.
+pub(crate) fn bump_generation() {
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
 /// Per profile; also serializes installs so a skipped one never races a rebuild.
 fn installed() -> &'static Mutex<HashMap<String, Installed>> {
     static INSTALLED: OnceLock<Mutex<HashMap<String, Installed>>> = OnceLock::new();
