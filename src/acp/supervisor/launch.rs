@@ -770,6 +770,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
         let agent_providers = crate::plugin::agent_integration::session_agent_providers(
             &req.agent,
+            None,
             &resolved_cfg.session,
         );
         let provider_routing = crate::session::environment::provider_routing(
@@ -1160,7 +1161,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                         )
                         .session;
                         let providers = crate::plugin::agent_integration::session_agent_providers(
-                            &agent, &session,
+                            &agent, None, &session,
                         );
                         crate::acp::acp_client::SessionSandbox::from_info(
                             &info,

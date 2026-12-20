@@ -3631,6 +3631,7 @@ pub(crate) fn build_container_config(
 
     let providers = crate::plugin::agent_integration::session_agent_providers(
         agent_selection.tool,
+        agent_selection.command,
         profile_session_config,
     );
     let mut environment = collect_environment(sandbox_config, sandbox_info, &providers);

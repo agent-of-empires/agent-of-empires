@@ -476,6 +476,7 @@ impl Instance {
                 sandbox,
                 &crate::plugin::agent_integration::session_agent_providers(
                     &self.tool,
+                    Some(&self.get_tool_command()),
                     &config.profile.session,
                 ),
                 managed_codex_home.as_deref(),

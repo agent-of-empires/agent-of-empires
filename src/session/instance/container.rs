@@ -1539,6 +1539,10 @@ impl Instance {
         };
         let providers = crate::plugin::agent_integration::session_agent_providers(
             structured_agent.unwrap_or(&self.tool),
+            structured_agent
+                .is_none()
+                .then_some(self.command.as_str())
+                .filter(|command| !command.is_empty()),
             session,
         );
         let mut env = crate::session::environment::collect_environment(

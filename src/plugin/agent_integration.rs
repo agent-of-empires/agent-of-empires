@@ -1097,18 +1097,19 @@ pub fn acp_agent_providers(agent: &str) -> Vec<AgentProvider> {
     )
 }
 
-/// The providers a session of `agent` routes through, by its `agent_detect_as` base when
-/// it is a custom agent or wrapper, then the native tool that base runs.
+/// The providers a session of `agent` run with `command` routes through: its own, else
+/// those of the native agent a custom agent or wrapper resolves to.
 pub fn session_agent_providers(
     agent: &str,
+    command: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> Vec<AgentProvider> {
-    acp_agent_providers(
-        session
-            .agent_detect_as
-            .get(agent)
-            .map_or(agent, String::as_str),
-    )
+    let own = acp_agent_providers(agent);
+    if !own.is_empty() {
+        return own;
+    }
+    crate::session::config::container_config::resolve_active_agent(agent, command, session)
+        .map_or(own, |native| agent_providers(native.name))
 }
 
 /// Digest of the bundled env every inheriting takeover in `integrations` keeps,
