@@ -101,7 +101,7 @@ A degraded runtime can still provide its last complete canonical list read-only.
 
 ### Retrieving the live URL
 
-In `--remote` and `--tailnet` modes the token rotates every four hours. Use `aoe url` for the live URL (`--all` for labeled URLs, `--token-only` for scripted login); it exits non-zero if no Daemon runs. Remote mode also prints a phone-pairing QR code.
+In `--remote` mode the token rotates every four hours; a `--tailnet` token is reused across restarts while its file is fresh. Use `aoe url` for the live URL (`--all` for labeled URLs, `--token-only` for scripted login); it exits non-zero if no Daemon runs. Remote mode also prints a phone-pairing QR code.
 
 ## Remote access
 
@@ -260,7 +260,7 @@ native clients on the owner-verified Unix API retain the local-owner exemption.
 - **Plugin icons**: with a passphrase configured, `/plugin-icons/{id}` needs a live login session but not its device binding, because an `<img>` load cannot send that header. Callers without a session get `401`. With token auth alone, the token is required as on any route.
 - **Plaintext refusal**: plain HTTP from a non-loopback peer gets `426` before authentication, so tokens and passphrases never cross a network in the clear. A TLS proxy or tunnel in front of a loopback bind is unaffected. A direct bind to a LAN or tailnet IP needs `--dangerously-allow-plaintext-remote` (per bind, logged at every start). Native clients likewise refuse to send a token or passphrase to a plaintext non-loopback endpoint.
 - **Rate limiting**: 5 rejected credentials of one kind (token, passphrase, or passkey) from an IP trigger a 15-minute lockout. A request that carries no credential doesn't count, except an MCP OAuth callback with no `state`, or with neither `code` nor `error`. A rejected login session cookie doesn't count either.
-- **Token rotation**: in `--remote` and `--tailnet` modes the token rotates every 4 hours with a 5-minute grace period for active sessions.
+- **Token rotation**: in `--remote` mode the token rotates every 4 hours with a 5-minute grace period for active sessions. Tailnet-only serving does not rotate the token.
 - **Device tracking**: connected devices (the signed-in login sessions, with browser, origin IP, and last seen) are visible in Settings > Devices & passkeys (in the Access group), where you can revoke one device or sign every device out.
 - **Session persistence**: login sessions are persisted to an owner-only `login_sessions.toml` in the app dir, so signed-in devices survive an `aoe serve` restart instead of being re-prompted for the passphrase. A passphrase change drops every persisted session; set `auth.persist_sessions = false` to force re-authentication on every restart.
 - **Passkeys**: with a passphrase configured, enrol one under Settings > Devices & passkeys. Sign-in needs HTTPS or `localhost` and an allowlisted origin; a passkey works only on its enrolled origin. Public keys live in owner-only `passkeys.json`. Changing the passphrase removes all passkeys and login sessions. Adding or removing a passkey requires step-up passphrase confirmation; passkey sign-in does not satisfy step-up.
