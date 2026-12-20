@@ -30,6 +30,9 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
         register(&state, notice("default_attach_mode = \"tmux\"".into()))?;
     }
     for path in config_file::all_configs(app_dir)? {
+        if !path.exists() {
+            continue;
+        }
         let profile = path.parent().filter(|dir| *dir != app_dir);
         let _lock = profile
             .map(|dir| acquire_storage_flock(dir, PROFILE_CONFIG_LOCK_FILENAME))
@@ -146,6 +149,15 @@ mod tests {
             }
             assert_eq!(notice.as_deref(), from, "{global}{work}{state}");
         }
+    }
+
+    #[test]
+    fn a_profile_without_a_config_cannot_stop_the_upgrade() {
+        let app = tempfile::tempdir().unwrap();
+        // A folder in the lock's place makes taking it fail.
+        let lock = app.path().join("profiles/unused/.config.toml.lock");
+        std::fs::create_dir_all(lock).unwrap();
+        run_in(app.path()).unwrap();
     }
 
     #[test]
