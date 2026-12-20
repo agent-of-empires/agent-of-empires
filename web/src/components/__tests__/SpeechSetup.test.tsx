@@ -55,7 +55,7 @@ it("asks an own server's key only after the server refused, and keeps the form u
   ]);
 });
 
-it("lets nothing else be changed while a connection is being saved", async () => {
+it("lets nothing else be changed while a connection is being saved or removed", async () => {
   let answer = () => {};
   const held = new Promise<void>((resolve) => (answer = resolve));
   const connection = { provider: "own", address: "http://desk:8090", model: "qwen3-asr", signed_in: false };
@@ -65,13 +65,27 @@ it("lets nothing else be changed while a connection is being saved", async () =>
       await held;
       return HttpResponse.json({ connection: { ...connection, address: "http://other:8090" }, seconds: 0.5 });
     }),
+    http.get("*/api/speech/models", () => HttpResponse.json({ models: ["qwen3-asr"] })),
+    http.delete("*/api/speech", async () => {
+      await held;
+      return HttpResponse.json({ error: "elevation_required" }, { status: 403 });
+    }),
   );
   render(<SpeechSetup />);
 
   fireEvent.click(await screen.findByRole("button", { name: "Change" }));
   fireEvent.change(screen.getByLabelText("Address"), { target: { value: "other" } });
   fireEvent.click(screen.getByRole("button", { name: "Connect" }));
-  expect(screen.getByRole("button", { name: "Keep the old one" }).matches(":disabled")).toBe(true);
+  const locked = (name: string) => screen.getByRole("button", { name }).matches(":disabled");
+  expect(locked("Keep the old one")).toBe(true);
+  expect(locked("Checking…")).toBe(true);
+  expect(screen.getByLabelText("Address").matches(":disabled")).toBe(true);
   answer();
   expect((await screen.findByRole("status")).textContent).toContain("other:8090");
+
+  fireEvent.click(screen.getByRole("button", { name: "More" }));
+  fireEvent.click(screen.getByRole("button", { name: "Remove this connection" }));
+  expect(locked("Change")).toBe(true);
+  expect((await screen.findByRole("alert")).textContent).toContain("passphrase");
+  expect(locked("Change")).toBe(false);
 });

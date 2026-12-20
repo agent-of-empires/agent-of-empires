@@ -1,4 +1,5 @@
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { Check, ChevronRight } from "lucide-react";
 
 import {
@@ -128,6 +129,18 @@ function RunGuide() {
   );
 }
 
+/** A locked form drops the keyboard focus; this puts it back once the form is open again. */
+function useBusy() {
+  const [busy, setBusy] = useState(false);
+  const focused = useRef<HTMLElement | null>(null);
+  const change = (next: boolean) => {
+    if (next) focused.current = document.activeElement as HTMLElement | null;
+    flushSync(() => setBusy(next));
+    if (!next && document.activeElement === document.body) focused.current?.focus();
+  };
+  return [busy, change] as const;
+}
+
 const shortAddress = (address: string) => address.replace(/^https?:\/\//, "");
 
 function Working({
@@ -148,8 +161,9 @@ function Working({
   onSaved: (connection: SpeechConnection, seconds: number) => void;
   onForgotten: () => void;
 }) {
-  const [models, setModels] = useState<string[] | null>(null);
-  const [busy, setBusy] = useState(false);
+  /** Null when they could not be loaded. */
+  const [models, setModels] = useState<string[] | null>();
+  const [busy, setBusy] = useBusy();
   const [error, setError] = useState<string | null>(null);
   const modelId = useId();
   const own = connection.provider === "own";
@@ -160,6 +174,14 @@ function Working({
     const result = await connectSpeech({ provider: connection.provider, address: connection.address, model });
     setBusy(false);
     if (result.ok) onSaved(result.connection, result.seconds);
+    else setError(explain(result.code, result.message));
+  };
+  const forget = async () => {
+    setError(null);
+    setBusy(true);
+    const result = await forgetSpeech();
+    setBusy(false);
+    if (result.ok) onForgotten();
     else setError(explain(result.code, result.message));
   };
   return (
@@ -198,15 +220,10 @@ function Working({
                     <option key={model}>{model}</option>
                   ))}
                 </select>
+                <Problem text={models === null ? "The models could not be loaded." : null} />
               </div>
             )}
-            <button
-              type="button"
-              className={BUTTON_DANGER_GHOST_SM}
-              onClick={() =>
-                void forgetSpeech().then((done) => (done ? onForgotten() : setError("It could not be removed.")))
-              }
-            >
+            <button type="button" className={BUTTON_DANGER_GHOST_SM} onClick={() => void forget()}>
               Remove this connection
             </button>
           </div>
@@ -244,7 +261,7 @@ export function SpeechSetup({ readOnly = false }: { readOnly?: boolean }) {
   const [key, setKey] = useState("");
   const [other, setOther] = useState<{ kind: "basic" | "header"; name: string; secret: string } | null>(null);
   const [needsSignIn, setNeedsSignIn] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useBusy();
   const [error, setError] = useState<string | null>(null);
   const addressId = useId();
   const keyId = useId();

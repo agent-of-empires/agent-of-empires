@@ -4809,35 +4809,34 @@ export interface SpeechConnectRequest {
   sign_in?: SpeechSignIn;
 }
 
-export type SpeechConnectResult =
-  | { ok: true; connection: SpeechConnection; seconds: number }
-  | { ok: false; code: string | null; message: string | null };
+export type SpeechRefusal = { ok: false; code: string | null; message: string | null };
+export type SpeechConnectResult = { ok: true; connection: SpeechConnection; seconds: number } | SpeechRefusal;
 
 export function fetchSpeech(): Promise<SpeechStatus | null> {
   return fetchJson<SpeechStatus>("/api/speech");
 }
 
-export async function fetchSpeechModels(): Promise<string[]> {
-  return (await fetchJson<{ models: string[] }>("/api/speech/models"))?.models ?? [];
+export async function fetchSpeechModels(): Promise<string[] | null> {
+  return (await fetchJson<{ models: string[] }>("/api/speech/models"))?.models ?? null;
 }
 
 /** Tests the connection; the Daemon saves it only when it works. */
-export async function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConnectResult> {
+export function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConnectResult> {
+  return changeSpeech(jsonInit("PUT", request));
+}
+
+export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
+  return changeSpeech({ method: "DELETE" });
+}
+
+async function changeSpeech<T>(init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
   try {
-    const reply = await fetch("/api/speech", jsonInit("PUT", request));
+    const reply = await fetch("/api/speech", init);
     const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
-    if (reply.ok) return { ok: true, ...(payload as unknown as { connection: SpeechConnection; seconds: number }) };
+    if (reply.ok) return { ok: true, ...(payload as unknown as T) };
     const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
     return { ok: false, code, message: stringField(payload, "message") ?? null };
   } catch {
     return { ok: false, code: null, message: null };
-  }
-}
-
-export async function forgetSpeech(): Promise<boolean> {
-  try {
-    return (await fetch("/api/speech", { method: "DELETE" })).ok;
-  } catch {
-    return false;
   }
 }
