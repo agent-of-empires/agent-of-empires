@@ -90,9 +90,6 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
     },
 ];
 
-/// The adapter `doctor --fix` installs when no `--adapter` is given.
-pub const DEFAULT_ADAPTER: &str = "claude-agent-acp";
-
 const DIGEST_FILE: &str = ".aoe-lock-digest";
 /// Part of a plugin install's digest, so a change to how it installs reinstalls it.
 const PLUGIN_RECIPE: &str = "npm ci --ignore-scripts v1";

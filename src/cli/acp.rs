@@ -507,7 +507,7 @@ fn fix_plan<'a>(
             .map(|a| adapters::AdapterRef::Core(a.binary))
             .collect()
     } else if requested.is_empty() {
-        vec![adapters::AdapterRef::Core(adapters::DEFAULT_ADAPTER)]
+        Vec::new()
     } else {
         requested
             .iter()
@@ -1528,7 +1528,7 @@ mod tests {
             );
         }
         let plan = fix_plan(&[&plugin], |n| reg.resolved(n), &[], false).unwrap();
-        assert!(plan.install.contains(&plugin.spec.adapter_ref().unwrap()));
+        assert_eq!(plan.install, [plugin.spec.adapter_ref().unwrap()]);
         let mut foreign = plugin.clone();
         foreign.spec.command = "pi-acp".into();
         foreign.spec.plugin_adapter.as_mut().unwrap().binary = "pi-acp".into();
