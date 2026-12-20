@@ -908,7 +908,7 @@ mod tests {
     /// digest still reports itself current (#5834).
     #[test]
     fn bundled_sources_cover_every_relative_import() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("acp-worker");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../acp-worker");
         for adapter in BUNDLED_ADAPTERS.iter().filter(|a| a.entry.is_some()) {
             let entry = adapter.entry.unwrap();
             let listed: Vec<&str> = adapter.sources.iter().map(|(path, _)| *path).collect();

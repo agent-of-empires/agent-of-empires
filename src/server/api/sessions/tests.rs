@@ -6349,7 +6349,8 @@ async fn abandon_receipt_reports_both_paths_without_touching_either_checkout() -
 {
     let _home = crate::session::test_support::isolate_app_dir();
     let root = tempfile::tempdir()?;
-    let row = crate::session::attach_project::prepare_unverifiable_attachment(root.path());
+    let row =
+        crate::session::attach_project::test_support::prepare_unverifiable_attachment(root.path());
     let (old, moved) = row.pending_attach_move.as_ref().unwrap().paths();
     let occupant = crate::session::AnchoredDir::open_traversal(old)?;
     let id = row.id.clone();

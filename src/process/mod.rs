@@ -1338,7 +1338,7 @@ pub fn reset_signals_on_exec(cmd: &mut Command) {
 /// macOS marks a new pipe close-on-exec in a second call (rust-lang/rust#95584). A child forked
 /// in between holds it open, and a `spawn` on another thread that reads it blocks until that
 /// child exits.
-pub(crate) fn close_descriptors_on_exec(cmd: &mut Command) {
+pub fn close_descriptors_on_exec(cmd: &mut Command) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     unix::close_descriptors_on_exec(cmd);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

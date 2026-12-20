@@ -16,11 +16,13 @@ on:
       - 'flake.nix'
       - 'flake.lock'
       - 'src/**'
+      - 'aoe-core/**'
       - 'aoe-daemon-client/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build.rs'
       - 'build_git_watch.rs'
+      - 'build_linker.rs'
       # Paths whose contents are embedded into the binary at compile time; a
       # change here must rebuild and re-push the cache even when it does not
       # touch src/ or the flake.

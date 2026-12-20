@@ -440,13 +440,13 @@ impl AnchoredDir {
         )
     }
 
-    pub(crate) fn same_directory(&self, other: &Self) -> Result<bool> {
+    pub fn same_directory(&self, other: &Self) -> Result<bool> {
         let left = fstat(&self.fd)?;
         let right = fstat(&other.fd)?;
         Ok(left.st_dev == right.st_dev && left.st_ino == right.st_ino)
     }
 
-    pub(crate) fn directory_identity(&self) -> Result<crate::session::DirectoryIdentity> {
+    pub fn directory_identity(&self) -> Result<crate::session::DirectoryIdentity> {
         let (dev, ino) = self.identity()?;
         Ok(crate::session::DirectoryIdentity { dev, ino })
     }
@@ -497,7 +497,7 @@ impl AnchoredDir {
 
     /// Like `open`, but on Linux a search-only root or parent yields an
     /// `O_PATH` descriptor, which cannot be fsynced.
-    pub(crate) fn open_traversal(path: &Path) -> Result<Self> {
+    pub fn open_traversal(path: &Path) -> Result<Self> {
         Self::open_with_root_links(path, false, true)
     }
 
