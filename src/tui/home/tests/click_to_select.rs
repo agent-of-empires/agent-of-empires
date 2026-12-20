@@ -116,7 +116,7 @@ fn trash_inspection_never_requests_interaction() {
         render_geometry(&mut env.view);
         let row = shelf_row_for_idx(&env.view, idx);
         env.view.live_send = Some(LiveSendState {
-            session_id: "previous".into(),
+            session_id: Some("previous".into()),
             title: "previous".into(),
             tmux_name: "unused".into(),
             target: crate::tui::home::live_send::LiveSendTarget::Agent,
@@ -332,7 +332,8 @@ fn a_press_leaves_live_mode_only_away_from_the_preview() {
     }
     view.handle_hover(list.x + 2, list.y + 1);
     view.handle_scroll_down(list.x + 2, list.y + 1);
-    assert_eq!(view.live_send.as_ref().map(|s| &s.session_id), Some(&id));
+    let still = view.live_send.as_ref();
+    assert_eq!(still.and_then(|s| s.session_id.as_ref()), Some(&id));
 
     for (place, col, row) in [
         ("header", list.x + 3, list.y),
@@ -410,7 +411,7 @@ fn structured_click_leaves_a_relay_on_another_session() {
         .mutate_instance(&target, |inst| inst.view = crate::session::View::Structured);
     env.view.view_mode = ViewMode::Structured;
     env.view.live_send = Some(LiveSendState {
-        session_id: left_behind,
+        session_id: Some(left_behind),
         title: "previous".into(),
         tmux_name: "aoe_test_structured".into(),
         target: LiveSendTarget::Agent,
@@ -543,7 +544,7 @@ fn click_on_other_session_while_live_switches_target() {
 
     // Simulate already being in live mode for session A.
     env.view.live_send = Some(LiveSendState {
-        session_id: id_a.clone(),
+        session_id: Some(id_a.clone()),
         title: "session1".to_string(),
         tmux_name: format!("aoe_test_{}", id_a),
         target: crate::tui::home::live_send::LiveSendTarget::Agent,
