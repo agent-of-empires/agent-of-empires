@@ -193,13 +193,13 @@ pub fn validate(
         if entry.contains_key("link") {
             return mismatch(format!("{key} is a link"));
         }
-        if entry
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|n| n != tail)
-        {
-            return mismatch(format!("{key} is an alias"));
-        }
+        // An npm alias entry carries the real package `name`; it resolves from that name.
+        let name = match entry.get("name").and_then(Value::as_str) {
+            None => tail,
+            Some(n) if n == tail => tail,
+            Some(n) if key != &target_key && package_name_ok(n) => n,
+            Some(_) => return mismatch(format!("{key} is an alias")),
+        };
         let version = entry
             .get("version")
             .and_then(Value::as_str)
@@ -215,8 +215,8 @@ pub fn validate(
         if !integrity.is_some_and(|i| i.starts_with("sha512-")) {
             return mismatch(format!("{key} lacks a sha512 integrity"));
         }
-        let base = tail.rsplit('/').next().unwrap_or(tail);
-        let expected = format!("{REGISTRY}/{tail}/-/{base}-{version}.tgz");
+        let base = name.rsplit('/').next().unwrap_or(name);
+        let expected = format!("{REGISTRY}/{name}/-/{base}-{version}.tgz");
         if entry.get("resolved").and_then(Value::as_str) != Some(expected.as_str()) {
             return mismatch(format!(
                 "{key} does not resolve to the npm registry tarball"
@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn lock_validation() {
         type Tweak = fn(&mut Value);
-        let hostile: [(&str, Tweak); 11] = [
+        let hostile: [(&str, Tweak); 13] = [
             ("foreign host", |v| {
                 v["packages"]["node_modules/dep"]["resolved"] =
                     json!("https://evil.test/dep/-/dep-2.0.0.tgz")
@@ -272,8 +272,18 @@ mod tests {
                 v["packages"]["node_modules/dep"]["resolved"] =
                     json!("git+ssh://git@github.com/a/dep.git")
             }),
-            ("alias", |v| {
+            ("alias resolving to the key package", |v| {
                 v["packages"]["node_modules/dep"]["name"] = json!("other")
+            }),
+            ("alias on a foreign host", |v| {
+                let dep = &mut v["packages"]["node_modules/dep"];
+                dep["name"] = json!("other");
+                dep["resolved"] = json!("https://evil.test/other/-/other-2.0.0.tgz");
+            }),
+            ("alias target", |v| {
+                let up = &mut v["packages"]["node_modules/up"];
+                up["name"] = json!("other");
+                up["resolved"] = json!("https://registry.npmjs.org/other/-/other-1.0.0.tgz");
             }),
             ("link", |v| {
                 v["packages"]["node_modules/dep"] = json!({"link": true, "resolved": "../x"})
@@ -312,6 +322,12 @@ mod tests {
             }),
         ];
         assert!(validate(&lock(|_| {}), "up", "1.0.0", "cli").is_ok());
+        let alias = lock(|v| {
+            let dep = &mut v["packages"]["node_modules/dep"];
+            dep["name"] = json!("@scope/other");
+            dep["resolved"] = json!("https://registry.npmjs.org/@scope/other/-/other-2.0.0.tgz");
+        });
+        assert!(validate(&alias, "up", "1.0.0", "cli").is_ok());
         for (name, tweak) in hostile {
             let err = validate(&lock(tweak), "up", "1.0.0", "cli");
             assert!(
