@@ -242,6 +242,7 @@ export async function startRecorder(
     stop: () => {
       end();
       if (!cutter.heard || blocks.length < SHORTEST_S * perSecond) return null;
+      // Heard whole, words at the cuts come out better than in the pieces, also with a cloud provider.
       const whole = wav(blocks, rate);
       return async () => transcribeSpeech(await whole, hints);
     },

@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Mic, Square, X } from "lucide-react";
 import type { Dictation } from "../hooks/useDictation";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { CloseButton, Dialog, Spinner } from "./Dialog";
-import { SpeechSetup } from "./SpeechSetup";
+
+const SpeechSetup = lazy(() => import("./SpeechSetup").then((m) => ({ default: m.SpeechSetup })));
 
 const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500";
 
@@ -88,7 +89,7 @@ const QUIET = `${ROUND} text-text-secondary hover:bg-surface-700/50 hover:text-t
 
 /** The microphone beside Send. While it listens it takes the whole row: cancel, the waveform, the time, stop. */
 export function DictationControls({ dictation }: { dictation: Dictation }) {
-  const { phase, status, silent, levels, start, stop, cancel } = dictation;
+  const { phase, status, silent, levels, start, stop, cancel, offered } = dictation;
   const root = useRef<HTMLDivElement>(null);
   const inside = useRef(false);
   // Its buttons change places; a keyboard user stays on the main one.
@@ -96,6 +97,7 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
     if (inside.current && !root.current!.contains(document.activeElement))
       root.current!.querySelector<HTMLElement>("[data-main]")?.focus();
   }, [phase]);
+  if (!offered && phase === "idle") return null;
   return (
     <div
       ref={root}
@@ -231,7 +233,9 @@ function SetupDialog({ onClose }: { onClose: (connected: boolean) => void }) {
         onDismiss={() => onClose(false)}
         headerEnd={<CloseButton onClick={() => onClose(false)} />}
       >
-        <SpeechSetup onConnected={() => onClose(true)} />
+        <Suspense fallback={<Spinner />}>
+          <SpeechSetup onConnected={() => onClose(true)} />
+        </Suspense>
       </Dialog>
     </div>,
     document.body,

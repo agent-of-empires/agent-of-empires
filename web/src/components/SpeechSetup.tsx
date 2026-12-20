@@ -270,8 +270,9 @@ export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: bool
     let live = true;
     void fetchSpeech().then((next) => {
       if (!live) return;
-      setStatus(next);
-      setFailed(!next);
+      const known = next === "refused" ? null : next;
+      setStatus(known);
+      setFailed(!known);
     });
     return () => {
       live = false;
@@ -433,7 +434,8 @@ export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: bool
             />
             {keyField("Key")}
             <p className={FIELD_HINT}>
-              You get one at {provider.keys_at}. It stays on aoe&apos;s computer.
+              You get one at {provider.keys_at}. It stays on aoe&apos;s computer. Each recording is billed twice: in
+              pieces while you speak, then whole at Stop for a better text.
               {provider.id === "elevenlabs" &&
                 " ElevenLabs charges about a quarter more, since aoe also sends it words to expect."}
             </p>

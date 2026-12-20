@@ -244,6 +244,13 @@ describe("TerminalComposeSheet", () => {
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
+  it("hides the microphone where the Daemon refuses speech", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 403 }));
+    renderSheet("refused");
+    await vi.waitFor(() => expect(screen.queryByRole("button", { name: "Dictate" })).toBeNull());
+    expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+  });
+
   it("a tap while the microphone opens cancels, and one that opens later is closed", async () => {
     const opening = Promise.withResolvers<Recorder>();
     vi.mocked(startRecorder).mockReturnValue(opening.promise);

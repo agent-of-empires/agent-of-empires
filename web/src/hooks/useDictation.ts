@@ -41,7 +41,8 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
   // Unknown counts as set up, so the first tap records at once; the Daemon's refusal then opens the form.
   const [configured, setConfigured] = useState(true);
   const [setupOpen, setSetupOpen] = useState(false);
-  // A second answer for the same sound costs money in the cloud, so only an own server writes along.
+  const [offered, setOffered] = useState(true);
+  // The cloud bills every answer, so there it writes only at pauses, not every second.
   const [live, setLive] = useState(false);
   const [silent, setSilent] = useState(false);
   const [text, setText] = useState<LiveText | null>(null);
@@ -54,7 +55,8 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
   /** What cancel brings back. */
   const original = useRef({ text: "", caret: 0 });
 
-  const learn = (status: SpeechStatus | null) => {
+  const learn = (status: SpeechStatus | "refused" | null) => {
+    if (status === "refused") return setOffered(false);
     if (!status) return;
     setConfigured(!!status.connection);
     setLive(status.connection?.provider === "own");
@@ -175,6 +177,8 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
   return {
     phase,
     busy: phase !== "idle",
+    /** False where the Daemon refuses speech to this Client. */
+    offered,
     /** What it is doing, in words. */
     status: STATUS[phase],
     problem,

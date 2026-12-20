@@ -4812,8 +4812,15 @@ export interface SpeechConnectRequest {
 export type SpeechRefusal = { ok: false; code: string | null; message: string | null };
 export type SpeechConnectResult = { ok: true; connection: SpeechConnection; seconds: number } | SpeechRefusal;
 
-export function fetchSpeech(): Promise<SpeechStatus | null> {
-  return fetchJson<SpeechStatus>("/api/speech");
+/** `"refused"` where this Daemon offers no speech, as in CityHall mode; `null` when it did not answer. */
+export async function fetchSpeech(): Promise<SpeechStatus | "refused" | null> {
+  try {
+    const reply = await fetch("/api/speech");
+    if (reply.status === 403) return "refused";
+    return reply.ok ? ((await reply.json()) as SpeechStatus) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchSpeechModels(): Promise<string[] | null> {
