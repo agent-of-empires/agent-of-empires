@@ -189,15 +189,18 @@ describe("SendResultStatus", () => {
     const error = { message: "Could not send prompt (400). too long", promptId: "a" };
     const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
     const status = screen.getByRole("status");
-    // The Daemon stores the message before it tries to hand it over.
-    view.rerender(<SendResultStatus rows={[sent("a")]} serverRows={[sent("a", undefined, 4)]} />);
-    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("a", undefined, 4)]} error={error} />);
+    // The Daemon stores the message before it tries to hand it over, and its row takes this one's place.
+    const rows: ActivityRow[] = [];
+    const stored = [sent("a", undefined, 4)];
+    view.rerender(<SendResultStatus rows={rows} serverRows={stored} />);
+    expect(status.textContent).toBe("");
+    view.rerender(<SendResultStatus rows={rows} serverRows={stored} error={error} />);
     expect(status.textContent).toBe(error.message);
     const said = status.firstChild;
-    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent", 1), sent("a", "notSent", 4)]} />);
+    view.rerender(<SendResultStatus rows={rows} serverRows={[sent("old", "notSent", 1), sent("a", "notSent", 4)]} />);
     expect(status.firstChild).toBe(said);
     // The queue sends it again under its id, and that attempt fails too.
-    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent", 1), sent("a", "notSent", 9)]} />);
+    view.rerender(<SendResultStatus rows={rows} serverRows={[sent("old", "notSent", 1), sent("a", "notSent", 9)]} />);
     expect(status.firstChild).not.toBe(said);
     expect(status.textContent).toBe("Your message was not sent.");
   });

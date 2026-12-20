@@ -63,10 +63,11 @@ export function SendResultStatus({
     // What was said about each message sent here, label null for nothing yet. It outlives the row, whose server row may
     // come back late, after a refusal or a reconnect.
     const said = new Map(rows.map((r): [string, Said] => [r.id, labels.get(r.id) ?? { label: null }]));
-    return { rows, serverRows, labels, said };
+    return { rows, serverRows, error, labels, said };
   });
   const [notice, setNotice] = useState({ text: "", count: 0 });
-  if (seen.rows !== rows || seen.serverRows !== serverRows) {
+  // A refusal can change only the error, when the server row already took the place of this one.
+  if (seen.rows !== rows || seen.serverRows !== serverRows || seen.error !== error) {
     const labels = labelsOf(rows, serverRows);
     const said = new Map(seen.said);
     let next: string | null = null;
@@ -89,7 +90,7 @@ export function SendResultStatus({
       next = LABEL_NEWS[label];
       if (reason) next = `${next} ${reason}`;
     }
-    setSeen({ rows, serverRows, labels, said });
+    setSeen({ rows, serverRows, error, labels, said });
     if (next !== null) setNotice({ text: next, count: notice.count + 1 });
   }
   // A new node per notice, so a repeated one is announced again; the region itself stays mounted.
