@@ -23,9 +23,8 @@ use crate::plugin::ui_state::UiSnapshot;
 
 /// The daemon revives, waits for readiness and delivers before it answers a terminal send.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-/// A spawn answers only after sandbox prep, hooks (which have no deadline) and the handshake,
-/// so the client waits like the dashboard Retry and the user aborts with Ctrl-C.
-const SPAWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// ACP restart waits for sandbox preparation, hooks and the adapter handshake.
+const ACP_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
     crate::plugin::EXECUTION_BUDGET.saturating_add(std::time::Duration::from_secs(10 * 60));
 
@@ -910,10 +909,16 @@ impl HttpClient {
             .to_owned())
     }
 
-    /// `POST /api/sessions/{id}/acp/spawn`: start the worker, resuming the stored conversation.
-    pub async fn spawn_acp(&self, session_id: &str) -> Result<(), HttpError> {
+    /// Restart or start the worker and require the Daemon's running acknowledgment.
+    pub async fn restart_acp(&self, session_id: &str) -> Result<(), HttpError> {
+        #[derive(serde::Deserialize)]
+        struct RestartAck {
+            session_id: String,
+            status: String,
+        }
+
         let url = format!(
-            "{}/api/sessions/{}/acp/spawn",
+            "{}/api/sessions/{}/acp/restart",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
@@ -921,9 +926,25 @@ impl HttpClient {
             .http
             .post(&url)
             .json(&serde_json::json!({}))
-            .timeout(SPAWN_TIMEOUT);
+            .timeout(ACP_RESTART_TIMEOUT);
         let res = self.execute(request).await?;
-        check_status(res, session_id)?;
+        if res.status() != StatusCode::OK {
+            let error = match status_error(&res, None, false) {
+                HttpError::Server { status, body } => {
+                    let text = crate::daemon::decode_text(res).await?;
+                    HttpError::Server {
+                        status,
+                        body: brief_body(status, body, &text),
+                    }
+                }
+                error => error,
+            };
+            return Err(error);
+        }
+        let ack: RestartAck = crate::daemon::decode_json(res).await?;
+        if ack.session_id != session_id || ack.status != "running" {
+            return Err(crate::daemon::DaemonClientError::InvalidMutationReceipt.into());
+        }
         Ok(())
     }
 
@@ -1804,47 +1825,6 @@ mod tests {
         assert!(missing.to_string().contains("aoe serve --restart"));
         older_server.abort();
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn spawn_acp_posts_an_empty_json_object() {
-        use axum::{routing::post, Router};
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
-        let app = Router::new().route(
-            "/api/sessions/{id}/acp/spawn",
-            post(
-                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
-                    if let Some(tx) = tx.lock().unwrap().take() {
-                        let _ = tx.send(body);
-                    }
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
-        client.spawn_acp("abc").await.unwrap();
-        assert_eq!(rx.await.unwrap(), serde_json::json!({}));
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn spawn_acp_waits_past_the_default_transport_timeout() {
-        use axum::{routing::post, Router};
-        let app = Router::new().route(
-            "/api/sessions/{id}/acp/spawn",
-            post(|| async { tokio::time::sleep(Duration::from_secs(16)).await }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
-        client.spawn_acp("abc").await.unwrap();
-        server.abort();
-        let _ = server.await;
     }
 
     #[tokio::test]

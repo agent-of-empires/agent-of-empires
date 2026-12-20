@@ -96,6 +96,114 @@ fn assert_refused(output: &Output, code: &str) {
     assert!(!stderr.contains("Started aoe daemon"), "{stderr}");
 }
 
+#[tokio::test]
+#[parallel]
+async fn acp_restart_requires_the_selected_daemons_ack_without_replay() {
+    use axum::{
+        extract::Path,
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    let fixture = Fixture::new();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/api/sessions", get(|| async { "[]" }))
+        .route(
+            "/api/sessions/{id}/acp/{action}",
+            post({
+                let requests = requests.clone();
+                move |Path((id, action)): Path<(String, String)>, Json(body): Json<Value>| {
+                    requests.lock().unwrap().push((id.clone(), action, body));
+                    async move {
+                        match id.as_str() {
+                            "accepted" => Json(
+                                json!({"session_id": id, "agent": "claude", "status": "running"}),
+                            )
+                            .into_response(),
+                            "refused" => {
+                                (StatusCode::CONFLICT, "restart_in_progress").into_response()
+                            }
+                            "missing" => {
+                                (StatusCode::NOT_FOUND, "session not found").into_response()
+                            }
+                            "unsupported" => StatusCode::NOT_FOUND.into_response(),
+                            "wrong-id" => {
+                                Json(json!({"session_id": "different", "status": "running"}))
+                                    .into_response()
+                            }
+                            _ => {
+                                Json(json!({"session_id": id, "status": "parked"})).into_response()
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ids = [
+        "accepted",
+        "refused",
+        "uncertain",
+        "wrong-id",
+        "missing",
+        "unsupported",
+    ];
+    for id in ids {
+        let command = fixture.command(&[
+            "--daemon-url",
+            &url,
+            "--profile",
+            "client-only",
+            "acp",
+            "restart",
+            id,
+        ]);
+        let output = tokio::process::Command::from(command)
+            .output()
+            .await
+            .unwrap();
+        match id {
+            "accepted" => {
+                assert!(output.status.success(), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("is running"));
+            }
+            "refused" => assert_refused(&output, "restart_in_progress"),
+            "missing" => assert_refused(&output, "session not found"),
+            "unsupported" => assert_refused(&output, "does not support this command"),
+            _ => assert_refused(&output, "could not confirm ACP restart"),
+        }
+    }
+    assert_eq!(
+        *requests.lock().unwrap(),
+        ids.map(|id| (id.into(), "restart".into(), json!({}))),
+    );
+    server.abort();
+    let _ = server.await;
+    let empty = fixture.run(&["--daemon-url", "", "acp", "restart", "daemon-only-row"]);
+    assert_refused(
+        &empty,
+        "invalid_endpoint: daemon endpoint must not be empty",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = fixture
+            .command(&["acp", "restart", "daemon-only-row"])
+            .env("AOE_DAEMON_URL", std::ffi::OsString::from_vec(vec![0xff]))
+            .output()
+            .unwrap();
+        assert_refused(&invalid, "AOE_DAEMON_URL must be valid UTF-8");
+    }
+    fixture.assert_not_started();
+}
+
 #[test]
 #[parallel]
 fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {

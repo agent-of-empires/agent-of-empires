@@ -236,8 +236,7 @@ pub async fn reconcile_acp_workers(
     // Before the reaper, so this tick's reaper tears down the drained handle.
     resume::respawn_drained_stale_workers(state).await;
 
-    // `aoe acp stop|kill|restart` runs out of process; the reaper surfaces it
-    // and returns restart ids, which, like respawn requests (#2109), get a clean slate.
+    // Retire stopped workers and re-arm sessions with pending restart markers.
     let mut restart_requested = HashSet::new();
     for id in supervisor.reap_user_stopped().await {
         forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
@@ -263,6 +262,11 @@ pub async fn reconcile_acp_workers(
         }
         attempted.remove(&id);
         restart_requested.insert(id);
+    }
+    for id in supervisor.take_restart_budget_resets() {
+        parked.remove(&id);
+        respawn_history.remove(&id);
+        capacity_deferred.remove(&id);
     }
     // Pre-session startup failures re-arm under the ordinary budget.
     for id in supervisor.take_startup_failures() {
@@ -928,6 +932,174 @@ mod tests {
         assert!(!record_and_check_respawn_budget(&mut history, id, later));
         assert_eq!(history[id].len(), 1);
         assert!(!record_and_check_respawn_budget(&mut history, "other", now));
+    }
+
+    async fn restart_fixture(state: Arc<AppState>, id: &str) {
+        use axum::{body::Body, http::Request, routing::post, Router};
+        use tower::ServiceExt;
+
+        let response = Router::new()
+            .route(
+                "/api/sessions/{id}/acp/restart",
+                post(crate::server::api::restart_acp),
+            )
+            .with_state(state)
+            .oneshot(
+                Request::post(format!("/api/sessions/{id}/acp/restart"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_restart_drains_the_queue_after_the_respawn_budget_parks_it() {
+        use crate::acp::{dispatch::PromptReceipt, Event};
+        use crate::server::{session_service::PromptAdmission, test_support as fixtures};
+        use crate::session::{Instance, Status, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("queued retry", &home.path().to_string_lossy());
+        let id = row.id.clone();
+        row.source_profile = "work".into();
+        row.view = View::Structured;
+        row.agent_name = Some("claude".into());
+        row.status = Status::Error;
+        let queued = test_fixtures::queued_prompt();
+        let prompt_id = queued.id.clone();
+        row.queued_prompts.push(queued);
+        let (launcher, events) = fixtures::succeeding_launcher_with_senders();
+        let state = fixtures::build_test_app_state_with_launcher(vec![row], launcher);
+        fixtures::seed_native_rows_for_test(&state).await;
+        let mut tick = Tick::default();
+        tick.respawn_history.insert(
+            id.clone(),
+            vec![Instant::now(); RECONCILER_MAX_RESPAWNS_IN_WINDOW],
+        );
+        tick.run(&state).await;
+        assert!(tick.parked.contains(&id));
+
+        restart_fixture(state.clone(), &id).await;
+        assert_eq!(
+            state.acp_supervisor.worker_state(&id).await,
+            AcpWorkerState::Running
+        );
+        assert_eq!(
+            state
+                .session_service
+                .queued_prompts_snapshot(&id)
+                .await
+                .len(),
+            1
+        );
+        // The fake launcher installs the handle, but doesn't write a runner record.
+        let _record = crate::acp::supervisor::test_support::save_agent_record(&id, "claude", true);
+        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+        let sender = events.lock().unwrap()[0].clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.acp_events_tx.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            sender
+                .send(Event::AcpSessionAssigned {
+                    acp_session_id: "resumed".into(),
+                })
+                .await
+                .unwrap();
+            while state.instances.read().await[0].status != Status::Idle {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the replacement assigns its ACP session");
+        tick.run(&state).await;
+        assert!(!tick.parked.contains(&id));
+        fixtures::drain_runtime_work_for_test(&state).await;
+        assert!(matches!(
+            state
+                .session_service
+                .prompt_admission(&id, &prompt_id)
+                .await,
+            Some(PromptAdmission::Recorded(PromptReceipt::Delivered))
+        ));
+        state.shutdown.cancel();
+        listener.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_restart_resumes_stopped_and_rate_limited_sessions() {
+        use crate::acp::Event;
+        use crate::server::test_support as fixtures;
+        use crate::session::{Instance, Status, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        for status in [Status::Stopped, Status::Error] {
+            let mut row = Instance::new("workerless restart", &home.path().to_string_lossy());
+            let id = row.id.clone();
+            row.source_profile = "default".into();
+            row.view = View::Structured;
+            row.agent_name = Some("claude".into());
+            row.status = status;
+            let state = fixtures::build_test_app_state_with_launcher(
+                vec![row],
+                fixtures::succeeding_launcher(),
+            );
+            fixtures::seed_native_rows_for_test(&state).await;
+            let interrupted = (status == Status::Error).then_some("finish the interrupted turn");
+            if let Some(text) = interrupted {
+                let prompt = Event::UserPromptSent {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    merged_prompt_ids: Vec::new(),
+                    prompt_id: None,
+                    synthesized: false,
+                    origin_plugin: None,
+                    origin_session: None,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                };
+                let store = &state.acp_event_store;
+                store.record(&id, 1, &prompt).unwrap();
+                store
+                    .record(
+                        &id,
+                        2,
+                        &Event::Stopped {
+                            reason: "rate_limited".into(),
+                            initiator: None,
+                        },
+                    )
+                    .unwrap();
+                state.acp_supervisor.hydrate_seqs([(id.clone(), 2)]);
+            }
+            restart_fixture(state.clone(), &id).await;
+            assert_eq!(
+                state.acp_supervisor.worker_state(&id).await,
+                AcpWorkerState::Running
+            );
+            let instances = state.instances.read().await;
+            assert_eq!(
+                instances[0]
+                    .pending_initial_turn
+                    .as_ref()
+                    .map(|turn| turn.text.as_str()),
+                interrupted
+            );
+        }
     }
 
     /// A late restart marker (#3103) re-arms and is consumed; without one an

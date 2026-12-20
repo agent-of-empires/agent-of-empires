@@ -339,6 +339,8 @@ pub struct Supervisor<S: BroadcastSink> {
     incompatible_binaries: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Sessions the reconciler must fresh-spawn next tick, bypassing its `attempted` guard.
     force_respawn: SharedSet,
+    /// Successful restarts reset the reconciler budget without scheduling a launch.
+    restart_budget_resets: std::sync::Mutex<HashSet<String>>,
     /// Sessions whose worker failed before establishing a session.
     startup_failures: SharedSet,
     /// Explicit starts that ended in a retry; the reconciler lets them past the container hold once more.
@@ -668,6 +670,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             respawn_pending: Arc::default(),
             incompatible_binaries: Arc::default(),
             force_respawn: Arc::default(),
+            restart_budget_resets: Default::default(),
             startup_failures: Arc::default(),
             explicit_retries: Arc::default(),
             rate_limit_wake: Arc::default(),
@@ -723,6 +726,14 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Resolves after a worker ended on a rate limit; one wake is kept if nobody was waiting.
     pub async fn rate_limit_parked(&self) {
         self.rate_limit_wake.notified().await;
+    }
+
+    pub fn note_restart_succeeded(&self, session_id: &str) {
+        lock_recover(&self.restart_budget_resets).insert(session_id.to_owned());
+    }
+
+    pub fn take_restart_budget_resets(&self) -> HashSet<String> {
+        std::mem::take(&mut *lock_recover(&self.restart_budget_resets))
     }
 
     pub fn take_startup_failures(&self) -> Vec<String> {

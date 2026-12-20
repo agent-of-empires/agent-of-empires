@@ -466,6 +466,14 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         return response;
     }
 
+    // Starting a workerless session used to go through `/acp/spawn`. Observe
+    // its rate-limit park before the replacement's assignment retires it.
+    let rate_limit_resume_resets_at =
+        if state.acp_supervisor.worker_state(&id).await == crate::daemon::AcpWorkerState::Absent {
+            rate_limit_resume_probe(&state, &id).await
+        } else {
+            None
+        };
     let stop_request = state
         .acp_supervisor
         .begin_restart_stop_request(&id, &restart)
@@ -746,6 +754,39 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             if let Some(starting) = starting {
                 starting.disarm();
             }
+            let cancelled = || {
+                supervisor_error_response(
+                    "restart cancelled by a stop request",
+                    &SupervisorError::spawn_cancelled(id.clone()),
+                )
+            };
+            if let Some(resets_at) = rate_limit_resume_resets_at {
+                let submission = tokio::select! {
+                    biased;
+                    _ = restart.cancellation().cancelled() => return cancelled(),
+                    submission = state.session_service.prompt_submission_for_session(&id) => submission,
+                };
+                if restart.is_cancelled() {
+                    return cancelled();
+                }
+                let Some(submission) = submission else {
+                    return session_not_found();
+                };
+                state
+                    .acp_supervisor
+                    .publish_rate_limit_auto_resumed(&id, resets_at, true);
+                let _ = install_rate_limit_continuation(&state, &id, submission).await;
+            }
+            let worker = state.acp_supervisor.worker_state(&id).await;
+            if restart.is_cancelled() {
+                return cancelled();
+            }
+            if worker != crate::daemon::AcpWorkerState::Running {
+                return worker_not_ready_response(
+                    "worker_not_ready: replacement worker is no longer running",
+                );
+            }
+            state.acp_supervisor.note_restart_succeeded(&id);
             Json(SpawnAcpResponse {
                 session_id: id,
                 agent,
@@ -2900,6 +2941,55 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_restart_does_not_acknowledge_a_replacement_a_newer_stop_retired() {
+        use crate::server::{acp_events::retry_test_gate::RevertGate, test_support as fixtures};
+        use crate::session::{Instance, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("restart then stop", &home.path().to_string_lossy());
+        let id = row.id.clone();
+        row.source_profile = "default".into();
+        row.view = View::Structured;
+        row.agent_name = Some("claude".into());
+        row.acp_mode_id = Some("plan".into());
+        let state = fixtures::build_test_app_state_with_launcher(
+            vec![row],
+            fixtures::succeeding_launcher(),
+        );
+        fixtures::seed_native_rows_for_test(&state).await;
+        let (gate, installed) = RevertGate::arm(&format!("{id}#mode"));
+        let task = tokio::spawn({
+            let (state, id) = (state.clone(), id.clone());
+            async move {
+                let request = serde_json::from_str("{}").unwrap();
+                restart_acp(State(state), Path(id), Ok(Json(request)))
+                    .await
+                    .into_response()
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), installed)
+            .await
+            .unwrap()
+            .unwrap();
+        let stopped = shutdown_acp(
+            State(state.clone()),
+            Path(id),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response();
+        assert_eq!(stopped.status(), StatusCode::NO_CONTENT);
+        gate.release();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::CONFLICT);
+        assert!(state.acp_supervisor.take_restart_budget_resets().is_empty());
     }
 
     #[tokio::test]
