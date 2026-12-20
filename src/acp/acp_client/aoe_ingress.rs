@@ -92,7 +92,7 @@ impl AoeIngress {
     }
 
     /// Whether the hello claims `primitive`, so core skips its own agent-specific reading.
-    /// A lost integration claims nothing, so core's reading returns.
+    /// A lost integration claims nothing, so core's prompt-error and text reading returns.
     pub(super) fn handles(&self, primitive: Primitive) -> bool {
         !self.lost.load(Ordering::Relaxed) && self.handled().contains(primitive)
     }
