@@ -41,7 +41,6 @@ mod profile_selection_scope;
 mod recovery_hook_timeout;
 mod repo_config;
 mod session_id_acquisition;
-mod status_detection;
 #[cfg(debug_assertions)]
 mod storage_concurrency;
 mod terminal_smart_rename;

@@ -4053,20 +4053,9 @@ fn pane_accepts_automatic_input(
     let markers = instance.ready_markers();
     if markers.is_empty() {
         // No marker says the box is drawn, but a status rule can still show the
-        // agent parked on a question for a person: never type into that. A bundled
-        // fallback without a pane detector cannot rule out a dialog either, so hold
-        // its prompt when no matching rule decides; a launch-only plugin agent keeps
-        // the documented allowance.
-        let alias = crate::tmux::status_rules::effective_detect_as(
-            &instance.source_profile,
-            &instance.tool,
-            &instance.detect_as,
-        );
-        let detector_tool = if alias.is_empty() {
-            instance.tool.as_str()
-        } else {
-            alias.as_ref()
-        };
+        // agent parked on a question for a person: never type into that. A retired
+        // pane detector cannot rule out a dialog either, so hold its prompt when no
+        // rule or report decides; other markerless agents keep the documented allowance.
         match instance.detect_pane_now(
             &instance.source_profile,
             tmux,
@@ -4076,29 +4065,17 @@ fn pane_accepts_automatic_input(
             Some((Some(crate::session::Status::Waiting), _)) => {
                 return Err(TerminalPromptBlocker::AgentWaiting.into());
             }
-            None => {
-                let rules_tool = crate::tmux::status_rules::detection_tool(
+            // Missing status evidence is not a verdict.
+            None
+            | Some((None, _))
+            | Some((_, crate::plugin::agent_integration::OWNED_UNAVAILABLE_RULE))
+                if crate::tmux::status_detection::builtin_retired_pane_detector(
                     &instance.source_profile,
                     &instance.tool,
                     &instance.detect_as,
-                );
-                match crate::tmux::status_rules::matched_rule(
-                    &instance.source_profile,
-                    rules_tool.as_ref(),
-                    &screen,
-                ) {
-                    Some(crate::session::Status::Waiting) => {
-                        return Err(TerminalPromptBlocker::AgentWaiting.into());
-                    }
-                    Some(_) => {}
-                    None if crate::tmux::status_detection::is_bundled_fallback_without_pane_detector(
-                        detector_tool,
-                    ) =>
-                    {
-                        return Err(TerminalPromptBlocker::AgentWaiting.into());
-                    }
-                    None => {}
-                }
+                ) =>
+            {
+                return Err(TerminalPromptBlocker::AgentWaiting.into());
             }
             _ => {}
         }
@@ -7341,6 +7318,50 @@ mod tests {
             .await
             .expect("turn is kept");
         assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
+    }
+
+    /// A configured rule that matches nothing still holds a markerless OMP
+    /// prompt back: no decision is not an Idle verdict.
+    #[test]
+    #[serial_test::serial]
+    fn terminal_initial_turn_refuses_an_unmatched_configured_rule_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const PROFILE: &str = "omp-unmatched-rule-no-detector-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("omp".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("not on this screen".to_string()),
+            regex: None,
+        }];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+        let mut inst = terminal_turn_instance(
+            "sess-omp-unmatched-rule",
+            "term-omp-unmatched-rule",
+            "must-not-type",
+        );
+        inst.tool = "omp".into();
+        inst.source_profile = PROFILE.to_string();
+        let pane = start_terminal_pane(&inst, "printf 'Confirm?\\n'; exec cat", false);
+        wait_for_pane(&pane, |screen| screen.contains("Confirm?"));
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        let pane_id = tmux
+            .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+            .unwrap();
+        let error = pane_accepts_automatic_input(&inst, &tmux, &pane_id)
+            .expect_err("an unmatched rule leaves no decision");
+        assert_eq!(
+            error.downcast_ref::<TerminalPromptBlocker>(),
+            Some(&TerminalPromptBlocker::AgentWaiting)
+        );
     }
 
     /// A launch-only plugin agent without a pane detector keeps its startup

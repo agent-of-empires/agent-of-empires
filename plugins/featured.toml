@@ -110,23 +110,26 @@ versions = {"0.5.0" = "sha256:a2d718a00808b815ae6f3dcd7b05f6a81fdb6fedf642cb8883
 
 # `versions` is what a featured install is verified against, keyed by the
 # release tag it resolves to; it does not choose the tag. An install that names
-# no `@ref` selects the plugin's latest release, `v0.1.1`, which is the pin
-# below. 0.1.0 stays listed so an install already carrying it still verifies;
-# it published nothing on OpenCode 2.
+# no `@ref` selects the plugin's latest release, `v0.2.1`, which is the pin
+# below. 0.1.0 and 0.1.1 stay listed so an install already carrying one still
+# verifies; 0.1.0 published nothing on OpenCode 2 and 0.1.1 (API 21) declares no
+# pane rules. 0.2.0 stays listed and reads a doubled `>>` prompt as Idle instead
+# of the Waiting state the retired core detector gave it.
 #
-# 0.1.1 declares `api_version = 21` with `session.integration` for the built-in
-# `opencode` tool and an `aoe_version` floor of `>=1.24.0`, so an older host
-# rejects the manifest in `PluginManifest::from_toml_str` and records a load
-# error while `opencode` keeps its bundled launch and pane detection. The
+# 0.2.1 declares `api_version = 39` with `session.integration` for the built-in
+# `opencode` tool and the `detection.pane` rules core dropped from its bundled
+# manifest, and an `aoe_version` floor of `>=1.24.0`. An older host rejects the
+# manifest in `PluginManifest::from_toml_str` and records a load error while
+# `opencode` keeps its bundled launch and reads no pane-derived status. The
 # provider extension lives in the same repository but is installed inside
-# OpenCode, so install it first: once approved, this declaration owns status and
-# a session with no report reads as Unknown. Disabling or uninstalling the
-# plugin returns the session to pane detection.
+# OpenCode, so install it first: once approved, this declaration owns status
+# and falls back to its pane rules for a session with no report. Disabling or
+# uninstalling the plugin returns the session to the fallback's default status.
 #
-# plugin-opencode v0.1.1 @ 84a4049
+# plugin-opencode v0.2.1 @ https://github.com/agent-of-empires/plugin-opencode/tree/v0.2.1
 [plugins."agent-of-empires.opencode"]
 source = "gh:agent-of-empires/plugin-opencode"
-versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412f045f24aaa274d", "0.1.1" = "sha256:1b3a12924f0835cc0f08d715206cabd51f726b90d1535f3047cddd59092821c2", "0.2.0" = "sha256:f2eab420597425cda341e811d9850db96a19bdd7f4eba7093c5057d8bfebc942"}
+versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412f045f24aaa274d", "0.1.1" = "sha256:1b3a12924f0835cc0f08d715206cabd51f726b90d1535f3047cddd59092821c2", "0.2.0" = "sha256:f2eab420597425cda341e811d9850db96a19bdd7f4eba7093c5057d8bfebc942", "0.2.1" = "sha256:412fb6a86a8523de4431c6e033043910627d4e76606ac8b0c4dad318b8153fc5"}
 
 # Released and pinned at `v0.1.1`, so an install with no `@ref` resolves that
 # tag instead of a moving default branch.

@@ -144,7 +144,9 @@ pub(super) fn resolve_detected_status(
                 Status::Unknown
             }
         }
-        Status::Idle | Status::Running | Status::Waiting if is_dead => Status::Error,
+        Status::Idle | Status::Running | Status::Waiting | Status::Unknown if is_dead => {
+            Status::Error
+        }
         Status::Idle | Status::Waiting if is_shell_stale => {
             resolve_shell_stale_status(pane_content, tool)
         }
@@ -287,6 +289,7 @@ mod tests {
             (Status::Idle, true, false, false, "", Status::Error),
             (Status::Idle, true, true, true, "", Status::Error),
             (Status::Running, true, false, false, "", Status::Error),
+            (Status::Unknown, true, false, false, "", Status::Error),
             (Status::Running, false, false, false, "", Status::Running),
             // A dead pane wins over a setup dialog tmux retained; a live one still waits.
             (Status::Waiting, true, false, false, DIALOG, Status::Error),

@@ -1827,7 +1827,11 @@ fn captured_status(
         }
     };
     match status {
-        Status::Idle | Status::Running | Status::Waiting if session.is_pane_dead() => Status::Error,
+        Status::Idle | Status::Running | Status::Waiting | Status::Unknown
+            if session.is_pane_dead() =>
+        {
+            Status::Error
+        }
         other => other,
     }
 }
@@ -3688,6 +3692,14 @@ mod dead_pane_tests {
             ("claude", DIALOG, Status::Idle, false, Status::Waiting),
             ("kiro", "Kiro", Status::Running, true, Status::Error),
             ("kiro", "Kiro", Status::Running, false, Status::Idle),
+            ("opencode", "OpenCode", Status::Running, true, Status::Error),
+            (
+                "opencode",
+                "OpenCode",
+                Status::Running,
+                false,
+                Status::Unknown,
+            ),
         ] {
             let case = format!("{tool} dead={dead} {screen:?}");
             // tmux scrolls the top line away when it reports the death.

@@ -7,16 +7,24 @@ use super::detect::{
 };
 use super::utils::strip_ansi;
 
-/// Whether a native definition actually reads the pane. Hook-only, native-only
-/// and retired definitions report no pane-derived status.
+/// Whether a native definition actually reads the pane. Hook-only and native-only
+/// definitions report no pane-derived status.
 pub(crate) fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool {
     agent.pane_detection == crate::agents::PaneDetection::Manifest
 }
 
-/// Whether `tool` is a bundled launch fallback with no pane parser of its own.
-pub(crate) fn is_bundled_fallback_without_pane_detector(tool: &str) -> bool {
-    crate::plugin::bundled_agents::definition(tool)
-        .is_some_and(|agent| !has_builtin_pane_detector(agent))
+/// Whether `tool` is a built-in whose bundled pane detector left core, so a
+/// matching rule or plugin report must decide its screen before a send can rule
+/// out a dialog. Other hook-only and native-only definitions keep their allowance.
+pub(crate) fn builtin_retired_pane_detector(profile: &str, tool: &str, detect_as: &str) -> bool {
+    let alias = super::status_rules::effective_detect_as(profile, tool, detect_as);
+    let tool = if alias.is_empty() {
+        tool
+    } else {
+        alias.as_ref()
+    };
+    crate::agents::native_definition(tool)
+        .is_some_and(|agent| agent.pane_detection == crate::agents::PaneDetection::Retired)
 }
 
 /// Configured rules for `(profile, tool)` outrank the built-in detector.
@@ -68,20 +76,23 @@ pub struct DetectionPlan<'a> {
     rules_tool: &'a str,
     detector: Option<&'static Detector>,
     /// Reads the mode line even when configured rules decide the status.
-    mode_detector: &'static Detector,
+    mode_detector: Option<&'static Detector>,
 }
 
 impl<'a> DetectionPlan<'a> {
     /// `rules_tool` keys configured rules; `agent` follows the hook identity.
     pub fn for_manifest(profile: &'a str, rules_tool: &'a str, agent: &str) -> Option<Self> {
-        if !detector_applies(profile, agent) {
+        let detector = detector_applies(profile, agent)
+            .then(|| super::detect::detector(agent))
+            .flatten();
+        let configured = super::status_rules::has_rules(profile, rules_tool);
+        if detector.is_none() && !configured {
             return None;
         }
-        let detector = super::detect::detector(agent)?;
         Some(Self {
             profile,
             rules_tool,
-            detector: (!super::status_rules::has_rules(profile, rules_tool)).then_some(detector),
+            detector: if configured { None } else { detector },
             mode_detector: detector,
         })
     }
@@ -128,22 +139,37 @@ impl<'a> DetectionPlan<'a> {
         clean: &'capture str,
         observation: &Observation<'capture>,
     ) -> Detection<'capture> {
-        if let Some(status) = super::status_rules::detect(self.profile, self.rules_tool, clean) {
+        if self.uses_configured_rules() {
+            if let Some(status) =
+                super::status_rules::matched_rule(self.profile, self.rules_tool, clean)
+            {
+                return Detection {
+                    status: Some(status),
+                    visible: true,
+                    rule: "configured_status_rule",
+                    diagnostic: None,
+                    mode: self
+                        .mode_detector
+                        .and_then(|detector| detector.mode_label(clean)),
+                };
+            }
+            // No detector and no matching configured rule leaves no status evidence,
+            // not an Idle verdict. A detector that configured rules replaced keeps
+            // its documented Idle default.
             return Detection {
-                status: Some(status),
-                visible: true,
-                rule: "configured_status_rule",
+                status: self.mode_detector.map(|_| Status::Idle),
+                visible: false,
+                rule: "no_rule",
                 diagnostic: None,
-                mode: self.mode_detector.mode_label(clean),
+                mode: self
+                    .mode_detector
+                    .and_then(|detector| detector.mode_label(clean)),
             };
         }
-        self.detector.map_or_else(
-            || Detection {
-                mode: self.mode_detector.mode_label(clean),
-                ..Detection::idle_by_default()
-            },
-            |detector| detector.detect(clean, observation),
-        )
+        self.detector
+            .map_or_else(Detection::idle_by_default, |detector| {
+                detector.detect(clean, observation)
+            })
     }
 }
 
@@ -174,7 +200,6 @@ macro_rules! manifest_detectors {
 // Stable `fn` pointers for the agent registry.
 manifest_detectors! {
     detect_claude_status => "claude",
-    detect_opencode_status => "opencode",
     detect_vibe_status => "vibe",
     detect_codex_status => "codex",
     detect_cursor_status => "cursor",
@@ -258,6 +283,33 @@ mod tests {
             Status::Idle,
             "the same capture without the title is what the CLI used to report"
         );
+    }
+
+    /// Configured rules with no detector and no match leave no status evidence.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn configured_rules_without_a_detector_leave_no_decision_on_no_match() {
+        const PROFILE: &str = "no-detector-configured-rules-test";
+        let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("opencode".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("proceed?".to_string()),
+            regex: None,
+        }];
+        super::super::status_rules::install_from_config(PROFILE, &config);
+
+        let plan = DetectionPlan::for_manifest(PROFILE, "opencode", "opencode")
+            .expect("configured rules need no manifest");
+        let matched = plan.detect("proceed?", &Observation::new("", None));
+        assert_eq!(matched.status, Some(Status::Waiting));
+        let unmatched = plan.detect("plain screen", &Observation::new("", None));
+        assert_eq!(unmatched.status, None);
+        assert_eq!(unmatched.rule, "no_rule");
     }
 
     #[test]
@@ -635,42 +687,6 @@ enter to select · esc to cancel"],
     3. Auto-generate KEK in DB
 
   Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel",
-            ],
-        );
-        assert_all(
-            detect_opencode_status,
-            Status::Running,
-            &[
-                "Processing your request\nesc to interrupt",
-                "Working... esc interrupt",
-                "Generating ⠋",
-                "Loading ⠹",
-            ],
-        );
-        assert_all(
-            detect_opencode_status,
-            Status::Waiting,
-            &[
-                "allow this action? [y/n]",
-                "continue? (y/n)",
-                "△ Permission required\n  Allow once   Allow always   Reject",
-                "task complete.\n>",
-                "ready for input\n> ",
-                "done! what else can i help with?\n>",
-                "Select:\n❯ 1. Option A\n  2. Option B",
-                "Task complete! What else can I help with?\n>",
-                "Ready\n>>",
-            ],
-        );
-        assert_all(
-            detect_opencode_status,
-            Status::Idle,
-            &[
-                "some random output",
-                "file saved successfully",
-                "The approved plan remains:",
-                "the config will allow overrides",
-                "No permission required to run the tests.",
             ],
         );
         assert_all(
@@ -1269,16 +1285,6 @@ path: /workspace/secrets.env
             (
                 "claude",
                 "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m",
-                Status::Running,
-            ),
-            (
-                "opencode",
-                "\x1b[38;2;39;62;94m⬝⬝⬝⬝⬝⬝⬝⬝\x1b[0m  \x1b[38;2;238;238;238mesc \x1b[38;2;128;128;128minterrupt\x1b[0m",
-                Status::Running,
-            ),
-            (
-                "opencode",
-                "\x1b[38;2;255;255;255m⠋\x1b[0m generating",
                 Status::Running,
             ),
             ("unknown_tool", "Processing ⠋", Status::Idle),
@@ -3598,6 +3604,16 @@ Final prose line.\n";
         }
     }
     #[test]
+    fn only_retired_pane_detectors_require_a_deciding_rule_or_report() {
+        for tool in ["opencode", "omp"] {
+            assert!(builtin_retired_pane_detector("", tool, ""), "{tool}");
+        }
+        for tool in ["kimi", "kiro", "prime-agent"] {
+            assert!(!builtin_retired_pane_detector("", tool, ""), "{tool}");
+        }
+    }
+
+    #[test]
     fn hook_only_registry_ignores_unrelated_live_spinner() {
         for agent in ["kiro", "kimi"] {
             let Some(definition) = crate::agents::get_agent(agent) else {
@@ -3646,14 +3662,47 @@ Final prose line.\n";
     }
 
     #[test]
-    fn named_profile_and_direct_ansi_entrypoints_keep_their_boundaries() {
-        for (profile, tool, pane, expected) in [
-            ("unknown-tool-without-rules", "unknown_tool", "Processing ⠋", Status::Idle),
-            ("ansi-dispatch-without-rules", "opencode", "\x1b[38;2;39;62;94m⬝⬝⬝⬝⬝⬝⬝⬝\x1b[0m  \x1b[38;2;238;238;238mesc \x1b[38;2;128;128;128minterrupt\x1b[0m", Status::Running),
-            ("ansi-dispatch-without-rules", "opencode", "\x1b[38;2;255;255;255m⠋\x1b[0m generating", Status::Running),
-        ] {
-            assert_eq!(detect_status_from_content_in(profile, pane, tool), expected);
+    #[serial_test::serial(hook_base)]
+    fn declared_rules_reach_opencode_without_a_native_report() {
+        use crate::tmux::detect::DeclaredRule;
+        let _app = crate::session::test_support::isolate_app_dir();
+        struct RestoreDeclared(Option<Vec<(String, Vec<DeclaredRule>)>>);
+        impl Drop for RestoreDeclared {
+            fn drop(&mut self) {
+                if let Some(previous) = self.0.take() {
+                    crate::tmux::detect::install_declared_pane_rules(previous);
+                }
+            }
         }
+        let _restore = RestoreDeclared(Some(crate::tmux::detect::declared_pane_rules()));
+        assert_eq!(
+            detect_status_from_content_in("pane-rules-test", "esc to interrupt", "opencode"),
+            Status::Unknown
+        );
+        crate::tmux::detect::install_declared_pane_rules(vec![(
+            "opencode".to_string(),
+            vec![DeclaredRule {
+                status: Status::Running,
+                contains: Some("esc to interrupt".to_string()),
+                regex: None,
+            }],
+        )]);
+        assert_eq!(
+            detect_status_from_content_in("pane-rules-test", "esc to interrupt", "opencode"),
+            Status::Running
+        );
+    }
+
+    #[test]
+    fn named_profile_and_direct_ansi_entrypoints_keep_their_boundaries() {
+        assert_eq!(
+            detect_status_from_content_in(
+                "unknown-tool-without-rules",
+                "Processing ⠋",
+                "unknown_tool"
+            ),
+            Status::Idle
+        );
         let pane = "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m";
         assert_eq!(detect_claude_status(pane), Status::Running);
     }

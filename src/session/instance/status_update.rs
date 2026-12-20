@@ -946,12 +946,12 @@ impl Instance {
     }
 
     /// A status read of this session's pane taken now, through its detection manifest, for
-    /// callers outside the poller (`aoe session show`, MCP). `None` when the agent has no
-    /// manifest. `reuse` is a capture the caller already took and how many lines it holds; it is
-    /// used when it covers the manifest's scope. A fresh capture reads `pane` when given, else the
-    /// session's live pane. Returns the detected status (`None` for an
-    /// agent-owned viewer, or for a failed capture with nothing to reuse) and the rule that
-    /// decided it.
+    /// callers outside the poller (`aoe session show`, MCP). `None` when the agent has neither a
+    /// manifest nor configured status rules. `reuse` is a capture the caller already took and
+    /// how many lines it holds; it is used when it covers the manifest's scope. A fresh capture
+    /// reads `pane` when given, else the session's live pane. Returns the detected status (`None`
+    /// for an agent-owned viewer, or for a failed capture with nothing to reuse) and the rule
+    /// that decided it.
     pub(crate) fn detect_pane_now(
         &self,
         profile: &str,

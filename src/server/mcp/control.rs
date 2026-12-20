@@ -43,6 +43,12 @@ const INPUT_LINE_BUSY: &str = "input_line_busy";
 /// The code for a terminal pane whose agent is showing a dialog of its own.
 const AGENT_BLOCKED: &str = "agent_blocked";
 
+/// Refusal for a built-in whose retired pane detector no rule or report replaced.
+const NO_PANE_DETECTOR_REFUSAL: &str =
+    "This built-in agent has no pane detector on the host, so a dialog cannot be ruled out and \
+     nothing was typed. Install and enable its plugin, or add a status rule, then send the \
+     prompt.";
+
 /// Why a `create_session` prompt did not reach a session another one manages.
 const IGNORED_PROMPT: &str =
     "The session is ignored because another session manages it, so nothing was typed. Take \
@@ -895,7 +901,7 @@ impl McpServer {
                 Some(crate::tmux::InputLine::BUSY_MESSAGE.to_string()),
                 Some(INPUT_LINE_BUSY),
             ),
-            PaneReadiness::NoPromptRule => (
+            PaneReadiness::NoPromptRule | PaneReadiness::NoDecision => (
                 false,
                 PromptDelivery::NotReady,
                 Some(
@@ -904,6 +910,12 @@ impl McpServer {
                         .to_string(),
                 ),
                 None,
+            ),
+            PaneReadiness::NoPaneDetector => (
+                false,
+                PromptDelivery::BlockedWaiting,
+                Some(NO_PANE_DETECTOR_REFUSAL.to_string()),
+                Some(AGENT_BLOCKED),
             ),
             PaneReadiness::Gone => (false, PromptDelivery::NotRunning, None, None),
             // A session that just failed to start is not restarted behind the caller's back.
@@ -957,9 +969,10 @@ impl McpServer {
     /// plugin integration declares, or its input box holds a person's draft.
     /// A check that fails to run counts as waiting, as does, for an agent with a status manifest,
     /// a pane that can't be captured. `send` is explicit, so an agent without one
-    /// (`NoPromptRule`) is not refused. A session with no pane to check is refused as not
-    /// running, so `send` never types into a pane that appeared after the check. Otherwise
-    /// answers the pane it checked, for the send.
+    /// (`NoPromptRule`) is not refused, but a built-in whose pane detector was retired
+    /// (`NoPaneDetector`) is. A session with no pane to check is refused as not running, so
+    /// `send` never types into a pane that appeared after the check. Otherwise answers the
+    /// pane it checked, for the send.
     async fn terminal_pane_refusal(
         &self,
         id: &str,
@@ -988,6 +1001,10 @@ impl McpServer {
             PaneReadiness::DeclaredBlock => Err(Box::new(tool_error(
                 AGENT_BLOCKED,
                 TerminalPromptBlocker::DeclaredBlock.to_string(),
+            ))),
+            PaneReadiness::NoPaneDetector => Err(Box::new(tool_error(
+                AGENT_BLOCKED,
+                NO_PANE_DETECTOR_REFUSAL,
             ))),
             readiness if refuses_send(readiness) => Err(Box::new(tool_error(
                 "waiting",
@@ -1071,6 +1088,12 @@ enum PaneReadiness {
     NotYet,
     /// The agent has no detection manifest, so nothing can show it is at its prompt.
     NoPromptRule,
+    /// No detector and no rule decided the screen: a configured rule matched nothing, or an
+    /// owning integration supplied no report. This is missing evidence, not a verdict.
+    NoDecision,
+    /// A built-in whose pane detector was retired has no deciding rule or report, so a
+    /// dialog cannot be ruled out.
+    NoPaneDetector,
     /// The pane could not be captured, so nothing is known about it.
     Unreadable,
     /// The session is gone, stopped or failed.
@@ -1147,7 +1170,19 @@ fn readiness_in(
     let declared = screen.is_some_and(|screen| {
         TerminalPromptBlocker::declared(&instance.blocked_markers(), &screen).is_some()
     });
-    let readiness = readiness_of(detected, input_line, declared);
+    let retired = crate::tmux::status_detection::builtin_retired_pane_detector(
+        &instance.source_profile,
+        &instance.tool,
+        &instance.detect_as,
+    );
+    let readiness = match readiness_of(detected, input_line, declared) {
+        PaneReadiness::NoPromptRule | PaneReadiness::NoDecision if retired => {
+            PaneReadiness::NoPaneDetector
+        }
+        // Other agents without a manifest keep the explicit-send allowance.
+        PaneReadiness::NoDecision => PaneReadiness::NoPromptRule,
+        readiness => readiness,
+    };
     #[cfg(test)]
     crate::tmux::test_helpers::after_input_check(&pane);
     (readiness, Some(receipt))
@@ -1163,6 +1198,7 @@ fn refuses_send(readiness: PaneReadiness) -> bool {
             | PaneReadiness::DeclaredBlock
             | PaneReadiness::Drafted
             | PaneReadiness::Unreadable
+            | PaneReadiness::NoPaneDetector
     )
 }
 
@@ -1183,6 +1219,9 @@ fn readiness_of(
         Some((_, CAPTURE_FAILED_RULE)) => PaneReadiness::Unreadable,
         Some((Some(Status::Waiting), _)) => PaneReadiness::Waiting,
         _ if input_line == crate::tmux::InputLine::Draft => PaneReadiness::Drafted,
+        Some((_, crate::plugin::agent_integration::OWNED_UNAVAILABLE_RULE)) | Some((None, _)) => {
+            PaneReadiness::NoDecision
+        }
         Some((Some(Status::Idle), "ready_prompt" | "live_prompt_box")) => PaneReadiness::AtPrompt,
         Some(_) => PaneReadiness::NotYet,
     }
@@ -1837,6 +1876,156 @@ blocked_markers = ["reached the concurrent session limit"]
         }
     }
 
+    /// A configured Waiting rule and a built-in with no host pane detector both refuse a send
+    /// when the tool has no pane manifest.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn configured_waiting_rule_and_builtin_without_detector_refuse_send_without_a_manifest() {
+        use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession};
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _guard = crate::session::test_support::isolate_app_dir();
+        const PROFILE: &str = "mcp-configured-waiting-rule";
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("opencode".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("proceed?".to_string()),
+            regex: None,
+        }];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+
+        let mut instance =
+            Instance::new("mcp-configured-waiting", "/tmp/aoe-mcp-configured-waiting");
+        instance.tool = "opencode".into();
+        instance.source_profile = PROFILE.into();
+        let session = instance.tmux_session().unwrap();
+        let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "sh", "-c"]
+            .map(str::to_string)
+            .to_vec();
+        args.push("printf 'proceed?\\n'; exec cat".to_string());
+        crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
+        assert!(crate::tmux::tmux_command()
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+        let _cleanup = TmuxTestSession::from_name(session.name());
+        let pane = only_pane_id(session.name());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !session
+            .try_capture_pane_in(&pane, 0)
+            .is_ok_and(|screen| screen.contains("proceed?"))
+        {
+            assert!(std::time::Instant::now() < deadline, "the question shows");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));
+        assert_eq!(readiness, PaneReadiness::Waiting);
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        let (sent, _, _, _) = McpServer::new(state)
+            .deliver_terminal_prompt(&instance.id, "typed-by-create".into(), readiness, checked)
+            .await;
+        assert!(!sent);
+        let screen = crate::tmux::tmux_command()
+            .args(["capture-pane", "-p", "-t", &pane])
+            .output()
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&screen.stdout).contains("typed-by-create"),
+            "nothing was typed"
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        let refusal = McpServer::new(state)
+            .terminal_pane_refusal(&instance.id)
+            .await
+            .expect_err("a configured Waiting rule refuses the send");
+        assert_eq!(refusal.is_error, Some(true));
+
+        // A configured rule that matches nothing leaves no decision, so the retired
+        // detector still refuses the explicit send.
+        const NO_MATCH: &str = "mcp-configured-no-match";
+        let _no_match = crate::tmux::status_rules::ProfileRegistryGuard::take(NO_MATCH);
+        let mut unmatched = crate::session::Config::default();
+        unmatched
+            .agents
+            .entry("opencode".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("not on this screen".to_string()),
+            regex: None,
+        }];
+        crate::tmux::status_rules::install_from_config(NO_MATCH, &unmatched);
+        instance.source_profile = NO_MATCH.into();
+        let (readiness, _) = readiness_in(&instance, &session, Some(pane.clone()));
+        assert_eq!(readiness, PaneReadiness::NoPaneDetector);
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        let refusal = McpServer::new(state)
+            .terminal_pane_refusal(&instance.id)
+            .await
+            .expect_err("no matching rule refuses the send");
+        assert_eq!(
+            refusal.structured_content.as_ref().unwrap()["code"],
+            AGENT_BLOCKED
+        );
+
+        // A hook-driven built-in that never had a pane detector keeps the explicit-send
+        // path, because nothing of its own was retired.
+        const UNRELATED: &str = "mcp-pluginless-hook-driven";
+        let _unrelated = crate::tmux::status_rules::ProfileRegistryGuard::take(UNRELATED);
+        instance.source_profile = UNRELATED.into();
+        instance.tool = "kimi".into();
+        let (readiness, _) = readiness_in(&instance, &session, Some(pane.clone()));
+        assert_eq!(readiness, PaneReadiness::NoPromptRule);
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        McpServer::new(state)
+            .terminal_pane_refusal(&instance.id)
+            .await
+            .expect("an unrelated hook-driven built-in keeps explicit send");
+
+        const NO_RULES: &str = "mcp-pluginless-builtin";
+        let _no_rules = crate::tmux::status_rules::ProfileRegistryGuard::take(NO_RULES);
+        instance.source_profile = NO_RULES.into();
+        instance.tool = "opencode".into();
+        let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));
+        assert_eq!(readiness, PaneReadiness::NoPaneDetector);
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        let (sent, _, _, _) = McpServer::new(state)
+            .deliver_terminal_prompt(
+                &instance.id,
+                "typed-without-rules".into(),
+                readiness,
+                checked,
+            )
+            .await;
+        assert!(!sent);
+        let screen = crate::tmux::tmux_command()
+            .args(["capture-pane", "-p", "-t", &pane])
+            .output()
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&screen.stdout).contains("typed-without-rules"),
+            "nothing was typed"
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        let refusal = McpServer::new(state)
+            .terminal_pane_refusal(&instance.id)
+            .await
+            .expect_err("a built-in without a pane detector refuses the send");
+        assert_eq!(refusal.is_error, Some(true));
+        let content = refusal.structured_content.as_ref().unwrap();
+        assert_eq!(content["code"], AGENT_BLOCKED);
+        assert_eq!(content["message"], NO_PANE_DETECTOR_REFUSAL);
+    }
+
     #[test]
     fn only_a_prompt_box_rule_reads_as_at_the_prompt() {
         use crate::tmux::InputLine::{Draft, Empty, Unknown};
@@ -1910,6 +2099,16 @@ blocked_markers = ["reached the concurrent session limit"]
                 Drafted,
                 true,
             ),
+            (
+                Some((
+                    Some(Status::Unknown),
+                    crate::plugin::agent_integration::OWNED_UNAVAILABLE_RULE,
+                )),
+                Unknown,
+                NoDecision,
+                false,
+            ),
+            (Some((None, "no_rule")), Unknown, NoDecision, false),
             (Some((None, CAPTURE_FAILED_RULE)), Draft, Unreadable, true),
         ];
         for (detected, input_line, want, refused) in cases {
@@ -1920,6 +2119,8 @@ blocked_markers = ["reached the concurrent session limit"]
             );
             assert_eq!(refuses_send(want), refused, "{want:?}");
         }
+        assert!(refuses_send(NoPaneDetector));
+        assert!(!refuses_send(NoDecision));
     }
 
     /// The codes a caller acts on pass through, the rest are named by status, and a

@@ -1510,8 +1510,9 @@ pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
     for plugin in registry.active() {
         for entry in &plugin.manifest.agent_integrations {
             if entry.command.is_none()
-                || reserved_builtin(&entry.tool).is_some()
                 || !launch_declaration_applies(plugin, entry)
+                || (reserved_builtin(&entry.tool).is_some()
+                    && !builtin_accepts_declared_pane_rules(&entry.tool))
             {
                 continue;
             }
@@ -1534,6 +1535,15 @@ pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
             .map(|(tool, rules)| (tool.to_string(), rules))
             .collect(),
     );
+}
+
+/// A built-in with no host pane detector can take a plugin's declared rules;
+/// built-ins with a core manifest or pane parser keep precedence.
+fn builtin_accepts_declared_pane_rules(tool: &str) -> bool {
+    crate::agents::native_definition(tool).is_some_and(|agent| {
+        !crate::tmux::status_detection::has_builtin_pane_detector(agent)
+            && !crate::tmux::detect::has_manifest(tool)
+    })
 }
 
 fn pane_rule(
@@ -2522,7 +2532,92 @@ pub fn prompt_nonce(
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) fn install_test_integration(plugin_id: &str, tool: &str) {
+        let manifest = format!(
+            r#"
+id = "{plugin_id}"
+name = "Integration test"
+version = "1.0.0"
+api_version = 19
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+provider_versions = ["^18"]
+replies = true
+"#
+        );
+        install_test_manifest(plugin_id, &manifest);
+    }
+
+    pub(crate) fn install_test_manifest(plugin_id: &str, manifest: &str) {
+        install_test_manifest_with(plugin_id, manifest, &["session.integration"]);
+    }
+
+    pub(crate) fn install_test_manifest_with(
+        plugin_id: &str,
+        manifest: &str,
+        capabilities: &[&str],
+    ) {
+        use crate::session::{CapabilityGrant, PluginConfig};
+
+        let dir = super::super::plugins_dir().unwrap().join(plugin_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        // A reserved id loads only as a local dev plugin.
+        let reserved = aoe_plugin_api::PluginId::new(plugin_id.to_owned())
+            .unwrap()
+            .is_reserved_namespace();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                plugin_id.to_string(),
+                PluginConfig {
+                    dev: reserved,
+                    source: reserved.then(|| "local".to_owned()),
+                    grant: Some(CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+                        env_policy: None,
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..PluginConfig::default()
+                },
+            );
+        })
+        .unwrap();
+    }
+
+    pub(crate) fn snapshot() -> AgentIntegrationSnapshot {
+        AgentIntegrationSnapshot {
+            schema_version: 1,
+            instance_id: "host-test".into(),
+            provider_version: "18.11.1".into(),
+            provider_session_id: "provider-session".into(),
+            writer_pid: std::process::id(),
+            launch_id: None,
+            revision: 1,
+            status: AgentIntegrationStatus::Waiting,
+            reply_keys: vec!["F12".into()],
+            prompt: Some(AgentIntegrationPrompt::Approval {
+                id: "approval".into(),
+                title: "Run command?".into(),
+                allow_always: false,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::{
+        install_test_integration, install_test_manifest, install_test_manifest_with, snapshot,
+    };
     use super::*;
 
     use std::time::SystemTime;
@@ -2562,7 +2657,10 @@ sandbox = "{sandbox}"
         declared_agent(registry, "example-helper", std::iter::empty()).unwrap()
     }
 
-    fn pane_rule_plugins(declarations: &[(&str, &str)]) -> Vec<super::super::LoadedPlugin> {
+    fn pane_rule_plugins_for(
+        tool: &str,
+        declarations: &[(&str, &str)],
+    ) -> Vec<super::super::LoadedPlugin> {
         declarations
             .iter()
             .map(|(id, detection)| super::super::LoadedPlugin {
@@ -2574,8 +2672,8 @@ version = "1.0.0"
 api_version = 39
 capabilities = ["session.integration"]
 [[agent_integrations]]
-tool = "helper"
-command = "helper"
+tool = "{tool}"
+command = "{tool}"
 provider_versions = [">=1.0.0"]
 {detection}
 "#
@@ -2590,6 +2688,39 @@ provider_versions = [">=1.0.0"]
                 granted: true,
             })
             .collect()
+    }
+
+    fn pane_rule_plugins(declarations: &[(&str, &str)]) -> Vec<super::super::LoadedPlugin> {
+        pane_rule_plugins_for("helper", declarations)
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn retired_builtins_accept_declared_pane_rules() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        for tool in ["opencode", "prime-agent"] {
+            let _registry = super::super::install_test_registry(pane_rule_plugins_for(
+                tool,
+                &[(
+                    "agent-of-empires.retired-test",
+                    "[agent_integrations.detection]\nmode = \"native_or_pane\"\n\
+                     [[agent_integrations.detection.pane]]\nstatus = \"running\"\ncontains = \"esc to interrupt\"\n",
+                )],
+            ));
+            let plan = crate::tmux::DetectionPlan::for_manifest("pane-rules-test", tool, tool)
+                .expect("a retired built-in accepts a plugin's pane rules");
+            let detection =
+                plan.detect("esc to interrupt", &crate::tmux::Observation::new("", None));
+            assert_eq!(detection.status, Some(crate::session::Status::Running));
+            assert_eq!(
+                crate::tmux::status_detection::detect_status_from_content_in(
+                    "pane-rules-test",
+                    "esc to interrupt",
+                    tool,
+                ),
+                crate::session::Status::Running
+            );
+        }
     }
 
     #[test]
@@ -3064,25 +3195,6 @@ provider_versions = ["^18"]
         );
     }
 
-    fn install_test_integration(plugin_id: &str, tool: &str) {
-        let manifest = format!(
-            r#"
-id = "{plugin_id}"
-name = "Integration test"
-version = "1.0.0"
-api_version = 19
-capabilities = ["session.integration"]
-
-[[agent_integrations]]
-tool = "{tool}"
-command = "{tool}"
-provider_versions = ["^18"]
-replies = true
-"#
-        );
-        install_test_manifest(plugin_id, &manifest);
-    }
-
     /// A status integration that also declares pane rules, so a missing report
     /// leaves the session on its pane.
     fn install_pane_rule_test_integration(plugin_id: &str, tool: &str) {
@@ -3134,41 +3246,6 @@ send_keys_enter_delay_ms = {delay_ms}
 "#
         );
         install_test_manifest(plugin_id, &manifest);
-    }
-
-    fn install_test_manifest(plugin_id: &str, manifest: &str) {
-        install_test_manifest_with(plugin_id, manifest, &["session.integration"]);
-    }
-
-    fn install_test_manifest_with(plugin_id: &str, manifest: &str, capabilities: &[&str]) {
-        use crate::session::{CapabilityGrant, PluginConfig};
-
-        let dir = super::super::plugins_dir().unwrap().join(plugin_id);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
-        // A reserved id loads only as a local dev plugin.
-        let reserved = aoe_plugin_api::PluginId::new(plugin_id.to_owned())
-            .unwrap()
-            .is_reserved_namespace();
-        crate::session::update_config(|config| {
-            config.plugins.insert(
-                plugin_id.to_string(),
-                PluginConfig {
-                    dev: reserved,
-                    source: reserved.then(|| "local".to_owned()),
-                    grant: Some(CapabilityGrant {
-                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
-                            manifest.as_bytes(),
-                        ),
-                        capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
-                        env_policy: None,
-                        granted_at: crate::time::Timestamp::now(),
-                    }),
-                    ..PluginConfig::default()
-                },
-            );
-        })
-        .unwrap();
     }
 
     #[test]
@@ -4422,25 +4499,6 @@ api_version = 36
         assert!(validate_response(&prompt, &answer("wrong", "SQLite")).is_err());
         assert!(validate_response(&prompt, &answer("db", "unknown")).is_err());
     }
-    fn snapshot() -> AgentIntegrationSnapshot {
-        AgentIntegrationSnapshot {
-            schema_version: 1,
-            instance_id: "host-test".into(),
-            provider_version: "18.11.1".into(),
-            provider_session_id: "provider-session".into(),
-            writer_pid: std::process::id(),
-            launch_id: None,
-            revision: 1,
-            status: AgentIntegrationStatus::Waiting,
-            reply_keys: vec!["F12".into()],
-            prompt: Some(AgentIntegrationPrompt::Approval {
-                id: "approval".into(),
-                title: "Run command?".into(),
-                allow_always: false,
-            }),
-        }
-    }
-
     #[test]
     fn consent_lines_escape_nested_values() {
         use aoe_plugin_api::agent_integration::{AgentLaunchDeclaration, AgentReplyDeclaration};
