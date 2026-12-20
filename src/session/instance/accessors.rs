@@ -685,14 +685,22 @@ impl Instance {
         let words = parse_launch_command(&self.get_tool_command())
             .zip(shell_words::split(&self.extra_args).ok())
             .map(|(parsed, extra)| [parsed.words, extra].concat());
-        self.effective_agent(|agent| {
+        let allowed = |agent: &crate::agents::AgentDef| {
             let argv = agent.managed_argv_table();
             (argv.hook_disabling.is_empty() && argv.hook_disabling_unless.is_empty())
                 || words
                     .as_deref()
                     .is_some_and(|words| hook_publisher_allowed(agent, words))
-        })
-        .unwrap_or(true)
+        };
+        // A declaration answers only when it declares its argv; otherwise the
+        // native agent its command resolves to keeps its hook rules.
+        self.declared_agent()
+            .and_then(|declared| {
+                declared
+                    .with_definition(|agent| agent.managed_argv.is_some().then(|| allowed(agent)))
+                    .flatten()
+            })
+            .unwrap_or_else(|| self.default_selector_agent().is_none_or(allowed))
     }
 
     pub(super) fn resolved_session_support(

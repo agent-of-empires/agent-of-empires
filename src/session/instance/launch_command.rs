@@ -1400,7 +1400,7 @@ impl Instance {
     /// The effective agent definition: a declaration answers for its tool, otherwise the
     /// native definition, then the legacy selector one. Managed validation resolves the same
     /// way, so launch filtering and validation read one agent.
-    pub(super) fn effective_agent<R>(
+    fn effective_agent<R>(
         &self,
         use_agent: impl FnOnce(&crate::agents::AgentDef<'_>) -> R,
     ) -> Option<R> {
