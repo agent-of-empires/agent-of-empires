@@ -2169,7 +2169,7 @@ impl SessionService {
         );
         let code = error
             .downcast_ref::<TerminalPromptBlocker>()
-            .map(|blocker| blocker.code());
+            .map(|blocker| blocker.code().as_str());
         if matches!(
             code,
             Some("agent_folder_not_trusted" | "agent_folder_trust_refused")
@@ -3978,14 +3978,15 @@ impl TerminalPromptBlocker {
             .then_some(Self::DeclaredBlock)
     }
 
-    pub(crate) fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> crate::daemon::ApiErrorCode {
+        use crate::daemon::ApiErrorCode;
         match self {
-            Self::FolderNotTrusted => "agent_folder_not_trusted",
-            Self::FolderTrustRefused => "agent_folder_trust_refused",
-            Self::BypassNotAccepted => "agent_bypass_not_accepted",
-            Self::AgentWaiting => "agent_waiting",
-            Self::InputLineBusy => crate::daemon::ApiErrorCode::InputLineBusy.as_str(),
-            Self::DeclaredBlock => crate::daemon::ApiErrorCode::AgentBlocked.as_str(),
+            Self::FolderNotTrusted => ApiErrorCode::AgentFolderNotTrusted,
+            Self::FolderTrustRefused => ApiErrorCode::AgentFolderTrustRefused,
+            Self::BypassNotAccepted => ApiErrorCode::AgentBypassNotAccepted,
+            Self::AgentWaiting => ApiErrorCode::AgentWaiting,
+            Self::InputLineBusy => ApiErrorCode::InputLineBusy,
+            Self::DeclaredBlock => ApiErrorCode::AgentBlocked,
         }
     }
 }
@@ -7264,6 +7265,64 @@ blocked_markers = ["reached the concurrent session limit"]
             pane_text(&pane)
         );
         assert!(!crate::tmux::utils::strip_ansi(&pane_text(&pane)).contains("hello"));
+    }
+
+    /// A later message is not typed into Claude's trust question, where Enter exits it. A screen
+    /// that only quotes the question, or one still loading, gets the message.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_live_send_is_refused_only_in_front_of_the_trust_question() {
+        use crate::server::api::sessions::{send_terminal_message, SendKeysError, SendPane};
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let quoted = format!("{TRUST_DIALOG_CAPTURE}\n  ? for shortcuts\n");
+        for (case, screen, shown, refused) in [
+            (
+                "asked",
+                TRUST_DIALOG_CAPTURE,
+                "Yes, I trust this folder",
+                true,
+            ),
+            ("quoted", quoted.as_str(), "for shortcuts", false),
+            ("slow", "loading\n", "loading", false),
+        ] {
+            let id = format!("sess-trust-{case}");
+            let mut inst = terminal_turn_instance(&id, &format!("term-trust-{case}"), "unused");
+            inst.tool = "claude".into();
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                &inst.source_profile,
+                vec![inst.clone()],
+            );
+            let file = dir.path().join(case);
+            std::fs::write(&file, screen).unwrap();
+            let script = format!("cat '{}'; exec cat", file.display());
+            let pane = start_terminal_pane(&inst, &script, false);
+            wait_for_pane(&pane, |screen| screen.contains(shown));
+            let state = crate::server::test_support::build_test_app_state(vec![inst]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+            let service = &state.session_service;
+            let message = "hello".to_string();
+            let sent =
+                send_terminal_message(service, &id, message, false, false, SendPane::LIVE).await;
+
+            if refused {
+                assert!(matches!(
+                    sent.map_err(|e| e.error),
+                    Err(SendKeysError::FirstRunDialog(
+                        TerminalPromptBlocker::FolderNotTrusted
+                    ))
+                ));
+                assert!(!pane_text(&pane).contains("hello"), "{case}");
+            } else {
+                assert!(sent.is_ok(), "{case}: {}", pane_text(&pane));
+                wait_for_pane(&pane, |screen| screen.contains("hello"));
+            }
+        }
     }
 
     /// The failure write holds the reload gate through persistence, so a

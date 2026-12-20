@@ -48,6 +48,7 @@ pub enum ApiErrorCode {
     /// A structured session's worker did not come up, or was lost.
     WorkerNotReady,
     LaunchIndeterminate,
+    RestoredShellCollision,
     ManagedResumeRefused(ManagedResumeCause),
     StartFailed,
     SandboxLoginRequired,
@@ -100,6 +101,14 @@ pub enum ApiErrorCode {
     InputLineBusy,
     /// The terminal agent is showing a dialog of its own instead of accepting input.
     AgentBlocked,
+    /// Claude Code is asking whether to trust the Session's folder.
+    AgentFolderNotTrusted,
+    /// The same question although pre-trust was in effect.
+    AgentFolderTrustRefused,
+    /// Claude Code is asking to accept Bypass Permissions mode.
+    AgentBypassNotAccepted,
+    /// The agent is waiting on a dialog or question its status rules recognize.
+    AgentWaiting,
     SessionArchived,
     SessionTrashed,
     /// A conditional diff-base write named a generation that is no longer current.
@@ -204,6 +213,7 @@ impl ApiErrorCode {
             Self::ResumeFailed => "resume_failed",
             Self::WorkerNotReady => "worker_not_ready",
             Self::LaunchIndeterminate => "launch_indeterminate",
+            Self::RestoredShellCollision => "restored_shell_collision",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
             Self::SandboxLoginRequired => "sandbox_login_required",
             Self::SandboxLoginUnsupported => "sandbox_login_unsupported",
@@ -246,6 +256,10 @@ impl ApiErrorCode {
             Self::RenameBranchNotTied => "rename_branch_not_tied",
             Self::InputLineBusy => "input_line_busy",
             Self::AgentBlocked => "agent_blocked",
+            Self::AgentFolderNotTrusted => "agent_folder_not_trusted",
+            Self::AgentFolderTrustRefused => "agent_folder_trust_refused",
+            Self::AgentBypassNotAccepted => "agent_bypass_not_accepted",
+            Self::AgentWaiting => "agent_waiting",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
@@ -320,6 +334,7 @@ impl ApiErrorCode {
             | Self::PinNamespaceBusy
             | Self::ResumeFailed
             | Self::LaunchIndeterminate
+            | Self::RestoredShellCollision
             | Self::ManagedResumeRefused(_)
             | Self::SandboxMigrationDeferred
             | Self::PurgeFailed
@@ -345,6 +360,10 @@ impl ApiErrorCode {
             | Self::RenameBranchProtected
             | Self::InputLineBusy
             | Self::AgentBlocked
+            | Self::AgentFolderNotTrusted
+            | Self::AgentFolderTrustRefused
+            | Self::AgentBypassNotAccepted
+            | Self::AgentWaiting
             | Self::SessionArchived
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
@@ -498,6 +517,7 @@ impl ApiErrorCode {
             b"resume_failed" => Self::ResumeFailed,
             b"worker_not_ready" => Self::WorkerNotReady,
             b"launch_indeterminate" => Self::LaunchIndeterminate,
+            b"restored_shell_collision" => Self::RestoredShellCollision,
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
             b"no_revive" => Self::NoRevive,
             b"creation_trust_changed" => Self::CreationTrustChanged,
@@ -537,6 +557,10 @@ impl ApiErrorCode {
             b"rename_branch_not_tied" => Self::RenameBranchNotTied,
             b"input_line_busy" => Self::InputLineBusy,
             b"agent_blocked" => Self::AgentBlocked,
+            b"agent_folder_not_trusted" => Self::AgentFolderNotTrusted,
+            b"agent_folder_trust_refused" => Self::AgentFolderTrustRefused,
+            b"agent_bypass_not_accepted" => Self::AgentBypassNotAccepted,
+            b"agent_waiting" => Self::AgentWaiting,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
@@ -929,6 +953,7 @@ mod tests {
             WorkerNotReady,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
             LaunchIndeterminate,
+            RestoredShellCollision,
             NoRevive,
             CreationTrustChanged,
             CreationCancelled,
@@ -955,6 +980,10 @@ mod tests {
             SessionNotRunning,
             InputLineBusy,
             AgentBlocked,
+            AgentFolderNotTrusted,
+            AgentFolderTrustRefused,
+            AgentBypassNotAccepted,
+            AgentWaiting,
             SessionArchived,
             SessionTrashed,
             DiffBaseSuperseded,

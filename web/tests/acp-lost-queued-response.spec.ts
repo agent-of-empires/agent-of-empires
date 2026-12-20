@@ -86,3 +86,38 @@ test("a disconnected POST retries the queued submission with the same ID", async
   await expect(page.getByRole("button", { name: "Stop" })).toHaveCount(0);
   await expect(page.getByText("queued after disconnect")).toHaveCount(1);
 });
+
+test("a queued prompt whose enqueue reply is lost leaves the queue once the Daemon has sent it", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    title: "story-lost-enqueue-response",
+    initialEvents: [{ AcpSessionAssigned: { acp_session_id: "acp-story" } }],
+  });
+  const text = "Also update the changelog";
+  const ids: string[] = [];
+  let sent = false;
+  await page.route("**/api/sessions/*/acp/prompt", (r) => r.fulfill({ status: 503, body: "worker_not_ready" }));
+  await page.route("**/api/sessions/*/queue", async (r) => {
+    if (r.request().method() === "GET") return r.fulfill({ json: [] });
+    if (r.request().method() !== "POST") return r.fallback();
+    const { id } = r.request().postDataJSON() as { id: string };
+    ids.push(id);
+    if (!sent) return r.abort("connectionreset");
+    await r.fulfill({ json: { id, delivered: true } });
+  });
+  await openStructuredSession(page, mock);
+
+  const composer = page.getByRole("textbox", { name: /Send a message/i });
+  await composer.fill(text);
+  await composer.press("Enter");
+  const failed = page.getByText(/Couldn't queue your message on the server/);
+  await expect(failed).toBeVisible();
+  await expect(page.getByTestId("queued-strip-header")).toBeVisible();
+
+  sent = true;
+  mock.pushEvents([{ UserPromptSent: { text, prompt_id: ids[0] } }]);
+
+  await expect(page.getByTestId("queued-strip-header")).toHaveCount(0);
+  await expect(failed).toHaveCount(0);
+  await expect(page.getByText(text)).toHaveCount(1);
+  expect(ids).toEqual([ids[0], ids[0]]);
+});

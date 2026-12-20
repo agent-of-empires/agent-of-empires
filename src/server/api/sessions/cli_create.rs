@@ -1,6 +1,7 @@
 //! Daemon-side selection for CLI creation requests.
 
 use anyhow::{bail, Context, Result};
+use aoe_daemon_client::{lookup_session, SessionLookupError};
 
 use crate::daemon::CreateSessionBody;
 use crate::session::Instance;
@@ -14,7 +15,43 @@ pub(crate) fn resolve_cli_session<'a>(
         .iter()
         .filter(|row| row.effective_profile() == profile)
         .collect();
-    Ok(*crate::cli::resolve_session(selector, &rows)?)
+    lookup_session(selector, rows.iter().copied().enumerate())
+        .map(|(_, row)| row)
+        .map_err(|error| selection_error(error, selector))
+}
+
+fn selection_error(error: SessionLookupError, selector: &str) -> anyhow::Error {
+    let printable = |ch: char| !ch.is_control();
+    match error {
+        SessionLookupError::NotFound => {
+            let mut message = String::from("Session not found: ");
+            message.extend(selector.chars().filter(|ch| printable(*ch)));
+            anyhow::anyhow!(message)
+        }
+        SessionLookupError::Ambiguous { count, candidates } => {
+            let mut lines: Vec<_> = candidates
+                .into_iter()
+                .map(|(mut id, mut title)| {
+                    id.retain(printable);
+                    title.retain(printable);
+                    format!("  {id} ({title})")
+                })
+                .collect();
+            lines.sort_unstable();
+            if count > lines.len() {
+                lines.push(format!("  ({} more)", count - lines.len()));
+            }
+            anyhow::anyhow!(
+                "Ambiguous session identifier {:?} matches {} sessions:\n{}\nUse a longer prefix or the full ID.",
+                selector,
+                count,
+                lines.join("\n")
+            )
+        }
+        SessionLookupError::ProfileNotFound(_) => {
+            unreachable!("lookup_session searches only the supplied rows")
+        }
+    }
 }
 
 /// A tool this Daemon cannot run: its featured plugin is missing, or `--remote` holds its dev plugin.
@@ -1145,6 +1182,29 @@ mod parent_sandbox_tests {
     use super::*;
 
     #[test]
+    fn cli_parent_ambiguity_lists_only_candidates_in_the_selected_profile() {
+        let row = |id: &str, title: &str, profile: &str| {
+            let mut row = Instance::new(title, "/repo");
+            row.id = id.into();
+            row.source_profile = profile.into();
+            row
+        };
+        let rows = [
+            row("pick-z", "last", "work"),
+            row("pick-a", "fi\x1brst", "work"),
+            row("fallback", "pick", "work"),
+            row("pick", "private", "other"),
+        ];
+
+        let refused = resolve_cli_parent(&rows, "work", "pick", None).unwrap_err();
+        assert_eq!(refused.code(), "parent_not_found");
+        assert_eq!(
+            refused.to_string(),
+            "Ambiguous session identifier \"pick\" matches 2 sessions:\n  pick-a (first)\n  pick-z (last)\nUse a longer prefix or the full ID."
+        );
+    }
+
+    #[test]
     fn a_sandboxed_parent_is_refused_only_for_a_known_host_child() {
         let mut boxed = Instance::new("boxed", "/repo");
         boxed.id = "boxed-id".into();
@@ -1182,6 +1242,7 @@ mod parent_sandbox_tests {
         .unwrap();
 
         let mut sandboxed = Instance::new("boxed-src", project.path().to_str().unwrap());
+        sandboxed.id = "boxed-src-session".into();
         sandboxed.source_profile = "test".into();
         sandboxed.tool = "claude-personal".into();
         sandboxed.sandbox_info = Some(
@@ -1194,16 +1255,24 @@ mod parent_sandbox_tests {
             }))
             .unwrap(),
         );
-        let state = crate::server::test_support::build_test_app_state(vec![sandboxed.clone()]);
+        let mut other_profile = Instance::new("other", project.path().to_str().unwrap());
+        other_profile.id = "boxed-src".into();
+        other_profile.source_profile = "other".into();
+        let state =
+            crate::server::test_support::build_test_app_state(vec![other_profile, sandboxed]);
         let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
             "path": project.path(),
             "tool": "",
             "profile": "test",
-            "cli": { "fork_source": sandboxed.id },
+            "cli": { "fork_source": "boxed-src" },
         }))
         .unwrap();
 
         let (resolved, _) = resolve_cli_creation(&state, body, "test").await.unwrap();
+        assert_eq!(
+            resolved.fork_session_id.as_deref(),
+            Some("boxed-src-session")
+        );
         assert!(resolved.sandbox);
         assert_eq!(resolved.sandbox_image.as_deref(), Some("custom-fork-img:1"));
         assert_eq!(resolved.extra_env, vec!["EXTRA_VAR=from_parent"]);

@@ -3093,6 +3093,184 @@ describe("server queue", () => {
     hook.unmount();
   });
 
+  describe("a queued row whose enqueue reply was lost", () => {
+    const FAILED = "Couldn't queue your message on the server; it may not send. Remove it and try again.";
+    const showRow = (id: string, extra: object = {}) =>
+      lastSocket().message({
+        kind: "transcript_delta",
+        seq: 1,
+        delta: { Append: { id, kind: "user_prompt", text: "hello", at: "2026-01-01T00:00:00Z", ...extra } },
+      });
+    const showSent = (id: string, extra: object = {}) =>
+      act(async () => {
+        lastSocket().message({
+          session_id: "s",
+          seq: 1,
+          event: { UserPromptSent: { text: "hello", prompt_id: id } },
+        });
+        showRow(id, extra);
+      });
+    let queueList: () => Response | Promise<Response>;
+    beforeEach(() => {
+      queueList = () => json([]);
+    });
+
+    // Sends through the /queue fallback and holds its reply; `queueReply` answers each POST in turn.
+    async function sendHeld(sessionId: string, queueReply: (() => Response | Promise<Response>)[]) {
+      const first = Promise.withResolvers<void>();
+      calls = installAcpFakes(({ url, method }) => {
+        if (url.includes("/acp/prompt")) return new Response("worker_not_ready", { status: 503 });
+        if (!url.endsWith("/queue")) return undefined;
+        if (method === "GET") return queueList();
+        const reply = queueReply.shift()!;
+        return posts("/queue").length > 1 ? reply() : first.promise.then(reply);
+      });
+      const hook = await openSession(sessionId);
+      act(() => void hook.result.current.sendPrompt("hello"));
+      await waitFor(() => expect(posts("/queue")).toHaveLength(1));
+      const queued = () => hook.result.current.state.queuedPrompts;
+      const id = queued()[0]!.id;
+      return { hook, id, queued, answer: () => act(async () => first.resolve()) };
+    }
+    const lost = () => {
+      throw new TypeError("Failed to fetch");
+    };
+    const delivered = () => json({ id: "any", delivered: true });
+
+    it.each([
+      ["after the reply was lost", false, {}],
+      ["before the reply was lost", true, {}],
+      ["as part of a merged prompt", false, { merged: true }],
+    ])("leaves the queue once the Daemon confirms the prompt the transcript shows, %s", async (_label, early, opts) => {
+      const { hook, id, queued, answer } = await sendHeld(`sess-lost-enqueue-${early}-${"merged" in opts}`, [
+        lost,
+        delivered,
+      ]);
+      const show = () => ("merged" in opts ? showSent("lead", { merged_prompt_ids: [id] }) : showSent(id));
+      if (early) {
+        await show();
+        // The enqueue is still out, so nothing is decided yet.
+        expect(queued()).toMatchObject([{ id, pending: true }]);
+        expect(posts("/queue")).toHaveLength(1);
+        await answer();
+      } else {
+        await answer();
+        await waitFor(() => expect(hook.result.current.state.interactionError?.message).toBe(FAILED));
+        expect(queued()).toMatchObject([{ id, pending: true }]);
+        await show();
+      }
+      await waitFor(() => expect(queued()).toEqual([]));
+      expect(posts("/queue").map((c) => JSON.parse(c.body!).id)).toEqual([id, id]);
+      await waitFor(() => expect(hook.result.current.state.interactionError).toBeNull());
+      hook.unmount();
+    });
+
+    it("stays queued when its transcript row is from a handoff the worker never took", async () => {
+      let id = "";
+      const requeued = () => {
+        const saved = { id, seq: 1, text: "hello", created_at: "2026-01-01T00:00:00.000Z" };
+        queueList = () => json([saved]);
+        return json(saved);
+      };
+      const sent = await sendHeld("sess-lost-enqueue-requeue", [lost, lost, requeued]);
+      id = sent.id;
+      await showSent(id);
+      await sent.answer();
+      await waitFor(() => expect(posts("/queue")).toHaveLength(2));
+      await flushAsync();
+      expect(sent.queued()).toMatchObject([{ id, pending: true }]);
+
+      // The next turn change asks again.
+      await act(async () =>
+        lastSocket().message({ session_id: "s", seq: 2, event: { Stopped: { reason: "end_turn" } } }),
+      );
+      await waitFor(() => expect(posts("/queue")).toHaveLength(3));
+      await waitFor(() => expect(sent.queued()[0]!.pending).toBeFalsy());
+      await flushAsync();
+      expect(sent.queued()).toMatchObject([{ id, text: "hello" }]);
+      sent.hook.unmount();
+    });
+
+    it.each([
+      ["delivered", { id: "any", delivered: true }],
+      ["cleared", { id: "any", cleared: true }],
+    ])("does not come back from a queue list read before the Daemon answered %s", async (outcome, answered) => {
+      const { hook, id, queued, answer } = await sendHeld(`sess-lost-enqueue-stale-${outcome}`, [
+        lost,
+        () => json(answered),
+      ]);
+      await answer();
+      const listed = Promise.withResolvers<void>();
+      const stale = Promise.withResolvers<void>();
+      queueList = () => {
+        queueList = () => json([]);
+        listed.resolve();
+        const read = [{ id, seq: 1, text: "hello", created_at: "2026-01-01T00:00:00.000Z" }];
+        return stale.promise.then(() => json(read));
+      };
+      await showSent(id);
+      await listed.promise;
+      await waitFor(() => expect(queued()).toEqual([]));
+      await act(async () => stale.resolve());
+      await flushAsync();
+      expect(queued()).toEqual([]);
+      hook.unmount();
+    });
+
+    it("still shows a row the Daemon holds because it could not confirm its delivery", async () => {
+      const asked = Promise.withResolvers<void>();
+      const { hook, id, queued, answer } = await sendHeld("sess-lost-enqueue-held", [
+        lost,
+        () => asked.promise.then(() => json({ id: "any", delivery_unknown: true })),
+      ]);
+      await answer();
+      const held = { id, seq: 1, text: "hello", created_at: "2026-01-01T00:00:00.000Z", held: true };
+      queueList = () => json([held]);
+      await showSent(id);
+      await waitFor(() => expect(queued()).toMatchObject([{ id, held: true }]));
+      await waitFor(() => expect(posts("/queue")).toHaveLength(2));
+      await act(async () => asked.resolve());
+      await waitFor(() => expect(hook.result.current.state.interactionError?.message).toMatch(/could not confirm/));
+      await waitFor(() => expect(queued()).toMatchObject([{ id, held: true }]));
+      hook.unmount();
+    });
+
+    it("keeps the notice of another row whose enqueue failed", async () => {
+      const second = Promise.withResolvers<void>();
+      const { hook, id, queued, answer } = await sendHeld("sess-lost-enqueue-two", [
+        lost,
+        () => second.promise.then(lost),
+        delivered,
+        delivered,
+      ]);
+      const notice = () => hook.result.current.state.interactionError?.message;
+      await answer();
+      await waitFor(() => expect(notice()).toBe(FAILED));
+      act(() => void hook.result.current.sendPrompt("other"));
+      await waitFor(() => expect(posts("/queue")).toHaveLength(2));
+      await showSent(queued()[1]!.id);
+      await act(async () => second.resolve());
+      await waitFor(() => expect(queued().map((q) => q.id)).toEqual([id]));
+      await flushAsync();
+      expect(notice()).toBe(FAILED);
+
+      await act(async () => showRow(id));
+      await waitFor(() => expect(queued()).toEqual([]));
+      await waitFor(() => expect(notice()).toBeUndefined());
+      hook.unmount();
+    });
+
+    it("is not asked about again once its enqueue was answered", async () => {
+      const { hook, id, queued, answer } = await sendHeld("sess-answered-enqueue", [delivered]);
+      await showSent(id);
+      await answer();
+      await waitFor(() => expect(queued()).toEqual([]));
+      await flushAsync();
+      expect(posts("/queue")).toHaveLength(1);
+      hook.unmount();
+    });
+  });
+
   it("retries an explicit edit made before a lost enqueue reply", async () => {
     const sessionId = "sess-edit-before-lost-reply";
     const hook = await openSession(sessionId);

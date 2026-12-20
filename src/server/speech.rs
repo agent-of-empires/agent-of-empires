@@ -25,6 +25,8 @@ const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 const MAX_HINTS: usize = 100;
 const MAX_HINT_CHARS: usize = 50;
 const MAX_HINTS_CHARS: usize = 1000;
+/// ElevenLabs refuses a longer one.
+const ELEVENLABS_HINT_WORDS: usize = 5;
 
 /// A draft and a final text at a time; more would only queue up in the Speech server.
 static SLOTS: Semaphore = Semaphore::const_new(2);
@@ -38,6 +40,8 @@ static CHANGES: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
 pub enum Provider {
     Own,
     Openai,
+    Elevenlabs,
+    Xai,
 }
 
 /// What a Client needs to offer a provider, and what the Daemon needs to reach it.
@@ -53,13 +57,29 @@ pub struct CloudProvider {
     model: &'static str,
 }
 
-pub const CLOUD_PROVIDERS: &[CloudProvider] = &[CloudProvider {
-    id: Provider::Openai,
-    name: "OpenAI",
-    keys_at: "platform.openai.com",
-    address: "https://api.openai.com",
-    model: "gpt-transcribe",
-}];
+pub const CLOUD_PROVIDERS: &[CloudProvider] = &[
+    CloudProvider {
+        id: Provider::Openai,
+        name: "OpenAI",
+        keys_at: "platform.openai.com",
+        address: "https://api.openai.com",
+        model: "gpt-transcribe",
+    },
+    CloudProvider {
+        id: Provider::Elevenlabs,
+        name: "ElevenLabs",
+        keys_at: "elevenlabs.io",
+        address: "https://api.elevenlabs.io",
+        model: "scribe_v3",
+    },
+    CloudProvider {
+        id: Provider::Xai,
+        name: "xAI",
+        keys_at: "console.x.ai",
+        address: "https://api.grok.com",
+        model: "grok-voice-transcribe-2.0",
+    },
+];
 
 /// No `Debug`, so a key cannot reach a log by accident.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -355,7 +375,8 @@ fn client(address: &str) -> Result<reqwest::Client, SpeechError> {
         .map_err(|_| SpeechError::new(ApiErrorCode::SpeechFailed, "No HTTP client"))
 }
 
-fn signed(request: RequestBuilder, sign_in: &SignIn) -> Result<RequestBuilder, SpeechError> {
+fn signed(request: RequestBuilder, connection: &Connection) -> Result<RequestBuilder, SpeechError> {
+    let sign_in = &connection.sign_in;
     let secret = |value: String| {
         let mut value =
             header::HeaderValue::from_str(&value).map_err(|_| SpeechError::sign_in(sign_in))?;
@@ -364,6 +385,9 @@ fn signed(request: RequestBuilder, sign_in: &SignIn) -> Result<RequestBuilder, S
     };
     Ok(match sign_in {
         SignIn::None => request,
+        SignIn::Key { key } if connection.provider == Provider::Elevenlabs => {
+            request.header("xi-api-key", secret(key.trim().to_string())?)
+        }
         SignIn::Key { key } => request.header(
             header::AUTHORIZATION,
             secret(format!("Bearer {}", key.trim()))?,
@@ -383,19 +407,33 @@ fn signed(request: RequestBuilder, sign_in: &SignIn) -> Result<RequestBuilder, S
 
 async fn answer<T: serde::de::DeserializeOwned>(
     request: RequestBuilder,
-    sign_in: &SignIn,
+    connection: &Connection,
 ) -> Result<T, SpeechError> {
-    let mut response = signed(request, sign_in)?
+    let response = signed(request, connection)?
         .send()
         .await
         .map_err(|_| SpeechError::unreachable())?;
-    match response.status() {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            return Err(SpeechError::sign_in(sign_in));
+    let status = response.status();
+    let refused = match status {
+        _ if status.is_success() => {
+            return serde_json::from_slice(&body_of(response).await?)
+                .map_err(|_| SpeechError::not_a_speech_server());
         }
-        status if !status.is_success() => return Err(SpeechError::status(status)),
-        _ => {}
-    }
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => true,
+        // xAI answers a wrong key with "Incorrect API key provided".
+        StatusCode::BAD_REQUEST if connection.provider == Provider::Xai => body_of(response)
+            .await
+            .is_ok_and(|body| String::from_utf8_lossy(&body).contains("API key")),
+        _ => false,
+    };
+    Err(if refused {
+        SpeechError::sign_in(&connection.sign_in)
+    } else {
+        SpeechError::status(status)
+    })
+}
+
+async fn body_of(mut response: reqwest::Response) -> Result<Vec<u8>, SpeechError> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -407,7 +445,7 @@ async fn answer<T: serde::de::DeserializeOwned>(
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| SpeechError::not_a_speech_server())
+    Ok(body)
 }
 
 pub async fn models(connection: &Connection) -> Result<Vec<String>, SpeechError> {
@@ -422,7 +460,7 @@ pub async fn models(connection: &Connection) -> Result<Vec<String>, SpeechError>
     let request = client(&connection.address)?
         .get(format!("{}/v1/models", connection.address))
         .timeout(PROBE_TIMEOUT);
-    let listed: Models = answer(request, &connection.sign_in).await?;
+    let listed: Models = answer(request, connection).await?;
     Ok(listed.data.into_iter().map(|model| model.id).collect())
 }
 
@@ -461,27 +499,49 @@ pub async fn transcribe(
         .acquire()
         .await
         .map_err(|_| SpeechError::unreachable())?;
-    let mut form = multipart::Form::new()
-        .text("model", connection.model.clone())
-        .text("response_format", "json");
-    match connection.provider {
-        Provider::Own if !hints.is_empty() => form = form.text("prompt", hints.join(", ")),
-        Provider::Own => {}
-        Provider::Openai => {
-            for hint in hints {
-                form = form.text("keywords[]", hint.clone());
-            }
+    let model = connection.model.clone();
+    let form = multipart::Form::new();
+    let each = |form: multipart::Form, field: &'static str| {
+        hints
+            .iter()
+            .fold(form, |form, hint| form.text(field, hint.clone()))
+    };
+    let (path, form) = match connection.provider {
+        Provider::Own => {
+            let form = form.text("model", model).text("response_format", "json");
+            let form = match hints {
+                [] => form,
+                _ => form.text("prompt", hints.join(", ")),
+            };
+            ("/v1/audio/transcriptions", form)
         }
-    }
+        Provider::Openai => {
+            let form = form.text("model", model).text("response_format", "json");
+            ("/v1/audio/transcriptions", each(form, "keywords[]"))
+        }
+        Provider::Elevenlabs => {
+            // Without `tag_audio_events=false` the text gains words like "(coughs)".
+            let mut form = form
+                .text("model_id", model)
+                .text("tag_audio_events", "false");
+            for hint in hints {
+                let words: Vec<_> = hint.split(' ').take(ELEVENLABS_HINT_WORDS).collect();
+                form = form.text("keyterms", words.join(" "));
+            }
+            ("/v1/speech-to-text", form)
+        }
+        Provider::Xai => ("/v1/stt", each(form.text("model", model), "keyterm")),
+    };
     let file = multipart::Part::bytes(wav)
         .file_name("speech.wav")
         .mime_str("audio/wav")
         .map_err(|_| SpeechError::new(ApiErrorCode::SpeechFailed, "No request"))?;
     let request = client(&connection.address)?
-        .post(format!("{}/v1/audio/transcriptions", connection.address))
+        .post(format!("{}{path}", connection.address))
         .timeout(TRANSCRIBE_TIMEOUT)
+        // xAI ignores fields after the file.
         .multipart(form.part("file", file));
-    let transcript: Transcript = answer(request, &connection.sign_in).await?;
+    let transcript: Transcript = answer(request, connection).await?;
     Ok(transcript.text.trim().to_string())
 }
 
@@ -493,7 +553,7 @@ pub fn clean_hints(text: &str) -> Vec<String> {
             let kept: String = line
                 .chars()
                 .map(|c| {
-                    if c.is_control() || "<>[]{}|".contains(c) {
+                    if c.is_control() || "<>[]{}|\\".contains(c) {
                         ' '
                     } else {
                         c

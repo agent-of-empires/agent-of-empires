@@ -42,15 +42,19 @@ export function ApiKeyAlternative({ apiKeyEnv, then }: { apiKeyEnv: string | nul
   );
 }
 
+export type SignInPanelPlacement = "popover" | "fixed";
+
 /** The composer's Not logged in label: a button that opens the Agent's sign-in steps. */
 export function SignInButton({
   label,
   explanation,
   signIn,
+  panelPlacement = "popover",
 }: {
   label: string;
   explanation: string;
   signIn?: SignInContext;
+  panelPlacement?: SignInPanelPlacement;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
@@ -91,12 +95,22 @@ export function SignInButton({
       <span id={descriptionId} className="sr-only">
         {explanation}
       </span>
-      {open && <SignInPanel id={popoverId} signIn={signIn} onLeave={() => setOpen(false)} />}
+      {open && <SignInPanel id={popoverId} signIn={signIn} onLeave={() => setOpen(false)} placement={panelPlacement} />}
     </span>
   );
 }
 
-function SignInPanel({ id, signIn, onLeave }: { id: string; signIn?: SignInContext; onLeave: () => void }) {
+function SignInPanel({
+  id,
+  signIn,
+  onLeave,
+  placement,
+}: {
+  id: string;
+  signIn?: SignInContext;
+  onLeave: () => void;
+  placement: SignInPanelPlacement;
+}) {
   const headingId = useId();
   const name = signIn?.agentName ?? "The Agent";
   const sandboxed = signIn?.sandboxed ?? false;
@@ -135,7 +149,12 @@ function SignInPanel({ id, signIn, onLeave }: { id: string; signIn?: SignInConte
       tabIndex={-1}
       aria-labelledby={headingId}
       data-testid="sign-in-popover"
-      className="absolute bottom-full left-0 z-30 mb-2 w-80 focus:outline-none max-w-[calc(100vw-2rem)] rounded-lg border border-surface-700 bg-surface-850 p-3 text-meta text-text-secondary shadow-xl"
+      className={[
+        placement === "fixed"
+          ? "fixed inset-x-4 bottom-[max(1rem,env(safe-area-inset-bottom))] z-50 mx-auto max-h-[70dvh] w-auto max-w-sm overflow-y-auto"
+          : "absolute bottom-full left-0 z-30 mb-2 w-80 max-w-[calc(100vw-2rem)]",
+        "rounded-lg border border-surface-700 bg-surface-850 p-3 text-meta text-text-secondary shadow-xl focus:outline-none",
+      ].join(" ")}
     >
       <h2 id={headingId} className="text-sm font-medium text-text-primary">
         {name} isn't signed in

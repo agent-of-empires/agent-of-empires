@@ -2212,6 +2212,11 @@ pub(super) fn process_parent(pid: u32) -> anyhow::Result<Option<u32>> {
     Ok(process_membership(pid)?.map(|info| info.pbi_ppid))
 }
 
+pub(super) fn shell_leads_foreground_session(pid: u32) -> anyhow::Result<bool> {
+    let shell = nix::unistd::Pid::from_raw(pid as i32);
+    Ok(foreground_group_leader(pid)? == Some(pid) && nix::unistd::getsid(Some(shell))? == shell)
+}
+
 pub(super) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
     let Some(info) = process_membership(pane_pid)? else {
         return Ok(None);
