@@ -3286,7 +3286,10 @@ impl HomeView {
             self.preview_wake.notify_one();
             return;
         }
-        let live_session = self.live_send.as_ref().map(|live| live.session_id.clone());
+        let live_session = self
+            .live_send
+            .as_ref()
+            .and_then(|live| live.session_id.clone());
         let selected = self.selected_session.clone();
         for (id, cols, rows) in wants {
             if Some(id.as_str()) == exclude || Some(id.as_str()) == live_session.as_deref() {
@@ -5060,7 +5063,7 @@ impl HomeView {
             let takeover = self
                 .live_takeover
                 .as_ref()
-                .filter(|taken| self.selected_session.as_deref() == Some(taken.session_id.as_str()))
+                .filter(|taken| self.selected_session == taken.session_id)
                 .map(|taken| taken.taker);
             let mut taken_back = false;
             if let Some(taker) = takeover {

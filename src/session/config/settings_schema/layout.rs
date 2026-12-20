@@ -174,6 +174,12 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
                 ..page("plugins", "Plugins")
             },
             SettingsPage {
+                blurb: Some("Who turns your speech into text."),
+                keywords: &["microphone", "voice", "dictation", "transcribe", "whisper"],
+                web_notice: Some("Speech recognition must be set up in the Web dashboard."),
+                ..page("speech", "Speech")
+            },
+            SettingsPage {
                 blurb: Some("Sessions your suggestion plugins propose."),
                 web_notice: Some(
                     "Suggested Sessions and their provider presets must be managed in the Web dashboard.",

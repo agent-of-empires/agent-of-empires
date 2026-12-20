@@ -134,6 +134,18 @@ export const SETTINGS_GROUPS = [
         ]
       },
       {
+        "id": "speech",
+        "label": "Speech",
+        "blurb": "Who turns your speech into text.",
+        "keywords": [
+          "microphone",
+          "voice",
+          "dictation",
+          "transcribe",
+          "whisper"
+        ]
+      },
+      {
         "id": "suggestions",
         "label": "Suggestions",
         "blurb": "Sessions your suggestion plugins propose."

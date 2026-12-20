@@ -1157,6 +1157,10 @@ fn confirm_checkout_at(path: &Path, original: &AnchoredDir) -> Result<()> {
 #[cfg(test)]
 thread_local! {
     static BEFORE_CHECKOUT_CLAIM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, debug_assertions))]
+thread_local! {
     static CHECKOUT_RENAME_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static FAIL_PORTABLE_ATTACHMENT_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1177,7 +1181,7 @@ impl CheckoutSlot {
     }
 
     fn move_to(&self, destination: &Self) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(errno) = CHECKOUT_RENAME_ERROR.get() {
             return Err(std::io::Error::from_raw_os_error(errno).into());
         }
@@ -1983,7 +1987,7 @@ pub fn attach_planned(
     let mut workspace = Some(prepared.outcome.workspace_info.clone());
     let mut moved_to = prepared.outcome.moved_to.clone();
     let mut staged = false;
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let _failed_write = FAIL_PORTABLE_ATTACHMENT_COMMIT
         .replace(false)
         .then(|| storage.storage().fail_writes_for_test());
@@ -2346,11 +2350,96 @@ pub(crate) fn reset_sandbox_container(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) use tests::prepare_unverifiable_attachment;
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
+    use super::*;
+    use crate::session::{Instance, WorktreeInfo};
+
+    pub(super) fn git_in(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A repo with one commit, so branches and worktrees can be created.
+    pub(super) fn init_repo(path: &Path) {
+        std::fs::create_dir_all(path).expect("create repo dir");
+        git_in(path, &["init", "-q"]);
+        git_in(path, &["config", "user.email", "test@example.com"]);
+        git_in(path, &["config", "user.name", "Test"]);
+        std::fs::write(path.join("README.md"), "x").expect("seed file");
+        git_in(path, &["add", "."]);
+        git_in(path, &["commit", "-qm", "init"]);
+    }
+
+    pub(super) struct PortablePlacement;
+
+    impl PortablePlacement {
+        pub(super) fn new() -> Self {
+            CHECKOUT_RENAME_ERROR.set(Some(libc::EINVAL));
+            Self
+        }
+    }
+
+    impl Drop for PortablePlacement {
+        fn drop(&mut self) {
+            CHECKOUT_RENAME_ERROR.set(None);
+        }
+    }
+
+    /// A saved session whose pending attachment finds neither of its two paths as it left them.
+    pub fn prepare_unverifiable_attachment(root: &Path) -> Instance {
+        let _fallback = PortablePlacement::new();
+        let profile = "default";
+        let primary = root.join("primary");
+        let incoming = root.join("incoming");
+        init_repo(&primary);
+        init_repo(&incoming);
+        let old = root.join("original");
+        let git = GitWorktree::new(primary.clone()).unwrap();
+        git.create_worktree("feature", &old, true, None).unwrap();
+        std::fs::write(old.join("work"), "keep").unwrap();
+        let mut row = Instance::new("Feature", old.to_str().unwrap());
+        row.worktree_info = Some(WorktreeInfo {
+            branch: "feature".into(),
+            main_repo_path: primary.to_str().unwrap().into(),
+            managed_by_aoe: true,
+            created_at: Timestamp::now(),
+            base_branch: None,
+        });
+        let store = Storage::new_unwatched(profile).unwrap();
+        store
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let plan = plan(&row, profile, &incoming, ExistingBranch::Refuse).unwrap();
+        FAIL_PORTABLE_ATTACHMENT_COMMIT.set(true);
+        assert!(attach_planned(&store, &row.id, &row, plan, None)
+            .unwrap_err()
+            .is::<AttachPrimaryRecoveryRequired>());
+        let mut saved = store.load().unwrap().remove(0);
+        saved.source_profile = profile.into();
+        let intent = saved.pending_attach_move.as_deref().unwrap();
+        std::fs::rename(&intent.to, root.join("manually-moved")).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        assert!(recover_pending_move(&store, &row.id).is_err());
+        saved
+    }
+}
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{git_in, init_repo, PortablePlacement};
     use super::*;
     use crate::session::{Instance, Status, WorkspaceInfo, WorkspaceRepo, WorktreeInfo};
 
@@ -2420,31 +2509,6 @@ mod tests {
             let msg = format!("{err:#}");
             assert!(msg.contains(want), "{want}: {msg}");
         }
-    }
-
-    fn git_in(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .expect("run git");
-        assert!(
-            out.status.success(),
-            "git {args:?} in {} failed: {}",
-            dir.display(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    /// A repo with one commit, so branches and worktrees can be created.
-    fn init_repo(path: &Path) {
-        std::fs::create_dir_all(path).expect("create repo dir");
-        git_in(path, &["init", "-q"]);
-        git_in(path, &["config", "user.email", "test@example.com"]);
-        git_in(path, &["config", "user.name", "Test"]);
-        std::fs::write(path.join("README.md"), "x").expect("seed file");
-        git_in(path, &["add", "."]);
-        git_in(path, &["commit", "-qm", "init"]);
     }
 
     /// An isolated app dir plus an empty profile, so the config and base-branch
@@ -2958,61 +3022,6 @@ mod tests {
             std::fs::read_to_string(intent.to.join("work")).unwrap(),
             "keep"
         );
-    }
-
-    pub(crate) fn prepare_unverifiable_attachment(root: &Path) -> Instance {
-        let _fallback = PortablePlacement::new();
-        let profile = "default";
-        let primary = root.join("primary");
-        let incoming = root.join("incoming");
-        init_repo(&primary);
-        init_repo(&incoming);
-        let old = root.join("original");
-        let git = GitWorktree::new(primary.clone()).unwrap();
-        git.create_worktree("feature", &old, true, None).unwrap();
-        std::fs::write(old.join("work"), "keep").unwrap();
-        let mut row = Instance::new("Feature", old.to_str().unwrap());
-        row.worktree_info = Some(WorktreeInfo {
-            branch: "feature".into(),
-            main_repo_path: primary.to_str().unwrap().into(),
-            managed_by_aoe: true,
-            created_at: Timestamp::now(),
-            base_branch: None,
-        });
-        let store = super::super::Storage::new_unwatched(profile).unwrap();
-        store
-            .update(|rows, _| {
-                rows.push(row.clone());
-                Ok(())
-            })
-            .unwrap();
-        let plan = plan(&row, profile, &incoming, ExistingBranch::Refuse).unwrap();
-        FAIL_PORTABLE_ATTACHMENT_COMMIT.set(true);
-        assert!(attach_planned(&store, &row.id, &row, plan, None)
-            .unwrap_err()
-            .is::<AttachPrimaryRecoveryRequired>());
-        let mut saved = store.load().unwrap().remove(0);
-        saved.source_profile = profile.into();
-        let intent = saved.pending_attach_move.as_deref().unwrap();
-        std::fs::rename(&intent.to, root.join("manually-moved")).unwrap();
-        std::fs::create_dir(&old).unwrap();
-        assert!(recover_pending_move(&store, &row.id).is_err());
-        saved
-    }
-
-    struct PortablePlacement;
-
-    impl PortablePlacement {
-        fn new() -> Self {
-            CHECKOUT_RENAME_ERROR.set(Some(libc::EINVAL));
-            Self
-        }
-    }
-
-    impl Drop for PortablePlacement {
-        fn drop(&mut self) {
-            CHECKOUT_RENAME_ERROR.set(None);
-        }
     }
 
     #[test]

@@ -188,7 +188,7 @@ impl HomeView {
         self.live_takeover = None;
         let watch_shell = target == live_send::LiveSendTarget::Agent;
         self.live_send = Some(live_send::LiveSendState {
-            session_id: inst.id.clone(),
+            session_id: Some(inst.id.clone()),
             title: inst.title.clone(),
             tmux_name: tmux_name.clone(),
             target,

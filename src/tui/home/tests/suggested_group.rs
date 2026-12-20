@@ -680,7 +680,7 @@ fn clicking_the_suggested_row_leaves_live_send() {
         })
         .expect("the Suggested row on screen");
     env.view.live_send = Some(LiveSendState {
-        session_id: "live".to_string(),
+        session_id: Some("live".to_string()),
         title: "live".to_string(),
         tmux_name: "aoe_test_suggestion_click".to_string(),
         target: LiveSendTarget::Agent,

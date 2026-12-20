@@ -5,6 +5,7 @@ use clap::Subcommand;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crate::git::cleanup::may_have_uncommitted_changes;
 use crate::git::{GitWorktree, WorktreeEntry};
 use crate::session::deletion::{scan_paths_in_use, PathsInUse};
 use crate::session::orphans::{
@@ -26,7 +27,7 @@ pub enum WorktreeCommands {
 
     /// Cleanup orphaned worktrees
     Cleanup {
-        /// Actually remove worktrees (default is dry-run)
+        /// Actually remove worktrees (default is dry-run), except those with uncommitted changes
         #[arg(short = 'f', long = "force")]
         force: bool,
     },
@@ -186,11 +187,14 @@ pub(crate) fn purging_paths(orphans: &[WorktreeEntry]) -> HashSet<PathBuf> {
 
 /// Removes the listed orphaned worktrees and returns how many were removed. An abandoned purge is
 /// removed only while it is still marked and its claim held: recovery may since have kept it for
-/// a session to adopt.
+/// a session to adopt. Any other checkout with uncommitted changes, now or when listed (`changed`),
+/// is kept; an interrupted purge always looks changed, and its session was already deleted on
+/// request.
 pub(crate) fn remove_orphaned_worktrees(
     git_wt: &GitWorktree,
     orphans: &[WorktreeEntry],
     purging: &HashSet<PathBuf>,
+    changed: &HashSet<PathBuf>,
 ) -> usize {
     let mut removed = 0;
     for wt in orphans {
@@ -205,6 +209,15 @@ pub(crate) fn remove_orphaned_worktrees(
             Some(claim)
         } else if GitWorktree::is_purging(&wt.path) {
             eprintln!("✗ Skipped {}: its purge is in progress", wt.path.display());
+            continue;
+        } else if changed.contains(&wt.path) || may_have_uncommitted_changes(&wt.path) {
+            // Git needs the second --force because AoE locks its worktrees.
+            eprintln!(
+                "✗ Kept {}: it had uncommitted changes, or could not be read. To remove it anyway:\n    git -C {} worktree remove --force --force {}",
+                wt.path.display(),
+                shell_words::quote(&git_wt.repo_path.to_string_lossy()),
+                shell_words::quote(&wt.path.to_string_lossy()),
+            );
             continue;
         } else {
             None
@@ -235,6 +248,7 @@ pub(crate) fn remove_confirmed_worktrees(
     git_wt: &GitWorktree,
     orphans: &[WorktreeEntry],
     purging: &HashSet<PathBuf>,
+    changed: &HashSet<PathBuf>,
 ) -> Result<usize> {
     let _transition = crate::session::StorageTransition::acquire()?;
     let storages = crate::session::list_profiles()?
@@ -257,7 +271,7 @@ pub(crate) fn remove_confirmed_worktrees(
         for wt in &kept {
             eprintln!("✗ Skipped {}: a session now uses it", wt.path.display());
         }
-        Ok(remove_orphaned_worktrees(git_wt, &free, purging))
+        Ok(remove_orphaned_worktrees(git_wt, &free, purging, changed))
     })?
 }
 
@@ -296,6 +310,12 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         }
     }
     let purging = purging_paths(&orphaned_worktrees);
+    let changed: HashSet<PathBuf> = orphaned_worktrees
+        .iter()
+        .filter(|wt| !purging.contains(&wt.path) && may_have_uncommitted_changes(&wt.path))
+        .map(|wt| wt.path.clone())
+        .collect();
+    let removable = orphaned_worktrees.len() - changed.len();
 
     if !protected_worktrees.is_empty() {
         println!("Skipped (default-branch checkouts, never removed):\n");
@@ -330,6 +350,9 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
             let branch = wt.branch.as_ref().unwrap_or(&unknown);
             println!("  • {}", wt.path.display());
             println!("    Branch: {}", branch);
+            if changed.contains(&wt.path) {
+                println!("    Uncommitted changes: kept");
+            }
         }
         println!();
     }
@@ -339,7 +362,7 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         println!();
         println!("What would be cleaned up:");
         println!("  - {} orphaned sessions", orphaned_sessions.len());
-        println!("  - {} orphaned worktrees", orphaned_worktrees.len());
+        println!("  - {removable} orphaned worktrees");
         return checked;
     }
 
@@ -347,10 +370,7 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
 
     print!("\nProceed with cleanup? This will:\n");
     println!("  - Remove {} sessions from aoe", orphaned_sessions.len());
-    println!(
-        "  - Delete {} worktree directories",
-        orphaned_worktrees.len()
-    );
+    println!("  - Delete {removable} worktree directories");
     print!("(y/N): ");
     io::stdout().flush()?;
 
@@ -376,7 +396,8 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         let main_repo = GitWorktree::find_main_repo(&current_dir)?;
         let git_wt = GitWorktree::new(main_repo)?;
 
-        removed_count += remove_confirmed_worktrees(&git_wt, &orphaned_worktrees, &purging)?;
+        removed_count +=
+            remove_confirmed_worktrees(&git_wt, &orphaned_worktrees, &purging, &changed)?;
     }
 
     checked?;
@@ -443,7 +464,7 @@ mod tests {
                 GitWorktree::unmark_purging(&aside).unwrap();
             }
 
-            let removed = remove_orphaned_worktrees(&git_wt, &orphans, &purging);
+            let removed = remove_orphaned_worktrees(&git_wt, &orphans, &purging, &HashSet::new());
             assert_eq!(removed, usize::from(!kept), "kept {kept}");
             assert_eq!(aside.exists(), kept, "kept {kept}");
         }
@@ -539,14 +560,16 @@ mod tests {
                 .unwrap();
         }
 
-        let removed = remove_confirmed_worktrees(&git_wt, &orphans, &purging).unwrap();
+        let removed =
+            remove_confirmed_worktrees(&git_wt, &orphans, &purging, &HashSet::new()).unwrap();
         assert_eq!(removed, 1);
         assert!(paths[0].exists() && paths[1].exists());
         assert!(!paths[2].exists());
     }
 
-    /// Two live workspace sessions with uncommitted work in a checkout of one repository. The
-    /// second records only its folder, as a fork made before #6866 does.
+    /// Two live workspace sessions, each with a checkout of one repository. The second records only
+    /// its folder, as a fork made before #6866 does. The checkouts are clean, since changes alone
+    /// would keep them.
     fn workspace_sessions(tmp: &Path) -> (GitWorktree, Vec<PathBuf>, Vec<Instance>) {
         let (repo, folders) = (tmp.join("repo"), [tmp.join("recorded"), tmp.join("folder")]);
         let init = git2::Repository::init(&repo).unwrap();
@@ -563,7 +586,6 @@ mod tests {
             git_wt
                 .create_worktree(branch, &checkout, true, None)
                 .unwrap();
-            std::fs::write(checkout.join("uncommitted"), "work").unwrap();
             rows.push(Instance::new(branch, folder.to_str().unwrap()));
             checkouts.push(checkout);
         }
@@ -621,10 +643,42 @@ mod tests {
                 .unwrap();
         }
 
-        let removed = remove_confirmed_worktrees(&git_wt, &orphans, &HashSet::new()).unwrap();
+        let removed =
+            remove_confirmed_worktrees(&git_wt, &orphans, &HashSet::new(), &HashSet::new())
+                .unwrap();
 
-        let kept = checkouts.iter().map(|c| c.join("uncommitted").exists());
+        let kept = checkouts.iter().map(|c| c.exists());
         assert_eq!((removed, kept.collect::<Vec<_>>()), (0, vec![true, true]));
+    }
+
+    /// An orphan may hold the only copy of someone's work, so cleanup keeps it when it has changes
+    /// or they cannot be ruled out, or had some when listed as kept.
+    #[test]
+    fn cleanup_keeps_orphans_with_uncommitted_or_unreadable_changes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let init = git2::Repository::init(&repo).unwrap();
+        crate::git::test_support::commit(&init, Some("HEAD"), &[], &[], None);
+        let git_wt = GitWorktree::new(repo).unwrap();
+        let [clean, changed, unreadable, listed] = ["clean", "changed", "unreadable", "listed"]
+            .map(|name| {
+                let path = tmp.path().join(name);
+                git_wt.create_worktree(name, &path, true, None).unwrap();
+                path
+            });
+        std::fs::write(changed.join("new-file"), "work").unwrap();
+        let admin = crate::git::cleanup::read_linked_worktree_gitdir(&unreadable).unwrap();
+        std::fs::write(admin.join("index"), "not an index").unwrap();
+        let (orphans, _) = find_orphaned_worktrees(&[], &git_wt).unwrap();
+        assert_eq!(orphans.len(), 4);
+        let kept = orphans.iter().map(|wt| wt.path.clone());
+        let kept = kept.filter(|path| path.ends_with("listed")).collect();
+
+        let removed = remove_orphaned_worktrees(&git_wt, &orphans, &HashSet::new(), &kept);
+
+        assert_eq!(removed, 1);
+        assert!(!clean.exists());
+        assert!(changed.join("new-file").exists() && unreadable.exists() && listed.exists());
     }
 
     /// Cleanup holds the catalogue lock across the profile listing, so a profile cannot be created
@@ -666,7 +720,7 @@ mod tests {
                 seen.set(Some(creator.is_none()));
             }));
         });
-        remove_confirmed_worktrees(&git_wt, &orphans, &HashSet::new()).unwrap();
+        remove_confirmed_worktrees(&git_wt, &orphans, &HashSet::new(), &HashSet::new()).unwrap();
         assert_eq!(creator_blocked.get(), Some(true));
     }
 
