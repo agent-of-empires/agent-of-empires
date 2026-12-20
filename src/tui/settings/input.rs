@@ -1149,7 +1149,11 @@ mod tests {
         for (id, settings) in [
             ("acme.bare", String::new()),
             ("acme.desks", shared.clone()),
-            ("acme.desks.extra", shared.clone()),
+            // Its second setting, so a search hit has to move the cursor.
+            (
+                "acme.desks.extra",
+                format!("[[settings]]\nkey = \"first\"\ntype = \"bool\"\n{shared}"),
+            ),
             ("acme.radar", shared + rare),
         ] {
             let manifest = format!(
