@@ -1030,7 +1030,7 @@ impl Instance {
     /// input whatever the declared status, and its prompt box counts when the declared read is
     /// idle. Core reads the visible rows of the frame that decided the declared status. The
     /// displayed status stays on the plain read.
-    pub(crate) fn detect_pane_for_input(
+    pub fn detect_pane_for_input(
         &self,
         profile: &str,
         session: &tmux::Session,
