@@ -586,6 +586,8 @@ impl DeclaredAgent {
             definition.fork_strategy = fallback.fork_strategy;
             definition.fork_host_only = fallback.fork_host_only;
             definition.native_store = fallback.native_store;
+            // A plugin never widens the accepted argv: an undeclared table stays the bundled one.
+            definition.managed_argv = definition.managed_argv.or(fallback.managed_argv);
         } else {
             definition.native_store = None;
         }

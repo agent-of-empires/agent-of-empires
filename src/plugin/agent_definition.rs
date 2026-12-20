@@ -387,4 +387,34 @@ status = "running"
         }
         summary.into()
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_without_managed_argv_keeps_the_bundled_selector_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 28\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n",
+        );
+        let declared = crate::plugin::agent_integration::declared_agent(
+            crate::plugin::registry(),
+            "claude",
+            std::iter::empty(),
+        )
+        .unwrap();
+        let bundled = crate::plugin::bundled_agents::definition("claude").unwrap();
+        assert!(!bundled.managed_argv_table().selector_flags.is_empty());
+        let kept = declared
+            .with_definition(|agent| {
+                let flags = agent.managed_argv_table().selector_flags;
+                flags
+                    .iter()
+                    .map(|flag| flag.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(kept, bundled.managed_argv_table().selector_flags);
+    }
 }
