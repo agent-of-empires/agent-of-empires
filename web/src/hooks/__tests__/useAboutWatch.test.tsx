@@ -144,6 +144,22 @@ describe("useAboutWatch restart state", () => {
     expect(result.current.replaced).toBeNull();
   });
 
+  it("resolves refresh with the answer of a read that started during it", async () => {
+    let answerFirst!: (about: ServerAbout) => void;
+    vi.spyOn(api, "fetchAbout")
+      .mockResolvedValueOnce(aboutWith(null))
+      .mockReturnValueOnce(new Promise<ServerAbout>((resolve) => (answerFirst = resolve)))
+      .mockResolvedValue(aboutWith(reportWith({ report_id: 8 })));
+    const { result } = renderHook(() => useAboutWatch());
+    await advance(0);
+    let refreshed: ServerAbout | null = null;
+    act(() => void result.current.refresh().then((about) => (refreshed = about)));
+    act(() => noteDaemonChanged());
+    answerFirst(aboutWith(null));
+    await advance(0);
+    expect(refreshed).toEqual(aboutWith(reportWith({ report_id: 8 })));
+  });
+
   it("applies a restart failure when every About read takes longer than the 2 s poll", async () => {
     const slow = (about: ServerAbout) => new Promise<ServerAbout>((resolve) => setTimeout(() => resolve(about), 2_500));
     vi.spyOn(api, "fetchAbout")

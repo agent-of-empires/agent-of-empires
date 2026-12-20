@@ -17,7 +17,7 @@ export interface AboutWatch {
   /** This page asked for a restart that has not ended yet. */
   restartRequested: boolean;
   restartAccepted(): void;
-  /** Re-reads About now; resolves with the answer it applied, or null when it failed or a newer read won. */
+  /** Re-reads About now; resolves with the newest answer applied once it settles, or null when that read failed. */
   refresh(): Promise<ServerAbout | null>;
 }
 
@@ -28,6 +28,7 @@ export function useAboutWatch(): AboutWatch {
   const restartRequestedRef = useRef(false);
   const lastCheckRef = useRef(0);
   const newestReadRef = useRef(0);
+  const newestReadingRef = useRef<Promise<ServerAbout | null>>(Promise.resolve(null));
   const readRef = useRef<(force: boolean) => Promise<ServerAbout | null>>(() => Promise.resolve(null));
 
   const setRestartRequested = useCallback((value: boolean) => {
@@ -39,13 +40,11 @@ export function useAboutWatch(): AboutWatch {
     const ownId = currentWebBuildId();
     let cancelled = false;
 
-    const read = async (force: boolean) => {
-      const now = Date.now();
-      if (!force && now - lastCheckRef.current < CHECK_THROTTLE_MS) return null;
-      lastCheckRef.current = now;
-      const id = ++newestReadRef.current;
+    const apply = async (id: number): Promise<ServerAbout | null> => {
       const answer = await fetchAbout(AbortSignal.timeout(READ_DEADLINE_MS));
-      if (cancelled || id !== newestReadRef.current || !answer) return null;
+      if (cancelled) return null;
+      if (id !== newestReadRef.current) return newestReadingRef.current;
+      if (!answer) return null;
       setAbout(answer);
       if (restartRequestedRef.current && !answer.replaced_binary?.restarting) setRestartRequested(false);
       // Vite dev server (no hashed entry): nothing to compare.
@@ -53,6 +52,14 @@ export function useAboutWatch(): AboutWatch {
         setUpdatedTo(answer.version);
       }
       return answer;
+    };
+    const read = (force: boolean) => {
+      const now = Date.now();
+      if (!force && now - lastCheckRef.current < CHECK_THROTTLE_MS) return Promise.resolve(null);
+      lastCheckRef.current = now;
+      const reading = apply(++newestReadRef.current);
+      newestReadingRef.current = reading;
+      return reading;
     };
     readRef.current = read;
 
