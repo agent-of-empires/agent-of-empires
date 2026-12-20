@@ -1380,16 +1380,26 @@ pub async fn switch_acp_agent(
     .into_response()
 }
 
-/// The adapter's always-present model entry, which the CLI resolves to the
+/// Claude's adapter's always-present model entry, which the CLI resolves to the
 /// running provider's own default.
 const PROVIDER_DEFAULT_MODEL: &str = "default";
 
-/// Pin the provider default explicitly so a loaded transcript cannot restore
-/// a model id that belongs to the previous provider.
+/// The model a provider switch pins for `agent`. Claude's adapter re-applies a
+/// settings pin on load, so it gets its default entry explicitly; any other
+/// adapter may lack that entry, so its pick is cleared.
+fn provider_default_model(agent: &str) -> Option<&'static str> {
+    let native = crate::acp::agent_profiles::resolve(agent).native_config_agent;
+    (native.is_some() && native == crate::acp::agent_profiles::CLAUDE.native_config_agent)
+        .then_some(PROVIDER_DEFAULT_MODEL)
+}
+
+/// Pins `model` so a loaded transcript cannot restore a model id that belongs
+/// to the previous provider.
 async fn persist_provider_switch(
     store: Arc<crate::server::session_store::NativeSessionStore>,
     expected: &crate::session::Instance,
     provider: &str,
+    model: Option<&'static str>,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     use crate::session::SessionStore;
@@ -1415,7 +1425,7 @@ async fn persist_provider_switch(
             );
             row.ensure_startable()?;
             row.agent_provider = Some(provider.clone());
-            row.agent_model = Some(PROVIDER_DEFAULT_MODEL.to_owned());
+            row.agent_model = model.map(str::to_owned);
             Ok(())
         })?;
         Ok(exclusion)
@@ -1575,12 +1585,11 @@ pub async fn switch_acp_provider(
         );
     }
 
-    let model_cleared = instance
-        .agent_model
-        .as_deref()
-        .is_some_and(|model| model != PROVIDER_DEFAULT_MODEL);
+    let model = provider_default_model(&agent);
+    let model_cleared = instance.agent_model.is_some() && instance.agent_model.as_deref() != model;
     let exclusion =
-        match persist_provider_switch(native.clone(), &instance, &provider, exclusion).await {
+        match persist_provider_switch(native.clone(), &instance, &provider, model, exclusion).await
+        {
             Ok(exclusion) => exclusion,
             Err(error) => {
                 if is_store_write_failure(&error) {
@@ -3279,9 +3288,15 @@ mod tests {
             let (native, exclusion) = launch_store_for(&state, &expected, exclusion)
                 .await
                 .unwrap();
-            persist_provider_switch(native, &expected, provider, exclusion)
-                .await
-                .expect("persisting the pick");
+            persist_provider_switch(
+                native,
+                &expected,
+                provider,
+                provider_default_model("claude"),
+                exclusion,
+            )
+            .await
+            .expect("persisting the pick");
 
             let on_disk = crate::server::test_support::load_instances_from_disk_for_test(profile);
             let stored = on_disk.iter().find(|i| i.id == id).expect("seeded row");
