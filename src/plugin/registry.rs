@@ -45,6 +45,26 @@ pub fn register_web() {
     WEB_REGISTERED.store(true, Ordering::Relaxed);
 }
 
+/// Registers `aoe.web` until dropped. Create it after a `ReloadRegistryOnDrop`,
+/// which then reloads the registry without it.
+#[cfg(test)]
+pub(crate) struct WebRegistered;
+
+#[cfg(test)]
+impl WebRegistered {
+    pub(crate) fn register() -> Self {
+        register_web();
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for WebRegistered {
+    fn drop(&mut self) {
+        WEB_REGISTERED.store(false, Ordering::Relaxed);
+    }
+}
+
 pub fn builtins() -> &'static [BuiltinPlugin] {
     if WEB_REGISTERED.load(Ordering::Relaxed) {
         std::slice::from_ref(&WEB)

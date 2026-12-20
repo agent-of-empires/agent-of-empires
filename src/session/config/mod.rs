@@ -6109,7 +6109,7 @@ mod tests {
     fn web_plugin_changes_do_not_cross_lifecycle_transactions() {
         let _home = crate::session::test_support::isolate_app_dir();
         let _registry = crate::plugin::ReloadRegistryOnDrop;
-        crate::plugin::registry::register_web();
+        let _web = crate::plugin::registry::WebRegistered::register();
         crate::plugin::reload_registry();
         for initial in [None, Some(false)] {
             update_config(|config| match initial {
