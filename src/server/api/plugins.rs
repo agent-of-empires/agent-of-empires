@@ -530,6 +530,7 @@ pub async fn plugin_commands(State(state): State<std::sync::Arc<AppState>>) -> R
 /// Includes worker slots, notifications, and active plugin pages.
 pub async fn plugin_ui_state(
     State(state): State<std::sync::Arc<AppState>>,
+    principal: Option<axum::Extension<Principal>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     if let Some(resp) = super::cityhall_block(&state) {
@@ -546,8 +547,13 @@ pub async fn plugin_ui_state(
         crate::session::Config::default()
     };
     let pages: Vec<_> = registry.active().flat_map(|p| p.pages(&config)).collect();
-    let terminal_pages = enabled().flat_map(|p| p.terminal_pages(&config)).collect();
-    let terminal_pages = with_stopped_pages(&state, terminal_pages).await;
+    // Only the terminal app lists these. A dashboard must not wait for tmux, and its plugin pages
+    // must not learn about each other's.
+    let mut terminal_pages = Vec::new();
+    if authorize(principal.as_deref(), Capability::NativeInteraction) {
+        terminal_pages.extend(enabled().flat_map(|p| p.terminal_pages(&config)));
+        terminal_pages = with_stopped_pages(&state, terminal_pages).await;
+    }
     let empty = || json!({ "entries": [], "notifications": [] });
     let mut body = match state.plugin_host.as_ref().map(|h| h.ui_snapshot()) {
         Some(snapshot) => serde_json::to_value(snapshot).unwrap_or_else(|e| {
@@ -2956,7 +2962,7 @@ id = "voice"
         let snapshot = || {
             let state = state.clone();
             async move {
-                let resp = plugin_ui_state(State(state), HeaderMap::new()).await;
+                let resp = plugin_ui_state(State(state), None, HeaderMap::new()).await;
                 let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
                     .await
                     .unwrap();
@@ -3243,7 +3249,7 @@ id = "voice"
                 );
             });
 
-        let first = plugin_ui_state(State(state.clone()), HeaderMap::new()).await;
+        let first = plugin_ui_state(State(state.clone()), None, HeaderMap::new()).await;
         let etag = first.headers()[header::ETAG].clone();
 
         state.plugin_host.as_ref().unwrap().notify_host(
@@ -3255,7 +3261,7 @@ id = "voice"
 
         let mut revalidate = HeaderMap::new();
         revalidate.insert(header::IF_NONE_MATCH, etag.clone());
-        let after = plugin_ui_state(State(state), revalidate).await;
+        let after = plugin_ui_state(State(state), None, revalidate).await;
         assert_eq!(
             after.status(),
             StatusCode::OK,
@@ -3339,8 +3345,11 @@ id = "voice"
     async fn ui_state_hides_a_page_while_its_setting_is_off() {
         let _app_dir = AppDirEnvGuard::new();
         let id = "acme.desks";
-        let mut manifest =
-            format!("id = \"{id}\"\nname = \"Desks\"\nversion = \"1.0.0\"\napi_version = 50\n");
+        let mut manifest = format!(
+            "id = \"{id}\"\nname = \"Desks\"\nversion = \"1.0.0\"\napi_version = {}\n\
+             capabilities = [\"process.spawn\"]\n",
+            aoe_plugin_api::API_VERSION
+        );
         for (key, default) in [
             ("on", "default = true\n"),
             ("off", "default = false\n"),
@@ -3348,7 +3357,8 @@ id = "voice"
         ] {
             manifest.push_str(&format!(
                 "\n[[settings]]\nkey = \"{key}\"\ntype = \"bool\"\n{default}\n\
-                 [[ui]]\nslot = \"page\"\nid = \"{key}\"\ntitle = \"Desk\"\nentry = \"desk.html\"\nvisible_when = \"{key}\"\n"
+                 [[ui]]\nslot = \"page\"\nid = \"{key}\"\ntitle = \"Desk\"\nentry = \"desk.html\"\nvisible_when = \"{key}\"\n\
+                 terminal = [\"bin/view\"]\n"
             ));
         }
         let dir = crate::plugin::plugins_dir().unwrap().join(id);
@@ -3360,7 +3370,7 @@ id = "voice"
                 PluginConfig {
                     grant: Some(CapabilityGrant {
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
-                        capabilities: Vec::new(),
+                        capabilities: vec!["process.spawn".into()],
                         env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
@@ -3372,12 +3382,19 @@ id = "voice"
         crate::plugin::reload_registry();
 
         let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let body = |principal: Option<Principal>| {
+            let state = State(state.clone());
+            let principal = principal.map(axum::Extension);
+            async move {
+                let resp = plugin_ui_state(state, principal, axum::http::HeaderMap::new()).await;
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
         let hidden = || async {
-            let resp = plugin_ui_state(State(state.clone()), axum::http::HeaderMap::new()).await;
-            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let body = body(None).await;
             let pages = body["pages"].as_array().unwrap().clone();
             pages
                 .iter()
@@ -3402,6 +3419,16 @@ id = "voice"
         })
         .expect("save config");
         assert_eq!(hidden().await, want(true, false, false), "changed");
+
+        // The terminal app's rows go to the local owner only.
+        for (principal, rows) in [
+            (Principal::TokenHolder, 0),
+            (Principal::LocalPeer { uid: 1000 }, 2),
+        ] {
+            let body = body(Some(principal)).await;
+            let listed = body["terminal_pages"].as_array().unwrap().len();
+            assert_eq!(listed, rows, "{principal:?}");
+        }
     }
 
     /// The relative tag is inlined on the real route. The opaque document never fetches it.

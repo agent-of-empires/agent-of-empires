@@ -5964,6 +5964,7 @@ impl HomeView {
                 }
             }
             if let super::Item::PluginPage { .. } = &self.flat_items[idx] {
+                self.exit_live_send_if_active();
                 self.context_menu = Some(ContextMenuDialog::for_plugin_page(anchor));
                 return true;
             }
@@ -6831,7 +6832,8 @@ impl HomeView {
         let item = self.flat_items[abs_idx].clone();
         let target = match &item {
             Item::Session { id, .. } => Some(id.clone()),
-            Item::Group { .. } | Item::Suggested { .. } | Item::PluginPage { .. } => None,
+            Item::PluginPage { page, .. } => Some(format!("{}/{}", page.plugin_id, page.id)),
+            Item::Group { .. } | Item::Suggested { .. } => None,
         };
         let is_double_click = matches!(
             &self.last_click,
