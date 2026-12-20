@@ -476,19 +476,12 @@ impl PluginManagerDialog {
     /// Whether the dialog owns every key (an open popup, or discover mode).
     /// The settings host checks it before intercepting Space.
     pub fn captures_input(&self) -> bool {
-        self.popup.is_some() || self.mode == Mode::Discover
+        self.popup.is_some() || self.discovering()
     }
 
-    /// The installed plugin a `plugin:<id>.<field>` ident belongs to.
-    pub fn plugin_owning_ident(&self, ident: &str) -> Option<String> {
-        let rest =
-            ident.strip_prefix(crate::session::config::settings_schema::PLUGIN_SECTION_PREFIX)?;
-        // Plugin ids are dotted, so match "<id>." as a prefix.
-        let owner = self.rows.iter().find(|row| {
-            rest.strip_prefix(row.id.as_str())
-                .is_some_and(|tail| tail.starts_with('.'))
-        })?;
-        Some(owner.id.clone())
+    /// Whether the list shows plugins to install, which it needs the whole pane for.
+    pub fn discovering(&self) -> bool {
+        self.mode == Mode::Discover
     }
 
     /// The installed plugin `id`, whichever row is selected.

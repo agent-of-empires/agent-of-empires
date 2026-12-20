@@ -107,6 +107,8 @@ impl ListEditHits {
 #[derive(Debug, Clone)]
 pub(super) struct SearchHit {
     pub category: SettingsCategory,
+    /// The plugin whose setting this is; it shows only while that plugin is open.
+    pub plugin_id: Option<String>,
     /// Stable identity used to relocate the cursor on jump, since fields are
     /// rebuilt from the schema per category.
     pub field_ident: String,
@@ -469,9 +471,7 @@ impl SettingsView {
         if category == SettingsCategory::PLUGINS {
             let open = self.open_plugin.as_deref();
             self.fields.retain(|f| {
-                let owner = f
-                    .schema_section()
-                    .and_then(crate::session::config::settings_schema::section_plugin_id);
+                let owner = f.plugin_id();
                 f.is_section_header() || (owner.is_some() && owner == open)
             });
             // "Advanced" heads every plugin's fields, so this one may have none.
@@ -1181,6 +1181,7 @@ impl SettingsView {
                 scored.push((
                     SearchHit {
                         category,
+                        plugin_id: field.plugin_id().map(str::to_owned),
                         field_ident: field.ident(),
                         field_label: field.label.clone(),
                         category_label: category.label(),
@@ -1210,9 +1211,8 @@ impl SettingsView {
             return;
         };
         self.select_category(hit.category);
-        // The field shows only while its plugin is open.
-        match self.plugin_manager.plugin_owning_ident(&hit.field_ident) {
-            Some(id) => self.open_plugin_settings(&id),
+        match &hit.plugin_id {
+            Some(id) => self.open_plugin_settings(id),
             None => self.rebuild_fields(),
         }
         if let Some(idx) = self

@@ -390,6 +390,8 @@ impl SettingsView {
             let title = self
                 .open_plugin
                 .as_deref()
+                // A search for new plugins can finish after one was opened.
+                .filter(|_| !self.plugin_manager.discovering())
                 .and_then(|id| self.plugin_manager.plugin(id))
                 .map(|p| format!(" Plugins › {} v{} ", p.name, p.version));
             if title.is_some() {
