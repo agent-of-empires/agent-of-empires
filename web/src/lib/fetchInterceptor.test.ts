@@ -239,23 +239,31 @@ describe("installFetchErrorToasts", () => {
       });
     });
 
-    it.each<[string, Response, unknown]>([
+    it.each<[string, Response, unknown, boolean]>([
       [
         "rate_limited without a message uses retry-after",
         json(429, { error: "rate_limited" }, { "retry-after": "60" }),
         { message: "Too many failed attempts. Try again in 60 seconds.", retryAfterSecs: 60 },
+        true,
       ],
       [
         "rate_limited without retry-after uses a generic message",
         json(429, { error: "rate_limited" }),
         { message: "Too many failed attempts. Try again later.", retryAfterSecs: null },
+        true,
       ],
-      ["another 429 is not an auth lockout", json(429, { error: "too_many_logins" }), undefined],
-    ])("%s", async (_name, response, expected) => {
+      [
+        "a proxy 429 is neither an auth rejection nor an auth lockout",
+        json(429, { error: "too_many_logins" }),
+        undefined,
+        false,
+      ],
+    ])("%s", async (_name, response, expected, isAuthRejection) => {
       await install();
       original.mockResolvedValue(response);
       await window.fetch("/api/sessions");
-      expect(noteAuthRejection).toHaveBeenCalledOnce();
+      if (isAuthRejection) expect(noteAuthRejection).toHaveBeenCalledOnce();
+      else expect(noteAuthRejection).not.toHaveBeenCalled();
       if (expected === undefined) expect(setAuthLockout).not.toHaveBeenCalled();
       else expect(setAuthLockout).toHaveBeenCalledWith(expected);
     });

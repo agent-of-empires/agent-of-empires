@@ -1205,11 +1205,13 @@ pub async fn auth_middleware(
             }
         }
     }
-    // Refresh the token cookie on every token-authenticated answer so its Max-Age slides with use.
-    let should_attach_token = matches!(
-        source,
-        TokenSource::QueryParam | TokenSource::Bearer | TokenSource::Cookie
-    ) || needs_upgrade;
+    // Refresh the token cookie on every token-authenticated answer so its Max-Age slides with use,
+    // except immutable static assets: a shared cache could store X-Aoe-Token and hand it out.
+    let should_attach_token = !path.starts_with("/assets/")
+        && (matches!(
+            source,
+            TokenSource::QueryParam | TokenSource::Bearer | TokenSource::Cookie
+        ) || needs_upgrade);
 
     let login_exempt = is_login_session_exempt(&path);
     // A verified derived credential is scoped to one server of a live session, so, like a
@@ -1451,6 +1453,53 @@ mod tests {
                 .get("x-aoe-token")
                 .and_then(|v| v.to_str().ok()),
             Some("secret-token")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn static_assets_do_not_attach_token_headers() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            Some("secret-token".to_string()),
+            |_| {},
+        );
+        let app = axum::Router::new()
+            .route(
+                "/assets/index-abc123.js",
+                axum::routing::get(|| async { "js" }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+        let mut request = Request::builder()
+            .uri("/assets/index-abc123.js")
+            .header("host", "localhost")
+            .header("cookie", "aoe_token=secret-token")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(super::super::peer::ConnectionPeer::Tcp(
+                "127.0.0.1:1234".parse().unwrap(),
+            )));
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get("x-aoe-token").is_none());
+        assert_eq!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .count(),
+            0
         );
     }
 

@@ -265,8 +265,26 @@ describe("useSessions polling", () => {
     });
     const { result } = renderHook(() => useSessions());
     await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
     expect(result.current.error).toBe(true);
     expect(isServerDown()).toBe(false);
+  });
+
+  it("does not retry an auth-rejected read or clear its lockout", async () => {
+    setAuthLockout({ message: "Too many failed attempts. Try again in 60 seconds.", retryAfterSecs: 60 });
+    vi.mocked(fetchSessions).mockImplementation(async (signal) => {
+      noteAuthRejection(signal);
+      return null;
+    });
+    const { result } = renderHook(() => {
+      const sessions = useSessions();
+      return { error: sessions.error, lockout: useAuthLockout() };
+    });
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+    expect(result.current.error).toBe(true);
+    expect(isServerDown()).toBe(false);
+    expect(result.current.lockout?.message).toBe("Too many failed attempts. Try again in 60 seconds.");
   });
 
   it("marks a connectivity failure down even when an unrelated request was auth-rejected", async () => {

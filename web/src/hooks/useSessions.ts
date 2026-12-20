@@ -475,8 +475,10 @@ export function useSessions() {
       }, POLL_DEADLINE_MS);
       let data = await fetchSessions(request.signal);
       // Firefox reports a read whose connection was cut, where Chromium resends it: read once more, within the
-      // same deadline, before saying down.
-      if (data === null && controller === request) data = await fetchSessions(request.signal);
+      // same deadline, before saying down. A known auth rejection is not a connection cut.
+      if (data === null && controller === request && !wasAuthRejected(request.signal)) {
+        data = await fetchSessions(request.signal);
+      }
       if (controller !== request) return;
       clearTimeout(deadline);
       applyResult(data, wasAuthRejected(request.signal));

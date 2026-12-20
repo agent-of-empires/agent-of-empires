@@ -112,9 +112,6 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     const markClosed = () => {
       const now = Date.now();
       setOutage((o) => o ?? { since: now, graceFrom: now });
-      // A WebSocket 401 is only a 1006 close, so probe an API route through the patched fetch:
-      // a 401 fires TOKEN_EXPIRED_EVENT and a 429 surfaces the auth lockout.
-      void fetch("/api/login/status", { cache: "no-store" }).catch(() => {});
     };
 
     const redial = () => {

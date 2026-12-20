@@ -116,7 +116,6 @@ export function installFetchErrorToasts(): void {
         }
       }
       if (res.status === 429 && isApi) {
-        noteAuthRejection(signal);
         let payload: { error?: unknown; message?: unknown } | null = null;
         try {
           payload = (await res.clone().json()) as { error?: unknown; message?: unknown } | null;
@@ -126,6 +125,7 @@ export function installFetchErrorToasts(): void {
         const retryHeader = res.headers.get("retry-after");
         const retryAfterSecs = retryHeader && /^\d+$/.test(retryHeader.trim()) ? Number(retryHeader.trim()) : null;
         if (payload?.error === "rate_limited") {
+          noteAuthRejection(signal);
           const fallback =
             retryAfterSecs !== null
               ? `Too many failed attempts. Try again in ${retryAfterSecs} seconds.`
