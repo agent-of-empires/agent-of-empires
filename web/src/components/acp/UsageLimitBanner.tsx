@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { type RespawnState, useRespawnSession } from "../../hooks/useRespawnSession";
 import type { AcpState, AuthStatus } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { useAgentProfile } from "../../lib/agentProfileContext";
 import { fetchAccountTargets, fetchAgents, switchSessionAccount } from "../../lib/api";
 import {
   clearPendingSwitchAccount,
@@ -82,8 +83,8 @@ export function UsageLimitBanner({
   const time = reset?.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const resumeNow = lifted && autoResume === false;
   const busy = resumeState === "retrying" || resumeState === "ok";
-  // Without a parseable reset, a non-Claude Agent's own words beat a guess.
-  const own = agent === "claude" ? "" : rateLimitWording(rateLimit.status);
+  // Without a parseable reset, the Agent's own words beat a guess.
+  const own = useAgentProfile().use_agent_wording === false ? "" : rateLimitWording(rateLimit.status);
 
   return (
     <div
