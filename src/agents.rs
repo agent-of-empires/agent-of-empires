@@ -1875,37 +1875,51 @@ fn named_agent(word: &str) -> Option<&'static str> {
     })
 }
 
-/// The agent `cmd` launches: its program, after any variable assignments, when that names
-/// an agent; else, when the program's file name contains no agent name, the first later
-/// word naming one, skipping assignments, options and the word after an option.
+/// The agent `cmd` launches. In a list such as `cd dir && agent`, the last command that
+/// names one decides.
 fn launched_agent(cmd: &str) -> Option<&'static str> {
+    let words = shell_words::split(cmd).ok()?;
+    words
+        .split(|word| matches!(word.as_str(), "&&" | "||" | ";" | "|" | "&"))
+        .rev()
+        .find_map(command_agent)
+        .flatten()
+}
+
+/// One command's agent: its program, after any variable assignments, when that names an
+/// agent; else, when the program's file name contains no agent name, the first later word
+/// naming one, skipping assignments and options. `Some(None)` leaves the command to the
+/// search: its program contains an agent name, or the word naming one may be an option's
+/// value. `None` names nothing.
+fn command_agent(words: &[String]) -> Option<Option<&'static str>> {
     let is_assignment = |word: &str| {
         word.split_once('=')
             .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
     };
-    let words = shell_words::split(cmd).ok()?;
     let mut words = words.iter().skip_while(|word| is_assignment(word));
     let program = words.next()?;
     if let Some(agent) = named_agent(program) {
-        return Some(agent);
+        return Some(Some(agent));
     }
     let file = std::path::Path::new(program)
         .file_name()?
         .to_str()?
         .to_lowercase();
     if native_agents().any(|agent| file.contains(agent.name) || file.contains(agent.binary)) {
-        return None;
+        return Some(None);
     }
-    // A boolean option takes the next word as its value too, so `env -i omp` is left to the search.
     let mut after_option = false;
     for word in words {
         let option = word.starts_with('-');
-        if !(option || after_option || is_assignment(word)) {
+        if !(option || is_assignment(word)) {
             if let Some(agent) = named_agent(word) {
-                return Some(agent);
+                // It may be the option's value (`sudo -u claude`) or its program (`env -i omp`),
+                // so the search decides.
+                return Some((!after_option).then_some(agent));
             }
         }
-        after_option = option && !word.contains('=');
+        // A bare `--` ends the options and takes no value.
+        after_option = option && !word.contains('=') && word != "--";
     }
     None
 }
@@ -2583,6 +2597,14 @@ mod tests {
             ("cursor-agent --model claude-sonnet-4-6", Some("cursor")),
             // A program containing an agent name keeps the search.
             ("claude-wrapper omp", Some("claude")),
+            ("env -- omp --model claude", Some("omp")),
+            // The last command of a list decides, not a directory named like an agent.
+            ("cd /tmp/claude && opencode", Some("opencode")),
+            ("source ~/.env && omp --model claude", Some("omp")),
+            // An agent named after an option may be its value, so the search decides.
+            ("caffeinate -i opencode ~/src/codex", Some("opencode")),
+            // An assignment's value is never the program.
+            ("env X=/opt/claude omp", Some("omp")),
         ];
         for (cmd, expected) in cases {
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
