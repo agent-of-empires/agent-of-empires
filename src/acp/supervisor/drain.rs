@@ -105,6 +105,7 @@ impl<S> Drain<S> {
         super::ResumeReservation {
             lease,
             expected_lifecycle_generation: None,
+            manual_rate_limit_resume: None,
             attach_record: None,
             lifecycle: Arc::clone(&self.lifecycle),
             notify: Arc::clone(&self.notify),

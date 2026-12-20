@@ -86,7 +86,7 @@ impl SessionService {
         }) {
             return true;
         }
-        self.mutate_instance_persisted_with(id, false, |inst| {
+        self.mutate_instance_persisted_with(id, |inst, _| {
             let Some(turn) = inst
                 .pending_initial_turn
                 .as_mut()
@@ -182,7 +182,7 @@ impl SessionService {
         update: impl FnOnce(&mut Instance) -> Result<T, ScheduledPromptError>,
     ) -> Result<T, ScheduledPromptError> {
         let (result, persisted) = self
-            .mutate_instance_persisted_with(id, false, |inst| {
+            .mutate_instance_persisted_with(id, |inst, _| {
                 let previous = inst.scheduled_prompts.clone();
                 let receipts = inst.prompt_receipts.clone();
                 let result = update(inst);

@@ -752,7 +752,9 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/sessions/{id}/acp/restart",
-            post(api::restart_acp).layer(read_only.clone()),
+            post(api::restart_acp)
+                .layer(axum::middleware::from_fn(acp_restart_json))
+                .layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/acp/install-agent",
@@ -1013,6 +1015,23 @@ pub(super) fn is_log_safe_request_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(super) async fn acp_restart_json(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{header::CONTENT_TYPE, HeaderValue};
+    if request
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|value| value == crate::acp::protocol::ACP_RESTART_CONTENT_TYPE)
+    {
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
+    next.run(request).await
 }
 
 /// The request's `X-Request-Id`, generated or echoed, for handlers that report it.
