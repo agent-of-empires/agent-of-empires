@@ -3057,62 +3057,18 @@ impl Instance {
     }
 }
 
-/// The native option contract a managed conversation follows.
-///
-/// A declaration answers to the contract its capture backend names, so a
-/// plugin's tool label never selects the policy and never selects an absent one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ManagedArgumentPolicy {
-    Claude,
-    Codex,
-    OpenCode,
-    Omp,
-    Prime,
-    Pi,
-    Generic,
-}
-
-fn managed_argument_policy(agent: &AgentDef<'_>) -> ManagedArgumentPolicy {
-    use crate::agents::SessionCaptureBackend::{
-        Claude, Codex, ExtensionSidecar, Gemini, Hermes, HookSidecar, Kimi, Omp, OpenCode, Pi,
-        PrimeAgent,
-    };
-    let backend = agent
+fn capture_backend(agent: &AgentDef<'_>) -> Option<crate::agents::SessionCaptureBackend> {
+    agent
         .session_support
         .and_then(|support| support.capture)
-        .map(|capture| capture.backend);
-    let backend_policy = match backend {
-        Some(Omp) => Some(ManagedArgumentPolicy::Omp),
-        Some(Pi) => Some(ManagedArgumentPolicy::Pi),
-        Some(PrimeAgent) => Some(ManagedArgumentPolicy::Prime),
-        Some(Codex) => Some(ManagedArgumentPolicy::Codex),
-        Some(OpenCode) => Some(ManagedArgumentPolicy::OpenCode),
-        Some(Claude) => Some(ManagedArgumentPolicy::Claude),
-        Some(Gemini | HookSidecar | Hermes | Kimi) => Some(ManagedArgumentPolicy::Generic),
-        // A plugin-declared agent has no core argv table; the tool-name fallback
-        // below still recognizes a tool core knows.
-        Some(ExtensionSidecar) | None => None,
-    };
-    if let Some(policy) = backend_policy {
-        return policy;
-    }
-    match agent.name {
-        "omp" => ManagedArgumentPolicy::Omp,
-        "pi" => ManagedArgumentPolicy::Pi,
-        "prime-agent" => ManagedArgumentPolicy::Prime,
-        "codex" => ManagedArgumentPolicy::Codex,
-        "opencode" => ManagedArgumentPolicy::OpenCode,
-        "claude" => ManagedArgumentPolicy::Claude,
-        _ => ManagedArgumentPolicy::Generic,
-    }
+        .map(|capture| capture.backend)
 }
 
-/// Whether a managed agent reads a bare word as a turn, by the same rule
-/// `managed_argument_policy` applies: its declared capture backend first, then its name.
+/// Whether a managed agent reads a bare word as a turn: its capture backend is OMP.
 /// Session launch filtering and managed validation share this so a launch is validated under
 /// one grammar and rewritten under the same one.
 pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
-    managed_argument_policy(agent) == ManagedArgumentPolicy::Omp
+    capture_backend(agent) == Some(crate::agents::SessionCaptureBackend::Omp)
 }
 
 /// The resume contract a recorded binding answers to: whether its identity
@@ -3152,135 +3108,23 @@ pub(super) fn validate_managed_arguments(
     agent: &AgentDef<'_>,
     words: &[String],
 ) -> Result<Option<String>> {
-    let policy = managed_argument_policy(agent);
+    use crate::agents::SessionCaptureBackend as Backend;
+    let backend = capture_backend(agent);
+    let argv = agent.managed_argv_table();
     let mut index = 0;
     let mut session_dir = None;
     while index < words.len() {
         let word = &words[index];
         // OMP sends a bare word as a turn and selects no store with it, so a
         // positional startup prompt stays attestable.
-        if policy == ManagedArgumentPolicy::Omp && !word.starts_with('-') {
+        if backend == Some(Backend::Omp) && !word.starts_with('-') {
             index += 1;
             continue;
         }
         let (key, inline) = word
             .split_once('=')
             .map_or((word.as_str(), None), |(key, value)| (key, Some(value)));
-        let (values, switches): (&[&str], &[&str]) = match policy {
-            ManagedArgumentPolicy::Claude => (
-                &[
-                    "--model",
-                    "--fallback-model",
-                    "--effort",
-                    "--permission-mode",
-                    "--append-system-prompt",
-                    "--system-prompt",
-                ],
-                &[
-                    "--dangerously-skip-permissions",
-                    "--allow-dangerously-skip-permissions",
-                    "--verbose",
-                    "--strict-mcp-config",
-                ],
-            ),
-            ManagedArgumentPolicy::Codex => (
-                &[
-                    "--model",
-                    "-m",
-                    "--sandbox",
-                    "-s",
-                    "--ask-for-approval",
-                    "-a",
-                    "--config",
-                    "-c",
-                ],
-                &[
-                    "--full-auto",
-                    "--dangerously-bypass-approvals-and-sandbox",
-                    "--yolo",
-                    "--search",
-                    "--no-alt-screen",
-                    "--no-daemon",
-                    "--verbose",
-                ],
-            ),
-            ManagedArgumentPolicy::OpenCode => (
-                &["--model", "-m", "--agent", "--prompt"],
-                &[
-                    "--auto",
-                    "--yolo",
-                    "--dangerously-skip-permissions",
-                    "--verbose",
-                ],
-            ),
-            ManagedArgumentPolicy::Omp => (
-                &[
-                    "--model",
-                    "--thinking",
-                    "-m",
-                    "--system-prompt",
-                    "--append-system-prompt",
-                    "--agent",
-                    "--session-dir",
-                    "--profile",
-                    "--cwd",
-                ],
-                &["--yolo", "--dangerously-skip-permissions", "--verbose"],
-            ),
-            ManagedArgumentPolicy::Prime => (
-                crate::agents::PRIME_VALUE_OPTIONS,
-                &[
-                    "--offline",
-                    "--verbose",
-                    "--print",
-                    "-p",
-                    "--autonomous",
-                    "--no-skills",
-                    "-ns",
-                    "--no-prompt-templates",
-                    "-np",
-                    "--no-themes",
-                    "--no-context-files",
-                    "-nc",
-                ],
-            ),
-            ManagedArgumentPolicy::Pi => (
-                &[
-                    "--model",
-                    "--thinking",
-                    "-m",
-                    "--system-prompt",
-                    "--append-system-prompt",
-                    "--agent",
-                    "--session-dir",
-                ],
-                &[
-                    "--yolo",
-                    "--dangerously-skip-permissions",
-                    "--allow-all-tools",
-                    "--trust-all-tools",
-                    "--verbose",
-                ],
-            ),
-            ManagedArgumentPolicy::Generic => (
-                &[
-                    "--model",
-                    "-m",
-                    "--system-prompt",
-                    "--append-system-prompt",
-                    "--agent",
-                    "--session-dir",
-                ],
-                &[
-                    "--yolo",
-                    "--dangerously-skip-permissions",
-                    "--allow-all-tools",
-                    "--trust-all-tools",
-                    "--verbose",
-                ],
-            ),
-        };
-        if policy == ManagedArgumentPolicy::Claude && key == "--mcp-config" {
+        if backend == Some(Backend::Claude) && key == "--mcp-config" {
             anyhow::ensure!(
                 inline.is_none_or(|value| !value.is_empty() && !value.starts_with('-')),
                 "Claude MCP configuration is missing its value"
@@ -3292,13 +3136,13 @@ pub(super) fn validate_managed_arguments(
                 has_value = true;
             }
             anyhow::ensure!(has_value, "Claude MCP configuration is missing its value");
-        } else if values.contains(&key) {
+        } else if argv.value_options.contains(&key) {
             anyhow::ensure!(
-                policy != ManagedArgumentPolicy::Prime || inline.is_none(),
+                backend != Some(Backend::PrimeAgent) || inline.is_none(),
                 "Prime options require a separate value"
             );
             anyhow::ensure!(
-                policy != ManagedArgumentPolicy::Pi || key != "--thinking" || inline.is_none(),
+                backend != Some(Backend::Pi) || key != "--thinking" || inline.is_none(),
                 "pi requires --thinking and its value as separate arguments"
             );
             let value = if let Some(value) = inline {
@@ -3309,7 +3153,7 @@ pub(super) fn validate_managed_arguments(
                     .get(index)
                     .context("managed command option is missing its value")?
             };
-            if policy == ManagedArgumentPolicy::Prime {
+            if backend == Some(Backend::PrimeAgent) {
                 let option_text = matches!(key, "--system-prompt" | "--append-system-prompt");
                 let dash_text = matches!(key, "--goal" | "--autonomous-gate");
                 anyhow::ensure!(
@@ -3330,16 +3174,14 @@ pub(super) fn validate_managed_arguments(
             if key == "--session-dir" {
                 anyhow::ensure!(
                     matches!(
-                        policy,
-                        ManagedArgumentPolicy::Pi
-                            | ManagedArgumentPolicy::Omp
-                            | ManagedArgumentPolicy::Prime
+                        backend,
+                        Some(Backend::Pi | Backend::Omp | Backend::PrimeAgent)
                     ),
                     "this agent does not support a managed session directory"
                 );
                 session_dir = Some(value.to_owned());
             }
-            if policy == ManagedArgumentPolicy::Codex && matches!(key, "--config" | "-c") {
+            if backend == Some(Backend::Codex) && matches!(key, "--config" | "-c") {
                 let (setting, _) = value
                     .split_once('=')
                     .context("Codex config requires key=value")?;
@@ -3356,60 +3198,15 @@ pub(super) fn validate_managed_arguments(
                     "Codex configuration key {setting} is not supported for a managed conversation"
                 );
             }
-        } else if (switches.contains(&key) && inline.is_none())
+        } else if (argv.switches.contains(&key) && inline.is_none())
             || (index == 0 && agent.launch_subcommand == Some(word.as_str()))
         {
         } else if !word.starts_with('-')
             && index + 1 == words.len()
-            && matches!(
-                policy,
-                ManagedArgumentPolicy::Claude | ManagedArgumentPolicy::Codex
-            )
+            && matches!(backend, Some(Backend::Claude | Backend::Codex))
         {
-            let commands: &[&str] = if policy == ManagedArgumentPolicy::Claude {
-                &[
-                    "agents",
-                    "attach",
-                    "auth",
-                    "auto-mode",
-                    "doctor",
-                    "gateway",
-                    "import",
-                    "install",
-                    "logs",
-                    "mcp",
-                    "plugin",
-                    "plugins",
-                    "project",
-                    "respawn",
-                    "rm",
-                    "setup-token",
-                    "stop",
-                    "kill",
-                    "ultrareview",
-                    "update",
-                    "upgrade",
-                ]
-            } else {
-                &[
-                    "resume",
-                    "fork",
-                    "exec",
-                    "cloud",
-                    "app-server",
-                    "login",
-                    "logout",
-                    "mcp",
-                    "mcp-server",
-                    "completion",
-                    "debug",
-                    "apply",
-                    "sandbox",
-                    "review",
-                ]
-            };
             anyhow::ensure!(
-                !commands.contains(&word.as_str()),
+                !argv.forbidden_subcommands.contains(&word.as_str()),
                 "native subcommand {word} is not supported for a managed conversation"
             );
         } else {

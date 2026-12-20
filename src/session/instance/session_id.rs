@@ -38,22 +38,13 @@ pub(super) fn session_selector(
                     .is_some_and(|rest| rest.starts_with('='))
         })
     };
-    if agent.name == "claude" {
-        if let Some(selector) = [
-            "-c",
-            "--continue",
-            "-r",
-            "--from-pr",
-            "--teleport",
-            "--cloud",
-            "--remote",
-            "--fork-session",
-        ]
-        .into_iter()
+    if let Some(selector) = agent
+        .managed_argv_table()
+        .selector_flags
+        .iter()
         .find(|selector| flag_present(selector))
-        {
-            return Some(selector.to_string());
-        }
+    {
+        return Some(selector.to_string());
     }
     match strategy {
         crate::agents::ResumeStrategy::Flag(flag) => flag_present(flag).then(|| flag.to_string()),

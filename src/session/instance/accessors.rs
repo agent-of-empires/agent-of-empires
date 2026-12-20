@@ -12,41 +12,49 @@ pub fn generate_id() -> String {
 
 /// Whether `words`, a whole launch command, leave `agent`'s user hooks enabled.
 pub(super) fn hook_publisher_allowed(agent: &crate::agents::AgentDef, words: &[String]) -> bool {
-    if agent.name != "claude" {
-        return true;
-    }
-    if words.iter().any(|word| {
-        matches!(word.as_str(), "--safe-mode" | "--bare")
-            || word.starts_with("--safe-mode=")
-            || word.starts_with("--bare=")
-    }) {
+    let argv = agent.managed_argv_table();
+    let given = |word: &str, flag: &str| {
+        word == flag
+            || word
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    };
+    if words
+        .iter()
+        .any(|word| argv.hook_disabling.iter().any(|flag| given(word, flag)))
+    {
         return false;
     }
-
-    let mut setting_sources: Option<Option<&str>> = None;
-    let mut index = 0;
-    while index < words.len() {
-        let word = words[index].as_str();
-        if word == "--setting-sources" {
-            setting_sources = Some(
-                words
-                    .get(index + 1)
-                    .map(String::as_str)
-                    .filter(|value| !value.starts_with('-')),
-            );
-            index += 2;
-            continue;
+    argv.hook_disabling_unless.iter().all(|&(option, member)| {
+        // The last occurrence wins; a missing value disables hooks.
+        let mut value: Option<Option<&str>> = None;
+        let mut index = 0;
+        while index < words.len() {
+            let word = words[index].as_str();
+            if word == option {
+                value = Some(
+                    words
+                        .get(index + 1)
+                        .map(String::as_str)
+                        .filter(|value| !value.starts_with('-')),
+                );
+                index += 2;
+                continue;
+            }
+            if let Some(inline) = word
+                .strip_prefix(option)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
+                value = Some(Some(inline));
+            }
+            index += 1;
         }
-        if let Some(value) = word.strip_prefix("--setting-sources=") {
-            setting_sources = Some(Some(value));
+        match value {
+            None => true,
+            Some(Some(value)) => value.split(',').any(|entry| entry.trim() == member),
+            Some(None) => false,
         }
-        index += 1;
-    }
-    match setting_sources {
-        None => true,
-        Some(Some(value)) => value.split(',').any(|source| source.trim() == "user"),
-        Some(None) => false,
-    }
+    })
 }
 
 impl Instance {
@@ -669,26 +677,22 @@ impl Instance {
             && self.launch_invokes_resolved_agent_directly(agent)
     }
 
-    /// Whether this launch shape leaves Claude user hooks enabled.
+    /// Whether this launch shape leaves the agent's user hooks enabled, by its `managed_argv`.
     ///
     /// This is evidence for the identity publisher only. It does not change
     /// native resume support.
     pub(crate) fn hook_session_publisher_allowed_by_argv(&self) -> bool {
-        let Some(agent) = self
-            .default_selector_agent()
-            .filter(|agent| agent.name == "claude")
-        else {
-            return true;
-        };
-        let Some(parsed_command) = parse_launch_command(&self.get_tool_command()) else {
-            return false;
-        };
-        let mut words = parsed_command.words;
-        let Ok(extra) = shell_words::split(&self.extra_args) else {
-            return false;
-        };
-        words.extend(extra);
-        hook_publisher_allowed(agent, &words)
+        let words = parse_launch_command(&self.get_tool_command())
+            .zip(shell_words::split(&self.extra_args).ok())
+            .map(|(parsed, extra)| [parsed.words, extra].concat());
+        self.effective_agent(|agent| {
+            let argv = agent.managed_argv_table();
+            (argv.hook_disabling.is_empty() && argv.hook_disabling_unless.is_empty())
+                || words
+                    .as_deref()
+                    .is_some_and(|words| hook_publisher_allowed(agent, words))
+        })
+        .unwrap_or(true)
     }
 
     pub(super) fn resolved_session_support(

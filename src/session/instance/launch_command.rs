@@ -1400,7 +1400,7 @@ impl Instance {
     /// The effective agent definition: a declaration answers for its tool, otherwise the
     /// native definition, then the legacy selector one. Managed validation resolves the same
     /// way, so launch filtering and validation read one agent.
-    fn effective_agent<R>(
+    pub(super) fn effective_agent<R>(
         &self,
         use_agent: impl FnOnce(&crate::agents::AgentDef<'_>) -> R,
     ) -> Option<R> {
@@ -1412,9 +1412,9 @@ impl Instance {
             .map(use_agent)
     }
 
-    /// Whether this launch follows OMP's argv contract, by the predicate
-    /// `managed_argument_policy` is keyed on. Only such a launch reads a positional
-    /// word as a turn, so only it strips one or owes a replacement.
+    /// Whether this launch follows OMP's argv contract, keyed on its capture backend. Only
+    /// such a launch reads a positional word as a turn, so only it strips one or owes a
+    /// replacement.
     pub fn launches_omp_argv(&self) -> bool {
         self.effective_agent(super::execution::follows_omp_argv_contract)
             .unwrap_or(false)
