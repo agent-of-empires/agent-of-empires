@@ -908,6 +908,87 @@ fn cli_mcp_add_edit_remove_flow() {
     assert!(!h.run_cli(&["mcp", "remove", "fs"]).status.success());
 }
 
+/// #3050: discover, adopt, edit, share, and remove a skill while the external
+/// source stays untouched unless it is explicitly taken over.
+#[test]
+#[parallel]
+fn cli_skill_management_flow() {
+    let mut h = TuiTestHarness::new_in_tmp("cli_skill_management");
+    h.stop_daemon_on_drop();
+    let source = h.home_path().join(".gemini/skills/review");
+    std::fs::create_dir_all(&source).unwrap();
+    let original = "---\nname: review\ndescription: Review code\n---\n\nOriginal body\n";
+    std::fs::write(source.join("SKILL.md"), original).unwrap();
+    let source_text = || std::fs::read_to_string(source.join("SKILL.md")).unwrap();
+
+    let listed = json_out(&h, &["skill", "list", "--json"]);
+    assert!(listed["skills"].as_array().unwrap().iter().any(|skill| {
+        skill["directory"] == "review"
+            && skill["provenance"]["root"] == "gemini-user"
+            && skill["provenance"]["kind"] == "external"
+    }));
+
+    h.run_cli_ok(&["skill", "adopt", "gemini-user", "review"]);
+    assert_eq!(source_text(), original, "adopt must not touch the source");
+
+    let edited = "---\nname: review\ndescription: Updated\n---\n\nEdited body\n";
+    let edit = h.run_cli_with_stdin(&["skill", "edit", "review", "--file", "-"], edited);
+    assert!(
+        edit.status.success(),
+        "skill edit failed: {}",
+        String::from_utf8_lossy(&edit.stderr)
+    );
+    assert_eq!(h.run_cli_ok(&["skill", "view", "review"]), edited);
+
+    // Sync writes the managed skill into every agent's own skills dir.
+    h.run_cli_ok(&["skill", "sync", "--json"]);
+    for root in ["claude/skills", "agents/skills", "config/opencode/skills"] {
+        let landed = h.home_path().join(format!(".{root}/review/SKILL.md"));
+        assert!(landed.is_file(), "{} missing after sync", landed.display());
+    }
+    let listed = json_out(&h, &["skill", "list", "--json"]);
+    let sources: Vec<&str> = listed["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["directory"] == "review")
+        .map(|s| s["provenance"]["root"].as_str().unwrap_or("aoe-managed"))
+        .collect();
+    assert_eq!(
+        sources,
+        vec!["aoe-managed", "gemini-user"],
+        "the copies AoE wrote must not be listed as more external skills"
+    );
+
+    // The user's own package is a conflict until `--replace` names it.
+    let outcomes = json_out(&h, &["skill", "sync", "--root", "gemini-user", "--json"]);
+    assert_eq!(outcomes[0]["status"], "conflict", "{outcomes}");
+    assert_eq!(source_text(), original);
+
+    let outcomes = json_out(
+        &h,
+        &[
+            "skill",
+            "sync",
+            "--root",
+            "gemini-user",
+            "--replace",
+            "review",
+            "--json",
+        ],
+    );
+    assert_eq!(outcomes[0]["status"], "updated", "{outcomes}");
+    assert_eq!(source_text(), edited);
+
+    // Removing the managed source and re-syncing withdraws every copy it made,
+    // including the taken-over one, which is now AoE-owned.
+    h.run_cli_ok(&["skill", "remove", "review"]);
+    assert!(!app_dir_in(h.home_path()).join("skills/review").exists());
+    h.run_cli_ok(&["skill", "sync"]);
+    assert!(!h.home_path().join(".claude/skills/review").exists());
+    assert!(!source.exists());
+}
+
 #[test]
 #[parallel]
 fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
