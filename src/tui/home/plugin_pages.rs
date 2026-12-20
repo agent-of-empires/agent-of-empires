@@ -223,7 +223,10 @@ impl HomeView {
             return Some(PageOpened::Attach { tmux_name, lease });
         }
         let Some(input_pane) = input_pane else {
-            self.refuse_plugin_view(&pending.title, outdated.as_deref().unwrap_or(PAGE_ENDED));
+            let ended = outdated.map_or(PAGE_ENDED.to_owned(), |hint| {
+                format!("{PAGE_ENDED}\n\n{hint}")
+            });
+            self.refuse_plugin_view(&pending.title, &ended);
             return Some(PageOpened::Redraw);
         };
         self.preview_scroll_offset = 0;

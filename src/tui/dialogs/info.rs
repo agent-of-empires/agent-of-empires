@@ -130,8 +130,13 @@ impl InfoDialog {
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let block =
             super::toned_dialog_block(format!(" {} ", self.title), theme.border, theme.title);
+        // A message the set height would clip at the drawn width grows the dialog, up to `area`.
+        // Borders, margin and the button row take 6 rows.
+        let text_width = self.width.min(area.width).saturating_sub(4) as usize;
+        let rows = wrap_to_width(&self.message, text_width).len() as u16;
+        let height = self.height.max(rows.saturating_add(6));
         let (dialog_area, inner) =
-            super::render_dialog_frame(frame, area, self.width, self.height, block);
+            super::render_dialog_frame(frame, area, self.width, height, block);
         self.dialog_area = dialog_area;
 
         let chunks = Layout::default()
@@ -218,4 +223,35 @@ pub(super) fn wrap_to_width(message: &str, width: usize) -> Vec<String> {
         rows.push(String::new());
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A narrow terminal wraps a message into more rows than the dialog was sized for.
+    #[test]
+    fn a_narrow_terminal_shows_the_whole_message() {
+        let message = "The Daemon is v1.30.0, AoE is v1.31.0. It's from before your last aoe \
+            upgrade and must restart to match. Your Sessions keep running in tmux.";
+        for mut dialog in [
+            InfoDialog::new("Live send failed", message),
+            InfoDialog::sized_to_fit("Could not open Release board", message),
+        ] {
+            let theme = crate::tui::styles::load_theme("empire");
+            let backend = ratatui::backend::TestBackend::new(30, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| dialog.render(f, f.area(), &theme))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let screen: String = (0..buf.area.height)
+                .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+                .map(|cell| buf[cell].symbol())
+                .collect();
+            for word in ["Daemon", "restart", "tmux."] {
+                assert!(screen.contains(word), "{}: {word}", dialog.title());
+            }
+        }
+    }
 }
