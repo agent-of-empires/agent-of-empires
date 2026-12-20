@@ -445,7 +445,9 @@ impl Shared {
                 .as_ref()
                 .filter(|_| !frame.admitted.from_child)
             {
-                self.capture_limits(&lifecycle.envelope);
+                if frame.epoch == self.prompt_epoch.load(Ordering::Relaxed) {
+                    self.capture_limits(&lifecycle.envelope);
+                }
             }
             if frame.ephemeral {
                 continue;
