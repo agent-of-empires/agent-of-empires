@@ -4774,3 +4774,70 @@ export async function cancelSandboxLogin(loginId: string, lease?: string): Promi
   const query = lease ? `?lease=${encodeURIComponent(lease)}` : "";
   await fetchOk(`/api/sandbox/login/${encodeURIComponent(loginId)}${query}`, { method: "DELETE" });
 }
+
+export interface SpeechConnection {
+  provider: string;
+  address: string;
+  model: string;
+  signed_in: boolean;
+}
+
+export interface SpeechCloudProvider {
+  id: string;
+  name: string;
+  /** Where the user gets a key. */
+  keys_at: string;
+}
+
+export interface SpeechStatus {
+  connection: SpeechConnection | null;
+  /** A Speech server that answered on the Daemon's own computer. */
+  local_server: string | null;
+  cloud_providers: SpeechCloudProvider[];
+}
+
+export type SpeechSignIn =
+  | { kind: "key"; key: string }
+  | { kind: "basic"; user: string; password: string }
+  | { kind: "header"; name: string; value: string };
+
+export interface SpeechConnectRequest {
+  provider: string;
+  address?: string;
+  model?: string;
+  /** Left out, the Daemon keeps the saved one while provider and address stay the same. */
+  sign_in?: SpeechSignIn;
+}
+
+export type SpeechConnectResult =
+  | { ok: true; connection: SpeechConnection; seconds: number }
+  | { ok: false; code: string | null; message: string | null };
+
+export function fetchSpeech(): Promise<SpeechStatus | null> {
+  return fetchJson<SpeechStatus>("/api/speech");
+}
+
+export async function fetchSpeechModels(): Promise<string[]> {
+  return (await fetchJson<{ models: string[] }>("/api/speech/models"))?.models ?? [];
+}
+
+/** Tests the connection; the Daemon saves it only when it works. */
+export async function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConnectResult> {
+  try {
+    const reply = await fetch("/api/speech", jsonInit("PUT", request));
+    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    if (reply.ok) return { ok: true, ...(payload as unknown as { connection: SpeechConnection; seconds: number }) };
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    return { ok: false, code, message: stringField(payload, "message") ?? null };
+  } catch {
+    return { ok: false, code: null, message: null };
+  }
+}
+
+export async function forgetSpeech(): Promise<boolean> {
+  try {
+    return (await fetch("/api/speech", { method: "DELETE" })).ok;
+  } catch {
+    return false;
+  }
+}

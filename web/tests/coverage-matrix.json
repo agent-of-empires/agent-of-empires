@@ -1502,6 +1502,14 @@
       "notes": "A real worker publishes; preferences, presets, mappings and dismissals round-trip through the server, and read-only refuses every write."
     },
     {
+      "id": "settings.speech",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/SpeechSetup.test.tsx"],
+      "components": ["web/src/components/SpeechSetup.tsx"],
+      "notes": "One question, then one field: the key is asked for only after the server refused, and a failed attempt keeps the form."
+    },
+    {
       "id": "settings.suggestions",
       "kind": "vitest",
       "risk": "medium",
