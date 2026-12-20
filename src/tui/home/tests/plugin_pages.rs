@@ -149,6 +149,23 @@ fn a_page_takes_keys_only_while_its_row_is_selected() {
     assert!(env.view.selected_session.is_some());
 }
 
+/// Without a question, Restart must not end a program that runs by now.
+#[test]
+#[serial]
+fn restart_on_a_row_shown_as_not_running_only_opens_the_page() {
+    require_tmux!();
+    let mut env = env_with_rows();
+    env.view.refresh_projection_presentation();
+    let pane = running_program();
+    open_desks(&mut env, &pane);
+    env.view.restart_plugin_view();
+    assert!(env.view.confirm_dialog.is_none());
+    // A restart would have replaced the opening that is under way.
+    env.view.take_plugin_page();
+    let live = env.view.live_send.as_ref().expect("the running view opens");
+    assert_eq!(live.tmux_name, pane.name());
+}
+
 #[test]
 #[serial]
 fn a_pages_takeover_shows_on_its_row_and_its_dead_program_ends_live_mode() {

@@ -165,7 +165,8 @@ impl HomeView {
             return;
         };
         if page.tmux_session.is_none() {
-            self.open_plugin_view(&page, PageIntent::Live, true);
+            // Not a restart: it may have started elsewhere since the last refresh.
+            self.open_plugin_view(&page, PageIntent::Live, false);
             return;
         }
         self.confirm_dialog = Some(
