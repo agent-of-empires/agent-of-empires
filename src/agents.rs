@@ -410,6 +410,53 @@ pub enum SidecarFormat {
     KimiToml,
 }
 
+/// The native argv a managed conversation may carry. Backend rules in
+/// `validate_managed_arguments` still constrain what these lists admit.
+#[derive(Clone, Copy, Debug)]
+pub struct ManagedArgv<'a> {
+    pub value_options: &'a [&'a str],
+    pub switches: &'a [&'a str],
+    /// Refused as the final word where the backend reads that word as a prompt.
+    pub forbidden_subcommands: &'a [&'a str],
+    /// Flags that pick a native conversation, in match order.
+    pub selector_flags: &'a [&'a str],
+    /// Flags whose presence disables the agent's user hooks.
+    pub hook_disabling: &'a [&'a str],
+    /// `(option, member)`: the option disables user hooks unless its comma list holds `member`.
+    pub hook_disabling_unless: &'a [(&'a str, &'a str)],
+}
+
+impl ManagedArgv<'static> {
+    pub const EMPTY: Self = Self {
+        value_options: &[],
+        switches: &[],
+        forbidden_subcommands: &[],
+        selector_flags: &[],
+        hook_disabling: &[],
+        hook_disabling_unless: &[],
+    };
+}
+
+/// What an agent that declares no `managed_argv` may carry.
+pub const GENERIC_MANAGED_ARGV: ManagedArgv<'static> = ManagedArgv {
+    value_options: &[
+        "--model",
+        "-m",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--agent",
+        "--session-dir",
+    ],
+    switches: &[
+        "--yolo",
+        "--dangerously-skip-permissions",
+        "--allow-all-tools",
+        "--trust-all-tools",
+        "--verbose",
+    ],
+    ..ManagedArgv::EMPTY
+};
+
 pub struct AgentDef<'a> {
     pub name: &'a str,
     /// How copy names the agent; `name` is the tool id.
@@ -437,6 +484,8 @@ pub struct AgentDef<'a> {
     pub oneshot_cheap_model: Option<&'a str>,
     /// In-session command template reopening a prior conversation, with one `{id}`.
     pub resume_command: Option<&'a str>,
+    /// The native argv a managed conversation may carry; `None` means [`GENERIC_MANAGED_ARGV`].
+    pub managed_argv: Option<ManagedArgv<'a>>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
@@ -644,6 +693,7 @@ pub(crate) const fn agent(
         session_name_flag: None,
         oneshot_cheap_model: None,
         resume_command: None,
+        managed_argv: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
@@ -1070,6 +1120,11 @@ impl AgentDef<'_> {
     /// Stable, non-dated aliases only: AoE pins no CLI version.
     pub fn oneshot_cheap_model(&self) -> Option<&str> {
         self.oneshot_cheap_model
+    }
+
+    /// The declared managed argv, or the generic table.
+    pub fn managed_argv_table(&self) -> ManagedArgv<'_> {
+        self.managed_argv.unwrap_or(GENERIC_MANAGED_ARGV)
     }
 
     /// The declared resume command for `prior_session_id`, or `None` when the agent declares
