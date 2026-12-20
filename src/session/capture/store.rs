@@ -179,4 +179,13 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn claude_keeps_its_bundled_store_under_both_native_names() {
+        for name in ["claude", "claude-code"] {
+            let store = declared_store(name).expect("bundled Claude declares a store");
+            assert_eq!(store.config_dir_env, "CLAUDE_CONFIG_DIR");
+            assert_eq!(store.default_dir, ".claude");
+        }
+    }
 }

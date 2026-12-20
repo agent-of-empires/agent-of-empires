@@ -558,6 +558,8 @@ impl DeclaredAgent {
             definition.fork_strategy = fallback.fork_strategy;
             definition.fork_host_only = fallback.fork_host_only;
             definition.native_store = fallback.native_store;
+        } else {
+            definition.native_store = None;
         }
         Some(use_agent(&definition))
     }
