@@ -85,7 +85,6 @@ impl ResolvedAcpAgent {
             .collect();
         let (display_name, paired_tool) = match id {
             "claude-code" => (crate::acp::display_name_for(id), Some("claude")),
-            "aoe-agent" => (crate::acp::display_name_for(id), None),
             _ => (crate::acp::display_name_for(id), Some(id)),
         };
         ResolvedAcpAgent {

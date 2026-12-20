@@ -297,7 +297,7 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
 /// bad bodies to a live `aoe serve` rather than only asserting the predicates.
 /// A refactor that dropped an early return would pass the predicate tests but
 /// fail here. Covers: both import + fork set, a malformed fork id, and a
-/// structured fork requested for a resume-only agent (aoe-agent).
+/// structured fork requested for an agent without structured fork support (gemini).
 #[test]
 #[parallel]
 fn create_handler_rejects_bad_fork_requests_with_400() {
@@ -354,7 +354,7 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
         ),
         (
             serde_json::json!({
-                "title": "BadStructuredFork", "path": project_str, "tool": "aoe-agent",
+                "title": "BadStructuredFork", "path": project_str, "tool": "gemini",
                 "view": "structured", "fork_from": "parent-uuid_123",
             }),
             "structured fork for a resume-only agent",

@@ -1,7 +1,6 @@
-//! Named agent registry: maps an agent name (e.g. `claude`, `aoe-agent`) to a spawn command.
+//! Named agent registry: maps an agent name (e.g. `claude`, `pi`) to a spawn command.
 
 use super::acp_client::ProxySpec;
-use super::install_hints::AOE_AGENT_BINARY;
 use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -157,13 +156,6 @@ impl AgentRegistry {
                 "prime-agent",
                 &["--mode", "acp"],
                 "PrimeIntellect Prime Agent, native ACP via `prime-agent --mode acp`",
-            ),
-            // Installed into the app dir like the npm adapters.
-            (
-                "aoe-agent",
-                AOE_AGENT_BINARY,
-                &[],
-                "aoe's bundled multi-provider agent (Vercel AI SDK)",
             ),
         ];
         #[cfg(debug_assertions)]
@@ -504,7 +496,6 @@ pub fn runs_always_yolo(
 pub fn display_name_for(agent: &str) -> Option<&'static str> {
     match agent {
         "claude-code" => crate::agents::native_definition("claude"),
-        "aoe-agent" => return Some("aoe-agent"),
         _ => crate::agents::native_definition(agent),
     }
     .map(|def| def.display_name)

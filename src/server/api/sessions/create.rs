@@ -607,13 +607,6 @@ async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody
     .unwrap_or(false)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ToolIdentity {
-    Configured,
-    Bundled,
-}
-
-/// The refusal text when only a featured plugin that is not installed provides `tool`.
 pub(super) fn missing_plugin_message(
     registry: &crate::plugin::PluginRegistry,
     tool: &str,
@@ -626,20 +619,13 @@ pub(super) fn missing_plugin_message(
     ))
 }
 
-/// What `tool` names for a create. A configured agent wins over the bundled one of the
-/// same name, since the agent list offers only the configured row then.
+/// Whether `tool` names a configured, built-in or plugin agent for a create.
 pub(crate) fn session_tool_identity(
     tool: &str,
     profile: &str,
     project_path: &std::path::Path,
-) -> Option<ToolIdentity> {
-    if validate_session_tool_identity(tool, profile, project_path) {
-        Some(ToolIdentity::Configured)
-    } else if tool == crate::acp::quickstart::BUNDLED_AGENT {
-        Some(ToolIdentity::Bundled)
-    } else {
-        None
-    }
+) -> bool {
+    validate_session_tool_identity(tool, profile, project_path)
 }
 
 /// The first free pool account for a structured host session on `tool`, `tool` itself
@@ -2035,11 +2021,11 @@ pub(crate) async fn create_session_with(
             .fork_session_id
             .as_deref()
             .is_some_and(|id| !id.trim().is_empty());
-    let Some(identity) = session_tool_identity(
+    if !session_tool_identity(
         &body.tool,
         validation_profile,
         std::path::Path::new(&body.path),
-    ) else {
+    ) {
         // A configured custom agent of that name would have resolved above.
         let registry = crate::plugin::registry();
         if let Some(message) = missing_plugin_message(&registry, &body.tool) {
@@ -2061,30 +2047,16 @@ pub(crate) async fn create_session_with(
             |agent| crate::plugin::agent_integration::remote_held_reason(&agent),
         );
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
-    };
+    }
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
     // fork keeps the terminal view an omitted view has always meant.
     //
     // Such a view is a default rather than a request, so the adapter fallback below treats
     // it as a preference.
-    // The bundled agent is an ACP registry entry with no terminal UI, so its view is never
-    // a fallback-eligible default.
-    let bundled = identity == ToolIdentity::Bundled;
-    let implicit_view = body.view.is_none() && !bundled;
+    let implicit_view = body.view.is_none();
     if body.view.is_none() {
-        body.view = Some(if bundled {
-            crate::session::View::Structured
-        } else {
-            resolve_omitted_view(&body, validation_profile).await
-        });
-    }
-    if bundled && body.view != Some(crate::session::View::Structured) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "validation_failed",
-            format!("{} runs only in Structured view", body.tool),
-        );
+        body.view = Some(resolve_omitted_view(&body, validation_profile).await);
     }
     let account_pinned = body.view == Some(crate::session::View::Structured)
         && pins_account(

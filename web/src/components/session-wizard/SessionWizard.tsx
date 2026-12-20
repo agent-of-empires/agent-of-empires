@@ -1321,8 +1321,7 @@ export function SessionWizard({
     const attempt = startAttempt(state.data.profile ? undefined : servedProfile);
     const chosen = { ...state.data, ...overrides };
     const agent = agents.find((a) => a.name === chosen.tool);
-    // The bundled agent has no terminal UI, so it launches Structured whatever the stored choice.
-    const edited = agent?.structured_only ? { ...chosen, useStructuredView: true } : chosen;
+    const edited = chosen;
     const structured = structuredAvailable(agent, edited);
     // A plain form's First message goes only to a Structured session: a terminal agent's popup can swallow typed text.
     const d = showPrompt || (structured && edited.useStructuredView) ? edited : { ...edited, initialPrompt: "" };
@@ -1667,8 +1666,7 @@ export function SessionWizard({
   const adapterMissing = acpCapable && acpAdapterMissing(selectedAgent, d);
   // Until the agent list answers, the view is unknown: show neither a terminal guess nor a block.
   const viewPending = !nameOnly && (agentsStatus === "loading" || agentsStatus === "failed");
-  const structuredOnly = selectedAgent?.structured_only === true;
-  const structuredOn = acpCapable && !adapterMissing && (d.useStructuredView || structuredOnly);
+  const structuredOn = acpCapable && !adapterMissing && d.useStructuredView;
   const structuredBlocked = viewPending ? null : structuredBlock(selectedAgent, acpCapable, adapterMissing);
   const isHostOnly = selectedAgent?.host_only ?? false;
   const hostOnlyReason = `${d.tool} runs on the host only`;
@@ -1933,18 +1931,16 @@ export function SessionWizard({
                   name: "Structured view",
                   disabled: !!structuredBlocked,
                 },
-                { value: "terminal", label: "Terminal", name: "Terminal view", disabled: structuredOnly },
+                { value: "terminal", label: "Terminal", name: "Terminal view" },
               ]}
               summary={
                 viewPending
                   ? "checking the agent…"
                   : structuredBlocked
                     ? "Terminal view only"
-                    : structuredOnly
-                      ? "Structured view only, it has no terminal UI"
-                      : d.useStructuredView
-                        ? "plan, tool calls and diffs as cards"
-                        : "the Agent's own terminal UI"
+                    : d.useStructuredView
+                      ? "plan, tool calls and diffs as cards"
+                      : "the Agent's own terminal UI"
               }
               note={
                 structuredBlocked && (

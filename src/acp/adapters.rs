@@ -62,67 +62,6 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
         entry: None,
         agent_cli: None,
     },
-    BundledAdapter {
-        binary: crate::acp::install_hints::AOE_AGENT_BINARY,
-        package_json: include_bytes!("../../acp-worker/aoe-agent/package.json"),
-        package_lock: include_bytes!("../../acp-worker/aoe-agent/package-lock.json"),
-        sources: &[
-            (
-                "src/index.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/index.ts"),
-            ),
-            (
-                "src/aoeMeta.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/aoeMeta.ts"),
-            ),
-            (
-                "src/acpError.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/acpError.ts"),
-            ),
-            (
-                "src/model.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/model.ts"),
-            ),
-            (
-                "src/toolKind.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/toolKind.ts"),
-            ),
-            (
-                "src/transport.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/transport.ts"),
-            ),
-            (
-                "src/transcript.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/transcript.ts"),
-            ),
-            (
-                "src/shell.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/shell.ts"),
-            ),
-            (
-                "src/editTool.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/editTool.ts"),
-            ),
-            (
-                "src/history.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/history.ts"),
-            ),
-            (
-                "src/skills.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/skills.ts"),
-            ),
-            (
-                "src/fileQueue.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/fileQueue.ts"),
-            ),
-            (
-                "src/stepBudget.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/stepBudget.ts"),
-            ),
-        ],
-        entry: Some("src/index.ts"),
-        agent_cli: None,
-    },
 ];
 
 /// The adapter `doctor --fix` installs when no `--adapter` is given.

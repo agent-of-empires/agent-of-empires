@@ -811,7 +811,7 @@ fn resolve_project_tool(
     profile: &str,
     project_path: &std::path::Path,
 ) -> Result<String, String> {
-    if super::sessions::session_tool_identity(tool, profile, project_path).is_some() {
+    if super::sessions::session_tool_identity(tool, profile, project_path) {
         return Ok(tool.to_string());
     }
     if let Some(name) = crate::agents::canonical_agent_name(tool) {

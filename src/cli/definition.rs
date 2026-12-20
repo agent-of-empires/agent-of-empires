@@ -107,9 +107,9 @@ pub enum Commands {
     /// Initialize .agent-of-empires/config.toml in a repository
     Init(InitArgs),
 
-    /// Configure the default Structured view in one run: the bundled aoe-agent
-    /// adapter, structured view as the new-session default, and the Otari steps
-    /// when no provider key is present. Never overwrites a value you set.
+    /// Configure the default Structured view in one run: Pi through the
+    /// `pi-acp` adapter, structured view as the new-session default. Never
+    /// overwrites a value you set.
     Setup(SetupArgs),
 
     /// List all sessions

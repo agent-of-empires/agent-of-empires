@@ -26,17 +26,6 @@ impl HomeView {
         self.available_tools = tools;
     }
 
-    /// Record what the detection worker found about the bundled adapter.
-    pub fn set_bundled_ready(&mut self, ready: bool) {
-        self.bundled_ready = ready;
-    }
-
-    /// Record the worker's detection, so the wizard does not probe on the UI
-    /// thread when it opens.
-    pub fn set_detection(&mut self, detection: crate::acp::quickstart::Detection) {
-        self.detection = detection;
-    }
-
     pub fn show_changelog(&mut self, from_version: Option<String>) {
         tracing::info!(
             target: "tui.dialog",
