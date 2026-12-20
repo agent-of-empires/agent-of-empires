@@ -372,6 +372,11 @@ export interface Workspace {
   sessions: SessionResponse[];
 }
 
+export interface AgentUnavailable {
+  plugin_id: string;
+  install_hint: string;
+}
+
 export interface AgentInfo {
   name: string;
   /** How copy names the agent; the registry id for custom agents. */
@@ -387,6 +392,10 @@ export interface AgentInfo {
   install_hint: string;
   /** A dev plugin's agent the remote Daemon keeps inactive; `install_hint` says why. Never selectable. */
   held_by_remote?: boolean;
+  /** A featured plugin provides this agent and is not installed. Never selectable. */
+  unavailable?: AgentUnavailable;
+  /** The agent a new session launches when none is named, set only when it is selectable; the wizard preselects it. */
+  default?: boolean;
   /** Has a one-shot mode for smart rename. Always false for custom agents. */
   oneshot_capable?: boolean;
   acp_capable: boolean;
@@ -404,8 +413,6 @@ export interface AgentInfo {
   lifecycle?: AgentLifecycleInfo;
   /** Installs the missing ACP adapter, when known. */
   acp_install_command?: string;
-  /** No terminal UI: runs only in Structured view (the bundled `aoe-agent`). */
-  structured_only?: boolean;
 }
 
 export interface ProfileInfo {

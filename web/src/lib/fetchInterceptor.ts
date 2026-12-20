@@ -1,4 +1,4 @@
-import { isServerDown } from "./connectionState";
+import { isServerDown, noteAuthRejection, setAuthLockout } from "./connectionState";
 import { getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { newRandomId } from "./randomId";
 import { reportError } from "./toastBus";
@@ -44,27 +44,20 @@ export function isLoginAttemptPath(path: string): boolean {
   );
 }
 
-/** GETs whose failure Home, /suggestions, the plugin views and the server settings banner show themselves; the
+/** GETs whose failure Home, /suggestions, the plugin views, the server settings banner and Speech show themselves; the
  *  sidebar group just hides. */
 // `/api/sessions` is the poll that raises the Daemon unreachable banner, so its own failure is that banner.
-const SELF_REPORTED = new Set(["/api/sessions", "/api/about", "/api/suggestions", "/api/plugins/discover"]);
+const SELF_REPORTED = new Set([
+  "/api/sessions",
+  "/api/about",
+  "/api/suggestions",
+  "/api/plugins/discover",
+  "/api/speech/models",
+]);
 
 /** Actions whose every caller says itself what failed, so the general message would be a second one. */
 const SELF_REPORTED_ACTIONS =
-  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership)|groups\/hide)$/;
-
-const ACP_PROMPT_PATH = /^\/api\/sessions\/[^/]+\/acp\/prompt$/;
-
-/** The retryable `worker_not_ready` 503 of a prompt POST to a resuming worker. Reads a clone. */
-async function isTransientWorkerNotReady(res: Response, path: string): Promise<boolean> {
-  if (res.status !== 503 || !ACP_PROMPT_PATH.test(path)) return false;
-  try {
-    const body = await res.clone().text();
-    return body.startsWith("worker_not_ready");
-  } catch {
-    return false;
-  }
-}
+  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|queue\/[^/]+)|groups\/hide|speech)$/;
 
 /** Install a global fetch wrapper (idempotent) that attaches same-origin auth headers (iOS PWA relaunch drops `?token=`), adopts rotated `X-Aoe-Token`, routes 401/403 auth failures, and toasts 5xx and network failures. 4xx stays silent since many endpoints use it for validation. */
 export function installFetchErrorToasts(): void {
@@ -82,6 +75,7 @@ export function installFetchErrorToasts(): void {
     const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const toastFailures =
       isApi && !(method === "GET" ? SELF_REPORTED.has(path.split("?")[0]!) : SELF_REPORTED_ACTIONS.test(path));
 
@@ -116,13 +110,34 @@ export function installFetchErrorToasts(): void {
         const rotated = res.headers.get("x-aoe-token");
         if (rotated && !ownAuth && getToken() === sentToken) saveToken(rotated);
       }
+      if (isApi && res.ok) setAuthLockout(null);
       if (res.status === 401 && isApi) {
+        noteAuthRejection(signal);
         const authError = await classifyAuthError(res);
         if (authError === "login_required") {
           handleLoginRequired();
         } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && !ownAuth && getToken() === sentToken) {
           // A generic 401 outside login attempts means the token is dead.
           handleTokenAuthFailure();
+        }
+      }
+      if (res.status === 429 && isApi) {
+        let payload: { error?: unknown; message?: unknown } | null = null;
+        try {
+          payload = (await res.clone().json()) as { error?: unknown; message?: unknown } | null;
+        } catch {
+          // Body not JSON; only a `rate_limited` payload identifies an auth lockout.
+        }
+        const retryHeader = res.headers.get("retry-after");
+        const retryAfterSecs = retryHeader && /^\d+$/.test(retryHeader.trim()) ? Number(retryHeader.trim()) : null;
+        if (payload?.error === "rate_limited") {
+          noteAuthRejection(signal);
+          const fallback =
+            retryAfterSecs !== null
+              ? `Too many failed attempts. Try again in ${retryAfterSecs} seconds.`
+              : "Too many failed attempts. Try again later.";
+          const message = typeof payload.message === "string" && payload.message.trim() ? payload.message : fallback;
+          setAuthLockout({ message, retryAfterSecs });
         }
       }
       if (res.status === 403 && isApi) {
@@ -136,17 +151,7 @@ export function installFetchErrorToasts(): void {
         }
       }
       if (toastFailures && res.status >= 500 && !isServerDown()) {
-        // The structured view treats this 503 as "queued, will retry", so don't toast it.
-        if (await isTransientWorkerNotReady(res, path)) {
-          return res;
-        }
-        // The bar cuts a long line, so the one everyone can hit names what failed first.
-        const prompt = ACP_PROMPT_PATH.test(path);
-        reportError(
-          prompt
-            ? `Could not send your message (server error ${res.status})`
-            : `Server error ${res.status} from ${path}`,
-        );
+        reportError(`Server error ${res.status} from ${path}`);
       }
       return res;
     } catch (err) {

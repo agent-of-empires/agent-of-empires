@@ -159,6 +159,9 @@ pub struct SessionCaptureSpec {
     pub backend: SessionCaptureBackend,
     pub host: SessionCaptureContext,
     pub sandbox: SessionCaptureContext,
+    /// The host mints the conversation id and passes it on the launch line.
+    /// Independent of `host` and `sandbox`, which say where the id is read.
+    pub preassign: bool,
 }
 
 impl SessionCaptureSpec {
@@ -588,6 +591,7 @@ const fn session_support(
             backend,
             host,
             sandbox,
+            preassign: false,
         }),
     })
 }
@@ -1531,7 +1535,7 @@ fn builtin_agents() -> &'static [AgentDef<'static>] {
 /// Every native definition, whether or not a plugin has taken it over. Bundled
 /// Claude leads so pickers and defaults keep their order; the other bundled
 /// fallbacks trail the table.
-pub(crate) fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
+pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let mut bundled = crate::plugin::bundled_agents::definitions();
     bundled
         .next()
@@ -1547,12 +1551,12 @@ pub(crate) fn is_native(agent: &AgentDef<'_>) -> bool {
 
 /// Names of the built-in tools. Bundled fallbacks are deliberately excluded: a
 /// reserved takeover would otherwise be dropped as a builtin collision.
-pub(crate) fn builtin_tool_names() -> impl Iterator<Item = &'static str> {
+pub fn builtin_tool_names() -> impl Iterator<Item = &'static str> {
     builtin_agents().iter().map(|agent| agent.name)
 }
 
 /// `native_agents` minus the bundled fallbacks an active plugin has taken over.
-pub(crate) fn listed_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
+pub fn listed_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let registry = crate::plugin::registry();
     native_agents()
         .filter(move |agent| !crate::plugin::bundled_agents::taken_over(&registry, agent.name))
@@ -1560,7 +1564,7 @@ pub(crate) fn listed_agents() -> impl Iterator<Item = &'static AgentDef<'static>
 
 /// Display name and install hint of `tool`: the listed native agent, else the
 /// approved plugin declaration that provides it.
-pub(crate) fn labels_for(tool: &str) -> Option<(String, String)> {
+pub fn labels_for(tool: &str) -> Option<(String, String)> {
     if let Some(agent) = get_agent(tool) {
         return Some((agent.display_name.to_owned(), agent.install_hint.to_owned()));
     }
@@ -1579,12 +1583,12 @@ pub fn get_agent(name: &str) -> Option<&'static AgentDef<'static>> {
 /// The native identity for `name`, whether or not a declaration supersedes it
 /// in listings. A tool keeps the identity its own contract names, so mounts,
 /// stores and recovery do not depend on which plugin currently provides it.
-pub(crate) fn native_definition(name: &str) -> Option<&'static AgentDef<'static>> {
+pub fn native_definition(name: &str) -> Option<&'static AgentDef<'static>> {
     native_agents().find(|agent| agent.name == name)
 }
 
 /// The names earlier releases launched the native agent whose binary is `binary` as.
-pub(crate) fn retired_binaries(binary: &str) -> &'static [&'static str] {
+pub fn retired_binaries(binary: &str) -> &'static [&'static str] {
     native_agents()
         .find(|agent| agent.binary == binary)
         .map_or(&[], |agent| agent.retired_binaries)
@@ -1592,7 +1596,7 @@ pub(crate) fn retired_binaries(binary: &str) -> &'static [&'static str] {
 
 /// Every name the native agent launched as `binary` runs as: its binary and its retired names, whichever
 /// of them `binary` is. A name no agent retired stands alone.
-pub(crate) fn binary_family(binary: &str) -> Vec<&str> {
+pub fn binary_family(binary: &str) -> Vec<&str> {
     native_agents()
         .find(|agent| agent.binary == binary || agent.retired_binaries.contains(&binary))
         .map_or_else(
@@ -1606,15 +1610,12 @@ pub(crate) fn binary_family(binary: &str) -> Vec<&str> {
 }
 
 /// The native definition a stored command runs, even while a declaration hides it.
-pub(crate) fn execution_definition(
-    tool: &str,
-    command: &str,
-) -> Option<&'static AgentDef<'static>> {
+pub fn execution_definition(tool: &str, command: &str) -> Option<&'static AgentDef<'static>> {
     get_agent(tool)
         .or_else(|| native_definition(tool).filter(|a| command.is_empty() || command == a.binary))
 }
 
-pub(crate) fn registry_lifecycle(name: &str) -> AgentLifecycle {
+pub fn registry_lifecycle(name: &str) -> AgentLifecycle {
     get_agent(name)
         .map(|def| def.lifecycle)
         .unwrap_or(AgentLifecycle::Active)
@@ -1719,7 +1720,7 @@ fn append_configured_status_events(
     }
 }
 
-pub(crate) fn hook_install_required(agent: &AgentDef, agent_hooks_enabled: bool) -> bool {
+pub fn hook_install_required(agent: &AgentDef, agent_hooks_enabled: bool) -> bool {
     (agent_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
         || agent.hook_config.as_ref().is_some_and(|hooks| {
             hooks
@@ -1858,27 +1859,74 @@ pub(crate) fn resolve_builtin_tool_name(cmd: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
-pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
+pub fn canonical_agent_name(name: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
     native_agents()
         .find(|agent| agent.name == lower || agent.aliases.contains(&lower.as_str()))
         .map(|agent| agent.name)
 }
 
-/// The native agent whose name or alias is the file name of `cmd`'s first word after any
-/// variable assignments.
+/// The native agent whose name, alias or binary is the file name of `word`.
+fn named_agent(word: &str) -> Option<&'static str> {
+    let file = std::path::Path::new(word).file_name()?.to_str()?;
+    canonical_agent_name(file).or_else(|| {
+        native_agents()
+            .find(|agent| agent.binary.eq_ignore_ascii_case(file))
+            .map(|agent| agent.name)
+    })
+}
+
+/// The agent `cmd` launches. In a list such as `cd dir && agent`, the last command that
+/// names one decides.
 fn launched_agent(cmd: &str) -> Option<&'static str> {
+    let words = shell_words::split(cmd).ok()?;
+    words
+        .split(|word| matches!(word.as_str(), "&&" | "||" | ";" | "|" | "&"))
+        .rev()
+        .find_map(command_agent)
+        .flatten()
+}
+
+/// One command's agent: its program, after any variable assignments, when that names an
+/// agent; else, when the program's file name contains no agent name, the first later word
+/// naming one, skipping assignments and options. `Some(None)` leaves the command to the
+/// search: its program contains an agent name, or the word naming one may be an option's
+/// value. `None` names nothing.
+fn command_agent(words: &[String]) -> Option<Option<&'static str>> {
     let is_assignment = |word: &str| {
         word.split_once('=')
             .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
     };
-    let words = shell_words::split(cmd).ok()?;
-    let program = words.iter().find(|word| !is_assignment(word))?;
-    canonical_agent_name(std::path::Path::new(program).file_name()?.to_str()?)
+    let mut words = words.iter().skip_while(|word| is_assignment(word));
+    let program = words.next()?;
+    if let Some(agent) = named_agent(program) {
+        return Some(Some(agent));
+    }
+    let file = std::path::Path::new(program)
+        .file_name()?
+        .to_str()?
+        .to_lowercase();
+    if native_agents().any(|agent| file.contains(agent.name) || file.contains(agent.binary)) {
+        return Some(None);
+    }
+    let mut after_option = false;
+    for word in words {
+        let option = word.starts_with('-');
+        if !(option || is_assignment(word)) {
+            if let Some(agent) = named_agent(word) {
+                // It may be the option's value (`sudo -u claude`) or its program (`env -i omp`),
+                // so the search decides.
+                return Some((!after_option).then_some(agent));
+            }
+        }
+        // A bare `--` ends the options and takes no value.
+        after_option = option && !word.contains('=') && word != "--";
+    }
+    None
 }
 
-/// A program named like an agent decides, as an argument may name another (a model, a path).
-/// With any other program, such as `env` or `npx`, the longest agent name in `cmd` wins.
+/// The agent `launched_agent` finds decides, as an argument may name another (a model, a path).
+/// Otherwise the longest agent name in `cmd` wins.
 /// `None` for an agent a plugin has taken over.
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     if let Some(launched) = launched_agent(cmd) {
@@ -1901,6 +1949,25 @@ pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
+/// The tool a session launches when its caller named none. A configured tool is kept even
+/// when it is not available; the host install check runs only for an explicit tool, so an
+/// implicit one is not checked there. With none configured (or a blank one) the first
+/// available tool wins, else the first listed agent (a sandbox image ships it).
+pub fn resolve_default_tool(
+    configured: Option<String>,
+    available: &[String],
+) -> anyhow::Result<String> {
+    configured
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| available.first().cloned())
+        .or_else(|| listed_agents().next().map(|agent| agent.name.to_owned()))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "No agent is available. Install one, or set session.default_tool to a configured agent"
+            )
+        })
+}
+
 pub fn install_hint(name: &str) -> Option<&'static str> {
     get_agent(name).map(|a| a.install_hint)
 }
@@ -1915,6 +1982,23 @@ pub fn oneshot_capable_names() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn default_tool_keeps_configured_else_first_available_else_first_listed() {
+        let first_listed = listed_agents().next().map(|agent| agent.name);
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let cases = [
+            (Some("x"), list(&["a", "b"]), Some("x")),
+            (None, list(&["a", "b"]), Some("a")),
+            (Some(" "), list(&["a", "b"]), Some("a")),
+            (None, list(&[]), first_listed),
+        ];
+        for (configured, available, expected) in cases {
+            let got = resolve_default_tool(configured.map(String::from), &available);
+            assert_eq!(got.ok().as_deref(), expected);
+        }
+    }
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
     #[test]
@@ -2508,6 +2592,20 @@ mod tests {
             ("env -u claude opencode", Some("opencode")),
             ("npx -y @openai/codex", Some("codex")),
             ("cd /tmp && claude", Some("claude")),
+            // A program naming no agent leaves the first later word naming one to decide.
+            ("env FOO=1 omp --model claude-sonnet-4-6", Some("omp")),
+            ("FOO=1 omp --model claude-sonnet-4-6", Some("omp")),
+            ("cursor-agent --model claude-sonnet-4-6", Some("cursor")),
+            // A program containing an agent name keeps the search.
+            ("claude-wrapper omp", Some("claude")),
+            ("env -- omp --model claude", Some("omp")),
+            // The last command of a list decides, not a directory named like an agent.
+            ("cd /tmp/claude && opencode", Some("opencode")),
+            ("source ~/.env && omp --model claude", Some("omp")),
+            // An agent named after an option may be its value, so the search decides.
+            ("caffeinate -i opencode ~/src/codex", Some("opencode")),
+            // An assignment's value is never the program.
+            ("env X=/opt/claude omp", Some("omp")),
         ];
         for (cmd, expected) in cases {
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
@@ -2523,6 +2621,7 @@ mod tests {
         let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
         crate::session::test_support::install_omp_takeover("omp-next");
         assert_eq!(resolve_tool_name("omp --model claude"), None);
+        assert_eq!(resolve_tool_name("env FOO=1 omp --model claude"), None);
     }
 
     #[test]

@@ -26,17 +26,6 @@ impl HomeView {
         self.available_tools = tools;
     }
 
-    /// Record what the detection worker found about the bundled adapter.
-    pub fn set_bundled_ready(&mut self, ready: bool) {
-        self.bundled_ready = ready;
-    }
-
-    /// Record the worker's detection, so the wizard does not probe on the UI
-    /// thread when it opens.
-    pub fn set_detection(&mut self, detection: crate::acp::quickstart::Detection) {
-        self.detection = detection;
-    }
-
     pub fn show_changelog(&mut self, from_version: Option<String>) {
         tracing::info!(
             target: "tui.dialog",
@@ -350,8 +339,22 @@ impl HomeView {
 
 fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option<String> {
     use crate::session::config::settings_schema::{descriptor, WidgetKind};
+    if notice.key == crate::session::config::SettingNotice::SESSION_OPENING {
+        // Two rows of 80 columns is all a notice gets.
+        return Some(format!(
+            "From {} Enter or a click opens live mode, Tab opens tmux, a click outside leaves. \
+             Swap keys: activate, activate-alt in the global [keybinds].",
+            notice.version,
+        ));
+    }
     let (section, field) = notice.key.split_once('.')?;
     let descriptor = descriptor(section, field)?;
+    if notice.from == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
+        return Some(format!(
+            "The retired agent {} was replaced by {} in {} ({}). Pick another agent in Settings, {}.",
+            notice.from, notice.to, notice.key, notice.version, descriptor.category
+        ));
+    }
     let shown = |value: &str| match &descriptor.widget {
         WidgetKind::Select { options } => options
             .iter()

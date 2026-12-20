@@ -26,7 +26,7 @@ const SANDBOX_SUBDIR: &str = "sandbox";
 const SANDBOX_PRIVATE_SUBDIR: &str = "sandbox-v2";
 /// The home directory every sandbox runs under.
 pub(crate) const CONTAINER_HOME: &str = "/root";
-pub(crate) const CURRENT_SANDBOX_STORE_GENERATION: u8 = 2;
+pub const CURRENT_SANDBOX_STORE_GENERATION: u8 = 2;
 /// Names the bind-mounted hook directory a plugin provider writes into.
 pub(crate) const INTEGRATION_DIR_ENV: &str = "AOE_INTEGRATION_DIR";
 
@@ -937,9 +937,9 @@ fn read_credential_candidate(dir: &Path, name: &str, follow: SymlinkPolicy) -> O
 /// The host file and the Keychain only ever seed a file holding none: a token
 /// copied from the host is the host's own refresh token, and the first side
 /// to refresh would log the other out. A caller that prepares a store applies
-/// [`CredentialFold::under`] with the configured `sandbox.shared_credential`.
+/// `CredentialFold::under` with the configured `sandbox.shared_credential`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum CredentialFold {
+pub enum CredentialFold {
     /// A come-up, create or start: a fresher copy left in the store by an
     /// earlier layout, a sandbox chain of its own, replaces what the file
     /// holds.
@@ -1211,7 +1211,7 @@ fn sandbox_dir_for(
         .join(SANDBOX_PRIVATE_SUBDIR)
         .join(instance_id))
 }
-pub(crate) fn sandbox_store_dir(
+pub fn sandbox_store_dir(
     tool: &str,
     home: &Path,
     declared_config_dir: Option<&Path>,
@@ -1307,7 +1307,7 @@ pub(crate) fn sandbox_store_dirs(
         .collect())
 }
 
-pub(crate) fn sandbox_content_roots(
+pub fn sandbox_content_roots(
     tool: &str,
     command: Option<&str>,
     session: &super::SessionConfig,
@@ -1960,7 +1960,7 @@ pub(crate) fn container_workdir_for(
     workdir.unwrap_or_else(|_| "/workspace".to_string())
 }
 
-pub(crate) fn compute_volume_paths(
+pub fn compute_volume_paths(
     project_path: &Path,
     project_path_str: &str,
 ) -> Result<(Vec<VolumeMount>, String)> {
@@ -2159,7 +2159,7 @@ fn agent_mounts_share_credential_file(agent: &str) -> bool {
 
 /// Compatibility input for refresh callers: the daemon poller still carries the
 /// PR's opt-in flag, while launch/config tests can supply a resolved workspace.
-pub(crate) trait RefreshContext<'a> {
+pub trait RefreshContext<'a> {
     fn auto_propagate(&self) -> bool;
     fn workspace(&self) -> &'a Path;
 }
@@ -2196,7 +2196,7 @@ impl<'a> RefreshContext<'a> for (bool, &'a Path) {
 
 /// Where the sandbox login of one agent lands, resolved for a tool and the command it launches.
 #[derive(Debug)]
-pub(crate) struct LoginTarget {
+pub struct LoginTarget {
     pub login: &'static AgentLogin,
     /// The shared credential file every sandbox of the agent mounts.
     pub credential: PathBuf,
@@ -2237,7 +2237,7 @@ fn login_target_in(
 /// The login target a session of `tool` under `profile` is gated on, for a surface with no
 /// session to ask (login, status, cleanup). It resolves as the gate does, through
 /// [`login_target_with_command`], so the two cannot drift.
-pub(crate) fn login_target(profile: &str, tool: &str) -> Option<LoginTarget> {
+pub fn login_target(profile: &str, tool: &str) -> Option<LoginTarget> {
     login_target_with_command(profile, tool, None)
 }
 
@@ -2245,7 +2245,7 @@ pub(crate) fn login_target(profile: &str, tool: &str) -> Option<LoginTarget> {
 /// command for the tool, a per-session override; `None` or empty leaves the launch command
 /// to the profile's settings for the tool. The gate and every login surface resolve through this
 /// one function.
-pub(crate) fn login_target_with_command(
+pub fn login_target_with_command(
     profile: &str,
     tool: &str,
     command: Option<&str>,
@@ -2277,7 +2277,7 @@ pub(crate) fn login_target_with_session(
 /// default one the CLI uses anyway), and names the launch's own command (`--command`) only
 /// when `--tool` alone reaches another file than `target` and the command is what leads to
 /// it. `session_command` is the launch's own command for the tool, if it has one.
-pub(crate) fn login_required_for(
+pub fn login_required_for(
     profile: &str,
     tool: &str,
     session_command: Option<&str>,
@@ -2298,7 +2298,7 @@ pub(crate) fn login_required_for(
 
 /// The tool a login without `--tool` is for: the profile's default tool when it has a sandbox
 /// login, else the only agent that declares one. `None` when neither picks one.
-pub(crate) fn default_login_tool(profile: &str) -> Option<String> {
+pub fn default_login_tool(profile: &str) -> Option<String> {
     let config = super::profile_config::resolve_config_or_warn(profile);
     if let Some(tool) = config.session.default_tool.as_deref() {
         if login_target(profile, tool).is_some() {
@@ -2311,7 +2311,7 @@ pub(crate) fn default_login_tool(profile: &str) -> Option<String> {
 }
 
 /// The agents that declare a sandbox login, once each.
-pub(crate) fn login_capable_agents() -> impl Iterator<Item = &'static str> {
+pub fn login_capable_agents() -> impl Iterator<Item = &'static str> {
     let mut seen = Vec::new();
     agent_config_mounts()
         .iter()
@@ -2387,7 +2387,7 @@ pub(crate) fn login_gate(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub(crate) enum SandboxLoginStatus {
+pub enum SandboxLoginStatus {
     NotApplicable,
     /// `separate_login` on a runtime that cannot run the login helper.
     Unsupported,
@@ -2401,7 +2401,7 @@ pub(crate) enum SandboxLoginStatus {
 /// `profile`: the file a session of that tool is gated on ([`login_target_with_command`]).
 /// `command` is the one a session's launch runs for `tool` when it overrides the profile's;
 /// `None` is the profile's.
-pub(crate) fn sandbox_login_status(
+pub fn sandbox_login_status(
     profile: &str,
     tool: &str,
     command: Option<&str>,
@@ -2437,7 +2437,7 @@ pub(crate) fn sandbox_login_status(
 }
 
 /// Re-sync the current instance's physically isolated agent config.
-pub(crate) fn refresh_agent_configs_for_instance<'a>(
+pub fn refresh_agent_configs_for_instance<'a>(
     profile_config: &super::Config,
     instance_id: &str,
     tool: &str,
@@ -2946,7 +2946,7 @@ fn expand_glob_ignore(entry: &str, roots: &[(String, String)]) -> Vec<String> {
 /// kept (rather than dropped) so callers can tell "configured but matched nothing"
 /// from "no glob configured".
 #[derive(Debug, Clone)]
-pub(crate) struct GlobIgnoreExpansion {
+pub struct GlobIgnoreExpansion {
     pub pattern: String,
     pub matched_container_paths: Vec<String>,
 }
@@ -2954,9 +2954,9 @@ pub(crate) struct GlobIgnoreExpansion {
 /// Compute how glob `volume_ignores` entries would expand for a session rooted at
 /// `project_path_str`, without creating any container. The TUI confirm gate and the
 /// web preview endpoint both call this so they describe the exact snapshot
-/// [`build_container_config`] will materialize. Literal (non-glob) entries are
+/// `build_container_config` will materialize. Literal (non-glob) entries are
 /// excluded; an `Ok(vec![])` means nothing needs confirming.
-pub(crate) fn preview_glob_volume_ignores(
+pub fn preview_glob_volume_ignores(
     project_path_str: &str,
     workspace_info: Option<&crate::session::WorkspaceInfo>,
     volume_ignores: &[String],

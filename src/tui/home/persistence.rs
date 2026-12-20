@@ -127,7 +127,8 @@ impl HomeView {
                     let (owner, _) = owners.next()?;
                     return owners.next().is_none().then(|| owner.clone());
                 }
-                crate::session::Item::Suggested { .. } => {}
+                crate::session::Item::Suggested { .. }
+                | crate::session::Item::PluginPage { .. } => {}
             }
         }
         None

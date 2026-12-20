@@ -155,6 +155,7 @@ impl<'a> DefinitionData<'a> {
                     backend,
                     host: context(capture.host)?,
                     sandbox: context(capture.sandbox)?,
+                    preassign: capture.preassign,
                 })
             });
             SessionSupport { resume, capture }

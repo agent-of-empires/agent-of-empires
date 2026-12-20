@@ -452,7 +452,7 @@ fn failed_local_acquisition_never_uses_the_store() {
 
 #[tokio::test]
 #[parallel]
-async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
+async fn a_cityhall_daemon_answers_reads_from_its_local_owner() {
     use agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
     use std::process::Stdio;
     use std::time::Duration;
@@ -512,11 +512,9 @@ async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
     let pid = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
     assert_eq!(pid.trim().parse::<u32>().unwrap(), foreground.0.id());
     let output = fixture.run(&["list", "--json", "--no-autostart"]);
-    assert_refused(&output, "daemon read: cityhall_mode");
-    assert_eq!(output.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("--daemon-url"), "{stderr}");
-    assert!(!stderr.contains("AOE_DAEMON_URL"), "{stderr}");
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0]["id"], "daemon-only-row");
     assert_eq!(
         std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap(),
         pid

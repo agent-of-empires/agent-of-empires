@@ -1,14 +1,14 @@
 //! Session management module
 
-pub(crate) mod account_pool;
-pub(crate) mod anchored_fs;
+pub mod account_pool;
+pub mod anchored_fs;
 pub mod artifacts;
 pub mod attach_project;
 pub mod builder;
-pub(crate) mod capture;
+pub mod capture;
 pub mod cityhall_bundle;
 pub mod civilizations;
-pub(crate) mod claim;
+pub mod claim;
 // Discovery of on-disk Claude Code sessions. Lives here rather than under
 // `acp` because terminal/tmux import via the CLI does not involve ACP.
 pub mod claude_import;
@@ -19,7 +19,7 @@ pub mod conversation_carry;
 pub mod conversation_summary;
 pub mod deletion;
 pub mod diff_base;
-pub(crate) mod environment;
+pub mod environment;
 pub mod fork;
 mod groups;
 pub mod idle_reap;
@@ -28,20 +28,20 @@ mod instance;
 
 #[derive(Debug, thiserror::Error)]
 #[error("Terminal view cannot adopt an existing pane without a launch receipt. Inspect the pane and close it when safe before switching again.")]
-pub(crate) struct UnreceiptedTerminalPane;
+pub struct UnreceiptedTerminalPane;
 pub mod lifecycle;
 pub mod mcp;
 mod move_journal;
-pub(crate) mod orphans;
-pub(crate) mod path_identity;
+pub mod orphans;
+pub mod path_identity;
 pub mod poller;
-pub(crate) mod projection;
+pub mod projection;
 pub mod projects;
-pub(crate) mod purge_owners;
-pub(crate) mod recovery;
+pub mod purge_owners;
+pub mod recovery;
 pub mod rename_transaction;
 pub mod restart;
-pub(crate) mod sandbox_login;
+pub mod sandbox_login;
 pub mod sandbox_store_reclaim;
 pub mod scratch;
 pub(crate) mod serde_helpers;
@@ -50,9 +50,9 @@ pub mod smart_rename;
 pub mod status_change;
 pub mod stop;
 mod storage;
-pub(crate) mod sync;
-#[cfg(test)]
-pub(crate) mod test_support;
+pub mod sync;
+#[cfg(any(test, debug_assertions))]
+pub mod test_support;
 #[cfg(test)]
 pub(crate) use instance::persisted_sample::instance as persisted_instance_sample;
 pub mod trash;
@@ -61,16 +61,16 @@ pub mod worktree_reconcile;
 
 pub use crate::sound::SoundConfig;
 pub use crate::status_hooks::StatusHookConfig;
-pub(crate) use anchored_fs::AnchoredDir;
-pub(crate) use capture::is_valid_session_id;
+pub use anchored_fs::AnchoredDir;
+pub use capture::is_valid_session_id;
 pub use config::{
     get_telemetry_settings, get_update_settings, load_config, update_app_state, update_config,
-    validate_snooze_duration, AgentRuntimeConfig, AttachMode, CapabilityGrant, ClickAction, Config,
-    ContainerRuntimeName, DefaultTerminalMode, GroupByMode, NewSessionMode, PluginConfig,
-    RowTagMode, SandboxConfig, SessionConfig, TelemetryConfig, ThemeConfig, TmuxSettingMode,
-    UpdatesConfig, VolumeIgnoresStrategy, WorktreeConfig,
+    validate_snooze_duration, AgentRuntimeConfig, CapabilityGrant, Config, ContainerRuntimeName,
+    DefaultTerminalMode, GroupByMode, PluginConfig, RowTagMode, SandboxConfig, SessionConfig,
+    TelemetryConfig, ThemeConfig, TmuxSettingMode, UpdatesConfig, VolumeIgnoresStrategy,
+    WorktreeConfig,
 };
-pub(crate) use environment::user_shell;
+pub use environment::user_shell;
 pub use environment::{validate_env_entries, validate_env_entry};
 pub use fork::{ForkDenied, ForkParentRef, ForkSeed};
 pub use groups::{
@@ -84,19 +84,19 @@ pub use groups::{
 };
 /// Shared by the sorter and the row renderer so a row shows the pin mark exactly
 /// when the list lifts it.
-pub(crate) use groups::{is_live_pin, pinned_workspaces};
-#[cfg(test)]
-pub(crate) use instance::before_start_slot_waiters;
-pub(crate) use instance::generate_id;
-#[cfg(test)]
-pub(crate) use instance::install_aliases;
-pub(crate) use instance::resume_profile_config;
-#[cfg(test)]
-pub(crate) use instance::test_helpers::publish_host_pi_transcript;
-#[cfg(test)]
-pub(crate) use instance::ActiveExecution;
-pub(crate) use instance::DestinationContainerDeferred;
-pub(crate) use instance::FirstTurnHandoff;
+pub use groups::{is_live_pin, pinned_workspaces};
+#[cfg(any(test, debug_assertions))]
+pub use instance::before_start_slot_waiters;
+pub use instance::generate_id;
+#[cfg(any(test, debug_assertions))]
+pub use instance::install_aliases;
+pub use instance::resume_profile_config;
+#[cfg(any(test, debug_assertions))]
+pub use instance::test_helpers::publish_host_pi_transcript;
+#[cfg(any(test, debug_assertions))]
+pub use instance::ActiveExecution;
+pub use instance::DestinationContainerDeferred;
+pub use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::ScheduledPrompt;
 pub use instance::{
@@ -111,20 +111,20 @@ pub use instance::{
     TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
     TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR,
 };
-pub(crate) use instance::{
+pub use instance::{
     duplicate_session_error, is_duplicate_session, persist_session_with_storage,
     HostHookApprovalRequired, PassiveStatusPatch, ResumeIntent, SidWrite, ToolLaunchUnavailable,
 };
-pub(crate) use instance::{
+pub use instance::{
     forget_before_start_resolution, BeforeStartHook, BeforeStartHookError, Releasing,
 };
-pub(crate) use instance::{
+pub use instance::{
     host_hook_agent, host_hook_declared_agent, host_hook_disclosure,
     host_hook_disclosure_config_with_repo, host_hook_post_install_notes,
     sidecar_host_config_path_for, HostHookDisclosure,
 };
-pub(crate) use instance::{is_terminated, resolved_agent_for, UNBOUND_STORE_HINT};
-pub(crate) use instance::{
+pub use instance::{is_terminated, resolved_agent_for, UNBOUND_STORE_HINT};
+pub use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
     PinnedLaunchExited, ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
     RevivalStateChangedBeforeRemoval, TerminalContextResume,
@@ -133,28 +133,26 @@ pub use instance::{
     ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
     OperationErrorEvidence, RuntimeEvidence,
 };
-pub(crate) use instance::{Held, SandboxPin, Unserved};
-pub(crate) use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
-pub(crate) use instance::{
+pub use instance::{Held, SandboxPin, Unserved};
+pub use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
+pub use instance::{
     TerminalHandoffContext, TerminalHandoffIntent, TerminalHandoffKey, TerminalHandoffOutcome,
     TerminalHandoffStage, TerminalHandoffUnbornFence,
 };
-#[cfg(test)]
-pub(crate) use instance::{TmuxAbsence, TMUX_SESSION_GONE_LEAD};
-#[cfg(test)]
-pub(crate) use move_journal::{
-    record as record_move_journal, MoveJournalEntry, MOVE_JOURNAL_VERSION,
-};
+#[cfg(any(test, debug_assertions))]
+pub use instance::{TmuxAbsence, TMUX_SESSION_GONE_LEAD};
+#[cfg(any(test, debug_assertions))]
+pub use move_journal::{record as record_move_journal, MoveJournalEntry, MOVE_JOURNAL_VERSION};
 #[cfg(test)]
 pub(crate) use storage::observe_lock_contention_for_test;
 #[cfg(unix)]
 pub(crate) use storage::replace_file_no_follow_as;
-pub(crate) use storage::SessionsFileCache;
-pub(crate) use storage::{acquire_session_identity_lock, try_acquire_session_identity_lock};
-pub(crate) use storage::{
+pub use storage::SessionsFileCache;
+pub use storage::{acquire_session_identity_lock, try_acquire_session_identity_lock};
+pub use storage::{
     duplicate_reports, reconcile_profile_duplicates, DuplicateIdReport, ProfileMovePlan,
 };
-pub(crate) use storage::{
+pub use storage::{
     try_acquire_terminal_handoff_driver, with_storages_locked, TerminalHandoffDriver,
 };
 
@@ -178,7 +176,7 @@ pub fn set_unread_enabled(on: bool) {
     UNREAD_ENABLED.store(on, Ordering::Relaxed);
 }
 
-pub(crate) use anchored_fs::ResolvedDataFile;
+pub use anchored_fs::ResolvedDataFile;
 /// Process-wide cache of `session.preview_link_prefixes`, read where OSC 8
 /// targets are extracted, off the TUI thread.
 static PREVIEW_LINK_PREFIXES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
@@ -215,7 +213,7 @@ pub use projects::{Project, ProjectOverrides, ProjectScope};
 pub use recovery::HookTimeoutScope;
 #[cfg(test)]
 pub(crate) use storage::migration_backups;
-pub(crate) use storage::{
+pub use storage::{
     acquire_migration_lifecycle_lock, acquire_open_storage_flock, acquire_recovery_identity_lock,
     acquire_recovery_storage_flock, acquire_session_title_lock, acquire_storage_flock,
     acquire_storage_shared_flock, atomic_write, backup_before_migration, read_file_no_follow,
@@ -235,7 +233,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 #[derive(Debug)]
-pub(crate) struct LoadSource(pub std::path::PathBuf);
+pub struct LoadSource(pub std::path::PathBuf);
 
 impl std::fmt::Display for LoadSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -253,12 +251,12 @@ impl std::fmt::Display for LoadSource {
 /// stored (Trojan-Source-style spoofing, e.g. CVE-2021-42574) in shared UI
 /// surfaces. This is the same set rustc's own bidi lint blocks in source
 /// literals.
-pub(crate) const BIDI_CONTROL_CHARS: &[char] = &[
+pub const BIDI_CONTROL_CHARS: &[char] = &[
     '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', // LRE RLE PDF LRO RLO
     '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', // LRI RLI FSI PDI
 ];
 
-pub(crate) fn safe_load_label(value: &str) -> String {
+pub fn safe_load_label(value: &str) -> String {
     use std::fmt::Write as _;
     let mut safe = String::with_capacity(value.len());
     for character in value.chars() {
@@ -271,7 +269,7 @@ pub(crate) fn safe_load_label(value: &str) -> String {
     safe
 }
 
-pub(crate) fn sanitized_load_failure(error: &anyhow::Error) -> String {
+pub fn sanitized_load_failure(error: &anyhow::Error) -> String {
     if matches!(
         error.downcast_ref::<crate::daemon::RuntimeConnectionError>(),
         Some(crate::daemon::RuntimeConnectionError::Protocol)
@@ -312,7 +310,7 @@ pub const APP_DIR_NAME_OTHER: &str = if cfg!(debug_assertions) {
 /// Application Support`) so a dotfile manager like chezmoi can share one global
 /// config path with Linux. See issue #1948.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn xdg_config_base() -> Result<PathBuf> {
+pub fn xdg_config_base() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
         if dir.is_absolute() {
             return Ok(dir);
@@ -634,7 +632,7 @@ pub(crate) struct FailNextListProfilesGuard;
 
 #[cfg(test)]
 impl FailNextListProfilesGuard {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         FAIL_NEXT_LIST_PROFILES.store(true, std::sync::atomic::Ordering::SeqCst);
         Self
     }
@@ -740,7 +738,7 @@ mod profile_listing_tests {
 
 /// Validate `AOE_INSTANCE_ID` is safe as a single path component and
 /// for shell interpolation. Allowlist `[A-Za-z0-9_-]`, max 64 bytes.
-pub(crate) fn validate_instance_id(id: &str) -> Result<()> {
+pub fn validate_instance_id(id: &str) -> Result<()> {
     if id.is_empty() {
         anyhow::bail!("AOE_INSTANCE_ID must not be empty");
     }
@@ -789,12 +787,12 @@ fn profile_name_error(name: &str) -> Option<ProfileNameError> {
     }
 }
 
-pub(crate) fn valid_profile_name(name: &str) -> bool {
+pub fn valid_profile_name(name: &str) -> bool {
     profile_name_error(name).is_none()
 }
 
 /// Validate the local single-component selection grammar.
-pub(crate) fn validate_profile_name(name: &str) -> Result<()> {
+pub fn validate_profile_name(name: &str) -> Result<()> {
     match profile_name_error(name) {
         None => Ok(()),
         Some(ProfileNameError::Empty) => anyhow::bail!("Profile name cannot be empty"),
@@ -833,7 +831,7 @@ fn validate_new_profile_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct ProfileCatalogueTransaction {
+pub struct ProfileCatalogueTransaction {
     root: PathBuf,
     _storage: storage::StorageTransition,
     _identity: storage::StorageFlock,
@@ -841,9 +839,9 @@ pub(crate) struct ProfileCatalogueTransaction {
 }
 
 // Configuration or launch publication can fail after the directory has moved.
-pub(crate) struct ProfileRenameOutcome {
-    pub(crate) directory_moved: bool,
-    pub(crate) result: Result<()>,
+pub struct ProfileRenameOutcome {
+    pub directory_moved: bool,
+    pub result: Result<()>,
 }
 
 impl ProfileCatalogueTransaction {
@@ -865,7 +863,7 @@ impl ProfileCatalogueTransaction {
         Self::with_locked_identity(transaction, identity)
     }
 
-    pub(crate) fn with_locked_identity(
+    pub fn with_locked_identity(
         transaction: crate::daemon::lifecycle::Transaction,
         identity: storage::StorageFlock,
     ) -> Result<Self> {
@@ -896,7 +894,7 @@ impl ProfileCatalogueTransaction {
         Ok(list_profiles()?.into_iter().next())
     }
 
-    pub(crate) fn create(&self, name: &str) -> Result<()> {
+    pub fn create(&self, name: &str) -> Result<()> {
         validate_new_profile_name(name)?;
         let profiles = self.root.join("profiles");
         anyhow::ensure!(
@@ -918,7 +916,7 @@ impl ProfileCatalogueTransaction {
             .with_context(|| format!("Cannot create profile '{name}'"))
     }
 
-    pub(crate) fn delete(&self, name: &str, replacement_default: Option<&str>) -> Result<String> {
+    pub fn delete(&self, name: &str, replacement_default: Option<&str>) -> Result<String> {
         validate_profile_name(name)?;
         let profile_dir = self.root.join("profiles").join(name);
         anyhow::ensure!(profile_dir.exists(), "Profile '{}' does not exist", name);
@@ -957,7 +955,7 @@ impl ProfileCatalogueTransaction {
         Ok(replacement)
     }
 
-    pub(crate) fn rename(&self, old_name: &str, new_name: &str) -> ProfileRenameOutcome {
+    pub fn rename(&self, old_name: &str, new_name: &str) -> ProfileRenameOutcome {
         let mut directory_moved = false;
         let result = (|| {
             validate_profile_name(old_name)?;
@@ -999,7 +997,7 @@ impl ProfileCatalogueTransaction {
         }
     }
 
-    pub(crate) fn set_default(&self, name: &str) -> Result<()> {
+    pub fn set_default(&self, name: &str) -> Result<()> {
         validate_profile_name(name)?;
         anyhow::ensure!(
             list_profiles()?.iter().any(|profile| profile == name),
@@ -1076,7 +1074,7 @@ pub fn probe_profile_config(profile: &str) -> ConfigProbe {
 
 /// Human-readable path of the global `config.toml`, with a stable fallback so
 /// the message reads sensibly when the app dir can't even be resolved.
-pub(crate) fn config_path_display() -> String {
+pub fn config_path_display() -> String {
     config::config_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "config.toml".to_string())

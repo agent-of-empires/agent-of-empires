@@ -11,12 +11,12 @@ const LOG_TAIL_LINES: usize = 200;
 const LOG_LINE_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct LogContext {
-    pub(crate) lines: Vec<String>,
-    pub(crate) has_process_marker: bool,
+pub struct LogContext {
+    pub lines: Vec<String>,
+    pub has_process_marker: bool,
 }
 
-pub(crate) fn load_or_generate_port() -> u16 {
+pub fn load_or_generate_port() -> u16 {
     match crate::session::get_app_dir() {
         Ok(dir) => load_or_generate_port_in(&dir),
         Err(_) => random_port(),
@@ -26,7 +26,7 @@ pub(crate) fn load_or_generate_port() -> u16 {
 const MIN_PORT: u16 = 49152;
 
 /// The port the next start reuses, if any; `None` means it picks a random one.
-pub(crate) fn saved_port() -> Option<u16> {
+pub fn saved_port() -> Option<u16> {
     saved_port_in(&crate::session::get_app_dir().ok()?)
 }
 
@@ -50,12 +50,12 @@ fn random_port() -> u16 {
 }
 
 /// Recent shared context, without a claimed process association.
-pub(crate) fn initial_log_tail() -> LogContext {
+pub fn initial_log_tail() -> LogContext {
     log_tail(None, None)
 }
 
 /// A matching physical marker bounds context, but never attributes individual lines.
-pub(crate) fn startup_log_tail(
+pub fn startup_log_tail(
     pid: u32,
     birth: &crate::process::ProcessBirthIdentity,
     cancel: &CancellationToken,

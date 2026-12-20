@@ -267,7 +267,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
 
     let shared = Arc::new(RunnerShared::new(Some((args.session_id.clone(), our_pid))));
 
-    // Shared, never split: closing stdin makes aoe-agent exit.
+    // Shared, never split: closing stdin makes an ACP adapter exit.
     let agent_stdin = Arc::new(Mutex::new(agent_stdin));
 
     let agent_stdout_task = tokio::spawn(fanout_agent_stdout(

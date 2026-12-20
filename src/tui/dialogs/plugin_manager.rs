@@ -186,9 +186,6 @@ pub struct PluginManagerDialog {
     mutated: bool,
     /// Hosted inside the settings screen, so Esc returns to the categories.
     embedded: bool,
-    /// Set when a plugin-settings pane renders beneath, so the footer can
-    /// advertise the Tab sub-focus.
-    has_settings_pane: bool,
     mode: Mode,
     pending: Option<Pending>,
     #[cfg(test)]
@@ -442,7 +439,6 @@ impl PluginManagerDialog {
             info: None,
             mutated: false,
             embedded: false,
-            has_settings_pane: false,
             mode: Mode::Browse,
             pending: None,
             #[cfg(test)]
@@ -480,40 +476,25 @@ impl PluginManagerDialog {
     /// Whether the dialog owns every key (an open popup, or discover mode).
     /// The settings host checks it before intercepting Space.
     pub fn captures_input(&self) -> bool {
-        self.popup.is_some() || self.mode == Mode::Discover
+        self.popup.is_some() || self.discovering()
     }
 
-    pub fn set_has_settings_pane(&mut self, has: bool) {
-        self.has_settings_pane = has;
+    /// Whether the list shows plugins to install, which it needs the whole pane for.
+    pub fn discovering(&self) -> bool {
+        self.mode == Mode::Discover
     }
 
-    /// Height the embedded manager wants, so the settings host can size the
-    /// master-detail split to the rows rather than to half the pane.
-    pub fn preferred_inline_height(&self) -> u16 {
-        let errors: u16 = if self.load_errors.is_empty() { 0 } else { 2 };
-        (self.rows.len().max(1) as u16)
-            .saturating_add(2) // borders
-            .saturating_add(2) // footer
-            .saturating_add(errors)
+    /// The installed plugin `id`, whichever row is selected.
+    pub fn plugin(&self, id: &str) -> Option<&crate::plugin::PluginView> {
+        self.rows.iter().find(|row| row.id == id)
     }
 
-    /// Select the row owning a `plugin:<id>.<field>` ident, so a settings
-    /// search jump lands on the right plugin. True when a row matched.
-    pub fn select_plugin_owning_ident(&mut self, ident: &str) -> bool {
-        let Some(rest) =
-            ident.strip_prefix(crate::session::config::settings_schema::PLUGIN_SECTION_PREFIX)
-        else {
-            return false;
-        };
-        // Plugin ids are dotted, so match "<id>." as a prefix.
-        if let Some(idx) = self.rows.iter().position(|r| {
-            rest.strip_prefix(r.id.as_str())
-                .is_some_and(|tail| tail.starts_with('.'))
-        }) {
-            self.selected = idx;
-            true
-        } else {
-            false
+    /// Back on the list, select `id`'s row, if it is installed.
+    pub fn select_plugin(&mut self, id: &str) {
+        self.mode = Mode::Browse;
+        self.query_editing = false;
+        if let Some(at) = self.rows.iter().position(|row| row.id == id) {
+            self.selected = at;
         }
     }
 
@@ -588,7 +569,7 @@ impl PluginManagerDialog {
                 self.start_toggle();
                 DialogResult::Continue
             }
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Char('i') => {
                 self.open_details();
                 DialogResult::Continue
             }
@@ -1438,6 +1419,19 @@ impl PluginManagerDialog {
         f.render_widget(block, rect);
         self.mouse.borrow_mut().reset();
         self.render_browse(f, inner, theme);
+        self.render_popup(f, rect, theme);
+        self.mouse
+            .borrow()
+            .paint_hover(f, theme, self.list_len(), self.popup.is_none());
+    }
+
+    /// Render only the open popup, over a plugin's settings.
+    pub fn render_popup_over(&self, f: &mut Frame, area: Rect, theme: &Theme) {
+        self.mouse.borrow_mut().reset();
+        self.render_popup(f, area, theme);
+    }
+
+    fn render_popup(&self, f: &mut Frame, rect: Rect, theme: &Theme) {
         match &self.popup {
             Some(Popup::Review(review)) => self.render_review(f, rect, theme, review),
             Some(Popup::Install(consent)) => self.render_install_consent(f, rect, theme, consent),
@@ -1449,9 +1443,6 @@ impl PluginManagerDialog {
             Some(Popup::Progress(progress)) => self.render_progress(f, rect, theme, progress),
             None => {}
         }
-        self.mouse
-            .borrow()
-            .paint_hover(f, theme, self.list_len(), self.popup.is_none());
     }
 
     fn render_review(&self, f: &mut Frame, area: Rect, theme: &Theme, review: &Review) {
@@ -2099,7 +2090,12 @@ impl PluginManagerDialog {
             .constraints([
                 Constraint::Min(3),
                 Constraint::Length(if self.load_errors.is_empty() { 0 } else { 2 }),
-                Constraint::Length(2),
+                // The settings screen shows the key hints in its own footer.
+                Constraint::Length(if self.embedded && self.shows_hints() {
+                    0
+                } else {
+                    2
+                }),
             ])
             .split(area);
 
@@ -2252,57 +2248,60 @@ impl PluginManagerDialog {
         self.mouse.borrow_mut().record_list(area, offset);
     }
 
+    /// A running task or a message takes the hints' place.
+    fn shows_hints(&self) -> bool {
+        self.loading.is_none() && self.error.is_none() && self.info.is_none()
+    }
+
+    /// The keys that act now, each as "key action".
+    pub fn key_hints(&self) -> Vec<&'static str> {
+        // A popup draws its own.
+        if self.embedded && self.popup.is_some() {
+            return Vec::new();
+        }
+        if self.mode == Mode::Discover {
+            return if self.query_editing {
+                vec!["type query", "enter search", "esc cancel"]
+            } else {
+                vec!["enter install", "/ search", "d re-search", "esc back"]
+            };
+        }
+        let mut hints = if self.embedded {
+            vec!["enter open", "space toggle", "i details"]
+        } else {
+            vec!["space toggle", "enter details"]
+        };
+        // Update / approve / uninstall only apply to some rows.
+        if let Some(row) = self.rows.get(self.selected) {
+            if self.updates.get(&row.id).is_some_and(|u| u.needs_update) {
+                hints.push("u update");
+            }
+            if row.needs_reapproval {
+                hints.push("a approve");
+            }
+            if !row.builtin {
+                hints.push("x uninstall");
+            }
+        }
+        hints.extend(["d discover", "c updates", "r refresh"]);
+        hints.push(if self.embedded {
+            "esc back"
+        } else {
+            "esc close"
+        });
+        hints
+    }
+
     fn render_footer(&self, f: &mut Frame, area: Rect, theme: &Theme) {
-        // A running task wins, then a transient message, then the key hints.
-        let showing_hints = self.loading.is_none() && self.error.is_none() && self.info.is_none();
+        let showing_hints = self.shows_hints();
         let (text, color) = if let Some(loading) = self.loading {
             (loading.to_string(), theme.waiting)
         } else if let Some(e) = self.error.as_deref() {
             (e.to_string(), theme.error)
         } else if let Some(i) = self.info.as_deref() {
             (i.to_string(), theme.running)
-        } else if self.mode == Mode::Discover {
-            if self.query_editing {
-                (
-                    "type query · enter search · esc cancel".to_string(),
-                    theme.dimmed,
-                )
-            } else {
-                (
-                    "enter install · / search · d re-search · esc back".to_string(),
-                    theme.dimmed,
-                )
-            }
         } else {
-            let back = if self.embedded {
-                "esc back"
-            } else {
-                "esc close"
-            };
-            // Update / approve / uninstall only apply to some rows.
-            let mut hints = vec![
-                "space toggle",
-                "enter details",
-                "d discover",
-                "c updates",
-                "r refresh",
-            ];
-            if let Some(row) = self.rows.get(self.selected) {
-                if self.updates.get(&row.id).is_some_and(|u| u.needs_update) {
-                    hints.push("u update");
-                }
-                if row.needs_reapproval {
-                    hints.push("a approve");
-                }
-                if !row.builtin {
-                    hints.push("x uninstall");
-                }
-            }
-            if self.embedded && self.has_settings_pane {
-                hints.push("tab settings");
-            }
-            hints.push(back);
-            (hints.join(" · "), theme.dimmed)
+            (self.key_hints().join(" · "), theme.dimmed)
         };
         let footer = Paragraph::new(text)
             .style(Style::default().fg(color))

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::state::AppState;
 use crate::server::api;
+use crate::server::api::plugin_files::{is_page_file_path, PAGE_FILE_ROUTE};
 
 /// True when `host` is a wildcard bind ("all interfaces") rather than a
 /// concrete, routable name a browser would send back as `Host`.
@@ -351,6 +352,8 @@ pub(super) async fn access_policy(
         .headers()
         .get(axum::http::header::ORIGIN)
         .and_then(|v| v.to_str().ok())
+        // A sandboxed plugin page has no origin of its own.
+        .filter(|origin| *origin != "null" || !is_page_file_path(request.uri().path()))
         .map(str::to_string);
 
     match evaluate_access(
@@ -541,6 +544,10 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/mcp/auth/complete"),
     ("DELETE", "/api/mcp/auth/{id}"),
     ("DELETE", "/api/mcp/auth/attempts/{attempt_id}"),
+    // Speech input: CityHall would have to supply each user's connection first.
+    ("PUT", "/api/speech"),
+    ("DELETE", "/api/speech"),
+    ("POST", "/api/speech/transcriptions"),
     // Skills mutations.
     ("POST", "/api/skills"),
     ("POST", "/api/skills/sync"),
@@ -595,11 +602,18 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("PATCH", "/api/sidebar-view"),
 ];
 
-pub(crate) const CREDENTIAL_FREE_ROUTES: &[(&str, &str, &str)] = &[(
-    "GET",
-    "/api/mcp/auth/callback",
-    "an OAuth authorization server redirects the browser here; the single-use login state is the credential",
-)];
+pub(crate) const CREDENTIAL_FREE_ROUTES: &[(&str, &str, &str)] = &[
+    (
+        "GET",
+        "/api/mcp/auth/callback",
+        "an OAuth authorization server redirects the browser here; the single-use login state is the credential",
+    ),
+    (
+        "GET",
+        PAGE_FILE_ROUTE,
+        "a sandboxed plugin page loads its files without a cookie; the key in the address is the credential",
+    ),
+];
 
 pub(crate) fn credential_free_route(
     method: &axum::http::Method,
@@ -607,7 +621,10 @@ pub(crate) fn credential_free_route(
 ) -> Option<&'static str> {
     CREDENTIAL_FREE_ROUTES
         .iter()
-        .find(|(m, p, _)| method.as_str() == *m && path == *p)
+        .find(|(m, p, _)| {
+            method.as_str() == *m
+                && (path == *p || (*p == PAGE_FILE_ROUTE && is_page_file_path(path)))
+        })
         .map(|(_, _, why)| *why)
 }
 
@@ -1169,15 +1186,19 @@ mod tests {
     }
 
     #[test]
-    fn only_the_mcp_login_callback_answers_without_credentials() {
+    fn only_the_listed_routes_answer_without_credentials() {
         use axum::http::Method;
         assert_eq!(
             CREDENTIAL_FREE_ROUTES
                 .iter()
                 .map(|(method, path, _)| (*method, *path))
                 .collect::<Vec<_>>(),
-            vec![("GET", "/api/mcp/auth/callback")]
+            vec![
+                ("GET", "/api/mcp/auth/callback"),
+                ("GET", "/api/plugins/{id}/files/{key}/{*path}"),
+            ]
         );
+        assert!(credential_free_route(&Method::GET, "/api/plugins/a/files/k/x.js").is_some());
         assert!(credential_free_route(&Method::GET, "/api/mcp/auth/callback").is_some());
         for (method, path) in [
             (Method::POST, "/api/mcp/auth/callback"),
@@ -1186,6 +1207,10 @@ mod tests {
             (Method::GET, "/api/mcp/auth/callbacks"),
             (Method::GET, "/api/mcp/auth"),
             (Method::GET, "/API/mcp/auth/callback"),
+            (Method::POST, "/api/plugins/a/files/k/x.js"),
+            (Method::GET, "/api/plugins/a/pages/files"),
+            (Method::GET, "/api/plugins/files/k/x.js"),
+            (Method::GET, "/api/plugins/a/filesystem/x.js"),
         ] {
             assert!(
                 credential_free_route(&method, path).is_none(),
@@ -1947,6 +1972,9 @@ mod tests {
         ("POST", "/api/sandbox/image-dismiss", Elevation::NotElevated, "{}"),
         ("POST", "/api/sandbox/image-pull", Elevation::NotElevated, "{}"),
         ("POST", "/api/sandbox/image-pull/cancel", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/speech", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/speech", Elevation::Elevated, "{}"),
+        ("POST", "/api/speech/transcriptions", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("DELETE", "/api/sandbox/login/{login_id}", Elevation::Elevated, "{}"),

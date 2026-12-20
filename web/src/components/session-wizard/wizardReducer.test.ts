@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { initialData, reducer, type Action, type WizardData, type WizardState } from "./wizardReducer";
+import type { AgentInfo } from "../../lib/types";
+import {
+  agentMissing,
+  agentsView,
+  initialData,
+  reducer,
+  type Action,
+  type WizardData,
+  type WizardState,
+} from "./wizardReducer";
 
 function makeState(data: Partial<WizardData> = {}, servedProfile = ""): WizardState {
   return {
@@ -32,6 +41,7 @@ const defaults = (over: Partial<Extract<Action, { type: "APPLY_PROFILE_DEFAULTS"
   extraEnv: [],
   skipIfDirty: true,
   ...over,
+  modelTool: over.modelTool ?? over.tool ?? "claude",
 });
 const run = (state: WizardState, ...actions: Action[]) => actions.reduce(reducer, state);
 
@@ -335,5 +345,114 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
     // A hand-picked agent is not the project's to drop.
     const picked = reducer(project, set("tool", "opencode"));
     expect(reducer(picked, set("scratch", true)).data.tool).toBe("opencode");
+  });
+
+  it("leaves for scratch on the Daemon's default, whichever response arrives first", () => {
+    const listed = ["opencode", "claude", "codex"].map(
+      (name) => ({ name, kind: "builtin", installed: true, default: name === "claude" }) as AgentInfo,
+    );
+    const agents: Action = { type: "SET_AGENTS", agents: listed, agentsFor: "p", agentsProject: "" };
+    const unset = defaults({ tool: "" });
+    const orders = [
+      [seed("codex"), agents, unset],
+      [seed("codex"), unset, agents],
+      [agents, seed("codex"), unset],
+      [unset, seed("codex"), agents],
+    ];
+    for (const [i, order] of orders.entries()) {
+      const project = run(makeState({ path: "/repo" }, "p"), ...order);
+      expect(project.data.tool, `order ${i}`).toBe("codex");
+      expect(reducer(project, set("scratch", true)).data.tool, `order ${i}`).toBe("claude");
+    }
+    const scratchFirst = [
+      [seed("codex"), set("scratch", true), agents, unset],
+      [seed("codex"), unset, set("scratch", true), agents],
+    ];
+    for (const [i, order] of scratchFirst.entries()) {
+      expect(run(makeState({ path: "/repo" }, "p"), ...order).data.tool, `scratch first ${i}`).toBe("claude");
+    }
+    // Profile a names codex, which its list marks default; b names none, so its list's default applies.
+    const aAgents: Action = {
+      type: "SET_AGENTS",
+      agents: listed.map((a) => ({ ...a, default: a.name === "codex" })),
+      agentsFor: "a",
+      agentsProject: "",
+    };
+    // b's settings carry the model of the form's current agent, which b's own default must not take.
+    const bDefaults = defaults({ tool: "", skipIfDirty: false, agentModel: "current-model" });
+    const bAgents: Action = { ...agents, agentsFor: "b" };
+    const toBs = [
+      [set("profile", "b"), bDefaults, bAgents],
+      [set("profile", "b"), bAgents, bDefaults],
+    ];
+    const switches: [string, Partial<WizardData>, Action[], string][] = [
+      ["list first", {}, [aAgents, defaults({ tool: "codex" })], "claude"],
+      ["defaults first", {}, [defaults({ tool: "codex" }), aAgents], "claude"],
+      ["manual pick", {}, [aAgents, defaults({ tool: "codex" }), set("tool", "opencode")], "opencode"],
+      [
+        "remembered",
+        { baseTool: "opencode", rememberedTool: "opencode" },
+        [aAgents, defaults({ tool: "codex" })],
+        "opencode",
+      ],
+    ];
+    for (const [name, data, setup, want] of switches) {
+      const onA = run(makeState(data, "a"), ...setup);
+      expect(onA.data.tool, name).toBe(name === "manual pick" ? "opencode" : "codex");
+      for (const [i, toB] of toBs.entries()) {
+        const onB = run(onA, ...toB).data;
+        expect(onB.tool, `${name} ${i}`).toBe(want);
+        if (want === "claude") expect(onB.agentModel, `${name} ${i}`).toBe("");
+      }
+    }
+    // b moves the project to claude before its settings, read for the form's codex, arrive.
+    const toProject = [set("profile", "b"), seed("claude"), { ...bDefaults, modelTool: "codex" } as Action];
+    const onProject = run(makeState({ path: "/repo" }, "a"), aAgents, defaults({ tool: "codex" }), ...toProject);
+    expect(onProject.data).toMatchObject({ tool: "claude", agentModel: "" });
+  });
+
+  it("keeps an agent the host lacks unless its plugin is missing, else falls back to the first listed", () => {
+    const missing = { plugin_id: "acme.ghost", install_hint: "x" };
+    const row = (name: string, over: Partial<AgentInfo> = {}) =>
+      ({ name, kind: "builtin", installed: false, ...over }) as AgentInfo;
+    const cases: [string, Partial<WizardData>, AgentInfo[], Partial<WizardData>][] = [
+      [
+        "a default only the sandbox image ships",
+        { tool: "codex", profileToolDefault: "codex" },
+        [row("claude", { installed: true }), row("codex")],
+        { tool: "codex", profileToolDefault: "codex" },
+      ],
+      [
+        "a default whose plugin is missing",
+        { tool: "ghost", profileToolDefault: "ghost" },
+        [row("ghost", { unavailable: missing }), row("claude", { installed: true })],
+        { tool: "claude", profileToolDefault: "" },
+      ],
+      ["nothing installed", {}, [row("claude"), row("codex")], { tool: "claude" }],
+      [
+        "nothing launchable",
+        { tool: "ghost", baseTool: "ghost" },
+        [row("ghost", { unavailable: missing })],
+        { tool: "" },
+      ],
+    ];
+    for (const [name, data, agents, want] of cases) {
+      const next = reducer(makeState(data, "p"), { type: "SET_AGENTS", agents, agentsFor: "p", agentsProject: "" });
+      expect(next.data, name).toMatchObject(want);
+    }
+  });
+});
+
+describe("agentMissing", () => {
+  const gone = { name: "claude", kind: "builtin", installed: false, acp_create_ready: false } as AgentInfo;
+  const unavailable = { plugin_id: "p.claude", install_hint: "aoe plugin install p.claude" };
+  it.each<[string, AgentInfo, string, boolean]>([
+    ["not installed", gone, "/a", true],
+    ["its plugin is what's missing, as an import can hold", { ...gone, unavailable }, "/a", false],
+    ["the list is still another project's", gone, "/b", false],
+  ])("%s", (_label, listed, project, missing) => {
+    const state = { ...makeState(), agents: [listed], agentsFor: "p", agentsProject: "/a" };
+    const { agents } = agentsView(state, "p", project);
+    expect(agentMissing(agents[0], agents, { sandboxEnabled: false, commandOverride: undefined })).toBe(missing);
   });
 });

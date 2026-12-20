@@ -192,7 +192,7 @@ impl PluginHost {
     /// Build a host bound to `app_dir` (where the worker logs and the plugin
     /// event-bus database live) and `profile` (whose session storage the host
     /// API reads and writes). The only v1 sandbox backend is [`NoSandbox`].
-    pub(crate) fn new(
+    pub fn new(
         app_dir: &std::path::Path,
         profile: &str,
         session_rpc: Option<Arc<dyn SessionRpc>>,
@@ -225,42 +225,39 @@ impl PluginHost {
     }
 
     /// Wakes [`Self::wait_suggestions_published`]; for publishes that bypass a worker.
-    pub(crate) fn notify_suggestions_published(&self) {
+    pub fn notify_suggestions_published(&self) {
         self.api.notify_published();
     }
 
     /// Resolves after a publish since the last wait, or at once if one is already pending.
-    pub(crate) async fn wait_suggestions_published(&self) {
+    pub async fn wait_suggestions_published(&self) {
         self.api.wait_published().await;
     }
 
     /// Wakes the sweep for the criterion whose switch was just turned on.
-    pub(crate) fn wake_auto_start(&self, provider_id: String, criterion: String) {
+    pub fn wake_auto_start(&self, provider_id: String, criterion: String) {
         self.api.wake_auto_start(provider_id, criterion);
     }
 
     /// One wake per switch turned on; see [`Self::wake_auto_start`].
-    pub(crate) fn auto_start_wakes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
+    pub fn auto_start_wakes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
         self.api.auto_start_wakes()
     }
 
     /// The phone notifications workers ask for.
-    pub(crate) fn phone_pushes(
+    pub fn phone_pushes(
         &self,
     ) -> tokio::sync::broadcast::Receiver<crate::plugin::phone_push::PhonePush> {
         self.api.phone_pushes()
     }
 
     /// The profile workers publish suggestions under; takes no lock.
-    pub(crate) fn suggestions_profile(&self) -> String {
+    pub fn suggestions_profile(&self) -> String {
         self.api.suggestions_profile()
     }
 
     /// Run `f` on the suggestions store, keyed by the profile workers publish under.
-    pub(crate) fn with_suggestions_db<T>(
-        &self,
-        f: impl FnOnce(&rusqlite::Connection, &str) -> T,
-    ) -> T {
+    pub fn with_suggestions_db<T>(&self, f: impl FnOnce(&rusqlite::Connection, &str) -> T) -> T {
         self.api.with_suggestions_db(f)
     }
 
@@ -327,7 +324,7 @@ impl PluginHost {
     }
 
     /// Providers with a refresh in flight.
-    pub(crate) fn refreshing_suggestions(&self) -> std::collections::HashSet<String> {
+    pub fn refreshing_suggestions(&self) -> std::collections::HashSet<String> {
         self.api.refreshing_providers()
     }
 
@@ -388,6 +385,11 @@ impl PluginHost {
     /// synchronously off the in-memory store; never awaits a worker.
     pub fn ui_snapshot(&self) -> crate::plugin::ui_state::UiSnapshot {
         self.api.ui_snapshot()
+    }
+
+    /// Plugins whose worker used up its restarts.
+    pub async fn crashed_workers(&self) -> HashSet<String> {
+        self.state.lock().await.crashed.clone()
     }
 
     /// The UI mutation counter for one `(plugin, session)` scope. The action
@@ -1110,6 +1112,7 @@ impl PluginHost {
                 Ok(())
             });
         }
+        crate::process::close_descriptors_on_exec(cmd.as_std_mut());
 
         if !plugin.builtin() {
             if let Err(error) = super::install::check_recovery_evidence() {
@@ -1586,11 +1589,11 @@ async fn serve_connection(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl PluginHost {
     /// Registers a fake worker and returns the receiver of its session-event queue. `None` models a
     /// plugin that did not opt in, so the receiver never gets a line.
-    pub(crate) async fn register_test_worker(
+    pub async fn register_test_worker(
         &self,
         plugin_id: &str,
         event_capacity: Option<usize>,
@@ -1600,7 +1603,7 @@ impl PluginHost {
     }
 
     /// [`Self::register_test_worker`] for a worker that also opted into lifecycle events.
-    pub(crate) async fn register_lifecycle_test_worker(
+    pub async fn register_lifecycle_test_worker(
         &self,
         plugin_id: &str,
         event_capacity: usize,
@@ -1639,7 +1642,7 @@ impl PluginHost {
     }
 
     /// Publishes session-scoped UI entries as the plugin's live worker would.
-    pub(crate) fn set_test_ui_entries(
+    pub fn set_test_ui_entries(
         &self,
         plugin_id: &str,
         session_id: &str,
@@ -1650,7 +1653,7 @@ impl PluginHost {
     }
 
     /// Answers the host request in `frame` as the worker registered for `plugin_id` would.
-    pub(crate) async fn answer_test_request(
+    pub async fn answer_test_request(
         &self,
         plugin_id: &str,
         frame: &str,
@@ -1670,7 +1673,7 @@ impl PluginHost {
 
     /// Registers a fake worker launched from `manifest_hash` and returns what the host writes
     /// to its stdin.
-    pub(crate) async fn register_test_inbound(
+    pub async fn register_test_inbound(
         &self,
         plugin_id: &str,
         manifest_hash: &str,
@@ -1699,6 +1702,7 @@ impl PluginHost {
     }
 
     /// A worker that records every line the host writes to its stdin.
+    #[cfg(test)]
     pub(crate) async fn register_inbound_test_worker(
         &self,
         plugin_id: &str,
@@ -1728,6 +1732,7 @@ impl PluginHost {
 
     /// Publishes a new stdin channel for `plugin_id` under the same supervisor, as an automatic
     /// restart does.
+    #[cfg(test)]
     pub(crate) async fn replace_test_inbound(
         &self,
         plugin_id: &str,
@@ -1741,12 +1746,14 @@ impl PluginHost {
     }
 
     /// Status events dropped for `plugin_id` since it last accepted one.
+    #[cfg(test)]
     pub(crate) async fn dropped_events(&self, plugin_id: &str) -> Option<u64> {
         let table = self.state.lock().await;
         table.running.get(plugin_id).map(|w| w.dropped_events)
     }
 
     /// Whether `plugin_id` opted into status events.
+    #[cfg(test)]
     pub(crate) async fn has_event_queue(&self, plugin_id: &str) -> bool {
         let table = self.state.lock().await;
         table
@@ -3415,6 +3422,51 @@ rl.on('line', (line) => {
                 WorkerRequestError::WorkerGone
             ))
         ));
+        host.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worker_does_not_inherit_a_descriptor_that_was_open_when_it_started() {
+        use nix::fcntl::{fcntl, FcntlArg};
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", temp.path().to_path_buf()),
+            ("HOME", temp.path().to_path_buf()),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        // Inheritable, as every pipe is for a moment on macOS. The number is one no shell uses.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let fd = fcntl(&null, FcntlArg::F_DUPFD(200)).unwrap();
+        // SAFETY: `fd` is new and owned here only.
+        let _open = unsafe { OwnedFd::from_raw_fd(fd) };
+        let report = temp.path().join("report");
+        let command = [
+            "sh",
+            "-c",
+            r#"if [ -e "/dev/fd/$1" ]; then echo inherited; else echo clean; fi > "$2"; sleep 60"#,
+            "sh",
+            &fd.to_string(),
+            report.to_str().unwrap(),
+        ]
+        .map(|arg| toml::Value::String(arg.into()));
+        install_worker("acme.fds", &toml::Value::Array(command.into()).to_string());
+        let registry = crate::plugin::reload_registry();
+        let host = PluginHost::new(
+            &temp.path().join("host"),
+            "default",
+            None,
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
+        )
+        .unwrap();
+        host.start(&registry).await;
+        let read = || std::fs::read_to_string(&report).unwrap_or_default();
+        wait_until("the worker's report", || async { read().ends_with('\n') }).await;
+        assert_eq!(read(), "clean\n");
         host.shutdown().await;
     }
 

@@ -828,7 +828,7 @@ impl<S: BroadcastSink> Drain<S> {
             return;
         }
         self.publish(Event::startup_error(
-            "ACP connection failed: runner control channel closed",
+            "Agent connection failed: runner control channel closed",
         ));
     }
 
@@ -1693,7 +1693,7 @@ async fn ask_container_remains(
 
 /// Asks once whether the container exists and is not being removed, for up to `RESPAWN_BACKOFF`.
 /// `None` when the runtime fails or does not answer; the probe is killed at the deadline.
-pub(crate) async fn container_remains(name: &str) -> Option<bool> {
+pub async fn container_remains(name: &str) -> Option<bool> {
     let cancel = tokio_util::sync::CancellationToken::new();
     let _kill = cancel.clone().drop_guard();
     tokio::time::timeout(RESPAWN_BACKOFF, ask_container_remains(name, &cancel))
@@ -1783,7 +1783,7 @@ async fn restart_decision(
         // an adopted worker behind a banner nobody may be watching.
         WorkerKind::Attached => RestartDecision::LeaveToReconciler,
         // In-proc test fixture with no subprocess to respawn.
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         WorkerKind::Stdio => RestartDecision::BudgetBurned,
     }
 }
@@ -2304,7 +2304,7 @@ mod tests {
                 .unwrap();
             inbound_tx
                 .send(Event::startup_error(
-                    "ACP connection failed: native binary failed to launch",
+                    "Agent connection failed: native binary failed to launch",
                 ))
                 .await
                 .unwrap();
@@ -2814,7 +2814,7 @@ mod tests {
             initiator: None,
         }];
         let startup_error =
-            Event::startup_error("ACP connection failed: native binary failed to launch");
+            Event::startup_error("Agent connection failed: native binary failed to launch");
         let established = Event::AcpSessionAssigned {
             acp_session_id: "acp-1".into(),
         };
@@ -3841,7 +3841,7 @@ exit 0
             if row.before_assignment {
                 inbound_tx
                     .send(Event::startup_error(
-                        "ACP connection failed: agent transport closed",
+                        "Agent connection failed: agent transport closed",
                     ))
                     .await
                     .unwrap();
@@ -3853,7 +3853,7 @@ exit 0
             }
             if let Some(late_tx) = late_tx {
                 late_tx
-                    .send(Event::startup_error("ACP connection failed: late"))
+                    .send(Event::startup_error("Agent connection failed: late"))
                     .await
                     .expect("the drain still reads the worker's events");
             }

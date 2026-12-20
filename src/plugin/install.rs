@@ -557,7 +557,7 @@ pub(crate) fn recover_stale_staging() -> Result<()> {
     recover_staging(&root)
 }
 
-pub(crate) fn check_recovery_evidence() -> Result<()> {
+pub fn check_recovery_evidence() -> Result<()> {
     recover_stale_staging()?;
     check_recovery_evidence_inner(true)
 }
@@ -602,7 +602,7 @@ pub(super) fn plugins_being_updated() -> Result<Vec<String>> {
     Ok(ids)
 }
 
-pub(crate) fn recover_stale_publication() -> Result<()> {
+pub fn recover_stale_publication() -> Result<()> {
     let app = crate::session::get_app_dir()?;
     if !publication::exists(&app)? {
         return Ok(());
@@ -612,9 +612,9 @@ pub(crate) fn recover_stale_publication() -> Result<()> {
     publication::recover(&app)
 }
 
-pub(crate) fn begin_operation() -> Result<Arc<StorageFlock>> {
+pub fn begin_operation() -> Result<Arc<StorageFlock>> {
     let root = crate::session::get_app_dir()?;
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(&root, "operation-admission");
     let lock = crate::session::try_acquire_storage_flock(&root, OPERATION_LOCK)
         .context("acquiring plugin operation lock")?
@@ -657,7 +657,7 @@ pub enum LiveToggle {
 pub(crate) const WEB_TOGGLE_RECOVERY: &str =
     "Local transport/404: run `aoe serve --stop`, inspect state, then retry";
 
-pub(crate) fn web_toggle_error(error: anyhow::Error) -> anyhow::Error {
+pub fn web_toggle_error(error: anyhow::Error) -> anyhow::Error {
     use crate::acp::client::HttpError;
     use crate::daemon::DaemonClientError;
     let daemon_recoverable = |error: &DaemonClientError| {
@@ -824,7 +824,7 @@ fn ui_views(ui: &[UiContribution]) -> Vec<UiView> {
 }
 
 /// The command a page's terminal view runs, quoted so that its arguments can be told apart.
-pub(crate) fn terminal_command(ui: &UiContribution) -> Option<String> {
+pub fn terminal_command(ui: &UiContribution) -> Option<String> {
     let shown: Vec<_> = ui
         .terminal
         .iter()
@@ -876,7 +876,7 @@ pub enum UpdatePreview {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{id} is already installed; run `aoe plugin update {id}` or uninstall it first")]
-pub(crate) struct PluginAlreadyInstalled {
+pub struct PluginAlreadyInstalled {
     id: String,
 }
 
@@ -884,7 +884,7 @@ pub(crate) struct PluginAlreadyInstalled {
 /// Each reason is its own error so a Client can name the refusal instead of
 /// reporting a generic preview failure.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ReservedNamespaceRefusal {
+pub enum ReservedNamespaceRefusal {
     #[error("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one")]
     Unlisted { id: String },
     #[error("plugin {id:?} release {version} is not pinned in this build's featured index; upgrade aoe before installing it")]
@@ -1112,7 +1112,7 @@ fn settle_install(
         return Err(e);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(final_dir, "metadata-commit");
     publication_working(&mut journal, final_dir)?;
     let persisted = (|| -> Result<()> {
@@ -1132,7 +1132,7 @@ fn settle_install(
         )
     })();
     if let Err(e) = persisted {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         fetch::test_gate::reach(final_dir, "rollback");
         let metadata = prior.restore(&p.id);
         let tree = remove_published_tree(journal.as_deref(), final_dir);
@@ -2643,7 +2643,7 @@ fn with_publication_copy<T>(
     if transaction.is_some() && super::execution::needs_recovery(&result) {
         return result;
     }
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(final_dir, "publication-cleanup");
     let cleanup = match &journal {
         Some(journal) => journal.clean_container(final_dir),
@@ -2911,7 +2911,7 @@ fn replace_and_build(
             None => final_dir.exists(),
         };
         if had_prior {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             fetch::test_gate::reach(final_dir, "publication-backup");
             rename_writable(final_dir, &backup_dir, || match journal.as_deref() {
                 Some(journal) => journal.displace(final_dir),
@@ -2919,7 +2919,7 @@ fn replace_and_build(
             })
             .with_context(|| format!("backing up current {plugin_id} before update"))?;
         }
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         fetch::test_gate::reach(final_dir, "publication-displaced");
 
         let mut placed = false;
@@ -2935,7 +2935,7 @@ fn replace_and_build(
                 log,
                 fetched.budget,
             )?;
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             fetch::test_gate::reach(final_dir, "metadata-commit");
             publication_working(&mut journal, final_dir)?;
             commit_metadata()?;
@@ -2945,7 +2945,7 @@ fn replace_and_build(
         match place_and_build {
             Ok(()) => {
                 if had_prior {
-                    #[cfg(test)]
+                    #[cfg(any(test, debug_assertions))]
                     fetch::test_gate::reach(final_dir, "backup-cleanup");
                     let cleanup = match journal.as_deref() {
                         Some(journal) => journal.remove_backup(&backup_dir),
@@ -2966,7 +2966,7 @@ fn replace_and_build(
                 {
                     return Err(e);
                 }
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 fetch::test_gate::reach(final_dir, "rollback");
                 let metadata = prior.restore(plugin_id);
                 if placed || journal.is_none() {
@@ -3069,16 +3069,16 @@ fn write_lock(id: &str, fetched: &FetchedPlugin, manifest_hash: &str, trust: &st
 }
 
 /// An install or update of a fixture plugin that stops at a chosen phase, for crash recovery tests.
-#[cfg(test)]
-pub(crate) mod publication_crash {
+#[cfg(any(test, debug_assertions))]
+pub mod publication_crash {
     use super::*;
 
-    pub(crate) const PUBLICATION_ID: &str = "acme.journal";
+    pub const PUBLICATION_ID: &str = "acme.journal";
     const PUBLICATION_SOURCE: &str = "gh:acme/journal";
-    pub(crate) const MARKER: &str = publication::MARKER;
+    pub const MARKER: &str = publication::MARKER;
 
     /// Reports on `AOE_PUBLICATION_CRASH_CONTROL` once the phase is reached, then waits there.
-    pub(crate) async fn publish_until_killed() {
+    pub async fn publish_until_killed() {
         use std::os::unix::net::UnixStream;
 
         let Some(home) = std::env::var_os("AOE_PUBLICATION_CRASH_HOME") else {
@@ -4363,6 +4363,7 @@ mod tests {
             title: None,
             icon: None,
             entry: None,
+            files: None,
             deep_link: false,
             placement: None,
             split_view: false,
@@ -4419,7 +4420,7 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let input = source.path().to_str().unwrap().to_owned();
         install(&input, true, false).await.unwrap();
-        let (name, _) = open(id, "board", None).unwrap();
+        let (name, _) = open(id, "board", None, false).unwrap();
         let _session = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
 
         write_manifest("2.0.0");

@@ -1,11 +1,15 @@
 //! Plugin registry: the compiled-in first-party plugins, the externally
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use aoe_plugin_api::{PluginManifest, TrustLevel};
+use aoe_plugin_api::{PluginManifest, TrustLevel, UiSlot};
 
 use super::featured::FeaturedIndex;
 use super::integrity;
+use super::page_folder::PageFolder;
 use crate::session::{CapabilityGrant, Config};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,15 +37,47 @@ pub struct BuiltinPlugin {
     pub manifest_toml: &'static str,
 }
 
-pub static BUILTINS: &[BuiltinPlugin] = &[
-    #[cfg(feature = "web")]
-    BuiltinPlugin {
-        manifest_toml: include_str!("../../plugins/aoe-web/aoe-plugin.toml"),
-    },
-];
+static WEB: BuiltinPlugin = BuiltinPlugin {
+    manifest_toml: include_str!("../../plugins/aoe-web/aoe-plugin.toml"),
+};
+static WEB_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Adds `aoe.web`. The root crate calls it when it embeds the dashboard: a `web` feature
+/// here would compile core a second time.
+pub fn register_web() {
+    WEB_REGISTERED.store(true, Ordering::Relaxed);
+}
+
+/// Registers `aoe.web` until dropped. Create it after a `ReloadRegistryOnDrop`,
+/// which then reloads the registry without it.
+#[cfg(test)]
+pub(crate) struct WebRegistered;
+
+#[cfg(test)]
+impl WebRegistered {
+    pub(crate) fn register() -> Self {
+        register_web();
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for WebRegistered {
+    fn drop(&mut self) {
+        WEB_REGISTERED.store(false, Ordering::Relaxed);
+    }
+}
+
+pub fn builtins() -> &'static [BuiltinPlugin] {
+    if WEB_REGISTERED.load(Ordering::Relaxed) {
+        std::slice::from_ref(&WEB)
+    } else {
+        &[]
+    }
+}
 
 pub fn is_builtin_id(id: &str) -> bool {
-    BUILTINS.iter().any(|b| {
+    builtins().iter().any(|b| {
         PluginManifest::from_toml_str(b.manifest_toml)
             .map(|m| m.id.as_str() == id)
             .unwrap_or(false)
@@ -106,14 +142,38 @@ pub(super) fn grant_covers(
 pub struct PluginRegistry {
     plugins: Vec<LoadedPlugin>,
     load_errors: Vec<String>,
+    /// The hash of each page's file, by page URL.
+    page_revisions: HashMap<String, String>,
+    /// Listed when first asked for, by plugin and folder; `None` when it could not be.
+    page_folders: std::sync::Mutex<HashMap<(String, String), Option<Arc<PageFolder>>>>,
+}
+
+fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
+    let pages = plugins.iter().flat_map(|p| {
+        let pages = p.manifest.ui.iter().filter(|u| u.slot == UiSlot::Page);
+        pages.map(move |u| (p, u))
+    });
+    pages
+        .filter_map(|(p, u)| {
+            let path = super::contributions::resolve_under_dir(p, u.entry.as_deref()?)?;
+            let mut hash = PluginManifest::hash_bytes(&std::fs::read(path).ok()?);
+            // An update may change only the folder's files, but it has a new version.
+            if u.files.is_some() {
+                hash = PluginManifest::hash_bytes(format!("{hash} {}", p.manifest_hash).as_bytes());
+            }
+            Some((super::view::page_url(p.id(), &u.id), hash))
+        })
+        .collect()
 }
 
 impl PluginRegistry {
-    #[cfg(test)]
-    pub(crate) fn from_test_plugins(plugins: Vec<LoadedPlugin>) -> Self {
+    #[cfg(any(test, debug_assertions))]
+    pub fn from_test_plugins(plugins: Vec<LoadedPlugin>) -> Self {
         Self {
             plugins,
             load_errors: Vec::new(),
+            page_revisions: HashMap::new(),
+            page_folders: Default::default(),
         }
     }
 
@@ -121,7 +181,7 @@ impl PluginRegistry {
         let mut plugins = Vec::new();
         let mut load_errors = Vec::new();
 
-        for builtin in BUILTINS {
+        for builtin in builtins() {
             match PluginManifest::from_toml_str(builtin.manifest_toml) {
                 Ok(manifest) => {
                     let enabled = config
@@ -155,6 +215,8 @@ impl PluginRegistry {
         load_external(config, &featured, &mut plugins, &mut load_errors);
 
         Self {
+            page_revisions: page_revisions(&plugins),
+            page_folders: Default::default(),
             plugins,
             load_errors,
         }
@@ -174,6 +236,30 @@ impl PluginRegistry {
 
     pub fn load_errors(&self) -> &[String] {
         &self.load_errors
+    }
+
+    /// Changes when an update replaces the page's file; `None` when it could not be read.
+    pub fn page_revision(&self, page_url: &str) -> Option<&str> {
+        self.page_revisions.get(page_url).map(String::as_str)
+    }
+
+    /// The files a page's document may load. Reads the folder the first time, so call it where blocking is fine.
+    pub fn page_folder(&self, plugin: &LoadedPlugin, folder: &str) -> Option<Arc<PageFolder>> {
+        let mut folders = self
+            .page_folders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        folders
+            .entry((plugin.id().to_string(), folder.to_string()))
+            .or_insert_with(|| {
+                PageFolder::list(plugin.id(), plugin.dir.as_ref()?, folder)
+                    .inspect_err(|error| {
+                        tracing::warn!(target: "plugin.page", plugin = plugin.id(), folder, "page files are not served: {error:#}");
+                    })
+                    .ok()
+                    .map(Arc::new)
+            })
+            .clone()
     }
 }
 

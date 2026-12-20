@@ -19,6 +19,8 @@ import {
   objectView,
   outputView,
   parseExact,
+  type PayloadItem,
+  type PayloadValue,
   type PayloadView,
   type SectionKind,
   type ValueNode,
@@ -140,11 +142,6 @@ function rowCount(node: ValueNode): number {
             1,
             node.items.reduce((n, i) => n + rowCount(i), 0),
           );
-    case "map":
-      return Math.max(
-        1,
-        node.entries.reduce((n, e) => n + rowCount(e.value), 0),
-      );
     case "more":
       return 1;
   }
@@ -154,8 +151,8 @@ function rowCount(node: ValueNode): number {
  *  one no field name can take, since a real value is never a `more` node. */
 const entryKey = (key: string, value?: ValueNode) => (value?.t === "more" ? "\u0000more" : `=${key}`);
 
-// Each level measures its own width: a narrow one stacks key over value, a wide one caps the key column.
-function KeyValues({ entries }: { entries: { key: string; value: ValueNode }[] }) {
+// A narrow table stacks each key over its value; a wide one caps the key column.
+function KeyValues({ entries }: { entries: PayloadValue[] }) {
   return (
     <div className="@container min-w-0">
       <dl
@@ -164,7 +161,7 @@ function KeyValues({ entries }: { entries: { key: string; value: ValueNode }[] }
       >
         {entries.map((e) => (
           <div key={entryKey(e.key, e.value)} className="contents">
-            <dt className="min-w-0 font-mono text-text-dim [overflow-wrap:anywhere]">{e.key}</dt>
+            <dt className="min-w-0 font-mono text-text-dim [overflow-wrap:anywhere]">{e.label}</dt>
             <dd className="mb-1 min-w-0 pl-2 @sm:mb-0 @sm:pl-0">
               <ValueTree node={e.value} />
             </dd>
@@ -187,6 +184,7 @@ function ValueTree({ node }: { node: ValueNode }) {
         <span className="whitespace-pre-wrap break-words font-mono text-text-secondary">{node.s}</span>
       );
     case "json":
+      if (node.s === "{}") return <span className={EMPTY}>{"{}"}</span>;
       return <pre className="whitespace-pre-wrap break-words font-mono text-text-secondary">{node.s}</pre>;
     case "list":
       if (node.items.length === 0) return <span className={EMPTY}>[]</span>;
@@ -196,7 +194,7 @@ function ValueTree({ node }: { node: ValueNode }) {
             {node.items.map((item, i) => (
               <span
                 key={i}
-                className="whitespace-pre-wrap rounded bg-surface-800 px-1.5 font-mono text-text-secondary"
+                className="min-w-0 max-w-full whitespace-pre-wrap rounded bg-surface-800 px-1.5 font-mono text-text-secondary [overflow-wrap:anywhere]"
                 data-testid="value-pill"
               >
                 {item.t === "text" ? item.s : null}
@@ -214,9 +212,6 @@ function ValueTree({ node }: { node: ValueNode }) {
           ))}
         </ol>
       );
-    case "map":
-      if (node.entries.length === 0) return <span className={EMPTY}>{"{}"}</span>;
-      return <KeyValues entries={node.entries} />;
     case "more":
       return (
         <span className="italic text-text-dim" data-testid="value-more">
@@ -320,28 +315,114 @@ function RawToggle({ raw, onToggle }: { raw: boolean; onToggle: () => void }) {
 // flow-root keeps the last card's bottom margin inside the block's background.
 const BLOCK = "flow-root border-t border-surface-800 bg-surface-950";
 const CARD = "mx-3 mb-2 overflow-hidden rounded-lg border border-surface-800 bg-surface-900/40";
+// A fieldset draws its name into the top border; min-w-0 undoes its min-content width so it shrinks like a card.
+const GROUP = "mx-3 mb-2 min-w-0 rounded-lg border border-surface-800 bg-surface-900/40";
 
-function ValueBody({ node, maxRows }: { node: ValueNode; maxRows: number }) {
+const fieldRows = (entries: PayloadValue[]) => entries.reduce((n, e) => n + rowCount(e.value), 0);
+
+/** Rows an item's card takes once folded on its own, title row included. */
+function itemRows(item: PayloadItem, maxRows: number): number {
+  switch (item.kind) {
+    case "group":
+      return 1 + Math.min(cardRows({ items: item.items }, maxRows), maxRows * 3);
+    case "fields":
+      return Math.min(fieldRows(item.entries), maxRows);
+    default:
+      return 1 + Math.min(item.text.split("\n").length, maxRows);
+  }
+}
+
+function cardRows(view: PayloadView, maxRows: number): number {
+  const items = view.items.reduce((n, i) => n + itemRows(i, maxRows), 0);
+  return items + (view.list ? Math.min(rowCount(view.list), maxRows) : 0);
+}
+
+/** One card per item; a long run of them folds as a whole. A group's card holds its own run, laid out the same. */
+function Cards({ view, maxRows, whole }: { view: PayloadView; maxRows: number; whole: boolean }) {
   return (
-    <Fold rows={rowCount(node)} maxRows={maxRows}>
-      <div className={`px-3 pb-2 ${BODY_TEXT}`}>
-        <ValueTree node={node} />
+    <Fold rows={cardRows(view, maxRows)} maxRows={maxRows * 3}>
+      <div className="flow-root">
+        {view.list && (
+          <div data-testid="payload-fields" className={CARD}>
+            <Fold rows={rowCount(view.list)} maxRows={maxRows}>
+              <div className={`px-3 py-2 ${BODY_TEXT}`}>
+                <ValueTree node={view.list} />
+              </div>
+            </Fold>
+          </div>
+        )}
+        {view.items.map((item) => (
+          <Card
+            key={entryKey(item.key, item.kind === "fields" ? item.entries[0]?.value : undefined)}
+            item={item}
+            maxRows={maxRows}
+            whole={whole}
+          />
+        ))}
       </div>
     </Fold>
   );
 }
 
-/** Rows the cards take once each has folded on its own, title rows included. */
-function cardRows(view: PayloadView, maxRows: number): number {
-  const items = view.items.reduce(
-    (n, i) => n + 1 + Math.min(i.kind === "value" ? rowCount(i.value) : i.text.split("\n").length, maxRows),
-    0,
+function FieldsTable({ entries, maxRows, className }: { entries: PayloadValue[]; maxRows: number; className: string }) {
+  return (
+    <Fold rows={fieldRows(entries)} maxRows={maxRows}>
+      <div className={`${className} ${BODY_TEXT}`}>
+        <KeyValues entries={entries} />
+      </div>
+    </Fold>
   );
-  return items + (view.list ? Math.min(rowCount(view.list), maxRows) : 0);
 }
 
-/** Input and output share this: a header row, then one card per top-level key; a long run of them folds as a whole.
- *  Raw swaps the cards for the exact text. */
+function Card({ item, maxRows, whole }: { item: PayloadItem; maxRows: number; whole: boolean }) {
+  switch (item.kind) {
+    case "fields":
+      return (
+        <div data-testid="payload-fields" className={CARD}>
+          <FieldsTable entries={item.entries} maxRows={maxRows} className="px-3 py-2" />
+        </div>
+      );
+    case "group": {
+      // An object of plain values is its own table; one with nested parts holds a run of cards.
+      const only = item.items.length === 1 && item.items[0]!.kind === "fields" ? item.items[0] : null;
+      return (
+        <fieldset data-testid="payload-group" className={GROUP}>
+          <legend className="ml-2 max-w-[calc(100%-1rem)] px-1 font-mono text-meta text-text-dim [overflow-wrap:anywhere]">
+            {item.label}
+          </legend>
+          {only ? (
+            <div data-testid="payload-fields">
+              <FieldsTable entries={only.entries} maxRows={maxRows} className="px-3 pb-2" />
+            </div>
+          ) : (
+            <div className="pt-1">
+              <Cards view={{ items: item.items }} maxRows={maxRows} whole={false} />
+            </div>
+          )}
+        </fieldset>
+      );
+    }
+    default:
+      return (
+        <div data-testid="payload-section" className={CARD}>
+          {/* The section caps its own line count; this fold only catches wrapped lines that run too tall. */}
+          <Fold rows={0} maxRows={maxRows + 4}>
+            <Section
+              label={item.label}
+              name={item.key}
+              whole={whole}
+              kind={item.kind}
+              text={item.text}
+              language={item.language}
+              maxRows={maxRows}
+            />
+          </Fold>
+        </div>
+      );
+  }
+}
+
+/** Input and output share this: a header row, then the payload's cards. Raw swaps the cards for the exact text. */
 function PayloadBlock({
   testId,
   label,
@@ -379,44 +460,13 @@ function PayloadBlock({
           />
         </div>
       ) : (
-        <Fold rows={cardRows(view, maxRows)} maxRows={maxRows * 3}>
-          <div className="flow-root">
-            {view.list && (
-              <div data-testid="payload-value" className={CARD}>
-                <ValueBody node={view.list} maxRows={maxRows} />
-              </div>
-            )}
-            {view.items.map((item) =>
-              item.kind === "value" ? (
-                <div key={entryKey(item.key, item.value)} data-testid="payload-value" className={CARD}>
-                  <BlockHeader label={item.label} />
-                  <ValueBody node={item.value} maxRows={maxRows} />
-                </div>
-              ) : (
-                <div key={entryKey(item.key)} data-testid="payload-section" className={CARD}>
-                  {/* The section caps its own line count; this fold only catches wrapped lines that run too tall. */}
-                  <Fold rows={0} maxRows={maxRows + 4}>
-                    <Section
-                      label={item.label}
-                      name={item.key}
-                      whole={whole}
-                      kind={item.kind}
-                      text={item.text}
-                      language={item.language}
-                      maxRows={maxRows}
-                    />
-                  </Fold>
-                </div>
-              ),
-            )}
-          </div>
-        </Fold>
+        <Cards view={view} maxRows={maxRows} whole={whole} />
       )}
     </div>
   );
 }
 
-/** A tool's arguments, one card each. */
+/** A tool's arguments, laid out as cards. */
 export function ToolInputBlock({ rawText, omit }: { rawText: string; omit?: string }) {
   const parsed = useMemo(() => {
     const hide = (k: string) => isAcpBookkeepingKey(k) || k === omit;

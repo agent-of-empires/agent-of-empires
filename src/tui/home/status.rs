@@ -10,11 +10,15 @@ impl HomeView {
     }
 
     pub fn request_plugin_ui_refresh(&mut self) {
-        self.plugin_ui.request_refresh(!self.instances.is_empty());
+        self.plugin_ui.request_refresh();
     }
 
     pub fn apply_plugin_ui_updates(&mut self) -> bool {
-        self.plugin_ui.apply_pending()
+        let changed = self.plugin_ui.apply_pending();
+        if changed {
+            self.refresh_projection_presentation();
+        }
+        changed
     }
 
     /// Request a system-health sample in the background while either health
@@ -1013,12 +1017,12 @@ impl HomeView {
             if let Some(id) = self
                 .live_send
                 .as_ref()
-                .filter(|live| {
-                    self.get_instance(&live.session_id)
+                .and_then(|live| live.session_id.clone())
+                .filter(|id| {
+                    self.get_instance(id)
                         .is_some_and(|instance| instance.is_unread())
-                        && self.session_feed.can_submit(&live.session_id)
+                        && self.session_feed.can_submit(id)
                 })
-                .map(|live| live.session_id.clone())
             {
                 self.clear_unread_on_view(&id);
             }

@@ -114,13 +114,14 @@ impl HomeView {
         Self::persist_app_state("split terminal", |s| s.home_split_terminal = Some(split));
     }
 
-    /// Forget one session's passive-resize bookkeeping so the next render
-    /// re-asserts its preview geometry. Call whenever the agent window's real
+    /// Forget one pane's passive-resize bookkeeping so the next render
+    /// re-asserts its preview geometry. Call whenever the window's real
     /// size changes out from under the preview (attach, live mode enter/exit).
-    pub(in crate::tui) fn clear_preview_pane_sync(&mut self, session_id: &str) {
-        self.passive_pane_synced.remove(session_id);
-        self.passive_pane_declined.remove(session_id);
-        self.passive_pane_queued.remove(session_id);
+    /// `key` is a session's ID, or the tmux name of a plugin page's view.
+    pub(in crate::tui) fn clear_preview_pane_sync(&mut self, key: &str) {
+        self.passive_pane_synced.remove(key);
+        self.passive_pane_declined.remove(key);
+        self.passive_pane_queued.remove(key);
     }
 
     /// Expand the Archived section if collapsed, for group archives where

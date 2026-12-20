@@ -1,8 +1,11 @@
-//! Named agent registry: maps an agent name (e.g. `claude`, `aoe-agent`) to a spawn command.
+//! Named agent registry: maps an agent name (e.g. `claude`, `pi`) to a spawn command.
 
 use super::acp_client::ProxySpec;
-use super::install_hints::AOE_AGENT_BINARY;
 use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
+
+/// The bundled adapter retired in v086. Existing sessions and commands that
+/// name it get an explicit refusal instead of a silent fallback.
+pub const RETIRED_BUNDLED_AGENT: &str = "aoe-agent";
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -41,7 +44,7 @@ impl AgentSpec {
         Ok(AgentSpec {
             command,
             args: argv.collect(),
-            description: format!("Custom ACP agent `{name}`"),
+            description: format!("Custom Agent `{name}`"),
             env_allowlist: None,
             plugin_env: None,
         })
@@ -101,7 +104,7 @@ impl AgentRegistry {
                 "claude",
                 "claude-agent-acp",
                 &[],
-                "Anthropic Claude Code via the official ACP adapter, which aoe installs",
+                "Anthropic Claude Code; aoe installs its connector",
             ),
             // Legacy alias from older session records.
             (
@@ -114,56 +117,49 @@ impl AgentRegistry {
                 "opencode",
                 "opencode",
                 &["acp"],
-                "OpenCode (SST), native ACP via `opencode acp`",
+                "OpenCode (SST), started with `opencode acp`",
             ),
             (
                 "gemini",
                 "gemini",
                 &["--acp"],
-                "Google Gemini CLI, native ACP via `gemini --acp`",
+                "Google Gemini CLI, started with `gemini --acp`",
             ),
             (
                 "codex",
                 "codex-acp",
                 &[],
-                "OpenAI Codex CLI via the ACP adapter, which aoe installs",
+                "OpenAI Codex CLI; aoe installs its connector",
             ),
             (
                 "vibe",
                 "vibe-acp",
                 &[],
-                "Mistral Vibe, native ACP via the bundled `vibe-acp` binary",
+                "Mistral Vibe, started with `vibe-acp`",
             ),
             (
                 "pi",
                 "pi-acp",
                 &[],
-                "Pi coding agent (`pi`) via the pi-acp adapter",
+                "Pi coding agent (`pi`); aoe installs its connector",
             ),
             (
                 "omp",
                 "omp",
                 &["acp"],
-                "Oh My Pi coding agent, native ACP via `omp acp`",
+                "Oh My Pi coding agent, started with `omp acp`",
             ),
             (
                 "kimi",
                 "kimi",
                 &["acp"],
-                "Kimi Code (Moonshot AI), native ACP via `kimi acp`",
+                "Kimi Code (Moonshot AI), started with `kimi acp`",
             ),
             (
                 "prime-agent",
                 "prime-agent",
                 &["--mode", "acp"],
-                "PrimeIntellect Prime Agent, native ACP via `prime-agent --mode acp`",
-            ),
-            // Installed into the app dir like the npm adapters.
-            (
-                "aoe-agent",
-                AOE_AGENT_BINARY,
-                &[],
-                "aoe's bundled multi-provider agent (Vercel AI SDK)",
+                "PrimeIntellect Prime Agent, started with `prime-agent --mode acp`",
             ),
         ];
         #[cfg(debug_assertions)]
@@ -218,6 +214,7 @@ impl AgentRegistry {
             })
             .collect();
         // Every name the built-in rows answer to, taken before a takeover removes any row.
+        // The retired bundled name stays reserved so no plugin can claim a legacy session.
         let reserved: std::collections::HashSet<String> = self
             .agents
             .values()
@@ -227,6 +224,7 @@ impl AgentRegistry {
                     .chain(&builtin.paired_tool)
                     .cloned()
             })
+            .chain(std::iter::once(RETIRED_BUNDLED_AGENT.to_string()))
             .collect();
         // A reserved name is claimable only by a takeover of the tool that owns it; any other
         // claim cannot make that takeover ambiguous and collides with the built-in below.
@@ -374,7 +372,7 @@ impl AgentRegistry {
     }
 
     /// A built-in row named `name`, which no plugin or user config can shadow.
-    pub(crate) fn builtin_row(&self, name: &str) -> Option<&ResolvedAcpAgent> {
+    pub fn builtin_row(&self, name: &str) -> Option<&ResolvedAcpAgent> {
         self.agents
             .get(name)
             .filter(|agent| agent.source == AcpAgentSource::Builtin)
@@ -392,7 +390,7 @@ impl AgentRegistry {
 
     /// The registry row whose adapter a spawn of `name` runs, by the precedence of
     /// [`Self::resolve_spec`]; `None` when the user's own command or no row serves it.
-    pub(crate) fn launched_row(
+    pub fn launched_row(
         &self,
         name: &str,
         session: &crate::session::config::SessionConfig,
@@ -504,7 +502,6 @@ pub fn runs_always_yolo(
 pub fn display_name_for(agent: &str) -> Option<&'static str> {
     match agent {
         "claude-code" => crate::agents::native_definition("claude"),
-        "aoe-agent" => return Some("aoe-agent"),
         _ => crate::agents::native_definition(agent),
     }
     .map(|def| def.display_name)
@@ -536,8 +533,17 @@ pub(crate) fn pick_acp_agent_name_with_default(
     tool: &str,
     explicit_override: Option<&str>,
 ) -> String {
-    pick_own_acp_agent_name(registry, session, tool, explicit_override)
-        .unwrap_or_else(|| default_agent.to_string())
+    if let Some(name) = pick_own_acp_agent_name(registry, session, tool, explicit_override) {
+        return name;
+    }
+    let named = explicit_override
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(tool)
+        .trim();
+    if named == RETIRED_BUNDLED_AGENT {
+        return named.to_string();
+    }
+    default_agent.to_string()
 }
 
 /// [`pick_acp_agent_name_with_default`] without the default agent: `None` when nothing
@@ -1007,6 +1013,8 @@ mod tests {
             ("claude", None, "claude"),
             ("unknown", None, "opencode"),
             ("bad-sp", None, "claude"),
+            ("aoe-agent", None, "aoe-agent"),
+            ("claude", Some("aoe-agent"), "aoe-agent"),
         ] {
             let with_config = pick_acp_agent_name(&registry, &session, &acp, tool, explicit);
             assert_eq!(with_config, want, "{tool} / {explicit:?}");

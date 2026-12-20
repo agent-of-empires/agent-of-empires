@@ -5,6 +5,17 @@ use super::*;
 use crate::tui::dialogs::{CreateHookFailedAction, DialogResult};
 
 impl HomeView {
+    /// `tool`, or the profile's first available tool when the dialog chose none (it ignores
+    /// `session.default_tool`). The first listed agent when none is available.
+    pub(super) fn tool_or_default(&self, tool: &str, profile: &str) -> String {
+        let available = self.available_tools.for_profile(profile);
+        crate::agents::resolve_default_tool(
+            (!tool.is_empty()).then(|| tool.to_owned()),
+            available.available_list(),
+        )
+        .unwrap_or_default()
+    }
+
     /// Request session creation from the daemon. The stub is a display-only
     /// placeholder: the daemon provisions, runs the hooks, and commits the row,
     /// which then lands through the canonical feed.
@@ -97,11 +108,7 @@ impl HomeView {
         }
         let stub_title = data.title.clone();
         let mut stub = Instance::new(&stub_title, &data.path);
-        stub.tool = if data.tool.is_empty() {
-            "claude".to_string()
-        } else {
-            data.tool.clone()
-        };
+        stub.tool = self.tool_or_default(&data.tool, &data.profile);
         stub.group_path = data.group.clone();
         stub.status = crate::session::Status::Creating;
         stub.yolo_mode = data.yolo_mode;
@@ -151,18 +158,10 @@ impl HomeView {
             dialog.remember_choices();
         }
 
-        // The dialog owns the tool, so the ACP agent is the one it submitted.
-        // The wizard's agent only seeded that dialog's initial default.
-        let agent_name = request
-            .data
-            .structured
-            .then(|| request.data.tool.clone())
-            .filter(|tool| tool == crate::acp::quickstart::BUNDLED_AGENT);
         let mut body = wizard_create_body(
             &request.data,
             request.trust_hooks,
             request.trust_review.clone(),
-            agent_name,
         );
         body.idempotency_key = Some(stub_id.clone());
         body.skip_on_create = request.skip_on_create;
@@ -723,7 +722,6 @@ fn wizard_create_body(
     data: &NewSessionData,
     trust_hooks: Option<bool>,
     trust_review: Option<crate::daemon::CreationTrustFingerprint>,
-    agent_name: Option<String>,
 ) -> crate::daemon::CreateSessionBody {
     crate::daemon::CreateSessionBody {
         title: Some(data.title.clone()),
@@ -761,7 +759,7 @@ fn wizard_create_body(
         } else {
             crate::session::View::Terminal
         }),
-        agent_name,
+        agent_name: None,
         agent_model: None,
         agent_effort: None,
         scratch: data.scratch,
@@ -878,7 +876,7 @@ mod tests {
                 mcp_access: level,
                 ..NewSessionData::default()
             };
-            let body = wizard_create_body(&data, None, None, None);
+            let body = wizard_create_body(&data, None, None);
             assert_eq!(body.mcp_access, expected, "{level:?}");
         }
     }

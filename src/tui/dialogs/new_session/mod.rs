@@ -823,7 +823,6 @@ impl NewSessionDialog {
             dialog.set_sandbox_enabled(false);
             dialog.worktree_enabled = false;
         }
-        // The bundled adapter has no terminal command, so it opens Structured.
         dialog.apply_structured_default();
         dialog
     }
@@ -999,7 +998,7 @@ impl NewSessionDialog {
     /// The Yolo choice resets only when the view moves the session onto or off an
     /// always-Yolo agent.
     fn set_structured(&mut self, enabled: bool) {
-        if !enabled && (self.structured_fork() || self.structured_is_forced()) {
+        if !enabled && self.structured_fork() {
             return;
         }
         let was_locked = self.selected_tool_always_yolo();
@@ -1086,16 +1085,7 @@ impl NewSessionDialog {
     fn apply_structured_default(&mut self) {
         self.structured_enabled = self.structured_capable
             && (self.structured_fork()
-                || self.structured_is_forced()
                 || self.structured_choice.unwrap_or(self.structured_default));
-    }
-
-    /// The bundled adapter is only an ACP agent. Its tool has no terminal
-    /// command behind it, so the session cannot leave the Structured view.
-    fn structured_is_forced(&self) -> bool {
-        self.available_tools
-            .get(self.tool_index)
-            .is_some_and(|tool| tool == crate::acp::quickstart::BUNDLED_AGENT)
     }
 
     /// The test constructors skip config resolution, so capability is opted
@@ -1328,22 +1318,11 @@ impl NewSessionDialog {
         } else {
             crate::session::View::Terminal
         };
-        if view == crate::session::View::Terminal {
-            if let Some(agent) = self.selected_declared_agent() {
-                return agent
-                    .contribution()
-                    .launch
-                    .as_ref()
-                    .and_then(|launch| launch.yolo.as_ref())
-                    .is_some_and(|mode| {
-                        matches!(
-                            mode,
-                            aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always
-                        )
-                    });
-            }
-        }
-        crate::acp::runs_always_yolo(
+        let agent = self.selected_declared_agent();
+        crate::plugin::agent_integration::runs_always_yolo(
+            agent
+                .as_ref()
+                .and_then(|agent| agent.contribution().launch.as_ref()),
             self.selected_tool(),
             view,
             &self.agent_acp_cmd,

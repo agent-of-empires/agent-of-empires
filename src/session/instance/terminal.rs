@@ -130,10 +130,10 @@ fn container_terminal_exec_options(workdir: &str, env_args: &str) -> String {
 
 #[derive(Debug, thiserror::Error)]
 #[error("Tool '{0}' requires a configured non-empty foreground command")]
-pub(crate) struct ToolLaunchUnavailable(pub String);
+pub struct ToolLaunchUnavailable(pub String);
 
 impl Instance {
-    pub(crate) fn acquire_auxiliary_locks_in(
+    pub fn acquire_auxiliary_locks_in(
         &mut self,
         store: &dyn crate::session::SessionStore,
     ) -> Result<(crate::session::StorageFlock, crate::session::StorageFlock)> {
@@ -178,7 +178,7 @@ impl Instance {
         Ok((title, lifecycle))
     }
 
-    pub(crate) fn start_tool_with_size_in(
+    pub fn start_tool_with_size_in(
         &mut self,
         tool_name: &str,
         size: Option<(u16, u16)>,
@@ -294,7 +294,7 @@ impl Instance {
             .map(|_| ())
     }
 
-    pub(crate) fn start_terminal_with_size_indexed_in(
+    pub fn start_terminal_with_size_indexed_in(
         &mut self,
         index: u32,
         size: Option<(u16, u16)>,
@@ -400,7 +400,7 @@ impl Instance {
         .map(|_| ())
     }
 
-    pub(crate) fn start_container_terminal_with_hook_in(
+    pub fn start_container_terminal_with_hook_in(
         &mut self,
         index: u32,
         size: Option<(u16, u16)>,

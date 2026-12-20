@@ -668,7 +668,7 @@ last_seen_version = "{}"
     }
 
     /// Install the shared Node fake-ACP agent as the `fake-agent`, `claude`,
-    /// `claude-agent-acp`, and `aoe-agent` commands on PATH, and as the prebuilt adapters. The structured view
+    /// `claude-agent-acp` commands on PATH, and as the prebuilt adapters. The structured view
     /// supervisor resolves a tool key to its ACP command via `AgentRegistry`
     /// (`fake-agent` falls back to `claude-agent-acp`), so every name must
     /// point at the fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
@@ -718,7 +718,7 @@ last_seen_version = "{}"
             node.display(),
             fake_agent.display(),
         );
-        for name in ["fake-agent", "claude", "claude-agent-acp", "aoe-agent"] {
+        for name in ["fake-agent", "claude", "claude-agent-acp"] {
             let path = bin.join(name);
             std::fs::write(&path, &script).expect("write acp shim");
             #[cfg(unix)]
@@ -1339,6 +1339,16 @@ last_seen_version = "{}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.synchronize_input();
+    }
+
+    /// Move the pointer to a 1-indexed terminal cell (SGR 1006).
+    pub fn send_mouse_move(&self, col: u16, row: u16) {
+        let seq = format!("\x1b[<35;{col};{row}M");
+        self.tmux_ok(
+            &["send-keys", "-t", &self.session_name, "-l", &seq],
+            "send_mouse_move",
+        );
         self.synchronize_input();
     }
 

@@ -667,13 +667,8 @@ pub(crate) async fn start_server(
         );
     }
 
-    let token_lifetime = test_token_lifetime_override().unwrap_or_else(|| {
-        if remote || tailnet {
-            Duration::from_secs(4 * 60 * 60) // 4 hours
-        } else {
-            Duration::from_secs(24 * 60 * 60) // 24 hours (existing behavior)
-        }
-    });
+    let token_lifetime =
+        test_token_lifetime_override().unwrap_or_else(|| dashboard_token_lifetime(remote, tailnet));
     let token_grace = test_token_grace_override().unwrap_or(DEFAULT_TOKEN_GRACE);
 
     let token_manager = Arc::new(TokenManager::with_grace(
@@ -1312,6 +1307,7 @@ pub(crate) async fn start_server(
         if pending_tool_retirements.is_some() {
             crate::server::api::sessions::recover_pending_purges(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_trashed_worktrees(&state).await);
+            super::attach_project::recover_pending_moves(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_worktree_paths(&state).await);
             crate::server::api::recover_pending_terminal_handoffs(
                 &state,
@@ -1584,15 +1580,17 @@ pub(crate) async fn start_server(
                 serve_url.follow_funnel(state.token_manager.clone(), state.shutdown.clone()),
             );
         }
-        state.runtime.work.spawn(
-            "server.token_rotation",
-            remote_rotation_loop(
-                state.token_manager.clone(),
-                state.push.clone(),
-                state.shutdown.clone(),
-                remote_serve_url,
-            ),
-        );
+        if dashboard_token_rotates(remote, tailnet) {
+            state.runtime.work.spawn(
+                "server.token_rotation",
+                remote_rotation_loop(
+                    state.token_manager.clone(),
+                    state.push.clone(),
+                    state.shutdown.clone(),
+                    remote_serve_url,
+                ),
+            );
+        }
     } else if test_token_lifetime_override().is_some() && auth_token.is_some() {
         // Debug-build test path.
         token_manager.spawn_rotation_task();
@@ -1810,6 +1808,20 @@ fn browser_url(
         candidates.find(|(kind, _)| *kind == IpKind::Loopback)
     };
     chosen.map(|(_, url)| url.as_str())
+}
+
+/// Only `--remote` rotates: tailnet-only serving is not public exposure and
+/// reuses its token across restarts while its file is fresh.
+fn dashboard_token_rotates(remote: bool, tailnet: bool) -> bool {
+    remote && !tailnet
+}
+
+fn dashboard_token_lifetime(remote: bool, tailnet: bool) -> Duration {
+    if dashboard_token_rotates(remote, tailnet) {
+        Duration::from_secs(4 * 60 * 60)
+    } else {
+        Duration::from_secs(24 * 60 * 60)
+    }
 }
 
 /// The `--remote` token rotation loop: wait one lifetime, rotate, then wait out
@@ -2703,6 +2715,21 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(app_dir.join("serve.funnel")).unwrap(),
             "tailnet\n"
+        );
+    }
+
+    #[test]
+    fn tailnet_never_rotates_the_dashboard_token() {
+        assert!(!dashboard_token_rotates(false, true));
+        assert!(!dashboard_token_rotates(true, true));
+        assert_eq!(
+            dashboard_token_lifetime(false, true),
+            Duration::from_secs(24 * 60 * 60)
+        );
+        assert!(dashboard_token_rotates(true, false));
+        assert_eq!(
+            dashboard_token_lifetime(true, false),
+            Duration::from_secs(4 * 60 * 60)
         );
     }
 

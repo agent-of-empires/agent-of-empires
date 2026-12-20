@@ -37,6 +37,14 @@ pub enum ContextMenuAction {
     AddProject,
     /// Open the group-by mode picker (`'g'`).
     OpenGroupPicker,
+    /// Open the selected plugin row's terminal view.
+    OpenPluginView,
+    /// Start the selected plugin row's terminal view again.
+    RestartPluginView,
+    /// Open the selected plugin row's page in the web dashboard.
+    OpenPluginPage,
+    /// Open the plugin manager on the selected row's plugin.
+    PluginSettings,
     /// Pin or unpin the project header (project view only, `'p'`).
     TogglePin,
     /// Purge every trashed session (`aoe session empty-trash`). Confirmed
@@ -351,6 +359,19 @@ impl ContextMenuDialog {
                 (ContextMenuAction::Delete, "Delete Group"),
             ],
         )
+    }
+
+    /// Menu for a plugin page's row. Only an `approved` plugin can run its view.
+    pub fn for_plugin_page(anchor: (u16, u16), approved: bool) -> Self {
+        let mut items = vec![
+            (ContextMenuAction::OpenPluginPage, "Open in browser"),
+            (ContextMenuAction::PluginSettings, "Plugin settings"),
+        ];
+        if approved {
+            items.insert(0, (ContextMenuAction::OpenPluginView, "Open"));
+            items.insert(2, (ContextMenuAction::RestartPluginView, "Restart"));
+        }
+        Self::new(anchor, items)
     }
 
     /// Menu for a project header. Project groups are automatic, so there is no

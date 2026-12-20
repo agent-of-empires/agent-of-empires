@@ -151,16 +151,16 @@ pub fn is_destructive(tool_name: &str, kind: &str, args_preview: &str) -> bool {
         || SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
 }
 
-pub(crate) const PATH_KEYS: &[&str] = &["path", "file_path", "filePath", "filename"];
-pub(crate) const CMD_KEYS: &[&str] = &["command", "cmd", "args"];
+pub const PATH_KEYS: &[&str] = &["path", "file_path", "filePath", "filename"];
+pub const CMD_KEYS: &[&str] = &["command", "cmd", "args"];
 
-pub(crate) enum ToolTarget<'a> {
+pub enum ToolTarget<'a> {
     Path(&'a str),
     Command(&'a str),
 }
 
 /// Primary target shared by approval and tool summaries.
-pub(crate) fn tool_target<'a>(
+pub fn tool_target<'a>(
     kind: &str,
     args: &'a serde_json::Map<String, serde_json::Value>,
 ) -> Option<ToolTarget<'a>> {

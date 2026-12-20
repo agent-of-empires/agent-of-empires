@@ -46,7 +46,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Reserve a worker slot for callers that perform the launch body
     /// themselves. Keep this compatibility path on the same admission logic
     /// as the request-aware spawn helpers.
-    pub(crate) async fn reserve_spawn(
+    pub async fn reserve_spawn(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -60,7 +60,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// [`Self::reserve_spawn`] under the restart claim that excludes concurrent ordinary starts,
     /// so a restart is refused at capacity before it shows anything.
-    pub(crate) async fn reserve_for_restart(
+    pub async fn reserve_for_restart(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -91,7 +91,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Admit a resume and reserve its capacity slot; only spawns count, since
     /// an attach takes over a runner the registry already counts.
-    pub(crate) async fn begin_resume(
+    pub async fn begin_resume(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -103,7 +103,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// [`Self::begin_resume`] admitting against `observed_stop` (`Some`: the stop intent the
     /// caller already observed) so a newer stop is refused instead of cleared.
-    pub(crate) async fn begin_resume_observing(
+    pub async fn begin_resume_observing(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -260,7 +260,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Spawn body, run under the reservation from `begin_resume`.
-    pub(crate) async fn spawn_inner(
+    pub async fn spawn_inner(
         &self,
         mut req: SpawnRequest,
         reservation: ResumeReservation,
@@ -333,6 +333,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 });
                 return Err(SupervisorError::Acp(error));
             }
+            let connector = crate::acp::adapters::connector_label(adapter);
             let notice = |severity: &str, title: String| Event::SessionNotice {
                 severity: severity.into(),
                 title,
@@ -341,17 +342,20 @@ impl<S: BroadcastSink> Supervisor<S> {
             };
             self.publish_next(
                 session_id,
-                &notice("info", format!("Installing {adapter}…")),
+                &notice("info", format!("Installing {connector}…")),
             );
             // Dropping the install on Stop is safe: the blocking npm run finishes on its own
             // timeout, and the install lock serializes whatever starts next.
             let install = crate::acp::acp_client::install_pinned_adapter(adapter);
             match await_resume(reservation.cancellation(), install).await {
                 Ok(Ok(())) => {
-                    self.publish_next(session_id, &notice("info", format!("Installed {adapter}.")));
+                    self.publish_next(
+                        session_id,
+                        &notice("info", format!("Installed {connector}.")),
+                    );
                 }
                 Ok(Err(error)) => {
-                    let failed = notice("error", format!("Couldn't install {adapter}."));
+                    let failed = notice("error", format!("Couldn't install {connector}."));
                     self.publish_next(session_id, &failed);
                     publish_rejection(&error, |event| {
                         self.publish_next(session_id, &event);
@@ -359,7 +363,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     return Err(SupervisorError::Acp(error));
                 }
                 Err(()) => {
-                    let stopped = notice("info", format!("Stopped installing {adapter}."));
+                    let stopped = notice("info", format!("Stopped installing {connector}."));
                     self.publish_next(session_id, &stopped);
                     drop(warmup_guard);
                     return Err(self.cancelled_spawn(&lease).await);
@@ -532,7 +536,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
 
         if req.acp_mode_id.is_some() || req.yolo_mode {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
                 "{session_id}#mode"
             ))
@@ -877,7 +881,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.detach_orphaned_background_agents(session_id);
             (Vec::new(), Vec::new())
         };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
             "{session_id}#retire"
         ))
@@ -1065,7 +1069,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Attach body, run under a reservation from `begin_resume`.
-    pub(crate) async fn attach_inner(
+    pub async fn attach_inner(
         &self,
         session_id: String,
         cwd: PathBuf,
@@ -1261,7 +1265,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 }
 
-pub(crate) fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
+pub fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
     sandbox
         .filter(|sandbox| sandbox.enabled)
         .map(|sandbox| sandbox.container_name.clone())
@@ -1521,7 +1525,7 @@ async fn admit_durable_launch(
 }
 
 /// The blocking producer owns the native birth check, child spawn and publication.
-pub(crate) async fn with_durable_launch<T: Send + 'static>(
+pub async fn with_durable_launch<T: Send + 'static>(
     admission: Option<super::LaunchAdmission>,
     session_id: String,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
@@ -1579,7 +1583,7 @@ pub(crate) async fn with_durable_launch<T: Send + 'static>(
 
 /// Unsandboxed host environment as `(base, host)`: trusted global/profile `[environment]` pairs
 /// (repo overrides cannot contribute them), then `host` overlays the before_session hook output.
-pub(crate) async fn host_spawn_environment(
+pub async fn host_spawn_environment(
     cfg: &crate::session::Config,
     session_id: &str,
     tool: &str,
@@ -1705,7 +1709,7 @@ pub(super) fn apply_declared_config_dir(
 
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the
 /// target's.
-pub(crate) fn declared_config_key<'a>(
+pub fn declared_config_key<'a>(
     session: &crate::session::config::SessionConfig,
     tool: &'a str,
     target: &'a str,
@@ -1786,7 +1790,7 @@ pub(super) fn discovery_key<'a>(sandboxed: bool, agent: &'a str, native: &'a str
 /// `sandboxed` sessions never receive daemon or loopback servers.
 pub(super) struct McpPaths {
     pub(super) cwd: PathBuf,
-    pub(super) config_path: PathBuf,
+    pub config_path: PathBuf,
     pub(super) sandboxed: bool,
 }
 

@@ -85,7 +85,6 @@ impl ResolvedAcpAgent {
             .collect();
         let (display_name, paired_tool) = match id {
             "claude-code" => (crate::acp::display_name_for(id), Some("claude")),
-            "aoe-agent" => (crate::acp::display_name_for(id), None),
             _ => (crate::acp::display_name_for(id), Some(id)),
         };
         ResolvedAcpAgent {
@@ -203,7 +202,7 @@ impl ResolvedAcpAgent {
         })
     }
 
-    pub(crate) fn answers_to(&self, name: &str) -> bool {
+    pub fn answers_to(&self, name: &str) -> bool {
         self.id == name || self.aliases.iter().any(|alias| alias == name)
     }
 }

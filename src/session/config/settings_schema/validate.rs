@@ -37,7 +37,7 @@ impl std::fmt::Display for ValidationError {
 #[serde(default, deny_unknown_fields)]
 pub(super) struct StringSetPatch {
     pub(super) add: Vec<String>,
-    pub(super) remove: Vec<String>,
+    pub remove: Vec<String>,
 }
 
 /// Validate `value` against `kind`. The value is the raw JSON the client sent

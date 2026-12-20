@@ -16,6 +16,7 @@ mod logs;
 mod mcp;
 mod mcp_auth;
 mod mutation_guard;
+pub(crate) mod plugin_files;
 pub(crate) mod plugin_settings;
 pub mod plugins;
 mod projects;
@@ -27,6 +28,7 @@ mod scheduled_prompts;
 pub(crate) mod sessions;
 mod setup;
 mod skills;
+mod speech;
 mod suggestions;
 #[cfg(test)]
 pub(crate) mod suggestions_tests;
@@ -64,6 +66,7 @@ pub use mcp_auth::{
     cancel_mcp_login_attempt, complete_mcp_login, delete_mcp_login, list_mcp_logins,
     mcp_login_attempt, mcp_login_callback, start_mcp_login,
 };
+pub use plugin_files::serve_plugin_page_file;
 pub use plugin_settings::resolve_options;
 pub use plugins::{
     apply_plugin_update, dismiss_plugin_update, invoke_plugin_action, invoke_plugin_command,
@@ -124,6 +127,7 @@ pub use suggestions::{
 };
 pub(crate) use suggestions::{push_agent_suggestion, spawn_auto_start};
 
+pub use speech::{delete_speech, get_speech, get_speech_models, put_speech, transcribe_speech};
 pub use system::{
     apply_cityhall_bundle, browse_filesystem, create_profile, default_profile, delete_profile,
     dismiss_update, docker_status, filesystem_home, get_about, get_agent_default_model,
@@ -810,6 +814,11 @@ mod tests {
                 "edit_skill",
                 "sync_skills",
             ],
+        ),
+        (
+            "speech.rs",
+            include_str!("speech.rs"),
+            &["delete_speech", "put_speech", "transcribe_speech"],
         ),
         (
             "groups.rs",

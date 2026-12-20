@@ -22,9 +22,12 @@ In the TUI, enable the Worktree checkbox under **More options** in the new-sessi
 
 By default, a managed worktree session's title and directory stay tied (`session.tie_workdir_to_name = true`). Scratch, plain tmux and externally attached worktrees are excluded.
 
-- Renaming a session (TUI, web, `aoe session rename`, or `PATCH /api/sessions/{id}`) moves the directory to the title's path-safe slug before committing the title. A failed move leaves the title unchanged.
+- Changing the title of a tied session moves the directory to the title's path-safe slug before committing the title. A failed move leaves the title unchanged.
 - The git branch is never renamed by default, since it may carry an upstream or an open PR. Opt in with the TUI rename dialog's "Also rename git branch", `--rename-branch`, or `rename_branch: true`. The TUI warns when the branch tracks a remote, because the remote branch and any open PR do not follow.
-- A rename that would relocate the checkout or re-point its branch needs a stopped session and is refused while it runs. A title-only rename whose slug leaves the directory unchanged is allowed on a running session from the CLI and REST (the TUI still asks for a stopped session), and leaves a live structured-view worker alone.
+- A tied rename that would relocate the checkout or rename its branch needs a stopped session. A title-only rename whose slug leaves the directory unchanged is allowed on a running session from the CLI and REST (the TUI still asks for a stopped session).
+- `aoe session rename <session> --branch team/task` renames an AoE-managed branch to that exact name without moving the checkout, even while the Session runs. It can be combined with `--title` and `--group`, but not with `--rename-branch`. On a tied Session, combining `--branch` and `--title` leaves the directory at its old name. Shared worktrees and default branches are protected.
+
+The CLI sends `session rename` to the Daemon. It uses the Daemon's default Profile unless you specify `--profile`. You can omit `<session>` only from a local AoE agent pane. If the command reports an unconfirmed outcome, inspect the Session and worktree before retrying.
 
 `aoe add -w <branch>` names the session and directory after the branch. Pass `--generated-name` to get a generated name instead (as the TUI and web do without a branch, except that a Structured session created with a first message takes its title and worktree name from that message): the title is a civilization name unused by any session, and it fills `{branch}` in the worktree path template, choosing a name whose resulting path is free. The git branch stays exactly as given. A template without `{branch}`, such as `../wt/{session-id}`, never contains the name.
 
@@ -90,6 +93,8 @@ After `git worktree add`, a checkout with a `.gitmodules` file gets `git submodu
 
 Deleting a session prompts to remove an AoE-managed worktree, or pass
 `--delete-worktree`. Manual worktrees and non-worktree sessions are left alone.
+
+`aoe worktree cleanup --force` removes checkouts no session uses. It keeps one with uncommitted changes, or whose changes cannot be read, and prints the git command that removes it. Ignored files do not count as changes.
 
 ### Trashing relocates the worktree
 

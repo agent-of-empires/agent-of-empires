@@ -181,9 +181,20 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::WorktreeNotManaged) =>
             "This worktree is not managed by aoe; its workdir name cannot be edited".into(),
         Some(ApiErrorCode::WorktreeNameUnchanged) => "The workdir name is unchanged".into(),
+        Some(ApiErrorCode::RenameBranchExists) =>
+            "Target branch already exists. Choose a different branch name.".into(),
+        Some(ApiErrorCode::RenameBranchShared) =>
+            "Another session or Git checkout shares this branch. Resolve the shared checkout before renaming.".into(),
+        Some(ApiErrorCode::RenameBranchInvalid) => "Provide an exact valid Git branch name.".into(),
+        Some(ApiErrorCode::RenameBranchProtected) => "The default branch cannot be renamed as a task.".into(),
+        Some(ApiErrorCode::RenameBranchNotManaged) => "Branch-only rename requires an AoE-managed worktree.".into(),
+        Some(ApiErrorCode::RenameBranchNotTied) =>
+            "--rename-branch requires an AoE-managed worktree tied to the session title. Use --branch to give an exact branch name.".into(),
         Some(ApiErrorCode::WorktreeEditConflict) if body.is_empty() =>
             "The worktree directory or branch conflicts with the requested edit".into(),
         Some(ApiErrorCode::PinNamespaceBusy) => "Profile namespace is busy; no pin change was made.".into(),
+        Some(ApiErrorCode::RenameNotApplied) =>
+            "The Daemon could not verify the rename prerequisites. No rename was applied.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
             "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
@@ -191,6 +202,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
         Some(ApiErrorCode::LaunchIndeterminate) =>
             "Launch or readiness could not be verified. Check canonical state before retrying.".into(),
+        Some(ApiErrorCode::RestoredShellCollision) =>
+            "AoE cannot safely move the existing tmux pane. Inspect it before choosing Restart, which can discard work.".into(),
         Some(ApiErrorCode::SmartRenameSkipped) => {
             "Auto-name is unavailable for this session; check its repository and tool configuration"
                 .into()
@@ -212,6 +225,10 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             .unwrap_or_else(|| "Sandbox login is unsupported by this runtime; use host_seed or Docker/Podman".into()),
         Some(ApiErrorCode::BeforeStartHookFailed) => rejection_message(body)
             .unwrap_or_else(|| "The `host_hooks.before_start` hook failed; check the Daemon logs".into()),
+        Some(ApiErrorCode::PluginTerminalFailed) => rejection_message(body)
+            .unwrap_or_else(|| "The plugin's program did not start; check the Daemon logs".into()),
+        Some(ApiErrorCode::PluginTerminalNotFound) => "No installed plugin has this page any more".into(),
+        Some(ApiErrorCode::PluginInactive) => "The plugin is off or needs approval".into(),
         Some(ApiErrorCode::AttachProjectRefused) => rejection_message(body)
             .unwrap_or_else(|| "Project attachment refused; inspect the Daemon log".into()),
         Some(ApiErrorCode::AttachBranchExists) => rejection_message(body)
@@ -279,6 +296,8 @@ fn public_creation_failure(body: &str, local_owner: bool) -> String {
             | "create_outcome_unknown"
             | "creation_cancelled"
             | "creation_trust_changed"
+            | "agent_unavailable"
+            | "default_agent_unresolved"
     );
     if !public && !local_owner {
         return "Session creation refused; inspect the Daemon log".to_owned();
@@ -494,6 +513,26 @@ impl DaemonClient {
             .request_response(self.http.post(url).json(body))
             .await?;
         discard_bounded_body(&mut response).await
+    }
+
+    /// `POST /api/plugins/{id}/pages/{page_id}/terminal`: start a page's terminal view, or find
+    /// the running one.
+    pub async fn open_plugin_page_terminal(
+        &self,
+        plugin_id: &str,
+        page_id: &str,
+        body: &PluginPageTerminalBody,
+    ) -> Result<PluginPageTerminal, DaemonClientError> {
+        let path = format!(
+            "plugins/{}/pages/{}/terminal",
+            transport::path_segment(plugin_id)?,
+            transport::path_segment(page_id)?
+        );
+        let url = self
+            .sessions_url
+            .join(&path)
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json(self.http.post(url).json(body)).await
     }
 
     #[cfg(unix)]
@@ -1352,6 +1391,7 @@ impl DaemonClient {
                             | ApiErrorCode::BeforeStartHookFailed
                             | ApiErrorCode::WorktreeRestoreFailed
                             | ApiErrorCode::AgentExtensionRefused
+                            | ApiErrorCode::PluginTerminalFailed
                     )
                 ))
     }
