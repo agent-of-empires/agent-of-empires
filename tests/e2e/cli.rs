@@ -995,7 +995,6 @@ fn cli_skill_management_flow() {
 fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("cli_terminal_stop");
-    h.use_claude_agent();
     h.stop_daemon_on_drop();
     let agent = h.home_path().join("stop-agent");
     write_executable(&agent, "#!/bin/sh\nexec sleep 60\n");
@@ -1010,7 +1009,7 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
         "-t",
         title,
         "--tool",
-        "claude",
+        "fake-agent",
         "--cmd-override",
         agent.to_str().unwrap(),
         "--terminal-view",
@@ -1071,7 +1070,6 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
 fn cli_terminal_start_shows_the_local_cause_of_a_committed_launch_failure() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("cli_start_failure");
-    h.use_claude_agent();
     h.stop_daemon_on_drop();
     let project = h.home_path().join("removed-start-project");
     std::fs::create_dir(&project).unwrap();
@@ -1080,7 +1078,7 @@ fn cli_terminal_start_shows_the_local_cause_of_a_committed_launch_failure() {
         "-t",
         "Missing directory",
         "--tool",
-        "claude",
+        "fake-agent",
         "--terminal-view",
     ]);
     std::fs::remove_dir(&project).unwrap();

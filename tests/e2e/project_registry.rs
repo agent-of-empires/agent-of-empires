@@ -102,10 +102,10 @@ fn project_default_tool_is_set_edited_refused_and_cleared_through_the_cli() {
             .as_str()
             .map(str::to_string)
     };
-    let supported_agents_include_claude = |stderr: &str| {
+    let supported_agents_include_fake = |stderr: &str| {
         stderr
             .split_once("Supported agents:")
-            .is_some_and(|(_, agents)| agents.contains("claude"))
+            .is_some_and(|(_, agents)| agents.contains("fake-agent"))
     };
 
     let added = h.run_cli_ok(&[
@@ -113,12 +113,12 @@ fn project_default_tool_is_set_edited_refused_and_cleared_through_the_cli() {
         "add",
         repo.to_str().unwrap(),
         "--default-tool",
-        "claude",
+        "fake-agent",
     ]);
-    assert!(added.contains("Default tool: claude"), "{added}");
+    assert!(added.contains("Default tool: fake-agent"), "{added}");
     let listed = h.run_cli_ok(&["project", "list"]);
-    assert!(listed.contains("default tool: claude"), "{listed}");
-    assert_eq!(default_tool_of("repo").as_deref(), Some("claude"));
+    assert!(listed.contains("default tool: fake-agent"), "{listed}");
+    assert_eq!(default_tool_of("repo").as_deref(), Some("fake-agent"));
 
     let path_before = row_of(&["project", "list", "--json"], "repo")["path"].clone();
     let edited = h
@@ -138,7 +138,7 @@ fn project_default_tool_is_set_edited_refused_and_cleared_through_the_cli() {
 
     let stderr = h.run_cli_err(&["project", "edit", "repo", "--default-tool", "nope-agent"]);
     assert!(
-        stderr.contains("Unknown tool: nope-agent") && supported_agents_include_claude(&stderr),
+        stderr.contains("Unknown tool: nope-agent") && supported_agents_include_fake(&stderr),
         "{stderr}"
     );
     assert_eq!(default_tool_of("repo").as_deref(), Some("codex"));
@@ -151,7 +151,7 @@ fn project_default_tool_is_set_edited_refused_and_cleared_through_the_cli() {
         "nope-agent",
     ]);
     assert!(
-        stderr.contains("Unknown tool: nope-agent") && supported_agents_include_claude(&stderr),
+        stderr.contains("Unknown tool: nope-agent") && supported_agents_include_fake(&stderr),
         "{stderr}"
     );
     assert!(listed_rows(&["project", "list", "--json"])
@@ -168,7 +168,7 @@ fn project_default_tool_is_set_edited_refused_and_cleared_through_the_cli() {
         "--scope",
         "profile",
         "--default-tool",
-        "claude",
+        "fake-agent",
     ]);
     h.run_cli_ok(&[
         "-p",
