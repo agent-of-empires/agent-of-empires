@@ -40,7 +40,7 @@ export function ReplacedBinaryBanner({
   const [sending, setSending] = useState(false);
   const [askingFor, setAskingFor] = useState<number | null>(null);
   const [confirmedReport, setConfirmedReport] = useState<number | null>(null);
-  // Held per report: a 409 report_changed belongs to the report its re-read brings, any other refusal to the one sent.
+  // A 409 report_changed belongs to the report its re-read brings.
   const [refusal, setRefusal] = useState<{ kind: Refusal; report: number } | null>(null);
   if (status.restarting && refusal) setRefusal(null);
   const quickTunnel = isQuickTunnelHost(window.location.hostname);
