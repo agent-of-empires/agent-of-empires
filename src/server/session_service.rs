@@ -2490,7 +2490,12 @@ impl SessionService {
         let profile = {
             let mut instances = self.instances.write().await;
             match instances.iter_mut().find(|i| i.id == id) {
-                Some(inst) if inst.pending_initial_turn.is_none() => {
+                Some(inst)
+                    if inst.pending_initial_turn.as_ref().is_none_or(|turn| {
+                        turn.error_code.as_deref()
+                            == Some(scheduled_prompts::DEFERRED_RATE_LIMIT_REPLAY)
+                    }) =>
+                {
                     inst.pending_initial_turn = Some(turn.clone());
                     self.invalidate_disk_snapshots();
                     inst.source_profile.clone()

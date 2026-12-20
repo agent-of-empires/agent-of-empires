@@ -11,6 +11,8 @@ use super::{
 use crate::session::{Instance, ScheduledPrompt};
 use crate::time::Timestamp;
 
+pub(super) const DEFERRED_RATE_LIMIT_REPLAY: &str = "rate_limit_replay_deferred";
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum ScheduledPromptAction {
@@ -29,6 +31,8 @@ pub(crate) enum ScheduledPromptAction {
     /// Releases a prompt whose delivery has not started.
     SendNow {
         id: String,
+        expected_text: String,
+        expected_due_at: Option<Timestamp>,
     },
     /// Releases a prompt whose earlier delivery could not be confirmed.
     RetrySend {
@@ -69,6 +73,44 @@ fn usable_session(inst: &Instance) -> bool {
 }
 
 impl SessionService {
+    /// Keep a previously saved continuation when a scheduled wake has replay disabled.
+    pub(crate) async fn defer_rate_limit_continuation(self: &Arc<Self>, id: &str) -> bool {
+        if !self.instances.read().await.iter().any(|row| {
+            row.id == id
+                && row
+                    .pending_initial_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.synthesized && turn.error.is_none())
+        }) {
+            return true;
+        }
+        self.mutate_instance_persisted_with(id, false, |inst| {
+            let Some(turn) = inst
+                .pending_initial_turn
+                .as_mut()
+                .filter(|turn| turn.synthesized && turn.error.is_none())
+            else {
+                return ((), None);
+            };
+            let key = turn.key();
+            turn.error = Some("Automatic replay is disabled.".into());
+            turn.error_code = Some(DEFERRED_RATE_LIMIT_REPLAY.into());
+            let undo: Undo = Box::new(move |inst| {
+                if let Some(turn) = inst
+                    .pending_initial_turn
+                    .as_mut()
+                    .filter(|turn| turn.key() == key)
+                {
+                    turn.error = None;
+                    turn.error_code = None;
+                }
+            });
+            ((), Some(undo))
+        })
+        .await
+        .is_some_and(|(_, saved)| saved.is_ok())
+    }
+
     pub(crate) async fn scheduled_prompts(&self, id: &str) -> Option<Vec<ScheduledPrompt>> {
         self.instances
             .read()
@@ -346,8 +388,15 @@ fn apply_action(
             entry.text = text;
             entry.due_at = due_at;
         }
-        ScheduledPromptAction::SendNow { id } => {
+        ScheduledPromptAction::SendNow {
+            id,
+            expected_text,
+            expected_due_at,
+        } => {
             let entry = find_with_delivery(prompts, &id, false)?;
+            if entry.text != expected_text || entry.due_at != expected_due_at {
+                return Err(ScheduledPromptError::Stale);
+            }
             let now = Timestamp::now();
             entry.due_at = Some(entry.due_at.map_or(now, |due| due.min(now)));
         }
@@ -403,7 +452,15 @@ mod tests {
         assert!(next_due(&inst.scheduled_prompts, now).is_none());
 
         let id = inst.scheduled_prompts[0].id.clone();
-        apply_action(&mut inst, ScheduledPromptAction::SendNow { id: id.clone() }).unwrap();
+        apply_action(
+            &mut inst,
+            ScheduledPromptAction::SendNow {
+                id: id.clone(),
+                expected_text: "prompt 1".into(),
+                expected_due_at: None,
+            },
+        )
+        .unwrap();
         assert_eq!(
             next_due(&inst.scheduled_prompts, Timestamp::now())
                 .unwrap()
@@ -469,7 +526,11 @@ mod tests {
         }
         apply_action(
             &mut inst,
-            ScheduledPromptAction::SendNow { id: "first".into() },
+            ScheduledPromptAction::SendNow {
+                id: "first".into(),
+                expected_text: "first".into(),
+                expected_due_at: Some(now - crate::time::Duration::minutes(2)),
+            },
         )
         .unwrap();
         assert_eq!(next_due(&inst.scheduled_prompts, now).unwrap().id, "first");
@@ -485,7 +546,11 @@ mod tests {
             delivery_started,
             delivery_attempt: delivery_started.then_some(attempt),
         };
-        let send_now = || ScheduledPromptAction::SendNow { id: "p".into() };
+        let send_now = || ScheduledPromptAction::SendNow {
+            id: "p".into(),
+            expected_text: "check".into(),
+            expected_due_at: None,
+        };
         let retry = |delivery_attempt| ScheduledPromptAction::RetrySend {
             id: "p".into(),
             delivery_attempt,
@@ -519,6 +584,28 @@ mod tests {
                 assert!(!inst.scheduled_prompts[0].delivery_started);
             }
         }
+        let mut inst = Instance::new("scheduled", "/tmp");
+        inst.scheduled_prompts.push(prompt(false));
+        for edited in [
+            ScheduledPromptAction::Edit {
+                id: "p".into(),
+                text: "changed".into(),
+                due_at: None,
+            },
+            ScheduledPromptAction::Edit {
+                id: "p".into(),
+                text: "check".into(),
+                due_at: Some(Timestamp::now()),
+            },
+        ] {
+            apply_action(&mut inst, edited).unwrap();
+            let before = inst.scheduled_prompts.clone();
+            assert_eq!(
+                apply_action(&mut inst, send_now()),
+                Err(ScheduledPromptError::Stale)
+            );
+            assert_eq!(inst.scheduled_prompts, before);
+        }
     }
 
     /// A Send now clicked before a drain claimed the prompt must not reset the
@@ -541,13 +628,14 @@ mod tests {
         let id = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         let service = Arc::clone(&state.session_service);
+        let due_at = Some(Timestamp::now());
         service
             .update_scheduled_prompt(
                 &id,
                 ScheduledPromptAction::Create {
                     id: "p".into(),
                     text: "check".into(),
-                    due_at: Some(Timestamp::now()),
+                    due_at,
                     retry: false,
                 },
             )
@@ -567,8 +655,14 @@ mod tests {
             .scheduled_prompts[0]
             .delivery_started = true;
 
-        let send_now =
-            service.update_scheduled_prompt(&id, ScheduledPromptAction::SendNow { id: "p".into() });
+        let send_now = service.update_scheduled_prompt(
+            &id,
+            ScheduledPromptAction::SendNow {
+                id: "p".into(),
+                expected_text: "check".into(),
+                expected_due_at: due_at,
+            },
+        );
         tokio::pin!(send_now);
         assert!(futures_util::poll!(&mut send_now).is_pending());
         assert_eq!(claims.try_recv().expect("contender reached claim"), id);

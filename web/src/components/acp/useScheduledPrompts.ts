@@ -6,6 +6,7 @@ interface ScheduledPrompt {
   due_at: string | null;
   delivery_started?: boolean;
   delivery_attempt?: string;
+  automatic_wake_paused?: boolean;
 }
 
 type UpdateResult = "saved" | "refused" | "unknown";
@@ -14,7 +15,8 @@ type ScheduledPromptAction =
   | { action: "create"; id: string; text: string; due_at: string | null; retry?: boolean }
   | { action: "edit"; id: string; text: string; due_at: string | null }
   | { action: "retry_send"; id: string; delivery_attempt?: string }
-  | { action: "send_now" | "cancel"; id: string };
+  | { action: "send_now"; id: string; expected_text: string; expected_due_at: string | null }
+  | { action: "cancel"; id: string };
 
 export function useScheduledPrompts(sessionId: string, active: boolean) {
   const url = `/api/sessions/${encodeURIComponent(sessionId)}/acp/scheduled-prompts`;

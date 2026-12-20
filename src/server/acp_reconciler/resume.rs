@@ -33,6 +33,7 @@ pub(super) struct ResumeTarget {
     pub(super) agent_turn_open: bool,
     /// In-flight work, or a background finish the agent has not yet answered.
     pub(super) holds_live_work: bool,
+    pub(super) scheduled_wake: bool,
     yolo_mode: bool,
     /// The resolved launch command, honored like tmux does (#1766).
     command: String,
@@ -51,6 +52,7 @@ impl ResumeTarget {
             in_flight_turn: false,
             agent_turn_open: false,
             holds_live_work: false,
+            scheduled_wake: false,
             yolo_mode: inst.yolo_mode,
             command: inst.command.clone(),
         }
@@ -434,12 +436,15 @@ async fn report_spawn_failure(
     let Ok(state) = service.native_state() else {
         return;
     };
-    crate::server::api::publish_startup_error_if_current(
+    crate::server::api::publish_startup_error_with_cause_if_current(
         &state,
         &target.id,
         &target.source_profile,
         target.lifecycle_generation,
         message,
+        target
+            .scheduled_wake
+            .then_some(crate::acp::state::StartupCause::ScheduledWakeFailed),
     )
     .await;
 }

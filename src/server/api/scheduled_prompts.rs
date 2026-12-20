@@ -4,10 +4,53 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use serde::Serialize;
 
 use super::sessions::cityhall_block_non_structured;
 use super::{read_only_block, AppState};
 use crate::server::session_service::{ScheduledPromptAction, ScheduledPromptError};
+use crate::session::ScheduledPrompt;
+
+#[derive(Serialize)]
+struct ScheduledPromptView {
+    #[serde(flatten)]
+    prompt: ScheduledPrompt,
+    automatic_wake_paused: bool,
+}
+
+async fn scheduled_response(
+    state: &AppState,
+    id: &str,
+    prompts: Vec<ScheduledPrompt>,
+) -> axum::response::Response {
+    if prompts.is_empty() {
+        return Json(Vec::<ScheduledPromptView>::new()).into_response();
+    }
+    let automatic_wake_paused = !state.acp_supervisor.is_running(id).await
+        && crate::server::acp_reconciler::query_store(
+            &state.acp_event_store,
+            id,
+            "scheduled wake budget",
+            |store, id| {
+                store.rate_limit_park(id).is_some_and(|park| {
+                    park.scheduled_wake_failures
+                        >= crate::server::acp_reconciler::MAX_SCHEDULED_WAKE_FAILURES
+                })
+            },
+        )
+        .await
+        .unwrap_or(false);
+    Json(
+        prompts
+            .into_iter()
+            .map(|prompt| ScheduledPromptView {
+                prompt,
+                automatic_wake_paused,
+            })
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
+}
 
 pub(crate) async fn scheduled_prompts_list(
     State(state): State<Arc<AppState>>,
@@ -17,7 +60,7 @@ pub(crate) async fn scheduled_prompts_list(
         return response;
     }
     match state.session_service.scheduled_prompts(&id).await {
-        Some(prompts) => Json(prompts).into_response(),
+        Some(prompts) => scheduled_response(&state, &id, prompts).await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -38,7 +81,7 @@ pub(crate) async fn scheduled_prompts_update(
         .update_scheduled_prompt(&id, action)
         .await
     {
-        Ok(prompts) => return Json(prompts).into_response(),
+        Ok(prompts) => return scheduled_response(&state, &id, prompts).await,
         Err(ScheduledPromptError::NotFound) => {
             (StatusCode::NOT_FOUND, "Session or message not found")
         }
@@ -58,7 +101,7 @@ pub(crate) async fn scheduled_prompts_update(
         Err(ScheduledPromptError::Stale) => {
             return crate::server::api::text_error_with_code_header(
                 crate::daemon::ApiErrorCode::StaleTarget,
-                "This message's delivery status changed. Check the conversation and try again.",
+                "This saved message changed. Review its current text and delivery status before trying again.",
             );
         }
         Err(ScheduledPromptError::NotPersisted) => (

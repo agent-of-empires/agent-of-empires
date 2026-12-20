@@ -22,6 +22,7 @@ use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
 pub(crate) use rate_limit::install_rate_limit_continuation;
+pub(crate) use rate_limit::MAX_SCHEDULED_WAKE_FAILURES;
 #[cfg(test)]
 pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes, ContinuationOutcome};
 pub(crate) use rate_limit::{
@@ -179,7 +180,7 @@ pub(crate) async fn query_flushed<T: Send + 'static>(
 }
 
 /// Runs a blocking event-store query for `id` off the runtime; `None` (logged) if the task panicked.
-async fn query_store<T: Send + 'static>(
+pub(super) async fn query_store<T: Send + 'static>(
     store: &Arc<EventStore>,
     id: &str,
     what: &str,
@@ -288,7 +289,7 @@ pub async fn reconcile_acp_workers(
         rate_limit::clear_served_accounts(state).await;
         rate_limit::reap_rate_limit_resumes(state, attempted, parked).await
     } else {
-        HashSet::new()
+        HashMap::new()
     };
 
     // Triaged sessions are excluded so an archive/snooze teardown is not undone (#1581).
@@ -351,7 +352,7 @@ pub async fn reconcile_acp_workers(
         forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
         // A turn kept for the login waits on this resume; a rate-limit park must not strand it.
         if with_queued_prompts.contains(&id) {
-            released_from_park.insert(id);
+            released_from_park.insert(id, rate_limit::ParkRelease::Ordinary);
         }
     }
 
@@ -474,7 +475,9 @@ pub async fn reconcile_acp_workers(
         }
         // A rate-limit park (#3514) is left to the auto-resume pass; a cap park
         // (#3688) is released by a queued prompt.
-        if !released_from_park.contains(&id) {
+        target.scheduled_wake =
+            released_from_park.get(&id) == Some(&rate_limit::ParkRelease::Scheduled);
+        if !released_from_park.contains_key(&id) {
             let park = query_store(&state.acp_event_store, &id, "rate-limit park", |s, id| {
                 s.rate_limit_park(id)
             })
@@ -1878,6 +1881,38 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pinned_session_with_a_due_schedule_retries_only_when_not_stopped() {
+        use crate::session::{ScheduledPrompt, Status};
+        for (status, expected_attempts) in [(Status::Idle, 1), (Status::Stopped, 0)] {
+            let id = "sess-pinned-scheduled";
+            let (_home, state, _project) = test_fixtures::test_state(id);
+            {
+                let mut rows = state.instances.write().await;
+                rows[0].status = status;
+                rows[0].scheduled_prompts.push(ScheduledPrompt {
+                    id: "follow-up".into(),
+                    text: "Follow up".into(),
+                    due_at: Some(crate::time::Timestamp::now()),
+                    delivery_started: false,
+                    delivery_attempt: None,
+                });
+            }
+            assert!(!crate::process::worker_registry::stop_requested(id));
+            let mut tick = test_fixtures::Tick::default();
+            tick.attempted.insert(id.to_string());
+            tick.run(&state).await;
+            assert_eq!(
+                test_fixtures::startup_errors(&state, id),
+                expected_attempts,
+                "{status:?}"
+            );
+            assert_eq!(state.instances.read().await[0].scheduled_prompts.len(), 1);
+        }
     }
 
     #[cfg(unix)]

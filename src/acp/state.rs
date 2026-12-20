@@ -372,6 +372,8 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
+    /// A launch initiated only to deliver a due scheduled prompt failed.
+    ScheduledWakeFailed,
     /// aoe could not install its pinned copy of the adapter.
     AdapterSetupFailed { adapter: String },
     /// The agent CLI the adapter drives, named by `agent`, isn't installed where the Daemon runs.
@@ -434,6 +436,7 @@ impl StartupCause {
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported
+            | Self::ScheduledWakeFailed
             | Self::Unknown => None,
         }
     }

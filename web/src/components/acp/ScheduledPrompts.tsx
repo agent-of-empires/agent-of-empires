@@ -236,17 +236,20 @@ export function ScheduledPromptRows({
         >
           {prompts.map((prompt) => {
             const date = prompt.due_at ? new Date(prompt.due_at) : null;
+            const wakePaused = "Automatic starts paused. Start the session to send.";
             const status = prompt.delivery_started
               ? "Delivery unconfirmed"
               : !date
                 ? "Held for later"
                 : date.getTime() > readAt
                   ? `Scheduled for ${formatTime(date)}`
-                  : rateLimitParked
-                    ? "Due · waiting for usage limit reset"
-                    : turnActive
-                      ? "Due · waiting for current turn"
-                      : "Due · waiting for session";
+                  : prompt.automatic_wake_paused
+                    ? wakePaused
+                    : rateLimitParked
+                      ? "Due · waiting for usage limit reset"
+                      : turnActive
+                        ? "Due · waiting for current turn"
+                        : "Due · waiting for session";
             return (
               <li key={prompt.id} className="px-3 py-2">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -259,13 +262,24 @@ export function ScheduledPromptRows({
                       <button
                         type="button"
                         className={BUTTON_GHOST_SM}
-                        disabled={pending || sendingPaused}
-                        title={prompt.delivery_started ? "Check the conversation before retrying delivery" : undefined}
+                        disabled={pending || sendingPaused || prompt.automatic_wake_paused}
+                        title={
+                          prompt.automatic_wake_paused
+                            ? wakePaused
+                            : prompt.delivery_started
+                              ? "Check the conversation before retrying delivery"
+                              : undefined
+                        }
                         onClick={() =>
                           void update(
                             prompt.delivery_started
                               ? { action: "retry_send", id: prompt.id, delivery_attempt: prompt.delivery_attempt }
-                              : { action: "send_now", id: prompt.id },
+                              : {
+                                  action: "send_now",
+                                  id: prompt.id,
+                                  expected_text: prompt.text,
+                                  expected_due_at: prompt.due_at,
+                                },
                           )
                         }
                       >

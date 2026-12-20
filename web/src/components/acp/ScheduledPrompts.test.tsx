@@ -67,7 +67,7 @@ describe("SendLaterMenu", () => {
 describe("ScheduledPromptRows", () => {
   afterEach(cleanup);
 
-  function renderRows(deliveryStarted: boolean, rateLimitParked = false, sendingPaused = false) {
+  function renderRows(deliveryStarted: boolean, rateLimitParked = false, sendingPaused = false, wakePaused = false) {
     const update = vi.fn(async () => "saved" as const);
     render(
       <ScheduledPromptRows
@@ -78,6 +78,7 @@ describe("ScheduledPromptRows", () => {
             due_at: rateLimitParked ? new Date(START).toISOString() : null,
             delivery_started: deliveryStarted,
             delivery_attempt: deliveryStarted ? "attempt-1" : undefined,
+            automatic_wake_paused: wakePaused,
           },
         ]}
         readAt={START}
@@ -98,6 +99,12 @@ describe("ScheduledPromptRows", () => {
     expect(screen.getByText("Due · waiting for usage limit reset")).toBeTruthy();
   });
 
+  it("shows that Start is needed when the automatic wake budget is exhausted", () => {
+    renderRows(false, true, false, true);
+    expect(screen.getByText("Automatic starts paused. Start the session to send.")).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send now" }).disabled).toBe(true);
+  });
+
   it("sends the action matching the delivery state it shows", () => {
     for (const [started, label, action] of [
       [false, "Send now", "send_now"],
@@ -108,7 +115,7 @@ describe("ScheduledPromptRows", () => {
       expect(update).toHaveBeenCalledWith({
         action,
         id: "p",
-        ...(started ? { delivery_attempt: "attempt-1" } : {}),
+        ...(started ? { delivery_attempt: "attempt-1" } : { expected_text: "check", expected_due_at: null }),
       });
       cleanup();
     }

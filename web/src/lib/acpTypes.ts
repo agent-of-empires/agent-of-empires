@@ -661,6 +661,7 @@ export type StartupCause =
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
+  | { kind: "scheduled_wake_failed" }
   | { kind: "adapter_setup_failed"; adapter: string }
   | { kind: "agent_cli_missing"; agent: string }
   | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason };
@@ -677,6 +678,7 @@ const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "container_missing",
   "sandbox_login_required",
   "sandbox_login_unsupported",
+  "scheduled_wake_failed",
   "adapter_setup_failed",
   "agent_cli_missing",
   "adapter_unavailable",
