@@ -2315,7 +2315,7 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
         "s-h",
         None,
         false,
-        GOOD_HELLO,
+        r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":["ephemeral"]}}}"#,
         None,
         None,
         None,

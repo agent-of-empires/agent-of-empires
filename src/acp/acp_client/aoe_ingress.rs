@@ -157,6 +157,18 @@ impl AoeIngress {
             }
             Err(_) => None,
         };
+        if let Some(unclaimed) = envelope.as_ref().filter(|_| proxied).and_then(|e| {
+            e.primitives()
+                .into_iter()
+                .find(|p| !self.handled().contains(*p))
+        }) {
+            if is_adapter_frame {
+                self.count_adapter_frame();
+            }
+            return self.lose(IntegrationLostReason::ContractViolation {
+                detail: format!("_meta.aoe carries {unclaimed:?}, which the hello does not handle"),
+            });
+        }
         let arrival = Arrival {
             key: envelope.as_ref().map(|e| e.key.as_str()),
             after_adapter_sequence: envelope.as_ref().and_then(|e| e.after_adapter_sequence),
@@ -312,6 +324,7 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::aoe_meta::Primitive;
     use agent_client_protocol::v1::schema::{SessionNotification, ToolCall, ToolCallUpdate};
     use serde_json::json;
 
@@ -343,8 +356,34 @@ mod tests {
 
     fn ingress(proxied: bool) -> AoeIngress {
         let i = AoeIngress::default();
-        i.begin_connection(proxied, Handled::default());
+        let all = [
+            Primitive::ParentToolCall,
+            Primitive::MemoryRecall,
+            Primitive::Ephemeral,
+            Primitive::Wakeup,
+            Primitive::Monitor,
+            Primitive::BackgroundTask,
+        ];
+        i.begin_connection(proxied, all.into_iter().collect());
         i
+    }
+
+    #[test]
+    fn a_primitive_the_hello_does_not_claim_breaks_the_contract() {
+        let i = AoeIngress::default();
+        i.begin_connection(true, [Primitive::Wakeup].into_iter().collect());
+        let monitor = json!({"v":3,"key":"k1","monitor":{}});
+        let Ingested::Lost(IntegrationLostReason::ContractViolation { detail }, _) =
+            i.ingest(frame("a", monitor), true, 0, 0)
+        else {
+            panic!("an unclaimed monitor must be a contract violation");
+        };
+        assert!(detail.contains("Monitor"), "{detail}");
+
+        let i = AoeIngress::default();
+        i.begin_connection(true, [Primitive::Monitor].into_iter().collect());
+        let claimed = json!({"v":3,"key":"k1","monitor":{}});
+        assert_eq!(ids(i.ingest(frame("a", claimed), true, 0, 0)), ["a"]);
     }
 
     #[test]

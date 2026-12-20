@@ -811,6 +811,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::aoe_meta::Primitive;
     use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
@@ -905,7 +906,12 @@ mod tests {
             json!({"command": "tail -f log", "persistent": true}),
         ] {
             let (shared, mut event_rx) = echo_shared(false);
-            shared.aoe.begin_connection(true, Default::default());
+            shared.aoe.begin_connection(
+                true,
+                [Primitive::Monitor, Primitive::BackgroundTask]
+                    .into_iter()
+                    .collect(),
+            );
             let tmp = tempfile::tempdir().unwrap();
             let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
                 .unwrap();
@@ -950,8 +956,9 @@ mod tests {
             shared.aoe.begin_connection(
                 proxied,
                 proxied
-                    .then_some(crate::acp::aoe_meta::Primitive::Monitor)
+                    .then_some([Primitive::Monitor, Primitive::BackgroundTask])
                     .into_iter()
+                    .flatten()
                     .collect(),
             );
             let tmp = tempfile::tempdir().unwrap();

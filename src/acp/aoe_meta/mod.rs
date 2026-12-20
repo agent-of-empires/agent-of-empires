@@ -355,6 +355,38 @@ impl Envelope {
         Ok(Some(env))
     }
 
+    /// The claimable primitives this envelope carries. A new field must be
+    /// classified here: the destructure fails to compile without it.
+    pub fn primitives(&self) -> Vec<Primitive> {
+        let Self {
+            v: _,
+            key: _,
+            after_adapter_sequence: _,
+            lease: _,
+            parent_tool_call,
+            ephemeral,
+            memory_recall,
+            plan_proposal: _,
+            tool_presentation: _,
+            option_preview: _,
+            background_task,
+            workflow_run: _,
+            wakeup,
+            monitor,
+        } = self;
+        [
+            (parent_tool_call.is_some(), Primitive::ParentToolCall),
+            (memory_recall.is_some(), Primitive::MemoryRecall),
+            (*ephemeral == Some(true), Primitive::Ephemeral),
+            (wakeup.is_some(), Primitive::Wakeup),
+            (monitor.is_some(), Primitive::Monitor),
+            (background_task.is_some(), Primitive::BackgroundTask),
+        ]
+        .into_iter()
+        .filter_map(|(present, primitive)| present.then_some(primitive))
+        .collect()
+    }
+
     pub fn validate(&self) -> Result<(), EnvelopeError> {
         if self.v != PRIMITIVE_SCHEMA_VERSION {
             return Err(EnvelopeError::UnsupportedVersion(self.v));

@@ -603,10 +603,7 @@ pub(super) fn map_update_to_events(
         }
         SessionUpdate::ToolCallUpdate(update) => {
             let id = update.tool_call_id.0.to_string();
-            if profile.emits_heartbeat_keepalives
-                && !handled.contains(Primitive::Ephemeral)
-                && is_heartbeat_tool_call_id(&id)
-            {
+            if profile.emits_heartbeat_keepalives && is_heartbeat_tool_call_id(&id) {
                 return Vec::new();
             }
             // `InProgress` re-stamps `started_at` so durations measure the
@@ -923,12 +920,6 @@ mod tests {
                 call(json!({"_meta": {"claudeCode": {"toolName": "memory_recall"}}})),
                 |e| matches!(e, Event::ToolCallStarted { tool_call } if tool_call.memory_recall.is_some()),
                 [1, 0],
-            ),
-            (
-                Primitive::Ephemeral,
-                json!({"sessionUpdate": "tool_call_update", "toolCallId": "x-heartbeat-1"}),
-                |e| matches!(e, Event::RawAgentUpdate { .. }),
-                [0, 1],
             ),
             (
                 Primitive::Wakeup,
