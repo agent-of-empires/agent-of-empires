@@ -2,7 +2,7 @@
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { FAKE_AGENT, launch, openPanel, openWizard, showMoreOptions, startWizard, wizard } from "./helpers/wizard";
+import { MOCK_AGENT, launch, openPanel, openWizard, showMoreOptions, startWizard, wizard } from "./helpers/wizard";
 
 const option = (page: Page, text: string) => page.getByRole("option").filter({ hasText: text });
 
@@ -86,11 +86,11 @@ test.describe("project tabs", () => {
 
 test.describe("project new session", () => {
   test("a project with no sessions opens on the profile default agent (#5008)", async ({ page }) => {
-    const vibe = { ...FAKE_AGENT, name: "vibe", binary: "vibe" };
+    const vibe = { ...MOCK_AGENT, name: "vibe", binary: "vibe" };
     await startWizard(page, {
       sessions: [],
       projects: [{ name: "example", path: "/work/example", scope: "global", pinned: false }],
-      agents: [FAKE_AGENT, vibe],
+      agents: [MOCK_AGENT, vibe],
       settings: { session: { default_tool: "vibe" } },
       project: false,
     });

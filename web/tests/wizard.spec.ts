@@ -3,7 +3,7 @@
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import {
-  FAKE_AGENT,
+  MOCK_AGENT,
   closePanel,
   launch,
   openPanel,
@@ -303,7 +303,7 @@ test.describe("agents and presets", () => {
   test("wizard remembers the last-picked agent across reloads", async ({ page }) => {
     // A non-default tool, so a broken restore cannot pass via the default-agent fallback.
     const created = await startWizard(page, {
-      agents: [FAKE_AGENT, { ...FAKE_AGENT, name: "codex", binary: "codex" }],
+      agents: [MOCK_AGENT, { ...MOCK_AGENT, name: "codex", binary: "codex" }],
     });
     await selectAgent(page, /^codex/i);
     await launch(page);
@@ -367,8 +367,8 @@ test.describe("agents and presets", () => {
     };
     const created = await startWizard(page, {
       agents: [
-        { ...FAKE_AGENT, kind: "builtin", installed: false, install_hint: "install mock-agent" },
-        { ...FAKE_AGENT, name: "remote-helper", kind: "custom", binary: hidden[0], acp_capable: false },
+        { ...MOCK_AGENT, kind: "builtin", installed: false, install_hint: "install mock-agent" },
+        { ...MOCK_AGENT, name: "remote-helper", kind: "custom", binary: hidden[0], acp_capable: false },
       ],
     });
     await showMoreOptions(page);

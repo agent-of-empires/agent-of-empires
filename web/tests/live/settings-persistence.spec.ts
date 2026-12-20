@@ -262,7 +262,7 @@ test("global settings migrate from profiles and reject stale profile writes", as
   const staleOverride = await fetch(profileUrl, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session: { sidebar_position: "right", default_tool: "claude" } }),
+    body: JSON.stringify({ session: { sidebar_position: "right", default_tool: "fake-agent" } }),
   });
   expect(staleOverride.status).toBe(400);
   expect((await staleOverride.json()).message).toContain("session.sidebar_position");

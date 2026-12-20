@@ -85,7 +85,7 @@ export async function launch(page: Page) {
 }
 
 /** A worktree- and sandbox-capable mock; not the real host-only `fake-agent`. */
-export const FAKE_AGENT = {
+export const MOCK_AGENT = {
   name: "mock-agent",
   binary: "mock-agent",
   host_only: false,
@@ -168,7 +168,7 @@ export async function mockWizardApis(page: Page, opts: WizardMockOptions = {}) {
   await page.route("**/api/groups**", (r) => r.fulfill({ json: opts.groups ?? [] }));
   await page.route(
     (url) => url.pathname === "/api/agents",
-    (r) => r.fulfill({ json: opts.agents ?? [FAKE_AGENT] }),
+    (r) => r.fulfill({ json: opts.agents ?? [MOCK_AGENT] }),
   );
   await page.route("**/api/sessions/creation-trust", (r) =>
     r.fulfill({ json: opts.creationTrustReview ?? DEFAULT_CREATION_TRUST_REVIEW }),
