@@ -15,7 +15,7 @@ pub enum AuthMode {
 }
 
 impl AuthMode {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Token => "token",
             Self::Passphrase => "passphrase",
@@ -74,25 +74,25 @@ pub struct ServeLaunch {
 }
 
 impl ServeLaunch {
-    pub(crate) fn uses_token_auth(&self) -> bool {
+    pub fn uses_token_auth(&self) -> bool {
         self.auth_mode == AuthMode::Token
     }
 }
 
-pub(crate) const SERVE_LAUNCH_SCHEMA: u32 = 4;
+pub const SERVE_LAUNCH_SCHEMA: u32 = 4;
 
-pub(crate) const SERVE_INSTANCE_ENV: &str = "AOE_SERVE_INSTANCE_ID";
+pub const SERVE_INSTANCE_ENV: &str = "AOE_SERVE_INSTANCE_ID";
 
-pub(crate) fn launch_file(name: &str) -> Result<crate::session::ResolvedDataFile> {
+pub fn launch_file(name: &str) -> Result<crate::session::ResolvedDataFile> {
     crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?
         .bind_file(std::ffi::OsStr::new(name))
 }
 
-pub(crate) fn write_serve_launch(state: &ServeLaunch) -> Result<()> {
+pub fn write_serve_launch(state: &ServeLaunch) -> Result<()> {
     launch_file("serve.launch")?.replace(&serde_json::to_vec_pretty(state)?)
 }
 
-pub(crate) fn read_serve_launch() -> Result<ServeLaunch> {
+pub fn read_serve_launch() -> Result<ServeLaunch> {
     let raw = launch_file("serve.launch")?
         .read()?
         .context("Missing daemon launch record")?;
@@ -133,23 +133,23 @@ impl LaunchProfileUpdates {
 /// A record written before instance IDs existed has only the PID to go on;
 /// rejecting it would tell the user their daemon was externally launched, which
 /// is both false and hides the `aoe serve --restart` that does work for it.
-pub(crate) fn launch_authorizes(launch: &ServeLaunch, pid: u32, instance_is_live: bool) -> bool {
+pub fn launch_authorizes(launch: &ServeLaunch, pid: u32, instance_is_live: bool) -> bool {
     launch.pid == pid && !launch_contradicts(launch, pid, instance_is_live)
 }
 
 /// The launch settings of the daemon running as `pid`, when `serve.launch` belongs to it.
-pub(crate) fn running_launch(pid: u32) -> Option<ServeLaunch> {
+pub fn running_launch(pid: u32) -> Option<ServeLaunch> {
     read_serve_launch()
         .ok()
         .filter(|launch| launch_authorizes(launch, pid, instance_is_live(launch, pid)))
 }
 
-pub(crate) fn serve_launch_matches(pid: u32) -> bool {
+pub fn serve_launch_matches(pid: u32) -> bool {
     read_serve_launch()
         .is_ok_and(|launch| launch_authorizes(&launch, pid, instance_is_live(&launch, pid)))
 }
 
-pub(crate) fn instance_is_live(launch: &ServeLaunch, pid: u32) -> bool {
+pub fn instance_is_live(launch: &ServeLaunch, pid: u32) -> bool {
     launch.instance_id.as_deref().is_some_and(|instance_id| {
         live_daemon_instance_matches(pid, instance_id, launch.birth.as_ref())
     })
@@ -160,16 +160,16 @@ pub(crate) fn instance_is_live(launch: &ServeLaunch, pid: u32) -> bool {
 /// signature. A missing launch record (a foreground `aoe serve` writes only
 /// the PID file) or a record for a different PID is not a contradiction, so
 /// stopping those still falls back to executable + subcommand verification.
-pub(crate) fn launch_contradicts(launch: &ServeLaunch, pid: u32, instance_is_live: bool) -> bool {
+pub fn launch_contradicts(launch: &ServeLaunch, pid: u32, instance_is_live: bool) -> bool {
     launch.pid == pid && launch.instance_id.is_some() && !instance_is_live
 }
 
-pub(crate) fn serve_launch_contradicts(pid: u32) -> bool {
+pub fn serve_launch_contradicts(pid: u32) -> bool {
     read_serve_launch()
         .is_ok_and(|launch| launch_contradicts(&launch, pid, instance_is_live(&launch, pid)))
 }
 
-pub(crate) fn live_daemon_instance_matches(
+pub fn live_daemon_instance_matches(
     pid: u32,
     instance_id: &str,
     birth: Option<&crate::process::ProcessBirthIdentity>,

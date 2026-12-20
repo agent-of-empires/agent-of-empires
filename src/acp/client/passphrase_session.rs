@@ -26,22 +26,22 @@ const DEVICE_BINDING_FILENAME: &str = "cli_device_binding";
 const SESSION_COOKIE_FILENAME: &str = "cli_login_session";
 
 #[derive(Debug, Clone)]
-pub(crate) struct PassphraseSession {
+pub struct PassphraseSession {
     /// Full `aoe_session=<id>` pair, ready to send as the `Cookie` header.
-    pub(crate) cookie: String,
+    pub cookie: String,
     /// Base64url (no padding) encoded 32-byte secret, sent as
     /// `X-Aoe-Device-Binding` on every request that uses `cookie`.
-    pub(crate) binding_secret: String,
+    pub binding_secret: String,
 }
 
 /// In-memory cache for one `HttpClient`, backed by an on-disk cache (see
 /// `discovery::session_cache_dir`).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PassphraseSessionCache(Arc<RwLock<Option<PassphraseSession>>>);
+pub struct PassphraseSessionCache(Arc<RwLock<Option<PassphraseSession>>>);
 
 impl PassphraseSessionCache {
     /// Cached session, loading it from disk on first use this process.
-    pub(crate) fn get(&self, endpoint: &DaemonEndpoint) -> Option<PassphraseSession> {
+    pub fn get(&self, endpoint: &DaemonEndpoint) -> Option<PassphraseSession> {
         if let Some(session) = self.0.read().unwrap_or_else(|e| e.into_inner()).clone() {
             return Some(session);
         }
@@ -55,7 +55,7 @@ impl PassphraseSessionCache {
     /// deletes the persisted cookie file, so a subsequent [`get`](Self::get)
     /// can't reload the same rejected cookie straight back off disk. The
     /// device-binding secret is left in place; the new login reuses it.
-    pub(crate) fn invalidate(&self, endpoint: &DaemonEndpoint) {
+    pub fn invalidate(&self, endpoint: &DaemonEndpoint) {
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(dir) = session_cache_dir(endpoint) {
             let _ = std::fs::remove_file(dir.join(SESSION_COOKIE_FILENAME));
@@ -121,7 +121,7 @@ pub(crate) fn may_retry_with_login(
 }
 
 /// Perform the passphrase login handshake and cache the resulting session.
-pub(crate) async fn login(
+pub async fn login(
     endpoint: &DaemonEndpoint,
     cache: &PassphraseSessionCache,
 ) -> Result<PassphraseSession, HttpError> {
@@ -606,8 +606,8 @@ mod tests {
 
 /// Loopback daemon requiring a passphrase session on `GET /api/sessions`:
 /// the cookie of the latest login plus the device binding it registered.
-#[cfg(test)]
-pub(crate) mod test_daemon {
+#[cfg(any(test, debug_assertions))]
+pub mod test_daemon {
     use std::sync::{Arc, Mutex};
 
     use axum::extract::State;
@@ -618,7 +618,7 @@ pub(crate) mod test_daemon {
 
     use crate::daemon::{DaemonEndpoint, Source};
 
-    pub(crate) const PASSPHRASE: &str = "hunter2";
+    pub const PASSPHRASE: &str = "hunter2";
 
     #[derive(Default)]
     struct Inner {
@@ -627,16 +627,16 @@ pub(crate) mod test_daemon {
         lists: Vec<(Option<String>, Option<String>)>,
     }
 
-    pub(crate) struct TestDaemon {
+    pub struct TestDaemon {
         inner: Arc<Mutex<Inner>>,
-        pub(crate) endpoint: DaemonEndpoint,
+        pub endpoint: DaemonEndpoint,
         _env: crate::session::test_support::EnvGuard,
         _app: crate::session::test_support::AppDirGuard,
         server: tokio::task::JoinHandle<()>,
     }
 
     impl TestDaemon {
-        pub(crate) async fn start(passphrase: &str) -> Self {
+        pub async fn start(passphrase: &str) -> Self {
             let inner = Arc::new(Mutex::new(Inner::default()));
             let router = Router::new()
                 .route("/api/login", post(login))
@@ -663,15 +663,17 @@ pub(crate) mod test_daemon {
             }
         }
 
-        pub(crate) fn logins(&self) -> usize {
+        pub fn logins(&self) -> usize {
             self.inner.lock().unwrap().logins
         }
 
         /// Cookie and binding headers of every `/api/sessions` request.
+        #[cfg(test)]
         pub(crate) fn list_requests(&self) -> Vec<(Option<String>, Option<String>)> {
             self.inner.lock().unwrap().lists.clone()
         }
 
+        #[cfg(test)]
         pub(crate) fn expire_session(&self) {
             self.inner.lock().unwrap().valid = None;
         }

@@ -1531,7 +1531,7 @@ fn builtin_agents() -> &'static [AgentDef<'static>] {
 /// Every native definition, whether or not a plugin has taken it over. Bundled
 /// Claude leads so pickers and defaults keep their order; the other bundled
 /// fallbacks trail the table.
-pub(crate) fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
+pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let mut bundled = crate::plugin::bundled_agents::definitions();
     bundled
         .next()
@@ -1547,12 +1547,12 @@ pub(crate) fn is_native(agent: &AgentDef<'_>) -> bool {
 
 /// Names of the built-in tools. Bundled fallbacks are deliberately excluded: a
 /// reserved takeover would otherwise be dropped as a builtin collision.
-pub(crate) fn builtin_tool_names() -> impl Iterator<Item = &'static str> {
+pub fn builtin_tool_names() -> impl Iterator<Item = &'static str> {
     builtin_agents().iter().map(|agent| agent.name)
 }
 
 /// `native_agents` minus the bundled fallbacks an active plugin has taken over.
-pub(crate) fn listed_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
+pub fn listed_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let registry = crate::plugin::registry();
     native_agents()
         .filter(move |agent| !crate::plugin::bundled_agents::taken_over(&registry, agent.name))
@@ -1560,7 +1560,7 @@ pub(crate) fn listed_agents() -> impl Iterator<Item = &'static AgentDef<'static>
 
 /// Display name and install hint of `tool`: the listed native agent, else the
 /// approved plugin declaration that provides it.
-pub(crate) fn labels_for(tool: &str) -> Option<(String, String)> {
+pub fn labels_for(tool: &str) -> Option<(String, String)> {
     if let Some(agent) = get_agent(tool) {
         return Some((agent.display_name.to_owned(), agent.install_hint.to_owned()));
     }
@@ -1579,12 +1579,12 @@ pub fn get_agent(name: &str) -> Option<&'static AgentDef<'static>> {
 /// The native identity for `name`, whether or not a declaration supersedes it
 /// in listings. A tool keeps the identity its own contract names, so mounts,
 /// stores and recovery do not depend on which plugin currently provides it.
-pub(crate) fn native_definition(name: &str) -> Option<&'static AgentDef<'static>> {
+pub fn native_definition(name: &str) -> Option<&'static AgentDef<'static>> {
     native_agents().find(|agent| agent.name == name)
 }
 
 /// The names earlier releases launched the native agent whose binary is `binary` as.
-pub(crate) fn retired_binaries(binary: &str) -> &'static [&'static str] {
+pub fn retired_binaries(binary: &str) -> &'static [&'static str] {
     native_agents()
         .find(|agent| agent.binary == binary)
         .map_or(&[], |agent| agent.retired_binaries)
@@ -1592,7 +1592,7 @@ pub(crate) fn retired_binaries(binary: &str) -> &'static [&'static str] {
 
 /// Every name the native agent launched as `binary` runs as: its binary and its retired names, whichever
 /// of them `binary` is. A name no agent retired stands alone.
-pub(crate) fn binary_family(binary: &str) -> Vec<&str> {
+pub fn binary_family(binary: &str) -> Vec<&str> {
     native_agents()
         .find(|agent| agent.binary == binary || agent.retired_binaries.contains(&binary))
         .map_or_else(
@@ -1606,15 +1606,12 @@ pub(crate) fn binary_family(binary: &str) -> Vec<&str> {
 }
 
 /// The native definition a stored command runs, even while a declaration hides it.
-pub(crate) fn execution_definition(
-    tool: &str,
-    command: &str,
-) -> Option<&'static AgentDef<'static>> {
+pub fn execution_definition(tool: &str, command: &str) -> Option<&'static AgentDef<'static>> {
     get_agent(tool)
         .or_else(|| native_definition(tool).filter(|a| command.is_empty() || command == a.binary))
 }
 
-pub(crate) fn registry_lifecycle(name: &str) -> AgentLifecycle {
+pub fn registry_lifecycle(name: &str) -> AgentLifecycle {
     get_agent(name)
         .map(|def| def.lifecycle)
         .unwrap_or(AgentLifecycle::Active)
@@ -1719,7 +1716,7 @@ fn append_configured_status_events(
     }
 }
 
-pub(crate) fn hook_install_required(agent: &AgentDef, agent_hooks_enabled: bool) -> bool {
+pub fn hook_install_required(agent: &AgentDef, agent_hooks_enabled: bool) -> bool {
     (agent_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
         || agent.hook_config.as_ref().is_some_and(|hooks| {
             hooks
@@ -1858,7 +1855,7 @@ pub(crate) fn resolve_builtin_tool_name(cmd: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
-pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
+pub fn canonical_agent_name(name: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
     native_agents()
         .find(|agent| agent.name == lower || agent.aliases.contains(&lower.as_str()))
@@ -1905,7 +1902,7 @@ pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
 /// when it is not available; the host install check runs only for an explicit tool, so an
 /// implicit one is not checked there. With none configured (or a blank one) the first
 /// available tool wins, else the first listed agent (a sandbox image ships it).
-pub(crate) fn resolve_default_tool(
+pub fn resolve_default_tool(
     configured: Option<String>,
     available: &[String],
 ) -> anyhow::Result<String> {

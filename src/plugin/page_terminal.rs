@@ -27,7 +27,7 @@ fn lock() -> MutexGuard<'static, bool> {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum OpenError {
+pub enum OpenError {
     #[error("No installed plugin declares this terminal view")]
     Unknown,
     #[error("The plugin is off or needs approval")]
@@ -40,7 +40,7 @@ pub(crate) enum OpenError {
 /// it, and the grant has to match the manifest whose command runs.
 fn plugins_on_disk() -> Result<(Config, PluginRegistry)> {
     let config = Config::load()?;
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     super::fetch::test_gate::reach(&super::plugins_dir()?, "terminal-config-read");
     let registry = PluginRegistry::load(&config);
     Ok((config, registry))
@@ -82,7 +82,7 @@ fn session_name(prefix: &str, plugin_id: &str, page_id: &str) -> String {
 }
 
 /// The page's tmux session, and whether this call started it. A view that ended starts again.
-pub(crate) fn open(
+pub fn open(
     plugin_id: &str,
     page_id: &str,
     size: Option<(u16, u16)>,
@@ -190,7 +190,7 @@ fn views(prefix: &str) -> Result<Option<HashMap<String, bool>>> {
 }
 
 /// Mark the pages whose program ended. Clients poll this, so it asks tmux only when a view may run.
-pub(crate) fn mark_stopped(pages: &mut [TerminalPage]) {
+pub fn mark_stopped(pages: &mut [TerminalPage]) {
     if !*lock() {
         return;
     }

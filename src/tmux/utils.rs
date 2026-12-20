@@ -34,7 +34,7 @@ pub fn strip_ansi(content: &str) -> String {
 
 /// Only targets ST-terminated (`\x1b\\`) OSC sequences; BEL-terminated ones
 /// must pass through unchanged since downstream parsers handle those correctly.
-pub(crate) fn strip_osc_st(content: &str) -> String {
+pub fn strip_osc_st(content: &str) -> String {
     const OSC: &str = "\x1b]";
     const ST: &str = "\x1b\\";
 
@@ -214,7 +214,7 @@ pub(crate) fn append_session_setup_args(
 /// and "there is no such session" are only separable by looking at whether
 /// the format expanded to anything at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PaneProbe {
+pub enum PaneProbe {
     /// `#{pane_dead}` expanded to `0`.
     Alive,
     /// `#{pane_dead}` expanded to `1`: the pane exists and its process exited.
@@ -249,8 +249,9 @@ pub(crate) enum PaneProbe {
     Unknown,
 }
 
-#[cfg(test)]
-pub(crate) mod owned_probe_test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod owned_probe_test_support {
+    #[cfg(test)]
     type Callback = Box<dyn FnMut(&mut std::process::Output)>;
     type RemovalCallback = Box<dyn FnOnce(&crate::session::LegacyToolObservation)>;
     type SharedRemovalCallback = Box<dyn FnOnce(&crate::session::LegacyToolObservation) + Send>;
@@ -258,10 +259,13 @@ pub(crate) mod owned_probe_test_support {
         Option<(String, String, SharedRemovalCallback)>,
     > = std::sync::Mutex::new(None);
     thread_local! {
+        #[cfg(test)]
         static OBSERVER: std::cell::RefCell<Option<Callback>> = const { std::cell::RefCell::new(None) };
         static BEFORE_REMOVAL: std::cell::RefCell<Option<RemovalCallback>> = const { std::cell::RefCell::new(None) };
     }
+    #[cfg(test)]
     pub(crate) struct Observer;
+    #[cfg(test)]
     impl Observer {
         pub(crate) fn install(callback: impl FnMut(&mut std::process::Output) + 'static) -> Self {
             OBSERVER.with(|slot| {
@@ -271,6 +275,7 @@ pub(crate) mod owned_probe_test_support {
             Self
         }
     }
+    #[cfg(test)]
     impl Drop for Observer {
         fn drop(&mut self) {
             OBSERVER.with(|slot| {
@@ -278,7 +283,9 @@ pub(crate) mod owned_probe_test_support {
             });
         }
     }
+    #[cfg(test)]
     pub(crate) struct BeforeRemoval;
+    #[cfg(test)]
     impl BeforeRemoval {
         pub(crate) fn install(
             callback: impl FnOnce(&crate::session::LegacyToolObservation) + 'static,
@@ -290,6 +297,7 @@ pub(crate) mod owned_probe_test_support {
             Self
         }
     }
+    #[cfg(test)]
     impl Drop for BeforeRemoval {
         fn drop(&mut self) {
             BEFORE_REMOVAL.with(|slot| {
@@ -297,9 +305,9 @@ pub(crate) mod owned_probe_test_support {
             });
         }
     }
-    pub(crate) struct SharedBeforeRemoval;
+    pub struct SharedBeforeRemoval;
     impl SharedBeforeRemoval {
-        pub(crate) fn install(
+        pub fn install(
             socket: String,
             pane: String,
             callback: impl FnOnce(&crate::session::LegacyToolObservation) + Send + 'static,
@@ -334,6 +342,7 @@ pub(crate) mod owned_probe_test_support {
             callback(expected);
         }
     }
+    #[cfg(test)]
     pub(super) fn observe(output: &mut std::process::Output) {
         OBSERVER.with(|slot| {
             if let Some(callback) = slot.borrow_mut().as_mut() {
@@ -346,7 +355,7 @@ pub(crate) mod owned_probe_test_support {
 /// A complete physical census used only to refuse an unrecorded birth.
 /// This is not a birth receipt and cannot authorize adoption or cleanup.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PaneBirthInventory {
+pub struct PaneBirthInventory {
     socket: String,
     server: Option<crate::session::TmuxServerIdentity>,
     panes: Vec<InventoriedPane>,
@@ -359,14 +368,11 @@ struct InventoriedPane {
 }
 
 impl PaneBirthInventory {
-    pub(crate) fn socket(&self) -> &str {
+    pub fn socket(&self) -> &str {
         &self.socket
     }
 
-    pub(crate) fn receipt_present(
-        &self,
-        receipt: &crate::session::LegacyToolObservation,
-    ) -> Result<bool> {
+    pub fn receipt_present(&self, receipt: &crate::session::LegacyToolObservation) -> Result<bool> {
         if self.server.as_ref() == Some(receipt.server.as_ref()) {
             return Ok(self
                 .panes
@@ -380,7 +386,7 @@ impl PaneBirthInventory {
         Ok(false)
     }
 
-    pub(crate) fn ensure_only_preexisting_panes(&self, prior: &Self) -> Result<()> {
+    pub fn ensure_only_preexisting_panes(&self, prior: &Self) -> Result<()> {
         anyhow::ensure!(
             self.socket == prior.socket,
             "terminal handoff socket changed"
@@ -452,7 +458,7 @@ fn parse_pane_birth_inventory_row(
 }
 
 /// No name, kind, pane-index or first-window filtering is permitted here.
-pub(crate) fn capture_pane_birth_inventory(
+pub fn capture_pane_birth_inventory(
     socket: Option<&str>,
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> Result<PaneBirthInventory> {
@@ -572,7 +578,7 @@ pub(crate) struct OwnedPaneProbe {
 }
 
 /// Capture the physical first pane without turning failed inspection into absence.
-pub(crate) fn observe_pane(
+pub fn observe_pane(
     session_name: &str,
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> Result<Option<(crate::session::LegacyToolObservation, PaneProbe, bool)>> {
@@ -593,7 +599,7 @@ pub(crate) fn observe_pane(
     .map(Some)
 }
 
-pub(crate) fn observe_input_pane(
+pub fn observe_input_pane(
     session_name: &str,
     pane: &str,
     deadline: &crate::tmux::TmuxCommandDeadline,
@@ -944,7 +950,7 @@ pub(crate) fn remove_owned_pane(
         &refusal,
     ]);
     let deadline = crate::tmux::TmuxCommandDeadline::new();
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     owned_probe_test_support::before_removal(expected);
     let output = deadline.run(&mut command)?;
     anyhow::ensure!(
@@ -971,7 +977,7 @@ pub(crate) fn remove_owned_pane(
 }
 
 /// Probe the first pane without treating lookup failures as disappearance.
-pub(crate) fn probe_pane(session_name: &str) -> PaneProbe {
+pub fn probe_pane(session_name: &str) -> PaneProbe {
     if session_name.is_empty() {
         return PaneProbe::Missing;
     }
@@ -1048,7 +1054,7 @@ pub(crate) fn session_holds_pane(
     })
 }
 
-pub(crate) fn first_pane_id_with_deadline(
+pub fn first_pane_id_with_deadline(
     session_name: &str,
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> Option<String> {
@@ -1313,12 +1319,12 @@ const KNOWN_SHELLS: &[&str] = &[
     "bash", "zsh", "sh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "pwsh",
 ];
 
-pub(crate) fn is_shell_command(cmd: &str) -> bool {
+pub fn is_shell_command(cmd: &str) -> bool {
     let normalized = cmd.strip_prefix('-').unwrap_or(cmd);
     KNOWN_SHELLS.contains(&normalized)
 }
 
-pub(crate) fn is_pane_running_shell_command(
+pub fn is_pane_running_shell_command(
     current_command: &str,
     pane_start_command_is_protected: bool,
 ) -> bool {
@@ -1417,7 +1423,7 @@ pub(crate) fn kill_session_if_present(name: &str) -> Result<()> {
 }
 
 /// Retire independent terminals even when tool ownership cannot be settled.
-pub(crate) fn kill_ancillary_sessions_for_id(id: &str) -> Result<()> {
+pub fn kill_ancillary_sessions_for_id(id: &str) -> Result<()> {
     use crate::tmux::{
         ToolPaneOwner, ToolSession, CONTAINER_TERMINAL_PREFIX, TERMINAL_PREFIX, TOOL_PREFIX,
     };

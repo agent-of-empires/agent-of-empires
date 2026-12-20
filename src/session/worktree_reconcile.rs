@@ -98,7 +98,7 @@ impl ReconcileCache {
 }
 
 /// Inspect a missing checkout without committing a repaired path.
-pub(crate) fn inspect_worktree_path(
+pub fn inspect_worktree_path(
     inst: &Instance,
     cache: &mut ReconcileCache,
 ) -> crate::git::error::Result<WorktreePathResolution> {
@@ -163,7 +163,7 @@ pub fn reconcile_and_persist(
 }
 
 /// Caller retains identity exclusion from the row/cache reads through commit.
-pub(crate) fn reconcile_and_persist_locked(
+pub fn reconcile_and_persist_locked(
     storage: &dyn crate::session::SessionStore,
     inst: &mut Instance,
     cache: &mut ReconcileCache,

@@ -34,7 +34,7 @@ use nix::unistd::{geteuid, mkdir, unlinkat, UnlinkatFlags};
 
 // Path resolution.
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     /// Test-only base path override. A test using it must also call
     /// `reset_for_test` and serialize via `serial_test::serial(hook_base)`.
@@ -44,8 +44,8 @@ thread_local! {
 
 /// Per-user host base path. The suffix is `geteuid()`, not `getuid()`: the
 /// agent writes through `id -u`, so both ends agree.
-pub(crate) fn hook_base_path() -> PathBuf {
-    #[cfg(test)]
+pub fn hook_base_path() -> PathBuf {
+    #[cfg(any(test, debug_assertions))]
     {
         if let Some(p) = HOOK_BASE_OVERRIDE.with(|c| c.borrow().clone()) {
             return p;
@@ -54,12 +54,12 @@ pub(crate) fn hook_base_path() -> PathBuf {
     PathBuf::from(format!("/tmp/aoe-hooks-{}", geteuid().as_raw()))
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn override_base_for_test(path: PathBuf) {
     HOOK_BASE_OVERRIDE.with(|c| *c.borrow_mut() = Some(path));
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn clear_base_override_for_test() {
     HOOK_BASE_OVERRIDE.with(|c| *c.borrow_mut() = None);
 }
@@ -80,14 +80,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn reset_for_test() {
     HOOK_BASE_TEST_CELL.with(|c| *c.borrow_mut() = None);
     OPEN_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 // Syscall counter the caching tests read. Production never observes it.
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 static OPEN_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
@@ -143,7 +143,7 @@ where
 }
 
 fn open_and_verify_base() -> Result<OwnedFd> {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     OPEN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let path = hook_base_path();
@@ -465,7 +465,7 @@ pub(super) fn validate_session_source(source: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn session_id_leaf(source: Option<&str>) -> Result<std::borrow::Cow<'static, str>> {
+pub fn session_id_leaf(source: Option<&str>) -> Result<std::borrow::Cow<'static, str>> {
     let Some(source) = source else {
         return Ok(std::borrow::Cow::Borrowed("session_id"));
     };
@@ -473,7 +473,7 @@ pub(crate) fn session_id_leaf(source: Option<&str>) -> Result<std::borrow::Cow<'
     Ok(std::borrow::Cow::Owned(format!("session_id.{source}")))
 }
 
-pub(crate) fn write_session_id_via_guard(
+pub fn write_session_id_via_guard(
     instance_id: &str,
     session_id: &str,
     source: Option<&str>,
@@ -484,12 +484,12 @@ pub(crate) fn write_session_id_via_guard(
 }
 
 /// Delete the `session_id` sidecar.
-pub(crate) fn unlink_session_id_via_guard(instance_id: &str) -> Result<()> {
+pub fn unlink_session_id_via_guard(instance_id: &str) -> Result<()> {
     unlink_leaf_via_guard(instance_id, "session_id")
 }
 
 /// Delete the `status` file, keeping every other sidecar.
-pub(crate) fn unlink_status_via_guard(instance_id: &str) -> Result<()> {
+pub fn unlink_status_via_guard(instance_id: &str) -> Result<()> {
     unlink_leaf_via_guard(instance_id, "status")
 }
 
@@ -523,7 +523,7 @@ fn unlink_leaf_via_guard(instance_id: &str, leaf: &str) -> Result<()> {
 /// machine shares `/private`, never `/tmp`) (#3240). A resolution error
 /// propagates; callers skip the bind mount, warn, and boot with pane
 /// detection.
-pub(crate) fn ensure_instance_dir_path(instance_id: &str) -> Result<PathBuf> {
+pub fn ensure_instance_dir_path(instance_id: &str) -> Result<PathBuf> {
     let _fd = open_instance_dir(instance_id)?;
     let lexical = hook_base_path().join(instance_id);
     std::fs::canonicalize(&lexical)

@@ -119,7 +119,7 @@ struct Slot {
     forgotten: std::sync::atomic::AtomicBool,
     state: std::sync::Mutex<Option<ResolvedBeforeStart>>,
     /// Callers that found the lock held and began to wait, for a test to observe.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     waiters: std::sync::atomic::AtomicUsize,
 }
 
@@ -140,8 +140,8 @@ fn resolution_slot(session_id: &str) -> ResolutionSlot {
 }
 
 /// How many callers found the session's slot held and began to wait for it, for a test.
-#[cfg(test)]
-pub(crate) fn before_start_slot_waiters(session_id: &str) -> usize {
+#[cfg(any(test, debug_assertions))]
+pub fn before_start_slot_waiters(session_id: &str) -> usize {
     resolution_slot(session_id)
         .waiters
         .load(std::sync::atomic::Ordering::SeqCst)
@@ -163,12 +163,12 @@ fn drop_if_stale(state: &mut Option<ResolvedBeforeStart>, fingerprint: u64) {
 /// Structured runner's. The destination's replaces it only after retirement.
 #[derive(Debug, thiserror::Error)]
 #[error("the sandbox container of the running agent cannot be replaced before the switch")]
-pub(crate) struct DestinationContainerDeferred;
+pub struct DestinationContainerDeferred;
 
 /// What the sandbox login admission of a launch ran with, kept on the row for the come-up
 /// of that launch. The request's environment may hold a key: it is never printed.
 #[derive(Clone)]
-pub(crate) struct LaunchAdmission {
+pub struct LaunchAdmission {
     agent: Option<String>,
     request_env: Vec<(String, String)>,
 }
@@ -216,7 +216,7 @@ fn before_start_hook_timeout() -> std::time::Duration {
 /// are safe to show a client: never the command, the hook's output or its environment (which
 /// may carry tokens). The server logs only the class and the exit status or timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum BeforeStartHookError {
+pub enum BeforeStartHookError {
     #[error("the before_start hook failed")]
     Failed,
     #[error("the before_start hook timed out")]
@@ -236,7 +236,7 @@ pub(crate) enum BeforeStartHookError {
 /// waited for with the slot held (see the module doc). `restore` is called after every
 /// locked use of the slot (`with_session_slot`), whether or not `run` ran, so it takes back only what `run` gave up. A plain
 /// closure is a hook that holds nothing.
-pub(crate) trait BeforeStartHook {
+pub trait BeforeStartHook {
     fn run(&mut self, instance: &mut Instance, config: &crate::session::LaunchConfig)
         -> Result<()>;
 
@@ -260,7 +260,7 @@ where
 
 /// A [`BeforeStartHook`] made of the two steps and the state they share (the locks the
 /// caller gave up and takes back).
-pub(crate) struct Releasing<S, Run, Restore> {
+pub struct Releasing<S, Run, Restore> {
     state: S,
     run: Run,
     restore: Restore,
@@ -271,7 +271,7 @@ where
     Run: FnMut(&mut S, &mut Instance, &crate::session::LaunchConfig) -> Result<()>,
     Restore: FnMut(&mut S, &mut Instance) -> Result<()>,
 {
-    pub(crate) fn new(state: S, run: Run, restore: Restore) -> Self {
+    pub fn new(state: S, run: Run, restore: Restore) -> Self {
         Self {
             state,
             run,
@@ -304,7 +304,7 @@ fn lock_slot(
     slot: &Slot,
 ) -> Result<std::sync::MutexGuard<'_, Option<ResolvedBeforeStart>>, BeforeStartHookError> {
     let deadline = std::time::Instant::now() + before_start_hook_timeout() + slot_wait_margin();
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let mut counted = false;
     loop {
         match slot.state.try_lock() {
@@ -312,7 +312,7 @@ fn lock_slot(
             Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) =>
             {
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 if !std::mem::replace(&mut counted, true) {
                     slot.waiters
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -345,7 +345,7 @@ fn scrub(env: &mut [(String, String)]) {
 /// archived, or has no hook configured any more), so a secret nothing will consume does not
 /// stay in memory. A resolver that holds the slot meanwhile finds its tombstone and drops
 /// what it resolved instead of storing it.
-pub(crate) fn forget_before_start_resolution(session_id: &str) {
+pub fn forget_before_start_resolution(session_id: &str) {
     let slot = BEFORE_START_SLOTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -501,7 +501,7 @@ impl Instance {
 
     /// A Structured session refuses to replace or create a container whose
     /// workspace mount is not the project; a Terminal session does not.
-    pub(crate) fn ensure_container_with_hook_in(
+    pub fn ensure_container_with_hook_in(
         &mut self,
         store: &dyn SessionStore,
         cancel: &tokio_util::sync::CancellationToken,
@@ -954,7 +954,7 @@ impl Instance {
     /// credential file, so the copy in its store is a token chain the
     /// container is still rotating. Read from the create-time label rather
     /// than from the config, since building the config folds that copy in.
-    pub(crate) fn predates_shared_credential(
+    pub fn predates_shared_credential(
         &self,
         container: &DockerContainer,
         command: &str,
@@ -979,8 +979,8 @@ impl Instance {
     ///
     /// This is the hold decision only: a launch the active runtime cannot log in at all
     /// ([`SandboxLoginUnsupported`]) is never held, see [`Self::ensure_sandbox_launchable_for`].
-    #[cfg(test)]
-    pub(crate) fn ensure_sandbox_login(&self) -> Result<(), SandboxLoginRequired> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn ensure_sandbox_login(&self) -> Result<(), SandboxLoginRequired> {
         self.ensure_sandbox_login_for(None, &[])
     }
 
@@ -988,7 +988,7 @@ impl Instance {
     /// stored agent: reads only what the session already holds (its fresh hook resolution,
     /// never a hook run), so a poller can ask for every held session. `repo_session` is the
     /// profile and repository `session` settings a poller resolved once for many sessions.
-    pub(crate) fn ensure_sandbox_login_with(
+    pub fn ensure_sandbox_login_with(
         &self,
         config: &crate::session::LaunchConfig,
         repo_session: Option<&crate::session::config::SessionConfig>,
@@ -1004,7 +1004,7 @@ impl Instance {
 
     /// The launch configuration the files on disk give this row, for a test that decides on
     /// what a settings file says.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn test_launch_config(&self) -> crate::session::LaunchConfig {
         crate::session::storage::local_launch_configuration(
             &self.effective_profile(),
@@ -1057,7 +1057,7 @@ impl Instance {
     /// reads, and `None` is the stored agent. Both are read for this decision only, never
     /// stored; a launch without the request (a respawn, the reconciler) is admitted on what
     /// is stored.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn ensure_sandbox_login_for(
         &self,
         launch_agent: Option<&str>,
@@ -1072,11 +1072,11 @@ impl Instance {
     }
 
     /// The whole admission of a sandbox launch (see the module doc): the hold decision of
-    /// [`Self::ensure_sandbox_login_for`] and the refusal of a login the runtime cannot
+    /// `Self::ensure_sandbox_login_for` and the refusal of a login the runtime cannot
     /// perform ([`SandboxLoginUnsupported`]). The error downcasts to one of the two, or is a
     /// [`BeforeStartHookError`]. The target agent and request environment stay on the row for
     /// the come-up of the same launch.
-    pub(crate) fn ensure_sandbox_launchable_for(
+    pub fn ensure_sandbox_launchable_for(
         &mut self,
         store: &dyn SessionStore,
         launch_agent: Option<&str>,
@@ -1166,10 +1166,7 @@ impl Instance {
     /// margin, or a concurrent come-up consumed it. A restart re-checks with this under the
     /// lifecycle locks, immediately before it stops or discards anything (hooks may call
     /// `aoe` on the session, so none runs there).
-    pub(crate) fn ensure_sandbox_launchable_strict(
-        &self,
-        store: &dyn SessionStore,
-    ) -> anyhow::Result<()> {
+    pub fn ensure_sandbox_launchable_strict(&self, store: &dyn SessionStore) -> anyhow::Result<()> {
         let config = store.launch_configuration(Path::new(&self.project_path))?;
         let gate = self.sandbox_login_gate_with(
             &config,
@@ -1185,7 +1182,7 @@ impl Instance {
     /// resolution that would expire within the restart's safety margin counts as unresolved.
     /// `reconcile` reloads the row from `store` first; a caller that has applied the restart's
     /// settings to a row it reconciled itself passes `false`, so the reload cannot undo them.
-    pub(crate) fn resolve_before_start_for_restart(
+    pub fn resolve_before_start_for_restart(
         &mut self,
         store: &dyn SessionStore,
         reconcile: bool,
@@ -1413,7 +1410,7 @@ impl Instance {
     /// from the gate, with the recovery that runs the same login. Resolves the file the
     /// gate waits on (the session's profile, tool and own command), whether or not it
     /// holds a login now; `None` when the tool declares no sandbox login.
-    pub(crate) fn sandbox_login_request(&self) -> Option<SandboxLoginRequired> {
+    pub fn sandbox_login_request(&self) -> Option<SandboxLoginRequired> {
         let profile = self.effective_profile();
         let session_command = Some(self.command.as_str()).filter(|c| !c.is_empty());
         let target =
@@ -1422,16 +1419,13 @@ impl Instance {
     }
 
     /// [`Self::ensure_sandbox_launchable_for`] for a launch without a request.
-    pub(crate) fn ensure_sandbox_launchable(
-        &mut self,
-        store: &dyn SessionStore,
-    ) -> anyhow::Result<()> {
+    pub fn ensure_sandbox_launchable(&mut self, store: &dyn SessionStore) -> anyhow::Result<()> {
         self.ensure_sandbox_launchable_for(store, None, &[], &mut Self::mint_before_start_env)
     }
 
     /// The gate decision for this launch with the target it is gated on; `None` when the
     /// session is not sandboxed or its agent has no sandbox login.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fn sandbox_login_gate(
         &self,
         launch_agent: Option<&str>,
@@ -1580,7 +1574,7 @@ impl Instance {
     }
 
     /// Adopts the workdir of this session's live container without persisting it.
-    pub(crate) fn adopt_live_container_workdir(&mut self) {
+    pub fn adopt_live_container_workdir(&mut self) {
         self.reconcile_container_workdir(&containers::DockerContainer::from_session_id(&self.id));
     }
 
@@ -1709,7 +1703,7 @@ impl Instance {
     /// on the built config (shared credentials), so
     /// [`Self::ensure_container_with_hook_in`] checks it where it reuses, removes or
     /// creates, so a refusal changes nothing.
-    pub(crate) fn ensure_workspace_mount_is_project(
+    pub fn ensure_workspace_mount_is_project(
         &self,
         store: &dyn SessionStore,
         replacing: bool,
@@ -1958,15 +1952,12 @@ impl Instance {
     }
 
     /// Runs the configured `before_start` hooks now, all commands under one deadline
-    /// ([`BEFORE_START_HOOK_TIMEOUT`] or the caller's own, the time left for each command),
+    /// (`BEFORE_START_HOOK_TIMEOUT` or the caller's own, the time left for each command),
     /// and caches their environment (clearing it when none is configured). The one mint
     /// behind both the container come-up and the admission's resolution; a failure leaves
     /// the cache as it was and is a [`BeforeStartHookError`]: its words never carry the
     /// command or the hook's output.
-    pub(crate) fn mint_before_start_env(
-        &mut self,
-        config: &crate::session::LaunchConfig,
-    ) -> Result<()> {
+    pub fn mint_before_start_env(&mut self, config: &crate::session::LaunchConfig) -> Result<()> {
         if self.sandbox_info.is_none() {
             return Ok(());
         }

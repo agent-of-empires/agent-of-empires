@@ -21,7 +21,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn reconcile_from_store(
+    pub fn reconcile_from_store(
         &mut self,
         storage: &dyn crate::session::SessionStore,
     ) -> Result<()> {

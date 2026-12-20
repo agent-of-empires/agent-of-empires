@@ -199,7 +199,7 @@ impl Instance {
         self.pane_is_ready(pane, true)
     }
 
-    pub(crate) fn pane_is_ready(
+    pub fn pane_is_ready(
         &self,
         pane: &crate::tmux::PaneMetadata,
         trust_hook_status: bool,
@@ -283,7 +283,7 @@ impl Instance {
     /// refuse input. With `Some(expected_generation)`, a replacement run is
     /// refused too; `None` checks only that the row still accepts input.
     /// Acquire this after `ensure_pane_ready`, which takes the same lock.
-    pub(crate) fn lock_for_input(
+    pub fn lock_for_input(
         &self,
         expected_generation: Option<u64>,
     ) -> Result<crate::session::storage::StorageFlock> {
@@ -309,7 +309,7 @@ impl Instance {
 
     /// Wait up to three seconds for a newly born live pane to leave its boot shell.
     /// Missing, dead, unknown and still-settling panes remain indeterminate.
-    pub(crate) fn wait_for_pane_ready(&self) -> Result<(), LaunchIndeterminateCause> {
+    pub fn wait_for_pane_ready(&self) -> Result<(), LaunchIndeterminateCause> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
         let tmux_deadline = crate::tmux::TmuxCommandDeadline::until(deadline);
         loop {

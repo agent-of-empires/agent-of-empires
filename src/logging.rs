@@ -498,7 +498,7 @@ pub fn init_subscriber(target: SubscriberTarget, filter: String) -> InitResult {
 
 /// Default Full output without the span chain prefix. The enclosing
 /// `acp_session` label is added unless the event declares its own `session`.
-pub(crate) struct NoSpanFormat;
+pub struct NoSpanFormat;
 
 impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for NoSpanFormat
 where

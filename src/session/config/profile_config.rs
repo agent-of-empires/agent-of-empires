@@ -227,9 +227,9 @@ thread_local! {
     pub(crate) static PROFILE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
-    pub(crate) static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -239,7 +239,7 @@ const LOG_INTERVAL_MS: u64 = 10_000;
 fn count_call() {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     static NEXT_LOG_MS: AtomicU64 = AtomicU64::new(0);
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     RESOLVES.with(|n| n.set(n.get() + 1));
     let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     let now = u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX);

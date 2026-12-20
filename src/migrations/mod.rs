@@ -6,7 +6,7 @@ mod legacy_scope_recovery;
 #[cfg(test)]
 mod persisted_shapes;
 pub mod progress;
-pub(crate) mod recovery;
+pub mod recovery;
 mod sessions_file;
 pub(crate) mod setting_notices;
 pub(crate) mod store_fs;
@@ -38,13 +38,13 @@ mod v023_clear_structured_container_error;
 mod v024_backfill_detect_as;
 mod v025_reenable_confirm_delete;
 mod v026_repoint_acp_default_agent;
-pub(crate) mod v027_isolate_sandbox_stores;
+pub mod v027_isolate_sandbox_stores;
 mod v028_clear_archived_live_status;
 mod v029_fold_pending_initial_turn;
 mod v030_global_only_profile_settings;
 mod v031_conversation_provenance;
 mod v032_bound_capture_exclusions;
-pub(crate) mod v033_isolate_sandbox_content;
+pub mod v033_isolate_sandbox_content;
 mod v034_trash_retention_minutes;
 mod v035_custom_sort_order;
 mod v036_session_creation_count;
@@ -407,7 +407,7 @@ pub fn has_pending_migrations() -> bool {
 }
 
 /// Check compatibility before changing or stopping a managed daemon.
-pub(crate) fn ensure_schema_supported() -> Result<u32> {
+pub fn ensure_schema_supported() -> Result<u32> {
     let current = get_current_version();
     if current > CURRENT_VERSION {
         anyhow::bail!(
@@ -429,7 +429,7 @@ pub fn assert_schema_current() -> Result<()> {
 }
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
-pub(crate) enum SandboxMigrationError {
+pub enum SandboxMigrationError {
     #[error("sandbox migration is pending")]
     Deferred,
     #[error("sandbox migration failed")]
@@ -437,7 +437,7 @@ pub(crate) enum SandboxMigrationError {
 }
 
 impl SandboxMigrationError {
-    pub(crate) fn api_code(self) -> crate::daemon::ApiErrorCode {
+    pub fn api_code(self) -> crate::daemon::ApiErrorCode {
         match self {
             Self::Deferred => crate::daemon::ApiErrorCode::SandboxMigrationDeferred,
             Self::Failed => crate::daemon::ApiErrorCode::SandboxMigrationFailed,
@@ -447,7 +447,7 @@ impl SandboxMigrationError {
 
 /// Move this session's shared sandbox store and isolate its native content,
 /// reporting copy progress to the caller. Unproven content remains pending.
-pub(crate) fn migrate_sandbox_store_for_with(
+pub fn migrate_sandbox_store_for_with(
     id: &str,
     reporter: Option<progress::Reporter>,
     store: &dyn crate::session::SessionStore,
@@ -465,7 +465,7 @@ pub(crate) fn migrate_sandbox_store_for_with(
 /// downcast to offer a restart.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}; schema migration refused. Run `aoe serve --restart` with the new binary, or stop the daemon through its manager")]
-pub struct DaemonBlocksMigration(pub(crate) &'static str);
+pub struct DaemonBlocksMigration(pub &'static str);
 
 pub fn run_migrations() -> Result<()> {
     run_migrations_with(None)
@@ -488,20 +488,20 @@ pub fn run_migrations_announced(reporter: Option<progress::Reporter>) -> Result<
     run_migrations_inner(reporter, true, None, None)
 }
 
-pub(crate) fn reconcile_serve_launch_under_transaction(
+pub fn reconcile_serve_launch_under_transaction(
     transaction: &crate::daemon::lifecycle::Transaction,
 ) -> Result<()> {
     v044_reconcile_serve_passphrase_policy::run_with_transaction(transaction)
 }
 
 /// Whether reconciliation accepts this `serve.launch` schema and shape.
-pub(crate) fn validate_serve_launch_schema(
+pub fn validate_serve_launch_schema(
     record: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
     v044_reconcile_serve_passphrase_policy::validate_record_schema(record)
 }
 
-pub(crate) fn run_migrations_under_exclusion(
+pub fn run_migrations_under_exclusion(
     reporter: Option<progress::Reporter>,
     announce: bool,
     transaction: &crate::daemon::lifecycle::Transaction,

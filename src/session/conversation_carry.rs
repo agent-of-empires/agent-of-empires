@@ -50,7 +50,7 @@ pub struct ConversationCarry {
 /// `agent_detect_as`, and a built-in reached under its own name all compare
 /// on the built-in they land on. An unresolvable side answers `false`: with no
 /// agent to compare, AoE cannot claim the conversation transports.
-pub(crate) fn is_account_swap(
+pub fn is_account_swap(
     current_profile: &str,
     current_tool: &str,
     current_detect_as: &str,
@@ -92,7 +92,7 @@ fn is_carry_eligible(instance: &Instance) -> bool {
 
 /// What a restart does with the conversation when it changes the tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ToolSwap {
+pub enum ToolSwap {
     /// Park the outgoing tool's ids under its name and pick up whatever was
     /// parked for the incoming one. Where a swap lands unless every part of a
     /// carry holds, starting with the new tool running the same agent.
@@ -109,7 +109,7 @@ pub(crate) enum ToolSwap {
 /// just the classification: keeping a session id the incoming account has no
 /// transcript for would resume into nothing and lose the id the parking swap
 /// would have kept. Anything unresolvable therefore parks.
-pub(crate) fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolSwap {
+pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolSwap {
     let launched = launched_account(instance);
     let same_agent = || {
         matches!(
@@ -535,14 +535,14 @@ impl ConversationCarry {
     /// transcript has to travel. `persist_tool_swap` reads it under the storage
     /// lock it already takes, so this costs no extra read and opens no race the
     /// swap did not already have. Empty leaves the planned ids alone.
-    pub(crate) fn retarget(&mut self, session_ids: Vec<String>) {
+    pub fn retarget(&mut self, session_ids: Vec<String>) {
         if !session_ids.is_empty() {
             self.session_ids = session_ids;
         }
     }
 
     /// For a restart that must keep its conversation (`require_account_carry`).
-    pub(crate) fn require(&mut self) {
+    pub fn require(&mut self) {
         self.required = true;
     }
 
@@ -588,7 +588,7 @@ impl ConversationCarry {
         Ok(confirmed)
     }
 
-    pub(crate) fn run_for(&self, instance: &mut Instance) -> Result<bool> {
+    pub fn run_for(&self, instance: &mut Instance) -> Result<bool> {
         let destination = instance.attested_carry_destination()?;
         let mut bindings = [
             instance.agent_session_binding.clone(),
@@ -748,7 +748,7 @@ fn carries_transcript(agent: &'static AgentDef<'static>) -> bool {
 
 /// The ids whose transcripts a carry copies: the terminal conversation, the
 /// structured one, or both when the row holds each.
-pub(crate) fn conversation_ids(instance: &Instance) -> Vec<String> {
+pub fn conversation_ids(instance: &Instance) -> Vec<String> {
     let mut ids: Vec<String> = [
         instance.agent_session_id.as_deref(),
         instance.acp_session_id.as_deref(),
@@ -800,7 +800,7 @@ fn config_root(
 /// The config root `tool` reads for this host session, which identifies the account behind it.
 /// `None` for a sandboxed row (its store is per container), an unresolvable root, or an agent
 /// whose conversation AoE cannot locate in a config root: the host root resolves Claude's home.
-pub(crate) fn host_account_root(instance: &Instance, profile: &str, tool: &str) -> Option<PathBuf> {
+pub fn host_account_root(instance: &Instance, profile: &str, tool: &str) -> Option<PathBuf> {
     if instance.is_sandboxed() {
         return None;
     }
@@ -813,21 +813,21 @@ pub(crate) fn host_account_root(instance: &Instance, profile: &str, tool: &str) 
 
 /// The directory `[session.agent_config_dir]` declares for `tool` under `profile`, if any.
 /// Unlike [`host_account_root`] it never falls back to the environment or the agent's default.
-pub(crate) fn declared_account_dir(profile: &str, tool: &str) -> Option<PathBuf> {
+pub fn declared_account_dir(profile: &str, tool: &str) -> Option<PathBuf> {
     resolve_config_or_warn(profile)
         .session
         .agent_config_dir_for(tool, &dirs::home_dir()?)
 }
 
 /// The account tool the worker runs as: [`launched_account`], else the row's tool.
-pub(crate) fn running_account(instance: &Instance) -> &str {
+pub fn running_account(instance: &Instance) -> &str {
     launched_account(instance).unwrap_or(&instance.tool)
 }
 
 /// The other account of the same agent that `instance.agent_name` launches the worker as, when it
 /// names one. A swap left this behind before it cleared `agent_name`: the row says one account
 /// while its worker, and so its newest transcript, belong to the other.
-pub(crate) fn launched_account(instance: &Instance) -> Option<&str> {
+pub fn launched_account(instance: &Instance) -> Option<&str> {
     let name = instance
         .agent_name
         .as_deref()

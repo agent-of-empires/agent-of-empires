@@ -8,7 +8,7 @@ const OPEN_URL_TO_ENV: &str = "AOE_OPEN_URL_TO";
 
 /// Open `url` in the user's browser. Refuse an unreachable browser before
 /// spawning a helper that can fail after returning control to the caller.
-pub(crate) fn open_url(url: &str) -> std::io::Result<()> {
+pub fn open_url(url: &str) -> std::io::Result<()> {
     if let Some(done) = intercept_or_refuse(url) {
         return done;
     }
@@ -22,7 +22,7 @@ pub(crate) fn open_url(url: &str) -> std::io::Result<()> {
 /// The opener is reaped off the calling thread, and its exit status arrives on
 /// the returned receiver: a scheme with no registered app shows up only there.
 /// `None` when the test hook recorded the URL instead.
-pub(crate) fn open_with_system(
+pub fn open_with_system(
     url: &str,
 ) -> std::io::Result<Option<std::sync::mpsc::Receiver<std::process::ExitStatus>>> {
     // A leading `-` would reach the opener as an option.
