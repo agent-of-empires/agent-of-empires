@@ -4143,15 +4143,13 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         // The wait reads the pane until the box clears, so a declared dialog that appears
         // during it is refused on that same read instead of after the box is already clear.
         let declarations = (!blocked.is_empty())
-            .then_some(|screen: &str| TerminalPromptBlocker::declared(&blocked, screen).is_some());
+            .then_some(|screen: &str| TerminalPromptBlocker::declared(&blocked, screen));
         match instance.wait_for_input_line_unless(&tmux, &pane, remaining, declarations) {
             crate::tmux::InputLineWait::Cleared => {}
             crate::tmux::InputLineWait::Busy => {
                 return Err(TerminalPromptBlocker::InputLineBusy.into())
             }
-            crate::tmux::InputLineWait::Blocked => {
-                return Err(TerminalPromptBlocker::DeclaredBlock.into())
-            }
+            crate::tmux::InputLineWait::Blocked(blocker) => return Err(blocker.into()),
             crate::tmux::InputLineWait::Unreadable => {
                 anyhow::bail!("the agent's pane could not be read, so the prompt was not typed")
             }
@@ -6570,7 +6568,7 @@ mod tests {
             // A first read loads the detection manifest; the budget measures only the wait.
             let _ =
                 inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
-            let no_blockers: Option<fn(&str) -> bool> = None;
+            let no_blockers: Option<fn(&str) -> Option<()>> = None;
             let got = inst.wait_for_input_line_unless(
                 &session,
                 &pane_id,
@@ -7279,7 +7277,8 @@ blocked_markers = ["reached the concurrent session limit"]
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let dir = tempfile::tempdir().unwrap();
-        let quoted = format!("{TRUST_DIALOG_CAPTURE}\n  ? for shortcuts\n");
+        let rule = "────────";
+        let quoted = format!("{TRUST_DIALOG_CAPTURE}{rule}\n❯ \n{rule}\n");
         for (case, screen, shown, refused) in [
             (
                 "asked",
@@ -7287,7 +7286,7 @@ blocked_markers = ["reached the concurrent session limit"]
                 "Yes, I trust this folder",
                 true,
             ),
-            ("quoted", quoted.as_str(), "for shortcuts", false),
+            ("quoted", quoted.as_str(), rule, false),
             ("slow", "loading\n", "loading", false),
         ] {
             let id = format!("sess-trust-{case}");
@@ -7323,6 +7322,47 @@ blocked_markers = ["reached the concurrent session limit"]
                 wait_for_pane(&pane, |screen| screen.contains("hello"));
             }
         }
+    }
+
+    /// The question can come after the readiness wait too, while the send waits for the box.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_trust_question_during_the_input_line_wait_refuses_the_send() {
+        use crate::server::api::sessions::{send_terminal_message, SendKeysError, SendPane};
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-late-trust", "term-late-trust", "unused");
+        inst.tool = "claude".into();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        let pane = start_terminal_pane(&inst, INPUT_BOX_SCRIPT, false);
+        let pane_id = type_draft(&pane, "half typed");
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let tty = crate::tmux::test_helpers::pane_field(pane.name(), "#{pane_tty}");
+        let session = crate::tmux::Session::from_name(pane.name());
+        crate::tmux::test_helpers::on_draft_seen(&pane_id, move || {
+            std::fs::write(tty, format!("\x1b[2J\x1b[H{TRUST_DIALOG_CAPTURE}")).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !session.capture_pane(20).unwrap().contains("Yes, I trust") {
+                assert!(std::time::Instant::now() < deadline, "the question shows");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let service = &state.session_service;
+        let message = "hello".to_string();
+        let id = "sess-late-trust";
+        let sent = send_terminal_message(service, id, message, false, false, SendPane::LIVE).await;
+        assert!(matches!(
+            sent.map_err(|e| e.error),
+            Err(SendKeysError::FirstRunDialog(_))
+        ));
     }
 
     /// The failure write holds the reload gate through persistence, so a

@@ -134,8 +134,7 @@ pub(super) struct CreatedSession {
     /// Why the prompt was not delivered, for `failed`, `blocked_waiting` and `not_ready`.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_error: Option<String>,
-    /// `input_line_busy` when the prompt was refused because the input box held a person's
-    /// draft, as `send` names it.
+    /// The code of a refusal that has one, as `send` names it, such as `input_line_busy`.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_error_code: Option<&'static str>,
 }
