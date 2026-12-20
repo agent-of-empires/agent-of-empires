@@ -15,6 +15,7 @@ fn render(view: &mut HomeView, width: u16, height: u16) {
             );
         })
         .unwrap();
+    view.acknowledge_rows(view.painted_rows);
 }
 
 #[test]
