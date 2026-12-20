@@ -279,6 +279,7 @@ pub(super) async fn settle_rename(
             group: group.map(str::to_owned),
             profile: profile.map(str::to_owned),
             rename_branch: branch,
+            cli: None,
         });
     settle_row_command(state, view, &id, expected, |view| {
         view.rename_selected(title, group, profile, branch)

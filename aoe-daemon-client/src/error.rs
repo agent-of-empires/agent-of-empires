@@ -65,6 +65,7 @@ pub enum ApiErrorCode {
     PinSelectionRefused,
     PinNamespaceBusy,
     OutcomeUnconfirmed,
+    RenameNotApplied,
     QueueClearNotSaved,
     /// The project path is not a directory on the Daemon host.
     WorkingDirMissing,
@@ -89,6 +90,12 @@ pub enum ApiErrorCode {
     WorktreeNotManaged,
     WorktreeNameUnchanged,
     WorktreeEditConflict,
+    RenameBranchExists,
+    RenameBranchShared,
+    RenameBranchInvalid,
+    RenameBranchProtected,
+    RenameBranchNotManaged,
+    RenameBranchNotTied,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
     /// The terminal agent is showing a dialog of its own instead of accepting input.
@@ -200,6 +207,7 @@ impl ApiErrorCode {
             Self::PinSelectionRefused => "pin_selection_refused",
             Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
+            Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
@@ -220,6 +228,12 @@ impl ApiErrorCode {
             Self::WorktreeNotManaged => "worktree_not_managed",
             Self::WorktreeNameUnchanged => "worktree_name_unchanged",
             Self::WorktreeEditConflict => "worktree_edit_failed",
+            Self::RenameBranchExists => "rename_branch_exists",
+            Self::RenameBranchShared => "rename_branch_shared",
+            Self::RenameBranchInvalid => "rename_branch_invalid",
+            Self::RenameBranchProtected => "rename_branch_protected",
+            Self::RenameBranchNotManaged => "rename_branch_not_managed",
+            Self::RenameBranchNotTied => "rename_branch_not_tied",
             Self::InputLineBusy => "input_line_busy",
             Self::AgentBlocked => "agent_blocked",
             Self::SessionArchived => "session_archived",
@@ -309,6 +323,9 @@ impl ApiErrorCode {
             | Self::DuplicateSession
             | Self::WorktreeTied
             | Self::WorktreeEditConflict
+            | Self::RenameBranchExists
+            | Self::RenameBranchShared
+            | Self::RenameBranchProtected
             | Self::InputLineBusy
             | Self::AgentBlocked
             | Self::SessionArchived
@@ -345,6 +362,9 @@ impl ApiErrorCode {
             | Self::AttachProjectRefused
             | Self::UnknownImage
             | Self::WorktreeNotManaged
+            | Self::RenameBranchInvalid
+            | Self::RenameBranchNotManaged
+            | Self::RenameBranchNotTied
             | Self::WorktreeNameUnchanged
             | Self::SetBaseRepoRefused
             | Self::GroupSessionsRequired
@@ -381,7 +401,9 @@ impl ApiErrorCode {
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::OutcomeUnconfirmed | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
+            Self::OutcomeUnconfirmed | Self::RenameNotApplied | Self::WorkerNotReady => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -447,6 +469,7 @@ impl ApiErrorCode {
             b"pin_selection_refused" => Self::PinSelectionRefused,
             b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
+            b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
@@ -483,6 +506,12 @@ impl ApiErrorCode {
             b"worktree_not_managed" => Self::WorktreeNotManaged,
             b"worktree_name_unchanged" => Self::WorktreeNameUnchanged,
             b"worktree_edit_failed" => Self::WorktreeEditConflict,
+            b"rename_branch_exists" => Self::RenameBranchExists,
+            b"rename_branch_shared" => Self::RenameBranchShared,
+            b"rename_branch_invalid" => Self::RenameBranchInvalid,
+            b"rename_branch_protected" => Self::RenameBranchProtected,
+            b"rename_branch_not_managed" => Self::RenameBranchNotManaged,
+            b"rename_branch_not_tied" => Self::RenameBranchNotTied,
             b"input_line_busy" => Self::InputLineBusy,
             b"agent_blocked" => Self::AgentBlocked,
             b"session_archived" => Self::SessionArchived,
@@ -879,6 +908,7 @@ mod tests {
             PinSelectionRefused,
             PinNamespaceBusy,
             OutcomeUnconfirmed,
+            RenameNotApplied,
             QueueClearNotSaved,
             WorkingDirMissing,
             BranchNotFound,
@@ -923,6 +953,12 @@ mod tests {
             WorktreeNotManaged,
             WorktreeNameUnchanged,
             WorktreeEditConflict,
+            RenameBranchExists,
+            RenameBranchShared,
+            RenameBranchInvalid,
+            RenameBranchProtected,
+            RenameBranchNotManaged,
+            RenameBranchNotTied,
             HostOnlyAgentInSandbox,
             HostOnlyAgentWorkerStopped,
             PullReplaced,

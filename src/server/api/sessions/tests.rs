@@ -3874,11 +3874,13 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
         let response = rename_session(
             State(state.clone()),
             Path(target_id.clone()),
+            Default::default(),
             Ok(Json(RenameSessionBody {
                 title: Some("main branch".to_string()),
                 group: None,
                 profile: None,
                 rename_branch: false,
+                cli: None,
             })),
         )
         .await
@@ -3932,11 +3934,13 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
         let response = rename_session(
             State(state.clone()),
             Path(target_id.clone()),
+            Default::default(),
             Ok(Json(RenameSessionBody {
                 title: Some("main branch".to_string()),
                 group: None,
                 profile: None,
                 rename_branch: false,
+                cli: None,
             })),
         )
         .await
@@ -3974,11 +3978,13 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
         let response = rename_session(
             State(state),
             Path(drifted_id),
+            Default::default(),
             Ok(Json(RenameSessionBody {
                 title: Some("main branch".to_string()),
                 group: None,
                 profile: None,
                 rename_branch: false,
+                cli: None,
             })),
         )
         .await
@@ -5693,11 +5699,13 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
             let _ = rename_session(
                 State(state.clone()),
                 Path(case.id.to_string()),
+                Default::default(),
                 Ok(Json(RenameSessionBody {
                     title: Some(case.new_title.to_string()),
                     group: None,
                     profile: None,
                     rename_branch: false,
+                    cli: None,
                 })),
             )
             .await
@@ -7522,11 +7530,13 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
         let response = rename_session(
             State(state.clone()),
             Path(id.to_string()),
+            Default::default(),
             Ok(Json(RenameSessionBody {
                 title: profile.is_none().then(|| "After".to_string()),
                 group: None,
                 profile: profile.map(str::to_string),
                 rename_branch: false,
+                cli: None,
             })),
         )
         .await
@@ -7599,11 +7609,13 @@ async fn rename_session_refuses_profile_move_while_worker_retirement_is_unproven
     let response = rename_session(
         State(state.clone()),
         Path("stopping".to_string()),
+        Default::default(),
         Ok(Json(RenameSessionBody {
             title: None,
             group: None,
             profile: Some("rename-target".into()),
             rename_branch: false,
+            cli: None,
         })),
     )
     .await
@@ -8004,6 +8016,402 @@ async fn set_worktree_name_revalidates_claims_observed_without_global_exclusion(
     Ok(())
 }
 
+fn cli_rename_test_headers() -> axum::http::HeaderMap {
+    [(
+        axum::http::HeaderName::from_static(crate::daemon::RUNTIME_EPOCH_HEADER),
+        axum::http::HeaderValue::from_static("direct-handler"),
+    )]
+    .into_iter()
+    .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn cli_rename_requires_a_current_epoch_but_legacy_rename_does_not() -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
+    use tower::ServiceExt;
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("Before", "/tmp/cli-rename-epoch");
+    row.source_profile = "default".into();
+    let state = crate::server::test_support::build_test_app_state_with_policy(
+        vec![row.clone()],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    let storage = Storage::new_unwatched("default")?;
+    storage.update(|rows, _| {
+        rows.push(row.clone());
+        Ok(())
+    })?;
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let app = crate::server::test_support::build_router_for_test(state);
+    let unchanged = std::fs::read(storage.sessions_path())?;
+    for (cli, epoch) in [(true, None), (true, Some("old-epoch")), (false, None)] {
+        let mut request = axum::http::Request::builder()
+            .method("PATCH")
+            .uri(format!("/api/sessions/{}", row.id))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .extension(axum::extract::ConnectInfo(
+                crate::server::peer::ConnectionPeer::UnixOwner {
+                    uid: nix::unistd::geteuid().as_raw(),
+                },
+            ));
+        if let Some(epoch) = epoch {
+            request = request.header(RUNTIME_EPOCH_HEADER, epoch);
+        }
+        let mut body = serde_json::json!({"title":"After"});
+        if cli {
+            body["cli"] = serde_json::json!({"expected_profile":"default"});
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(axum::body::Body::from(body.to_string()))?)
+            .await?;
+        if cli {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response.headers()[ERROR_CODE_HEADER],
+                ApiErrorCode::RuntimeEpochMismatch.as_str()
+            );
+            assert_eq!(std::fs::read(storage.sessions_path())?, unchanged);
+        } else {
+            assert_response_status(response, StatusCode::OK, "legacy rename without epoch").await;
+            assert_eq!(storage.load()?[0].title, "After");
+        }
+    }
+    Ok(())
+}
+
+async fn explicit_branch_edit(
+    state: &Arc<AppState>,
+    id: &str,
+    profile: &str,
+    branch: &str,
+) -> axum::response::Response {
+    rename_session(
+        State(state.clone()),
+        Path(id.to_owned()),
+        cli_rename_test_headers(),
+        Ok(Json(RenameSessionBody {
+            title: Some("New title".into()),
+            group: Some("next/group".into()),
+            profile: None,
+            rename_branch: false,
+            cli: Some(crate::daemon::CliRenameOptions {
+                expected_profile: profile.into(),
+                branch: Some(branch.into()),
+            }),
+        })),
+    )
+    .await
+    .into_response()
+}
+
+fn explicit_branch_fixture(root: &std::path::Path) -> anyhow::Result<(git2::Repository, Instance)> {
+    let main = root.join("repo");
+    let path = root.join("fixed");
+    let repo = git2::Repository::init(&main)?;
+    let signature = git2::Signature::now("Test", "test@example.com")?;
+    let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+    repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
+    crate::git::GitWorktree::new(main.clone())?.create_worktree("old", &path, true, None)?;
+    std::fs::write(path.join("uncommitted"), b"keep")?;
+    let mut row = Instance::new("Old title", path.to_str().unwrap());
+    row.source_profile = "default".into();
+    row.status = Status::Running;
+    row.worktree_info = Some(worktree("old", main.to_string_lossy().into_owned(), None));
+    Ok((git2::Repository::open(path)?, row))
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn explicit_rename_fences_profile_and_preserves_checkout_for_a_running_session(
+) -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, ERROR_CODE_HEADER};
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(true);
+    let root = tempfile::tempdir()?;
+    let (checkout, row) = explicit_branch_fixture(root.path())?;
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    let before = std::fs::read(storage.sessions_path())?;
+    let head = checkout.head()?.target();
+    let repo_path = root.path().join("repo");
+    let repo = git2::Repository::open(&repo_path)?;
+    let commit = checkout.head()?.peel_to_commit()?;
+    repo.branch("occupied", &repo.find_commit(commit.id())?, false)?;
+    let other = Storage::new_unwatched("peer")?;
+    let peer = Instance::new("Peer", &format!("{}/.", row.project_path));
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    for (profile, branch, code, shared) in [
+        ("peer", "new", ApiErrorCode::ProfileMismatch, false),
+        ("default", "new", ApiErrorCode::RenameBranchShared, true),
+        (
+            "default",
+            "bad name",
+            ApiErrorCode::RenameBranchInvalid,
+            false,
+        ),
+        (
+            "default",
+            "-option",
+            ApiErrorCode::RenameBranchInvalid,
+            false,
+        ),
+        (
+            "default",
+            "bad..name",
+            ApiErrorCode::RenameBranchInvalid,
+            false,
+        ),
+        (
+            "default",
+            "refs/heads/",
+            ApiErrorCode::RenameBranchInvalid,
+            false,
+        ),
+        (
+            "default",
+            "occupied",
+            ApiErrorCode::RenameBranchExists,
+            false,
+        ),
+    ] {
+        other.update(|rows, _| {
+            *rows = shared.then(|| peer.clone()).into_iter().collect();
+            Ok(())
+        })?;
+        let response = explicit_branch_edit(&state, &row.id, profile, branch).await;
+        assert_eq!(response.status(), code.status(), "{branch}");
+        assert_eq!(response.headers()[ERROR_CODE_HEADER], code.as_str());
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+        assert_eq!(checkout.head()?.shorthand()?, "old");
+    }
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&repo_path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let external = root.path().join("external-git");
+    let external = external.to_str().unwrap();
+    git(&["worktree", "add", "--force", external, "old"]);
+    let refusal = explicit_branch_edit(&state, &row.id, "default", "new").await;
+    assert_eq!(
+        refusal.headers()[ERROR_CODE_HEADER],
+        ApiErrorCode::RenameBranchShared.as_str()
+    );
+    assert_eq!(
+        git2::Repository::open(external)?.head()?.shorthand()?,
+        "old"
+    );
+    git(&["worktree", "remove", external]);
+    git(&["remote", "add", "origin", "."]);
+    git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/old",
+    ]);
+    let refusal = explicit_branch_edit(&state, &row.id, "default", "new").await;
+    assert_eq!(
+        refusal.headers()[ERROR_CODE_HEADER],
+        ApiErrorCode::RenameBranchProtected.as_str()
+    );
+    git(&["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(checkout.head()?.shorthand()?, "old");
+    assert!(checkout
+        .find_branch("new", git2::BranchType::Local)
+        .is_err());
+    let hold = crate::server::alias_io::held::Hold::install("default", "rename-branch-claims");
+    let unavailable = explicit_branch_edit(&state, &row.id, "default", "team/next").await;
+    hold.wait_entered();
+    assert_eq!(
+        unavailable.headers()[ERROR_CODE_HEADER],
+        ApiErrorCode::RenameNotApplied.as_str()
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(checkout.head()?.shorthand()?, "old");
+    hold.release();
+    crate::server::alias_io::wait_idle_for_test("default");
+    for expected in [Some("team/next"), None] {
+        let response = explicit_branch_edit(&state, &row.id, "default", "team/next").await;
+        let response = assert_response_status(response, StatusCode::OK, "explicit rename").await;
+        let body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(body["outcome"]["cli"]["new_branch"].as_str(), expected);
+        assert!(body["outcome"]["cli"].get("new_path").is_none());
+        assert_eq!(body["title"], "New title");
+        assert_eq!(body["group_path"], "next/group");
+        assert_eq!(body["project_path"], row.project_path);
+        assert_eq!(body["branch"], "team/next");
+    }
+    assert_eq!(checkout.head()?.shorthand()?, "team/next");
+    assert_eq!(checkout.head()?.target(), head);
+    assert_eq!(
+        std::fs::read(root.path().join("fixed/uncommitted"))?,
+        b"keep"
+    );
+    let durable = storage.load()?.pop().unwrap();
+    assert_eq!(durable.worktree_info.unwrap().branch, "team/next");
+    assert_eq!(durable.title, "New title");
+    assert_eq!(durable.group_path, "next/group");
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn explicit_rename_recovers_an_externally_moved_checkout_without_moving_it_again(
+) -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(true);
+    let root = tempfile::tempdir()?;
+    let (_, row) = explicit_branch_fixture(root.path())?;
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let old = std::path::Path::new(&row.project_path);
+    let moved = root.path().canonicalize()?.join("external");
+    let info = row.worktree_info.as_ref().unwrap();
+    crate::git::GitWorktree::new(info.main_repo_path.clone().into())?.move_worktree(old, &moved)?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let refused = explicit_branch_edit(&state, &row.id, "default", "-bad").await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    let response = explicit_branch_edit(&state, &row.id, "default", "team/next").await;
+    let response = assert_response_status(response, StatusCode::OK, "move recovery").await;
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert!(body["outcome"]["cli"].get("new_path").is_none());
+    assert_eq!(
+        storage.load()?.pop().unwrap().project_path,
+        moved.to_str().unwrap()
+    );
+    assert_eq!(
+        git2::Repository::open(&moved)?.head()?.shorthand()?,
+        "team/next"
+    );
+    assert_eq!(std::fs::read(moved.join("uncommitted"))?, b"keep");
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn cli_tied_rename_refuses_occupied_path_without_retiring_the_worker() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(true);
+    let root = tempfile::tempdir()?;
+    let (checkout, mut row) = explicit_branch_fixture(root.path())?;
+    row.status = Status::Idle;
+    row.view = crate::session::View::Structured;
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    state.acp_supervisor.test_insert_worker(&row.id).await;
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    std::fs::create_dir(root.path().join("new-title"))?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let response = rename_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        cli_rename_test_headers(),
+        Ok(Json(RenameSessionBody {
+            title: Some("New title".into()),
+            group: Some("next/group".into()),
+            profile: None,
+            rename_branch: true,
+            cli: Some(crate::daemon::CliRenameOptions {
+                expected_profile: "default".into(),
+                branch: None,
+            }),
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(state.acp_supervisor.is_running(&row.id).await);
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(checkout.head()?.shorthand()?, "old");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn explicit_rename_releases_stale_sandbox_before_adopting_checkout() -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        fake_sandbox_pin, isolate_app_dir, missing_container_runtime,
+    };
+
+    let _home = isolate_app_dir();
+    let (root, mut row, moved, original_mount) = moved_worktree_fixture()?;
+    let (_ambient, _) = missing_container_runtime(root.path());
+    let (pin, calls) = fake_sandbox_pin(root.path(), "pinned-id", 0, "");
+    std::fs::write(&pin.runtime.program, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runtime-calls\ncase \"$4\" in '{{.Id}}') echo pinned-id;; '{{.State.Running}}') cat runtime-state;; esac\n")?;
+    let running = root.path().join("runtime-state");
+    std::fs::write(&running, "true")?;
+    let (dev, ino) = crate::process::metadata_identity(&original_mount);
+    row.sandbox_pin = Some(pin);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "container_id": "pinned-id", "image": "fixture",
+        "container_name": "fixture", "workspace_root_identity": { "dev": dev, "ino": ino }
+    }))?);
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let before = std::fs::read(storage.sessions_path())?;
+    let held = explicit_branch_edit(&state, &id, "default", "new").await;
+    assert_response_status(held, StatusCode::CONFLICT, "running sandbox").await;
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    let checkout = git2::Repository::open(&moved)?;
+    assert_eq!(checkout.head()?.shorthand()?, "recorded");
+    assert!(!std::fs::read_to_string(&calls)?
+        .lines()
+        .any(|line| line.starts_with("rm ")));
+
+    std::fs::write(&running, "false")?;
+    let edited = explicit_branch_edit(&state, &id, "default", "new").await;
+    assert_response_status(edited, StatusCode::OK, "stopped sandbox").await;
+    assert!(std::fs::read_to_string(&calls)?
+        .lines()
+        .any(|line| line == "rm -v pinned-id"));
+    assert_eq!(storage.load()?[0].project_path, moved.to_str().unwrap());
+    assert_eq!(checkout.head()?.shorthand()?, "new");
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn explicit_rename_rolls_back_git_when_registry_write_fails() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let root = tempfile::tempdir()?;
+    let (checkout, row) = explicit_branch_fixture(root.path())?;
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let before = std::fs::read(storage.sessions_path())?;
+    let _failure = storage.fail_writes_for_test();
+    let response = explicit_branch_edit(&state, &row.id, "default", "new").await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(checkout.head()?.shorthand()?, "old");
+    assert!(checkout
+        .find_branch("new", git2::BranchType::Local)
+        .is_err());
+    assert!(!storage
+        .load_with_groups()?
+        .1
+        .iter()
+        .any(|group| group.path == "next/group"));
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn tied_rename_persist_failure_reports_actual_git_effects_without_rollback(
@@ -8031,11 +8439,13 @@ async fn tied_rename_persist_failure_reports_actual_git_effects_without_rollback
     let response = rename_session(
         State(state.clone()),
         Path(id.clone()),
+        Default::default(),
         Ok(Json(RenameSessionBody {
             title: Some("New".into()),
             group: None,
             profile: None,
             rename_branch: true,
+            cli: None,
         })),
     )
     .await
@@ -8105,10 +8515,16 @@ async fn composed_tied_rename_validates_target_before_git_and_publishes_actual_p
         group: Some("destination".into()),
         profile: Some("rename-target".into()),
         rename_branch: true,
+        cli: None,
     };
-    let rejected = rename_session(State(state.clone()), Path(id.clone()), Ok(Json(request())))
-        .await
-        .into_response();
+    let rejected = rename_session(
+        State(state.clone()),
+        Path(id.clone()),
+        Default::default(),
+        Ok(Json(request())),
+    )
+    .await
+    .into_response();
     assert_eq!(rejected.status(), StatusCode::CONFLICT);
     assert!(old.exists());
     assert!(!new.exists());
@@ -8126,9 +8542,14 @@ async fn composed_tied_rename_validates_target_before_git_and_publishes_actual_p
         rows.retain(|row| row.id != duplicate_id);
         Ok(())
     })?;
-    let response = rename_session(State(state.clone()), Path(id.clone()), Ok(Json(request())))
-        .await
-        .into_response();
+    let response = rename_session(
+        State(state.clone()),
+        Path(id.clone()),
+        Default::default(),
+        Ok(Json(request())),
+    )
+    .await
+    .into_response();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!old.exists());
     assert_eq!(std::fs::read(new.join("uncommitted"))?, b"retained");
@@ -8356,11 +8777,13 @@ async fn rename_rejects_missing_authoritative_row_without_synthesizing_it() {
     let response = rename_session(
         State(state),
         Path(id),
+        Default::default(),
         Ok(Json(RenameSessionBody {
             title: Some("New title".into()),
             group: None,
             profile: None,
             rename_branch: false,
+            cli: None,
         })),
     )
     .await

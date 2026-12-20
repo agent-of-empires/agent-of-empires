@@ -1763,6 +1763,14 @@ Answer a plugin prompt: what a plugin's MCP tool asked the session's user from i
 
 End the link between two sessions, from either side. It only narrows reach, so it needs no passphrase.
 
+## PATCH /api/sessions/{id}
+
+Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitted fields are left unchanged. For a tied worktree, `rename_branch: true` also renames the branch to match the title. See [Worktree naming](guides/worktrees.md#naming).
+
+When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
+
+A successful response includes the published Session, its runtime cursor headers, and `outcome.warnings`. For a CLI request `outcome.cli` records `old_title` and `title`. It includes `new_branch` if the request renamed the branch and `new_path` only if the request moved the directory. Use the published Session's `project_path` for the recorded path, including when the Daemon recovers a checkout moved outside AoE. Do not retry after an unconfirmed response without inspecting the Session and checkout.
+
 ## PATCH /api/sessions/{id}/diff-base
 
 Set or clear the diff base override of a session or one of its workspace repos. JSON fields:
