@@ -12,6 +12,7 @@ import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
+import { startRecorder } from "../../lib/speechRecorder";
 import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
 
@@ -19,6 +20,7 @@ const { skillIndexRef, entriesRef } = vi.hoisted(() => ({
   skillIndexRef: { current: { labelsByKey: new Map<string, Set<string>>() } as SkillIndex },
   entriesRef: { current: [] as PluginUiEntry[] },
 }));
+vi.mock("../../lib/speechRecorder");
 vi.mock("../../hooks/useSkillIndex", () => ({ useSkillIndex: () => skillIndexRef.current }));
 vi.mock("../../lib/pluginUiContext", () => ({
   usePluginUiEntries: () => entriesRef.current,
@@ -26,6 +28,9 @@ vi.mock("../../lib/pluginUiContext", () => ({
   usePluginUiRefreshing: () => false,
   usePluginUiRevision: () => 0,
 }));
+
+// jsdom draws nothing and complains about it.
+HTMLCanvasElement.prototype.getContext = () => null;
 
 type ComposerProps = React.ComponentProps<typeof Composer>;
 
@@ -99,7 +104,7 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (url: string) => ({
       ok: true,
-      json: async () => (String(url).startsWith("/api/agents") ? [] : { files: [] }),
+      json: async () => (String(url).startsWith("/api/agents") ? [] : { files: [], connection: { provider: "own" } }),
     })),
   );
 });
@@ -645,5 +650,57 @@ describe("file-edit notification", () => {
     requestComposerPrefill("sess", "I edited notes.txt.");
     const { textarea } = mount();
     await waitFor(() => expect(textarea().value).toBe("saved draft\n\nI edited notes.txt."));
+  });
+});
+
+describe("dictation", () => {
+  it("neither Enter nor Send sends until the final text is in the field, and a sent message takes its error along", async () => {
+    const finals = [
+      { ok: true as const, text: "fix the worktree" },
+      { ok: false as const, code: "speech_unreachable", message: "The speech server does not answer." },
+    ];
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => async () => finals.shift()!, cancel: () => {} };
+    });
+    const enqueuePrompt = vi.fn();
+    const { textarea } = mount({ isRunning: true, enqueuePrompt });
+    const send = () => screen.getByRole<HTMLButtonElement>("button", { name: /message/i });
+
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    const stop = await screen.findByRole("button", { name: "Stop dictating" });
+    expect(textarea().value).toBe("fix the work tree");
+    expect(send().disabled).toBe(true);
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+    fireEvent.click(stop);
+    await waitFor(() => expect(textarea().value).toBe("fix the worktree"));
+    expect(send().disabled).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("The speech server does not answer.");
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("fix the worktree fix the work tree", undefined);
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("Escape on its buttons brings the old text back, and a blocked box ends the recording with the draft kept", async () => {
+    const cancel = vi.fn();
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => null, cancel };
+    });
+    const { textarea, rerender } = mount();
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.keyDown(await screen.findByRole("button", { name: "Stop dictating" }), { key: "Escape" });
+    expect(textarea().value).toBe("draft");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    await screen.findByRole("button", { name: "Stop dictating" });
+    rerender(<Harness blockedReason="Reconnecting" />);
+    expect(cancel).toHaveBeenCalledTimes(2);
+    expect(textarea().value).toBe("draft fix the work tree");
   });
 });

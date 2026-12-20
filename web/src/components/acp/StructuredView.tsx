@@ -842,6 +842,8 @@ function ComposerDock({
           editQueuedPrompt={ctx.editQueuedPrompt}
           modelDefault={modelDefault}
           onOpenVoice={() => setVoiceOpen(true)}
+          dictationOff={voiceOpen || (collapsible && collapsed)}
+          sessionTitle={view.sessionTitle?.(sessionId)}
         />
       </CollapsibleRegion>
     </>

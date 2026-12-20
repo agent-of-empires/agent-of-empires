@@ -215,6 +215,11 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
      * the draft itself is edited.
      */
     accepts,
+    /** The text was sent: an old problem must not offer to write into the next one. */
+    sent: () => {
+      transcribe.current = null;
+      setProblem(null);
+    },
     closeSetup: (connected: boolean) => {
       setSetupOpen(false);
       if (connected) setConfigured(true);
