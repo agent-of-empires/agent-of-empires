@@ -1055,6 +1055,14 @@ export interface PluginAgentLaunch {
   session_name_flag?: string;
   oneshot_cheap_model?: string;
   resume_command?: string;
+  managed_argv?: {
+    value_options?: string[];
+    switches?: string[];
+    forbidden_subcommands?: string[];
+    selector_flags?: string[];
+    hook_disabling?: string[];
+    hook_disabling_unless?: { option: string; contains: string }[];
+  };
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
