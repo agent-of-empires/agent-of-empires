@@ -64,6 +64,20 @@ describe("PromptBlockedNote", () => {
     );
   });
 
+  it("a refused trust write: trust the folder in place, since a new Session would ask again (#7299)", () => {
+    render(
+      <PromptBlockedNote
+        label="Prompt not sent"
+        code="agent_folder_trust_refused"
+        message={LONG}
+        onTryAgain={vi.fn()}
+        onCopyPrompt={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/choose \u201cYes, I trust this folder\u201d, then paste the prompt/)).toBeTruthy();
+    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Copy prompt"]);
+  });
+
   it("read-only shows the reason without actions", () => {
     render(<PromptBlockedNote label="Prompt not sent" code="agent_folder_not_trusted" message={LONG} disabled />);
     expect(screen.queryByRole("button")).toBeNull();

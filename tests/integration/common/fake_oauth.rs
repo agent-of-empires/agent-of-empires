@@ -74,6 +74,9 @@ pub struct FakeOAuthOptions {
     pub revocation: bool,
     pub refresh_unavailable: bool,
     pub refresh_delay: Duration,
+    /// `expires_in` of a token from the refresh grant. The client stamps it with
+    /// the real clock, so a test that moves its clock past 3600 needs more.
+    pub refreshed_expires_in: u64,
     pub hold_refresh: bool,
     pub hold_code_exchange: bool,
     pub hold_revocation: bool,
@@ -97,6 +100,7 @@ impl Default for FakeOAuthOptions {
             revocation: false,
             refresh_unavailable: false,
             refresh_delay: Duration::ZERO,
+            refreshed_expires_in: 3600,
             hold_refresh: false,
             hold_code_exchange: false,
             hold_revocation: false,
@@ -623,7 +627,12 @@ fn issue(fake: &Fake, form: &HashMap<String, String>) -> Response {
     ledger.issued.push(access_token.clone());
     let mut response = json!({ "access_token": access_token, "token_type": "Bearer" });
     if !fake.options.omit_expiry_and_refresh {
-        response["expires_in"] = json!(3600);
+        let expires_in = if param("grant_type") == "refresh_token" {
+            fake.options.refreshed_expires_in
+        } else {
+            3600
+        };
+        response["expires_in"] = json!(expires_in);
     }
     if issue_refresh {
         let refresh_token = if fake.options.reissue_tokens {

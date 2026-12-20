@@ -7,12 +7,14 @@ import { useIdleDecayWindowMs } from "../lib/idleDecay";
 import type { RightPanelView } from "../lib/rightPanelView";
 import type { SessionResponse, Workspace } from "../lib/types";
 import { PaletteTriggerPill } from "./PaletteTriggerPill";
+import { ErrorCount } from "./ErrorBar";
 import { OPEN_HEADER_MENU_EVENT, OverflowMenu, type OverflowItem } from "./OverflowMenu";
 import { PluginHeaderStartSegments } from "./plugin/PluginSlots";
 import { SandboxPullChip } from "./SandboxPullChip";
 import { TopBarPluginStrip } from "./plugin/TopBarPluginStrip";
 import { PanelControl, TerminalToggle, type PanelControlProps } from "./PanelControl";
 import { useWebSettings } from "../hooks/useWebSettings";
+import { useSidebarCountsShown } from "../lib/sidebarCounts";
 import { StrokeIcon } from "./icons";
 import { Tooltip } from "./Tooltip";
 import { LiveSlowNotice } from "./LiveSlowNotice";
@@ -140,8 +142,10 @@ export function TopBar({
   const { settings: webSettings } = useWebSettings();
   const hideWordmark = sidebarColumnVisible && webSettings.sidebarCompact;
   const toggleLabel = onExitFocusMode ? "All Sessions" : "Toggle sidebar";
+  const countsShown = useSidebarCountsShown();
+  const menuBadge = countsShown ? needsYouCount : 0;
   // The headers show the count while the sidebar is open.
-  const badge = sidebarColumnVisible ? 0 : needsYouCount;
+  const badge = sidebarColumnVisible ? 0 : menuBadge;
   const needsYouText = `${needsYouCount} need${needsYouCount === 1 ? "s" : ""} you`;
 
   return (
@@ -156,27 +160,23 @@ export function TopBar({
       }`}
     >
       {/* Left zone: widens to the sidebar column when it's visible, so the header lines up with the sidebar on the
-         canvas. */}
-      <div
-        className={`flex items-center gap-2 px-3 ${
-          sidebarColumnVisible ? "min-w-0 shrink-0 md:w-[var(--aoe-sidebar-width)]" : ""
-        }`}
-      >
+         canvas. It narrows below that when the center needs its minimum, but never below its own controls. */}
+      <div className={`flex items-center gap-2 px-3 ${sidebarColumnVisible ? "md:w-[var(--aoe-sidebar-width)]" : ""}`}>
         {phoneFloat && (
           // A phone opens the session list as a drawer from here, as Muse and Claude's app do, carrying its counts.
           <button
             onClick={onToggleSidebar}
-            aria-label={needsYouCount > 0 ? `Show sessions, ${needsYouText}` : "Show sessions"}
+            aria-label={menuBadge > 0 ? `Show sessions, ${needsYouText}` : "Show sessions"}
             data-testid="topbar-menu"
             className="md:hidden relative w-10 h-10 flex items-center justify-center shrink-0 rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
           >
             <Menu className="size-5" strokeWidth={1.75} aria-hidden />
-            {needsYouCount > 0 && (
+            {menuBadge > 0 && (
               <span
                 aria-hidden="true"
                 className="absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-status-error px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-text-on-status-error shadow"
               >
-                {needsYouCount}
+                {menuBadge}
               </span>
             )}
           </button>
@@ -221,7 +221,7 @@ export function TopBar({
         {/* Persistent and carrying the count even at zero, so clearing the last one is a text change screen readers
            announce, not a removal they may skip. */}
         <span className="sr-only" aria-live="polite" aria-atomic="true" data-testid="topbar-attention-live-region">
-          {needsYouText}
+          {countsShown && needsYouText}
         </span>
 
         {!onExitFocusMode && (
@@ -275,8 +275,11 @@ export function TopBar({
 
       {/* Center zone: on desktop the open session's `project / title`, as Claude Code desktop heads its pane, with
           search in the sidebar; otherwise the palette trigger. The plugin strip follows, giving way to the title's
-          minimum width. Beside a page's title the zone keeps room for that minimum and the strip's "+N". */}
-      <div className={`flex-1 flex items-center px-3 max-md:px-1 min-w-0 ${page ? "md:min-w-80" : ""}`}>
+          minimum width. Beside a page's title, or with the strip, the zone keeps room for that minimum and "+N", so
+          "+N" never spills onto the controls on its right. */}
+      <div
+        className={`flex-1 flex items-center px-3 max-md:px-1 min-w-0 ${page ? "md:min-w-80" : "md:has-[[data-plugin-strip]]:min-w-80"}`}
+      >
         <div
           className={`group/center flex-1 flex justify-center items-center gap-1 px-2 max-md:px-1 min-w-[min(16rem,100%)] max-md:min-w-[min(8rem,100%)] ${activeSession ? "md:justify-start" : ""}`}
         >
@@ -364,9 +367,10 @@ export function TopBar({
         <TopBarPluginStrip floating={phoneFloat} sidebarVisible={sidebarColumnVisible} />
       </div>
 
-      {/* Right zone: widens to the right-panel column when it's visible, so its controls sit over the panel. */}
+      {/* Right zone: widens to the right-panel column when it's visible, so its controls sit over the panel. Like
+         the left zone it gives up that width, never its controls, when a wide panel leaves the center short. */}
       <div
-        className={`flex items-center justify-end gap-1.5 px-3 shrink-0 ${
+        className={`flex items-center justify-end gap-1.5 px-3 ${
           rightColumnVisible ? "md:w-[var(--aoe-right-panel-width)]" : ""
         }`}
       >
@@ -392,6 +396,7 @@ export function TopBar({
           </>
         )}
 
+        <ErrorCount />
         <OverflowMenu
           items={menuItems}
           appMenu

@@ -1,8 +1,10 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import {
   reclaimSessionOwnership,
+  setGroupHidden,
   setSessionArchive,
+  setSessionHidden,
   setSessionIgnored,
   setSessionPin,
   setSessionSnooze,
@@ -19,7 +21,7 @@ import {
   type OptimisticTriage,
   type RowOptimistic,
 } from "../lib/sidebarOptimistic";
-import type { Workspace } from "../lib/types";
+import type { SessionResponse, Workspace } from "../lib/types";
 
 export interface TriageResult {
   workspaceId: string;
@@ -73,9 +75,15 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
     [setOverride],
   );
 
+  // Pin actions per Session, so a Hide can tell whether one came after it.
+  const pinActions = useRef(new Map<string, number>());
+
   const pin = useCallback(
     (ws: Workspace, pinned: boolean) =>
-      triage("pin_toggle", ws, { pinned }, { pinned: null }, (id) => setSessionPin(id, pinned)),
+      triage("pin_toggle", ws, { pinned }, { pinned: null }, (id) => {
+        pinActions.current.set(id, (pinActions.current.get(id) ?? 0) + 1);
+        return setSessionPin(id, pinned);
+      }),
     [triage],
   );
 
@@ -108,6 +116,35 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
       if (row == null) reportError(ignored ? "Failed to ignore session" : "Failed to unignore session");
     });
   }, []);
+
+  /** Each profile keeps its own Group of that path, so a header spanning profiles hides each. */
+  const groupHiddenToggle = useCallback((path: string, profiles: readonly string[], hidden: boolean) => {
+    void Promise.all([...new Set(profiles)].map((p) => setGroupHidden(p, path, hidden))).then((oks) => {
+      if (oks.includes(false)) reportError(hidden ? "Failed to hide group" : "Failed to unhide group");
+    });
+  }, []);
+
+  /** A Session hidden only by its Group unhides the Group. */
+  const hideToggle = useCallback(
+    (s: SessionResponse) => {
+      if (s.hidden_at == null && s.hidden_group != null) {
+        groupHiddenToggle(s.hidden_group, [s.profile], false);
+        return;
+      }
+      const hidden = s.hidden_at == null;
+      const pinsBefore = pinActions.current.get(s.id);
+      void setSessionHidden(s.id, hidden).then((row) => {
+        if (row == null) reportError(hidden ? "Failed to hide session" : "Failed to unhide session");
+        // Hide clears the pin on the Daemon, so no poll would confirm a pin still pending here.
+        else if (hidden && pinActions.current.get(s.id) === pinsBefore)
+          setOverlay(
+            (prev) =>
+              new Map([...prev].map(([k, o]) => [k, o.sessionId === s.id ? withOverride(o, { pinned: null }) : o])),
+          );
+      });
+    },
+    [groupHiddenToggle],
+  );
 
   const reclaimOwnership = useCallback((sessionId: string) => {
     void reclaimSessionOwnership(sessionId).then((row) => {
@@ -176,6 +213,8 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
     snooze: snoozeOne,
     unreadToggle,
     ignoreToggle,
+    hideToggle,
+    groupHiddenToggle,
     reclaimOwnership,
     bulkPin,
     bulkArchive,

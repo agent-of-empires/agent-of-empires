@@ -18,9 +18,21 @@ export type AgentLifecycleInfo =
       replacement: string | null;
     };
 
+/** Published suggestion that started a Session, with its provider's display name. */
+export interface SessionSuggestion {
+  provider_id: string;
+  /** The provider's manifest name; `provider_id` when the provider is gone. */
+  provider_name?: string;
+  id: string;
+  profile?: string | null;
+  source_url?: string | null;
+}
+
 export interface SessionResponse {
   id: string;
   idempotency_key?: string | null;
+  /** Suggestion this Session was started from, when any. */
+  suggestion?: SessionSuggestion | null;
   parent_session_id?: string | null;
   title: string;
   project_path: string;
@@ -51,7 +63,8 @@ export interface SessionResponse {
   last_error_evidence?: OperationErrorEvidence | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
-  /** `agent_folder_not_trusted`, `agent_bypass_not_accepted`, or absent for other causes. */
+  /** `agent_folder_not_trusted`, `agent_folder_trust_refused`, `agent_bypass_not_accepted`, or absent for other
+   *  causes. */
   initial_prompt_error_code?: string | null;
   branch: string | null;
   main_repo_path: string | null;
@@ -87,6 +100,12 @@ export interface SessionResponse {
   archived_at?: string | null;
   /** Ignored because another session manages it; distinct from archive and trash. */
   ignored_at?: string | null;
+  /** When the Session itself was hidden. */
+  hidden_at?: string | null;
+  /** Listed in the Hidden section, by `hidden_at` or by `hidden_group`. Placement only. */
+  hidden?: boolean;
+  /** The topmost hidden Group above the Session, which hides it with the Group. */
+  hidden_group?: string | null;
   /** Null once the snooze expires, so any non-null value is an active snooze. */
   snoozed_until?: string | null;
   trashed_at?: string | null;
@@ -147,8 +166,6 @@ export interface SessionResponse {
   acp_can_fork?: boolean;
   /** `acp.structured_view = off` for this session: a terminal session cannot switch to structured. */
   structured_view_off?: boolean;
-  /** @deprecated Read `agent_profile.fullscreen`. */
-  claude_fullscreen: boolean;
   workspace_repos: WorkspaceRepoSummary[];
   /** Non-fatal notes: on create, rename, trash and restore responses. */
   warnings?: string[];

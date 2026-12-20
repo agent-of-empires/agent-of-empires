@@ -121,6 +121,9 @@ pub struct SpawnConfig {
     /// Display name of the proxy a `NeutralBoot` fallback dropped: the adapter
     /// runs raw under the neutral profile.
     pub degraded: Option<String>,
+    /// The execution the worker is pinned with, which the runner writes into its first
+    /// record so a reattach restores it.
+    pub execution: Option<crate::acp::agent_profiles::Execution>,
 }
 
 impl SpawnConfig {

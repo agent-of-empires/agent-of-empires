@@ -289,6 +289,8 @@ pub enum HookIdentityField {
     /// Delegated subagents (`platform: subagent`) and side tasks (`bg_`, `preview_` ids) fire
     /// the same hooks from the same process with their own ids.
     HermesForegroundSessionId,
+    /// `rootConversationId`: a subagent's hooks name the top-level conversation with it.
+    RootConversationId,
 }
 
 /// Tool names borrowed from a built-in table or from a plugin declaration.
@@ -344,6 +346,8 @@ pub struct SidecarHookEvent {
 pub enum HookFormat {
     JsonSettings,
     CodexJson,
+    /// Plugin-declared only: see `json_settings::install_named_group_hooks`.
+    JsonNamedGroups,
 }
 
 #[derive(Debug)]
@@ -431,6 +435,8 @@ pub struct AgentDef<'a> {
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
+    /// Declared `launch.env` templates, rendered per launch.
+    pub launch_env: &'a [(&'a str, &'a str)],
     pub hook_config: Option<AgentHookConfig<'a>>,
     /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
@@ -440,6 +446,8 @@ pub struct AgentDef<'a> {
     /// The fork reads the parent's transcript on the host, so a sandboxed parent cannot fork.
     pub fork_host_only: bool,
     pub host_only: bool,
+    /// A declaration whose session hook directory is bind-mounted into the container.
+    pub mounts_hook_dir: bool,
     /// Delay before Enter, for agents whose paste-burst detection swallows a fast Enter.
     pub send_keys_enter_delay_ms: u64,
     /// Case-insensitive screen text that shows the agent's input box is up;
@@ -606,7 +614,7 @@ const fn json_hooks(
 }
 
 /// Defaults shared by every registry entry; each entry overrides what differs.
-const fn agent(
+pub(crate) const fn agent(
     name: &'static str,
     binary: &'static str,
     install_hint: &'static str,
@@ -630,6 +638,7 @@ const fn agent(
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
+        launch_env: &[],
         hook_config: None,
         trust: None,
         sidecar_hooks: None,
@@ -637,6 +646,7 @@ const fn agent(
         fork_strategy: ForkStrategy::Unsupported,
         fork_host_only: false,
         host_only: false,
+        mounts_hook_dir: false,
         send_keys_enter_delay_ms: 0,
         ready_markers: &[],
         install_hint,
@@ -645,7 +655,7 @@ const fn agent(
     }
 }
 
-pub static AGENTS: &[AgentDef<'static>] = &[
+static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         oneshot_flag: Some("run"),
         aliases: &["open-code"],
@@ -962,8 +972,8 @@ pub static AGENTS: &[AgentDef<'static>] = &[
             "curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
         )
     },
-    // Neutral stand-in for core tests; keep last so settings indices stay stable.
-    #[cfg(feature = "e2e-tests")]
+    // Neutral stand-in for e2e tests. Keep it last: `builtin_agents` cuts it off there.
+    #[cfg(debug_assertions)]
     AgentDef {
         host_only: true,
         display_name: "Fake Agent",
@@ -972,6 +982,16 @@ pub static AGENTS: &[AgentDef<'static>] = &[
 ];
 
 impl AgentDef<'_> {
+    /// A sandbox capture through the extension sidecar writes into the hook directory.
+    pub(crate) fn publishes_sandbox_sidecar(&self) -> bool {
+        self.session_support
+            .and_then(|support| support.capture)
+            .is_some_and(|capture| {
+                capture.backend == SessionCaptureBackend::ExtensionSidecar
+                    && capture.sandbox == SessionCaptureContext::PaneScoped
+            })
+    }
+
     /// Whether a fork can run in this context. A host-only fork needs a host
     /// parent, and a `ValueFlag` fork leaves the child id to the agent, so it
     /// needs a capture context that can read it.
@@ -1491,12 +1511,33 @@ pub(crate) fn pi_supports_pinned_fork() -> bool {
 const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Whether the e2e harness asked for the Fake Agent.
+#[cfg(debug_assertions)]
+pub(crate) fn fake_agent_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("AOE_E2E_FAKE_AGENT").is_some());
+    *ENABLED
+}
+
+/// The built-in table, without the Fake Agent unless the e2e harness asked for it.
+fn builtin_agents() -> &'static [AgentDef<'static>] {
+    #[cfg(debug_assertions)]
+    if !fake_agent_enabled() {
+        return &AGENTS[..AGENTS.len() - 1];
+    }
+    AGENTS
+}
+
 /// Every native definition, whether or not a plugin has taken it over. Bundled
 /// Claude leads so pickers and defaults keep their order; the other bundled
 /// fallbacks trail the table.
 pub(crate) fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let mut bundled = crate::plugin::bundled_agents::definitions();
-    bundled.next().into_iter().chain(AGENTS).chain(bundled)
+    bundled
+        .next()
+        .into_iter()
+        .chain(builtin_agents())
+        .chain(bundled)
 }
 
 /// Whether `agent` is a native definition, not one built from a plugin declaration.
@@ -1507,7 +1548,7 @@ pub(crate) fn is_native(agent: &AgentDef<'_>) -> bool {
 /// Names of the built-in tools. Bundled fallbacks are deliberately excluded: a
 /// reserved takeover would otherwise be dropped as a builtin collision.
 pub(crate) fn builtin_tool_names() -> impl Iterator<Item = &'static str> {
-    AGENTS.iter().map(|agent| agent.name)
+    builtin_agents().iter().map(|agent| agent.name)
 }
 
 /// `native_agents` minus the bundled fallbacks an active plugin has taken over.
@@ -1824,7 +1865,27 @@ pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
         .map(|agent| agent.name)
 }
 
+/// The native agent whose name or alias is the file name of `cmd`'s first word after any
+/// variable assignments.
+fn launched_agent(cmd: &str) -> Option<&'static str> {
+    let is_assignment = |word: &str| {
+        word.split_once('=')
+            .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
+    };
+    let words = shell_words::split(cmd).ok()?;
+    let program = words.iter().find(|word| !is_assignment(word))?;
+    canonical_agent_name(std::path::Path::new(program).file_name()?.to_str()?)
+}
+
+/// A program named like an agent decides, as an argument may name another (a model, a path).
+/// With any other program, such as `env` or `npx`, the longest agent name in `cmd` wins.
+/// `None` for an agent a plugin has taken over.
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
+    if let Some(launched) = launched_agent(cmd) {
+        return listed_agents()
+            .map(|agent| agent.name)
+            .find(|name| *name == launched);
+    }
     let lower = cmd.to_lowercase();
     if lower.is_empty() {
         return Some("claude");
@@ -1854,6 +1915,21 @@ pub fn oneshot_capable_names() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
+    #[test]
+    fn fake_agent_stays_hidden_without_the_e2e_harness() {
+        // A developer's shell may export the harness variable.
+        let harness = cfg!(debug_assertions) && std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
+        assert_eq!(
+            builtin_tool_names().any(|name| name == "fake-agent"),
+            harness
+        );
+        assert_eq!(native_definition("fake-agent").is_some(), harness);
+        let plugins = crate::plugin::PluginRegistry::from_test_plugins(Vec::new());
+        let registry = crate::acp::agent_registry::AgentRegistry::with_snapshot(&plugins);
+        assert_eq!(registry.get("fake-agent").is_some(), harness);
+    }
 
     /// A Terminal-view Claude session is only typed into once its input box is
     /// up, which shows a mode line that differs by permission mode, and never
@@ -2401,6 +2477,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_resolve_tool_name() {
         let cases = [
             ("claude", Some("claude")),
@@ -2416,10 +2493,36 @@ mod tests {
             // Longest token wins: prime-agent contains cursor's "agent" alias.
             ("prime-agent --mode acp", Some("prime-agent")),
             ("unknown-tool", None),
+            // The program wins over an agent named in its path or arguments.
+            ("omp --model anthropic/claude-sonnet-4-6", Some("omp")),
+            ("/opt/claude/bin/omp", Some("omp")),
+            ("HOME='/srv/my claude' omp", Some("omp")),
+            ("PROJECT_ROOT=/tmp/.. omp --model claude", Some("omp")),
+            ("/opt/a=b/omp --model claude", Some("omp")),
+            (
+                "claude --append-system-prompt 'use opencode'",
+                Some("claude"),
+            ),
+            // Any other program falls back to the whole command.
+            ("claude-wrapper --mode agent", Some("claude")),
+            ("env -u claude opencode", Some("opencode")),
+            ("npx -y @openai/codex", Some("codex")),
+            ("cd /tmp && claude", Some("claude")),
         ];
         for (cmd, expected) in cases {
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_agent_a_plugin_took_over_is_not_replaced_by_one_in_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_omp_takeover("omp-next");
+        assert_eq!(resolve_tool_name("omp --model claude"), None);
     }
 
     #[test]

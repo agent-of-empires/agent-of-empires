@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use super::storage::{atomic_write_verified, sync_parent_directory};
 
-/// Bump when the entry shape changes. Entries written by an older version
-/// carry no arbitration authority (see [`MoveJournalEntry::is_current`]).
+/// Bump when a field changes meaning; a new one may default instead. Entries written by an
+/// older version carry no arbitration authority (see [`MoveJournalEntry::is_current`]).
 pub(crate) const MOVE_JOURNAL_VERSION: u32 = 1;
 
 const JOURNAL_DIR_NAME: &str = ".move-journal";
@@ -28,6 +28,10 @@ pub(crate) struct MoveJournalEntry {
     pub(crate) group_move_source_path: String,
     pub(crate) group_move_target_path: String,
     pub(crate) group_move_subtree: bool,
+    /// Hidden groups the move adds to the target, each with its mark: a later hide of the same
+    /// path has another one.
+    #[serde(default)]
+    pub(crate) target_hidden_groups: Vec<(String, crate::time::Timestamp)>,
     pub(crate) created_at_epoch_ms: u64,
 }
 
@@ -173,6 +177,7 @@ mod tests {
             group_move_source_path: "work".to_string(),
             group_move_target_path: "moved".to_string(),
             group_move_subtree: false,
+            target_hidden_groups: Vec::new(),
             created_at_epoch_ms: 1,
         }
     }

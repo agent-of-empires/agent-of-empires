@@ -1,7 +1,6 @@
 //! Local command hooks for session status transitions.
 
 use std::collections::HashMap;
-#[cfg(not(test))]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,12 +15,10 @@ use crate::session::Status;
 
 /// Milliseconds a status must remain stable before hook commands run, so
 /// rapid flickers (Running -> Waiting -> Running) don't fire spurious hooks.
-#[cfg(not(test))]
 const DEFAULT_DEBOUNCE_MS: u64 = 100;
 
-/// Test-only override selecting synchronous dispatch or gated debounce workers.
+/// The debounce in test mode: 0 dispatches synchronously, more runs gated debounce workers.
 /// Mutating tests share the serial group with the recorded-launches buffer.
-#[cfg(test)]
 static TEST_DEBOUNCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
@@ -30,12 +27,9 @@ pub fn set_test_debounce_ms(ms: u64) {
 }
 
 fn effective_debounce_ms() -> u64 {
-    #[cfg(test)]
-    {
+    if crate::test_mode::on() {
         TEST_DEBOUNCE_MS.load(std::sync::atomic::Ordering::SeqCst)
-    }
-    #[cfg(not(test))]
-    {
+    } else {
         DEFAULT_DEBOUNCE_MS
     }
 }
@@ -289,8 +283,17 @@ impl StatusHooks {
             if shutdown.is_cancelled() {
                 return;
             }
-            #[cfg(not(test))]
-        if let Err(error) = tokio::task::spawn_blocking(move || {
+            if crate::test_mode::on() {
+                let mut launches = recorded_launches().lock().unwrap();
+                for command in commands {
+                    launches.push(RecordedLaunch {
+                        command,
+                        context: context.clone(),
+                    });
+                }
+                return;
+            }
+            if let Err(error) = tokio::task::spawn_blocking(move || {
             let project_path = PathBuf::from(&context.project_path);
             for command in commands {
                 if shutdown.is_cancelled() {
@@ -317,16 +320,6 @@ impl StatusHooks {
         }).await {
             tracing::error!(target: "hooks.status_hooks", %error, "status hook worker failed");
         }
-            #[cfg(test)]
-            {
-                let mut launches = recorded_launches().lock().unwrap();
-                for command in commands {
-                    launches.push(RecordedLaunch {
-                        command,
-                        context: context.clone(),
-                    });
-                }
-            }
         })
     }
 }
@@ -344,10 +337,8 @@ struct DebounceEntry {
 }
 
 /// Upper bound for one status-hook command.
-#[cfg(not(test))]
 const HOOK_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-#[cfg(not(test))]
 fn run_hook_command_blocking(
     command: &str,
     context: &StatusHookContext,
@@ -371,7 +362,6 @@ fn run_hook_command_blocking(
     }
 }
 
-#[cfg(not(test))]
 fn build_command(
     command: &str,
     context: &StatusHookContext,
@@ -394,14 +384,13 @@ fn build_command(
     child
 }
 
-#[cfg(test)]
+/// A hook command test mode records instead of running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedLaunch {
     pub command: String,
     pub context: StatusHookContext,
 }
 
-#[cfg(test)]
 fn recorded_launches() -> &'static std::sync::Mutex<Vec<RecordedLaunch>> {
     static LAUNCHES: std::sync::OnceLock<std::sync::Mutex<Vec<RecordedLaunch>>> =
         std::sync::OnceLock::new();
@@ -442,9 +431,10 @@ mod tests {
         take_recorded_launches();
         let mut instance = Instance::new("pending hook", "/repo");
         instance.source_profile = "test".into();
-        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
-        let snapshot = state.runtime.publish(&state).await.unwrap();
-        let original = &snapshot.value.contents.sessions;
+        let original: Vec<crate::daemon::SessionResponse> = serde_json::from_value(
+            serde_json::json!([{ "id": instance.id, "profile": instance.source_profile }]),
+        )
+        .unwrap();
         let config = StatusHookConfig {
             enabled: true,
             on_running: Some("notify-running".into()),
@@ -456,7 +446,7 @@ mod tests {
         ]);
         for change in ["disabled", "removed", "moved", "reconfigured", "recreated"] {
             let hooks = StatusHooks::default();
-            hooks.reconcile(original, &configs);
+            hooks.reconcile(&original, &configs);
             let context = StatusHookContext::from_instance(
                 &instance,
                 Status::Idle,
@@ -479,7 +469,7 @@ mod tests {
             }
             hooks.reconcile(&rows, &changed);
             if change == "recreated" {
-                hooks.reconcile(original, &configs);
+                hooks.reconcile(&original, &configs);
                 let replacement = hooks
                     .prepare_transition(context, &config, Default::default())
                     .unwrap();
@@ -495,7 +485,7 @@ mod tests {
                     take_recorded_launches().is_empty(),
                     "pending hook survived {change}"
                 );
-                hooks.reconcile(original, &configs);
+                hooks.reconcile(&original, &configs);
                 hooks
                     .prepare_transition(context, &config, Default::default())
                     .unwrap()

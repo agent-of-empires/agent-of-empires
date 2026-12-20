@@ -1076,6 +1076,9 @@ async fn persist_agent_switch(
             instance.acp_session_id = None;
             instance.import_pending = None;
             instance.acp_effort = None;
+            if !instance.yolo_mode {
+                instance.acp_mode_id = None;
+            }
             instance.acp_model_config.clear();
             instance.agent_model = model.clone();
             instance.terminal_rebind_pending = true;
@@ -1201,8 +1204,9 @@ pub async fn switch_acp_agent(
     let mut switched = instance.clone();
     switched.agent_name = Some(target.clone());
 
-    // A new backend starts a fresh session. Effort vocabularies are
-    // adapter-specific, so the old pick is dropped too.
+    // A new backend starts a fresh session. Effort and mode vocabularies are
+    // adapter-specific, so the old picks are dropped too. A yolo session keeps
+    // its mode: clearing it would fall back to the new agent's bypass mode.
     let request = SpawnRequest {
         account: crate::server::acp_reconciler::launch_account(&switched),
         launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
@@ -1213,6 +1217,11 @@ pub async fn switch_acp_agent(
         model: model.clone(),
         effort: None,
         effort_explicit: false,
+        acp_mode_id: if instance.yolo_mode {
+            instance.acp_mode_id.clone()
+        } else {
+            None
+        },
         model_config: Default::default(),
         stored_acp_session_id: None,
         fork_from: None,
@@ -1780,6 +1789,7 @@ mod tests {
                     event: Arc::new(event),
                     worker_generation: Some(old_epoch),
                     sidebar_status: Some(Status::Idle),
+                    recorded_at: None,
                 })
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(5), gate.arrived)
@@ -2973,8 +2983,11 @@ mod tests {
         use crate::session::test_support::isolate_app_dir;
         let profile = "default";
 
-        // (requested model, what both stores must hold afterwards)
-        for (requested, expected) in [(Some("gpt-5.6-sol"), Some("gpt-5.6-sol")), (None, None)] {
+        // (requested model, yolo, what both stores must hold afterwards)
+        for (requested, yolo, expected) in [
+            (Some("gpt-5.6-sol"), false, Some("gpt-5.6-sol")),
+            (None, true, None),
+        ] {
             let _tmp = isolate_app_dir();
             let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-model");
             inst.view = crate::session::View::Structured;
@@ -2982,6 +2995,8 @@ mod tests {
             inst.agent_name = Some("claude".to_string());
             inst.agent_model = Some("claude-fable-5-1".to_string());
             inst.acp_effort = Some("high".to_string());
+            inst.acp_mode_id = Some("plan".to_string());
+            inst.yolo_mode = yolo;
             inst.acp_session_id = Some("acp-old".to_string());
             let id = inst.id.clone();
             crate::server::test_support::seed_instances_on_disk_for_test(
@@ -3013,6 +3028,9 @@ mod tests {
             );
             assert_eq!(stored.acp_session_id, None);
             assert_eq!(stored.acp_effort, None);
+            // yolo keeps the explicit mode, else the new agent's bypass mode wins
+            let kept = yolo.then(|| "plan".to_string());
+            assert_eq!(stored.acp_mode_id, kept);
             assert!(stored.terminal_rebind_pending);
 
             let memory = state.instances.read().await;

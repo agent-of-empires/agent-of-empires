@@ -243,6 +243,7 @@ pub(crate) fn instance() -> Value {
         }],
     });
     let rest2 = json!({
+        "hidden_at": when,
         "terminal_info": {"created": true},
         "agent_session_id": "sid",
         "agent_session_binding": conversation,

@@ -198,6 +198,8 @@ pub(crate) struct StructuredSessionSpec {
     /// supervisor applies it after every worker (re)spawn. Stamped by the
     /// plugin host create path after host-side classification.
     pub acp_mode_id: Option<String>,
+    /// The caller's requested mode id, before derivation; hashed for create idempotency.
+    pub requested_mode_id: Option<String>,
     pub view: crate::session::View,
     pub agent_name: Option<String>,
     pub agent_model: Option<String>,
@@ -214,6 +216,8 @@ pub(crate) struct StructuredSessionSpec {
     /// Where the web wizard polls this create's stage and hook output.
     pub progress: Option<Arc<crate::server::create_progress::CreateProgress>>,
     pub cli: Option<crate::daemon::CliCreationOptions>,
+    /// When the create was requested; a batch shares one so its creates share one fetch.
+    pub requested: Option<std::time::Instant>,
 }
 
 /// Created session and transient warnings; HTTP row authority is the runtime snapshot.
@@ -384,6 +388,7 @@ pub(crate) async fn spawn_structured_session(
             parent_session_id,
             mcp_access,
             acp_mode_id,
+            requested_mode_id: _,
             view,
             agent_name,
             agent_model,
@@ -397,6 +402,7 @@ pub(crate) async fn spawn_structured_session(
             session_id,
             progress,
             cli,
+            requested,
         } = spec;
 
         // Blank resolves against the profile-merged config in the builder.
@@ -514,6 +520,7 @@ pub(crate) async fn spawn_structured_session(
             &branch_refs,
             &profile,
         )?;
+        plan.requested = requested;
         let instance = &mut plan.result.instance;
         let inherited_workspace = match fork_workspace {
             Some(workspace)
@@ -1619,6 +1626,7 @@ mod tests {
                 pending_initial_turn: None,
                 parent_session_id: None,
                 acp_mode_id: None,
+                requested_mode_id: None,
                 view: crate::session::View::Terminal,
                 agent_name: Some(tool.into()),
                 agent_model: None,
@@ -1632,6 +1640,7 @@ mod tests {
                 fork_workspace: None,
                 session_id: None,
                 progress: Some(progress.clone()),
+                requested: None,
                 cli: None,
             };
             let result = spawn_structured_session(&state.session_service, spec).await;
@@ -1789,6 +1798,7 @@ mod tests {
                 parent_session_id: None,
                 mcp_access: None,
                 acp_mode_id: None,
+                requested_mode_id: None,
                 view: crate::session::View::Terminal,
                 agent_name: None,
                 agent_model: None,
@@ -1800,6 +1810,7 @@ mod tests {
                 mcp_toggles: Default::default(),
                 fork_workspace: None,
                 progress: None,
+                requested: None,
                 cli: None,
             };
             let create = tokio::spawn({
@@ -2076,6 +2087,7 @@ mod tests {
                 parent_session_id: None,
                 mcp_access: None,
                 acp_mode_id: None,
+                requested_mode_id: None,
                 view: crate::session::View::Terminal,
                 agent_name: None,
                 agent_model: None,
@@ -2088,6 +2100,7 @@ mod tests {
                 fork_workspace: None,
                 session_id: None,
                 progress: Some(Arc::clone(&progress)),
+                requested: None,
                 cli: Some(crate::daemon::CliCreationOptions {
                     parent: None,
                     projects: Vec::new(),

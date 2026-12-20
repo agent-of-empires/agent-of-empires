@@ -11,7 +11,7 @@ Host architecture and security boundaries. Plugin authors want [Writing plugins]
 | Install and update | `install.rs`, `fetch.rs`, `lockfile.rs` |
 | Discovery | `discover.rs`, `featured.rs`, `update_check.rs` |
 | Worker launch and supervision | `launch.rs`, `host.rs`, `protocol.rs` |
-| Worker RPCs | `host_api.rs`, `session_api.rs` |
+| Worker RPCs | `host_api.rs`; session calls through `session_rpc.rs` to `src/server/plugin_session_api.rs` |
 | Provider-native integrations | `src/plugin/agent_integration.rs`, `src/session/instance/status_update.rs` |
 | Host-rendered UI state | `ui_state.rs` |
 | Automation policy | `automation_policy.rs` |

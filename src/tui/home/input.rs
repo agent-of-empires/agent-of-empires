@@ -44,6 +44,7 @@ const DOUBLE_CLICK_THRESHOLD: std::time::Duration = std::time::Duration::from_mi
 /// resolve which one the cursor is on here instead of repeating the path checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarSection {
+    Hidden,
     Trash,
     Archived,
 }
@@ -1934,6 +1935,9 @@ impl HomeView {
             }
             return true;
         }
+        if self.new_dialog.is_some() && self.handle_info_dialog_click(col, row) {
+            return true;
+        }
         if let Some(dialog) = &mut self.new_dialog {
             if let Some(result) = dialog.handle_click(col, row) {
                 self.pending_dialog_click_action = self.apply_new_dialog_result(result);
@@ -2008,10 +2012,7 @@ impl HomeView {
             let _ = view.handle_click(col, row);
             return true;
         }
-        if let Some(dialog) = &self.info_dialog {
-            if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
-                self.dismiss_info_dialog();
-            }
+        if self.handle_info_dialog_click(col, row) {
             return true;
         }
         if let Some(view) = &mut self.connections_view {
@@ -2297,6 +2298,16 @@ impl HomeView {
         }
     }
 
+    fn handle_info_dialog_click(&mut self, col: u16, row: u16) -> bool {
+        let Some(dialog) = &self.info_dialog else {
+            return false;
+        };
+        if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
+            self.dismiss_info_dialog();
+        }
+        true
+    }
+
     /// Act on a new-session dialog result, from a key or a click.
     fn apply_new_dialog_result(&mut self, result: DialogResult<NewSessionData>) -> Option<Action> {
         match result {
@@ -2324,6 +2335,9 @@ impl HomeView {
             // The creation already continues once the sent answer is saved.
             DialogResult::Submit(_) if self.pending_extension_decision.is_some() => None,
             DialogResult::Submit(data) => {
+                if self.refuse_missing_creation_profile(&data.profile) {
+                    return None;
+                }
                 // Check if the tool uses hooks and user hasn't acknowledged yet
                 let tool_name = if data.tool.is_empty() {
                     "claude".to_string()
@@ -3264,6 +3278,13 @@ impl HomeView {
                         } else {
                             Some(name)
                         };
+                        if profile
+                            .as_deref()
+                            .is_some_and(|name| self.session_feed.applied_profile_missing(name))
+                        {
+                            self.show_profile_picker();
+                            return None;
+                        }
                         if let Err(e) = self.switch_profile(profile) {
                             tracing::error!(target: "tui.input", "Failed to switch profile: {}", e);
                         }
@@ -3947,6 +3968,10 @@ impl HomeView {
                     self.info_dialog = Some(InfoDialog::new("Snooze not changed", &e.to_string()));
                 }
             }
+            ActionId::ToggleHidden => match self.hide_target_at_cursor() {
+                Some(target) => self.change_hidden(target),
+                None => self.flash_status("Only sessions and groups can be hidden"),
+            },
             ActionId::ToggleUnread => {
                 if let Err(e) = self.toggle_unread_at_cursor() {
                     self.info_dialog = Some(InfoDialog::new("Unread not changed", &e.to_string()));
@@ -4005,6 +4030,9 @@ impl HomeView {
     }
 
     fn open_new_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -4234,6 +4262,9 @@ impl HomeView {
     /// path and group like "new from selection". Refuses with an info dialog when the
     /// agent can't fork or nothing is captured yet.
     pub(super) fn open_fork_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -4893,6 +4924,7 @@ impl HomeView {
                     // codebase disarms.
                     if crate::session::is_within_archived_section(path)
                         || crate::session::is_within_trash_section(path)
+                        || crate::session::is_hidden_section_path(path)
                     {
                         continue;
                     }
@@ -4921,6 +4953,7 @@ impl HomeView {
                 Item::Suggested { .. } => {}
             }
         }
+        entries.extend(self.selected_session_source_commands());
 
         // Tool session entries, sorted by name for stable palette ordering
         // (matches the tool picker dialog's alphabetical order).
@@ -5015,6 +5048,14 @@ impl HomeView {
             PaletteAction::ToolSession(tool_name) => self.activate_tool(tool_name, false),
             PaletteAction::OpenLink(url) => {
                 self.open_link(&url);
+                None
+            }
+            PaletteAction::OpenPluginLink { plugin_id, url } => {
+                if self.source_link_is_current(&url, Some(&plugin_id)) {
+                    self.open_record_link(&url);
+                } else {
+                    self.flash_status("That link is no longer available");
+                }
                 None
             }
             PaletteAction::OpenWebDashboard => {
@@ -5187,6 +5228,7 @@ impl HomeView {
                     self.selected_session = None;
                     if crate::session::is_within_archived_section(path)
                         || crate::session::is_within_trash_section(path)
+                        || crate::session::is_hidden_section_path(path)
                     {
                         // The synthetic Archived section (and its Project-mode
                         // sub-folders) is not a real group and cannot be renamed, deleted,
@@ -5470,6 +5512,10 @@ impl HomeView {
             self.toggle_trashed_section();
             return;
         }
+        if crate::session::is_hidden_section_path(path) {
+            self.toggle_hidden_section();
+            return;
+        }
         if self.group_by == GroupByMode::Project {
             let collapsed = self
                 .project_group_collapsed
@@ -5590,7 +5636,10 @@ impl HomeView {
         let Some(lease) = self.session_feed.native_input_lease() else {
             return false;
         };
-        live_send::send_key_oneshot(target, key, lease)
+        let Some(receipt) = &self.active_preview_cache().input_receipt else {
+            return false;
+        };
+        live_send::send_key_oneshot(target, receipt.clone(), key, lease)
     }
 
     /// The previewed agent's cursor when a mouse button event over the preview should go
@@ -5835,73 +5884,37 @@ impl HomeView {
             return None;
         }
         // The list and the pinned shelf render in two rects with their own scroll
-        // windows, so hit-testing mirrors the render split: the shelf holds the
-        // `flat_items` suffix `[list_len..]`, the list `[..list_len]`. Both recompute the
-        // renderer's scroll math, so a click resolves to the row under the pointer.
+        // windows, so a click resolves within the region it lands in.
         let list_len = self.shelf_start().unwrap_or(self.flat_items.len());
+        let at = Position::from((col, row));
+        let (region, rows, height) =
+            if self.shelf_inner_area.height > 0 && self.shelf_inner_area.contains(at) {
+                let shelf = self.shelf_inner_area;
+                (
+                    shelf,
+                    list_len..self.flat_items.len(),
+                    shelf.height as usize,
+                )
+            } else {
+                let inner = self.list_inner_area;
+                let search_rows = u16::from(self.search_bar_visible());
+                if !inner.contains(at) || row + search_rows >= inner.bottom() {
+                    return None;
+                }
+                (inner, 0..list_len, (inner.height - search_rows) as usize)
+            };
 
-        let shelf = self.shelf_inner_area;
-        if shelf.height > 0 && shelf.contains(Position::from((col, row))) {
-            let shelf_len = self.flat_items.len() - list_len;
-            let shelf_visible = shelf.height as usize;
-            let shelf_cursor = self
-                .cursor
-                .saturating_sub(list_len)
-                .min(shelf_len.saturating_sub(1));
-            let scroll = crate::tui::components::scroll::calculate_scroll(
-                shelf_len,
-                shelf_cursor,
-                shelf_visible,
-            );
-            let row_in = row.saturating_sub(shelf.y) as usize;
-            let row_offset = if scroll.has_more_above { 1 } else { 0 };
-            if row_in < row_offset {
-                return None;
-            }
-            let item_row = row_in - row_offset;
-            if item_row >= scroll.list_visible {
-                return None;
-            }
-            let idx = list_len + scroll.scroll_offset + item_row;
-            return (idx < self.flat_items.len()).then_some(idx);
-        }
-
-        let inner = self.list_inner_area;
-        if !inner.contains(Position::from((col, row))) {
-            return None;
-        }
-        let visible_height = if self.search_bar_visible() {
-            (inner.height as usize).saturating_sub(1)
-        } else {
-            inner.height as usize
-        };
-        if visible_height == 0 {
-            return None;
-        }
-        let row_in_inner = row.saturating_sub(inner.y) as usize;
-        if self.search_bar_visible() && row_in_inner + 1 == inner.height as usize {
-            return None;
-        }
-
-        // Cursor may sit in the shelf; clamp it into the list range so the
-        // list's scroll offset matches what the renderer computed.
-        let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let heights = self.list_row_heights(list_len);
-        let scroll = crate::tui::components::scroll::calculate_weighted_scroll(
-            &heights,
-            list_cursor,
-            visible_height,
-        );
-        let row_offset = if scroll.has_more_above { 1 } else { 0 };
-        if row_in_inner < row_offset {
-            return None;
-        }
+        let (scroll, heights) = self.region_scroll(rows.clone(), height);
+        let mut line =
+            ((row - region.y) as usize).checked_sub(usize::from(scroll.has_more_above))?;
         // A click on a subagent line resolves to its session row.
-        let mut line = row_in_inner - row_offset;
-        let window = scroll.scroll_offset..scroll.scroll_offset + scroll.list_visible;
-        for (abs_idx, height) in window.zip(&heights[scroll.scroll_offset..]) {
-            if line < *height {
-                return Some(abs_idx);
+        for (idx, height) in rows
+            .zip(heights)
+            .skip(scroll.scroll_offset)
+            .take(scroll.list_visible)
+        {
+            if line < height {
+                return Some(idx);
             }
             line -= height;
         }
@@ -5972,6 +5985,11 @@ impl HomeView {
                         Some(ContextMenuDialog::for_archived_section(anchor, *collapsed));
                     return true;
                 }
+                if crate::session::is_hidden_section_path(path) {
+                    self.context_menu =
+                        Some(ContextMenuDialog::for_hidden_section(anchor, *collapsed));
+                    return true;
+                }
             }
             if let super::Item::Session { id, .. } = &self.flat_items[idx] {
                 if let Some(inst) = self.get_instance(id).filter(|inst| inst.is_trashed()) {
@@ -5996,7 +6014,7 @@ impl HomeView {
             // just moved onto this row, so `project_group_at_cursor` reflects it.
             // Manual and synthetic group rows keep Rename/Delete.
             let project_label = self.project_group_at_cursor();
-            self.context_menu = Some(if let Some(label) = project_label {
+            let menu = if let Some(label) = project_label {
                 ContextMenuDialog::for_project_group(anchor, self.is_project_label_pinned(&label))
             } else if is_group {
                 ContextMenuDialog::for_group(anchor)
@@ -6040,11 +6058,23 @@ impl HomeView {
                 );
                 match &self.flat_items[idx] {
                     super::Item::Session { id, .. } => match self.get_instance(id) {
-                        Some(inst) => menu.with_mcp_access(id, inst.mcp_access),
+                        Some(inst) => {
+                            let links = self
+                                .session_source_links(inst)
+                                .into_iter()
+                                .map(|link| (link.menu_label(), link.url, link.plugin_id))
+                                .collect::<Vec<_>>();
+                            menu.with_mcp_access(id, inst.mcp_access)
+                                .with_source_links(links)
+                        }
                         None => menu,
                     },
                     _ => menu,
                 }
+            };
+            self.context_menu = Some(match self.hide_target_at_cursor() {
+                Some(target) => menu.with_hide(target),
+                None => menu,
             });
             return true;
         }
@@ -6107,6 +6137,13 @@ impl HomeView {
             .as_ref()
             .and_then(ContextMenuDialog::reach_target)
             .map(str::to_owned);
+        let source_link = match action {
+            ContextMenuAction::OpenSource(index) => menu.as_ref().and_then(|menu| {
+                menu.source_link(index)
+                    .map(|(url, plugin_id)| (url.to_owned(), plugin_id.map(str::to_owned)))
+            }),
+            _ => None,
+        };
         if let Some(target) = menu.as_ref().and_then(ContextMenuDialog::session_target) {
             let valid = target
                 .epoch
@@ -6192,6 +6229,19 @@ impl HomeView {
                 }
             }
             ContextMenuAction::Fork => self.open_fork_from_selection(),
+            ContextMenuAction::OpenSource(_) => {
+                if let Some((url, plugin_id)) = source_link {
+                    if self.source_link_is_current(&url, plugin_id.as_deref()) {
+                        if plugin_id.is_some() {
+                            self.open_record_link(&url);
+                        } else {
+                            self.open_link(&url);
+                        }
+                    } else {
+                        self.flash_status("That link is no longer available");
+                    }
+                }
+            }
             ContextMenuAction::SwitchView => self.prompt_switch_view_for_selected(),
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
             ContextMenuAction::AddProject => self.open_add_project_for_selected(),
@@ -6207,11 +6257,17 @@ impl HomeView {
             ContextMenuAction::RestoreAll => match self.section_at_cursor() {
                 Some(SidebarSection::Trash) => self.restore_all_from_trash(),
                 Some(SidebarSection::Archived) => self.unarchive_all(),
-                None => {}
+                Some(SidebarSection::Hidden) | None => {}
             },
+            ContextMenuAction::ToggleHidden => {
+                if let Some(target) = menu.and_then(ContextMenuDialog::into_hide_target) {
+                    self.change_hidden(target);
+                }
+            }
             ContextMenuAction::Restore => self.restore_selected_from_trash(),
             ContextMenuAction::RetryTrash => self.retry_selected_trash(),
             ContextMenuAction::ToggleSectionCollapse => match self.section_at_cursor() {
+                Some(SidebarSection::Hidden) => self.toggle_hidden_section(),
                 Some(SidebarSection::Trash) => self.toggle_trashed_section(),
                 Some(SidebarSection::Archived) => self.toggle_archived_section(),
                 None => {}
@@ -6228,6 +6284,8 @@ impl HomeView {
                     Some(SidebarSection::Trash)
                 } else if crate::session::is_archived_section_path(path) {
                     Some(SidebarSection::Archived)
+                } else if crate::session::is_hidden_section_path(path) {
+                    Some(SidebarSection::Hidden)
                 } else {
                     None
                 }
@@ -6240,6 +6298,9 @@ impl HomeView {
     /// info dialog while a session is being created, the no-agents dialog when no tool is
     /// available, otherwise the full dialog. Shared by `'n'` and the empty-sidebar click.
     pub(super) fn open_new_session_dialog(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         self.open_new_session_dialog_with(self.dialog_tools());
     }
 
@@ -7850,7 +7911,8 @@ impl HomeView {
             return false;
         };
         let lock_lost = worker.lock_lost();
-        if !lock_lost && !worker.pinned_pane_lost() {
+        let shell_took_over = worker.shell_took_over();
+        if !lock_lost && !worker.pane_lost() && !shell_took_over {
             return false;
         }
         let Some(state) = self.live_send.clone() else {
@@ -7864,7 +7926,11 @@ impl HomeView {
             self.teardown_live_send();
             self.info_dialog = Some(InfoDialog::new(
                 "Live mode ended",
-                "Can no longer confirm the agent in the original pane.",
+                if shell_took_over {
+                    "The agent is gone. Its pane now runs a shell."
+                } else {
+                    "Can no longer confirm the agent in the original pane."
+                },
             ));
             return true;
         }

@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { NavigationType } from "react-router-dom";
 import { SettingsView } from "../SettingsView";
+import { fetchSettings } from "../../lib/api";
 
 const { SETTINGS } = vi.hoisted(() => ({
   SETTINGS: { sandbox: {}, updates: {}, acp: {}, session: {}, systemd: {}, logging: {}, theme: { name: "zinc" } },
@@ -92,16 +94,53 @@ describe("SettingsView navigation", () => {
     expect(heading()).toBe("Notifications");
   });
 
-  it("a hand-written row hit opens its page and scrolls to and highlights the row", async () => {
+  it.each([
+    ["layout", "tree file", "diff-tree"],
+    ["devices", "sign out", "connected-devices"],
+  ])("a hand-written row hit opens %s and scrolls to and highlights the row", async (tab, query, id) => {
     const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-    const { onSelectTab } = renderView("layout");
+    const { onSelectTab } = renderView(tab);
     // The box is disabled until the schema loads.
-    fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "tree file" } });
-    fireEvent.click(await screen.findByTestId("settings-search-hit-row-diff-tree"));
-    expect(onSelectTab).toHaveBeenCalledWith("layout");
-    const row = document.querySelector('[data-settings-anchor="diff-tree"]')!;
+    fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: query } });
+    fireEvent.click(await screen.findByTestId(`settings-search-hit-row-${id}`));
+    expect(onSelectTab).toHaveBeenCalledWith(tab);
+    const row = await waitFor(() => {
+      const el = document.querySelector(`[data-settings-anchor="${id}"]`);
+      expect(el).not.toBeNull();
+      return el!;
+    });
     await waitFor(() => expect(scroll.mock.contexts).toContain(row));
     expect(row.classList.contains("animate-settings-highlight")).toBe(true);
+    scroll.mockRestore();
+  });
+
+  // #6408: a reveal waiting on its row belongs to the jump's entry; Back to an earlier one drops it.
+  it("Back to an earlier entry of the same page drops a row hit whose row is still loading", async () => {
+    const settings = Promise.withResolvers<typeof SETTINGS>();
+    vi.mocked(fetchSettings).mockReturnValueOnce(settings.promise as never);
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    const view = (historyKey: string, navigationType: NavigationType) => (
+      <SettingsView
+        onClose={() => {}}
+        tab="layout"
+        onSelectTab={() => {}}
+        onServerAboutRefresh={() => {}}
+        historyKey={historyKey}
+        navigationType={navigationType}
+      />
+    );
+    const { rerender } = render(view("first", NavigationType.Push));
+    await screen.findByText("Loading settings...");
+    fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "side-by-side" } });
+    fireEvent.click(await screen.findByTestId("settings-search-hit-row-diff-split"));
+    // The jump opens its own Layout entry, then Back returns to the first one.
+    rerender(view("jump", NavigationType.Push));
+    rerender(view("first", NavigationType.Pop));
+    await act(async () => settings.resolve(SETTINGS));
+    const row = await waitFor(() => document.querySelector('[data-settings-anchor="diff-split"]')!);
+    await act(() => new Promise((r) => requestAnimationFrame(r)));
+    expect(row.classList.contains("animate-settings-highlight")).toBe(false);
+    expect(scroll.mock.contexts).not.toContain(row);
     scroll.mockRestore();
   });
 

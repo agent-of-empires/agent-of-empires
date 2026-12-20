@@ -1,7 +1,7 @@
 // Sidebar chrome: resize handle and compact rail, empty state, and the naming actions.
 
 import type { Page } from "@playwright/test";
-import { test, expect, installDefaultMocks } from "./helpers/mockedTest";
+import { test, expect } from "./helpers/mockedTest";
 import { installSidebarMocks, type MockSessionInput } from "./helpers/sidebarMocks";
 import { dragSidebarHandle } from "./helpers/sidebar";
 
@@ -116,8 +116,6 @@ test("empty sidebar shows a hint that opens the wizard, and hides it once a sess
   await empty.getByRole("button", { name: "New session" }).click();
   await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
 
-  await page.unrouteAll({ behavior: "ignoreErrors" });
-  await installDefaultMocks(page);
   await openSidebar(page, [{ id: "s-a", title: "alpha", project_path: "/tmp/repo", branch: "feature/a" }]);
   await expect(page.locator(ROW)).toHaveCount(1);
   await expect(page.getByTestId("sidebar-empty-state")).toHaveCount(0);

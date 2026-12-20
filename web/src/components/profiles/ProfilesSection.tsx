@@ -23,6 +23,7 @@ import {
   BUTTON_SECONDARY,
   BUTTON_SECONDARY_SM,
   INPUT,
+  SECTION_HEADING,
 } from "../../lib/surfaces";
 import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
 import { ProfileDescriptionField, type DraftState } from "./ProfileDescriptionField";
@@ -629,7 +630,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
 
             {shown && editTabsError && (
               <div>
-                <h4 className="text-[15px] md:text-sm font-semibold text-text-primary mb-2">Edit configuration</h4>
+                <h4 className={`${SECTION_HEADING} mb-2.5`}>Edit configuration</h4>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm text-status-error-text">{editTabsError.message}</span>
                   <button type="button" onClick={editTabsError.retry} className={BUTTON_SECONDARY_SM}>
@@ -641,7 +642,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
 
             {shown && !editTabsError && editTabs.length > 0 && (
               <div>
-                <h4 className="text-[15px] md:text-sm font-semibold text-text-primary mb-2">Edit configuration</h4>
+                <h4 className={`${SECTION_HEADING} mb-2.5`}>Edit configuration</h4>
                 <div className="flex flex-wrap gap-2">
                   {editTabs.map((tab) => (
                     <button
@@ -666,7 +667,12 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
             {shown && <HooksReadOnlyPanel groups={buildEffectiveHooks(profileSettings?.hooks, globalHooks)} />}
 
             {shown && (
-              <McpToggles key={shown.name} scope={{ layer: "profile", profile: shown.name }} readOnly={readOnly} />
+              <McpToggles
+                key={shown.name}
+                scope={{ layer: "profile", profile: shown.name }}
+                readOnly={readOnly}
+                settingsHeading
+              />
             )}
           </div>
         </div>

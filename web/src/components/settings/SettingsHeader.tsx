@@ -1,11 +1,14 @@
 import { ChevronLeft } from "lucide-react";
+import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
+import { pageBackRef } from "../../lib/pageBackFocus";
 import { SettingsSearch } from "./SettingsSearch";
+import { ErrorCount } from "../ErrorBar";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import type { SettingsSearchHit } from "./settingsSearchIndex";
 import type { SidebarItem } from "./settingsSidebar";
-import { SETTINGS_TITLE_ID } from "./settingsSubPage";
+import { SETTINGS_BACK_EVENT, SETTINGS_TITLE_ID } from "./settingsSubPage";
 
 interface Props {
   onClose: () => void;
@@ -57,6 +60,12 @@ export function SettingsHeader({
   backLabel,
 }: Props) {
   const slot = useHeaderPageSlot();
+  const goBack = onBackToList ?? onClose;
+  useEffect(() => {
+    if (slot) return;
+    window.addEventListener(SETTINGS_BACK_EVENT, goBack);
+    return () => window.removeEventListener(SETTINGS_BACK_EVENT, goBack);
+  }, [slot, goBack]);
   if (slot) {
     return createPortal(
       <>
@@ -74,8 +83,10 @@ export function SettingsHeader({
       className="shrink-0 bg-surface-900 flex flex-wrap items-center gap-x-3 gap-y-3 px-4 pt-3 pb-3"
     >
       <button
+        // Only the Back that closes Settings has a twin in the wide header.
+        ref={onBackToList ? undefined : pageBackRef}
         type="button"
-        onClick={onBackToList ?? onClose}
+        onClick={goBack}
         aria-label={onBackToList ? (backLabel ?? "All settings") : "Back"}
         className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
       >
@@ -89,6 +100,9 @@ export function SettingsHeader({
         {onBackToList ? sectionLabel : "Settings"}
       </h1>
       <SaveState saving={saving} saveError={saveError} />
+      <div className="ml-auto empty:hidden">
+        <ErrorCount />
+      </div>
       {/* The list's search takes its own row under the title; a section page drops it. */}
       <div className={`basis-full ${onBackToList ? "hidden" : ""}`}>
         <SettingsSearch schema={schema} sidebar={sidebar} loading={schemaLoading} onJump={onSearchJump} />

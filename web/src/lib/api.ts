@@ -187,6 +187,29 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T | null> 
 
 // --- Sessions ---
 
+/**
+ * `GET /api/sessions/{id}/surfaces`: what this Session's runtime can serve a Client.
+ * Each capability is `worker` where the Daemon carries it, `plugin` where the agent's
+ * integration observes or answers it, and `none` where nothing does.
+ */
+export interface SessionSurfaces {
+  runtime: "pane" | "worker";
+  /** Absent on a worker runtime, whose agent is a piped adapter with no terminal. */
+  terminal: { keys: boolean; live_send: string; attachment: string } | null;
+  structured: {
+    transcript: "worker" | "plugin" | "none";
+    prompt: "worker" | "plugin" | "none";
+    plan: "worker" | "plugin" | "none";
+    approvals: "control" | "plugin" | "none";
+    keys: boolean;
+  };
+}
+
+/** Read-only, so it also works under `--read-only`. Null when the read failed. */
+export function fetchSessionSurfaces(id: string, signal?: AbortSignal): Promise<SessionSurfaces | null> {
+  return fetchJson<SessionSurfaces>(`/api/sessions/${encodeURIComponent(id)}/surfaces`, { signal });
+}
+
 export interface RuntimeCursor {
   epoch: string;
   revision: bigint;
@@ -231,8 +254,12 @@ export interface SessionsEnvelope {
   sidebar_view?: SidebarView;
   /** Each profile's Group paths in the Custom order of its Group headers. */
   group_order?: Record<string, string[]>;
+  /** Each profile's hidden Groups with no hidden Group above them, those without Sessions included. */
+  hidden_groups?: Record<string, string[]>;
   /** Trashed rows in the whole snapshot; the list itself omits them. */
   trashed_count?: number;
+  /** The Daemon couldn't read everything, so a Session missing here may still exist. */
+  incomplete?: boolean;
   cursor: RuntimeCursor;
 }
 
@@ -981,6 +1008,8 @@ export async function fetchPluginDetails(source: string): Promise<PluginDetailRe
 export interface PluginUpdateUiView {
   slot: string;
   id: string;
+  /** The command a page's terminal view runs on the host. */
+  terminal?: string;
 }
 
 /** One changelog item between the installed and target version: a release's
@@ -1051,6 +1080,11 @@ export interface PluginAgentProfile {
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
   free_text_options?: FreeTextOptions | null;
+  clear_aliases?: string[];
+  compact_aliases?: string[];
+  clear_requires_driven_reset?: boolean | null;
+  yolo_mode_id?: string | null;
+  legacy_mode_fallback?: boolean | null;
 }
 
 export interface PluginAcpDeclaration {
@@ -1067,7 +1101,7 @@ export interface PluginAcpDeclaration {
   adapter_args?: string[];
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
-  profile?: { modes?: { id: string; approval_class: string }[] };
+  profile?: { modes?: { id: string; approval_class: string }[]; initial_mode?: string };
   failure_policy: "neutral_boot" | "refuse";
 }
 
@@ -1075,6 +1109,16 @@ export interface PluginAgentPaneRule {
   status: "running" | "waiting" | "idle" | "error";
   contains?: string;
   regex?: string;
+}
+
+export interface PluginAgentSandboxMount {
+  host_dir: string;
+  container_dir: string;
+  copy_files?: string[];
+  copy_dirs?: string[];
+  preserve_files?: string[];
+  follow_imports_in?: string[];
+  home_seed_files?: { name: string; seed: string }[];
 }
 
 export interface PluginAgentIntegration {
@@ -1087,6 +1131,7 @@ export interface PluginAgentIntegration {
   detection?: { mode: "native_only" | "native_or_pane"; pane?: PluginAgentPaneRule[] };
   profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
+  sandbox_mounts?: PluginAgentSandboxMount[];
 }
 
 /** Structured disclosure for a capability-expanding plugin update, mirroring the
@@ -1323,6 +1368,8 @@ export type PluginUiSlot =
  *  `slot`; the dashboard renders it (no plugin code runs here). */
 export interface PluginUiEntry {
   plugin_id: string;
+  /** The plugin's manifest display name, resolved by the Daemon when present. */
+  plugin_name?: string;
   slot: PluginUiSlot;
   id: string;
   session_id?: string;
@@ -1374,6 +1421,10 @@ export interface PluginUiState {
   pages?: PluginPage[];
   /** Mutation counter per plugin, then per scope (session id, or `""` for global). Absent on older daemons. */
   revisions?: Record<string, Record<string, number>>;
+  /** Changes when the active plugin registry changes, even without new entries. Absent on older daemons. */
+  registry_revision?: number;
+  /** Changes when the effective configuration changes, even without new entries. Absent on older daemons. */
+  config_revision?: number;
 }
 
 /** A plugin's sessions in its worker's `sessions.list` row shape; null unless it declares `session.read`. */
@@ -1813,6 +1864,8 @@ export interface ServerAbout {
    *  web UI; cross-device since it lives in config.toml. */
   acp_show_tool_durations: boolean;
   acp_wrap_tool_output: boolean;
+  /** Resolved `acp.show_message_times`: whether the Structured view shows when each message was sent. */
+  acp_show_message_times: boolean;
   /** Active-profile event retention cap; 0 is unlimited. Also bounds client activity. */
   acp_replay_events: number;
   /** Resolved `acp.compaction_reminder` from the active profile's
@@ -1855,9 +1908,10 @@ export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {
   return fetchJson<ServerAbout>("/api/about", { signal });
 }
 
-/** The current daemon run's id, read fresh right before a create's first send. */
-export async function fetchCreateBootId(): Promise<string | null> {
-  return (await fetchAbout())?.create_boot_id ?? null;
+/** The current daemon run and the Profile it serves, read fresh right before a create's first send. */
+export async function fetchCreateOrigin(): Promise<{ bootId: string | null; profile?: string }> {
+  const about = await fetchAbout();
+  return { bootId: about?.create_boot_id ?? null, profile: about?.profile };
 }
 
 export interface TelemetryStatus {
@@ -3755,6 +3809,28 @@ export async function setSessionIgnored(id: string, ignored: boolean): Promise<S
     return await sessionUpdate(id, "ignored", jsonInit("PATCH", { ignored }));
   } catch {
     return null;
+  }
+}
+
+/** Hide or unhide a Session in the Hidden section. Placement only: it still runs, notifies and takes sends. */
+export async function setSessionHidden(id: string, hidden: boolean): Promise<SessionResponse | null> {
+  try {
+    return await sessionUpdate(id, "hidden", jsonInit("PATCH", { hidden }));
+  } catch {
+    return null;
+  }
+}
+
+/** Hides or unhides the Group `path` in `profile`, with every Session under it. */
+export async function setGroupHidden(profile: string, path: string, hidden: boolean): Promise<boolean> {
+  try {
+    const res = await fetch("/api/groups/hide", {
+      ...jsonInit("PATCH", { group: { profile, path }, hidden }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    return res.ok;
+  } catch {
+    return false;
   }
 }
 

@@ -584,10 +584,81 @@ pub(crate) fn observe_pane(
     let pane = panes
         .first()
         .ok_or_else(|| anyhow::anyhow!("pane identity unavailable"))?;
-    let mut command = crate::tmux::tmux_query_command();
+    observe_pane_target(
+        crate::tmux::tmux_query_command(),
+        session_name,
+        pane,
+        deadline,
+    )
+    .map(Some)
+}
+
+pub(crate) fn observe_input_pane(
+    session_name: &str,
+    pane: &str,
+    deadline: &crate::tmux::TmuxCommandDeadline,
+) -> Result<crate::session::LegacyToolObservation> {
+    let (first, state, _) =
+        observe_pane(session_name, deadline)?.ok_or(crate::tmux::InputTargetChanged)?;
+    if pane == first.identity.pane_id {
+        anyhow::ensure!(state == PaneProbe::Alive, crate::tmux::InputTargetChanged);
+        return Ok(first);
+    }
+    let selected = observe_pane_target(
+        crate::tmux::tmux_query_command_for_socket(&first.server.socket),
+        session_name,
+        pane,
+        deadline,
+    );
+    let (selected, state, _) = match selected {
+        Err(error) if !error.is::<crate::tmux::InputTargetChanged>() => {
+            let mut list = crate::tmux::tmux_query_command_for_socket(&first.server.socket);
+            list.args([
+                "list-panes",
+                "-s",
+                "-t",
+                &first.identity.session_id,
+                "-F",
+                "#{pane_id}",
+            ]);
+            if let Ok(output) = deadline.run(&mut list) {
+                if output.status.success() {
+                    let ids = String::from_utf8_lossy(&output.stdout);
+                    let valid_id = |id: &str| {
+                        id.strip_prefix('%').is_some_and(|suffix| {
+                            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                        })
+                    };
+                    if !ids.is_empty()
+                        && ids.lines().all(valid_id)
+                        && !ids.lines().any(|id| id == pane)
+                    {
+                        return Err(crate::tmux::InputTargetChanged.into());
+                    }
+                }
+            }
+            return Err(error);
+        }
+        other => other?,
+    };
+    anyhow::ensure!(
+        state == PaneProbe::Alive
+            && selected.identity.session_id == first.identity.session_id
+            && selected.server == first.server,
+        crate::tmux::InputTargetChanged
+    );
+    Ok(selected)
+}
+
+fn observe_pane_target(
+    mut command: std::process::Command,
+    session_name: &str,
+    pane: &str,
+    deadline: &crate::tmux::TmuxCommandDeadline,
+) -> Result<(crate::session::LegacyToolObservation, PaneProbe, bool)> {
     command.args([
-        "display-message", "-p", "-t", pane,
-        "#{n:socket_path}|#{socket_path}|#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{pane_current_command}|#{pane_start_command}",
+        "display-message", "-p", "-t", &format!("={session_name}:.{pane}"),
+        "#{n:socket_path}|#{socket_path}|#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{pane_current_command}|#{pane_start_command}",
     ]);
     let output = deadline.run(&mut command)?;
     anyhow::ensure!(output.status.success(), "physical pane inspection failed");
@@ -604,9 +675,9 @@ pub(crate) fn observe_pane(
         .get(length..)
         .and_then(|rest| rest.strip_prefix('|'))
         .ok_or_else(|| anyhow::anyhow!("malformed tmux socket field"))?;
-    let mut parts = suffix.splitn(7, '|');
-    let fields: [Option<&str>; 7] = std::array::from_fn(|_| parts.next());
-    let [Some(session_id), Some(pane_id), Some(pane_pid), Some(server_pid), Some(dead), Some(current_command), Some(start_command)] =
+    let mut parts = suffix.splitn(8, '|');
+    let fields: [Option<&str>; 8] = std::array::from_fn(|_| parts.next());
+    let [Some(observed_name), Some(session_id), Some(pane_id), Some(pane_pid), Some(server_pid), Some(dead), Some(current_command), Some(start_command)] =
         fields
     else {
         bail!("malformed physical pane observation");
@@ -619,9 +690,10 @@ pub(crate) fn observe_pane(
             "invalid physical pane identity"
         );
     }
+    anyhow::ensure!(!socket.is_empty(), "physical tmux socket unavailable");
     anyhow::ensure!(
-        pane_id == pane && !socket.is_empty(),
-        "physical pane changed during inspection"
+        observed_name == session_name && pane_id == pane,
+        crate::tmux::InputTargetChanged
     );
     let state = classify_pane_probe(true, dead, &[]);
     anyhow::ensure!(
@@ -656,7 +728,7 @@ pub(crate) fn observe_pane(
         current_command,
         start_command.contains(PANE_ENV_FILE_PREFIX),
     );
-    Ok(Some((observation, state, shell)))
+    Ok((observation, state, shell))
 }
 
 /// Fresh observation of the pane this launch created. None means ownership changed.
@@ -739,7 +811,7 @@ pub(crate) fn probe_owned_pane(
     let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
     command.args([
         "display-message", "-p", "-t", &expected.identity.pane_id,
-        "#{n:socket_path}|#{socket_path}|#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{session_windows}|#{window_panes}|#{window_linked}|#{pane_current_command}|#{pane_start_command}",
+        "#{n:socket_path}|#{socket_path}|#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{session_windows}|#{window_panes}|#{window_linked}|#{window_linked_sessions}|#{pane_current_command}|#{pane_start_command}",
     ]);
     let output = deadline.run(&mut command)?;
     #[cfg(test)]
@@ -766,9 +838,9 @@ pub(crate) fn probe_owned_pane(
         .get(length..)
         .and_then(|rest| rest.strip_prefix('|'))
         .ok_or_else(|| anyhow::anyhow!("malformed tmux socket field"))?;
-    let mut parts = suffix.splitn(10, '|');
-    let fields: [Option<&str>; 10] = std::array::from_fn(|_| parts.next());
-    let [Some(session_id), Some(pane_id), Some(pane_pid), Some(server_pid), Some(dead), Some(windows), Some(panes), Some(linked), Some(command), Some(start_command)] =
+    let mut parts = suffix.splitn(11, '|');
+    let fields: [Option<&str>; 11] = std::array::from_fn(|_| parts.next());
+    let [Some(session_id), Some(pane_id), Some(pane_pid), Some(server_pid), Some(dead), Some(windows), Some(panes), Some(linked), Some(linked_sessions), Some(command), Some(start_command)] =
         fields
     else {
         bail!("malformed tmux pane observation");
@@ -778,7 +850,13 @@ pub(crate) fn probe_owned_pane(
         "1" => true,
         _ => bail!("inconclusive tmux window sharing"),
     };
-    let exclusive = (windows.parse::<u32>()?, panes.parse::<u32>()?) == (1, 1) && !linked;
+    // tmux 3.4 reports a grouped window only in the count, later versions only in the flag.
+    let exclusive = (
+        windows.parse::<u32>()?,
+        panes.parse::<u32>()?,
+        linked_sessions.parse::<u32>()?,
+    ) == (1, 1, 1)
+        && !linked;
     let pid: u32 = server_pid.parse()?;
     let probe = classify_pane_probe(true, dead, &[]);
     anyhow::ensure!(
@@ -842,8 +920,8 @@ pub(crate) fn remove_owned_pane(
         expected.server.pid,
         literal(&expected.server.socket)
     );
-    let exclusive =
-        "#{&&:#{==:#{session_windows},1},#{&&:#{==:#{window_panes},1},#{==:#{window_linked},0}}}";
+    let exclusive = "#{&&:#{&&:#{==:#{session_windows},1},#{==:#{window_panes},1}},\
+                     #{&&:#{==:#{window_linked},0},#{==:#{window_linked_sessions},1}}}";
     let ownership = format!("#{{&&:#{{&&:{session},{pane}}},#{{&&:{process},{server}}}}}");
     let condition = format!("#{{&&:{ownership},{exclusive}}}");
     let target = crate::tmux::Session::tmux_command_string_literal(&identity.session_id);
@@ -1312,10 +1390,12 @@ pub fn tmux_prefix_display() -> &'static str {
 /// Kill a session, accepting only confirmed session or server absence.
 /// Callers refresh the session cache after success.
 pub(crate) fn kill_session_if_present(name: &str) -> Result<()> {
-    let output = crate::tmux::tmux_query_command()
-        .args(["kill-session", "-t"])
-        .arg(format!("={name}"))
-        .output()?;
+    let output =
+        crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
+            "kill-session",
+            "-t",
+            &format!("={name}"),
+        ]))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let absent = crate::tmux::tmux_no_server_running(&output.stderr)

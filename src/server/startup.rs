@@ -832,7 +832,7 @@ pub(crate) async fn start_server(
                 // store; if either cannot open, workers still run but session RPCs
                 // answer service_unavailable (fail closed on limits, not open).
                 let plugin_db = app_dir.join("plugin_events.db");
-                let session_rpc =
+                let session_rpc: Option<Arc<dyn crate::plugin::session_rpc::SessionRpc>> =
                     match crate::plugin::automation_policy::AutomationPolicy::open(&plugin_db)
                         .context("automation policy store")
                         .and_then(|policy| {
@@ -842,16 +842,16 @@ pub(crate) async fn start_server(
                                     .context("message key store")?,
                             ))
                         }) {
-                        Ok((policy, message_keys)) => {
-                            Some(Arc::new(crate::plugin::session_api::SessionRpcDeps {
+                        Ok((policy, message_keys)) => Some(Arc::new(
+                            crate::server::plugin_session_api::SessionRpcDeps {
                                 session_service: Arc::clone(&session_service),
                                 policy: Arc::new(policy),
                                 message_keys,
                                 profile: profile.to_string(),
                                 cityhall_mode,
                                 acp_events_tx: acp_events_tx.clone(),
-                            }))
-                        }
+                            },
+                        )),
                         Err(e) => {
                             tracing::warn!(
                                 target: "plugin.host",
@@ -1191,6 +1191,7 @@ pub(crate) async fn start_server(
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
         web_plugin_sort: std::sync::Mutex::new(None),
+        replaced_binary: Default::default(),
         canonical_metadata: RwLock::new(canonical_metadata),
         canonical_health: RwLock::new(canonical_health),
         canonical_diagnostics: std::sync::RwLock::new(canonical_diagnostics),
@@ -2220,6 +2221,12 @@ mod tests {
 
         sync_passphrase_file(&path, Some("hunter2")).await;
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hunter2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         sync_passphrase_file(&path, None).await;
         assert!(!path.exists());

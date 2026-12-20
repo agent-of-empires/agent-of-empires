@@ -1,7 +1,9 @@
 import { useLayoutEffect, type ReactNode, type Ref } from "react";
 import { CAPTION } from "../../lib/surfaces";
+import type { PluginUpdateUiView } from "../../lib/api";
 import { CancelButton, CloseButton, ConfirmButton, ModalFrame } from "../Dialog";
 import { DIALOG_BODY, DIALOG_FOOTER } from "../../lib/surfaces";
+import { uniqueSlots } from "./uniqueSlots";
 
 interface Props {
   testId: string;
@@ -93,13 +95,34 @@ export function ModalSection({
 }
 
 export function BuildSteps({ steps, testId }: { steps: string[]; testId: string }) {
-  if (steps.length === 0) return null;
+  return <Commands label="Build commands (run as you, unsandboxed)" commands={steps} testId={testId} />;
+}
+
+/** The slots a plugin fills, and the commands its pages run in the terminal. */
+export function PluginUiDisclosure({ ui }: { ui: PluginUpdateUiView[] }) {
   return (
-    <ModalSection label="Build commands (run as you, unsandboxed)" warn testId={testId}>
+    <>
+      {ui.length > 0 && <ModalSection label="Dashboard UI slots">{uniqueSlots(ui)}</ModalSection>}
+      <Commands
+        label="Terminal views (run as you, unsandboxed, when opened)"
+        commands={ui.flatMap((u) => u.terminal ?? [])}
+        testId="plugin-terminal-views"
+      />
+    </>
+  );
+}
+
+function Commands({ label, commands, testId }: { label: string; commands: string[]; testId: string }) {
+  if (commands.length === 0) return null;
+  return (
+    <ModalSection label={label} warn testId={testId}>
       <ul className="space-y-0.5">
-        {steps.map((step, i) => (
-          <li key={i} className="font-mono text-[11px] md:text-meta text-text-secondary">
-            $ {step}
+        {commands.map((command, i) => (
+          <li
+            key={i}
+            className="font-mono text-[11px] md:text-meta text-text-secondary whitespace-pre-wrap break-words"
+          >
+            $ {command}
           </li>
         ))}
       </ul>

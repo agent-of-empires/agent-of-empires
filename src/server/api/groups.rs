@@ -12,7 +12,8 @@ use axum::{
 
 use super::AppState;
 use crate::daemon::{
-    ApiErrorCode, CollapseGroupBody, CreateGroupBody, GroupLocation, MoveGroupBody, RuntimeHealth,
+    ApiErrorCode, CollapseGroupBody, CreateGroupBody, GroupLocation, HideGroupBody, MoveGroupBody,
+    RuntimeHealth,
 };
 use crate::server::session_store::NativeSessionStore;
 use crate::session::{GroupMovePlan, GroupTree, Instance, SessionStore, Status};
@@ -69,6 +70,11 @@ fn check_siblings_structured(rows: &[Instance], parent: &str) -> Result<()> {
         })
         .try_for_each(check_structured)
 }
+
+/// Ends an update that would change nothing, before it writes.
+#[derive(Debug, thiserror::Error)]
+#[error("nothing to change")]
+struct AlreadyDone;
 
 fn check_row(row: &Instance, cityhall: bool) -> Result<()> {
     if cityhall {
@@ -269,6 +275,7 @@ pub async fn move_group(
                         "Source group no longer exists",
                     ));
                 }
+                tree.drop_unfinished_rename(&body.source.path, &body.target.path, rows);
                 if body.source.path != body.target.path && tree.group_exists(&body.target.path) {
                     return Err(reject(StatusCode::CONFLICT, "Target group already exists"));
                 }
@@ -330,6 +337,7 @@ enum GroupMetadataChange {
     /// Create the Group and move these Sessions into it, sorted and deduplicated.
     Create(Vec<String>),
     Collapse(bool),
+    Hide(bool),
 }
 
 async fn commit_group_metadata(
@@ -361,10 +369,11 @@ async fn commit_group_metadata(
     let (status, op) = match &change {
         GroupMetadataChange::Create(_) => (StatusCode::CREATED, "group created"),
         GroupMetadataChange::Collapse(_) => (StatusCode::OK, "group collapsed"),
+        GroupMetadataChange::Hide(_) => (StatusCode::OK, "group hidden"),
     };
     let members: &[String] = match &change {
         GroupMetadataChange::Create(ids) => ids,
-        GroupMetadataChange::Collapse(_) => &[],
+        GroupMetadataChange::Collapse(_) | GroupMetadataChange::Hide(_) => &[],
     };
     let mut submission_guards = Vec::with_capacity(members.len());
     let mut instance_guards = Vec::with_capacity(members.len());
@@ -384,7 +393,7 @@ async fn commit_group_metadata(
     let worker_state = state.clone();
     let committed = tokio::task::spawn_blocking(move || -> Result<()> {
         let store = NativeSessionStore::open(worker_state.clone(), &group.profile, None)?;
-        (&store as &dyn SessionStore).update(|rows, groups| {
+        let updated = (&store as &dyn SessionStore).update(|rows, groups| {
             if worker_state.cityhall_mode
                 && rows
                     .iter()
@@ -428,10 +437,20 @@ async fn commit_group_metadata(
                     }
                     tree.set_collapsed(&group.path, collapsed);
                 }
+                GroupMetadataChange::Hide(hidden) => {
+                    if !tree.group_exists(&group.path) {
+                        return Err(reject(StatusCode::NOT_FOUND, "Group no longer exists"));
+                    }
+                    if tree.group_hidden_at(&group.path).is_some() == hidden {
+                        return Err(AlreadyDone.into());
+                    }
+                    tree.set_hidden(&group.path, hidden);
+                }
             }
             *groups = tree.get_all_groups();
             Ok(())
-        })
+        });
+        updated.or_else(|error| error.downcast::<AlreadyDone>().map(|AlreadyDone| ()))
     })
     .await;
     drop(instance_guards);
@@ -498,6 +517,22 @@ pub async fn collapse_group(
         GroupMetadataChange::Collapse(body.collapsed),
     )
     .await
+}
+
+/// Hide or unhide a group: it and every session under it, later ones included,
+/// move to the Hidden section.
+pub async fn hide_group(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<HideGroupBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    commit_group_metadata(state, body.group, GroupMetadataChange::Hide(body.hidden)).await
 }
 
 pub async fn delete_group(
@@ -1226,8 +1261,13 @@ fn apply_canonical_reorder(
             };
             check_row(&rows[anchor], cityhall)?;
             // In place, the move commits only the header and row orders it carries.
+            // No carry enters or leaves the Hidden section, where rows sit apart from their group.
+            let hidden = |path: &str| crate::session::hiding_group(path, groups).is_some();
             if destination.as_ref().is_some_and(|destination| {
                 destination == source_group
+                    || rows[anchor].is_hidden()
+                    || hidden(source_group)
+                    || hidden(destination)
                     || !(destination.is_empty()
                         || groups.iter().any(|group| &group.path == destination)
                         || rows.iter().any(|row| {

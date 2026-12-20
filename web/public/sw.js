@@ -29,11 +29,15 @@ self.addEventListener("activate", (e) => {
 const OFFLINE_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#1f1f1f"><title>Agent of Empires: offline</title>
-<style>html,body{height:100%;margin:0;background:#1f1f1f;color:#e5e5e5;font:16px/1.5 system-ui,-apple-system,sans-serif}
+<style>html,body{height:100%;margin:0;background:var(--color-surface-900,#1f1f1f);color:var(--color-text-primary,#e5e5e5);font:16px/1.5 system-ui,-apple-system,sans-serif}
 main{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center}
-h1{font-size:20px;margin:0}p{margin:0;color:#a3a3a3;max-width:22rem}
-button{margin-top:8px;height:44px;padding:0 24px;border:0;border-radius:10px;background:#f59e0b;color:#1f1f1f;font:600 15px system-ui,sans-serif}</style>
-</head><body><main><h1>Can't reach Agent of Empires</h1>
+h1{font-size:20px;margin:0}p{margin:0;color:var(--color-text-muted,#a3a3a3);max-width:22rem}
+button{margin-top:8px;height:44px;padding:0 24px;border:0;border-radius:10px;background:#f59e0b;color:#1f1f1f;font:600 15px system-ui,sans-serif}
+#top-edge{position:fixed;inset:0 0 auto;height:12px;pointer-events:none;background-color:var(--color-surface-900,#1f1f1f);-webkit-background-clip:text;background-clip:text}</style>
+<script>try{const t=JSON.parse(localStorage.getItem("aoe-resolved-theme")),v=t.web.cssVars,r=document.documentElement;
+for(const k in v)r.style.setProperty(k,v[k]);r.style.colorScheme=t.appearance;
+document.querySelector('meta[name="theme-color"]').content=v["--color-surface-900"]||"#1f1f1f"}catch{}</script>
+</head><body><div id="top-edge" aria-hidden="true"></div><main><h1>Can't reach Agent of Empires</h1>
 <p>This device is offline or the Daemon is not answering. Your sessions keep running.</p>
 <button onclick="location.reload()">Try again</button></main>
 <script>addEventListener("online",()=>location.reload())</script></body></html>`;
@@ -99,7 +103,8 @@ self.addEventListener("fetch", (e) => {
 // payload goes to it as an in-app toast instead of an OS notification. Not on
 // Apple's push service: WebKit revokes the subscription after a few pushes that
 // show no notification, so those always show one. The server likewise never
-// sends silent "clear" pushes to Apple endpoints.
+// sends silent "clear" pushes to Apple endpoints. A plugin can also ask for no
+// toast (`toast: false`), which shows the OS notification instead.
 // Per-tag high-water mark of the latest seq we've shown or cleared. Lets an
 // out-of-order older notify (delivered AFTER a newer clear) be dropped instead
 // of resurrecting a handled request's notification: getNotifications only sees
@@ -168,6 +173,12 @@ async function mustShowNotification() {
   }
 }
 
+// Two notifications about one item share a link, and a plugin page moves on without changing the address. With the seq
+// in it, the address is never one that a window already has, so each tap loads the link.
+function tapUrl({ url, seq }) {
+  return url && seq != null && url.includes("?link=") ? `${url}&push=${seq}` : url || "/";
+}
+
 // Apple revokes after silent pushes, so there a stale notice is shown under its own tag, keeping the newer one, and
 // closed at once.
 async function handleStale(tag, title) {
@@ -230,7 +241,7 @@ self.addEventListener("push", (event) => {
     renotify: true,
     // Store tag + seq so a later "clear" push can match this notification
     // and the seq guard can avoid closing it if a newer one supersedes it.
-    data: { url: payload.url || "/", tag: payload.tag, seq: payload.seq },
+    data: { url: tapUrl(payload), tag: payload.tag, seq: payload.seq },
     icon: "/icon-192.png",
     badge: "/icon-192.png",
   };
@@ -246,7 +257,7 @@ self.addEventListener("push", (event) => {
       const focusSession = focused ? focusSessionOf(focused) : null;
       const inScope = !focusSession || focusSession === payload.session_id;
       const apple = await mustShowNotification();
-      const toast = focused && inScope && !apple;
+      const toast = focused && inScope && !apple && payload.toast !== false;
       // Drop a notify older than a clear or notify seen for this tag. Checked last: the newer one may come in while
       // this one waits above.
       if (isStaleSeq(tag, payload.seq)) return handleStale(tag, title);

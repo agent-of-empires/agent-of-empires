@@ -29,7 +29,7 @@ const fetchProfileAgents = vi.fn();
 vi.mock("../../../lib/api", () => ({
   CREATE_OUTCOME_UNKNOWN: "create_outcome_unknown",
   fetchCreateProgress: vi.fn().mockResolvedValue(null),
-  fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
+  fetchCreateOrigin: vi.fn().mockResolvedValue({ bootId: "boot-1" }),
   fetchSettings: (...args: unknown[]) => fetchSettings(...args),
   fetchProfileAgents: (...args: unknown[]) => fetchProfileAgents(...args),
   fetchIsGitRepo: (...args: unknown[]) => fetchIsGitRepo(...args),
@@ -279,6 +279,10 @@ describe("SessionWizard last-project memory", () => {
 
     await act(async () => resolveSettings({ sandbox: { enabled_by_default: true }, worktree: { enabled: true } }));
     await waitFor(() => expect(launchButton(getByText).disabled).toBe(false));
+    // The same press, still held: only a new one launches.
+    fireEvent.keyDown(window, { key: "Enter", metaKey: true, repeat: true });
+    // A started launch disables the button at once, and creates the session only later.
+    expect(launchButton(getByText).disabled).toBe(false);
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));

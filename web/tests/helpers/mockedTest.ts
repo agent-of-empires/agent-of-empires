@@ -20,7 +20,8 @@ import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
 // Unmocked /api requests per context; installDefaultMocks drops those recorded while it runs.
 const unmockedByContext = new WeakMap<BrowserContext, string[]>();
 
-/** Default answers for the shell's boot calls. Call again after `page.unrouteAll()` or on an extra page. */
+/** Default answers for the shell's boot calls. Call again on an extra page. Re-route over these rather than calling
+ *  `page.unrouteAll()` on a live page: polls in the gap reach the catch-all and fail the test. */
 export async function installDefaultMocks(page: Page) {
   const reset = unmockedByContext.get(page.context())?.length ?? 0;
   // Inert, real-shaped answers for the endpoints the shell polls on every boot. A spec that wants another
@@ -109,6 +110,13 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/mcp/toggles", { rows: [], plugins: [], layers_unreadable: false });
   await inert("/api/sandbox/login", { status: { state: "not_applicable" }, running: null, held_sessions: 0 });
   await inert(/^\/api\/sessions\/[^/]+\/queue$/, []);
+  // Both surfaces, so the dashboard draws the session's own view whatever it is. A spec that wants a
+  // document with no feed, or a worker runtime, routes this itself (later routes win).
+  await inert(/^\/api\/sessions\/[^/]+\/surfaces$/, {
+    runtime: "pane",
+    terminal: { keys: true, live_send: "single", attachment: "many" },
+    structured: { transcript: "plugin", prompt: "none", plan: "none", approvals: "none", keys: false },
+  });
   await inert(/^\/api\/sessions\/[^/]+\/diff\/files$/, { files: [], per_repo_bases: [], warning: null });
   await page.route(
     (url) => url.pathname === "/api/app-state/web-ui-state",

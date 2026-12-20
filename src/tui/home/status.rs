@@ -213,7 +213,7 @@ impl HomeView {
 
     /// What the footer used to call "Runtime ready": connected, nothing applying, and native
     /// interaction granted. The footer no longer says so, so e2e tests read it from a file.
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     pub(in crate::tui) fn runtime_settled(&self) -> bool {
         self.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon
             && self.daemon_attention().is_none()
@@ -573,6 +573,7 @@ impl HomeView {
             .into_iter()
             .map(|(name, rows)| (name, Self::build_instances_map(rows)))
             .collect();
+        let mut suggestion_names = Vec::new();
         for row in &snapshot.contents.sessions {
             if self
                 .active_profile
@@ -616,6 +617,15 @@ impl HomeView {
                     })?
             };
             instance.title.clone_from(&row.title);
+            if let Some(suggestion) = row.suggestion.as_ref() {
+                instance.suggestion = Some(crate::session::SuggestionOrigin {
+                    provider_id: suggestion.provider_id.clone(),
+                    id: suggestion.id.clone(),
+                    profile: suggestion.profile.clone(),
+                    source_url: suggestion.source_url.clone(),
+                });
+                suggestion_names.push((row.id.clone(), suggestion.provider_name.clone()));
+            }
             instance.project_path.clone_from(&row.project_path);
             instance.source_profile.clone_from(&row.profile);
             instance.group_path.clone_from(&row.group_path);
@@ -666,6 +676,7 @@ impl HomeView {
                 (row.archived_at.as_deref(), &mut instance.archived_at),
                 (row.snoozed_until.as_deref(), &mut instance.snoozed_until),
                 (row.pinned_at.as_deref(), &mut instance.pinned_at),
+                (row.hidden_at.as_deref(), &mut instance.hidden_at),
                 (
                     row.last_accessed_at.as_deref(),
                     &mut instance.last_accessed_at,
@@ -688,6 +699,9 @@ impl HomeView {
                 .transpose()?;
             instance.last_idle_at = instance.last_idle_at.max(last_idle_at);
             next.insert(row.id.clone(), instance);
+        }
+        for (id, name) in suggestion_names {
+            self.suggestion_provider_names.insert(id, name);
         }
         if let Some(stub) = self
             .creating_stub_id
@@ -940,8 +954,12 @@ impl HomeView {
                                 self.reload_failure_state.record_canonical(&Ok(()));
                                 self.observed_workspace_ordering = persisted_ordering;
                                 self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
+                                let profile_was_missing = self.active_profile_missing();
                                 metadata_changed |=
                                     self.session_feed.mark_snapshot_applied(snapshot);
+                                if !profile_was_missing && self.active_profile_missing() {
+                                    self.flash_status("The active profile is no longer available. Choose another profile.");
+                                }
                                 snapshot_applied = true;
                                 self.enforce_trash_read_only();
                             }

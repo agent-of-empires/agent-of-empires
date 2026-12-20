@@ -43,6 +43,32 @@ describe("useSessions / pushed status", () => {
     expect(seen).toHaveBeenCalledTimes(changed);
   });
 
+  it("ranks a pushed Idle move by the Daemon's stamp, through a delayed older list read", async () => {
+    // Far from the browser clock, which the push must not use.
+    const idleAt = "2000-01-01T12:00:00Z";
+    const { result, resolvers, row, envelope } = mountWithReads();
+    await act(async () => resolvers[0]!(envelope([row("a", "Running")], 1n)));
+    act(() => result.current.refresh());
+    act(() => result.current.applyPushedStatus("a", "Idle", cursor(2n), idleAt));
+    const a = () => result.current.sessions.find((s) => s.id === "a");
+    expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt });
+    await act(async () => resolvers[1]!(envelope([row("a", "Running")], 1n)));
+    expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt });
+    // A read that covers the push takes over with the same stamp.
+    act(() => result.current.refresh());
+    await act(async () => resolvers[2]!(envelope([{ ...row("a", "Idle"), last_idle_at: idleAt }], 2n)));
+    expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt });
+  });
+
+  it("keeps a later Idle stamp a mutation installed over a delayed frame's earlier one", async () => {
+    const { result, resolvers, row, envelope } = mountWithReads();
+    await act(async () => resolvers[0]!(envelope([row("a", "Running")], 1n)));
+    // A mutation answer drops the row's observed revision, so the delayed frame below still applies.
+    act(() => result.current.applySession({ ...row("a", "Idle"), last_idle_at: "2000-01-01T12:03:00Z" }));
+    act(() => result.current.applyPushedStatus("a", "Running", cursor(2n), "2000-01-01T12:01:00Z"));
+    expect(result.current.sessions.find((s) => s.id === "a")?.last_idle_at).toBe("2000-01-01T12:03:00Z");
+  });
+
   it("keeps a newer Restore receipt over a late Retry without fencing unrelated rows", async () => {
     const { result, resolvers, row, envelope } = mountWithReads();
     const pending = { ...row("a", "Stopped"), trashed_at: "2026-01-01T00:00:00Z", lifecycle_generation: 2 };
@@ -85,6 +111,17 @@ describe("useSessions / on-demand trash", () => {
     workspace_ordering: [],
     trashed_count: trashedCount,
     cursor: { epoch: "boot", revision },
+  });
+
+  it("says a list is incomplete until a complete one lands", async () => {
+    vi.spyOn(api, "fetchSessions")
+      .mockResolvedValueOnce({ ...envelope([row("a")], 1n), incomplete: true })
+      .mockResolvedValue(envelope([row("a"), row("b")], 2n));
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    expect(result.current.incomplete).toBe(true);
+    await act(() => result.current.refresh());
+    expect(result.current.incomplete).toBe(false);
   });
 
   it("flags a failed trash read, keeps known rows, and clears the flag when a retry lands", async () => {

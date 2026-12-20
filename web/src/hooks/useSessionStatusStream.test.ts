@@ -51,7 +51,14 @@ describe("useSessionStatusStream", () => {
 
     act(() => {
       ws.push({ kind: "ready" });
-      ws.push({ kind: "status", id: "a", status: "Waiting", epoch: "boot", revision: "7" });
+      ws.push({
+        kind: "status",
+        id: "a",
+        status: "Idle",
+        last_idle_at: "2000-01-01T12:00:00Z",
+        epoch: "boot",
+        revision: "7",
+      });
       ws.push({ kind: "status", id: "a", status: "Running" }); // no cursor
       ws.push({ kind: "sound_due", id: "a", event: "waiting" });
       ws.push({ kind: "sound_due", id: "a", event: "bogus" });
@@ -62,7 +69,12 @@ describe("useSessionStatusStream", () => {
 
     expect(handlers.onResync).toHaveBeenCalledTimes(2);
     expect(handlers.onStatus).toHaveBeenCalledOnce();
-    expect(handlers.onStatus).toHaveBeenCalledWith("a", "Waiting", { epoch: "boot", revision: 7n });
+    expect(handlers.onStatus).toHaveBeenCalledWith(
+      "a",
+      "Idle",
+      { epoch: "boot", revision: 7n },
+      "2000-01-01T12:00:00Z",
+    );
     expect(handlers.onSoundDue).toHaveBeenCalledOnce();
     expect(handlers.onSoundDue).toHaveBeenCalledWith("a", "waiting");
   });
@@ -135,5 +147,40 @@ describe("useSessionStatusStream", () => {
     expect(FakeSocket.all).toHaveLength(2);
     expect(FakeSocket.all[1]!.close).not.toHaveBeenCalled();
     expect(handlers.onResync).not.toHaveBeenCalled();
+  });
+
+  it("redials a backoff dial left CONNECTING when the page resumes", () => {
+    mount();
+    const first = FakeSocket.all[0]!;
+    act(() => first.onopen?.());
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    act(() => void vi.advanceTimersByTime(5_000));
+    act(() => first.onclose?.());
+    act(() => void vi.advanceTimersByTime(200));
+    const hiddenDial = FakeSocket.all[1]!;
+    expect(hiddenDial).toBeDefined();
+
+    // A dial that began while hidden has not proved itself. Its age must not consume this resume.
+    act(() => void vi.advanceTimersByTime(1_000));
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+
+    expect(hiddenDial.close).toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(3);
+  });
+
+  it("redials on pageshow after a pagehide without a visibilitychange", () => {
+    mount();
+    const first = FakeSocket.all[0]!;
+    act(() => first.onopen?.());
+
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    act(() => void vi.advanceTimersByTime(5_000));
+    act(() => window.dispatchEvent(new Event("pageshow")));
+
+    expect(first.close).toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(2);
   });
 });

@@ -1357,6 +1357,8 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         Kill,
         Move,
         Draft,
+        Capture,
+        CaptureRespawn,
     }
     // (case, what happens to the checked pane after the check besides losing its pin, the code)
     for (case, then, want) in [
@@ -1364,11 +1366,19 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         ("killed", Then::Kill, Some("not_running")),
         ("moved", Then::Move, Some("send_failed")),
         ("drafted-after-check", Then::Draft, Some("input_line_busy")),
+        ("capture-kept-pane", Then::Capture, None),
+        (
+            "capture-respawned-pane",
+            Then::CaptureRespawn,
+            Some("send_failed"),
+        ),
     ] {
         let mut live = Instance::new("mcp-checked", "/tmp/aoe-mcp-checked");
         live.source_profile = "default".into();
         let live_id = live.id.clone();
         let session = live.tmux_session().unwrap();
+        let capture_row =
+            matches!(then, Then::Capture | Then::CaptureRespawn).then(|| live.clone());
         let (app, _state, _secret) = seeded_app_with_secret(vec![live], false).await;
         start_cat(session.name());
         let _cleanup = TmuxTestSession::from_name(session.name());
@@ -1410,11 +1420,38 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         let (mutated, mutation) = std::sync::mpsc::channel();
         on_input_checked(&checked, move || {
             drop(pin);
+            if let Some(mut row) = capture_row {
+                let sid = "019342ab-1234-7def-8901-abcdef012345";
+                let old_generation = row.lifecycle_generation;
+                let poller = crate::session::poller::SessionPoller::new(
+                    row.tmux_session().unwrap().name().to_owned(),
+                    row.tool.clone(),
+                    row.active_execution.clone(),
+                );
+                poller.inject_test_update(&row.id, sid);
+                row.capture_poller.install(poller);
+                let capture = crate::session::sync::drain_and_persist_session_ids(
+                    std::slice::from_mut(&mut row),
+                    &crate::file_watch::FileWatchService::noop(),
+                );
+                let stored = crate::session::Storage::new_unwatched("default")
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .into_iter()
+                    .find(|stored| stored.id == row.id)
+                    .unwrap();
+                assert_eq!(capture.lifecycle_advanced, [row.id]);
+                assert_eq!(stored.lifecycle_generation, old_generation + 1);
+                assert_eq!(stored.agent_session_id.as_deref(), Some(sid));
+                assert!(stored.lifecycle_reservation.is_none());
+            }
             let action = match then {
                 Then::Kill => vec!["kill-pane", "-t", &target],
                 Then::Move => vec!["join-pane", "-d", "-s", &target, "-t", &to],
                 Then::Draft => vec!["send-keys", "-t", &target, "-l", "half typed"],
-                Then::Unpin => {
+                Then::CaptureRespawn => vec!["respawn-pane", "-k", "-t", &target, "exec cat"],
+                Then::Unpin | Then::Capture => {
                     let _ = mutated.send(true);
                     return;
                 }
@@ -1460,10 +1497,10 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         match then {
             Then::Kill => assert_eq!(checked_session, None, "{case}: still there"),
             Then::Move => assert_eq!(checked_session.as_deref(), Some(other.name()), "{case}"),
-            Then::Unpin | Then::Draft => {}
+            Then::Unpin | Then::Draft | Then::Capture | Then::CaptureRespawn => {}
         }
 
-        if then == Then::Unpin {
+        if matches!(then, Then::Unpin | Then::Capture) {
             assert_eq!(
                 result["structuredContent"]["disposition"], "sent",
                 "{case}: {result}"
@@ -2576,16 +2613,24 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     crate::session::Storage::new_unwatched("default")
         .unwrap()
         .update(|_instances, groups| {
-            groups.push(aoe_daemon_client::Group::new(
-                "seeded-group",
-                "seeded-group",
-            ));
+            for path in ["seeded-group", "seeded-group/inner"] {
+                let mut group = aoe_daemon_client::Group::new(path, path);
+                group.hidden_at = Some(crate::time::Timestamp::now());
+                groups.push(group);
+            }
             Ok(())
         })
         .unwrap();
-    let caller = session_in("caller", "work", None);
+    let mut caller = session_in("caller", "seeded-group/inner", None);
+    caller.source_profile = "default".into();
     let mut child = session_in("child", "work", Some(&caller.id));
     child.idempotency_key = Some("own-key".into());
+    child.suggestion = Some(aoe_daemon_client::SuggestionOrigin {
+        provider_id: "gh".into(),
+        id: "42".into(),
+        profile: None,
+        source_url: Some("https://example.test/42".into()),
+    });
     let mut other = session_in("other", "work", None);
     other.idempotency_key = Some("foreign-key".into());
     let mut trashed = session_in("trashed", "work", None);
@@ -2631,6 +2676,12 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     assert!(names.contains(&"create_session".to_string()), "{names:?}");
     assert!(!names.contains(&"suggest_session".to_string()), "{names:?}");
 
+    // Only the Group hides the caller, so both tools have to look it up.
+    let who = call("whoami", json!({})).await;
+    let who = &who["structuredContent"]["session"];
+    assert_eq!(who["hidden"], json!(true), "{who}");
+    assert_eq!(who["hidden_group"], json!("seeded-group"), "{who}");
+
     let listed = call("list_sessions", json!({})).await;
     let ids: Vec<String> = listed["structuredContent"]["sessions"]
         .as_array()
@@ -2643,10 +2694,21 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     let mut reached = vec![caller_id.clone(), child_id.clone()];
     reached.sort();
     assert_eq!(ids, reached, "lists what the caller reaches");
+    let child_row = listed["structuredContent"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == child_id)
+        .unwrap();
+    assert!(
+        child_row["suggestion"].is_null(),
+        "a foreign suggestion source stays hidden: {child_row}"
+    );
     let envelope = &listed["structuredContent"];
     assert_eq!(envelope["workspace_ordering"], json!([]), "{envelope}");
     assert_eq!(envelope["repository_order"], json!([]), "{envelope}");
     assert_eq!(envelope["group_order"], json!({}), "{envelope}");
+    assert_eq!(envelope["hidden_groups"], json!({}), "{envelope}");
     assert_eq!(envelope["trashed_count"], json!(0), "{envelope}");
 
     let (_, unconfined) = rpc(&app, Some(TOKEN), tools_call(9, "list_sessions", json!({}))).await;
@@ -2669,7 +2731,12 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
             .as_object()
             .is_some_and(|profiles| profiles
                 .values()
-                .any(|groups| groups == &json!(["seeded-group"]))),
+                .any(|groups| groups == &json!(["seeded-group", "seeded-group/inner"]))),
+        "{unconfined}"
+    );
+    assert_eq!(
+        unconfined["hidden_groups"],
+        json!({"default": ["seeded-group"]}),
         "{unconfined}"
     );
 
@@ -2739,6 +2806,10 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
         own_replay["structuredContent"]["fresh"],
         json!(false),
         "{own_replay}"
+    );
+    assert!(
+        own_replay["structuredContent"]["session"]["suggestion"].is_null(),
+        "a replayed descendant hides its suggestion source: {own_replay}"
     );
 
     let adopted = call("create_session", json!({"path": "/repo", "tool": "claude"})).await;

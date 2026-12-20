@@ -125,6 +125,8 @@ pub struct BuildResult {
 pub(crate) struct InstancePlan {
     pub result: BuildResult,
     provisioning: Provisioning,
+    /// When the create was requested; a fetch that started earlier is not reused.
+    pub requested: Option<std::time::Instant>,
 }
 
 enum Provisioning {
@@ -139,6 +141,7 @@ enum Provisioning {
 
 impl InstancePlan {
     pub fn provision(mut self) -> std::result::Result<BuildResult, Box<BuildFailure>> {
+        let requested = self.requested;
         let outcome = (|| -> Result<()> {
             match self.provisioning {
                 Provisioning::None => {}
@@ -165,14 +168,15 @@ impl InstancePlan {
                         create_new_branch,
                         info.base_branch.as_deref(),
                         &mut created,
+                        requested,
                     );
-                    if created.checkout_created || created.branch_created {
+                    if created.checkout_created || created.branch_created.is_some() {
                         info.managed_by_aoe = true;
                         self.result.created_worktree = Some(CreatedWorktree {
                             path,
                             main_repo_path,
                             checkout_created: created.checkout_created,
-                            owned_branch: created.branch_created.then(|| info.branch.clone()),
+                            owned_branch: created.branch_created.map(|_| info.branch.clone()),
                         });
                     }
                     self.result.warnings.extend(outcome?);
@@ -186,6 +190,7 @@ impl InstancePlan {
                             .expect("workspace plan metadata"),
                         &mut self.result.created_workspace_worktrees,
                         &mut self.result.warnings,
+                        requested,
                     )?;
                 }
             }
@@ -433,6 +438,7 @@ pub fn create_workspace(
         &mut result.workspace_info,
         &mut result.created_worktrees,
         &mut result.warnings,
+        None,
     ) {
         cleanup_workspace(
             &result.workspace_info,
@@ -562,6 +568,7 @@ impl WorkspacePlan {
         info: &mut WorkspaceInfo,
         created_worktrees: &mut Vec<CreatedWorktree>,
         warnings: &mut Vec<String>,
+        requested: Option<std::time::Instant>,
     ) -> Result<()> {
         let Self {
             workspace_path,
@@ -591,6 +598,7 @@ impl WorkspacePlan {
                                 create_new_branch,
                                 plan.base_branch.as_deref(),
                                 &mut plan.created,
+                                requested,
                             )
                             .map_err(|error| format!("{}: {error}", plan.repo_name))
                         })
@@ -607,13 +615,13 @@ impl WorkspacePlan {
         let mut errors = Vec::new();
         for ((plan, result), repo) in plans.iter().zip(parallel_results).zip(&mut info.repos) {
             repo.managed_by_aoe = plan.created.checkout_created;
-            repo.branch_preexisting = !plan.created.branch_created;
-            if plan.created.checkout_created || plan.created.branch_created {
+            repo.branch_preexisting = plan.created.branch_created.is_none();
+            if plan.created.checkout_created || plan.created.branch_created.is_some() {
                 created_worktrees.push(CreatedWorktree {
                     path: plan.worktree_subdir.clone(),
                     main_repo_path: plan.main_repo_path.clone(),
                     checkout_created: plan.created.checkout_created,
-                    owned_branch: plan.created.branch_created.then(|| branch.to_string()),
+                    owned_branch: plan.created.branch_created.map(|_| branch.to_string()),
                 });
             }
             match result {
@@ -1194,6 +1202,7 @@ pub(crate) fn plan_instance(
             warnings,
         },
         provisioning,
+        requested: None,
     })
 }
 

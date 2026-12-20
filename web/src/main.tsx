@@ -11,6 +11,7 @@ import { ToastBusBridge, ToastProvider } from "./components/Toasts";
 import { installFetchErrorToasts } from "./lib/fetchInterceptor";
 import { installFileEditGuards } from "./lib/fileEditGuard";
 import { markIosStandalone } from "./lib/editingFocus";
+import { recordStoredSessions } from "./hooks/useOrphanSweep";
 import { warnOfStaleIosInstall } from "./lib/staleIosInstall";
 import "./index.css";
 
@@ -20,6 +21,8 @@ if ("serviceWorker" in navigator) {
 
 installFetchErrorToasts();
 markIosStandalone();
+// Before App renders, so before the first session list is requested.
+recordStoredSessions();
 warnOfStaleIosInstall();
 installFileEditGuards();
 

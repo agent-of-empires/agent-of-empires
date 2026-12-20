@@ -39,6 +39,7 @@ import { PlanStrip } from "./PlanStrip";
 import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, SessionNoticesStrip } from "./PromptStrips";
 import { ContainerGoneCard, type NewSessionLike } from "./ContainerGoneCard";
 import { SessionBanners } from "./SessionBanners";
+import { PromptBlockedNote } from "../PromptBlockedNote";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
 import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
@@ -123,12 +124,20 @@ interface Props {
   serverReadOnly?: boolean;
   /** Opens the switch-view confirmation; omitted on a read-only server. */
   onSwitchToTerminal?: () => void;
+  /**
+   * A pane runtime whose plugin feeds the transcript: cards and history without the worker's
+   * chrome. The Daemon queues every prompt to a pane, so there is no composer to draw here.
+   */
+  feedOnly?: boolean;
   /** Shows this Session's paired shell; omitted where the terminal can't be used. */
   onOpenTerminal?: (mode: ShellMode) => void;
   /** Whether the server lets the dashboard restart the Agent. */
   canRestartAgent?: boolean;
   /** Opens the wizard for a Session like this one; omitted on a read-only server. */
   newSessionLike?: NewSessionLike;
+  /** `SessionResponse.initial_prompt_error`: why the initial prompt was not sent. */
+  initialPromptError?: string | null;
+  initialPromptErrorCode?: string | null;
 }
 
 const STARTER_PROMPTS = [
@@ -248,12 +257,14 @@ function AcpChrome({
   onToggleToolDensity,
 }: ChromeProps) {
   const { sessionId, acpWorkerState, acpAgent } = view;
+  const feedOnly = !!view.feedOnly;
   const { state, status } = ctx;
   const agentName = useAgentDisplayNames();
-  const startingAgent = isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
-    ? agentName(state.agent ?? acpAgent)
-    : null;
-  const notRunning = notRunningCopy(state, agentName(state.agent ?? acpAgent));
+  const startingAgent =
+    !feedOnly && isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
+      ? agentName(state.agent ?? acpAgent)
+      : null;
+  const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.trashedAt || !!view.archivedAt;
   // Rows before the latest `/clear` divider are the hidden history.
@@ -320,6 +331,8 @@ function AcpChrome({
     hasEverOpened: ctx.hasEverOpened,
     localInflight: state.inflightPromptIds.length > 0,
   });
+  const focusAfterLeaving = () =>
+    focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse);
 
   return (
     <StructuredViewRoot active={view.active}>
@@ -366,6 +379,15 @@ function AcpChrome({
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
         />
+        {view.initialPromptError && (
+          <div className={`${TRANSCRIPT_COLUMN} px-4 py-2`}>
+            <PromptBlockedNote
+              label="Initial prompt not sent"
+              code={view.initialPromptErrorCode}
+              message={view.initialPromptError}
+            />
+          </div>
+        )}
       </div>
 
       <ThreadPrimitive.Root className="flex flex-1 flex-col min-h-0">
@@ -374,13 +396,20 @@ function AcpChrome({
             autoScroll={false}
             ref={viewportRef}
             data-testid="acp-viewport"
+            {...(feedOnly ? { "data-focus-fallback": "transcript" } : {})}
             tabIndex={0}
             className="flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]"
           >
             <div ref={messagesContentRef} data-phone-transcript className={`${TRANSCRIPT_COLUMN} px-4 py-6`}>
               {!readOnly && (
                 <ThreadPrimitive.Empty>
-                  <EmptyState onPick={ctx.sendPrompt} notRunning={notRunning} />
+                  {feedOnly ? (
+                    <div data-testid="acp-empty-fed" className="mt-12 text-center text-sm text-text-muted">
+                      Nothing from this agent's conversation yet.
+                    </div>
+                  ) : (
+                    <EmptyState onPick={ctx.sendPrompt} notRunning={notRunning} />
+                  )}
                 </ThreadPrimitive.Empty>
               )}
 
@@ -497,13 +526,7 @@ function AcpChrome({
                   recreateContainer={view.recreateContainer}
                   onSwitchToTerminal={view.onSwitchToTerminal}
                   // The composer stays mounted through recovery, so nothing else takes focus when the card goes.
-                  onLeaveWithFocus={() =>
-                    focusAfterCard(
-                      document.getElementById(`conversation-composer-${sessionId}`),
-                      viewportRef.current,
-                      isCoarse,
-                    )
-                  }
+                  onLeaveWithFocus={focusAfterLeaving}
                 />
               )}
               {session.card === "container-gone" && state.startupError && (
@@ -553,7 +576,7 @@ function AcpChrome({
 
         {/* Always mounted: the scroll observers need it even for a read-only session. */}
         <div ref={belowViewportRef}>
-          {!readOnly && (
+          {!readOnly && !feedOnly && (
             <ComposerDock
               view={view}
               ctx={ctx}
@@ -568,6 +591,7 @@ function AcpChrome({
               session={session}
               workerDown={workerDown}
               workerStarting={workerStarting}
+              onQueueEmptiedWithFocus={focusAfterLeaving}
             />
           )}
         </div>
@@ -592,6 +616,7 @@ function ComposerDock({
   session,
   workerDown,
   workerStarting,
+  onQueueEmptiedWithFocus,
 }: {
   view: Props;
   ctx: AcpContext;
@@ -608,6 +633,7 @@ function ComposerDock({
   session: SessionState;
   workerDown: boolean;
   workerStarting: boolean;
+  onQueueEmptiedWithFocus: () => void;
 }) {
   const { sessionId, acpWorkerState, acpAgent, acpProvider } = view;
   const { state, status } = ctx;
@@ -633,6 +659,8 @@ function ComposerDock({
   const serverDown = useServerDown();
   const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
+  // The composer's Send is off for an unconfirmed Clear, so the other ways to send are off too.
+  const clearPaused = ctx.queueClearState !== null && ctx.queueClearState !== "pending";
   // Keep planning hands the reply to the composer, opening it first when a phone has it folded away. It expands
   // rather than toggles: a late reply runs this from an older render, after the user may have opened it already.
   const focusComposer = () => {
@@ -686,6 +714,7 @@ function ComposerDock({
         blockedReason={blockedReason}
         soloAliases={soloAliases}
         agent={agent}
+        onEmptiedWithFocus={onQueueEmptiedWithFocus}
       />
 
       <ScheduledPromptRows {...scheduled} turnActive={state.turnActive} readOnly={!!blockedReason} />
@@ -718,7 +747,7 @@ function ComposerDock({
         onDismiss={ctx.dismissPrimer}
       />
 
-      {!blockedReason && (
+      {!blockedReason && !clearPaused && (
         <CompactionReminderBanner
           state={state}
           onCompact={() => ctx.sendPrompt("/compact")}
@@ -738,7 +767,9 @@ function ComposerDock({
               ? "This session is offline. Reconnect before using voice."
               : view.serverReadOnly
                 ? "This dashboard is read-only, so it cannot send a command."
-                : blockedReason
+                : clearPaused
+                  ? "Clear is unconfirmed. Sending is paused."
+                  : blockedReason
           }
           onSend={(text) => {
             // The banner on screen belongs to an earlier send, so a refusal of this one

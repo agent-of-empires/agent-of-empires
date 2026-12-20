@@ -50,6 +50,7 @@ export const HOST_STATE_VARS = new Set([
   "AOE_E2E_PARTIAL_FRAME_FILE",
   "AOE_E2E_PROMPT_COMPLETED_FILE",
   "AOE_E2E_STORAGE_LOCK_CONTENDED",
+  "AOE_E2E_FAKE_AGENT", // a debug daemon would offer the Fake Agent
   "AOE_PROJECT_FIFO_TEST_CHILD",
   "AOE_PROJECT_FIFO_TEST_ENTERED",
   "AOE_HOOK_ATOMIC_UMASK_CHILD_BASE",
@@ -108,13 +109,16 @@ export const INHERITED_PATH_VARS = new Set([
   "SSL_CERT_DIR",
 ]);
 
-/** Pinned rather than dropped, since git falls back to /etc/gitconfig and $HOME/.gitconfig; keeps daemon writes in the test home. */
+/** Pinned rather than dropped, since git falls back to /etc/gitconfig and $HOME/.gitconfig, and the update check to
+ *  GitHub; keeps daemon writes in the test home. */
 export function pinnedVars(paths: IsolatedPaths): Record<string, string> {
   return {
     GIT_CONFIG_GLOBAL: join(paths.home, ".gitconfig"),
     GIT_CONFIG_SYSTEM: "/dev/null",
     XDG_RUNTIME_DIR: join(paths.home, "runtime"),
     DBUS_SESSION_BUS_ADDRESS: "unix:path=/dev/null",
+    // Unreachable, so a newer release on GitHub can't show the update banner and move the page mid-test.
+    AOE_UPDATE_API_BASE: "http://127.0.0.1:1",
   };
 }
 

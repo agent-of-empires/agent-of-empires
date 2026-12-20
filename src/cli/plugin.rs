@@ -232,6 +232,9 @@ fn run_info(id: &str) -> Result<()> {
         println!("  ui:");
         for u in &m.ui {
             println!("    - {} ({})", u.slot.as_str(), u.id);
+            if let Some(command) = crate::plugin::install::terminal_command(u) {
+                println!("      terminal: {command}");
+            }
         }
     }
     if !m.description.is_empty() {
@@ -295,6 +298,9 @@ fn disclose(
     }
     for item in ui {
         println!("  UI: {} ({})", item.slot, item.id);
+        if let Some(command) = &item.terminal {
+            println!("  terminal view (runs as your user, unsandboxed, when opened): {command}");
+        }
     }
     for command in build_steps {
         println!("  build (runs now as your user, unsandboxed): {command}");
@@ -308,6 +314,13 @@ fn disclose(
                 .as_deref()
                 .unwrap_or("No launch command declared"),
         );
+        if let Some(line) = integration
+            .launch
+            .as_ref()
+            .and_then(crate::plugin::agent_integration::launch_env_line)
+        {
+            println!("{line}");
+        }
     }
     println!("Only install plugins you trust. Workers and build steps are not contained by capability checks or OS sandboxing.");
 }
@@ -843,12 +856,15 @@ mod tests {
             server.abort();
             let _ = server.await;
             let error = result.unwrap_err();
-            assert!(matches!(
-                error.downcast_ref::<HttpError>(),
-                Some(HttpError::Daemon(
-                    crate::daemon::DaemonClientError::AuthenticatedDecode
-                ))
-            ));
+            assert!(
+                matches!(
+                    error.downcast_ref::<HttpError>(),
+                    Some(HttpError::Daemon(
+                        crate::daemon::DaemonClientError::AuthenticatedDecode
+                    ))
+                ),
+                "{error:?}"
+            );
             assert_eq!(applies.load(Ordering::SeqCst), 0);
         }
 

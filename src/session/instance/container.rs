@@ -200,10 +200,13 @@ const RESTART_RESOLUTION_MARGIN: std::time::Duration = std::time::Duration::from
 
 /// How long past the hook's own deadline a caller waits for the session's slot, held by
 /// another caller's hook run, before it gives up with [`BeforeStartHookError::Busy`].
-#[cfg(not(test))]
-const SLOT_WAIT_MARGIN: std::time::Duration = std::time::Duration::from_secs(5);
-#[cfg(test)]
-const SLOT_WAIT_MARGIN: std::time::Duration = std::time::Duration::from_millis(100);
+fn slot_wait_margin() -> std::time::Duration {
+    if crate::test_mode::on() {
+        std::time::Duration::from_millis(100)
+    } else {
+        std::time::Duration::from_secs(5)
+    }
+}
 
 fn before_start_hook_timeout() -> std::time::Duration {
     crate::session::recovery::current_hook_timeout().unwrap_or(BEFORE_START_HOOK_TIMEOUT)
@@ -300,7 +303,7 @@ where
 fn lock_slot(
     slot: &Slot,
 ) -> Result<std::sync::MutexGuard<'_, Option<ResolvedBeforeStart>>, BeforeStartHookError> {
-    let deadline = std::time::Instant::now() + before_start_hook_timeout() + SLOT_WAIT_MARGIN;
+    let deadline = std::time::Instant::now() + before_start_hook_timeout() + slot_wait_margin();
     #[cfg(test)]
     let mut counted = false;
     loop {
@@ -617,6 +620,9 @@ impl Instance {
                 false,
             ),
             |(inner, launch_locks, transition, admission, released, failed), instance, config| {
+                if let Some(generation) = launch_generation {
+                    instance.set_launch_owner(store, generation, None)?;
+                }
                 drop(admission.take());
                 drop(transition.take());
                 drop(launch_locks.take());
@@ -2324,6 +2330,8 @@ mod tests {
                         generation,
                         |_: &mut Instance, _: &crate::session::LaunchConfig| {
                             entered = true;
+                            let reservation = store.load()?.remove(0).lifecycle_reservation;
+                            assert!(reservation.is_none_or(|held| held.owner.is_none()));
                             let exclusive = crate::session::try_acquire_storage_flock(
                                 &app,
                                 crate::migrations::v027_isolate_sandbox_stores::LOCK,

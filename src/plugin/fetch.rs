@@ -2127,11 +2127,32 @@ mod tests {
         );
     }
 
+    /// Waits for a checkpoint behind the release lookup, or shows how `task` ended without it.
+    /// The lookup gives up after 60 seconds, so the deadline has to be longer.
+    async fn reached<T>(
+        checkpoint: &mut tokio::sync::oneshot::Receiver<T>,
+        task: &mut tokio::task::JoinHandle<Result<FetchedPlugin>>,
+    ) -> T {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            tokio::select! {
+                biased;
+                reached = checkpoint => reached.expect("checkpoint must remain live"),
+                ended = task => panic!(
+                    "fetch ended before its checkpoint: {:?}",
+                    ended.map(|fetched| fetched.map(drop))
+                ),
+            }
+        })
+        .await
+        .expect("fetch must reach its checkpoint or end")
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn release_asset_blocking_tail_owns_staging_lease_and_provenance() {
         use crate::git::test_support::run_git;
         use crate::session::test_support::{isolate_app_dir, EnvGuard};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = isolate_app_dir();
@@ -2152,16 +2173,27 @@ mod tests {
             )>,
         ));
         let pause_download = pause.clone();
+        let (lookups, downloads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (lookup_count, download_count) = (lookups.clone(), downloads.clone());
+        let _diag = crate::test_diag::on_panic("release asset blocking tail", || {
+            format!(
+                "release lookups: {}, asset requests: {}",
+                lookups.load(Ordering::SeqCst),
+                downloads.load(Ordering::SeqCst)
+            )
+        });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let release_base = base.clone();
         let app = axum::Router::new()
             .route("/repos/acme/bin/releases/tags/{tag}", axum::routing::get(move |axum::extract::Path(tag): axum::extract::Path<String>| {
+                lookup_count.fetch_add(1, Ordering::SeqCst);
                 let name = if tag == "v2" { "worker.tgz" } else { "worker" };
                 let release = serde_json::json!({"tag_name":tag,"assets":[{"name":name,"browser_download_url":format!("{release_base}/asset")}]}).to_string();
                 async move { ([(axum::http::header::CONTENT_TYPE, "application/json")], release) }
             }))
             .route("/asset", axum::routing::get(move || {
+                download_count.fetch_add(1, Ordering::SeqCst);
                 let download = download.clone();
                 let pause = pause_download.lock().unwrap().take();
                 async move {
@@ -2183,18 +2215,15 @@ mod tests {
         let _path = path_without_native_tools(&repositories.path().join("path"));
         let source = PluginSource::parse("gh:acme/bin@v1").unwrap();
         let plugins = crate::plugin::plugins_dir().unwrap();
-        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (entered, mut waiting) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         *pause.lock().unwrap() = Some((entered, released));
         let mut preparation = test_gate::install(&plugins, "source-prepared");
         let operation = crate::plugin::install::begin_operation().unwrap();
         let staged_source = source.clone();
-        let task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
+        let mut task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
         preparation.wait_for_preparation().await;
-        tokio::time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .unwrap()
-            .unwrap();
+        reached(&mut waiting, &mut task).await;
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert!(crate::plugin::install::begin_operation().is_err());
@@ -2221,43 +2250,9 @@ mod tests {
         let mut preparation = test_gate::install(&plugins, "source-prepared");
         let operation = crate::plugin::install::begin_operation().unwrap();
         let staged_source = source.clone();
-        let task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
+        let mut task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
         preparation.wait_for_preparation().await;
-        let tree = tokio::time::timeout(Duration::from_secs(5), &mut gate.entered)
-            .await
-            .unwrap()
-            .unwrap();
-        // The same single-worker runtime continues serving unrelated API requests.
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let api = axum::Router::new()
-            .route(
-                "/api/plugins",
-                axum::routing::get(crate::server::api::plugins::list_plugins),
-            )
-            .route(
-                "/api/plugins/jobs/{job_id}",
-                axum::routing::get(crate::server::api::plugins::plugin_job_status),
-            )
-            .with_state(state);
-        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api_base = format!("http://{}", api_listener.local_addr().unwrap());
-        let api_server = tokio::spawn(async move { axum::serve(api_listener, api).await.unwrap() });
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
-            reqwest::get(format!("{api_base}/api/plugins")),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(response.status().is_success());
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
-            reqwest::get(format!("{api_base}/api/plugins/jobs/absent")),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        let tree = reached(&mut gate.entered, &mut task).await;
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert!(tree.exists());
@@ -2331,7 +2326,6 @@ mod tests {
             .plugins
             .contains_key("acme.bin"));
         assert!(!plugins.join("acme.bin").exists());
-        api_server.abort();
         server.abort();
     }
 

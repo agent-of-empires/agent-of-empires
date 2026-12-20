@@ -48,6 +48,7 @@
 {"kind":"canonical","variant":"SessionContextReset","event":{"SessionContextReset":{"reason":"r"}}}
 {"kind":"canonical","variant":"WakeupScheduled","event":{"WakeupScheduled":{"at":"2026-01-02T03:04:05Z","reason":"r"}}}
 {"kind":"canonical","variant":"MonitorArmed","event":{"MonitorArmed":{"description":"d"}}}
+{"kind":"canonical","variant":"MonitorTaskStarted","event":{"MonitorTaskStarted":{"tool_call_id":"c","task_id":"t"}}}
 {"kind":"canonical","variant":"SessionCleared","event":"SessionCleared"}
 {"kind":"canonical","variant":"ConversationCompactionStarted","event":"ConversationCompactionStarted"}
 {"kind":"canonical","variant":"ConversationCompacted","event":"ConversationCompacted"}

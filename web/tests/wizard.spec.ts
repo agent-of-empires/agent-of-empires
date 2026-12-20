@@ -54,6 +54,29 @@ test.describe("essentials", () => {
   });
 });
 
+test("after the Daemon restarts with another Profile, an open form names the new one", async ({ page }) => {
+  await startWizard(page, {
+    servedProfile: "old",
+    profiles: [
+      { name: "old", is_default: true },
+      { name: "new", is_default: false },
+    ],
+  });
+  const profileRow = wizard(page).getByText("Profile", { exact: true }).locator("xpath=ancestor::button[1]");
+  await expect(profileRow).toContainText("Server default (old)");
+  // A new runtime epoch on the next sessions poll is how the dashboard learns of the restart.
+  await page.route("**/api/about", (r) => r.fulfill({ json: { profile: "new" } }));
+  await page.route(/\/api\/sessions(\?.*)?$/, (r) =>
+    r.request().method() === "GET"
+      ? r.fulfill({
+          headers: { "aoe-runtime-epoch": "mock-runtime-2", "aoe-runtime-revision": "1" },
+          json: { sessions: [sessionStub()], workspace_ordering: [] },
+        })
+      : r.fallback(),
+  );
+  await expect(profileRow).toContainText("Server default (new)", { timeout: 10_000 });
+});
+
 test.describe("modal focus", () => {
   test("Tab and Shift+Tab stay inside the wizard, and closing returns focus to the opener", async ({ page }) => {
     await startWizard(page, { project: false });

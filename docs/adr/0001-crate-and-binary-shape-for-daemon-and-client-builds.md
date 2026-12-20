@@ -11,7 +11,7 @@ The Daemon and the Clients must build separately so a Client-only build, first t
   - `aoe-daemon-client`: the wire types and the HTTP client for the Daemon API. Every Client depends on it. It carries no `session`, `tmux`, `nix` or `axum` dependency and compiles on Windows.
   - `aoe-daemon-backend`: the Daemon itself (`aoe serve`, API, Supervisor, Workers, Pane lifecycle). Unix only.
   - `aoe-tui`: the TUI Client. Unix only for now.
-  - Shared crates are added only when two of the above need the same code, and are named for what they hold.
+  - Shared crates are added only when two of the above need the same code, and are named for what they hold. The one exception is `aoe-core`, a temporary crate that [ADR 0007](0007-session-tmux-and-agent-hook-placement.md) adds until `aoe-tui` is out.
 - **Client-only selection is a Cargo feature on the thin `aoe` bin package.** Default features `daemon` and `tui` pull in `aoe-daemon-backend` and `aoe-tui`. A Client-only build, such as the Windows CLI, is `--no-default-features`. The library crates carry no such features.
 - **Bare `aoe` is the TUI**, unchanged. `aoe <options>` is the CLI that manages the Daemon. With the TUI compiled out, bare `aoe` prints help and exits non-zero.
 - **First extraction is `aoe-daemon-client`**, from `src/daemon/`. Move wire types and the portable HTTP client first. Isolate the current `session`, `tmux`, `axum` and Unix-only edges before claiming Client-only Windows support.

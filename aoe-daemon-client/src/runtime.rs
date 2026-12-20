@@ -32,6 +32,7 @@ pub enum SessionMutation {
     Archive(super::UpdateArchiveBody),
     Access,
     Pin(super::UpdatePinBody),
+    Hidden(super::UpdateHiddenBody),
     Group(super::UpdateGroupBody),
     McpAccess(super::UpdateMcpAccessBody),
     Notifications(super::UpdateNotificationsBody),
@@ -51,6 +52,7 @@ impl SessionMutation {
             Self::Archive(_) => "archive",
             Self::Access => "access",
             Self::Pin(_) => "pin",
+            Self::Hidden(_) => "hidden",
             Self::Group(_) => "group",
             Self::McpAccess(_) => "mcp-access",
             Self::Notifications(_) => "notifications",
@@ -146,12 +148,18 @@ pub struct RuntimeInfo {
     /// Supports profile-fenced worktree name edits with a committed outcome.
     #[serde(default)]
     pub cli_set_worktree_name: bool,
+    /// Supports CLI project attachment with a selected-profile fence.
+    #[serde(default)]
+    pub cli_attach_project: bool,
     /// Honours `cli.no_sandbox`.
     #[serde(default)]
     pub cli_no_sandbox: bool,
     /// Supports the epoch- and profile-fenced Terminal stop route.
     #[serde(default)]
     pub cli_terminal_stop: bool,
+    /// Supports Terminal start with selection fencing and physical pane admission.
+    #[serde(default)]
+    pub cli_terminal_start: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

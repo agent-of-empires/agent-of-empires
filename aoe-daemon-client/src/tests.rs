@@ -173,6 +173,14 @@ fn error_body_policy_exposes_hook_failures_only_to_local_owner() {
     assert!(!unix.should_read_error_body(None));
     assert!(!bearer.should_read_error_body(Some(ApiErrorCode::CreateHookFailed)));
     assert!(anonymous.should_read_error_body(None));
+    for code in [
+        ApiErrorCode::AttachProjectRefused,
+        ApiErrorCode::AttachBranchExists,
+    ] {
+        assert!(unix.should_read_error_body(Some(code)));
+        assert!(!bearer.should_read_error_body(Some(code)));
+        assert!(!anonymous.should_read_error_body(Some(code)));
+    }
 }
 #[test]
 fn mutation_receipt_requires_an_unambiguous_current_cursor() {
@@ -431,7 +439,14 @@ fn pin_wire_rejects_partial_and_mixed_selectors() {
 async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    for operation in ["ensure", "start", "restart", "container-terminal", "tools"] {
+    for operation in [
+        "ensure",
+        "start",
+        "restart",
+        "container-terminal",
+        "tools",
+        "attach-project",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("api.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -448,10 +463,16 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
             }
             arrived.send(()).unwrap();
             released.await.unwrap();
-            let body = if operation == "restart" {
-                r#"{"outcome":{"lifecycle_generation":2,"profile":"work","target":null}}"#
-            } else {
-                r#"{"tmux_session":"ready","status":"alive","lifecycle_generation":2,"profile":"work"}"#
+            let body = match operation {
+                "restart" => {
+                    r#"{"outcome":{"lifecycle_generation":2,"profile":"work","target":null}}"#
+                }
+                "attach-project" => {
+                    r#"{"outcome":{"attached":{"name":"frontend","branch":"feature","branch_created":true,"worktree_path":"/workspace/frontend","moved_to":"/workspace"},"warnings":["fetch warning"],"worker":{"status":"restarted"}}}"#
+                }
+                _ => {
+                    r#"{"tmux_session":"ready","status":"alive","lifecycle_generation":2,"profile":"work"}"#
+                }
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{}: epoch-1\r\n{}: 17\r\n\r\n{body}",
@@ -476,6 +497,30 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
                     .restart_session("session", &RestartSessionBody::default(), "epoch-1")
                     .await
                     .map(|receipt| receipt.cursor),
+                "attach-project" => {
+                    let receipt = client
+                        .attach_session_project(
+                            "session",
+                            &AttachProjectBody {
+                                project: "frontend".into(),
+                                attach_existing_branch: false,
+                                expected_profile: Some("work".into()),
+                            },
+                            "epoch-1",
+                        )
+                        .await?;
+                    assert_eq!(
+                        receipt.outcome.attached.worktree_path,
+                        "/workspace/frontend"
+                    );
+                    assert_eq!(receipt.outcome.attached.branch, "feature");
+                    assert_eq!(receipt.outcome.warnings, ["fetch warning"]);
+                    assert!(matches!(
+                        receipt.outcome.worker,
+                        AttachedWorkerOutcome::Restarted
+                    ));
+                    Ok(receipt.cursor)
+                }
                 "container-terminal" => client
                     .ensure_container_terminal("session", 0, &body, "epoch-1")
                     .await
@@ -602,6 +647,7 @@ fn purge_waits_past_the_default_timeout_for_hooks() {
 
 #[tokio::test]
 async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
+    let client = DaemonClient::new("http://localhost", Some("secret-token")).unwrap();
     for (status, code, epoch, revision, committed, invalid) in [
         (500, "start_failed", "epoch-1", "3", true, false),
         (409, "resume_failed", "epoch-1", "3", true, false),
@@ -705,8 +751,7 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
         (409, "unknown", "epoch-1", "3", false, false),
         (403, "resume_failed", "epoch-1", "3", false, false),
     ] {
-        let purge = code == "purge_failed";
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let case = format!("{status} {code} {epoch} {revision}");
         let mut headers = vec![(ERROR_CODE_HEADER, code)];
         if epoch != "absent" {
             headers.push((RUNTIME_EPOCH_HEADER, epoch));
@@ -714,72 +759,105 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
         if revision != "absent" {
             headers.push((RUNTIME_REVISION_HEADER, revision));
         }
-        let base = serve_mutation_once(
-            if purge {
-                "/api/sessions/{id}"
-            } else {
-                "/api/sessions/{id}/start"
-            },
-            status,
-            headers,
-            "secret-body",
-            tx,
-        )
-        .await;
-        let client = DaemonClient::new(&base, Some("secret-token")).unwrap();
-        let error = if purge {
-            client
-                .purge_session("sess-1", &DeleteSessionBody::default(), "epoch-1")
-                .await
-                .unwrap_err()
+        let mut response = Response::builder().status(status);
+        for (name, value) in headers {
+            response = response.header(name, value);
+        }
+        let response = reqwest::Response::from(response.body("secret-body").unwrap());
+        let error = client
+            .check_response(
+                response,
+                false,
+                Some(&HeaderValue::from_static("epoch-1")),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("secret"), "{case}: {error}");
+        let expected = if committed {
+            matches!(&error, DaemonClientError::Committed { cursor, .. } if cursor.epoch == "epoch-1" && cursor.revision == 3)
+        } else if invalid {
+            matches!(error, DaemonClientError::InvalidMutationReceipt)
         } else {
-            client
+            matches!(error, DaemonClientError::Status { .. })
+        };
+        assert!(expected, "{case}: {error:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_requests_that_carry_an_epoch_adopt_a_committed_error() {
+    for (action, method, path, status, code) in [
+        (
+            "start",
+            "POST",
+            "/api/sessions/sess-1/start",
+            500,
+            "start_failed",
+        ),
+        (
+            "purge",
+            "DELETE",
+            "/api/sessions/sess-1",
+            409,
+            "purge_failed",
+        ),
+        (
+            "plain",
+            "POST",
+            "/api/sessions/sess-1/start",
+            409,
+            "resume_failed",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("api.sock");
+        let server = serve_unix(&socket, move |request| async move {
+            assert_eq!(request.method(), method);
+            assert_eq!(request.uri().path(), path);
+            let sent = request.headers().get(RUNTIME_EPOCH_HEADER);
+            let expected = (action != "plain").then(|| HeaderValue::from_static("epoch-1"));
+            assert_eq!(sent, expected.as_ref());
+            request.into_body().collect().await.unwrap();
+            reply(
+                status,
+                [
+                    (ERROR_CODE_HEADER, code),
+                    (RUNTIME_EPOCH_HEADER, "epoch-1"),
+                    (RUNTIME_REVISION_HEADER, "3"),
+                ],
+                "",
+            )
+        })
+        .await;
+        let client = unix_client(&socket).unwrap();
+        let error = match action {
+            "start" => client
                 .mutate_session(
                     "sess-1",
                     &SessionMutation::Start(StartSessionBody::default()),
                     "epoch-1",
                 )
                 .await
-                .unwrap_err()
+                .unwrap_err(),
+            "purge" => client
+                .purge_session("sess-1", &DeleteSessionBody::default(), "epoch-1")
+                .await
+                .unwrap_err(),
+            _ => client
+                .request_response(client.http.post(format!("http://localhost{path}")))
+                .await
+                .unwrap_err(),
         };
-        assert!(!error.to_string().contains("secret"));
-        if committed {
-            assert!(
-                matches!(error, DaemonClientError::Committed { cursor, .. } if cursor.epoch == "epoch-1" && cursor.revision == 3)
-            );
-        } else if invalid {
-            assert!(matches!(error, DaemonClientError::InvalidMutationReceipt));
+        let expected = if action == "plain" {
+            matches!(error, DaemonClientError::Status { .. })
         } else {
-            assert!(matches!(error, DaemonClientError::Status { .. }));
-        }
-        assert_eq!(next_request(rx).await.epoch.as_deref(), Some("epoch-1"));
+            matches!(&error, DaemonClientError::Committed { cursor, .. } if cursor.epoch == "epoch-1" && cursor.revision == 3)
+        };
+        assert!(expected, "{action}: {error:?}");
+        server.await.unwrap();
     }
-    let (tx, _rx) = tokio::sync::oneshot::channel();
-    let base = serve_mutation_once(
-        "/api/sessions/{id}/start",
-        409,
-        vec![
-            (ERROR_CODE_HEADER, "resume_failed"),
-            (RUNTIME_EPOCH_HEADER, "epoch-1"),
-            (RUNTIME_REVISION_HEADER, "3"),
-        ],
-        "secret-body",
-        tx,
-    )
-    .await;
-    let client = DaemonClient::new(&base, Some("secret-token")).unwrap();
-    let error = client
-        .request_response(
-            client
-                .http
-                .post(format!("{base}/api/sessions/sess-1/start")),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, DaemonClientError::Status { .. }),
-        "a non-mutation request cannot adopt an error ACK"
-    );
 }
 
 #[test]
@@ -800,6 +878,7 @@ fn indeterminate_launch_never_reflects_private_probe_diagnostics() {
             revision: 3,
         },
         code: ApiErrorCode::LaunchIndeterminate,
+        message: None,
     };
     let committed = committed.to_string();
     assert!(committed.contains("committed"));
@@ -1003,7 +1082,7 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
             }
             if committed {
                 assert!(
-                    matches!(error, DaemonClientError::Committed { cursor, code }
+                    matches!(error, DaemonClientError::Committed { cursor, code, message: None }
                     if cursor.revision == 3 && code == ApiErrorCode::ManagedResumeRefused(expected))
                 );
             } else {

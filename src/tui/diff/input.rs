@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn y_key_sets_copied_confirmation() {
-        if !crate::tui::isolated_test_process(
+        if !crate::process::test_support::isolated_test_process(
             "tui::diff::input::tests::y_key_sets_copied_confirmation",
             std::time::Duration::from_secs(5),
         ) {

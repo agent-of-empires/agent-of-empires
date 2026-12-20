@@ -156,6 +156,7 @@ export function TopBarPluginStrip({ floating, sidebarVisible }: { floating: bool
     <div
       ref={outerRef}
       data-testid="topbar-plugin-strip"
+      data-plugin-strip
       onFocus={(e) => {
         focusRef.current = e.target;
       }}

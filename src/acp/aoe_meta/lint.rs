@@ -25,6 +25,7 @@ pub struct LintOptions {
 struct Seen {
     line: usize,
     update_kind: String,
+    tool_call_id: Option<String>,
     envelope: Option<Envelope>,
 }
 
@@ -178,6 +179,10 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
         let seen = Seen {
             line: n,
             update_kind,
+            tool_call_id: update
+                .get("toolCallId")
+                .and_then(|id| id.as_str())
+                .map(str::to_string),
             envelope: envelope.clone(),
         };
         let delivered = match order.arrive(arrival, seen) {
@@ -200,6 +205,10 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                     "parent_tool_call, memory_recall and plan_proposal are read on tool_call updates only"
                         .into(),
                 );
+            }
+            // A `background_task` `ended` naming its call ends a monitor.
+            if let (Some(_), Some(call)) = (&env.monitor, seen.tool_call_id) {
+                runs.insert(("background_task", call));
             }
             let tracked = [
                 (
@@ -262,4 +271,39 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
     }
     findings.sort_by_key(|f| f.line);
     findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_monitor_on_a_call_is_the_start_its_end_names() {
+        let update = |call: &str, aoe: serde_json::Value| {
+            json!({"method": "session/update", "params": {"sessionId": "s", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": call, "title": "T", "_meta": {"aoe": aoe}
+            }}})
+            .to_string()
+        };
+        let ended = |key: &str, id: &str| json!({"v": 3, "key": key, "background_task": {"id": id, "state": "ended"}});
+        let stream = [
+            update("call-a", json!({"v": 3, "key": "k1", "monitor": {}})),
+            update("stop-1", ended("k2", "call-a")),
+            update("stop-2", ended("k3", "call-b")),
+            // Armed and ended at once, in that order: the second end has nothing left to name.
+            update(
+                "call-c",
+                json!({"v": 3, "key": "k4", "monitor": {},
+                       "background_task": {"id": "call-c", "state": "ended"}}),
+            ),
+            update("stop-3", ended("k5", "call-c")),
+        ]
+        .join("\n");
+        let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| (f.line, f.code))
+            .collect();
+        assert_eq!(found, [(3, "lifecycle_unknown"), (5, "lifecycle_unknown")]);
+    }
 }

@@ -38,6 +38,7 @@ import type {
   PromptAttachmentInput,
   RejectedPrompt,
 } from "../../lib/acpTypes";
+import { useAcpPrefs } from "../../lib/acpPrefs";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
 import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
@@ -215,13 +216,13 @@ export function AcpRuntime({
   );
 
   // A send nothing kept goes back in the Session's composer on screen when it settles (after a reopen, another
-  // runtime's) if that holds nothing, its row dropped so the text shows once. Otherwise it stays in the transcript,
-  // labelled Not sent: over newer text (here, or saved by another tab), a recalled message or staged files (or files
-  // not loaded yet), and with no composer mounted, where only a stored draft could take it and nothing confirms that
-  // write.
+  // runtime's) if that holds nothing; a Daemon-published row stays, labelled Not sent. Otherwise it stays in the
+  // transcript, labelled Not sent: over newer text (here, or saved by another tab), a recalled message or staged files
+  // (or files not loaded yet), and with no composer mounted, where only a stored draft could take it and nothing
+  // confirms that write.
   const {
     sendPrompt: send,
-    forgetUnsentPrompt,
+    restoreUnsentPrompt,
     markPromptNotSent,
     keepNotSent,
     showSendFailure,
@@ -252,9 +253,15 @@ export function AcpRuntime({
         owner.attachmentsLoaded.current &&
         owner.attachments.current.length === 0
       ) {
-        if (outcome.rowId) forgetUnsentPrompt(outcome.rowId);
-        // No labelled row says why, so the strip does.
-        if (outcome.message) showSendFailure(outcome.message);
+        if (outcome.rowId)
+          restoreUnsentPrompt(
+            outcome.rowId,
+            outcome.text,
+            outcome.attachments,
+            outcome.reason,
+            outcome.message ?? undefined,
+          );
+        else if (outcome.message) showSendFailure(outcome.message);
         field.load(outcome.text);
         if (outcome.attachments?.length) owner.setAttachments(outcome.attachments);
         return outcome;
@@ -263,13 +270,22 @@ export function AcpRuntime({
       else keepNotSent(outcome.text, outcome.attachments, outcome.reason);
       return outcome;
     },
-    [send, forgetUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
+    [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
   );
 
   const visiblyBusy = isVisiblyBusy(acp.state);
+  const { showMessageTimes } = useAcpPrefs();
   const messages = useMemo(
-    () => activityToThreadMessages(displayActivity, visiblyBusy, showClearedTurns, agentProfile.todos, agentProfile),
-    [displayActivity, visiblyBusy, showClearedTurns, agentProfile],
+    () =>
+      activityToThreadMessages(
+        displayActivity,
+        visiblyBusy,
+        showClearedTurns,
+        agentProfile.todos,
+        agentProfile,
+        showMessageTimes,
+      ),
+    [displayActivity, visiblyBusy, showClearedTurns, agentProfile, showMessageTimes],
   );
   const foldGeneration = useMemo(
     () => clearFoldGeneration(displayActivity, showClearedTurns),

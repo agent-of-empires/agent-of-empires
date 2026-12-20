@@ -322,6 +322,7 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
             _guard,
             _temp,
         } = setup_creation_test_env();
+        let storage = Storage::new_unwatched(profile).unwrap();
         let mut receipt_driver = view.session_feed.creation_receipt_driver_for_test();
         view.session_feed
             .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -338,7 +339,6 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
         committed.idempotency_key = Some(key.clone());
         committed.status = Status::Idle;
         let row = crate::server::api::sessions::session_response_from_instance(&committed);
-        let storage = Storage::new_unwatched(profile).unwrap();
         storage
             .update(|rows, _| {
                 rows.push(committed.clone());
@@ -519,6 +519,7 @@ async fn unknown_creation_uses_current_canonical_authority_after_reconnection_no
         _guard,
         _temp,
     } = setup_creation_test_env();
+    let storage = Storage::new_unwatched("other").unwrap();
     let mut driver = view.session_feed.creation_driver_for_test();
     view.session_feed
         .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -533,7 +534,6 @@ async fn unknown_creation_uses_current_canonical_authority_after_reconnection_no
     committed.source_profile = "other".into();
     committed.idempotency_key = Some(key.clone());
     committed.status = Status::Idle;
-    let storage = Storage::new_unwatched("other").unwrap();
     storage
         .update(|rows, _| {
             rows.push(committed.clone());
@@ -965,5 +965,40 @@ fn a_paste_over_the_setup_failed_dialog_goes_nowhere() {
             settings_on_top,
             "{case}: only the settings search shows the paste"
         );
+    }
+}
+
+/// Skipping the trust prompt, or a trust review that cannot be built, sends an explicit refusal.
+#[test]
+#[serial]
+fn a_skipped_or_unreviewable_repo_trust_sends_a_refusal() {
+    use crate::tui::session_feed::CommandFailure;
+    // (repo config body, whether the trust prompt opens and is skipped with `n`)
+    for (config, prompted) in [
+        ("[hooks]\non_create = [\"exit 3\"]\n", true),
+        ("[hooks", false),
+    ] {
+        let CreationTestEnv {
+            mut view,
+            project_dir,
+            _guard,
+            _temp,
+        } = setup_creation_test_env();
+        let mut fail = view.session_feed.creation_failure_driver_for_test();
+        view.session_feed
+            .publish_for_test(creation_snapshot(vec![], "test", 1));
+        view.apply_session_feed();
+        let dir = project_dir.join(".agent-of-empires");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), config).unwrap();
+
+        view.review_creation_trust(creation_data(&project_dir, "Trust", "test"), false);
+        assert_eq!(view.repo_trust_dialog.is_some(), prompted, "{config}");
+        if prompted {
+            view.handle_key(key(KeyCode::Char('n')), None);
+        }
+        let sent = fail(CommandFailure::Rejected("done".into()));
+        assert_eq!(sent.trust_hooks, Some(false), "{config}");
+        assert!(sent.trust_review.is_none(), "{config}");
     }
 }

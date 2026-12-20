@@ -224,6 +224,8 @@ mod tests {
     fn entry(text: &str) -> UiEntry {
         UiEntry {
             plugin_id: "test.plugin".into(),
+            plugin_name: None,
+            links_openable: false,
             slot: UiSlot::RowBadge,
             id: "status".into(),
             session_id: Some("session-1".into()),

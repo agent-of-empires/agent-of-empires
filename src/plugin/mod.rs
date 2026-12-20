@@ -29,11 +29,12 @@ pub mod host_api;
 pub mod mcp_rewrite;
 pub mod mcp_serve;
 pub(crate) mod message_keys;
+pub(crate) mod page_terminal;
 pub(crate) mod phone_push;
 pub mod protocol;
 pub mod provider_call;
 pub mod sandbox;
-pub mod session_api;
+pub(crate) mod session_rpc;
 pub mod suggestions;
 pub mod ui_state;
 pub mod worker_call;
@@ -172,6 +173,17 @@ impl<T> RwLockSafe<T> for RwLock<T> {
 
 static REGISTRY: RwLock<Option<Arc<PluginRegistry>>> = RwLock::new(None);
 static REGISTRY_RELOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REGISTRY_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn bump_registry_revision() {
+    REGISTRY_REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Changes whenever the Daemon replaces its plugin registry, so Clients can refresh values
+/// derived from plugin declarations even when no UI entry changes.
+pub fn registry_revision() -> u64 {
+    REGISTRY_REVISION.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 pub fn registry() -> Arc<PluginRegistry> {
     if let Some(reg) = REGISTRY.read_safe().as_ref() {
@@ -188,6 +200,7 @@ pub fn registry() -> Arc<PluginRegistry> {
     let reg = Arc::new(PluginRegistry::load(&config));
     *slot = Some(reg.clone());
     agent_integration::install_pane_rules(&reg);
+    bump_registry_revision();
     reg
 }
 
@@ -205,6 +218,7 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
     let reg = Arc::new(PluginRegistry::load(&config));
     *REGISTRY.write_safe() = Some(reg.clone());
     agent_integration::install_pane_rules(&reg);
+    bump_registry_revision();
     reg
 }
 
@@ -227,6 +241,7 @@ impl Drop for TestRegistryGuard {
             Some(registry) => agent_integration::install_pane_rules(&registry),
             None => crate::tmux::detect::install_declared_pane_rules(Vec::new()),
         }
+        bump_registry_revision();
     }
 }
 
@@ -238,6 +253,7 @@ pub(crate) fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryG
     let registry = Arc::new(PluginRegistry::from_test_plugins(plugins));
     let previous = REGISTRY.write_safe().replace(registry.clone());
     agent_integration::install_pane_rules(&registry);
+    bump_registry_revision();
     TestRegistryGuard {
         previous,
         _reload: reload,

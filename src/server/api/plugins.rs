@@ -19,7 +19,8 @@ use serde_json::json;
 use super::{api_error, AppState};
 use crate::daemon::{
     ApplyUpdateBody, InstallPreviewBody, PluginJob, PluginJobAccepted, PluginJobKind, PluginJobLog,
-    PluginJobResponse, PluginJobStatus, StartInstallBody,
+    PluginJobResponse, PluginJobStatus, PluginPageTerminal, PluginPageTerminalBody,
+    StartInstallBody,
 };
 use crate::plugin;
 use crate::plugin::install::OperationLog;
@@ -555,7 +556,10 @@ pub async fn plugin_ui_state(
         None => empty(),
     };
     body["pages"] = json!(pages);
+    body["registry_revision"] = json!(plugin::registry_revision());
+    body["config_revision"] = json!(crate::session::config::config_revision());
     mark_lazy_panes(&mut body);
+    annotate_entry_plugin_names(&mut body);
     // The snapshot is ordered, so equal state serializes to equal bytes. `no-cache` makes the browser revalidate
     // and reuse its stored body on a 304.
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
@@ -601,6 +605,31 @@ fn mark_lazy_panes(body: &mut serde_json::Value) {
         if lazy {
             entry["lazy"] = json!(true);
         }
+    }
+}
+
+/// Adds each entry's plugin display name and whether its row links may open.
+fn annotate_entry_plugin_names(body: &mut serde_json::Value) {
+    let Some(entries) = body["entries"].as_array_mut() else {
+        return;
+    };
+    let registry = plugin::registry();
+    for entry in entries {
+        let id = entry["plugin_id"].as_str().unwrap_or_default();
+        let plugin = registry.get(id);
+        let name = plugin
+            .map(|p| p.manifest.name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id);
+        let links_openable = plugin.is_some_and(|p| {
+            p.active()
+                && p.manifest
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability.as_str() == "browser_open")
+        });
+        entry["plugin_name"] = json!(name);
+        entry["links_openable"] = json!(links_openable);
     }
 }
 
@@ -1203,6 +1232,54 @@ pub async fn set_plugin_enabled(
             tracing::warn!(target: "plugin.host", %plugin, enabled, error = %e, "plugin toggle task failed");
             api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
         }
+    }
+}
+
+/// `POST /api/plugins/{id}/pages/{page_id}/terminal`: the tmux session of the page's terminal view,
+/// started if it isn't running. Only a local owner can use a tmux session, so only one may start it.
+pub async fn open_plugin_page_terminal(
+    State(state): State<std::sync::Arc<AppState>>,
+    principal: Option<axum::Extension<Principal>>,
+    Path((id, page_id)): Path<(String, String)>,
+    Json(body): Json<PluginPageTerminalBody>,
+) -> Response {
+    use crate::daemon::ApiErrorCode;
+    use plugin::page_terminal::{open, OpenError};
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    if !authorize(principal.as_deref(), Capability::NativeInteraction) {
+        return super::api_error_with_code_header(
+            ApiErrorCode::LocalOwnerRequired,
+            "Only the Daemon's owner on its own machine can open a plugin's terminal view",
+        );
+    }
+    let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
+    let plugin = id.clone();
+    match tokio::task::spawn_blocking(move || open(&id, &page_id, size)).await {
+        Ok(Ok((tmux_session, created))) => Json(PluginPageTerminal {
+            tmux_session,
+            status: if created {
+                crate::daemon::TerminalTargetStatus::Created
+            } else {
+                crate::daemon::TerminalTargetStatus::Exists
+            },
+        })
+        .into_response(),
+        Ok(Err(e @ OpenError::Unknown)) => {
+            super::api_error_with_code_header(ApiErrorCode::PluginTerminalNotFound, e.to_string())
+        }
+        Ok(Err(e @ OpenError::Inactive)) => {
+            super::api_error_with_code_header(ApiErrorCode::PluginInactive, e.to_string())
+        }
+        Ok(Err(OpenError::Failed(e))) => {
+            tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
+            super::api_error_with_code_header(ApiErrorCode::PluginTerminalFailed, format!("{e:#}"))
+        }
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     }
 }
 
@@ -2363,6 +2440,48 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn only_the_local_owner_may_open_a_page_terminal() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let normal = crate::server::test_support::build_test_app_state(Vec::new());
+        let cityhall = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
+        let owner = Some(Principal::LocalPeer { uid: 1000 });
+        for (state, principal, status, error) in [
+            (&normal, None, 403, "local_owner_required"),
+            (
+                &normal,
+                Some(Principal::Device),
+                403,
+                "local_owner_required",
+            ),
+            (
+                &normal,
+                Some(Principal::TokenHolder),
+                403,
+                "local_owner_required",
+            ),
+            (&cityhall, owner, 403, "cityhall_mode"),
+            (&normal, owner, 404, "plugin_terminal_not_found"),
+        ] {
+            let response = open_plugin_page_terminal(
+                State(state.clone()),
+                principal.map(axum::Extension),
+                Path(("acme.board".into(), "board".into())),
+                Json(PluginPageTerminalBody { size: None }),
+            )
+            .await;
+            assert_eq!(response.status().as_u16(), status, "{principal:?}");
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                error,
+                "{principal:?}"
+            );
+            let body: serde_json::Value = decode(response).await;
+            assert_eq!(body["error"], error, "{principal:?}");
+        }
+    }
+
     #[test]
     fn resolve_plugin_file_confines_to_the_install_dir() {
         use aoe_plugin_api::{page_entry_path_ok, screenshot_path_ok};
@@ -2777,9 +2896,76 @@ id = "voice"
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "after logout");
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plugin_and_config_revisions_change_without_new_entries() {
+        use axum::http::HeaderMap;
+        let _app_dir = AppDirEnvGuard::new();
+        let manifest =
+            "id = \"acme.quiet\"\nname = \"Quiet\"\nversion = \"1.0.0\"\napi_version = 16\n";
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.quiet");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        update_config(|c| {
+            c.plugins.insert(
+                "acme.quiet".to_string(),
+                PluginConfig {
+                    grant: Some(CapabilityGrant {
+                        manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
+                        capabilities: Vec::new(),
+                        env_policy: None,
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..PluginConfig::default()
+                },
+            );
+        })
+        .expect("save config");
+        crate::plugin::reload_registry();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let snapshot = || {
+            let state = state.clone();
+            async move {
+                let resp = plugin_ui_state(State(state), HeaderMap::new()).await;
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        let before = snapshot().await;
+        plugin::install::set_enabled("acme.quiet", false).expect("disable plugin");
+        let disabled = snapshot().await;
+        plugin::install::set_enabled("acme.quiet", true).expect("enable plugin");
+        let enabled = snapshot().await;
+        update_config(|c| {
+            c.session
+                .custom_agents
+                .insert("quiet-bot".into(), "/opt/custom/quiet --serve".into());
+        })
+        .expect("save config");
+        let configured = snapshot().await;
+
+        for state in [&before, &disabled, &enabled, &configured] {
+            assert_eq!(state["entries"], json!([]));
+        }
+        let registry_revision =
+            |state: &serde_json::Value| state["registry_revision"].as_u64().expect("revision");
+        assert!(registry_revision(&disabled) > registry_revision(&before));
+        assert!(registry_revision(&enabled) > registry_revision(&disabled));
+        let config_revision =
+            |state: &serde_json::Value| state["config_revision"].as_u64().expect("revision");
+        assert!(config_revision(&configured) > config_revision(&enabled));
+        crate::session::config::update_app_state(|state| state.home_list_width = Some(240))
+            .expect("save state");
+        let state_saved = snapshot().await;
+        assert_eq!(config_revision(&state_saved), config_revision(&configured));
+    }
+
     fn install_lazy_plugin(id: &str) {
         let manifest = format!(
-            "id = \"{id}\"\nname = \"Lazy\"\nversion = \"1.0.0\"\napi_version = 29\n\n\
+            "id = \"{id}\"\nname = \"Lazy\"\nversion = \"1.0.0\"\napi_version = 29\ncapabilities = [\"browser_open\"]\n\n\
              [[ui]]\nslot = \"pane\"\nid = \"lazy\"\nlazy = true\n\n[[ui]]\nslot = \"pane\"\nid = \"eager\"\n"
         );
         let dir = crate::plugin::plugins_dir().unwrap().join(id);
@@ -2791,7 +2977,7 @@ id = "voice"
                 PluginConfig {
                     grant: Some(CapabilityGrant {
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
-                        capabilities: Vec::new(),
+                        capabilities: vec!["browser_open".into()],
                         env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
@@ -2977,6 +3163,11 @@ id = "voice"
             ]
             .into()
         );
+        assert!(snapshot["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["plugin_name"] == "Lazy" && entry["links_openable"] == true));
 
         for (path, code) in [
             (
@@ -3413,5 +3604,27 @@ id = "voice"
             let resp = get(&format!("/api/plugins/{id}/sessions")).await.unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{id}");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plugin_reads_answer_while_an_operation_runs() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let _operation = plugin::install::begin_operation().unwrap();
+        let reads = async {
+            let list = list_plugins(State(state.clone())).await;
+            let job = plugin_job_status(
+                State(state.clone()),
+                Path("absent".into()),
+                Query(JobLogQuery { tail: None }),
+            )
+            .await;
+            (list.status(), job.status())
+        };
+        let statuses = tokio::time::timeout(std::time::Duration::from_secs(5), reads)
+            .await
+            .unwrap();
+        assert_eq!(statuses, (StatusCode::OK, StatusCode::NOT_FOUND));
     }
 }

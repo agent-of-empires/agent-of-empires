@@ -5,7 +5,6 @@ import { useMemo, useSyncExternalStore } from "react";
 import type { PromptAttachmentInput } from "./acpTypes";
 import {
   clearAttachments,
-  deleteAttachments,
   deleteAttachmentsUpTo,
   listAttachmentSessionIds,
   loadAttachments,
@@ -357,8 +356,23 @@ export function hasDraftAttachments(sessionId: string): boolean {
   return readMarker(sessionId)?.saved === true;
 }
 
-// Remove drafts for sessions not in the active set (deleted in another tab or device).
-export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>): void {
+/** The Sessions with a draft or draft attachments stored in this browser. */
+export function storedDraftSessionIds(): string[] {
+  const ids: string[] = [];
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const sid = sessionIdFromKey(window.localStorage.key(i) ?? "");
+      if (sid !== null) ids.push(sid);
+    }
+  } catch {
+    // Storage unavailable.
+  }
+  return ids;
+}
+
+// Remove drafts for sessions not in the active set (deleted in another tab or device). `cutoff` is when the stored
+// Sessions were recorded, before the first session list: an attachment record saved since then stays.
+export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>, cutoff = Date.now()): void {
   if (typeof window === "undefined") return;
   const toRemove: string[] = [];
   const legacy: string[] = [];
@@ -378,14 +392,20 @@ export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>): void {
     // localStorage blocked; the sweep is best-effort.
   }
   if (toRemove.length > 0) notify(null);
-  void sweepOrphanAttachmentRecords(activeSessionIds);
+  void sweepOrphanAttachmentRecords(activeSessionIds, cutoff);
   void deleteLegacyDatabase().catch(() => {});
 }
 
-async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string>): Promise<void> {
+async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string>, cutoff: number): Promise<void> {
+  // A gone Session's record predates the load. One saved since has a newer revision, even while its marker has yet
+  // to reach this tab (a tie goes to its tab id), so the delete leaves it.
+  const upTo = [cutoff, ""] as const;
   try {
     for (const sid of await listAttachmentSessionIds()) {
-      if (!activeSessionIds.has(sid)) await chainAttachmentWrite(sid, () => deleteAttachments(sid));
+      // A marker means a Session first stored after the keep set was built; a gone one's went just before.
+      if (activeSessionIds.has(sid) || readMarker(sid)) continue;
+      // Asked again inside the delete, for a save whose revision a clock set back put below the cutoff.
+      await chainAttachmentWrite(sid, () => deleteAttachmentsUpTo(sid, upTo, () => readMarker(sid) !== null));
     }
   } catch {
     // IndexedDB unavailable; the sweep is best-effort.

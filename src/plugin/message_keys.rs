@@ -316,8 +316,16 @@ pub(crate) async fn wait_replay(mut done: Done, deadline: std::time::Duration) -
         Ok(Err(_)) => Err(DispatchError::internal(
             "the first delivery under this idempotency_key failed; its outcome is unknown",
         )),
-        Err(_) => Err(crate::plugin::session_api::delivery_timeout()),
+        Err(_) => Err(delivery_timeout()),
     }
+}
+
+pub(crate) fn delivery_timeout() -> DispatchError {
+    DispatchError::with_kind(
+        codes::SERVICE_UNAVAILABLE,
+        "delivery_timeout",
+        "delivery did not finish in time; the message may still have been delivered",
+    )
 }
 
 pub(crate) fn validate_key(key: &str) -> Result<(), DispatchError> {

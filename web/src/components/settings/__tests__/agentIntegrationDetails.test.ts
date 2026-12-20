@@ -14,6 +14,8 @@ describe("agentIntegrationDetails", () => {
         mcp_title_separator: ": ",
         memory_path_regex: "memory/[a-z]+$",
         free_text_options: { selected: ">", labels: ["No, and tell me", 'Say "stop"'] },
+        clear_aliases: ["/reset"],
+        yolo_mode_id: "bypass",
       },
     });
     expect(after).toEqual([
@@ -23,6 +25,7 @@ describe("agentIntegrationDetails", () => {
       'profile mcp title separator: ": "',
       "profile memory path regex (runs in the browser): memory/[a-z]+$",
       'profile free-text options (highlighted by ">"): "No, and tell me", "Say \\"stop\\""',
+      "profile execution (applies only to a featured or core plugin): clear aliases /reset; YOLO mode id bypass",
       "native replies: no",
     ]);
     expect(before).toEqual(["native replies: no"]);
@@ -90,6 +93,30 @@ describe("agentIntegrationDetails", () => {
     // A quote or backslash in the value is escaped, or it ends the quoting early.
     expect(envLine({ FIRST: 'a", SECOND="b' })).toBe('launch environment: FIRST="a\\", SECOND=\\"b"');
     expect(envLine({ FIRST: "a\\" })).toBe('launch environment: FIRST="a\\\\"');
+  });
+
+  it("discloses each declared sandbox mount", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        sandbox_mounts: [
+          {
+            host_dir: ".agent",
+            container_dir: ".agent",
+            copy_files: ["settings.json", "hooks.json"],
+            copy_dirs: ["skills\u001b"],
+            preserve_files: ["settings.json"],
+            follow_imports_in: ["CLAUDE.md"],
+            home_seed_files: [{ name: ".claude.json", seed: "claude_onboarding" }],
+          },
+          { host_dir: ".bare", container_dir: ".bare" },
+        ],
+      }),
+    ).toEqual([
+      "native replies: no",
+      "sandbox mount: copies ~/.agent into the sandbox at /root/.agent (refreshed each launch: hooks.json; seeded when absent: skills\\u{1b}; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json); new stores are also seeded from the bundled agent defaults",
+      "sandbox mount: copies ~/.bare into the sandbox at /root/.bare; new stores are also seeded from the bundled agent defaults",
+    ]);
   });
 
   it("discloses declared pane rules", () => {
@@ -166,7 +193,7 @@ describe("agentIntegrationDetails", () => {
             min_version: "2.0.0",
             capability_min_versions: { steering: "2.1.0" },
           },
-          profile: { modes: [{ id: "auto", approval_class: "unattended" }] },
+          profile: { modes: [{ id: "auto", approval_class: "unattended" }], initial_mode: "auto" },
           failure_policy: "refuse",
         },
       }),
@@ -181,6 +208,7 @@ describe("agentIntegrationDetails", () => {
       "ACP env defaults: REGION=eu",
       "ACP compat: name @acme/agent-acp; min version 2.0.0; steering from 2.1.0",
       "ACP modes: auto (unattended)",
+      "ACP initial mode: auto",
       "ACP failure policy: refuse the session",
     ]);
   });

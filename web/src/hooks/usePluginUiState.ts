@@ -24,10 +24,17 @@ function toast(n: PluginUiNotification): void {
 
 const REFRESH_INDICATOR_DELAY = 250;
 
+// Most polls repeat the last snapshot; keeping the identity spares every context consumer a re-render.
+function keepIfEqual<T>(prev: T, next: T): T {
+  return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+}
+
 export function usePluginUiState() {
   const [entries, setEntries] = useState<PluginUiEntry[]>([]);
   const [revisions, setRevisions] = useState<Record<string, Record<string, number>>>({});
   const [generation, setGeneration] = useState(0);
+  const [registryRevision, setRegistryRevision] = useState(0);
+  const [configRevision, setConfigRevision] = useState(0);
   // `null` until the first snapshot, so a deep link waits instead of reporting an unknown page.
   const [pages, setPages] = useState<PluginPage[] | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -85,11 +92,11 @@ export function usePluginUiState() {
         if (pollFailed || wentBack) setGeneration((g) => g + 1);
         pollFailed = false;
         lastRevisions = nextRevisions;
-        setEntries(state.entries);
-        setRevisions(nextRevisions);
-        // Pages rarely change, so keep the identity and spare the TopBar and palette a re-render.
-        const nextPages = state.pages ?? [];
-        setPages((prev) => (JSON.stringify(prev) === JSON.stringify(nextPages) ? prev : nextPages));
+        setEntries((prev) => keepIfEqual(prev, state.entries));
+        setRevisions((prev) => keepIfEqual(prev, nextRevisions));
+        setRegistryRevision(state.registry_revision ?? 0);
+        setConfigRevision(state.config_revision ?? 0);
+        setPages((prev) => keepIfEqual(prev, state.pages ?? []));
         apply(state.notifications);
       } finally {
         if (slowTimer) clearTimeout(slowTimer);
@@ -119,5 +126,5 @@ export function usePluginUiState() {
 
   const poke = useCallback(() => pokeRef.current(), []);
 
-  return { entries, revisions, generation, pages, isRefreshing, poke };
+  return { entries, revisions, generation, registryRevision, configRevision, pages, isRefreshing, poke };
 }

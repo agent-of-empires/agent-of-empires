@@ -5,12 +5,14 @@
 
 import { test, expect } from "./helpers/mockedTest";
 
-test("topbar overflow menu signs the user out and clears the persisted ACP cache", async ({ page }) => {
+test("topbar overflow menu signs the user out and clears the persisted ACP cache and the errors", async ({ page }) => {
   await page.route("**/api/login/status*", (r) =>
     r.fulfill({
       json: { required: true, authenticated: true, elevated: true, elevated_until_secs: 600 },
     }),
   );
+  await page.route("**/api/login", (r) => r.fulfill({ json: { ok: true } }));
+  await page.route("**/api/boom", (r) => r.fulfill({ status: 500, json: {} }));
   await page.route("**/api/logout", (r) => r.fulfill({ json: { ok: true } }));
   await page.route(/\/api\/sessions(\?.*)?$/, (r) =>
     r.fulfill({
@@ -35,10 +37,18 @@ test("topbar overflow menu signs the user out and clears the persisted ACP cache
   const storedAcpKeys = () =>
     page.evaluate((keys) => keys.filter((key) => localStorage.getItem(key) !== null), acpKeys);
 
+  await page.evaluate(() => fetch("/api/boom").then(() => {}));
+  await expect(page.getByTestId("error-line")).toBeVisible();
+
   await page.getByRole("button", { name: "More options" }).click();
   expect(await storedAcpKeys()).toEqual(acpKeys);
   await page.getByRole("menuitem", { name: "Sign out" }).click();
 
   await expect(page.locator("input#passphrase")).toBeVisible();
   expect(await storedAcpKeys()).toEqual([]);
+
+  await page.locator("input#passphrase").fill("secret");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("button", { name: "Go to dashboard" })).toBeVisible();
+  await expect(page.getByTestId(/^error-(line|count)$/)).toHaveCount(0);
 });

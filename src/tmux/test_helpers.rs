@@ -31,13 +31,20 @@ impl Drop for TmuxTestSession {
             "-t",
             &self.name,
         ]));
+        // Never panics: the test may already be unwinding.
+        let _ = wait_for_settled_server();
     }
 }
 
 /// Waits until this process's tmux server is running or gone, not exiting, so a following
 /// `new-session` can't reach a server that is exiting after its last session was killed: tmux can
-/// accept that connection and then drop it ("server exited unexpectedly").
+/// accept that connection and then drop it ("server exited unexpectedly"). Dropping a
+/// [`TmuxTestSession`] waits too; call this after ending a session any other way.
 pub(crate) fn settle_server() {
+    wait_for_settled_server().unwrap_or_else(|error| panic!("tmux server never settled: {error}"));
+}
+
+fn wait_for_settled_server() -> Result<(), String> {
     // One budget for the probes and the retries, so a server that never answers fails here too.
     let deadline =
         crate::tmux::TmuxCommandDeadline::with_timeout(std::time::Duration::from_secs(5));
@@ -52,21 +59,20 @@ pub(crate) fn settle_server() {
                 "-F",
                 "x",
             ]))
-            .unwrap_or_else(|error| panic!("tmux server never settled: {error}"));
+            .map_err(|error| error.to_string())?;
         if out.status.success() {
             // An empty server exits once this client leaves, unless exit-empty is off.
             let stdout = String::from_utf8_lossy(&out.stdout);
             let mut lines = stdout.lines();
             if lines.next() == Some("off") || lines.next().is_some() {
-                return;
+                return Ok(());
             }
         } else if crate::tmux::tmux_no_server_running(&out.stderr) {
-            return;
+            return Ok(());
         }
-        assert!(
-            !deadline.remaining().is_zero(),
-            "tmux server never settled: {out:?}"
-        );
+        if deadline.remaining().is_zero() {
+            return Err(format!("{out:?}"));
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }

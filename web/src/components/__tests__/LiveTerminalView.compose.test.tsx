@@ -101,8 +101,9 @@ describe("LiveTerminalView compose", () => {
     live.state.connected = false;
     rerender(view());
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(live.submitPaste).toHaveBeenCalledExactlyOnceWith("ship it");
     expect(live.sendPaste).not.toHaveBeenCalled();
-    expect(screen.getByRole("status").textContent).toBe("Not sent: terminal not connected.");
+    expect(screen.getByRole("alert").textContent).toBe("Not sent: terminal not connected.");
     expect(screen.getByRole("dialog", { name: /^Compose a message/ })).toBeTruthy();
     expect(text.value).toBe("ship it");
   });

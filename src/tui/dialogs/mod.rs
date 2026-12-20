@@ -55,7 +55,7 @@ pub use command_palette::{
 };
 pub use confirm::ConfirmDialog;
 pub use connections::{ConnectionsView, DaemonAttention, SkewRemedy, WebState};
-pub use context_menu::{ContextMenuAction, ContextMenuDialog};
+pub use context_menu::{ContextMenuAction, ContextMenuDialog, HideTarget};
 pub use create_hook_failed::{CreateHookFailedAction, CreateHookFailedDialog};
 pub use custom_instruction::CustomInstructionDialog;
 pub use delete_options::{DeleteDialogConfig, DeleteOptions, UnifiedDeleteDialog};

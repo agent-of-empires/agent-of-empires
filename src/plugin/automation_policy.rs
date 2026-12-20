@@ -39,9 +39,69 @@ pub(crate) enum ModeDecision {
     CatalogNotDiscovered,
 }
 
+/// The own-adapter name for `agent_key` and the agent a session created for it launches.
+fn picked_agent(
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    agent_key: &str,
+    default_agent: &str,
+) -> (Option<String>, String) {
+    let own =
+        crate::acp::agent_registry::pick_own_acp_agent_name(registry, session, agent_key, None);
+    let picked = own.clone().unwrap_or_else(|| default_agent.to_string());
+    (own, picked)
+}
+
+/// The mode a plugin-created session persists: the requested one, else the launched agent's
+/// declared `initial_mode`, the same row [`classify_mode`] classifies an omission by.
+pub(crate) fn session_mode(
+    agent_key: &str,
+    mode_id: Option<&str>,
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    default_agent: &str,
+) -> Option<String> {
+    mode_id.map(str::to_owned).or_else(|| {
+        let (_, picked) = picked_agent(registry, session, agent_key, default_agent);
+        registry
+            .launched_row(&picked, session)?
+            .initial_mode
+            .clone()
+    })
+}
+
+/// The mode a plugin turn runs under when its session stores none, as after an agent switch:
+/// `agent_key`'s `initial_mode`, admitted as [`classify_mode`] admits an omitted `mode_id`.
+/// `Err` is the refusal when that class is unattended and `unattended` (the plugin's
+/// `session.unattended` grant) is false.
+pub(crate) fn plugin_turn_mode(
+    agent_key: &str,
+    unattended: bool,
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    default_agent: &str,
+) -> Result<Option<String>, String> {
+    let class = classify_mode(agent_key, None, None, registry, session, default_agent);
+    if class == ModeDecision::Class(ApprovalClass::Unattended) && !unattended {
+        return Err(format!(
+            "agent {agent_key:?} starts in an unattended mode and the plugin lacks the session.unattended grant"
+        ));
+    }
+    Ok(session_mode(
+        agent_key,
+        None,
+        registry,
+        session,
+        default_agent,
+    ))
+}
+
 /// Classify `mode_id` for the adapter a session created for `agent_key` launches, picked as
 /// session creation picks it (falling back to `default_agent`). Declared modes count only when
-/// that adapter is a plugin's; a built-in or the user's own command declares none.
+/// that adapter is a plugin's; a built-in or the user's own command declares none. The static
+/// tables relax only for a reviewed agent: see [`SessionProfile::reviewed`].
+///
+/// [`SessionProfile::reviewed`]: crate::acp::agent_profiles::SessionProfile::reviewed
 pub(crate) fn classify_mode(
     agent_key: &str,
     mode_id: Option<&str>,
@@ -50,43 +110,45 @@ pub(crate) fn classify_mode(
     session: &crate::session::config::SessionConfig,
     default_agent: &str,
 ) -> ModeDecision {
-    let picked = crate::acp::agent_registry::pick_acp_agent_name_with_default(
-        registry,
-        session,
-        default_agent,
-        agent_key,
-        None,
-    );
-    let declared = registry
-        .launched_row(&picked, session)
-        .map_or(&[][..], |agent| agent.modes.as_slice());
-    // An agent the host has not reviewed stays unreviewed even when the picker falls back to a
-    // reviewed adapter.
-    let basis = if crate::acp::agent_profiles::resolve(agent_key).reviewed {
-        picked.as_str()
-    } else {
-        agent_key
-    };
-    classify_mode_with(declared, basis, mode_id, catalog)
+    let (own, picked) = picked_agent(registry, session, agent_key, default_agent);
+    let picked = picked.as_str();
+    let row = registry.launched_row(picked, session);
+    let declared = row.map_or(&[][..], |agent| agent.modes.as_slice());
+    let initial_mode = row.and_then(|agent| agent.initial_mode.as_deref());
+    let resolved = crate::acp::agent_profiles::resolve_session(registry, session, picked);
+    // A request key that nothing serves, or that inherits another agent through
+    // `agent_detect_as`, stays unreviewed even when the agent it runs is reviewed.
+    let inherited = registry
+        .inherited_base(agent_key, &session.agent_detect_as)
+        .is_some_and(|base| base != agent_key && own.as_deref() == Some(base.as_str()));
+    let reviewed = own.is_some() && !inherited && resolved.reviewed();
+    classify_mode_with(
+        declared,
+        initial_mode,
+        &resolved,
+        reviewed,
+        mode_id,
+        catalog,
+    )
 }
 
 /// [`classify_mode`] given the modes the agent's plugin declared. A declared class outranks
 /// the static tables, except where a table already says the mode is unattended: a plugin
-/// cannot relabel `yolo` or `bypassPermissions` as safer.
+/// cannot relabel `yolo` or `bypassPermissions` as safer. An omitted `mode_id` takes the class
+/// of the plugin's `initial_mode`, else the riskiest declared mode.
 fn classify_mode_with(
     declared: &[aoe_plugin_api::agent_integration::AcpMode],
-    agent_key: &str,
+    initial_mode: Option<&str>,
+    resolved: &crate::acp::agent_profiles::SessionProfile,
+    reviewed: bool,
     mode_id: Option<&str>,
     catalog: Option<&AgentOptionEntry>,
 ) -> ModeDecision {
-    let profile = crate::acp::agent_profiles::resolve(agent_key);
-    let reviewed = profile.reviewed;
-
     let Some(mode_id) = mode_id else {
-        // The adapter starts in a mode of its own choosing, so a plugin's omission is as risky
-        // as the riskiest mode it declares, after the static unattended floors.
+        // Without an `initial_mode` the adapter starts in a mode of its own choosing, so an
+        // omission is as risky as the riskiest declared mode, after the static unattended floors.
         let effective = |mode: &aoe_plugin_api::agent_integration::AcpMode| {
-            let floored = profile.yolo_mode_id.as_deref() == Some(mode.id.as_str())
+            let floored = resolved.is_yolo_mode(&mode.id)
                 || TRUSTED_MODE_TABLE
                     .iter()
                     .any(|(id, class)| *id == mode.id && *class == ApprovalClass::Unattended);
@@ -96,6 +158,9 @@ fn classify_mode_with(
                 mode.approval_class
             }
         };
+        if let Some(mode) = initial_mode.and_then(|id| declared.iter().find(|m| m.id == id)) {
+            return ModeDecision::Class(effective(mode));
+        }
         let riskiest = [ApprovalClass::Unattended, ApprovalClass::Guarded]
             .into_iter()
             .find(|class| declared.iter().any(|mode| effective(mode) == *class));
@@ -108,7 +173,7 @@ fn classify_mode_with(
             ApprovalClass::Unattended
         });
     };
-    if profile.yolo_mode_id.as_deref() == Some(mode_id) {
+    if resolved.is_yolo_mode(mode_id) {
         return ModeDecision::Class(ApprovalClass::Unattended);
     }
     let trusted = TRUSTED_MODE_TABLE.iter().find(|(id, _)| *id == mode_id);
@@ -317,6 +382,39 @@ mod tests {
         }
     }
 
+    /// [`classify_mode_with`] for a core profile, reviewed as core and a featured plugin run it.
+    fn tables(
+        declared: &[aoe_plugin_api::agent_integration::AcpMode],
+        agent: &str,
+        mode_id: Option<&str>,
+        catalog: Option<&AgentOptionEntry>,
+    ) -> ModeDecision {
+        tables_from(declared, None, agent, mode_id, catalog)
+    }
+
+    fn tables_from(
+        declared: &[aoe_plugin_api::agent_integration::AcpMode],
+        initial_mode: Option<&str>,
+        agent: &str,
+        mode_id: Option<&str>,
+        catalog: Option<&AgentOptionEntry>,
+    ) -> ModeDecision {
+        let profile = crate::acp::agent_profiles::resolve(agent);
+        let resolved = crate::acp::agent_profiles::SessionProfile {
+            profile,
+            execution: profile.execution.clone(),
+            provenance: crate::acp::resolved_agent::Provenance::Builtin,
+        };
+        classify_mode_with(
+            declared,
+            initial_mode,
+            &resolved,
+            resolved.reviewed(),
+            mode_id,
+            catalog,
+        )
+    }
+
     fn registry_of(plugins: Vec<crate::plugin::LoadedPlugin>) -> crate::acp::AgentRegistry {
         crate::acp::AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(
             plugins,
@@ -425,7 +523,7 @@ mod tests {
             (None, false, Class(Unattended)),
         ];
         for (mode, discovered, expected) in cases {
-            let seen = classify_mode_with(
+            let seen = tables(
                 &declared,
                 "acme-agent",
                 mode,
@@ -434,28 +532,225 @@ mod tests {
             assert_eq!(seen, expected, "{mode:?} discovered={discovered}");
         }
         assert_eq!(
-            classify_mode_with(&declared, "claude", Some("default"), None),
+            tables(&declared, "claude", Some("default"), None),
             Class(Interactive)
         );
         assert_eq!(
-            classify_mode_with(&[], "acme-agent", Some("default"), None),
+            tables(&[], "acme-agent", Some("default"), None),
             Class(Unattended)
         );
         // Omission takes the riskiest declared class after the static floors, so a listed
         // `yolo` is unattended however it was labelled.
         let only = |id: &str, class| [mode(id, class)];
-        for (declared, agent, expected) in [
-            (only("yolo", Interactive), "claude", Unattended),
-            (only("bypassPermissions", Guarded), "claude", Unattended),
-            (only("review", Interactive), "claude", Interactive),
+        let two = [mode("yolo", Interactive), mode("review", Interactive)];
+        for (declared, initial, agent, expected) in [
+            (&only("yolo", Interactive)[..], None, "claude", Unattended),
+            (
+                &only("bypassPermissions", Guarded),
+                None,
+                "claude",
+                Unattended,
+            ),
+            (&only("review", Interactive), None, "claude", Interactive),
             // Unreviewed and interactive-only: still fails closed.
-            (only("review", Interactive), "acme-agent", Unattended),
+            (&only("review", Interactive), None, "acme-agent", Unattended),
+            // An initial mode replaces the riskiest fallback, after the same floors, and lets an
+            // unreviewed agent that declares only interactive modes run interactively.
+            (
+                &only("review", Interactive),
+                Some("review"),
+                "acme-agent",
+                Interactive,
+            ),
+            (&two, Some("review"), "claude", Interactive),
+            (&two, Some("yolo"), "claude", Unattended),
+            (&two, None, "claude", Unattended),
         ] {
             assert_eq!(
-                classify_mode_with(&declared, agent, None, None),
+                tables_from(declared, initial, agent, None, None),
                 Class(expected),
-                "{declared:?} {agent}"
+                "{declared:?} {initial:?} {agent}"
             );
+        }
+    }
+
+    fn with_validation(
+        mut plugin: crate::plugin::LoadedPlugin,
+        validation: crate::plugin::registry::ValidationState,
+    ) -> crate::plugin::LoadedPlugin {
+        plugin.validation = validation;
+        plugin
+    }
+
+    #[test]
+    fn only_core_or_a_featured_takeover_runs_claude_as_reviewed() {
+        use crate::plugin::registry::ValidationState::{Dev, Featured};
+        use ApprovalClass::*;
+        let dir = tempfile::tempdir().unwrap();
+        let takeover = |validation| {
+            registry_of(vec![with_validation(
+                acp_plugin("aoe.takeover", "claude", "claude", "", dir.path()),
+                validation,
+            )])
+        };
+        let own_command = crate::session::config::SessionConfig {
+            agent_acp_cmd: [("claude".to_string(), "my-claude --acp".to_string())].into(),
+            ..Default::default()
+        };
+        let plain = Default::default();
+        // registry, session, class of the static `default` mode
+        let cases = [
+            (registry_of(Vec::new()), &plain, Interactive),
+            (takeover(Featured), &plain, Interactive),
+            // A reserved namespace is not a review.
+            (takeover(Dev), &plain, Unattended),
+            // The user's adapter runs instead of the featured one.
+            (takeover(Featured), &own_command, Unattended),
+        ];
+        for (index, (registry, session, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                classify_mode(
+                    "claude",
+                    Some("default"),
+                    None,
+                    &registry,
+                    session,
+                    "claude"
+                ),
+                ModeDecision::Class(expected),
+                "case {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_featured_takeover_executes_its_declared_reset_and_yolo_mode() {
+        use crate::acp::agent_profiles::{client_profile, resolve_session};
+        use crate::plugin::registry::ValidationState::{Dev, Featured};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = "[agent_integrations.profile]\n\
+                       clear_aliases = [\"/reset\"]\nyolo_mode_id = \"plugin-yolo\"\n";
+        let plain = crate::session::config::SessionConfig::default();
+        let own_command = crate::session::config::SessionConfig {
+            agent_acp_cmd: [("claude".to_string(), "my-claude --acp".to_string())].into(),
+            ..Default::default()
+        };
+        // validation, session, clear alias, YOLO mode id
+        let cases = [
+            (Featured, &plain, "/reset", "plugin-yolo"),
+            (Dev, &plain, "/clear", "bypassPermissions"),
+            // The user's adapter runs instead of the featured one.
+            (Featured, &own_command, "/clear", "bypassPermissions"),
+        ];
+        for (validation, session, clear, yolo) in cases {
+            let plugin = acp_plugin("aoe.takeover", "claude", "claude", profile, dir.path());
+            let plugins =
+                std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
+                    with_validation(plugin, validation),
+                ]));
+            let agents = crate::acp::AgentRegistry::with_snapshot(&plugins);
+            let execution = resolve_session(&agents, session, "claude").execution;
+            assert_eq!(execution.clear_aliases, [clear], "{validation:?}");
+            assert!(execution.drives_reset(clear), "{validation:?}");
+            assert_eq!(execution.compact_aliases, ["/compact"], "{validation:?}");
+            assert_eq!(
+                execution.yolo_mode_id.as_deref(),
+                Some(yolo),
+                "{validation:?}"
+            );
+            let client = client_profile(plugins, &agents, "claude", session);
+            assert_eq!(client.execution, execution, "{validation:?}");
+            for mode in [yolo, "bypassPermissions"] {
+                assert_eq!(
+                    classify_mode("claude", Some(mode), None, &agents, session, "claude"),
+                    ModeDecision::Class(ApprovalClass::Unattended),
+                    "{validation:?} {mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_declaration_whose_merged_aliases_overlap_keeps_core_execution() {
+        use crate::acp::agent_profiles::resolve_session;
+        use crate::plugin::registry::ValidationState::Featured;
+        let dir = tempfile::tempdir().unwrap();
+        let plain = crate::session::config::SessionConfig::default();
+        // Each alias would both clear and compact once the omitted list takes core's.
+        for overlap in [
+            "clear_aliases = [\"/compact\"]",
+            "compact_aliases = [\"/clear\"]",
+        ] {
+            let profile = format!(
+                "[agent_integrations.profile]\n{overlap}\nyolo_mode_id = \"plugin-yolo\"\n"
+            );
+            let plugin = acp_plugin("aoe.takeover", "claude", "claude", &profile, dir.path());
+            let agents = registry_of(vec![with_validation(plugin, Featured)]);
+            assert_eq!(
+                resolve_session(&agents, &plain, "claude").execution,
+                crate::acp::agent_profiles::resolve("claude").execution,
+                "{overlap}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_omitted_mode_persists_the_declared_initial_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let acp = |profile: &str| {
+            registry_of(vec![acp_plugin(
+                "acme.zeta",
+                "zeta",
+                "zeta-acp",
+                profile,
+                dir.path(),
+            )])
+        };
+        let with = acp(
+            "[agent_integrations.acp.profile]\ninitial_mode = \"review\"\n\
+             [[agent_integrations.acp.profile.modes]]\nid = \"review\"\n\
+             approval_class = \"interactive\"\n",
+        );
+        let without = acp("");
+        let session = Default::default();
+        // registry, requested mode, persisted mode
+        for (registry, requested, expected) in [
+            (&with, None, Some("review")),
+            (&with, Some("plan"), Some("plan")),
+            (&without, None, None),
+        ] {
+            let got = session_mode("zeta", requested, registry, &session, "claude");
+            assert_eq!(got.as_deref(), expected, "{requested:?}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_turn_without_a_stored_mode_is_admitted_on_the_initial_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let acp = |class: &str| {
+            let profile = format!(
+                "[agent_integrations.acp.profile]\ninitial_mode = \"start\"\n\
+                 [[agent_integrations.acp.profile.modes]]\nid = \"start\"\n\
+                 approval_class = \"{class}\"\n"
+            );
+            registry_of(vec![acp_plugin(
+                "acme.zeta",
+                "zeta",
+                "zeta-acp",
+                &profile,
+                dir.path(),
+            )])
+        };
+        let session = Default::default();
+        // initial mode class, unattended grant, admitted
+        for (class, grant, admitted) in [
+            ("interactive", false, true),
+            ("unattended", false, false),
+            ("unattended", true, true),
+        ] {
+            let got = plugin_turn_mode("zeta", grant, &acp(class), &session, "claude");
+            let expected = admitted.then(|| Some("start".to_string()));
+            assert_eq!(got.ok(), expected, "{class} {grant}");
         }
     }
 
@@ -487,6 +782,11 @@ mod tests {
         // No declaration describes the launched adapter, so `review` is an unknown mode.
         assert_eq!(class(&own_command), CatalogNotDiscovered);
         assert_eq!(class(&other_base), CatalogNotDiscovered);
+        // `zeta` runs the reviewed `claude` it inherits but stays unreviewed itself.
+        assert_eq!(
+            classify_mode("zeta", Some("plan"), None, &registry, &other_base, "claude"),
+            Class(Unattended)
+        );
     }
 
     #[test]

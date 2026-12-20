@@ -26,6 +26,7 @@ import {
   type PersistedEntry,
 } from "../../lib/acpStateStorage";
 import { newRandomId } from "../../lib/randomId";
+import { SCROLL_KEY_PREFIX } from "../../lib/acpScrollState";
 import { safeSetItem } from "../../lib/safeStorage";
 
 const STATE_CACHE_CAP = 32;
@@ -336,7 +337,12 @@ const storedLabels = new Map<string, Map<string, string>>();
 
 const labelOf = (row: ActivityRow) => (row.notSent ? "notSent" : row.unconfirmed ? "unconfirmed" : null);
 
-function storedLabelledRow({ attachments, ...row }: ActivityRow): ActivityRow {
+function storedLabelledRow({
+  attachments,
+  unconfirmedMessage: _message,
+  restoredMessage: _restored,
+  ...row
+}: ActivityRow): ActivityRow {
   const notKept = (attachments?.length ?? 0) + (row.attachmentsNotKept ?? 0);
   return notKept > 0 ? { ...row, attachmentsNotKept: notKept } : row;
 }
@@ -369,7 +375,7 @@ function capLabelledRows(sessionId: string, labels: Map<string, string>): void {
 function syncLabelledRows(sessionId: string, state: AcpState): void {
   if (typeof window === "undefined") return;
   const stored = storedLabels.get(sessionId);
-  const rows = state.optimisticRows.filter((r) => labelOf(r) !== null);
+  const rows = state.optimisticRows.filter((r) => labelOf(r) !== null && !r.restored);
   if (rows.length === 0 && !stored?.size) return;
   const labels = new Map<string, string>();
   try {
@@ -409,22 +415,31 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
   storedLabels.set(sessionId, labels);
 }
 
-/** Removes the labelled rows of Sessions not in `sessionIds`, such as one deleted from another browser or the CLI. */
-export function sweepOrphanLabelledRows(sessionIds: ReadonlySet<string>): void {
+/** The Sessions with Structured view state stored in this browser. */
+export function storedAcpSessionIds(): string[] {
+  const ids: string[] = [];
   try {
-    for (const key of keysWithPrefix(UNSENT_KEY_PREFIX)) {
+    for (const prefix of [STORAGE_KEY_PREFIX, SCROLL_KEY_PREFIX])
+      for (const key of keysWithPrefix(prefix)) ids.push(key.slice(prefix.length));
+    for (const prefix of [PENDING_KEY_PREFIX, PENDING_DONE_KEY_PREFIX, UNSENT_KEY_PREFIX, QUEUE_CLEAR_PAUSE_KEY_PREFIX])
       // Row ids hold no colon; a Session id may.
-      const sessionId = key.slice(UNSENT_KEY_PREFIX.length, key.lastIndexOf(":"));
-      if (sessionIds.has(sessionId)) continue;
-      window.localStorage.removeItem(key);
-      storedLabels.delete(sessionId);
-    }
+      for (const key of keysWithPrefix(prefix)) ids.push(key.slice(prefix.length, key.lastIndexOf(":")));
   } catch {
     // Storage unavailable.
   }
+  return ids;
 }
 
-/** The state with its stored labelled rows back in the transcript, dropping any whose server row has landed. */
+/** Removes the stored state, scroll position, queued prompts, delivery marks, labelled rows and Clear pauses of
+ *  Sessions not in `sessionIds`, such as one deleted from another browser or the CLI. A Session this page holds in
+ *  memory is left alone: it may be newer than the list of ids. */
+export function sweepOrphanAcpState(sessionIds: ReadonlySet<string>): void {
+  for (const sessionId of new Set(storedAcpSessionIds()))
+    if (!sessionIds.has(sessionId) && !stateCache.has(sessionId) && !pendingPersist.has(sessionId))
+      clearAcpCache(sessionId);
+}
+
+/** The state with its stored labelled rows back in the transcript, dropping any Not confirmed one whose server row has landed. */
 function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
   const rows = readLabelledRows(sessionId);
   const labels = new Map<string, string>();
@@ -436,7 +451,7 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
   const shown = new Set(state.optimisticRows.map((r) => r.id));
   const back: ActivityRow[] = [];
   for (const row of rows) {
-    if (landed.has(row.id)) {
+    if (landed.has(row.id) && !row.notSent) {
       window.localStorage.removeItem(labelledPrefix(sessionId) + row.id);
       continue;
     }
@@ -708,6 +723,7 @@ export function clearAcpCache(sessionId?: string): void {
     removePersisted(() => keysWithPrefix(PENDING_DONE_KEY_PREFIX));
     removePersisted(() => keysWithPrefix(UNSENT_KEY_PREFIX));
     removePersisted(() => keysWithPrefix(QUEUE_CLEAR_PAUSE_KEY_PREFIX));
+    removePersisted(() => keysWithPrefix(SCROLL_KEY_PREFIX));
   } else {
     stateCache.delete(sessionId);
     knownPendingIds.delete(sessionId);
@@ -720,6 +736,7 @@ export function clearAcpCache(sessionId?: string): void {
       ...keysWithPrefix(labelledPrefix(sessionId)),
       ...keysWithPrefix(donePrefix(sessionId)),
       ...keysWithPrefix(clearPausePrefix(sessionId)),
+      SCROLL_KEY_PREFIX + sessionId,
     ]);
   }
 }

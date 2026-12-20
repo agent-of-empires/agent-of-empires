@@ -281,6 +281,7 @@ impl HomeView {
             bundled_ready: false,
             detection: crate::acp::quickstart::Detection::default(),
             plugin_ui: crate::tui::plugin_ui_poller::PluginUiState::default(),
+            suggestion_provider_names: HashMap::new(),
             show_diagnostics: resolved.session.show_diagnostics_pane,
             show_shortcut_bar: resolved.session.show_shortcut_bar,
             preview_link_prefixes: resolved.session.preview_link_prefixes.clone(),
@@ -397,6 +398,10 @@ impl HomeView {
             archived_section_collapsed: user_config
                 .as_ref()
                 .and_then(|c| c.app_state.archived_section_collapsed)
+                .unwrap_or(true),
+            hidden_section_collapsed: user_config
+                .as_ref()
+                .and_then(|c| c.app_state.hidden_section_collapsed)
                 .unwrap_or(true),
             trashed_section_collapsed: true,
             suggestions_focused: false,
