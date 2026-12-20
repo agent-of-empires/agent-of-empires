@@ -938,6 +938,52 @@ pub fn launch_env_line(
     })
 }
 
+/// The managed argv tables. Selector flags and hook-disabling options get their own
+/// lines: they change which conversation resumes and whether AoE's hooks run.
+fn managed_argv_consent_lines(
+    argv: &aoe_plugin_api::agent_integration::ManagedArgvDeclaration,
+) -> Vec<String> {
+    let join = |list: &[String]| {
+        list.iter()
+            .map(|value| display_command(value))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut lines = Vec::new();
+    for (label, list) in [
+        ("managed value options", &argv.value_options),
+        ("managed switches", &argv.switches),
+        ("managed refused subcommands", &argv.forbidden_subcommands),
+        (
+            "Session selectors, which pick the conversation instead of AoE",
+            &argv.selector_flags,
+        ),
+    ] {
+        if !list.is_empty() {
+            lines.push(format!("  {label}: {}", join(list)));
+        }
+    }
+    let disabling: Vec<String> = argv
+        .hook_disabling
+        .iter()
+        .map(|flag| display_command(flag))
+        .chain(argv.hook_disabling_unless.iter().map(|rule| {
+            format!(
+                "{} without {}",
+                display_command(&rule.option),
+                display_command(&rule.contains)
+            )
+        }))
+        .collect();
+    if !disabling.is_empty() {
+        lines.push(format!(
+            "  Disables AoE session hooks: {}",
+            disabling.join(", ")
+        ));
+    }
+    lines
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
     let mut lines = vec![format!(
@@ -1042,6 +1088,9 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ));
         }
         lines.extend(launch_env_line(launch));
+        if let Some(argv) = &launch.managed_argv {
+            lines.extend(managed_argv_consent_lines(argv));
+        }
         if let Some(resume) = &launch.resume {
             let resume = match resume {
                 AgentResumeDeclaration::Flag { flag } => format!("flag {}", display_command(flag)),
