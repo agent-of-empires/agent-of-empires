@@ -16,7 +16,7 @@ import {
   type WriteResult,
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
-import { isServerDown, noteDaemonChanged, setServerDown } from "../lib/connectionState";
+import { authRejectionCount, isServerDown, noteDaemonChanged, setServerDown } from "../lib/connectionState";
 import { hiddenLongEnough, listen } from "./domEvents";
 import {
   applyViewPatch,
@@ -250,7 +250,7 @@ export function useSessions() {
   );
 
   const applyResult = useCallback(
-    (data: SessionsEnvelope | null) => {
+    (data: SessionsEnvelope | null, authRejected = false) => {
       setLoaded(true);
       if (data !== null) {
         setError(false);
@@ -350,7 +350,7 @@ export function useSessions() {
         for (const listener of sharedReadListeners.current) listener(read);
       } else {
         setError(true);
-        setServerDown(true);
+        if (!authRejected) setServerDown(true);
       }
     },
     [noteSeen],
@@ -459,9 +459,10 @@ export function useSessions() {
     const readList = async (poll: boolean) => {
       const request = new AbortController();
       controller = request;
+      const rejections = authRejectionCount;
       deadline = setTimeout(() => {
         request.abort();
-        applyResult(null);
+        applyResult(null, authRejectionCount !== rejections);
         scheduleNext();
       }, POLL_DEADLINE_MS);
       let data = await fetchSessions(request.signal);
@@ -470,7 +471,7 @@ export function useSessions() {
       if (data === null && controller === request) data = await fetchSessions(request.signal);
       if (controller !== request) return;
       clearTimeout(deadline);
-      applyResult(data);
+      applyResult(data, authRejectionCount !== rejections);
       if (poll) void syncTrash();
       scheduleNext();
     };

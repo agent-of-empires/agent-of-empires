@@ -1205,8 +1205,11 @@ pub async fn auth_middleware(
             }
         }
     }
-    let should_attach_token =
-        matches!(source, TokenSource::QueryParam | TokenSource::Bearer) || needs_upgrade;
+    // Refresh the token cookie on every token-authenticated answer so its Max-Age slides with use.
+    let should_attach_token = matches!(
+        source,
+        TokenSource::QueryParam | TokenSource::Bearer | TokenSource::Cookie
+    ) || needs_upgrade;
 
     let login_exempt = is_login_session_exempt(&path);
     // A verified derived credential is scoped to one server of a live session, so, like a
@@ -1385,6 +1388,70 @@ mod tests {
             .parse()
             .unwrap();
         assert!(secs > 0);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["error"], "rate_limited");
+        assert!(payload["message"]
+            .as_str()
+            .unwrap()
+            .contains(&secs.to_string()));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cookie_only_session_slides_the_token_cookie_and_header() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            Some("secret-token".to_string()),
+            |_| {},
+        );
+        let app = axum::Router::new()
+            .route("/api/probe", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+        let mut request = Request::builder()
+            .uri("/api/probe")
+            .header("host", "localhost")
+            .header("cookie", "aoe_token=secret-token")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(super::super::peer::ConnectionPeer::Tcp(
+                "127.0.0.1:1234".parse().unwrap(),
+            )));
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookies: Vec<&str> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with("aoe_token=secret-token;")
+                    && cookie.contains("Max-Age=3600")),
+            "{cookies:?}"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-aoe-token")
+                .and_then(|v| v.to_str().ok()),
+            Some("secret-token")
+        );
     }
 
     #[tokio::test]

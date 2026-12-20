@@ -414,6 +414,8 @@ export default function App() {
   useEffect(() => {
     const onTokenExpired = () => setTokenExpired(true);
     window.addEventListener(TOKEN_EXPIRED_EVENT, onTokenExpired);
+    // Re-arm a 401 handled before this listener attached, so boot or resume cannot swallow it.
+    resetTokenExpired();
     return () => window.removeEventListener(TOKEN_EXPIRED_EVENT, onTokenExpired);
   }, []);
 

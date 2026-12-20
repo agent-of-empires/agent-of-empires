@@ -1,9 +1,47 @@
 // Whether the backend is reachable, driven by the `/api/sessions` poller; lets the fetch interceptor suppress toast floods.
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 let serverDown = false;
 const listeners = new Set<(down: boolean) => void>();
+
+/** An auth lockout reported by the Daemon (429 `rate_limited`). */
+export interface AuthLockout {
+  message: string;
+  retryAfterSecs: number | null;
+}
+
+export let authRejectionCount = 0;
+let authLockout: AuthLockout | null = null;
+const authLockoutListeners = new Set<() => void>();
+
+/** Marks that an API response failed authentication or auth rate limiting rather than connectivity. */
+export function noteAuthRejection(): void {
+  authRejectionCount += 1;
+}
+
+export function setAuthLockout(next: AuthLockout | null): void {
+  const same =
+    authLockout === next ||
+    (authLockout !== null &&
+      next !== null &&
+      authLockout.message === next.message &&
+      authLockout.retryAfterSecs === next.retryAfterSecs);
+  if (same) return;
+  authLockout = next;
+  for (const fn of authLockoutListeners) fn();
+}
+
+const subscribeAuthLockout = (onChange: () => void) => {
+  authLockoutListeners.add(onChange);
+  return () => void authLockoutListeners.delete(onChange);
+};
+
+const authLockoutSnapshot = () => authLockout;
+
+export function useAuthLockout(): AuthLockout | null {
+  return useSyncExternalStore(subscribeAuthLockout, authLockoutSnapshot, authLockoutSnapshot);
+}
 
 export function setServerDown(down: boolean): void {
   if (serverDown === down) return;

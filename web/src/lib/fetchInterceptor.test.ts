@@ -13,6 +13,8 @@ const getOrCreateDeviceBindingSecret = vi.fn(() => {
 });
 let serverDown = false;
 const reportError = vi.fn();
+const noteAuthRejection = vi.fn();
+const setAuthLockout = vi.fn();
 
 vi.mock("./token", () => ({
   getToken: () => storedToken,
@@ -20,7 +22,11 @@ vi.mock("./token", () => ({
   clearToken: () => clearToken(),
 }));
 vi.mock("./deviceBinding", () => ({ getOrCreateDeviceBindingSecret: () => getOrCreateDeviceBindingSecret() }));
-vi.mock("./connectionState", () => ({ isServerDown: () => serverDown }));
+vi.mock("./connectionState", () => ({
+  isServerDown: () => serverDown,
+  noteAuthRejection: () => noteAuthRejection(),
+  setAuthLockout: (lockout: unknown) => setAuthLockout(lockout),
+}));
 vi.mock("./toastBus", () => ({ reportError: (m: string) => reportError(m) }));
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
@@ -207,10 +213,56 @@ describe("installFetchErrorToasts", () => {
       await window.fetch("/api/sessions");
       await window.fetch("/api/sessions");
       expect(clearToken).toHaveBeenCalledTimes(2);
+      expect(noteAuthRejection).toHaveBeenCalledTimes(2);
       expect(onExpired).toHaveBeenCalledOnce();
       mod.resetTokenExpired();
       await window.fetch("/api/sessions");
       expect(onExpired).toHaveBeenCalledTimes(2);
+    });
+
+    it("surfaces a 429 rate_limited lockout with its retry-after", async () => {
+      await install();
+      original.mockResolvedValue(
+        json(
+          429,
+          { error: "rate_limited", message: "Too many failed attempts. Try again in 900 seconds." },
+          { "retry-after": "900" },
+        ),
+      );
+      await window.fetch("/api/sessions");
+      expect(noteAuthRejection).toHaveBeenCalledOnce();
+      expect(setAuthLockout).toHaveBeenCalledWith({
+        message: "Too many failed attempts. Try again in 900 seconds.",
+        retryAfterSecs: 900,
+      });
+    });
+
+    it.each<[string, Response, unknown]>([
+      [
+        "rate_limited without a message uses retry-after",
+        json(429, { error: "rate_limited" }, { "retry-after": "60" }),
+        { message: "Too many failed attempts. Try again in 60 seconds.", retryAfterSecs: 60 },
+      ],
+      [
+        "rate_limited without retry-after uses a generic message",
+        json(429, { error: "rate_limited" }),
+        { message: "Too many failed attempts. Try again later.", retryAfterSecs: null },
+      ],
+      ["another 429 is not an auth lockout", json(429, { error: "too_many_logins" }), undefined],
+    ])("%s", async (_name, response, expected) => {
+      await install();
+      original.mockResolvedValue(response);
+      await window.fetch("/api/sessions");
+      expect(noteAuthRejection).toHaveBeenCalledOnce();
+      if (expected === undefined) expect(setAuthLockout).not.toHaveBeenCalled();
+      else expect(setAuthLockout).toHaveBeenCalledWith(expected);
+    });
+
+    it("clears the auth lockout on a successful API response", async () => {
+      await install();
+      original.mockResolvedValue(json(200, {}));
+      await window.fetch("/api/sessions");
+      expect(setAuthLockout).toHaveBeenCalledWith(null);
     });
 
     it.each<[string, string | null, boolean]>([

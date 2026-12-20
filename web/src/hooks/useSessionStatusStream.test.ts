@@ -79,6 +79,14 @@ describe("useSessionStatusStream", () => {
     expect(handlers.onSoundDue).toHaveBeenCalledWith("a", "waiting");
   });
 
+  it("probes /api/login/status through fetch when the stream closes so a 401 can route to token entry", () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 401 }));
+    vi.stubGlobal("fetch", fetchMock);
+    mount();
+    act(() => FakeSocket.all[0]!.onclose?.());
+    expect(fetchMock).toHaveBeenCalledWith("/api/login/status", { cache: "no-store" });
+  });
+
   it("reconnects after a close and stops on unmount", () => {
     const { unmount } = mount();
     act(() => FakeSocket.all[0]!.onclose?.());

@@ -6,7 +6,7 @@ vi.mock("../../lib/api", () => ({ fetchSessions: vi.fn() }));
 
 import { useSessions } from "../useSessions";
 import { fetchSessions, type SessionsEnvelope, type RuntimeCursor } from "../../lib/api";
-import { isServerDown, onServerDownChange, setServerDown } from "../../lib/connectionState";
+import { isServerDown, noteAuthRejection, onServerDownChange, setServerDown } from "../../lib/connectionState";
 import { RESUME_HIDDEN_MIN_MS } from "../domEvents";
 
 const GAP = 3000;
@@ -247,6 +247,17 @@ describe("useSessions polling", () => {
     expect(fetchSessions).toHaveBeenCalledTimes(5);
     expect(downs).toEqual([true]);
     stop();
+  });
+
+  it("does not mark the Daemon down when a failed read was an auth rejection (401/429)", async () => {
+    vi.mocked(fetchSessions).mockImplementation(async () => {
+      noteAuthRejection();
+      return null;
+    });
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    expect(result.current.error).toBe(true);
+    expect(isServerDown()).toBe(false);
   });
 
   it("marks the Daemon down at the first read's deadline when its repeat hangs", async () => {
