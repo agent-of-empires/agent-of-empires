@@ -14,7 +14,7 @@ export interface SettingsKeys {
   status_hooks: "enabled" | "on_change" | "on_error" | "on_idle" | "on_running" | "on_starting" | "on_waiting";
   systemd: "enabled" | "memory_max" | "slice" | "survive_daemon_restart" | "tasks_max";
   telemetry: "enabled";
-  theme: "color_mode" | "idle_decay_minutes" | "name";
+  theme: "color_mode" | "idle_decay_minutes" | "name" | "web_name";
   tmux: "clipboard" | "mouse" | "socket_name" | "status_bar" | "vt_live";
   updates: "auto_update_plugins" | "update_check_mode";
   web: "auto_open_diff_pane" | "auto_open_plugin_panes" | "auto_open_terminal_pane" | "mobile_key_bar" | "notifications_enabled" | "notify_muted_plugins" | "notify_on_error" | "notify_on_idle" | "notify_on_waiting" | "notify_on_wake_fire" | "notify_wait_for_response_secs" | "show_sidebar_counts";

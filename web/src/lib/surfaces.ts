@@ -61,8 +61,11 @@ export const SHEET =
 /** The grab handle at the top of a sheet. */
 export const SHEET_HANDLE = "mx-auto mt-2 h-1 w-9 shrink-0 rounded-full bg-surface-600";
 
-/** The dim behind a dialog or sheet. `page-dim` darkens the strip behind an iPhone's clock with it (index.css). */
-export const BACKDROP = "page-dim bg-black/60";
+/** The dim behind a sheet that opens below the header, which stays undimmed. */
+export const PANE_BACKDROP = "bg-black/60";
+/** The dim behind a dialog or sheet over the whole page. `page-dim` darkens the strip behind an iPhone's clock with it
+ *  (index.css) and lifts the error line over it (ErrorBar). */
+export const BACKDROP = `page-dim ${PANE_BACKDROP}`;
 
 /** A dialog's panel. */
 export const DIALOG = "rounded-2xl border border-surface-700/60 bg-surface-850 shadow-2xl";

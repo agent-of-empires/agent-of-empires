@@ -151,12 +151,14 @@ export function ToggleField({
   description,
   checked,
   onChange,
+  disabled,
   row,
 }: {
   label: string;
   description?: string;
   checked: boolean;
   onChange: (v: boolean) => void;
+  disabled?: boolean;
   row?: RowLabel;
 }) {
   const toggle = (
@@ -164,10 +166,11 @@ export function ToggleField({
       type="button"
       role="switch"
       aria-checked={checked}
+      disabled={disabled}
       {...(row ? rowInputProps(row) : { "aria-label": label })}
       onClick={() => onChange(!checked)}
       // iOS's switch proportions: a 51 by 31 track with a 27 knob, scaled to the row.
-      className={`relative inline-flex h-[26px] w-[44px] shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer ${checked ? "bg-brand-600" : "bg-surface-600"}`}
+      className={`relative inline-flex h-[26px] w-[44px] shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${checked ? "bg-brand-600" : "bg-surface-600"}`}
     >
       <span
         className={`inline-block h-[22px] w-[22px] rounded-full bg-white shadow-(--bubble-shadow) transition-transform duration-200 ${checked ? "translate-x-[20px]" : "translate-x-[2px]"}`}

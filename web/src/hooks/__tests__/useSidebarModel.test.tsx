@@ -456,8 +456,9 @@ describe("the shared Custom order", () => {
     const { result } = mount();
     const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
     await waitFor(() => expect(shown()).toEqual(["/r/beta::o", "/r/beta::p", "/r/beta::c"]));
-    await act(async () => result.current.model.moveWorkspace("/r/beta::o", "/r/beta::c", true, shown()));
-    expect(writes).toEqual([{ method: "PUT", body: { order: ["/r/beta::p", "/r/beta::c", "/r/beta::o"] } }]);
+    // Dropped below child, which the sidebar passes as its family's parent.
+    await act(async () => result.current.model.moveWorkspace("/r/beta::o", "/r/beta::p", true, shown()));
+    expect(writes).toEqual([{ method: "PUT", body: { order: ["/r/beta::c", "/r/beta::p", "/r/beta::o"] } }]);
     expect(shown()).toEqual(["/r/beta::p", "/r/beta::c", "/r/beta::o"]);
   });
 
@@ -473,9 +474,9 @@ describe("the shared Custom order", () => {
     const { result } = mount();
     const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
     await waitFor(() => expect(shown()).toEqual(["/r/beta::n", "/r/beta::o", "/r/beta::p", "/r/beta::c"]));
-    await act(async () => result.current.model.moveWorkspace("/r/beta::o", "/r/beta::c", true, shown()));
+    await act(async () => result.current.model.moveWorkspace("/r/beta::o", "/r/beta::p", true, shown()));
     expect(writes).toEqual([
-      { method: "PUT", body: { order: ["/r/beta::n", "/r/beta::p", "/r/beta::c", "/r/beta::o"] } },
+      { method: "PUT", body: { order: ["/r/beta::n", "/r/beta::c", "/r/beta::p", "/r/beta::o"] } },
     ]);
     expect(shown()).toEqual(["/r/beta::n", "/r/beta::p", "/r/beta::c", "/r/beta::o"]);
   });
@@ -514,6 +515,18 @@ describe("the shared Custom order", () => {
     expect(writes).toEqual([
       { method: "PUT", body: { order: ["/r/beta::n", "/r/beta::b", "/r/beta::a", "/r/beta::pin"] } },
     ]);
+  });
+
+  it("moves only the dragged row when a filter hides rows between the shown ones", async () => {
+    daemon.sessions = ["a", "z1", "z2", "b", "z3", "z4", "c"].map((id) => row(id, "/r/beta", id));
+    daemon.workspace_ordering = daemon.sessions.map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    const { result } = mount();
+    const ids = (names: string[]) => names.map((n) => `/r/beta::${n}`);
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toHaveLength(7));
+    await act(async () => result.current.model.moveWorkspace("/r/beta::c", "/r/beta::a", false, ids(["a", "b", "c"])));
+    expect(writes).toEqual([{ method: "PUT", body: { order: ids(["c", "a", "z1", "z2", "b", "z3", "z4"]) } }]);
   });
 
   it("saves nothing when a drop lands on the dragged row itself", async () => {
