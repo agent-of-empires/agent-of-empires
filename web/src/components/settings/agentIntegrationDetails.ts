@@ -68,6 +68,18 @@ function profileDetails(profile: PluginAgentProfile): string[] {
     const quoted = labels.map((label) => JSON.stringify(label)).join(", ");
     details.push(`profile free-text options (highlighted by ${JSON.stringify(selected)}): ${quoted}`);
   }
+  if (profile.sign_in) {
+    const { command, api_key_env, sandbox_command } = profile.sign_in;
+    const sandboxed = sandbox_command ? ` (sandboxed: ${displayAgentText(sandbox_command)})` : "";
+    details.push(`profile sign-in command shown to the user: ${displayAgentText(command)}${sandboxed}`);
+    details.push(`profile sign-in API key variable: ${displayAgentText(api_key_env)}`);
+  }
+  if (profile.startup_error_hints?.length) {
+    details.push(`profile startup error hints: ${profile.startup_error_hints.length}`);
+  }
+  if (profile.use_agent_wording != null) {
+    details.push(`profile use agent wording: ${profile.use_agent_wording ? "on" : "off"}`);
+  }
   const onOff = (on: boolean) => (on ? "on" : "off");
   const execution = [
     profile.clear_aliases?.length ? `clear aliases ${profile.clear_aliases.join(", ")}` : null,
