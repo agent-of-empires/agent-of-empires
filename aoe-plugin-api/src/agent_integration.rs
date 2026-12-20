@@ -602,6 +602,10 @@ pub struct AgentLaunchDeclaration {
     /// conversation, with one `{id}` placeholder, such as `/resume {id}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
+    /// Requires API 63: the arguments a managed conversation may carry. Absent
+    /// means the host's generic table, not "accept anything".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_argv: Option<ManagedArgvDeclaration>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
     /// Environment this provider's launch adds on the host and in a container.
@@ -636,6 +640,46 @@ pub struct AgentLaunchDeclaration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<AgentCaptureDeclaration>,
 }
+
+/// The native argv a managed conversation may carry. The host's per-backend
+/// rules (value shapes, config keys, session directories) still apply on top.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedArgvDeclaration {
+    /// Options that take one value, as `--opt value` or `--opt=value`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_options: Vec<String>,
+    /// Options that take no value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switches: Vec<String>,
+    /// Native subcommands refused as the final word where the backend reads a
+    /// final word as the startup prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_subcommands: Vec<String>,
+    /// Flags that pick a native conversation, so AoE does not inject its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selector_flags: Vec<String>,
+    /// Flags whose presence disables the agent's user hooks, and so AoE's
+    /// session-id hook.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_disabling: Vec<String>,
+    /// Options that disable user hooks unless their comma-separated value
+    /// lists `contains`; a missing value disables them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_disabling_unless: Vec<ManagedArgvHookException>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedArgvHookException {
+    pub option: String,
+    pub contains: String,
+}
+
+/// Entries per `managed_argv` list.
+pub const MANAGED_ARGV_LIST_MAX: usize = 64;
+/// Bytes per `managed_argv` token.
+pub const MANAGED_ARGV_TOKEN_MAX: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

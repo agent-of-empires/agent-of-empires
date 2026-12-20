@@ -2131,6 +2131,63 @@ fn resume_command_requires_api_63_and_one_id_placeholder() {
 }
 
 #[test]
+fn managed_argv_requires_api_63_and_strict_tokens() {
+    let declaration = |table: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.managed_argv]\n{table}\n"
+        )
+    };
+    let valid = "value_options = [\"--model\", \"-m\"]\nselector_flags = [\"--model\"]\n\
+                 hook_disabling_unless = [{ option = \"--setting-sources\", contains = \"user\" }]";
+    let argv = parse(63, &declaration(valid)).agent_integrations[0]
+        .launch
+        .clone()
+        .unwrap()
+        .managed_argv
+        .unwrap();
+    assert_eq!(argv.value_options, ["--model", "-m"]);
+    let errors = invalid(62, &declaration(valid));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("managed_argv requires api_version >= 63")),
+        "{errors:?}"
+    );
+    let many = format!(
+        "switches = [{}]",
+        (0..65)
+            .map(|n| format!("\"--s{n}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for (bad, field) in [
+        ("switches = [\"--x;ls\"]", "switches"),
+        ("value_options = [\"--model=x\"]", "value_options"),
+        (
+            "forbidden_subcommands = [\"-mcp\"]",
+            "forbidden_subcommands",
+        ),
+        (
+            "hook_disabling = [\"--bare\", \"--bare\"]",
+            "hook_disabling",
+        ),
+        (many.as_str(), "switches"),
+        (
+            "switches = [\"--x\"]\nvalue_options = [\"--x\"]",
+            "both a switch",
+        ),
+    ] {
+        let errors = invalid(63, &declaration(bad));
+        assert!(
+            errors.iter().any(|e| e.contains(field)),
+            "{bad}: {errors:?}"
+        );
+    }
+    assert!(PluginManifest::from_toml_str(&manifest(63, &declaration("unknown = []"))).is_err());
+}
+
+#[test]
 fn session_name_flag_and_cheap_model_require_api_52() {
     let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
                        [agent_integrations.launch]\noneshot_flag = \"-p\"\nmodel_flag = \"--model\"\n\

@@ -886,6 +886,37 @@ fn resume_command_ok(value: &str) -> bool {
             .all(|word| word.is_empty() || declaration_word_ok(word))
 }
 
+/// A bare `managed_argv` word: `[A-Za-z0-9][-A-Za-z0-9_]*`, at most 64 bytes.
+fn managed_word_ok(value: &str) -> bool {
+    value.len() <= crate::agent_integration::MANAGED_ARGV_TOKEN_MAX
+        && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// A `managed_argv` option: `-` or `--` before a bare word, with no `=`.
+fn managed_option_ok(value: &str) -> bool {
+    value.len() <= crate::agent_integration::MANAGED_ARGV_TOKEN_MAX
+        && value
+            .strip_prefix("--")
+            .or_else(|| value.strip_prefix('-'))
+            .is_some_and(managed_word_ok)
+}
+
+/// At most [`MANAGED_ARGV_LIST_MAX`](crate::agent_integration::MANAGED_ARGV_LIST_MAX)
+/// distinct entries, each accepted by `ok`.
+fn managed_list_ok<'a>(
+    list: impl ExactSizeIterator<Item = &'a String> + Clone,
+    ok: fn(&str) -> bool,
+) -> bool {
+    list.len() <= crate::agent_integration::MANAGED_ARGV_LIST_MAX
+        && list
+            .clone()
+            .enumerate()
+            .all(|(index, value)| ok(value) && !list.clone().take(index).any(|seen| seen == value))
+}
+
 fn declaration_flag_ok(value: &str) -> bool {
     value.len() <= 128 && value.starts_with('-') && declaration_word_ok(value)
 }
@@ -2905,6 +2936,50 @@ impl PluginManifest {
                         resume_command_ok(command),
                         format!(
                             "agent_integrations[{i}].launch.resume_command must be a shell-safe command of at most 128 bytes with exactly one {{id}} placeholder"
+                        ),
+                    );
+                }
+                if let Some(argv) = &launch.managed_argv {
+                    check(
+                        self.api_version >= 63,
+                        format!(
+                            "agent_integrations[{i}].launch.managed_argv requires api_version >= 63"
+                        ),
+                    );
+                    for (field, list, ok) in [
+                        (
+                            "value_options",
+                            &argv.value_options,
+                            managed_option_ok as fn(&str) -> bool,
+                        ),
+                        ("switches", &argv.switches, managed_option_ok),
+                        (
+                            "forbidden_subcommands",
+                            &argv.forbidden_subcommands,
+                            managed_word_ok,
+                        ),
+                        ("selector_flags", &argv.selector_flags, managed_option_ok),
+                        ("hook_disabling", &argv.hook_disabling, managed_option_ok),
+                    ] {
+                        check(
+                            managed_list_ok(list.iter(), ok),
+                            format!(
+                                "agent_integrations[{i}].launch.managed_argv.{field} must hold at most 64 distinct entries of at most 64 bytes, each [A-Za-z0-9][-A-Za-z0-9_]* (options start with - or --)"
+                            ),
+                        );
+                    }
+                    let unless = &argv.hook_disabling_unless;
+                    check(
+                        managed_list_ok(unless.iter().map(|rule| &rule.option), managed_option_ok)
+                            && unless.iter().all(|rule| managed_word_ok(&rule.contains)),
+                        format!(
+                            "agent_integrations[{i}].launch.managed_argv.hook_disabling_unless must hold at most 64 rules on distinct options, each contains one bare word"
+                        ),
+                    );
+                    check(
+                        !argv.switches.iter().any(|flag| argv.value_options.contains(flag)),
+                        format!(
+                            "agent_integrations[{i}].launch.managed_argv declares an option as both a switch and a value option"
                         ),
                     );
                 }
