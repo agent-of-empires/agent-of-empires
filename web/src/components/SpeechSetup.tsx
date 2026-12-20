@@ -432,7 +432,11 @@ export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: bool
               }}
             />
             {keyField("Key")}
-            <p className={FIELD_HINT}>You get one at {provider.keys_at}. It stays on aoe&apos;s computer.</p>
+            <p className={FIELD_HINT}>
+              You get one at {provider.keys_at}. It stays on aoe&apos;s computer.
+              {provider.id === "elevenlabs" &&
+                " ElevenLabs charges about a quarter more, since aoe also sends it words to expect."}
+            </p>
           </>
         )}
 
