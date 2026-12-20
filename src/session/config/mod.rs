@@ -236,6 +236,10 @@ pub struct CapabilityGrant {
     /// Digest of the effective Terminal and ACP takeovers and sandbox mount eligibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover_policy: Option<String>,
+    /// Digest of each declared ACP adapter's `package.json` and lockfile, by ACP agent id.
+    /// Missing entries mean the grant predates the adapter and needs one re-approval.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapter_digests: BTreeMap<String, String>,
     /// When the user approved the grant.
     pub granted_at: crate::time::Timestamp,
 }

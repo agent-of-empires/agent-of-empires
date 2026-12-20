@@ -1492,6 +1492,7 @@ mod dirty_tracking_tests {
                 capabilities: vec!["net".into()],
                 env_policy: None,
                 takeover_policy: None,
+                adapter_digests: Default::default(),
                 granted_at: crate::time::Timestamp::now(),
             });
         })

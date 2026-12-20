@@ -4414,6 +4414,7 @@ sandbox = "pane_scoped"
                         capabilities: Vec::new(),
                         env_policy: None,
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4679,6 +4680,7 @@ sandbox = "unsupported"
                         capabilities: Vec::new(),
                         env_policy: None,
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

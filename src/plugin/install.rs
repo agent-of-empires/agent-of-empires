@@ -1,6 +1,6 @@
 //! Plugin enable/disable and external install / update / uninstall.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -946,6 +946,7 @@ struct PreparedInstall {
     manifest_hash: String,
     env_policy: Option<String>,
     takeover_policy: Option<String>,
+    adapter_digests: BTreeMap<String, String>,
     fingerprint: String,
     validation: ValidationState,
 }
@@ -1000,6 +1001,10 @@ async fn prepare_install(
         );
         let takeover_policy =
             super::agent_integration::TakeoverPolicy::for_manifest(&fetched.manifest).digest();
+        let adapter_digests = super::agent_integration::adapter_digests(
+            &fetched.tree,
+            &fetched.manifest.agent_integrations,
+        )?;
         let fingerprint = fingerprint(
             &fetched.tree_hash,
             fetched.asset_sha256.as_deref(),
@@ -1022,6 +1027,7 @@ async fn prepare_install(
             manifest_hash,
             env_policy,
             takeover_policy,
+            adapter_digests,
             fingerprint,
             validation,
         })
@@ -1170,6 +1176,7 @@ fn settle_install(
                 capabilities: p.capabilities.clone(),
                 env_policy: p.env_policy.clone(),
                 takeover_policy: p.takeover_policy.clone(),
+                adapter_digests: p.adapter_digests.clone(),
                 granted_at: crate::time::Timestamp::now(),
             },
             p.dev,
@@ -1336,6 +1343,7 @@ struct Prepared {
     manifest_hash: String,
     env_policy: Option<String>,
     takeover_policy: Option<String>,
+    adapter_digests: BTreeMap<String, String>,
     fingerprint: String,
     prior_fingerprint: Option<String>,
     prior_requested_ref: Option<String>,
@@ -1502,11 +1510,12 @@ async fn prepare_update(
         let featured_verified = !dev && gate == FeaturedGate::Verified;
 
         let manifest_hash = PluginManifest::hash_bytes(&fetched.manifest_bytes);
+        let installed_dir = super::plugins_dir()?.join(id);
         let installed = prior_grant.as_ref().and_then(|_| installed_manifest(id));
         let grant_valid = installed.as_ref().is_some_and(|(manifest, hash)| {
-            prior_grant
-                .as_ref()
-                .is_some_and(|grant| super::registry::grant_covers(grant, manifest, hash))
+            prior_grant.as_ref().is_some_and(|grant| {
+                super::registry::grant_covers(grant, manifest, hash, &installed_dir)
+            })
         });
         let prior_grant = prior_grant.filter(|_| grant_valid);
         let installed_matches_source = grant_valid
@@ -1552,6 +1561,10 @@ async fn prepare_update(
         let prior_takeover_policy = installed.as_ref().and_then(|(manifest, _)| {
             super::agent_integration::TakeoverPolicy::for_manifest(manifest).digest()
         });
+        let adapter_digests = super::agent_integration::adapter_digests(
+            &fetched.tree,
+            &fetched.manifest.agent_integrations,
+        )?;
         let prior_fingerprint = prior_locked.map(|l| {
             let prior_policy = installed.as_ref().and_then(|(manifest, _)| {
                 super::agent_integration::inherited_env_policy(id, &manifest.agent_integrations)
@@ -1596,10 +1609,14 @@ async fn prepare_update(
         };
         let build_changed = tree_changed && !build_steps(&fetched.manifest).is_empty();
         let ui_changed = manifest_changed && !fetched.manifest.ui.is_empty();
-        let agents_changed = agent_integrations_changed(
-            previous_agent_integrations,
-            &fetched.manifest.agent_integrations,
-        );
+        let adapters_changed = prior_grant
+            .as_ref()
+            .is_some_and(|g| g.adapter_digests != adapter_digests);
+        let agents_changed = adapters_changed
+            || agent_integrations_changed(
+                previous_agent_integrations,
+                &fetched.manifest.agent_integrations,
+            );
         let new_is_release_binary = matches!(
             fetched.manifest.runtime,
             Some(RuntimeSpec::ReleaseBinary { .. })
@@ -1644,6 +1661,7 @@ async fn prepare_update(
             manifest_hash,
             env_policy,
             takeover_policy,
+            adapter_digests,
             fingerprint,
             prior_fingerprint,
             prior_requested_ref,
@@ -1786,6 +1804,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                     capabilities: prepared.capabilities.clone(),
                     env_policy: prepared.env_policy.clone(),
                     takeover_policy: prepared.takeover_policy.clone(),
+                    adapter_digests: prepared.adapter_digests.clone(),
                     granted_at: crate::time::Timestamp::now(),
                 })
             } else {
@@ -1797,6 +1816,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 capabilities: vec![],
                 env_policy: prepared.env_policy.clone(),
                 takeover_policy: prepared.takeover_policy.clone(),
+                adapter_digests: prepared.adapter_digests.clone(),
                 granted_at: crate::time::Timestamp::now(),
             })
         } else {
@@ -1805,6 +1825,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 capabilities: g.capabilities,
                 env_policy: prepared.env_policy.clone(),
                 takeover_policy: prepared.takeover_policy.clone(),
+                adapter_digests: prepared.adapter_digests.clone(),
                 granted_at: g.granted_at,
             })
         })
@@ -1964,6 +1985,7 @@ pub async fn apply_update(
         capabilities: prepared.capabilities.clone(),
         env_policy: prepared.env_policy.clone(),
         takeover_policy: prepared.takeover_policy.clone(),
+        adapter_digests: prepared.adapter_digests.clone(),
         granted_at: crate::time::Timestamp::now(),
     });
     let node_env = apply_node_env(&prepared.fetched.manifest).await;
@@ -2007,6 +2029,12 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
     if plugin.builtin() {
         bail!("{id} is a builtin plugin; it is always granted");
     }
+    let adapter_digests = match plugin.dir.as_deref() {
+        Some(dir) => {
+            super::agent_integration::adapter_digests(dir, &plugin.manifest.agent_integrations)?
+        }
+        None => BTreeMap::new(),
+    };
     let grant = CapabilityGrant {
         manifest_hash: plugin.manifest_hash.clone(),
         capabilities: capability_strings(&plugin.manifest)?,
@@ -2016,6 +2044,7 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         ),
         takeover_policy: super::agent_integration::TakeoverPolicy::for_manifest(&plugin.manifest)
             .digest(),
+        adapter_digests,
         granted_at: crate::time::Timestamp::now(),
     };
     let consent = ReapproveConsent {
@@ -3217,6 +3246,7 @@ pub mod publication_crash {
                     manifest_hash,
                     env_policy: None,
                     takeover_policy: None,
+                    adapter_digests: BTreeMap::new(),
                     fingerprint: String::new(),
                     validation: install_validation(false, false, PUBLICATION_SOURCE),
                 };
@@ -3232,6 +3262,7 @@ pub mod publication_crash {
                         capabilities: Vec::new(),
                         env_policy: None,
                         takeover_policy: None,
+                        adapter_digests: BTreeMap::new(),
                         granted_at: crate::time::Timestamp::now(),
                     },
                     false,
@@ -4751,6 +4782,7 @@ mod tests {
             capabilities: approved.capabilities.clone(),
             env_policy: approved.env_policy.clone(),
             takeover_policy: approved.takeover_policy.clone(),
+            adapter_digests: approved.adapter_digests.clone(),
             granted_at: crate::time::Timestamp::now(),
         };
         finish_update(approved, Some(grant), operation, provision)
@@ -4921,6 +4953,7 @@ mod tests {
                     capabilities: vec![],
                     env_policy: None,
                     takeover_policy,
+                    adapter_digests: BTreeMap::new(),
                     granted_at: crate::time::Timestamp::now(),
                 },
                 true,
@@ -4981,6 +5014,7 @@ primitive_schema_version = 3
                 capabilities: vec!["acp.agent.provide".into()],
                 env_policy: None,
                 takeover_policy: None,
+                adapter_digests: BTreeMap::new(),
                 granted_at: crate::time::Timestamp::now(),
             },
             true,
@@ -5016,10 +5050,11 @@ primitive_schema_version = 3
             capabilities: vec![],
             env_policy,
             takeover_policy: None,
+            adapter_digests: BTreeMap::new(),
             granted_at: crate::time::Timestamp::now(),
         };
         let covers = |g: &CapabilityGrant, m: &PluginManifest| {
-            super::super::registry::grant_covers(g, m, "sha256:abc")
+            super::super::registry::grant_covers(g, m, "sha256:abc", std::path::Path::new("."))
         };
 
         let policy = inherited_env_policy("aoe.claude", &manifest.agent_integrations);

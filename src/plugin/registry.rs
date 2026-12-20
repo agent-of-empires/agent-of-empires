@@ -162,6 +162,7 @@ fn grant_covers_manifest(
     grant: &CapabilityGrant,
     manifest: &PluginManifest,
     manifest_hash: &str,
+    plugin_dir: &std::path::Path,
 ) -> bool {
     grant.manifest_hash == manifest_hash
         && grant.env_policy
@@ -173,6 +174,8 @@ fn grant_covers_manifest(
             .capabilities
             .iter()
             .all(|c| grant.capabilities.iter().any(|g| g == c.as_str()))
+        && super::agent_integration::adapter_digests(plugin_dir, &manifest.agent_integrations)
+            .is_ok_and(|digests| digests == grant.adapter_digests)
 }
 
 fn grant_covers_takeover(grant: &CapabilityGrant, manifest: &PluginManifest) -> bool {
@@ -184,8 +187,10 @@ pub(super) fn grant_covers(
     grant: &CapabilityGrant,
     manifest: &PluginManifest,
     manifest_hash: &str,
+    plugin_dir: &std::path::Path,
 ) -> bool {
-    grant_covers_manifest(grant, manifest, manifest_hash) && grant_covers_takeover(grant, manifest)
+    grant_covers_manifest(grant, manifest, manifest_hash, plugin_dir)
+        && grant_covers_takeover(grant, manifest)
 }
 
 type FolderListing = std::sync::OnceLock<Option<Arc<PageFolder>>>;
@@ -488,7 +493,7 @@ fn load_external(
         let enabled = plugin_config.map(|p| p.enabled).unwrap_or(true);
         let prior_grant = plugin_config
             .and_then(|p| p.grant.as_ref())
-            .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash));
+            .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash, &dir));
         let granted = prior_grant.is_some_and(|g| grant_covers_takeover(g, &manifest));
         if enabled
             && prior_grant.is_some()
@@ -617,24 +622,76 @@ capabilities = ["net", "fs.read"]
             capabilities: vec!["net".into(), "fs.read".into()],
             env_policy: None,
             takeover_policy: None,
+            adapter_digests: Default::default(),
             granted_at: crate::time::Timestamp::now(),
         };
-        assert!(grant_covers(&full, &manifest, hash));
+        assert!(grant_covers(&full, &manifest, hash, Path::new(".")));
 
         let stale = CapabilityGrant {
             manifest_hash: "sha256:old".to_string(),
             env_policy: None,
             ..full.clone()
         };
-        assert!(!grant_covers(&stale, &manifest, hash));
+        assert!(!grant_covers(&stale, &manifest, hash, Path::new(".")));
 
         let partial = CapabilityGrant {
             manifest_hash: hash.to_string(),
             capabilities: vec!["net".into()],
             env_policy: None,
             takeover_policy: None,
+            adapter_digests: Default::default(),
             granted_at: crate::time::Timestamp::now(),
         };
-        assert!(!grant_covers(&partial, &manifest, hash));
+        assert!(!grant_covers(&partial, &manifest, hash, Path::new(".")));
+    }
+
+    #[test]
+    fn grant_stops_covering_when_adapter_lock_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = dir.path().join("adapter");
+        std::fs::create_dir(&adapter).unwrap();
+        std::fs::write(adapter.join("package.json"), b"{}").unwrap();
+        std::fs::write(adapter.join("package-lock.json"), b"v1").unwrap();
+        let manifest = PluginManifest::from_toml_str(
+            r#"
+id = "acme.thing"
+name = "Thing"
+version = "1.0.0"
+api_version = 63
+capabilities = ["acp.agent.provide"]
+[[agent_integrations]]
+tool = "example"
+command = "example"
+[agent_integrations.acp]
+id = "example"
+display_name = "Example"
+failure_policy = "neutral_boot"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 1
+primitive_schema_version = 3
+[agent_integrations.acp.adapter]
+upstream_package = "@example/acp"
+upstream_pin = "1.2.3"
+package_dir = "adapter"
+"#,
+        )
+        .unwrap();
+        let digests = super::super::agent_integration::adapter_digests(
+            dir.path(),
+            &manifest.agent_integrations,
+        )
+        .unwrap();
+        let grant = CapabilityGrant {
+            manifest_hash: "sha256:abc".to_string(),
+            capabilities: vec!["acp.agent.provide".into()],
+            env_policy: None,
+            takeover_policy: super::super::agent_integration::fixture_takeover_policy(&manifest),
+            adapter_digests: digests,
+            granted_at: crate::time::Timestamp::now(),
+        };
+        assert!(grant_covers(&grant, &manifest, "sha256:abc", dir.path()));
+        std::fs::write(adapter.join("package-lock.json"), b"v2").unwrap();
+        assert!(!grant_covers(&grant, &manifest, "sha256:abc", dir.path()));
     }
 }

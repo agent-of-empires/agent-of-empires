@@ -349,6 +349,7 @@ command = {command}
                     capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
                     env_policy: None,
                     takeover_policy: None,
+                    adapter_digests: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()

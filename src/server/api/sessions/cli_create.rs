@@ -934,6 +934,7 @@ provider_versions = ["^18"]
                         capabilities: vec!["session.integration".into()],
                         env_policy: None,
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

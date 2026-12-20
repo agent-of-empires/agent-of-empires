@@ -2992,6 +2992,7 @@ id = "voice"
                             capabilities: Vec::new(),
                             env_policy: None,
                             takeover_policy: None,
+                            adapter_digests: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
@@ -3171,6 +3172,7 @@ id = "voice"
                         capabilities: Vec::new(),
                         env_policy: None,
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3237,6 +3239,7 @@ id = "voice"
                         capabilities: vec!["browser_open".into()],
                         env_policy: None,
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3855,6 +3858,7 @@ id = "voice"
                         capabilities: vec!["process.spawn".into()],
                         env_policy: None,
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -4047,6 +4051,7 @@ id = "voice"
                     capabilities: reader_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
                     takeover_policy: None,
+                    adapter_digests: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -4060,6 +4065,7 @@ id = "voice"
                     capabilities: plain_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
                     takeover_policy: None,
+                    adapter_digests: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -4105,6 +4111,7 @@ id = "voice"
                         capabilities: caps.iter().map(|cap| cap.to_string()).collect(),
                         env_policy: None,
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()

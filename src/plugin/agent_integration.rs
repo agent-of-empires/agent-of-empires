@@ -1072,6 +1072,24 @@ pub(crate) fn inherited_env_policy(
     inherited_env_digest(inherited)
 }
 
+/// Digest of each declared ACP adapter's install inputs, by ACP agent id.
+/// Unreadable or refused inputs are an error, so a grant never covers them.
+pub(crate) fn adapter_digests(
+    plugin_dir: &std::path::Path,
+    integrations: &[AgentIntegrationContribution],
+) -> Result<std::collections::BTreeMap<String, String>, crate::acp::adapter_lock::AdapterLockError>
+{
+    use crate::acp::adapter_lock::{inputs_digest, read_inputs};
+    let mut digests = std::collections::BTreeMap::new();
+    for acp in integrations.iter().filter_map(|i| i.acp.as_ref()) {
+        if let Some(adapter) = &acp.adapter {
+            let inputs = read_inputs(plugin_dir, &adapter.package_dir)?;
+            digests.insert(acp.id.clone(), inputs_digest(&inputs));
+        }
+    }
+    Ok(digests)
+}
+
 /// `sha256:<hex>` over the tool-sorted envs, with each env's lists sorted.
 pub(super) fn inherited_env_digest(mut inherited: Vec<(String, AcpEnv)>) -> Option<String> {
     if inherited.is_empty() {
@@ -1582,9 +1600,17 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
             display_command(&adapter.upstream_pin)
         ));
         lines.push(format!(
-            "    ACP adapter directory: {}",
+            "    ACP adapter directory: {}; its package.json and package-lock.json are part of this approval",
             display_command(&adapter.package_dir)
         ));
+        if let Some(cli) = &adapter.agent_cli {
+            lines.push(format!(
+                "    ACP agent CLI: {} ({}), passed to the adapter in {}",
+                display_command(&cli.binary),
+                display_command(cli.display_name.as_deref().unwrap_or(&acp.display_name)),
+                display_command(&cli.env)
+            ));
+        }
         if let Some(binary) = &adapter.binary {
             lines.push(format!(
                 "    ACP adapter binaries: {}; digests from {}",
@@ -3490,6 +3516,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
                         env_policy: None,
                         takeover_policy,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3538,6 +3565,7 @@ oneshot_flag = "-p"
                         capabilities: Vec::new(),
                         env_policy: None,
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3625,6 +3653,7 @@ oneshot_flag = "-p"
                             capabilities: Vec::new(),
                             env_policy: None,
                             takeover_policy: None,
+                            adapter_digests: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..Default::default()
@@ -3798,6 +3827,7 @@ mode = "native_only"
                         capabilities: vec!["session.integration".into()],
                         env_policy: None,
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
