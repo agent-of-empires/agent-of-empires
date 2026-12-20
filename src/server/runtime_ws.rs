@@ -59,10 +59,7 @@ pub async fn runtime_ws(
 ) -> Response {
     // CityHall lockdown must not be bypassable by opening this route directly,
     // except by the local owner.
-    if !authorize(
-        principal.as_ref().map(|p| &p.0),
-        Capability::RuntimeReadInCityHall,
-    ) {
+    if !authorize(principal.as_deref(), Capability::RuntimeReadInCityHall) {
         if let Some(response) = super::api::cityhall_block(&state) {
             return response;
         }
