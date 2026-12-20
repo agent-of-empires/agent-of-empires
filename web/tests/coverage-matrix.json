@@ -4692,6 +4692,26 @@
       "notes": "Provider requests remain single-flight across keyed session-view remounts and keep controls locked until settlement. Canonical changes observed during a pending request invalidate its late echo, including a return to the previous provider. Open model menus close when turn or provider locks arrive. Model search filters case-insensitively by display name and provider/model id with whitespace-separated terms. Unit tests cover empty results, pending choices, confirmed values, and reset on reopen; the mocked browser spec covers a switch that posts and waits for the adapter. Desktop and short viewports center the current model on open, reopen, and search clearing without moving the page or taking search focus. Before searching, Enter preserves the current model and arrows navigate from it; reopening after a switch reveals the newly confirmed model. Keyboard selection from the search field or from a result returns focus to the chip while pointer clicks are left alone, Escape during IME composition cancels the candidate without closing the menu, and an advertised list with no options reads as unavailable rather than as a failed search. Fast mode and Ultracode arrive as model_config selects with exactly on and off choices and render as switches beside the model and effort pickers: a click sends the opposite value, the switch shows the confirmed value and disables while its request is pending, other model_config options and categories render nothing, and a switch disappears when the adapter stops advertising its option (SessionConfigControls.test.tsx). Persistence, respawn and reset re-apply are covered by the Rust integration tests in tests/integration/acp_model_respawn.rs, and the TUI picker and status line by unit tests in src/tui/structured_view."
     },
     {
+      "id": "acp.mobile-composer-options",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/acp-mobile-composer-options.spec.ts",
+        "src/components/acp/mobileComposerOptions.test.ts",
+        "src/components/plugin/__tests__/PluginSlots.test.tsx"
+      ],
+      "components": [
+        "web/src/components/acp/MobileComposerControls.tsx",
+        "web/src/components/acp/mobileComposerOptions.ts",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/ComposerControls.tsx",
+        "web/src/components/acp/SessionConfigControls.tsx",
+        "web/src/components/plugin/PluginSlots.tsx",
+        "web/src/lib/acpConfigOptions.ts"
+      ],
+      "notes": "#6990: on a touch-only phone width (under 768px) the footer collapses Mode and the config controls into a mode chip and an Options chip that open bottom sheets, and a + button opens an Add to your message sheet: Attach (enabled while the agent takes attachments, with the accepted kinds), Mention a file and Run a command (both insert @ or / at the caret), then a From plugins group of the plugin composer actions. The desktop footer keeps @, / and the paperclip, and the mic stays beside + on a phone. Sheets render in a portal on body, so the composer collapse tab neither stacks over them nor makes them inert. Mode and Options sheets reuse the mode channel and config option setters, keep the confirmed value while a pick is pending, lock the provider mid-turn, show the plan line with usage and sign-in, and link to Settings > New Sessions. Each Session seeds a baseline from the first reported values seen in this page load; rows that differ read Changed since you opened this and the Options chip carries a dot until they return; permanent deletion clears the baseline. Chips, the + and mic buttons, and the defaults link meet the 44px phone tap target; at 390px the footer stays on one row with a long mode name and a mid-turn Stop and Send, and the mode chip truncates to fit. A logged-out Agent keeps its sign-in button in the footer, and the sign-in panel stays inside the viewport over a short sheet. The Send/Stop slot swap and 320px mid-turn layout are deferred to the rest of the + menu part of #6990. Sheets close on swipe down, backdrop tap and Escape, and return focus to their chip. Desktop, fine-pointer and wide touch layouts keep the existing footer; the pure row and baseline model is unit tested."
+    },
+    {
       "id": "acp.model-default",
       "kind": "mocked-playwright",
       "risk": "medium",
