@@ -126,6 +126,48 @@ deny = [{ kind = "literal", value = "n" }]
 }
 
 #[test]
+fn preassign_capture_needs_api_62_flag_pair_and_extension_sidecar() {
+    let body = |resume: &str, backend: &str| {
+        format!(
+            r#"
+[[agent_integrations]]
+tool = "example"
+command = "example"
+[agent_integrations.launch.resume]
+{resume}
+[agent_integrations.launch.capture]
+backend = "{backend}"
+host = "pane_scoped"
+sandbox = "unsupported"
+preassign = true
+"#
+        )
+    };
+    let pair = "kind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"";
+    let ok = body(pair, "extension_sidecar");
+    parse(62, &ok);
+    for (api, text, expected) in [
+        (61, ok.clone(), "preassign requires api_version >= 62"),
+        (
+            62,
+            body("kind = \"flag\"\nflag = \"--resume\"", "extension_sidecar"),
+            "preassign requires resume kind = \"flag_pair\"",
+        ),
+        (
+            62,
+            body(pair, "omp"),
+            "launch.capture.preassign requires backend = \"extension_sidecar\"",
+        ),
+    ] {
+        let errors = invalid(api, &text);
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn agent_integrations_require_api_capability_and_unique_valid_tools() {
     let base = r#"
 id = "acme.session-agent"
