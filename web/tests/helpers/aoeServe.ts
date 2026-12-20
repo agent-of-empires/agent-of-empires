@@ -583,6 +583,12 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
     writeFakeAgentShims(shimBin);
   }
 
+  // Panes run the agent from a login shell, and Debian's /etc/profile resets PATH. Agents without native
+  // routing (fake-agent, codex) would then lose shimBin, so restore it from the HOME profiles.
+  for (const profile of [".profile", ".bash_profile", ".zprofile"]) {
+    writeFileSync(join(home, profile), `export PATH=${JSON.stringify(shimBin)}:"$PATH"\n`);
+  }
+
   const authMode: AuthMode = opts.authMode ?? "none";
 
   const seedEnv: NodeJS.ProcessEnv = {
