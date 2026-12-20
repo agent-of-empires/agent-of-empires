@@ -7281,7 +7281,12 @@ blocked_markers = ["reached the concurrent session limit"]
         let dir = tempfile::tempdir().unwrap();
         let quoted = format!("{TRUST_DIALOG_CAPTURE}\n  ? for shortcuts\n");
         for (case, screen, shown, refused) in [
-            ("asked", TRUST_DIALOG_CAPTURE, "Yes, I trust this folder", true),
+            (
+                "asked",
+                TRUST_DIALOG_CAPTURE,
+                "Yes, I trust this folder",
+                true,
+            ),
             ("quoted", quoted.as_str(), "for shortcuts", false),
             ("slow", "loading\n", "loading", false),
         ] {
