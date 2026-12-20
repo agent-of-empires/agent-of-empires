@@ -1865,20 +1865,53 @@ pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
         .map(|agent| agent.name)
 }
 
-/// The native agent whose name or alias is the file name of `cmd`'s first word after any
-/// variable assignments.
+/// The native agent whose name, alias or binary is the file name of `word`.
+fn named_agent(word: &str) -> Option<&'static str> {
+    let file = std::path::Path::new(word).file_name()?.to_str()?;
+    canonical_agent_name(file).or_else(|| {
+        native_agents()
+            .find(|agent| agent.binary.eq_ignore_ascii_case(file))
+            .map(|agent| agent.name)
+    })
+}
+
+/// The agent `cmd` launches: its program, after any variable assignments, when that names
+/// an agent; else, when the program's file name contains no agent name, the first later
+/// word naming one, skipping assignments, options and the word after an option.
 fn launched_agent(cmd: &str) -> Option<&'static str> {
     let is_assignment = |word: &str| {
         word.split_once('=')
             .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
     };
     let words = shell_words::split(cmd).ok()?;
-    let program = words.iter().find(|word| !is_assignment(word))?;
-    canonical_agent_name(std::path::Path::new(program).file_name()?.to_str()?)
+    let mut words = words.iter().skip_while(|word| is_assignment(word));
+    let program = words.next()?;
+    if let Some(agent) = named_agent(program) {
+        return Some(agent);
+    }
+    let file = std::path::Path::new(program)
+        .file_name()?
+        .to_str()?
+        .to_lowercase();
+    if native_agents().any(|agent| file.contains(agent.name) || file.contains(agent.binary)) {
+        return None;
+    }
+    // A boolean option takes the next word as its value too, so `env -i omp` is left to the search.
+    let mut after_option = false;
+    for word in words {
+        let option = word.starts_with('-');
+        if !(option || after_option || is_assignment(word)) {
+            if let Some(agent) = named_agent(word) {
+                return Some(agent);
+            }
+        }
+        after_option = option && !word.contains('=');
+    }
+    None
 }
 
-/// A program named like an agent decides, as an argument may name another (a model, a path).
-/// With any other program, such as `env` or `npx`, the longest agent name in `cmd` wins.
+/// The agent `launched_agent` finds decides, as an argument may name another (a model, a path).
+/// Otherwise the longest agent name in `cmd` wins.
 /// `None` for an agent a plugin has taken over.
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     if let Some(launched) = launched_agent(cmd) {
@@ -2544,6 +2577,12 @@ mod tests {
             ("env -u claude opencode", Some("opencode")),
             ("npx -y @openai/codex", Some("codex")),
             ("cd /tmp && claude", Some("claude")),
+            // A program naming no agent leaves the first later word naming one to decide.
+            ("env FOO=1 omp --model claude-sonnet-4-6", Some("omp")),
+            ("FOO=1 omp --model claude-sonnet-4-6", Some("omp")),
+            ("cursor-agent --model claude-sonnet-4-6", Some("cursor")),
+            // A program containing an agent name keeps the search.
+            ("claude-wrapper omp", Some("claude")),
         ];
         for (cmd, expected) in cases {
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
@@ -2559,6 +2598,7 @@ mod tests {
         let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
         crate::session::test_support::install_omp_takeover("omp-next");
         assert_eq!(resolve_tool_name("omp --model claude"), None);
+        assert_eq!(resolve_tool_name("env FOO=1 omp --model claude"), None);
     }
 
     #[test]
