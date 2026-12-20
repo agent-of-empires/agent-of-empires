@@ -123,6 +123,33 @@ fn check_root(
     }
 }
 
+fn package_name_ok(name: &str) -> bool {
+    let segment_ok = |s: &str| {
+        !s.starts_with(['.', '_'])
+            && !s.is_empty()
+            && s.chars()
+                .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-' | '.' | '_' | '~'))
+    };
+    match name.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, pkg)| segment_ok(scope) && segment_ok(pkg)),
+        None => segment_ok(name),
+    }
+}
+
+/// The innermost package name of a `node_modules/<name>[/node_modules/<name>]*` key.
+fn key_package(key: &str) -> Option<&str> {
+    let mut last = None;
+    for name in key.strip_prefix("node_modules/")?.split("/node_modules/") {
+        if !package_name_ok(name) {
+            return None;
+        }
+        last = Some(name);
+    }
+    last
+}
+
 pub fn validate(
     inputs: &AdapterInputs,
     upstream_package: &str,
@@ -160,12 +187,8 @@ pub fn validate(
         let Some(entry) = entry.as_object() else {
             return mismatch(format!("{key} is not an object"));
         };
-        let Some(tail) = key
-            .rsplit_once("node_modules/")
-            .map(|(_, t)| t)
-            .filter(|_| key.starts_with("node_modules/"))
-        else {
-            return mismatch(format!("{key} is outside node_modules"));
+        let Some(tail) = key_package(key) else {
+            return mismatch(format!("{key} is not a node_modules package path"));
         };
         if entry.contains_key("link") {
             return mismatch(format!("{key} is a link"));
@@ -181,6 +204,9 @@ pub fn validate(
             .get("version")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if semver::Version::parse(version).map_or(true, |v| v.to_string() != version) {
+            return mismatch(format!("{key} version is not an exact semver"));
+        }
         // npm fetches a bundled entry missing from its parent without an integrity check.
         if entry.contains_key("inBundle") {
             return mismatch(format!("{key} is bundled"));
@@ -237,7 +263,7 @@ mod tests {
     #[test]
     fn lock_validation() {
         type Tweak = fn(&mut Value);
-        let hostile: [(&str, Tweak); 9] = [
+        let hostile: [(&str, Tweak); 11] = [
             ("foreign host", |v| {
                 v["packages"]["node_modules/dep"]["resolved"] =
                     json!("https://evil.test/dep/-/dep-2.0.0.tgz")
@@ -266,6 +292,17 @@ mod tests {
             }),
             ("extra root dep", |v| {
                 v["packages"][""]["dependencies"]["dep"] = json!("2.0.0")
+            }),
+            ("traversal version", |v| {
+                let dep = &mut v["packages"]["node_modules/dep"];
+                dep["version"] = json!("x/../../../other/-/other-1.0.0");
+                dep["resolved"] = json!(
+                    "https://registry.npmjs.org/dep/-/dep-x/../../../other/-/other-1.0.0.tgz"
+                );
+            }),
+            ("dotdot key", |v| {
+                let dep = v["packages"]["node_modules/dep"].take();
+                v["packages"]["node_modules/../../x/node_modules/dep"] = dep;
             }),
             ("missing bin", |v| {
                 v["packages"]["node_modules/up"]
