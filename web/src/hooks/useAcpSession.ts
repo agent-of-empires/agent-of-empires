@@ -527,6 +527,9 @@ function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Pr
   return run;
 }
 
+// Ids of the rows whose last enqueue got no usable answer.
+const failedPostIds = new Set<string>();
+
 type QueuePostResult = "confirmed" | "post_failed" | "edit_failed" | "deferred" | "cleared";
 
 async function postQueuedRow(
@@ -555,9 +558,15 @@ async function postQueuedRow(
   const saved = await enqueueServerPrompt(sessionId, { ...row, text: sent }, controller.signal);
   clearTimeout(timer);
   entry.posting = undefined;
-  if (saved === "refused" || saved === "unconfirmed") return entry.removed.has(row.id) ? "cleared" : "post_failed";
+  if (saved === "refused" || saved === "unconfirmed") {
+    if (entry.removed.has(row.id)) return "cleared";
+    failedPostIds.add(row.id);
+    return "post_failed";
+  }
+  failedPostIds.delete(row.id);
   entry.posted.add(row.id);
   if ("delivered" in saved || "cleared" in saved || "delivery_unknown" in saved) {
+    bumpQueueMutations();
     dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
     if ("delivery_unknown" in saved) {
       dispatchQueueAction(sessionId, {
@@ -633,14 +642,22 @@ function pendingIdsShownSent(state: AcpState): string[] {
  * Asks the Daemon about `ids` again, after any enqueue still in flight. The transcript alone can't retire a row: a
  * prompt whose worker was lost is shown there too, and is queued again under the same id.
  */
-function recheckPendingRows(sessionId: string, ids: ReadonlySet<string>, skipped: Set<string>): void {
+function recheckPendingRows(
+  sessionId: string,
+  ids: ReadonlySet<string>,
+  skipped: Set<string>,
+  refresh: () => void,
+): void {
   void postQueuedInOrder(sessionId, async (entry) => {
     for (const row of cacheGet(sessionId)?.queuedPrompts ?? []) {
       if (!row.pending || !ids.has(row.id)) continue;
       const result = await postQueuedRow(sessionId, entry, row);
       if (result === "deferred") skipped.add(row.id);
-      else if (result !== "post_failed")
-        dispatchQueueAction(sessionId, { kind: "clear_error", message: QUEUE_POST_FAILED });
+      if (result === "deferred" || result === "post_failed") continue;
+      const failed = cacheGet(sessionId)?.queuedPrompts.some((q) => q.pending && failedPostIds.has(q.id));
+      if (!failed) dispatchQueueAction(sessionId, { kind: "clear_error", message: QUEUE_POST_FAILED });
+      // The Daemon may still hold a row whose delivery it could not confirm.
+      refresh();
     }
   });
 }
@@ -1168,7 +1185,7 @@ export function useAcpSession(
     if (!sessionId || status !== "open") return;
     const ids = new Set(JSON.parse(shownSentKey) as string[]);
     const migration = queueMigrationRef.current.get(sessionId);
-    if (migration && ids.size) recheckPendingRows(sessionId, ids, migration.skipped);
+    if (migration && ids.size) recheckPendingRows(sessionId, ids, migration.skipped, refreshQueue);
   }, [sessionId, status, state.turnActive, shownSentKey]);
 
   // Queue mutations are optimistic; a failed server call puts the row back or lists the queue again.
