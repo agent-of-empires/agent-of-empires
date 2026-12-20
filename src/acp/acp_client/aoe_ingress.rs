@@ -367,6 +367,7 @@ mod tests {
             Primitive::Wakeup,
             Primitive::Monitor,
             Primitive::BackgroundTask,
+            Primitive::WorkflowRun,
         ];
         i.begin_connection(proxied, all.into_iter().collect());
         i
@@ -382,7 +383,7 @@ mod tests {
         else {
             panic!("an unclaimed monitor must be a contract violation");
         };
-        assert!(detail.contains("Monitor"), "{detail}");
+        assert!(detail.contains("monitor"), "{detail}");
 
         let i = AoeIngress::default();
         i.begin_connection(true, [Primitive::Monitor].into_iter().collect());
