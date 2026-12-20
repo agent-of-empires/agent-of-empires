@@ -406,7 +406,7 @@ A host launch takes the store the conversation recorded, else `session.agent_con
 
 ### Provider routing (API 64)
 
-`[[agent_integrations.providers]]` lists the LLM backends a session of the agent can be pinned to, with `aoe acp switch-provider` or the dashboard's provider picker. It requires `api_version >= 64` and a nonblank `command`. An agent that declares no providers cannot switch, and gets no routing flags, forwarded variables or provider mounts. A custom agent or wrapper with none of its own routes through the providers of the native agent it resolves to, such as its `agent_detect_as` base. A takeover of a bundled tool that omits the table inherits the fallback's providers; a non-empty array replaces them. The bundled Claude fallback declares `api`, `bedrock` and `vertex`.
+`[[agent_integrations.providers]]` lists the LLM backends a session of the agent can be pinned to, with `aoe acp switch-provider` or the dashboard's provider picker. It requires `api_version >= 64` and a nonblank `command`. An agent that declares no providers cannot switch, and gets no routing flags, forwarded variables or provider mounts. A custom agent or wrapper with none of its own routes through the providers of the native agent it resolves to, such as its `agent_detect_as` base, for launch only: it cannot be switched. A takeover of a bundled tool that omits the table inherits the fallback's providers; a non-empty array replaces them. The bundled Claude fallback declares `api`, `bedrock` and `vertex`.
 
 ```toml
 [[agent_integrations.providers]]
