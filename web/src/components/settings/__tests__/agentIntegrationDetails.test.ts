@@ -46,6 +46,7 @@ describe("agentIntegrationDetails", () => {
             model_flag: "--model",
             session_name_flag: "--name",
             oneshot_cheap_model: "haiku",
+            resume_command: "/resume {id}",
             yolo: { kind: "env", key: "AUTO", value: "1" },
             container_env: { HOME_DIR: "/tmp\u001b[2J" },
             env: { ID_FILE: "{instance_dir}/session_id" },
@@ -65,7 +66,7 @@ describe("agentIntegrationDetails", () => {
         "/tmp/aoe-hooks",
       ),
     ).toEqual([
-      "launch flags: oneshot -p; instruction --prompt={}; model --model; session name --name; cheap model haiku; oneshot flag takes the prompt; yolo AUTO=1",
+      "launch flags: oneshot -p; instruction --prompt={}; model --model; session name --name; cheap model haiku; resume command /resume {id}; oneshot flag takes the prompt; yolo AUTO=1",
       "enter delay: 150 ms",
       "sandbox environment: HOME_DIR=/tmp\\u{1b}[2J",
       'launch environment: ID_FILE="{instance_dir}/session_id"',

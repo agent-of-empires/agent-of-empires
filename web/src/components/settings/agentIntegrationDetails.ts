@@ -95,6 +95,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (launch.model_flag) flags.push(`model ${launch.model_flag}`);
     if (launch.session_name_flag) flags.push(`session name ${launch.session_name_flag}`);
     if (launch.oneshot_cheap_model) flags.push(`cheap model ${launch.oneshot_cheap_model}`);
+    if (launch.resume_command) flags.push(`resume command ${launch.resume_command}`);
     if (launch.oneshot_flag_takes_prompt) flags.push("oneshot flag takes the prompt");
     if (launch.yolo) {
       flags.push(
