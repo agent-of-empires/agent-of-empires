@@ -95,7 +95,7 @@ export function seedSessionsInRepo(opts: {
     const projectDir = join(home, opts.subdir ?? "repo");
     initWorkingRepo(projectDir, env);
     for (const title of opts.titles) {
-      const res = spawnSync(resolveAoeBinary(), ["add", projectDir, "-t", title, "-c", opts.tool ?? "claude"], { env });
+      const res = spawnSync(resolveAoeBinary(), ["add", projectDir, "-t", title, "-c", opts.tool ?? "fake-agent"], { env });
       if (res.status !== 0) {
         throw new Error(
           `aoe add failed for ${title}: status=${res.status} stderr=${res.stderr?.toString() ?? "<none>"}`,

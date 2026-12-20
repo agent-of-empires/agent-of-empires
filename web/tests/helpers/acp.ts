@@ -138,7 +138,7 @@ export async function enableStructuredViewAndWait(
 }
 
 /** Explicitly spawn the agent so its ACP session is attached before a test drives it. */
-export async function spawnAcpAgent(baseUrl: string, sessionId: string, agent = "claude"): Promise<void> {
+export async function spawnAcpAgent(baseUrl: string, sessionId: string, agent = "fake-agent"): Promise<void> {
   const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/acp/spawn`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
