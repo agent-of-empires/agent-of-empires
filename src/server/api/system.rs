@@ -148,6 +148,30 @@ pub struct AgentInfo {
     /// selectable (not installed, or its plugin is missing).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
+    /// The LLM backends a structured session of this agent can switch between.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<AgentProviderInfo>,
+}
+
+/// What a client shows of a declared provider. Its routing env, forwarded keys
+/// and mounted paths stay on the Daemon.
+#[derive(Serialize)]
+pub struct AgentProviderInfo {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+fn agent_provider_infos(tool: &str) -> Vec<AgentProviderInfo> {
+    crate::plugin::agent_integration::agent_providers(tool)
+        .into_iter()
+        .map(|provider| AgentProviderInfo {
+            id: provider.id,
+            label: provider.label,
+            description: provider.description,
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -204,6 +228,7 @@ fn unavailable_agent_infos<'a>(
                     install_hint,
                 }),
                 default: false,
+                providers: Vec::new(),
             })
         })
         .collect()
@@ -246,6 +271,7 @@ fn remote_held_agent_infos<'a>(
         held_by_remote: true,
         unavailable: None,
         default: false,
+        providers: Vec::new(),
     })
     .collect()
 }
@@ -342,6 +368,7 @@ fn build_custom_agent_infos(
                 held_by_remote: false,
                 unavailable: None,
                 default: false,
+                providers: Vec::new(),
             }
         })
         .collect();
@@ -440,6 +467,7 @@ pub async fn list_agents(
                     held_by_remote: false,
                     unavailable: None,
                     default: false,
+                    providers: agent_provider_infos(a.name),
                 }
             })
             .collect::<Vec<_>>();
@@ -518,6 +546,7 @@ pub async fn list_agents(
                 held_by_remote: false,
                 unavailable: None,
                 default: false,
+                providers: agent_provider_infos(integration.tool),
             });
         }
         agents.extend(build_custom_agent_infos(
