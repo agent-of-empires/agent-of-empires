@@ -1683,6 +1683,10 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
             "    sign-in command shown to the user: {}{sandbox}",
             display_command(&sign_in.command)
         ));
+        lines.push(format!(
+            "    sign-in API key variable: {}",
+            quoted(&sign_in.api_key_env)
+        ));
     }
     if !profile.startup_error_hints.is_empty() {
         lines.push(format!(
