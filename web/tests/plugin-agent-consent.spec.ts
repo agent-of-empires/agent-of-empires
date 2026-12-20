@@ -15,7 +15,7 @@ const agent = {
   reply_fallback: { allow: [{ kind: "literal", value: "y" }], deny: [{ kind: "named", value: "Escape" }] },
 };
 const common = {
-  ui: [],
+  ui: [{ slot: "page", id: "board", terminal: "bin/board 'a  b'" }],
   agent_integrations: [agent],
   build_steps: [],
   sandbox_report_dir: "/tmp/aoe-hooks",
@@ -128,6 +128,7 @@ test("install and update show safe agent declarations before approval", async ({
   expect(await update.locator("div.pl-4", { hasText: "EXAMPLE_PATH" }).innerText()).toBe(
     'launch environment: EXAMPLE_PATH="/a  b"',
   );
+  expect(await page.getByTestId("plugin-terminal-views").locator("li").innerText()).toBe("$ bin/board 'a  b'");
   await page.getByTestId("plugin-update-consent-close").click();
   await page.getByTestId("plugins-tab-marketplace").click();
   await page.getByTestId("plugins-discover").click();
@@ -139,6 +140,7 @@ test("install and update show safe agent declarations before approval", async ({
   expect(await install.locator("div.pl-4", { hasText: "EXAMPLE_PATH" }).innerText()).toBe(
     'launch environment: EXAMPLE_PATH="/a  b"',
   );
+  expect(await page.getByTestId("plugin-terminal-views").locator("li").innerText()).toBe("$ bin/board 'a  b'");
   await expect(install).not.toContainText("\u001b");
   await expect(install).not.toContainText("\u202e");
 });

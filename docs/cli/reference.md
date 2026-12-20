@@ -37,6 +37,8 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe session unsnooze`↴](#aoe-session-unsnooze)
 * [`aoe session pin`↴](#aoe-session-pin)
 * [`aoe session unpin`↴](#aoe-session-unpin)
+* [`aoe session hide`↴](#aoe-session-hide)
+* [`aoe session unhide`↴](#aoe-session-unhide)
 * [`aoe session archive`↴](#aoe-session-archive)
 * [`aoe session unarchive`↴](#aoe-session-unarchive)
 * [`aoe session restore`↴](#aoe-session-restore)
@@ -48,6 +50,8 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe group create`↴](#aoe-group-create)
 * [`aoe group delete`↴](#aoe-group-delete)
 * [`aoe group move`↴](#aoe-group-move)
+* [`aoe group hide`↴](#aoe-group-hide)
+* [`aoe group unhide`↴](#aoe-group-unhide)
 * [`aoe plugin`↴](#aoe-plugin)
 * [`aoe plugin list`↴](#aoe-plugin-list)
 * [`aoe plugin info`↴](#aoe-plugin-info)
@@ -502,6 +506,8 @@ Manage session lifecycle (start, stop, attach, etc.)
 * `unsnooze` — Wake a snoozed session immediately
 * `pin` — Pin a session to the top of its header in the session list and the web dashboard, under every sort, with the sessions sharing its worktree. Pinning cancels archive, ignore and snooze; archiving, ignoring or snoozing it clears the pin
 * `unpin` — Unpin a session
+* `hide` — Hide a session: move it to the Hidden section of the session list. It keeps running, notifying and taking sends, and using it does not unhide it. Hiding clears the pin; pinning clears the session's own hide, not its group's
+* `unhide` — Unhide a session. One in a hidden group stays hidden until the group is unhidden
 * `archive` — Archive a session: move it to the Archived section and tear down its tmux sessions. Worktree, branch, container preserved. `--no-kill` skips tmux teardown. See #1868
 * `unarchive` — Unarchive a session, returning it to its place in the list
 * `restore` — Restore a trashed session, returning it to its prior bucket with its transcript and metadata intact. See #2489
@@ -796,6 +802,30 @@ Unpin a session
 
 
 
+## `aoe session hide`
+
+Hide a session: move it to the Hidden section of the session list. It keeps running, notifying and taking sends, and using it does not unhide it. Hiding clears the pin; pinning clears the session's own hide, not its group's
+
+**Usage:** `aoe session hide <IDENTIFIER>`
+
+###### **Arguments:**
+
+* `<IDENTIFIER>` — Session ID or title
+
+
+
+## `aoe session unhide`
+
+Unhide a session. One in a hidden group stays hidden until the group is unhidden
+
+**Usage:** `aoe session unhide <IDENTIFIER>`
+
+###### **Arguments:**
+
+* `<IDENTIFIER>` — Session ID or title
+
+
+
 ## `aoe session archive`
 
 Archive a session: move it to the Archived section and tear down its tmux sessions. Worktree, branch, container preserved. `--no-kill` skips tmux teardown. See #1868
@@ -885,6 +915,8 @@ Manage groups for organizing sessions
 * `create` — Create a new group
 * `delete` — Delete a group
 * `move` — Move session to group
+* `hide` — Hide a group: it and every session in it, later ones included, move to the Hidden section and keep running, notifying and taking sends
+* `unhide` — Unhide a group
 
 
 
@@ -942,6 +974,30 @@ Move session to group
 
 * `<IDENTIFIER>` — Session ID or title
 * `<GROUP>` — Target group
+
+
+
+## `aoe group hide`
+
+Hide a group: it and every session in it, later ones included, move to the Hidden section and keep running, notifying and taking sends
+
+**Usage:** `aoe group hide <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Group path
+
+
+
+## `aoe group unhide`
+
+Unhide a group
+
+**Usage:** `aoe group unhide <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Group path
 
 
 
@@ -2133,10 +2189,7 @@ Verify the structured view can start: Node runtime, configured agents, provider 
 
 * `--json` — Emit machine-readable JSON instead of a human report
 * `--fix` — Install aoe's pinned ACP adapter now rather than at a Session's first start, downloading Node if none fits (no global install, no sudo). Installs claude-agent-acp by default; pick others with --adapter
-* `--adapter <ADAPTER>` — Adapter to install with --fix (repeatable). Defaults to claude-agent-acp
-
-  Possible values: `claude-agent-acp`, `codex-acp`, `pi-acp`, `aoe-agent`
-
+* `--adapter <ADAPTER>` — Agent id or adapter binary to fix (repeatable). Defaults to claude-agent-acp
 * `--all-adapters` — Install every pinned adapter with --fix instead of just the default one
 
 

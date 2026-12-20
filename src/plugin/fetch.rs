@@ -2127,6 +2127,26 @@ mod tests {
         );
     }
 
+    /// Waits for a checkpoint behind the release lookup, or shows how `task` ended without it.
+    /// The lookup gives up after 60 seconds, so the deadline has to be longer.
+    async fn reached<T>(
+        checkpoint: &mut tokio::sync::oneshot::Receiver<T>,
+        task: &mut tokio::task::JoinHandle<Result<FetchedPlugin>>,
+    ) -> T {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            tokio::select! {
+                biased;
+                reached = checkpoint => reached.expect("checkpoint must remain live"),
+                ended = task => panic!(
+                    "fetch ended before its checkpoint: {:?}",
+                    ended.map(|fetched| fetched.map(drop))
+                ),
+            }
+        })
+        .await
+        .expect("fetch must reach its checkpoint or end")
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn release_asset_blocking_tail_owns_staging_lease_and_provenance() {
@@ -2195,18 +2215,15 @@ mod tests {
         let _path = path_without_native_tools(&repositories.path().join("path"));
         let source = PluginSource::parse("gh:acme/bin@v1").unwrap();
         let plugins = crate::plugin::plugins_dir().unwrap();
-        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (entered, mut waiting) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         *pause.lock().unwrap() = Some((entered, released));
         let mut preparation = test_gate::install(&plugins, "source-prepared");
         let operation = crate::plugin::install::begin_operation().unwrap();
         let staged_source = source.clone();
-        let task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
+        let mut task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
         preparation.wait_for_preparation().await;
-        tokio::time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .unwrap()
-            .unwrap();
+        reached(&mut waiting, &mut task).await;
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert!(crate::plugin::install::begin_operation().is_err());
@@ -2233,12 +2250,9 @@ mod tests {
         let mut preparation = test_gate::install(&plugins, "source-prepared");
         let operation = crate::plugin::install::begin_operation().unwrap();
         let staged_source = source.clone();
-        let task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
+        let mut task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
         preparation.wait_for_preparation().await;
-        let tree = tokio::time::timeout(Duration::from_secs(5), &mut gate.entered)
-            .await
-            .unwrap()
-            .unwrap();
+        let tree = reached(&mut gate.entered, &mut task).await;
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert!(tree.exists());

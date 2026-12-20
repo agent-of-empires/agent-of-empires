@@ -508,11 +508,7 @@ impl StructuredViewState {
             mention: None,
             dismissed_mention: None,
             recall: None,
-            plugin_ui: UiSnapshot {
-                entries: Vec::new(),
-                notifications: Vec::new(),
-                revisions: Default::default(),
-            },
+            plugin_ui: UiSnapshot::default(),
             plugin_commands: Vec::new(),
             plugin_notify: PluginNotifyState::default(),
             pane_scroll: 0,

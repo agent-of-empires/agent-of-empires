@@ -298,6 +298,66 @@ pub async fn update_session_ignored(
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
 }
 
+/// Hide or unhide a session: it moves to the Hidden section and keeps running,
+/// notifying and taking sends. Use does not clear the mark.
+pub async fn update_session_hidden(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateHiddenBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return crate::server::api::read_only_response();
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+
+    let namespace = state.profile_namespace.read().await;
+    let lock = state.instance_lock(&id).await;
+    let guard = lock.lock().await;
+    if let Some(response) = cityhall_block_non_structured(&state, &id).await {
+        return response;
+    }
+    let profile = {
+        let instances = state.instances.read().await;
+        let Some(instance) = instances.iter().find(|instance| instance.id == id) else {
+            return crate::server::api::session_not_found();
+        };
+        instance.source_profile.clone()
+    };
+    let hidden = body.hidden;
+    let persist_id = id.clone();
+    let committed = commit_profile_update_with_refusal(
+        &state,
+        profile,
+        "hide update",
+        move |instances| {
+            let Some(instance) = instances
+                .iter_mut()
+                .find(|instance| instance.id == persist_id)
+            else {
+                return Err(crate::server::api::session_not_found());
+            };
+            if hidden {
+                instance.hide();
+            } else {
+                instance.unhide();
+            }
+            Ok(())
+        },
+        None,
+    )
+    .await;
+    if let Err(response) = committed {
+        return response;
+    }
+    tracing::info!(target: "session.sync", session = %id, field = "hidden", value = hidden, "session updated");
+    drop(guard);
+    drop(namespace);
+    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
 /// Take ownership of a managed session: clear its manager link and ignore
 /// marker while preserving the row, conversation, worktree, and every
 /// unrelated triage timestamp.

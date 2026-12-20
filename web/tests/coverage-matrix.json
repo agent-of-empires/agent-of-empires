@@ -94,7 +94,7 @@
         "web/src/components/settings/PluginUpdateConsentModal.tsx",
         "web/src/components/settings/agentIntegrationDetails.ts"
       ],
-      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible and a one-shot flag that takes the prompt. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. Each declared sandbox mount is listed with its source, destination and copied files. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous; acp.agent-profile covers how the served profile then drives the dashboard."
+      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible and a one-shot flag that takes the prompt. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. Each declared sandbox mount is listed with its source, destination and copied files. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only, and the execution fields, marked as applying only to a featured or core plugin) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous; acp.agent-profile covers how the served profile then drives the dashboard."
     },
     {
       "id": "settings.plugin-agent-consent-browser",
@@ -105,7 +105,7 @@
         "web/src/components/settings/PluginInstallConsentModal.tsx",
         "web/src/components/settings/PluginUpdateConsentModal.tsx"
       ],
-      "notes": "Marketplace install and installed-plugin update previews display agent declarations and escape hostile text before approval."
+      "notes": "Marketplace install and installed-plugin update previews display agent declarations and terminal view commands, spaces included, and escape hostile text before approval."
     },
     {
       "id": "trash.unfinished-recovery",
@@ -1683,7 +1683,20 @@
       "risk": "medium",
       "specs": ["src/components/__tests__/Toasts.test.tsx"],
       "components": ["web/src/components/Toasts.tsx"],
-      "notes": "A timed toast (plain, session or link) lasts 6 s but pauses while hovered or focused, including focus moving between its own controls. It resumes once both are released and stays at least 2 s more. Action toasts never time out. An info action toast (such as Undo) stays when its action returns false, and its caller can dismiss it."
+      "notes": "A timed toast (plain, session or link) lasts 6 s but pauses while hovered or focused, including focus moving between its own controls. It resumes once both are released and stays at least 2 s more. An info action toast (such as Undo) stays when its action returns false, and its caller can dismiss it."
+    },
+    {
+      "id": "notifications.error-bar",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/error-bar.spec.ts", "src/components/__tests__/BannerStack.test.tsx", "src/lib/errorLog.test.ts"],
+      "components": [
+        "web/src/components/ErrorBar.tsx",
+        "web/src/lib/errorLog.ts",
+        "web/src/components/BannerStack.tsx",
+        "web/src/components/TopBar.tsx"
+      ],
+      "notes": "Every error goes to one line under the header for 10 visible seconds, then to a number and a list. The browser spec covers reaching it over an open dialog; an iPhone's real keyboard is not covered."
     },
     {
       "id": "notifications.status-sounds",
@@ -1710,7 +1723,7 @@
       "risk": "medium",
       "specs": ["src/components/__tests__/Toasts.test.tsx"],
       "components": ["web/src/components/Toasts.tsx"],
-      "notes": "A toast that opens a session (in-app push) or a validated URL (plugin ui.open_url) renders its message as a native button before Dismiss in tab order, labeled \"Open link\" or \"Open session\" when the message is blank: activating it opens the target once and dismisses the toast, a click elsewhere on the toast still opens it, and Dismiss closes it without navigating. Plain toasts keep a non-interactive message; status and alert roles are unchanged."
+      "notes": "A toast that opens a session (in-app push) or a validated URL (plugin ui.open_url) renders its message as a native button before Dismiss in tab order, labeled \"Open link\" or \"Open session\" when the message is blank: activating it opens the target once and dismisses the toast, a click elsewhere on the toast still opens it, and Dismiss closes it without navigating. Plain toasts keep a non-interactive message."
     },
     {
       "id": "notifications.linked-toasts-keyboard",
@@ -1757,8 +1770,12 @@
         "src/lib/__tests__/sidebarSort.test.ts",
         "src/hooks/useNeedsYouCount.test.tsx"
       ],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/RowBadges.tsx"],
-      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen."
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/RowBadges.tsx",
+        "web/src/lib/sidebarCounts.ts"
+      ],
+      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. A per-browser switch in Layout hides the counts on the headers and the sidebar toggle."
     },
     {
       "id": "sidebar.group-expand",
@@ -5850,9 +5867,11 @@
         "web/src/components/sidebar/SessionRow.tsx",
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/SessionActions.tsx",
+        "web/src/components/sidebar/TrashMenu.tsx",
         "web/src/components/sidebar/keyboardNav.ts"
       ],
-      "notes": "Arrow keys over headers and rows under both groupings, with one tab stop per header, Left and Right to collapse and expand, and Enter to open a Session."
+      "notes": "Arrow keys over headers and rows under both groupings, with one tab stop per header, Left and Right to collapse and expand, and Enter to open a Session. Archive, Snooze, Trash and their way back keep focus in the sidebar."
     },
     {
       "id": "story.sidebar-plan-progress",
@@ -6691,6 +6710,28 @@
       ],
       "components": ["web/src/lib/api.ts", "web/src/lib/sidebarSort.ts"],
       "notes": "An ignored session ranks last in the attention order, never needs attention, and stays out of the archived footer. The daemon side is covered by ignore_session_keeps_the_row_live_and_reports_its_manager and reclaim_ownership_clears_manager_and_ignore_in_one_commit."
+    },
+    {
+      "id": "triage.hidden-section",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/__tests__/WorkspaceSidebarView.test.tsx",
+        "src/components/sidebar/filterGroups.test.ts",
+        "src/components/__tests__/SessionRowMenuActions.test.tsx",
+        "src/lib/__tests__/sidebarGroups.test.ts",
+        "src/hooks/useSidebarTriage.test.ts",
+        "tests/sidebar-keyboard-navigation.spec.ts"
+      ],
+      "components": [
+        "web/src/components/sidebar/HiddenSection.tsx",
+        "web/src/components/sidebar/keyboardNav.ts",
+        "web/src/lib/sidebarGroups.ts",
+        "web/src/components/sidebar/filterGroups.ts",
+        "web/src/components/sidebar/SessionRowMenu.tsx",
+        "web/src/hooks/useSidebarTriage.ts"
+      ],
+      "notes": "Hidden rows fold into the Hidden section above the footer, which counts them and their waiting Sessions; a filter opens it and Needs you lists its waiting rows under their hidden Group's header. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. A snoozed Session lists in the footer while its hidden sibling stays in the section. Hiding the only Group or row moves focus to the section's toggle; unhiding or pinning a row out of it keeps focus on the row. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
     },
     {
       "id": "triage.api-wire-format",

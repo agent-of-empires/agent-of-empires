@@ -74,11 +74,12 @@ pub(crate) use environment::user_shell;
 pub use environment::{validate_env_entries, validate_env_entry};
 pub use fork::{ForkDenied, ForkParentRef, ForkSeed};
 pub use groups::{
-    append_archived_section, append_archived_section_by_project, append_trash_section,
-    archived_project_sub_path, flatten_tree, flatten_tree_all_profiles, is_archived_section_path,
-    is_synthetic_project_header, is_trash_section_path, is_within_archived_section,
-    is_within_trash_section, project_group_display_name, Group, GroupTree, Item,
-    ARCHIVED_SECTION_NAME, ARCHIVED_SECTION_PATH, SCRATCH_GROUP_NAME, SCRATCH_GROUP_PATH,
+    append_archived_section, append_archived_section_by_project, append_hidden_section,
+    append_trash_section, archived_project_sub_path, flatten_tree, flatten_tree_all_profiles,
+    hiding_group, is_archived_section_path, is_hidden_section_path, is_synthetic_project_header,
+    is_trash_section_path, is_within_archived_section, is_within_trash_section, listed_in_hidden,
+    project_group_display_name, Group, GroupTree, Item, ARCHIVED_SECTION_NAME,
+    ARCHIVED_SECTION_PATH, HIDDEN_SECTION_PATH, SCRATCH_GROUP_NAME, SCRATCH_GROUP_PATH,
     TRASH_SECTION_NAME, TRASH_SECTION_PATH,
 };
 /// Shared by the sorter and the row renderer so a row shows the pin mark exactly
@@ -118,7 +119,8 @@ pub(crate) use instance::{
 };
 pub(crate) use instance::{
     host_hook_agent, host_hook_declared_agent, host_hook_disclosure,
-    host_hook_disclosure_config_with_repo, host_hook_post_install_notes, HostHookDisclosure,
+    host_hook_disclosure_config_with_repo, host_hook_post_install_notes,
+    sidecar_host_config_path_for, HostHookDisclosure,
 };
 pub(crate) use instance::{is_terminated, resolved_agent_for, UNBOUND_STORE_HINT};
 pub(crate) use instance::{
@@ -884,9 +886,32 @@ impl ProfileCatalogueTransaction {
         "Profile '{}' has a pending terminal handoff; finish or explicitly recover it before renaming or deleting the profile", profile);
         Ok(())
     }
+    /// The Profile an unset default resolves to now. Create and rename store it, so a new name
+    /// that sorts first cannot take the default over (#7238).
+    fn unset_default_to_keep(&self) -> Result<Option<String>> {
+        if !Config::load()?.default_profile.is_empty() {
+            return Ok(None);
+        }
+        Ok(list_profiles()?.into_iter().next())
+    }
+
     pub(crate) fn create(&self, name: &str) -> Result<()> {
         validate_new_profile_name(name)?;
         let profiles = self.root.join("profiles");
+        anyhow::ensure!(
+            !profiles.join(name).try_exists()?,
+            "Profile '{}' already exists",
+            name
+        );
+        // Stored before the directory exists: it already resolves to this, so a failed write
+        // leaves no Profile behind and a failed create changes nothing.
+        if let Some(keep) = self.unset_default_to_keep()? {
+            update_config(|config| {
+                if config.default_profile.is_empty() {
+                    config.default_profile = keep;
+                }
+            })?;
+        }
         fs::create_dir_all(&profiles)?;
         fs::create_dir(profiles.join(name))
             .with_context(|| format!("Cannot create profile '{name}'"))
@@ -946,7 +971,7 @@ impl ProfileCatalogueTransaction {
             );
             self.ensure_no_terminal_handoff(old_name)?;
             purge_owners::ensure_profile_has_no_pending_purges(&self.root, old_name)?;
-            Config::load()?;
+            let keep = self.unset_default_to_keep()?;
             let launches = crate::daemon::serve_launch::LaunchProfileUpdates::prepare(
                 &self.lifecycle,
                 old_name,
@@ -957,6 +982,9 @@ impl ProfileCatalogueTransaction {
             directory_moved = true;
             crate::migrations::profile_gone(&self.root, old_name);
             update_config(|config| {
+                if let Some(keep) = keep.filter(|_| config.default_profile.is_empty()) {
+                    config.default_profile = keep;
+                }
                 if config.default_profile == old_name {
                     new_name.clone_into(&mut config.default_profile);
                 }
@@ -1722,6 +1750,61 @@ mod tests {
         let err = delete_profile("real").expect_err("deleting the last profile must fail");
         assert!(err.to_string().contains("at least one profile must exist"));
         assert!(profiles.join("real").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn create_or_rename_never_moves_the_default() {
+        // (configured default, change, default after it)
+        for (configured, change, expected) in [
+            ("", ("aaa", None), "main"),
+            ("", ("work", Some("aaa")), "main"),
+            ("", ("main", Some("zz")), "zz"),
+            ("work", ("aaa", None), "work"),
+        ] {
+            let temp = isolate_app_dir();
+            let dir = app_dir(&temp);
+            purge_owners::initialize(&dir).unwrap();
+            for name in ["main", "work"] {
+                fs::create_dir_all(dir.join("profiles").join(name)).unwrap();
+            }
+            if !configured.is_empty() {
+                set_default_profile(configured).unwrap();
+            }
+            match change {
+                (name, None) => create_profile(name).unwrap(),
+                (old, Some(new)) => rename_profile(old, new).unwrap(),
+            }
+            assert_eq!(config::resolve_default_profile(), expected, "{change:?}");
+            assert_eq!(load_config().unwrap().unwrap().default_profile, expected);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn create_leaves_no_profile_when_the_default_cannot_be_stored() {
+        let temp = isolate_app_dir();
+        let dir = app_dir(&temp);
+        purge_owners::initialize(&dir).unwrap();
+        fs::create_dir_all(dir.join("profiles/main")).unwrap();
+        // Loading the config takes no lock; saving it cannot open a directory as its lock file.
+        fs::create_dir(dir.join(config::CONFIG_LOCK_FILENAME)).unwrap();
+        assert!(create_profile("aaa").is_err());
+        assert!(!dir.join("profiles/aaa").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn create_of_a_taken_name_leaves_the_config_alone() {
+        let temp = isolate_app_dir();
+        let dir = app_dir(&temp);
+        purge_owners::initialize(&dir).unwrap();
+        fs::create_dir_all(dir.join("profiles/main")).unwrap();
+        assert!(create_profile("main").is_err());
+        assert_eq!(
+            load_config().unwrap().unwrap_or_default().default_profile,
+            ""
+        );
     }
 
     #[test]

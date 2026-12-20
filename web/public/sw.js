@@ -173,6 +173,12 @@ async function mustShowNotification() {
   }
 }
 
+// Two notifications about one item share a link, and a plugin page moves on without changing the address. With the seq
+// in it, the address is never one that a window already has, so each tap loads the link.
+function tapUrl({ url, seq }) {
+  return url && seq != null && url.includes("?link=") ? `${url}&push=${seq}` : url || "/";
+}
+
 // Apple revokes after silent pushes, so there a stale notice is shown under its own tag, keeping the newer one, and
 // closed at once.
 async function handleStale(tag, title) {
@@ -235,7 +241,7 @@ self.addEventListener("push", (event) => {
     renotify: true,
     // Store tag + seq so a later "clear" push can match this notification
     // and the seq guard can avoid closing it if a newer one supersedes it.
-    data: { url: payload.url || "/", tag: payload.tag, seq: payload.seq },
+    data: { url: tapUrl(payload), tag: payload.tag, seq: payload.seq },
     icon: "/icon-192.png",
     badge: "/icon-192.png",
   };

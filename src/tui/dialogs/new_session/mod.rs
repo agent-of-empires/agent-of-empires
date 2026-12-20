@@ -1328,22 +1328,11 @@ impl NewSessionDialog {
         } else {
             crate::session::View::Terminal
         };
-        if view == crate::session::View::Terminal {
-            if let Some(agent) = self.selected_declared_agent() {
-                return agent
-                    .contribution()
-                    .launch
-                    .as_ref()
-                    .and_then(|launch| launch.yolo.as_ref())
-                    .is_some_and(|mode| {
-                        matches!(
-                            mode,
-                            aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always
-                        )
-                    });
-            }
-        }
-        crate::acp::runs_always_yolo(
+        let agent = self.selected_declared_agent();
+        crate::plugin::agent_integration::runs_always_yolo(
+            agent
+                .as_ref()
+                .and_then(|agent| agent.contribution().launch.as_ref()),
             self.selected_tool(),
             view,
             &self.agent_acp_cmd,

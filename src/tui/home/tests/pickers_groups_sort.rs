@@ -962,8 +962,8 @@ async fn deleting_subgroups_moves_members_to_the_selected_destination() {
     }
 }
 
-/// A group archive is admitted as one selection; only daemon receipts may
-/// change its members, and unrelated sessions are not submitted.
+/// A group archive is admitted as one selection; only daemon receipts may change its members.
+/// Sessions its header does not list, those under Hidden included, are not submitted.
 #[test]
 #[serial]
 fn group_archive_submits_its_members_without_local_mutation() {
@@ -976,12 +976,20 @@ fn group_archive_submits_its_members_without_local_mutation() {
             break;
         }
     }
+    let hidden = env.view.active_sessions_in_selected_group()[0].clone();
+    env.view.mutate_instance(&hidden, |inst| inst.hide());
+    for (group_hidden, listed) in [(true, 3), (false, 2)] {
+        let tree = env.view.group_trees.get_mut("test").unwrap();
+        tree.set_hidden("work", group_hidden);
+        let members = env.view.active_sessions_in_selected_group();
+        assert_eq!(members.len(), listed, "group hidden: {group_hidden}");
+    }
     let members: std::collections::HashSet<_> = env
         .view
         .active_sessions_in_selected_group()
         .into_iter()
         .collect();
-    assert_eq!(members.len(), 3);
+    assert!(!members.contains(&hidden));
     let mut respond = env.view.session_feed.command_driver_for_test();
     env.view.archive_selected_group().unwrap();
     assert!(env.view.instances().all(|row| !row.is_archived()));
@@ -1415,6 +1423,7 @@ async fn add_project_admission_refuses_second_attach_until_canonical_completion(
             crate::daemon::AttachProjectBody {
                 project: project.to_string_lossy().into_owned(),
                 attach_existing_branch: false,
+                expected_profile: None,
             },
         );
         let result = super::pickers_groups_sort::settle_row_command(
@@ -2140,7 +2149,7 @@ fn repository_mode_orders_and_moves_nested_groups_by_the_group_order() {
             .into_iter()
             .filter_map(|item| match item {
                 Item::Group { path, .. } => Some(path),
-                Item::Session { .. } | Item::Suggested { .. } => None,
+                Item::Session { .. } | Item::Suggested { .. } | Item::PluginPage { .. } => None,
             })
             .collect();
         assert_eq!(headers, expected, "{sort:?}");
@@ -2208,6 +2217,7 @@ async fn test_moving_a_group_does_not_resurrect_a_peer_deleted_one() {
                 path: "gamma".to_string(),
                 collapsed: false,
                 archived_at: None,
+                hidden_at: None,
                 children: Vec::new(),
             });
             Ok(())
@@ -2482,6 +2492,245 @@ async fn test_a_boundary_move_rechecks_the_anchor_against_the_store() {
         Some("other".to_string()),
         "the peer's grouping stands"
     );
+}
+
+/// The Daemon's `hidden` names the rows the Hidden section lists, and no others.
+#[tokio::test]
+#[serial]
+async fn the_daemon_and_the_list_agree_on_hidden_sessions() {
+    let mut env = create_test_env_empty();
+    let mut rows: Vec<Instance> = [
+        ("plain", "work"),
+        ("own", "work"),
+        ("own snoozed", "work"),
+        ("own archived", "work"),
+        ("group", "old"),
+        ("group archived", "old"),
+        ("group trashed", "old/new"),
+    ]
+    .map(|(title, group)| instance_in(title, &format!("/tmp/{}", title.replace(' ', "-")), group))
+    .into();
+    for row in &mut rows {
+        if row.title.starts_with("own") {
+            row.hide();
+        }
+        match row.title.rsplit(' ').next().unwrap() {
+            "snoozed" => row.snooze(30),
+            "archived" => row.archive(),
+            "trashed" => row.trash(),
+            _ => {}
+        }
+    }
+    let mut tree = GroupTree::new_with_groups(&rows, &[]);
+    tree.set_hidden("old", true);
+    Storage::new_unwatched("test")
+        .unwrap()
+        .update(|stored, groups| {
+            *stored = rows.clone();
+            *groups = tree.get_all_groups();
+            Ok(())
+        })
+        .unwrap();
+    let state = native_state(&["test"]).await;
+    apply_published(&mut env.view, &state).await;
+    let snapshot = published_snapshot(&state).await;
+    for row in &rows {
+        let expected = ["own", "own snoozed", "group"].contains(&row.title.as_str());
+        let sent = snapshot.contents.sessions.iter().find(|s| s.id == row.id);
+        assert_eq!(sent.unwrap().hidden, expected, "Daemon: {}", row.title);
+        let listed = env.view.get_instance(&row.id).unwrap();
+        let listed = env.view.in_hidden_section(listed);
+        assert_eq!(listed, expected, "list: {}", row.title);
+    }
+}
+
+/// Hidden groups keep their real paths in the open Hidden section, where no move may end.
+#[test]
+#[serial]
+fn moves_do_not_reach_into_the_hidden_section() {
+    use crate::daemon::{NamespaceMutation, ReorderBody};
+    use crate::session::config::SortOrder;
+    let mut loose = instance_in("loose", "/tmp/loose", "aaa");
+    loose.hide();
+    let last = instance_in("last", "/tmp/last", "bbb");
+    let rows = [
+        instance_in("first", "/tmp/first", "aaa"),
+        instance_in("gone", "/tmp/gone", "old"),
+        last.clone(),
+        loose.clone(),
+    ];
+    let mut env = seeded_env(test_home(), &rows, true);
+    let view = &mut env.view;
+    view.sort_order = SortOrder::Custom;
+    view.hidden_section_collapsed = false;
+    let tree = view.group_trees.get_mut("test").unwrap();
+    tree.set_hidden("old", true);
+    view.rebuild_flat_items();
+    let mut respond = view.session_feed.namespace_driver_for_test();
+    let sent = [&last, &loose].map(|row| {
+        view.select_session_by_id(&row.id);
+        assert_eq!(view.selected_session.as_deref(), Some(row.id.as_str()));
+        view.move_row_at_cursor(1).unwrap();
+        view.pending_namespace_intent = None;
+        respond(Err("refused".into())).is_some()
+    });
+    assert_eq!(sent, [false, false], "neither row has a group to enter");
+
+    view.sort_order = SortOrder::Name;
+    view.rebuild_flat_items();
+    view.selected_session = None;
+    view.selected_group = Some("aaa".into());
+    view.move_row_at_cursor(1).unwrap();
+    let Some(NamespaceMutation::Reorder(ReorderBody::Group { siblings, .. })) =
+        respond(Err("refused".into()))
+    else {
+        panic!("expected the group move");
+    };
+    assert_eq!(siblings.unwrap(), ["aaa", "bbb"]);
+}
+
+/// A pin in the Hidden section lifts its worktree's rows there, not their siblings above.
+#[test]
+#[serial]
+fn a_hidden_pin_does_not_hold_its_visible_sibling() {
+    use crate::session::config::SortOrder;
+    let sibling = |title: &str, group: &str| {
+        let mut row = instance_in(title, "/tmp/shared", group);
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "feat".into(),
+            main_repo_path: "/tmp/repo".into(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        row
+    };
+    let visible = sibling("a visible", "work");
+    let mut pinned = sibling("pinned", "old");
+    pinned.pin();
+    let rows = [
+        visible.clone(),
+        instance_in("b plain", "/tmp/plain", "work"),
+        pinned,
+    ];
+    let mut env = seeded_env(test_home(), &rows, true);
+    let view = &mut env.view;
+    view.sort_order = SortOrder::Name;
+    view.group_trees
+        .get_mut("test")
+        .unwrap()
+        .set_hidden("old", true);
+    view.rebuild_flat_items();
+    view.select_session_by_id(&visible.id);
+    let mut respond = view.session_feed.namespace_driver_for_test();
+    view.move_row_at_cursor(1).unwrap();
+    assert!(
+        respond(Err("refused".into())).is_some(),
+        "{:?}",
+        flash_text(view)
+    );
+}
+
+/// Needs you holds the Hidden section open, so folding it there must not save a fold that
+/// shows only later.
+#[test]
+#[serial]
+fn the_hidden_section_does_not_fold_under_needs_you() {
+    let mut row = instance_in("waiting", "/tmp/waiting", "work");
+    row.status = crate::session::Status::Waiting;
+    row.hide();
+    let mut env = seeded_env(test_home(), std::slice::from_ref(&row), true);
+    let view = &mut env.view;
+    let saved = || {
+        let config = crate::session::config::load_config().unwrap();
+        config.and_then(|config| config.app_state.hidden_section_collapsed)
+    };
+    view.hidden_section_collapsed = true;
+    view.toggle_hidden_section();
+    assert_eq!(saved(), Some(false), "it opens without the filter");
+
+    view.toggle_needs_you_only();
+    view.toggle_hidden_section();
+    assert_eq!(
+        (view.hidden_section_collapsed, saved()),
+        (false, Some(false))
+    );
+    assert!(
+        view.session_row(&row.id).is_some(),
+        "the section stays open"
+    );
+}
+
+/// Hidden group headers rank by every member, so the needs-you filter does not move them, not
+/// even one it leaves without rows.
+#[test]
+#[serial]
+fn hidden_group_headers_keep_their_order_under_needs_you() {
+    use crate::session::config::SortOrder;
+    use crate::session::Status::{Error, Running};
+    let now = crate::time::Timestamp::now();
+    // Hours old; Needs you lists only the rows in Error.
+    let rows = [
+        ("alone", "match", Error, 3),
+        ("mixed", "match", Error, 4),
+        ("mixed", "rest", Running, 2),
+        ("quiet", "rest", Running, 1),
+    ]
+    .map(|(group, title, status, hours)| {
+        let mut row = instance_in(title, &format!("/tmp/{group}-{title}"), group);
+        row.status = status;
+        row.created_at = now - crate::time::Duration::hours(hours);
+        row.last_accessed_at = Some(row.created_at);
+        row
+    });
+    let mut env = seeded_env(test_home(), &rows, true);
+    let view = &mut env.view;
+    view.hidden_section_collapsed = false;
+    let tree = view.group_trees.get_mut("test").unwrap();
+    for group in ["alone", "mixed", "quiet"] {
+        tree.set_hidden(group, true);
+    }
+    let headers = |view: &HomeView| -> Vec<String> {
+        let groups = view.flat_items.iter().filter_map(|item| match item {
+            Item::Group { path, depth: 1, .. } => Some(path.clone()),
+            _ => None,
+        });
+        groups.collect()
+    };
+    for sort in [SortOrder::Newest, SortOrder::LastActivity] {
+        view.sort_order = sort;
+        view.rebuild_flat_items();
+        assert_eq!(headers(view), ["quiet", "mixed", "alone"], "{sort:?}");
+        view.toggle_needs_you_only();
+        assert_eq!(headers(view), ["quiet", "mixed", "alone"], "{sort:?}, on");
+        view.toggle_needs_you_only();
+    }
+}
+
+/// Creating a session in a hidden group reveals it, so the folded section has to open.
+#[test]
+#[serial]
+fn revealing_a_session_in_a_hidden_group_opens_the_hidden_section() {
+    use crate::session::config::GroupByMode;
+    for group_by in [GroupByMode::Group, GroupByMode::Project] {
+        let target = instance_in("made", "/tmp/a", "old");
+        let mut env = seeded_env(test_home(), std::slice::from_ref(&target), true);
+        env.view.group_by = group_by;
+        env.view.hidden_section_collapsed = true;
+        let tree = env.view.group_trees.get_mut("test").unwrap();
+        tree.set_hidden("old", true);
+        env.view.rebuild_flat_items();
+        assert!(env.view.session_row(&target.id).is_none(), "folded away");
+
+        assert!(env.view.reveal_session(&target.id, true).unwrap());
+        assert_eq!(
+            env.view.selected_session.as_deref(),
+            Some(target.id.as_str())
+        );
+        assert!(env.view.pending_created_attach.is_some(), "it can attach");
+        let shown = env.view.get_instance(&target.id).unwrap();
+        assert!(env.view.in_hidden_section(shown), "it stays hidden");
+    }
 }
 
 #[tokio::test]

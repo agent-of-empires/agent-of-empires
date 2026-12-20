@@ -7,6 +7,8 @@ import App from "../App";
 import { ToastProvider } from "../components/Toasts";
 import { getSettingsSchema, resetSettingsSchemaCache } from "../lib/api";
 import { noteDaemonChanged } from "../lib/connectionState";
+import { addError } from "../lib/errorLog";
+import { TOKEN_EXPIRED_EVENT } from "../lib/fetchInterceptor";
 
 afterEach(() => {
   cleanup();
@@ -125,4 +127,16 @@ it("a Daemon change during the first /api/about read asks again, and the old ans
   await answer(held, "Beta");
   fireEvent.click((await screen.findAllByRole("button", { name: /^New session/i }))[0]!);
   expect(await screen.findByText("Server default (Beta)")).toBeTruthy();
+});
+
+it("a new token opens the dashboard without the errors from before it", async () => {
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => bootResponse(String(input).split("?")[0]!));
+  renderApp();
+  await act(async () => addError("Server error 500 from /api/private"));
+  expect(screen.getByTestId("error-line")).toBeTruthy();
+  act(() => void window.dispatchEvent(new Event(TOKEN_EXPIRED_EVENT)));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "a".repeat(64) } });
+  fireEvent.submit(screen.getByRole("textbox"));
+  await screen.findAllByRole("button", { name: /^New session/i });
+  expect(screen.queryByTestId(/^error-(line|count)$/)).toBeNull();
 });

@@ -435,6 +435,15 @@ Native clients classify errors from the status and one `AoE-Error-Code` response
 
 Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
 
+## Plugin terminal views
+
+`POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
+of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
+`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. Errors, as
+`AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
+socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
+plugin is off or not approved, and 500 `terminal_failed`.
+
 ## Plugin lifecycle
 
 Install uses `POST /api/plugins/install/preview` with `source` and optional
@@ -696,6 +705,7 @@ The response is an object, not a bare array:
   "repository_order": ["/path/to/repo"],
   "sidebar_view": { "group_by": "project", "sort": "custom" },
   "group_order": { "default": ["work", "work/api"] },
+  "hidden_groups": { "default": ["old"] },
   "trashed_count": 0,
   "incomplete": false
 }
@@ -720,6 +730,9 @@ The response is an object, not a bare array:
   Custom order of its Group headers (its `groups.json` order). Siblings keep
   their relative order in the list; `POST /api/reorder` moves one a slot, after
   arranging its siblings as an optional `siblings` list gives them.
+- `hidden_groups`: each profile's hidden Groups with no hidden Group above them,
+  those without sessions included; a profile with none is absent. A row's
+  `hidden_group` names one of them.
 
 `PUT /api/workspace-ordering` takes `{"order": [...], "repositories": [...]}`;
 an omitted list keeps its value and an empty one clears it. An optional
@@ -777,8 +790,6 @@ capability gates, card aliases, the daemon-evaluated `fullscreen` setting).
 `agent_profile.v` is its shape version; a client must ignore a profile with a
 `v` it does not know. The top-level `clear_aliases` and `compact_aliases` are
 removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`).
-`claude_fullscreen` is deprecated in favor of `agent_profile.fullscreen` and is
-removed in the next minor release.
 
 Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
 when unset). A client that reads the session's prompt footer resolves the tool's
@@ -820,6 +831,18 @@ consuming both surfaces must not compare the two directly.
 | `Unknown` | Status could not be determined. |
 | `Deleting` | Session delete is in progress. |
 | `Creating` | Session create is in progress, before `Starting`. |
+
+## GET /api/agents
+
+Lists the agents a new session can use. At most one row carries
+`default: true`: the agent a create with no tool launches for the served
+profile and no project, and none when that agent is not installed or its plugin
+is missing. It is a picker hint. A client preselects that row and sends its
+`name` back as `tool`; `POST /api/sessions` without `cli` does not apply it.
+A featured agent declared in `provides_agents` whose plugin is not installed
+gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
+must not select it. A create naming such an agent returns `400` with
+`aoe-error-code: agent_unavailable` and the install hint in its message.
 
 ## POST /api/sessions
 
@@ -882,6 +905,10 @@ CLI agent selection also resolves approved plugin agents on the Daemon host.
 Nonblank configured custom commands take precedence over plugin commands; blank
 custom commands allow built-in or plugin fallback. Plugin `--tool` selections
 reject command overrides, matching configured custom-agent selections.
+A configured default that names no agent this Daemon can launch is refused
+with `400 default_agent_unresolved`; its message names the setting and the fix.
+A `--tool` or `--cmd` naming an agent whose dev plugin `--remote` holds is
+refused with `400 agent_unavailable` and that cause.
 A terminal creation with `cli` runs creation hooks and finishes **Stopped**, without
 launching the agent. Launch is a separate epoch-checked request. The CLI client
 allows up to 30 minutes for creation and launch, including host hooks. Requests without
@@ -1279,6 +1306,46 @@ The dismissal holds only while the registry still serves that digest: a newer
 one shows again.
 It is refused in read-only mode (`403 read_only`) and CityHall mode
 (`403 cityhall_mode`), but not by `sandbox.allow_image_pull`. A failed save answers `500 save_failed`.
+
+## POST /api/daemon/restart
+
+Restart the Daemon through the newer aoe binary that a refused CLI reported. The
+Daemon runs `<reported binary> serve --restart` detached from itself and answers
+without waiting for it. The body is `{"report_id": <u64>}`, the `report_id` of
+the report the Client showed.
+
+The request needs an elevated session or a local peer. It is refused in
+read-only and CityHall mode.
+
+Each refusal carries its code in `AoE-Error-Code` and the body's `error`.
+
+- `202` with `{}`: the restart was started.
+- `409` with `report_changed`: another binary was reported, or the reported file
+  changed on disk, since the Client read `report_id`. Show the new report before
+  asking again. A changed file also clears the report.
+- `409` with `daemon_restart_unavailable`: no replaced binary was reported, a
+  restart is already running, the Daemon was not started by aoe, or the
+  reported binary is gone. A gone binary also clears the report.
+- `500` with `daemon_restart_failed`: the restart could not be spawned. The
+  report is kept.
+
+A restart that refuses before stopping the Daemon leaves it running with the
+report kept and `restart_failure` set.
+
+`GET /api/about` carries `replaced_binary` once a CLI reported a newer binary,
+and `null` before. It has:
+
+- `report_id`, which changes when a different binary is reported or the reported
+  file is rebuilt in place. Ids do not repeat across Daemon restarts.
+- `exe`, the reported binary's path, left out on a read-only Daemon.
+- The reported `app_version`, `build_version` and `schema_version`, and the
+  Daemon's `daemon_build_version` and `daemon_schema_version`.
+- `restarting`, true while a restart runs.
+- `restart_failure`, the exit status of the last restart that refused, or
+  `null`. The log file has its reason unless `[logging].output` is `"stdout"`.
+- `can_restart`, which is false on a read-only Daemon, on one aoe did not start,
+  while a restart runs, and once the reported binary is gone or changed on disk.
+  A Client offers the restart only when `can_restart` is true.
 
 ## POST /api/sessions/{id}/restart
 
