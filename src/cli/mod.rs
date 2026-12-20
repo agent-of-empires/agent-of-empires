@@ -105,7 +105,7 @@ pub(crate) async fn runtime_write(
 pub fn resolve_session<'a, S: SessionRef>(identifier: &str, instances: &'a [S]) -> Result<&'a S> {
     lookup_session(identifier, instances.iter().enumerate())
         .map(|(_, row)| row)
-        .map_err(|error| session_lookup_error_for_cli(error, identifier))
+        .map_err(|error| anyhow::anyhow!("{}", error.display_for(identifier)))
 }
 
 pub(crate) fn terminal_text(value: &str) -> std::borrow::Cow<'_, str> {
@@ -116,38 +116,6 @@ pub(crate) fn terminal_text(value: &str) -> std::borrow::Cow<'_, str> {
     clean.push_str(&value[..start]);
     clean.extend(value[start..].chars().filter(|ch| !ch.is_control()));
     std::borrow::Cow::Owned(clean)
-}
-
-fn session_lookup_error_for_cli(
-    error: crate::daemon::SessionLookupError,
-    identifier: &str,
-) -> anyhow::Error {
-    use crate::daemon::SessionLookupError;
-
-    match error {
-        SessionLookupError::NotFound => {
-            anyhow::anyhow!("Session not found: {}", terminal_text(identifier))
-        }
-        SessionLookupError::ProfileNotFound(profile) => {
-            anyhow::anyhow!("Profile '{}' does not exist", terminal_text(&profile))
-        }
-        SessionLookupError::Ambiguous { count, candidates } => {
-            let mut lines: Vec<_> = candidates
-                .iter()
-                .map(|(id, title)| format!("  {} ({})", terminal_text(id), terminal_text(title)))
-                .collect();
-            lines.sort_unstable();
-            if count > lines.len() {
-                lines.push(format!("  ({} more)", count - lines.len()));
-            }
-            anyhow::anyhow!(
-                "Ambiguous session identifier {:?} matches {} sessions:\n{}\nUse a longer prefix or the full ID.",
-                identifier,
-                count,
-                lines.join("\n")
-            )
-        }
-    }
 }
 
 pub fn truncate(s: &str, max: usize) -> String {
