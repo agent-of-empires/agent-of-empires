@@ -180,7 +180,7 @@ test("attaching a project over the daemon converts the session into a workspace"
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       path: join(serve.home, "backend"),
-      tool: "fake-agent",
+      tool: "codex",
       title: "attach-live",
       worktree_branch: "feature/attach-live",
       create_new_branch: true,

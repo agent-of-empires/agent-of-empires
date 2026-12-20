@@ -146,8 +146,7 @@ test.describe("Sidebar Switch view (#2252)", () => {
       acp_agent: "fake-agent",
       view,
       acp_capable: acpCapable,
-      // Server-computed context-preservation gate: `fake-agent` resumes its
-      // conversation in both directions, so the daemon reports true here.
+      // Server-computed context-preservation gate: the mock reports `keeps_context: true`.
       keeps_context: true,
       smart_rename: "inactive",
       default_name: false,

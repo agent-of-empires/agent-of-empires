@@ -147,7 +147,7 @@ test.describe("delete and trash (#1220, #2489)", () => {
 });
 
 // Fork is gated on the server's `acp_can_fork` (Rust acp_can_fork_tracks_acp_capable_and_fork_strategy);
-// the session/fork handshake is covered by tests/e2e.
+// this spec checks the resulting child session, not the session/fork handshake.
 test.describe("fork", () => {
   test("forks a structured session into a distinct child, parent untouched", async ({ page, spawnServe }) => {
     const title = "fork-source";

@@ -51,7 +51,7 @@ test("diff base defaults to the worktree's base branch, override still wins", as
   });
   const { id } = await createSession(serve, {
     path: join(serve.home, "primary"),
-    tool: "fake-agent",
+    tool: "codex",
     title: "diff-base-from-worktree",
     worktree_branch: "feature/diff-base-from-worktree",
     create_new_branch: true,
@@ -141,7 +141,7 @@ test.describe("stale base on fork + upstream layouts", () => {
     });
     const created = await createSession(serve, {
       path: join(serve.home, "primary"),
-      tool: "fake-agent",
+      tool: "codex",
       title: "stale-base-multi",
       worktree_branch: "feature/stale-base-multi",
       create_new_branch: true,
