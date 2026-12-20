@@ -400,7 +400,8 @@ impl Session {
         }
         let completion_reason = control_outcome_reason(&outcome);
         let result = prompt_outcome_to_response(outcome);
-        let rate_limit = self.shared.completion_rate_limit(&result, false);
+        let cancelled = shared.cancel_deadline.lock().unwrap().is_some();
+        let rate_limit = self.shared.completion_rate_limit(&result, cancelled);
         let parked = rate_limit.is_some();
         let prompt_failed = !parked && result.is_err();
         let claimed = if prompt_failed {
