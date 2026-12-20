@@ -35,7 +35,10 @@ pub(super) fn purge_aside_path(inst: &Instance) -> Option<PathBuf> {
 /// A row is orphaned once its checkout is gone and no lifecycle operation, such as a purge that
 /// may restore it, has it reserved.
 pub fn is_orphaned_session(inst: &Instance, now: crate::time::Timestamp) -> bool {
-    if inst.has_fresh_lifecycle_reservation(now) || inst.has_pending_trash() {
+    if inst.has_fresh_lifecycle_reservation(now)
+        || inst.has_pending_trash()
+        || inst.pending_attach_move.is_some()
+    {
         return false;
     }
     if inst.worktree_info.is_some() {

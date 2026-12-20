@@ -196,18 +196,24 @@ pub fn is_not_a_worktree_error(error: &str) -> bool {
 /// the caller treats this as "no list available" and falls back to the bare
 /// stderr.
 pub fn list_dirty_files(worktree_path: &Path) -> Vec<String> {
-    let Ok(repo) = open_repo_at(worktree_path) else {
-        return Vec::new();
-    };
+    dirty_files(worktree_path).unwrap_or_default()
+}
+
+/// Whether `worktree_path` has modified, staged or untracked files. A checkout that cannot be read
+/// counts as changed.
+pub fn may_have_uncommitted_changes(worktree_path: &Path) -> bool {
+    dirty_files(worktree_path).map_or(true, |files| !files.is_empty())
+}
+
+fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
+    let repo = open_repo_at(worktree_path)?;
 
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true)
         .recurse_untracked_dirs(true)
         .include_ignored(false);
 
-    let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
-        return Vec::new();
-    };
+    let statuses = repo.statuses(Some(&mut opts))?;
 
     let mut out = Vec::new();
     for entry in statuses.iter() {
@@ -215,7 +221,7 @@ pub fn list_dirty_files(worktree_path: &Path) -> Vec<String> {
         let label = describe_status(entry.status());
         out.push(format!("{} {}", label, path));
     }
-    out
+    Ok(out)
 }
 
 fn describe_status(status: git2::Status) -> &'static str {
@@ -334,7 +340,7 @@ pub fn is_submodule_blocker(error: &str) -> bool {
 /// The target is resolved against the worktree, since aoe rewrites every
 /// managed worktree's pointer to a relative path in `create_worktree` and git
 /// itself writes one under `worktree.useRelativePaths`.
-pub(crate) fn read_linked_worktree_gitdir(worktree_path: &Path) -> Option<PathBuf> {
+pub fn read_linked_worktree_gitdir(worktree_path: &Path) -> Option<PathBuf> {
     let contents = std::fs::read_to_string(worktree_path.join(".git")).ok()?;
     let raw = contents
         .lines()
