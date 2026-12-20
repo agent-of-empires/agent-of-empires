@@ -828,7 +828,7 @@ impl<S: BroadcastSink> Drain<S> {
             return;
         }
         self.publish(Event::startup_error(
-            "ACP connection failed: runner control channel closed",
+            "Agent connection failed: runner control channel closed",
         ));
     }
 
@@ -2304,7 +2304,7 @@ mod tests {
                 .unwrap();
             inbound_tx
                 .send(Event::startup_error(
-                    "ACP connection failed: native binary failed to launch",
+                    "Agent connection failed: native binary failed to launch",
                 ))
                 .await
                 .unwrap();
@@ -2814,7 +2814,7 @@ mod tests {
             initiator: None,
         }];
         let startup_error =
-            Event::startup_error("ACP connection failed: native binary failed to launch");
+            Event::startup_error("Agent connection failed: native binary failed to launch");
         let established = Event::AcpSessionAssigned {
             acp_session_id: "acp-1".into(),
         };
@@ -3841,7 +3841,7 @@ exit 0
             if row.before_assignment {
                 inbound_tx
                     .send(Event::startup_error(
-                        "ACP connection failed: agent transport closed",
+                        "Agent connection failed: agent transport closed",
                     ))
                     .await
                     .unwrap();
@@ -3853,7 +3853,7 @@ exit 0
             }
             if let Some(late_tx) = late_tx {
                 late_tx
-                    .send(Event::startup_error("ACP connection failed: late"))
+                    .send(Event::startup_error("Agent connection failed: late"))
                     .await
                     .expect("the drain still reads the worker's events");
             }

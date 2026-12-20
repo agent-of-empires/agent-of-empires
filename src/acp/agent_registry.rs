@@ -41,7 +41,7 @@ impl AgentSpec {
         Ok(AgentSpec {
             command,
             args: argv.collect(),
-            description: format!("Custom ACP agent `{name}`"),
+            description: format!("Custom Agent `{name}`"),
             env_allowlist: None,
             plugin_env: None,
         })
@@ -101,7 +101,7 @@ impl AgentRegistry {
                 "claude",
                 "claude-agent-acp",
                 &[],
-                "Anthropic Claude Code via the official ACP adapter, which aoe installs",
+                "Anthropic Claude Code; aoe installs its connector",
             ),
             // Legacy alias from older session records.
             (
@@ -114,49 +114,49 @@ impl AgentRegistry {
                 "opencode",
                 "opencode",
                 &["acp"],
-                "OpenCode (SST), native ACP via `opencode acp`",
+                "OpenCode (SST), started with `opencode acp`",
             ),
             (
                 "gemini",
                 "gemini",
                 &["--acp"],
-                "Google Gemini CLI, native ACP via `gemini --acp`",
+                "Google Gemini CLI, started with `gemini --acp`",
             ),
             (
                 "codex",
                 "codex-acp",
                 &[],
-                "OpenAI Codex CLI via the ACP adapter, which aoe installs",
+                "OpenAI Codex CLI; aoe installs its connector",
             ),
             (
                 "vibe",
                 "vibe-acp",
                 &[],
-                "Mistral Vibe, native ACP via the bundled `vibe-acp` binary",
+                "Mistral Vibe, started with `vibe-acp`",
             ),
             (
                 "pi",
                 "pi-acp",
                 &[],
-                "Pi coding agent (`pi`) via the pi-acp adapter",
+                "Pi coding agent (`pi`); aoe installs its connector",
             ),
             (
                 "omp",
                 "omp",
                 &["acp"],
-                "Oh My Pi coding agent, native ACP via `omp acp`",
+                "Oh My Pi coding agent, started with `omp acp`",
             ),
             (
                 "kimi",
                 "kimi",
                 &["acp"],
-                "Kimi Code (Moonshot AI), native ACP via `kimi acp`",
+                "Kimi Code (Moonshot AI), started with `kimi acp`",
             ),
             (
                 "prime-agent",
                 "prime-agent",
                 &["--mode", "acp"],
-                "PrimeIntellect Prime Agent, native ACP via `prime-agent --mode acp`",
+                "PrimeIntellect Prime Agent, started with `prime-agent --mode acp`",
             ),
             // Installed into the app dir like the npm adapters.
             (

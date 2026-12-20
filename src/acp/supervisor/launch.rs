@@ -333,6 +333,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 });
                 return Err(SupervisorError::Acp(error));
             }
+            let connector = crate::acp::adapters::connector_label(adapter);
             let notice = |severity: &str, title: String| Event::SessionNotice {
                 severity: severity.into(),
                 title,
@@ -341,17 +342,20 @@ impl<S: BroadcastSink> Supervisor<S> {
             };
             self.publish_next(
                 session_id,
-                &notice("info", format!("Installing {adapter}…")),
+                &notice("info", format!("Installing {connector}…")),
             );
             // Dropping the install on Stop is safe: the blocking npm run finishes on its own
             // timeout, and the install lock serializes whatever starts next.
             let install = crate::acp::acp_client::install_pinned_adapter(adapter);
             match await_resume(reservation.cancellation(), install).await {
                 Ok(Ok(())) => {
-                    self.publish_next(session_id, &notice("info", format!("Installed {adapter}.")));
+                    self.publish_next(
+                        session_id,
+                        &notice("info", format!("Installed {connector}.")),
+                    );
                 }
                 Ok(Err(error)) => {
-                    let failed = notice("error", format!("Couldn't install {adapter}."));
+                    let failed = notice("error", format!("Couldn't install {connector}."));
                     self.publish_next(session_id, &failed);
                     publish_rejection(&error, |event| {
                         self.publish_next(session_id, &event);
@@ -359,7 +363,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     return Err(SupervisorError::Acp(error));
                 }
                 Err(()) => {
-                    let stopped = notice("info", format!("Stopped installing {adapter}."));
+                    let stopped = notice("info", format!("Stopped installing {connector}."));
                     self.publish_next(session_id, &stopped);
                     drop(warmup_guard);
                     return Err(self.cancelled_spawn(&lease).await);
