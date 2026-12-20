@@ -1994,7 +1994,9 @@ mod tests {
                 }],
             },
         };
-        let removed = |plan_id: &str| Event::PlanRemoved { plan_id: plan_id.into() };
+        let removed = |plan_id: &str| Event::PlanRemoved {
+            plan_id: plan_id.into(),
+        };
         let cleared = Event::SessionCleared;
         let switched = Event::AgentSwitched {
             from: "claude".into(),
@@ -2023,7 +2025,9 @@ mod tests {
         let index = "idx_acp_events_session_discriminant_seq";
         assert!(!scans.is_empty(), "no event scan in plan: {steps:?}");
         assert!(
-            scans.iter().all(|step| step.starts_with("SEARCH") && step.contains(index)),
+            scans
+                .iter()
+                .all(|step| step.starts_with("SEARCH") && step.contains(index)),
             "expected indexed lookups, got plan: {steps:?}"
         );
     }
