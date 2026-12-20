@@ -1422,6 +1422,8 @@ export interface PluginPage {
   split_view?: boolean;
   /** The page's `visible_when` setting is off: no list shows it, and its URL still opens it. Absent on older daemons. */
   hidden?: boolean;
+  /** Changes when an update replaces the page's file. Absent on older daemons, or when the file can't be read. */
+  revision?: string | null;
 }
 
 export interface PluginUiState {
