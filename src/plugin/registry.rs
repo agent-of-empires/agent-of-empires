@@ -1,6 +1,6 @@
 //! Plugin registry: the compiled-in first-party plugins, the externally
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -204,6 +204,8 @@ pub struct PluginRegistry {
     page_revisions: HashMap<String, String>,
     /// Listed when first asked for, by plugin and folder; `None` when it could not be.
     page_folders: std::sync::Mutex<HashMap<(String, String), Arc<FolderListing>>>,
+    /// A granted plugin's approved adapter digests, by plugin id then ACP agent id.
+    adapter_grants: HashMap<String, BTreeMap<String, String>>,
 }
 
 fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
@@ -229,7 +231,18 @@ impl PluginRegistry {
             paused_sandbox_rewrites: Vec::new(),
             page_revisions: HashMap::new(),
             page_folders: Default::default(),
+            adapter_grants: HashMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_adapter_grant(
+        mut self,
+        plugin_id: &str,
+        digests: BTreeMap<String, String>,
+    ) -> Self {
+        self.adapter_grants.insert(plugin_id.to_string(), digests);
+        self
     }
 
     pub fn load(config: &Config) -> Self {
@@ -275,10 +288,19 @@ impl PluginRegistry {
             &mut load_errors,
             &mut paused_sandbox_rewrites,
         );
+        let adapter_grants = plugins
+            .iter()
+            .filter(|p| p.granted && p.dir.is_some())
+            .filter_map(|p| {
+                let grant = config.plugins.get(p.id())?.grant.as_ref()?;
+                Some((p.id().to_string(), grant.adapter_digests.clone()))
+            })
+            .collect();
 
         let mut registry = Self {
             page_revisions: page_revisions(&plugins),
             page_folders: Default::default(),
+            adapter_grants,
             plugins,
             load_errors,
             paused_sandbox_rewrites,
@@ -337,6 +359,14 @@ impl PluginRegistry {
             .iter()
             .find(|(_, validation)| !remote || *validation != ValidationState::Dev)
             .map(|(id, _)| id.as_str())
+    }
+
+    /// The adapter lock digest the user approved for `acp_id`, fixed when the registry loaded.
+    pub fn granted_adapter_digest(&self, plugin_id: &str, acp_id: &str) -> Option<&str> {
+        self.adapter_grants
+            .get(plugin_id)?
+            .get(acp_id)
+            .map(String::as_str)
     }
 
     pub fn load_errors(&self) -> &[String] {
