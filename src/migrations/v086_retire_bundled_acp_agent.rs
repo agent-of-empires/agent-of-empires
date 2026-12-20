@@ -21,10 +21,32 @@ pub fn run() -> Result<()> {
     run_in(&crate::session::get_app_dir()?)
 }
 
+/// Whether any config defines a custom agent, ACP command or detected base
+/// under the retired name, which keeps that name a valid user choice.
+fn custom_owned(paths: &[std::path::PathBuf]) -> bool {
+    paths
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|content| content.parse::<toml::Table>().ok())
+        .any(|doc| {
+            ["custom_agents", "agent_acp_cmd", "agent_detect_as"]
+                .iter()
+                .any(|field| {
+                    doc.get("session")
+                        .and_then(|session| session.get(*field))
+                        .and_then(|table| table.get(RETIRED))
+                        .and_then(|value| value.as_str())
+                        .is_some_and(|command| !command.trim().is_empty())
+                })
+        })
+}
+
 pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
     let _lock = acquire_storage_flock(app_dir, CONFIG_LOCK_FILENAME)?;
     let state = app_dir.join("state.toml");
-    for path in config_file::all_configs(app_dir)? {
+    let paths = config_file::all_configs(app_dir)?;
+    let keep_custom = custom_owned(&paths);
+    for path in paths {
         if !path.exists() {
             continue;
         }
@@ -39,20 +61,9 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
             .transpose()?;
         let mut registered = Ok(());
         config_file::rewrite(&path, |doc| {
-            let custom = |section: &str, field: &str| {
-                doc.get(section)
-                    .and_then(|s| s.get(field))
-                    .and_then(|t| t.get(RETIRED))
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|command| !command.trim().is_empty())
-            };
             let preserved = [
-                ("acp", "default_agent", custom("session", "agent_acp_cmd")),
-                (
-                    "session",
-                    "default_tool",
-                    custom("session", "custom_agents"),
-                ),
+                ("acp", "default_agent", keep_custom),
+                ("session", "default_tool", keep_custom),
             ];
             let mut rewrote = false;
             for (section, key, keep) in preserved {
@@ -162,6 +173,28 @@ mod tests {
              default_tool = \"aoe-agent\"\n\
              [session.custom_agents]\naoe-agent = \"true\"\n\
              [session.agent_acp_cmd]\naoe-agent = \"my-acp --stdio\"\n",
+        )
+        .unwrap();
+        run_in(app.path()).unwrap();
+        let doc: toml::Table = std::fs::read_to_string(&global).unwrap().parse().unwrap();
+        assert_eq!(doc["acp"]["default_agent"].as_str(), Some("aoe-agent"));
+        assert_eq!(doc["session"]["default_tool"].as_str(), Some("aoe-agent"));
+    }
+
+    #[test]
+    fn a_profile_custom_agent_keeps_the_global_default() {
+        let app = tempfile::tempdir().unwrap();
+        let profile = app.path().join("profiles/work");
+        std::fs::create_dir_all(&profile).unwrap();
+        let global = app.path().join("config.toml");
+        std::fs::write(
+            &global,
+            "[acp]\ndefault_agent = \"aoe-agent\"\n[session]\ndefault_tool = \"aoe-agent\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            profile.join("config.toml"),
+            "[session.custom_agents]\naoe-agent = \"true\"\n",
         )
         .unwrap();
         run_in(app.path()).unwrap();

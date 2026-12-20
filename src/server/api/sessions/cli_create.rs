@@ -198,6 +198,27 @@ fn retired_agent_refusal(name: &str) -> anyhow::Error {
     )
 }
 
+/// Whether the resolved config defines a custom tool under the retired name.
+/// Such a choice stays valid for terminal and structured launches.
+pub(crate) fn custom_agent_named_retired(config: &crate::session::Config) -> bool {
+    let named = |command: &String| !command.trim().is_empty();
+    config
+        .session
+        .custom_agents
+        .get(crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
+        .is_some_and(named)
+        || config
+            .session
+            .agent_acp_cmd
+            .get(crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
+            .is_some_and(named)
+        || config
+            .session
+            .agent_detect_as
+            .get(crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
+            .is_some_and(named)
+}
+
 /// Whether `command` launches the retired bundled agent, by its program's
 /// file name after any `NAME=value` prefix. Matches `agents::launched_agent`
 /// so arguments or a path cannot hide the name from the refusal.
@@ -367,7 +388,9 @@ fn resolve_host_creation(
             std::path::Path::new(&body.path),
         )? {
             if let Some(tool) = project.overrides.default_tool {
-                if tool.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
+                if tool.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT
+                    && !custom_agent_named_retired(&config)
+                {
                     warnings.push(format!(
                         "The default_tool of project '{}' names the retired agent 'aoe-agent'; \
                          using the profile default instead.",
@@ -567,7 +590,14 @@ fn resolve_host_creation(
     let normalize_tool = |name: &str| crate::agents::resolve_tool_name(name).map(str::to_owned);
     let explicit_tool = !body.tool.trim().is_empty() || options.command.is_some();
     if let Some(command) = options.command.as_deref() {
-        if is_retired_agent_command(command) {
+        if config
+            .session
+            .custom_agents
+            .get(command.trim())
+            .is_some_and(|configured| !configured.trim().is_empty())
+        {
+            body.tool = command.trim().to_owned();
+        } else if is_retired_agent_command(command) {
             body.tool = match plugin_tool(command) {
                 Ok(tool) => tool,
                 Err(Some(held)) => return Err(anyhow::Error::new(AgentUnavailable(held))),
