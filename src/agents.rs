@@ -1879,12 +1879,34 @@ fn named_agent(word: &str) -> Option<&'static str> {
 /// The agent `cmd` launches. In a list such as `cd dir && agent`, the last command that
 /// names one decides.
 fn launched_agent(cmd: &str) -> Option<&'static str> {
-    let words = shell_words::split(cmd).ok()?;
-    words
-        .split(|word| matches!(word.as_str(), "&&" | "||" | ";" | "|" | "&"))
+    command_list(cmd)
+        .into_iter()
         .rev()
-        .find_map(command_agent)
+        .find_map(|command| command_agent(&shell_words::split(command).ok()?))
         .flatten()
+}
+
+/// `cmd` split at the list operators `&&`, `||`, `;`, `|` and `&` that are neither quoted
+/// nor escaped, so a quoted `'|'` stays an argument.
+fn command_list(cmd: &str) -> Vec<&str> {
+    let (mut commands, mut start, mut quote, mut escaped) = (Vec::new(), 0, None, false);
+    let mut chars = cmd.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match (quote, c) {
+            _ if escaped => escaped = false,
+            (None | Some('"'), '\\') => escaped = true,
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(open), _) if c == open => quote = None,
+            (None, '&' | '|' | ';') => {
+                commands.push(&cmd[start..at]);
+                let doubled = c != ';' && chars.next_if(|&(_, next)| next == c).is_some();
+                start = at + if doubled { 2 } else { 1 };
+            }
+            _ => {}
+        }
+    }
+    commands.push(&cmd[start..]);
+    commands
 }
 
 /// One command's agent: its program, after any variable assignments, when that names an
@@ -2602,6 +2624,9 @@ mod tests {
             // The last command of a list decides, not a directory named like an agent.
             ("cd /tmp/claude && opencode", Some("opencode")),
             ("source ~/.env && omp --model claude", Some("omp")),
+            // A quoted or escaped operator is an argument, not a list boundary.
+            ("claude --append-system-prompt '|' opencode", Some("claude")),
+            (r"claude --append-system-prompt \| opencode", Some("claude")),
             // An agent named after an option may be its value, so the search decides.
             ("caffeinate -i opencode ~/src/codex", Some("opencode")),
             // An assignment's value is never the program.
