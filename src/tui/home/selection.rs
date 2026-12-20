@@ -33,6 +33,10 @@ impl HomeView {
             self.selected_group_profile = None;
             self.needs_you_kept = None;
             self.sessions_filter_kept = None;
+            if left.is_some() {
+                // Only a row's menu goes; the empty list has one of its own.
+                self.context_menu = None;
+            }
             return;
         }
         let restored = match (&self.selected_session, &self.selected_group) {
@@ -54,15 +58,21 @@ impl HomeView {
                         )
                     })
             }
-            // The first sessions to arrive take the cursor from the plugin rows above them.
-            (None, None) if starting => {
-                (self.flat_items.iter()).position(|item| !matches!(item, Item::PluginPage { .. }))
-            }
             // A row that is neither, such as Suggested; once it is gone the cursor stays on the
             // index, which now holds its neighbour.
-            (None, None) => left.and_then(|left| {
-                (self.flat_items.iter()).position(|item| super::input::same_row(item, &left))
-            }),
+            (None, None) => {
+                // The first sessions to arrive take the cursor from the plugin rows above them.
+                let first = self
+                    .flat_items
+                    .iter()
+                    .position(|item| starting && !matches!(item, Item::PluginPage { .. }));
+                let left = left.as_ref();
+                first.or_else(|| {
+                    self.flat_items.iter().position(|item| {
+                        left.is_some_and(|left| super::input::same_row(item, left))
+                    })
+                })
+            }
         };
         let hidden_header = restored
             .is_none()
@@ -81,6 +91,11 @@ impl HomeView {
                 self.cursor = self.flat_items.len() - 1;
             }
             None => {}
+        }
+        let left = left.filter(|left| matches!(left, Item::PluginPage { .. }));
+        if left.is_some_and(|left| !super::input::same_row(&self.flat_items[self.cursor], &left)) {
+            // The page's menu would act on this other row.
+            self.context_menu = None;
         }
     }
 

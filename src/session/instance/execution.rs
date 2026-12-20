@@ -475,27 +475,21 @@ impl NativeAgent {
         }
     }
 
-    pub(super) fn capture_backend(&self) -> Option<crate::agents::SessionCaptureBackend> {
+    pub(super) fn capture_spec(&self) -> Option<crate::agents::SessionCaptureSpec> {
         match self {
-            Self::Builtin(agent) => agent
-                .session_support
-                .and_then(|support| support.capture)
-                .map(|capture| capture.backend),
+            Self::Builtin(agent) => agent.session_support.and_then(|support| support.capture),
             Self::Declared(agent) => agent
-                .contribution()
-                .launch
-                .as_ref()
-                .and_then(|launch| launch.capture.as_ref())
-                .and_then(|capture| match capture.backend {
-                    aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
-                        Some(crate::agents::SessionCaptureBackend::Omp)
-                    }
-                    aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
-                        Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
-                    }
-                    _ => None,
-                }),
+                .with_definition(|definition| {
+                    definition
+                        .session_support
+                        .and_then(|support| support.capture)
+                })
+                .flatten(),
         }
+    }
+
+    pub(super) fn capture_backend(&self) -> Option<crate::agents::SessionCaptureBackend> {
+        self.capture_spec().map(|capture| capture.backend)
     }
 }
 
@@ -4430,6 +4424,98 @@ sandbox = "unsupported"
             std::iter::empty(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn declared_preassigned_capture_mints_then_resumes_with_existing() {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.pre"
+name = "Pre"
+version = "1.0.0"
+api_version = 62
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch.resume]
+kind = "flag_pair"
+existing = "--resume"
+new_session = "--session-id"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "unsupported"
+preassign = true
+"#,
+        )
+        .unwrap();
+        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
+            crate::plugin::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            },
+        ]));
+        let declared = crate::plugin::agent_integration::declared_agent(
+            registry,
+            "example-helper",
+            std::iter::empty(),
+        )
+        .unwrap();
+        let cwd = PathBuf::from("/tmp/x");
+        let execution = NativeExecution {
+            agent: NativeAgent::Declared(declared),
+            binding: ExecutionBinding {
+                agent: "example-helper".into(),
+                stores: Vec::new(),
+                configuration: Vec::new(),
+                cwd: cwd.clone(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            },
+            routing: Vec::new(),
+            case_insensitive_routing: &[],
+            omp: None,
+            inputs: NativeLaunchInputs {
+                launch_id: "launch".into(),
+                environment: Default::default(),
+                raw_environment: Vec::new(),
+                cwd,
+                profile: "default".into(),
+                container: None,
+                docker_env: None,
+                pane_env: Vec::new(),
+                identity_extension: None,
+            },
+            program: PathBuf::from("example-helper"),
+            capture: None,
+            pi_transcript_path: None,
+            namespace_arguments: Vec::new(),
+            target_session_id: None,
+            resolved_target_session_id: None,
+            pi_pinnable: false,
+            opencode_preassign: false,
+            opencode_schema: None,
+            store_override: None,
+        };
+        let mut inst = Instance::new("pre", "/tmp/x");
+        inst.tool = "example-helper".into();
+        let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);
+        assert!(!resumes);
+        assert!(crate::session::capture::is_valid_session_id(
+            &fresh.expect("a fresh preassigned launch mints an id")
+        ));
+        inst.agent_session_id = Some("stored-id".into());
+        assert_eq!(
+            inst.acquire_session_id_with(Some(&execution), &|_| None),
+            (Some("stored-id".into()), true)
+        );
     }
 
     #[test]
