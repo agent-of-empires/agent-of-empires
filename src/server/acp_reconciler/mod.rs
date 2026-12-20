@@ -21,13 +21,15 @@ use crate::acp::event_store::EventStore;
 use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
+pub(crate) use rate_limit::{
+    discard_restart_continuation, install_rate_limit_continuation, prepare_restart_continuation,
+};
 #[cfg(test)]
 pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes, ContinuationOutcome};
 pub(crate) use rate_limit::{
     failover_target, first_free_account_blocking, launch_account, note_failed_swap,
     preferred_account, FailoverSettings,
 };
-pub(crate) use rate_limit::{install_rate_limit_continuation, prepare_restart_continuation};
 pub(crate) use resume::{trigger_resume_background, trigger_resume_observing, ResumeTrigger};
 
 use resume::{resume_one, ResumeTarget};
@@ -1089,15 +1091,17 @@ mod tests {
                 initiator: None,
             },
         ];
+        state.acp_supervisor.flush_events();
+        let base = state.acp_event_store.highest_seq(id);
         for (index, event) in events.iter().enumerate() {
             state
                 .acp_event_store
-                .record_at(id, index as u64 + 1, event, now.as_millis())
+                .record_at(id, base + index as u64 + 1, event, now.as_millis())
                 .unwrap();
         }
         state
             .acp_supervisor
-            .hydrate_seqs([(id.to_owned(), events.len() as u64)]);
+            .hydrate_seqs([(id.to_owned(), base + events.len() as u64)]);
     }
 
     fn launcher_checking_restart_turn(
@@ -1123,6 +1127,26 @@ mod tests {
             );
             launcher(config, id)
         })
+    }
+
+    async fn restart_with_late_park(state: Arc<AppState>, id: &str) -> axum::response::Response {
+        use crate::server::acp_events::retry_test_gate::RevertGate;
+
+        state.acp_supervisor.test_insert_worker(id).await;
+        let (gate, preparing) = RevertGate::arm(&format!("{id}#prepare"));
+        let task = tokio::spawn({
+            let (state, id) = (state.clone(), id.to_owned());
+            async move {
+                restart_response(state, &id, crate::acp::protocol::ACP_RESTART_CONTENT_TYPE).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), preparing)
+            .await
+            .unwrap()
+            .unwrap();
+        seed_restart_park(&state, id);
+        gate.release();
+        task.await.unwrap()
     }
 
     #[tokio::test]
@@ -1154,15 +1178,19 @@ mod tests {
                 launcher_checking_restart_turn(expected, newer_prompt),
             );
             fixtures::seed_native_rows_for_test(&state).await;
-            if status == Status::Error {
-                seed_restart_park(&state, &id);
-            }
-            let response = restart_response(
-                state.clone(),
-                &id,
-                crate::acp::protocol::ACP_RESTART_CONTENT_TYPE,
-            )
-            .await;
+            let response = if expected.is_some() {
+                restart_with_late_park(state.clone(), &id).await
+            } else {
+                if newer_prompt {
+                    seed_restart_park(&state, &id);
+                }
+                restart_response(
+                    state.clone(),
+                    &id,
+                    crate::acp::protocol::ACP_RESTART_CONTENT_TYPE,
+                )
+                .await
+            };
             assert_restart_running(response).await;
             assert_eq!(
                 state.acp_supervisor.worker_state(&id).await,
@@ -1206,6 +1234,68 @@ mod tests {
             .replay_from(&id, 0)
             .iter()
             .any(|(_, event)| matches!(event, crate::acp::Event::RateLimitAutoResumed { .. })));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_restart_cancelled_by_stop_discards_only_its_own_turn() {
+        use crate::server::{acp_events::retry_test_gate::RevertGate, test_support as fixtures};
+        use axum::{
+            extract::{Path, Query, State},
+            http::StatusCode,
+            response::IntoResponse,
+        };
+
+        let home = crate::session::test_support::isolate_app_dir();
+        for existing in [false, true] {
+            let mut row = workerless_restart_row(home.path(), crate::session::Status::Error);
+            row.acp_mode_id = Some("plan".into());
+            let id = row.id.clone();
+            let keep = existing.then(|| {
+                let mut turn = crate::session::PendingInitialTurn::for_test(INTERRUPTED);
+                turn.synthesized = true;
+                row.pending_initial_turn = Some(turn.clone());
+                turn.id
+            });
+            let state = fixtures::build_test_app_state_with_launcher(
+                vec![row],
+                fixtures::succeeding_launcher(),
+            );
+            fixtures::seed_native_rows_for_test(&state).await;
+            seed_restart_park(&state, &id);
+            let (gate, installed) = RevertGate::arm(&format!("{id}#mode"));
+            let restart = tokio::spawn({
+                let (state, id) = (state.clone(), id.clone());
+                async move {
+                    restart_response(state, &id, crate::acp::protocol::ACP_RESTART_CONTENT_TYPE)
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), installed)
+                .await
+                .unwrap()
+                .unwrap();
+            let read_turn = || {
+                fixtures::load_instances_from_disk_for_test("default")
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .unwrap()
+                    .pending_initial_turn
+                    .map(|turn| turn.id)
+            };
+            assert!(read_turn().is_some());
+            let stopped = crate::server::api::shutdown_acp(
+                State(state.clone()),
+                Path(id.clone()),
+                Query(Default::default()),
+            )
+            .await;
+            assert_eq!(stopped.into_response().status(), StatusCode::NO_CONTENT);
+            gate.release();
+            assert_eq!(restart.await.unwrap().status(), StatusCode::CONFLICT);
+            assert_eq!(read_turn(), keep);
+            assert!(state.acp_supervisor.take_restart_budget_resets().is_empty());
+        }
     }
 
     /// A late restart marker (#3103) re-arms and is consumed; without one an

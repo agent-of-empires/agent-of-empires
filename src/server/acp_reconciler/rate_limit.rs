@@ -206,18 +206,18 @@ async fn interrupted_turn(
 ) -> anyhow::Result<Option<(String, Vec<crate::daemon::PromptAttachmentRef>)>> {
     let store = &state.acp_event_store;
     let interrupted = query_store(store, id, "rate-limit continuation", |s, id| {
-        s.rate_limited_turn_prompt(id)
+        s.rate_limited_turn_prompt_checked(id)
     })
     .await
-    .context("could not read the interrupted prompt")?;
+    .context("could not read the interrupted prompt")??;
     if interrupted.is_some() {
         return Ok(interrupted);
     }
     let agent_turn = query_store(store, id, "rate-limit agent-turn continuation", |s, id| {
-        s.rate_limit_interrupted_agent_turn(id)
+        s.rate_limit_interrupted_agent_turn_checked(id)
     })
     .await
-    .context("could not read the interrupted agent turn")?;
+    .context("could not read the interrupted agent turn")??;
     Ok(agent_turn.then(|| (AGENT_TURN_CONTINUATION.to_owned(), Vec::new())))
 }
 
@@ -228,6 +228,8 @@ pub(crate) async fn prepare_restart_continuation(
     id: &str,
     store: Arc<crate::server::session_store::NativeSessionStore>,
     cancellation: tokio_util::sync::CancellationToken,
+    limit_at_ms: Option<i64>,
+    installed: &mut Option<String>,
 ) -> anyhow::Result<()> {
     use crate::session::{LifecycleReservationError, PendingInitialTurn, SessionStore};
 
@@ -236,18 +238,11 @@ pub(crate) async fn prepare_restart_continuation(
     };
     #[cfg(test)]
     state.session_service.await_install_barrier(id).await;
-    let limit_at_ms = query_store(
-        &state.acp_event_store,
-        id,
-        "rate-limit supersession",
-        |s, id| s.latest_rate_limit_event(id).map(|(_, at)| at),
-    )
-    .await
-    .context("could not check for a newer queued prompt")?;
     let id = id.to_owned();
-    tokio::task::spawn_blocking(move || {
+    let (turn_key, committed) = tokio::task::spawn_blocking(move || {
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&id)?;
-        store.commit_metadata(&mut |rows, _| {
+        let mut turn_key = None;
+        let committed = store.commit_metadata(&mut |rows, _| {
             anyhow::ensure!(
                 !cancellation.is_cancelled(),
                 LifecycleReservationError::Superseded
@@ -270,11 +265,60 @@ pub(crate) async fn prepare_restart_continuation(
                 .as_ref()
                 .is_none_or(|pending| pending.synthesized && pending.error.is_some())
             {
-                row.pending_initial_turn = Some(PendingInitialTurn::continuation(
+                let turn = PendingInitialTurn::continuation(
                     std::mem::take(&mut text),
                     std::mem::take(&mut attachments),
                     crate::daemon::PromptOrigin::Aoe,
-                ));
+                );
+                turn_key = Some(turn.id.clone());
+                row.pending_initial_turn = Some(turn);
+            }
+            Ok(())
+        });
+        Ok::<_, anyhow::Error>((turn_key, committed))
+    })
+    .await??;
+    *installed = turn_key;
+    committed
+}
+
+/// The winning Stop may have advanced the lifecycle generation.
+pub(crate) async fn discard_restart_continuation(
+    state: &Arc<AppState>,
+    id: &str,
+    turn_id: String,
+) -> anyhow::Result<()> {
+    use crate::session::SessionStore;
+
+    let Ok(exclusion) =
+        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await
+    else {
+        return Ok(());
+    };
+    let Some(profile) = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .map(|row| row.source_profile.clone())
+    else {
+        return Ok(());
+    };
+    let (state, id) = (state.clone(), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let _exclusion = exclusion;
+        let store = crate::server::session_store::NativeSessionStore::open(state, &profile, None)?;
+        let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&id)?;
+        store.commit_metadata(&mut |rows, _| {
+            if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
+                if row
+                    .pending_initial_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.id == turn_id)
+                {
+                    row.pending_initial_turn = None;
+                }
             }
             Ok(())
         })

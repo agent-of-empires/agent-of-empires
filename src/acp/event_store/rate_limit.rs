@@ -7,6 +7,8 @@ use super::{decode_logged, logged, EventStore};
 use crate::acp::state::{Event, RateLimitInfo, StartupCause, RATE_LIMIT_EXHAUSTED_RETRIES_REASON};
 use crate::events;
 
+pub type InterruptedPrompt = (String, Vec<crate::daemon::PromptAttachmentRef>);
+
 /// A session parked on a provider rate limit.
 #[derive(Debug, Clone)]
 pub struct RateLimitPark {
@@ -52,7 +54,7 @@ pub struct ResetProvenance {
 fn latest_reset_provenance(
     conn: &rusqlite::Connection,
     session_id: &str,
-) -> Option<ResetProvenance> {
+) -> rusqlite::Result<Option<ResetProvenance>> {
     conn.query_row(
         &format!(
             "SELECT COALESCE(json_extract(event_json, '$.RateLimit.{INHERITED_OBSERVATION_KEY}'),
@@ -71,7 +73,6 @@ fn latest_reset_provenance(
         },
     )
     .optional()
-    .unwrap_or(None)
 }
 
 impl EventStore {
@@ -100,6 +101,8 @@ impl EventStore {
     /// inherited it.
     pub fn latest_rate_limit_provenance(&self, session_id: &str) -> Option<ResetProvenance> {
         latest_reset_provenance(&self.conn(), session_id)
+            .ok()
+            .flatten()
     }
 
     /// The newest startup error, its recorded time (epoch ms) and its cause, unless a session
@@ -154,6 +157,17 @@ impl EventStore {
     /// The session's current rate-limit park, unless a real continuation
     /// (a prompt, an agent switch, a new session, or an organic stop) superseded it.
     pub fn rate_limit_park(&self, session_id: &str) -> Option<RateLimitPark> {
+        self.rate_limit_park_checked(session_id)
+            .unwrap_or_else(|error| {
+                warn!(target: "acp.event_store", "rate_limit_park for {session_id}: {error}");
+                None
+            })
+    }
+
+    pub fn rate_limit_park_checked(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<RateLimitPark>> {
         let conn = self.conn();
         let latest_rate_limit: Option<(i64, String, i64, Option<String>)> = conn
             .query_row(
@@ -167,20 +181,16 @@ impl EventStore {
                 params![session_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
-            .optional()
-            .unwrap_or_else(|e| {
-                warn!(target: "acp.event_store", "rate_limit_park query for {session_id}: {e}");
-                None
-            });
+            .optional()?;
         let account = latest_rate_limit
             .as_ref()
             .and_then(|(.., account)| account.clone());
         let (anchor_seq, info, recorded_at_ms) = match latest_rate_limit {
             Some((seq, json, created_at, _)) => {
-                match decode_logged(&json, session_id, "rate_limit_park") {
-                    Some(Event::RateLimit { info }) => (seq, Some(info), created_at),
-                    _ => (seq, None, created_at),
-                }
+                let Event::RateLimit { info } = serde_json::from_str(&json)? else {
+                    anyhow::bail!("unexpected event in rate-limit park");
+                };
+                (seq, Some(info), created_at)
             }
             // Retention may have pruned the `RateLimit` row while its stop survives.
             None => conn
@@ -192,27 +202,23 @@ impl EventStore {
                     params![session_id],
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                 )
-                .optional()
-                .unwrap_or(None)
+                .optional()?
                 .map_or((0, None, 0), |(seq, created_at)| (seq, None, created_at)),
         };
-        let cap_seq: Option<i64> = conn
-            .query_row(
-                "SELECT MAX(seq) FROM acp_events
+        let cap_seq: Option<i64> = conn.query_row(
+            "SELECT MAX(seq) FROM acp_events
                  WHERE session_id = ?1 AND seq > ?2 AND discriminant = 'Stopped'
                    AND json_extract(event_json, '$.Stopped.reason') = ?3",
-                params![session_id, anchor_seq, RATE_LIMIT_EXHAUSTED_RETRIES_REASON],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .unwrap_or(None);
+            params![session_id, anchor_seq, RATE_LIMIT_EXHAUSTED_RETRIES_REASON],
+            |row| row.get::<_, Option<i64>>(0),
+        )?;
         let park_seq = match (cap_seq, anchor_seq) {
             (Some(cap), _) => cap,
-            (None, 0) => return None,
+            (None, 0) => return Ok(None),
             (None, anchor) => anchor,
         };
-        let superseded: bool = conn
-            .query_row(
-                "SELECT EXISTS(
+        let superseded: bool = conn.query_row(
+            "SELECT EXISTS(
                    SELECT 1 FROM acp_events
                    WHERE session_id = ?1 AND seq > ?2
                      AND (discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt',
@@ -220,27 +226,24 @@ impl EventStore {
                        OR (discriminant = 'Stopped'
                            AND json_extract(event_json, '$.Stopped.reason')
                                NOT IN ('rate_limited', ?3))))",
-                params![session_id, park_seq, RATE_LIMIT_EXHAUSTED_RETRIES_REASON],
-                |row| row.get::<_, bool>(0),
-            )
-            .unwrap_or(false);
+            params![session_id, park_seq, RATE_LIMIT_EXHAUSTED_RETRIES_REASON],
+            |row| row.get::<_, bool>(0),
+        )?;
         if superseded {
-            return None;
+            return Ok(None);
         }
-        let last_resume_attempt_ms: Option<i64> = conn
-            .query_row(
-                "SELECT MAX(created_at) FROM acp_events
+        let last_resume_attempt_ms: Option<i64> = conn.query_row(
+            "SELECT MAX(created_at) FROM acp_events
                  WHERE session_id = ?1 AND seq > ?2
                    AND discriminant = 'RateLimitAutoResumed'",
-                params![session_id, anchor_seq],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .unwrap_or(None);
-        let provenance = latest_reset_provenance(&conn, session_id);
+            params![session_id, anchor_seq],
+            |row| row.get::<_, Option<i64>>(0),
+        )?;
+        let provenance = latest_reset_provenance(&conn, session_id)?;
         let observed_at_ms = provenance
             .as_ref()
             .map_or(recorded_at_ms, |p| p.observed_at_ms);
-        Some(RateLimitPark {
+        Ok(Some(RateLimitPark {
             info,
             recorded_at_ms,
             observed_at_ms,
@@ -248,19 +251,27 @@ impl EventStore {
             cap_reached: cap_seq.is_some(),
             last_resume_attempt_ms,
             account,
-        })
+        }))
     }
 
     /// The prompt a rate limit interrupted: the latest `UserPromptSent` or
     /// diff-comments submission whose next terminal event is
     /// `Stopped { reason: "rate_limited" }`.
-    pub fn rate_limited_turn_prompt(
+    pub fn rate_limited_turn_prompt(&self, session_id: &str) -> Option<InterruptedPrompt> {
+        self.rate_limited_turn_prompt_checked(session_id)
+            .unwrap_or_else(|error| {
+                warn!(target: "acp.event_store", "rate_limited_turn_prompt for {session_id}: {error}");
+                None
+            })
+    }
+
+    pub fn rate_limited_turn_prompt_checked(
         &self,
         session_id: &str,
-    ) -> Option<(String, Vec<crate::daemon::PromptAttachmentRef>)> {
+    ) -> anyhow::Result<Option<InterruptedPrompt>> {
         let conn = self.conn();
-        let (prompt_seq, prompt_json): (i64, String) = logged(
-            conn.query_row(
+        let prompt: Option<(i64, String)> = conn
+            .query_row(
                 "SELECT seq, event_json FROM acp_events
                  WHERE session_id = ?1
                    AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
@@ -269,24 +280,22 @@ impl EventStore {
                 params![session_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional(),
-            "rate_limited_turn_prompt prompt query",
-            session_id,
-        )
-        .flatten()?;
-        let (text, attachments) =
-            match decode_logged(&prompt_json, session_id, "rate_limited_turn_prompt")? {
-                Event::UserPromptSent {
-                    text, attachments, ..
-                } => (text, attachments),
-                // The agent received only the assembled markdown.
-                Event::UserDiffCommentsPrompt {
-                    assembled_markdown, ..
-                } => (assembled_markdown, Vec::new()),
-                _ => return None,
-            };
-        let terminator: Option<String> = logged(
-            conn.query_row(
+            .optional()?;
+        let Some((prompt_seq, prompt_json)) = prompt else {
+            return Ok(None);
+        };
+        let (text, attachments) = match serde_json::from_str(&prompt_json)? {
+            Event::UserPromptSent {
+                text, attachments, ..
+            } => (text, attachments),
+            // The agent received only the assembled markdown.
+            Event::UserDiffCommentsPrompt {
+                assembled_markdown, ..
+            } => (assembled_markdown, Vec::new()),
+            _ => anyhow::bail!("unexpected event in interrupted prompt"),
+        };
+        let terminator: Option<String> = conn
+            .query_row(
                 "SELECT event_json FROM acp_events
                  WHERE session_id = ?1
                    AND seq > ?2
@@ -296,30 +305,36 @@ impl EventStore {
                 params![session_id, prompt_seq],
                 |row| row.get(0),
             )
-            .optional(),
-            "rate_limited_turn_prompt terminator query",
-            session_id,
+            .optional()?;
+        let terminator: Option<Event> = terminator
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
+        Ok(
+            matches!(terminator, Some(Event::Stopped { reason, .. }) if reason == "rate_limited")
+                .then_some((text, attachments)),
         )
-        .flatten();
-        match terminator
-            .and_then(|json| decode_logged(&json, session_id, "rate_limited_turn_prompt"))
-        {
-            Some(Event::Stopped { reason, .. }) if reason == "rate_limited" => {
-                Some((text, attachments))
-            }
-            _ => None,
-        }
     }
 
     /// Whether the latest park ended a turn nobody prompted: the agent worked
     /// since the previous terminal event, with no user prompt to redeliver.
     /// A `RateLimit` anchors it too, for a park interrupted before its stop.
     pub fn rate_limit_interrupted_agent_turn(&self, session_id: &str) -> bool {
+        self.rate_limit_interrupted_agent_turn_checked(session_id)
+            .unwrap_or_else(|error| {
+                warn!(target: "acp.event_store", "rate_limit_interrupted_agent_turn for {session_id}: {error}");
+                false
+            })
+    }
+
+    pub fn rate_limit_interrupted_agent_turn_checked(
+        &self,
+        session_id: &str,
+    ) -> rusqlite::Result<bool> {
         let conn = self.conn();
         // The park's first marker: retiring its runner can add a second stop.
-        let Some(stop_seq) = logged(
-            conn.query_row(
-                "SELECT MIN(seq) FROM acp_events
+        let stop_seq = conn.query_row(
+            "SELECT MIN(seq) FROM acp_events
                  WHERE session_id = ?1
                    AND (discriminant = 'RateLimit'
                         OR (discriminant = 'Stopped'
@@ -332,20 +347,14 @@ impl EventStore {
                            OR (discriminant = 'Stopped'
                                AND json_extract(event_json, '$.Stopped.reason')
                                    != 'rate_limited')))",
-                params![session_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional(),
-            "rate_limit_interrupted_agent_turn stop query",
-            session_id,
-        )
-        .flatten()
-        .flatten() else {
-            return false;
+            params![session_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )?;
+        let Some(stop_seq) = stop_seq else {
+            return Ok(false);
         };
-        logged(
-            conn.query_row(
-                "SELECT IFNULL(SUM(discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')), 0),
+        let (prompts, worked) = conn.query_row(
+            "SELECT IFNULL(SUM(discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')), 0),
                         IFNULL(SUM(discriminant IN ('AgentMessageChunk', 'ToolCallStarted')), 0)
                  FROM acp_events
                  WHERE session_id = ?1
@@ -355,15 +364,10 @@ impl EventStore {
                        WHERE session_id = ?1
                          AND seq < ?2
                          AND discriminant IN ('Stopped', 'AgentStartupError'))",
-                params![session_id, stop_seq],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional(),
-            "rate_limit_interrupted_agent_turn window query",
-            session_id,
-        )
-        .flatten()
-        .is_some_and(|(prompts, worked)| prompts == 0 && worked > 0)
+            params![session_id, stop_seq],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        Ok(prompts == 0 && worked > 0)
     }
 
     /// Redeliveries in the current streak: automatic resumes that re-sent the
@@ -563,6 +567,38 @@ mod tests {
             resets_at: Timestamp::now(),
             manual: false,
         }
+    }
+
+    #[test]
+    fn checked_rate_limit_queries_distinguish_bad_history_from_no_park() {
+        let (_tmp, store) = open_store(1000);
+        let id = "checked";
+        assert!(store.rate_limit_park_checked(id).unwrap().is_none());
+        assert!(store
+            .rate_limited_turn_prompt_checked(id)
+            .unwrap()
+            .is_none());
+        assert!(!store.rate_limit_interrupted_agent_turn_checked(id).unwrap());
+
+        store.record(id, 1, &stopped("rate_limited")).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE acp_events SET event_json = 'invalid' WHERE session_id = ?1",
+                [id],
+            )
+            .unwrap();
+        assert!(store.rate_limit_park_checked(id).is_err());
+        assert!(store.rate_limit_interrupted_agent_turn_checked(id).is_err());
+
+        store
+            .conn()
+            .execute(
+                "UPDATE acp_events SET discriminant = 'UserPromptSent' WHERE session_id = ?1",
+                [id],
+            )
+            .unwrap();
+        assert!(store.rate_limited_turn_prompt_checked(id).is_err());
     }
 
     #[test]
