@@ -1,4 +1,4 @@
-// Turns the microphone into text through the Daemon: drafts while the user speaks, then the whole recording once more.
+// Turns the microphone into text through the Daemon: drafts while the user speaks, then the final text at Stop.
 
 import { transcribeSpeech, type SpeechText } from "./api";
 // Served as a file, since the page's policy allows no inline script.
@@ -182,6 +182,17 @@ export async function startRecorder(
   const perSecond = rate / BLOCK;
   let open = true;
   let silent = false;
+  /** The cut pieces in order; with a cloud provider they make the final text. */
+  const pieces: { sound: Float32Array<ArrayBuffer>[]; answer?: Promise<SpeechText>; failed?: boolean }[] = [];
+  const hear = (sound: Float32Array<ArrayBuffer>[]) => wav(sound, rate).then((it) => transcribeSpeech(it, hints));
+  const hearPiece = (piece: (typeof pieces)[number]) => {
+    piece.failed = false;
+    piece.answer = hear(piece.sound).then((result) => {
+      piece.failed = !result.ok;
+      return result;
+    });
+    return piece.answer;
+  };
   /** The text of the pieces that ended, and of the running one. */
   let ended = "";
   let running = "";
@@ -196,11 +207,16 @@ export async function startRecorder(
     sending = true;
     while (open && (cut !== null || (live() && cutter.spoke && blocks.length >= next))) {
       const end = cut;
-      const piece = blocks.slice(from, end ?? undefined);
-      if (end !== null) from = end;
       cut = null;
       const asked = blocks.length;
-      const result = await wav(piece, rate).then((sound) => transcribeSpeech(sound, hints));
+      let result: SpeechText;
+      if (end === null) result = await hear(blocks.slice(from));
+      else {
+        const piece = { sound: blocks.slice(from, end) };
+        from = end;
+        pieces.push(piece);
+        result = await hearPiece(piece);
+      }
       // The server rests at least as long as it worked.
       next = Math.max(asked + LIVE_S * perSecond, 2 * blocks.length - asked);
       if (!open) break;
@@ -258,9 +274,22 @@ export async function startRecorder(
     stop: () => {
       end();
       if (!cutter.heard || blocks.length < SHORTEST_S * perSecond) return null;
-      // Heard whole, words at the cuts come out better than in the pieces, also with a cloud provider.
-      const whole = wav(blocks, rate);
-      return async () => transcribeSpeech(await whole, hints);
+      if (live()) {
+        // Heard whole, words at the cuts come out better than in the pieces.
+        const whole = wav(blocks, rate);
+        return async () => transcribeSpeech(await whole, hints);
+      }
+      // A cloud provider bills each second it hears, so it gets only the rest; a failed piece goes again.
+      if (cutter.spoke || cut !== null) pieces.push({ sound: blocks.slice(from) });
+      return async () => {
+        for (const piece of pieces) if (!piece.answer || piece.failed) void hearPiece(piece);
+        const texts: string[] = [];
+        for (const answer of await Promise.all(pieces.map((piece) => piece.answer!))) {
+          if (!answer.ok) return answer;
+          if (answer.text) texts.push(answer.text);
+        }
+        return { ok: true, text: texts.join(" ") };
+      };
     },
   };
 }

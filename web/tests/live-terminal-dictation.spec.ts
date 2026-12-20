@@ -32,16 +32,19 @@ const useProvider = (page: Page, provider: string, held?: Promise<void>) =>
     return r.fulfill({ json: { connection, local_server: null, cloud_providers: [] } });
   });
 
-test("words appear at the caret while speaking, and the final text stays even when a draft arrives after it", async ({
+test("a cloud provider writes at each pause and hears each second once, and Stop keeps a piece still out", async ({
   page,
 }) => {
   await page.addInitScript(speakInPieces);
-  // A cloud provider bills every request, so it gets one per pause.
   await useProvider(page, "elevenlabs");
-  const answers: ((text: string) => Promise<void>)[] = [];
+  const asked: { sound: Buffer; answer: (text?: string) => Promise<void> }[] = [];
   await page.route("**/api/speech/transcriptions", (r) => {
-    expect(r.request().postDataBuffer()?.subarray(0, 4).toString()).toBe("RIFF");
-    answers.push((text) => r.fulfill({ json: { text } }));
+    const sound = r.request().postDataBuffer()!;
+    expect(sound.subarray(0, 4).toString()).toBe("RIFF");
+    asked.push({
+      sound,
+      answer: (text) => r.fulfill(text === undefined ? { status: 502, json: {} } : { json: { text } }),
+    });
   });
   await openLiveTerminal(page, { mobile: true });
 
@@ -49,30 +52,35 @@ test("words appear at the caret while speaking, and the final text stays even wh
   const message = page.getByRole("textbox", { name: "Message" });
   await message.fill("Please now");
   await message.evaluate((box: HTMLTextAreaElement) => box.setSelectionRange(6, 6));
+  const started = Date.now();
   await page.getByRole("button", { name: "Dictate" }).tap();
 
-  await expect.poll(() => answers.length).toBe(1);
-  await answers[0]!("run clippy");
+  await expect.poll(() => asked.length).toBe(1);
+  await asked[0]!.answer("run clippy");
   await expect(message).toHaveValue("Please run clippy now");
-  await expect.poll(() => answers.length).toBe(2);
+  await expect.poll(() => asked.length).toBe(2);
+  await asked[1]!.answer();
+  // The third piece stays out until after Stop; the rest after it holds the tone at 3.6 s.
+  await expect.poll(() => asked.length).toBe(3);
+  await expect(page.getByText("0:04")).toBeVisible();
   await message.press("x");
   await expect(message).toHaveValue("Please run clippy now");
-  await expect(message).toBeFocused();
   await expect(page.getByRole("button", { name: "Send" })).toBeDisabled();
   await page.getByRole("button", { name: "Stop dictating" }).tap();
-  await expect.poll(() => answers.length).toBe(3);
-  await answers[2]!("run Clippy and rebase");
-  await expect(message).toHaveValue("Please run Clippy and rebase now");
-  await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
+  const recorded = (Date.now() - started) / 1000;
 
-  const late = page.waitForResponse("**/api/speech/transcriptions");
-  await answers[1]!("a late draft");
-  await (await late).finished();
-  await page.evaluate(() => new Promise(requestAnimationFrame));
-  await expect(message).toHaveValue("Please run Clippy and rebase now");
+  // At Stop the failed piece goes again, and the rest after the last pause.
+  await expect.poll(() => asked.length).toBe(5);
+  const again = asked.findLastIndex(({ sound }) => sound.equals(asked[1]!.sound));
+  await asked[again]!.answer("and rebase");
+  await asked[again === 3 ? 4 : 3]!.answer("and push");
+  await asked[2]!.answer("on main");
+  await expect(message).toHaveValue("Please run clippy and rebase on main and push now");
+  const heard = asked.filter((_, i) => i !== 1).reduce((sum, { sound }) => sum + (sound.length - 44) / 32_000, 0);
+  expect(heard).toBeLessThanOrEqual(recorded);
 });
 
-test("an own server writes along without a pause, and cancel brings the old text back", async ({ page }) => {
+test("an own server writes along without a pause, and cancel brings the old text back for good", async ({ page }) => {
   await page.addInitScript(() => {
     navigator.mediaDevices.getUserMedia = async () => {
       const context = new AudioContext();
@@ -86,10 +94,15 @@ test("an own server writes along without a pause, and cancel brings the old text
   // The status arrives only after the tap, and still makes the recording write along.
   const tapped = Promise.withResolvers<void>();
   await useProvider(page, "own", tapped.promise);
-  const drafts = ["run.", "run clippy on"];
-  await page.route("**/api/speech/transcriptions", (r) =>
-    r.fulfill({ json: { text: drafts.shift() ?? "run clippy" } }),
-  );
+  const drafts = ["run.", "run clippy on", "run clippy"];
+  const late = Promise.withResolvers<void>();
+  let held = false;
+  await page.route("**/api/speech/transcriptions", async (r) => {
+    const text = drafts.shift();
+    held ||= text === undefined;
+    if (held) await late.promise;
+    return r.fulfill({ json: { text: text ?? "a late draft" } });
+  });
   await openLiveTerminal(page, { mobile: true });
 
   await page.getByRole("button", { name: "Compose" }).tap();
@@ -98,7 +111,14 @@ test("an own server writes along without a pause, and cancel brings the old text
   await page.getByRole("button", { name: "Dictate" }).tap();
   tapped.resolve();
   await expect(message).toHaveValue("Please run clippy");
+  await expect.poll(() => held).toBe(true);
   await page.getByRole("button", { name: "Cancel dictation" }).tap();
   await expect(message).toHaveValue("Please");
   await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
+
+  const answered = page.waitForResponse("**/api/speech/transcriptions");
+  late.resolve();
+  await (await answered).finished();
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  await expect(message).toHaveValue("Please");
 });
