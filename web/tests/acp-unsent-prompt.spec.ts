@@ -124,6 +124,8 @@ test("a send that fails after the user left the Session is named in the error ba
   await sent;
   await page.getByRole("link", { name: /Write the docs/ }).click();
   await expect(page).toHaveURL(/-other$/);
+  // The URL changes before the transcript does.
+  await expect(page.getByText("fix the flaky build")).toHaveCount(0);
   fail();
   const line = page.getByTestId("error-line");
   await expect(line).toContainText("Message to “Fix the login page” not confirmed");
