@@ -336,10 +336,11 @@ const labelledPrefix = (sessionId: string) => `${UNSENT_KEY_PREFIX}${sessionId}:
 const isDismissal = (key: string) =>
   parseEntry<{ savedAt: number; dismissed?: true }>(window.localStorage.getItem(key))?.dismissed === true;
 const LABELLED_ROWS_CAP = 20;
-// Per session, the label this tab has stored for each row, so it removes only entries it wrote or read.
+// Per session, the label and attempt this tab has stored for each row, so it removes only entries it wrote or read.
 const storedLabels = new Map<string, Map<string, string>>();
 
 const labelOf = (row: ActivityRow) => (row.notSent ? "notSent" : row.unconfirmed ? "unconfirmed" : null);
+const storedLabelOf = (row: ActivityRow) => `${labelOf(row)}@${row.promptSeq ?? ""}`;
 
 function storedLabelledRow({ attachments, unconfirmedMessage: _message, ...row }: ActivityRow): ActivityRow {
   const notKept = (attachments?.length ?? 0) + (row.attachmentsNotKept ?? 0);
@@ -390,19 +391,30 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
     }
     let wrote = false;
     for (const row of rows) {
-      const label = labelOf(row)!;
-      if (stored?.get(row.id) === CAPPED) {
+      const label = storedLabelOf(row);
+      const before = stored?.get(row.id);
+      if (before === CAPPED) {
         labels.set(row.id, CAPPED);
         continue;
       }
-      if (stored?.get(row.id) !== label) {
+      if (before !== label) {
         const key = labelledPrefix(sessionId) + row.id;
-        const body = JSON.stringify({ savedAt: Date.now(), row: storedLabelledRow(row) } satisfies LabelledEntry);
-        // Left untracked when the write fails, so the next sync retries it.
+        // Learning a label's attempt neither restarts its retention nor brings back an entry removed elsewhere.
+        const learned = before?.startsWith(`${labelOf(row)}@`);
+        const old = learned ? parseEntry<LabelledEntry>(window.localStorage.getItem(key)) : null;
+        if (learned && !old) {
+          labels.set(row.id, label);
+          continue;
+        }
+        const savedAt = old?.savedAt ?? Date.now();
+        const body = JSON.stringify({ savedAt, row: storedLabelledRow(row) } satisfies LabelledEntry);
+        // Not tracked as stored when the write fails, so the next sync retries it.
         if (
           !(safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body)))
-        )
+        ) {
+          if (before) labels.set(row.id, before);
           continue;
+        }
         wrote = true;
       }
       labels.set(row.id, label);
@@ -477,7 +489,7 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
       window.localStorage.removeItem(labelledPrefix(sessionId) + row.id);
       continue;
     }
-    labels.set(row.id, labelOf(row)!);
+    labels.set(row.id, storedLabelOf(row));
     if (!shown.has(row.id)) back.push(held);
   }
   return back.length > 0 ? { ...state, optimisticRows: state.optimisticRows.concat(back) } : state;

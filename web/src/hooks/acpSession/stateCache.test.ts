@@ -620,6 +620,45 @@ describe("Not sent and Not confirmed rows", () => {
     upgraded.clearAcpCache();
   });
 
+  it.each([
+    ["learned on load", [server("a1"), server("p1", "user_prompt")]],
+    ["learned when its prompt lands", [server("a1")]],
+  ])(
+    "keeps the attempt of an old Not sent label, %s, so a retry clears it after the transcript is evicted",
+    async (_when, activity) => {
+      const id = "bound-label";
+      const entry = `aoe:acp-unsent:v1:${id}:p1`;
+      const savedAt = Date.now() - 6 * DAY_MS;
+      const landed = (state: AcpState, promptSeq: number) =>
+        reducer(state, { kind: "transcript_patch", row: { ...server("p1", "user_prompt"), promptSeq } });
+      localStorage.setItem(entry, JSON.stringify({ savedAt, row: labelled("p1", "notSent") }));
+      writeEntry(id, { ...emptyAcpState(), lastSeq: 9, activity } as unknown as Record<string, unknown>);
+      const first = await reload();
+      first.cacheSet(id, landed(first.loadPersistedState(id)!, 5));
+      expect(JSON.parse(localStorage.getItem(entry)!).savedAt).toBe(savedAt);
+      first.flushPersist();
+      localStorage.removeItem(`aoe:acp-state:v1:${id}`);
+
+      const reopened = await reload();
+      const loaded = reopened.loadPersistedState(id)!;
+      expect(loaded.optimisticRows).toMatchObject([{ id: "p1", notSent: true }]);
+      expect(landed(loaded, 12).optimisticRows).toEqual([]);
+      first.clearAcpCache();
+    },
+  );
+
+  it("doesn't store a label again for its attempt after another tab dismissed it", async () => {
+    const entry = "aoe:acp-unsent:v1:bound-gone:p1";
+    localStorage.setItem(entry, JSON.stringify({ savedAt: Date.now(), row: labelled("p1", "notSent") }));
+    const tab = await reload();
+    const loaded = tab.loadPersistedState("bound-gone")!;
+    localStorage.removeItem(entry);
+    const row = { ...server("p1", "user_prompt"), promptSeq: 5 };
+    tab.cacheSet("bound-gone", reducer(loaded, { kind: "transcript_patch", row }));
+    expect(localStorage.getItem(entry)).toBeNull();
+    tab.clearAcpCache();
+  });
+
   it("keeps the newest 20 rows of a Session", async () => {
     const rows = Array.from({ length: 21 }, (_, i) =>
       labelled(`p${i}`, "notSent", { at: `2026-12-16T10:${String(10 + i).padStart(2, "0")}:00.000Z` }),
