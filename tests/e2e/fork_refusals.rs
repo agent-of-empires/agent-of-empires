@@ -30,7 +30,7 @@ fn fork_from_refusals_persist_nothing() {
     unlaunched["resume_intent"] = json!({ "kind": "Fork", "value": { "from": "parent-id" } });
     std::fs::write(h.sessions_path(), serde_json::to_string(&sessions).unwrap()).unwrap();
 
-    let flags = |extra: &'static [&'static str]| ("Bare", extra, "fork-from");
+    let flags = |extra: &'static [&'static str]| ("Bare", extra, "cannot use scratch");
     let cases = [
         flags(&["--worktree", "wt-branch"]),
         flags(&["--scratch"]),
@@ -38,7 +38,11 @@ fn fork_from_refusals_persist_nothing() {
         flags(&["--no-sandbox"]),
         // A terminal fork cannot carry its state onto a structured session;
         // `--scratch` makes a late rejection observable as a leaked dir.
-        flags(&["--scratch", "--structured-view"]),
+        (
+            "Bare",
+            &["--scratch", "--structured-view"][..],
+            "combined with --structured-view",
+        ),
         ("Bare", &[][..], "Nothing to fork"),
         ("Unlaunched", &[][..], "Nothing to fork"),
     ];
