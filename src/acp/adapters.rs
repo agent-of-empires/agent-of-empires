@@ -96,6 +96,9 @@ pub const DEFAULT_ADAPTER: &str = "claude-agent-acp";
 const DIGEST_FILE: &str = ".aoe-lock-digest";
 /// Part of a plugin install's digest, so a change to how it installs reinstalls it.
 const PLUGIN_RECIPE: &str = "npm ci --ignore-scripts v1";
+/// Left out of an install with an agent CLI, as in core's, so the adapter's bundled CLI
+/// packages are not downloaded.
+const OMIT_OPTIONAL: &str = "--omit=optional";
 /// Locked shared by each runner using a version dir, so an install removes
 /// only versions nothing runs from.
 const LEASE_FILE: &str = ".aoe-lease";
@@ -288,8 +291,9 @@ pub fn plugin_adapters_dir(app_dir: &Path, plugin_id: &str) -> Option<PathBuf> {
     })
 }
 
-fn plugin_install_digest(inputs_digest: &str) -> String {
-    sha256_hex(format!("{inputs_digest}\0{PLUGIN_RECIPE}").as_bytes())
+fn plugin_install_digest(inputs_digest: &str, omit_optional: bool) -> String {
+    let flags = if omit_optional { OMIT_OPTIONAL } else { "" };
+    sha256_hex(format!("{inputs_digest}\0{PLUGIN_RECIPE}\0{flags}").as_bytes())
 }
 
 impl PluginAdapter {
@@ -302,13 +306,15 @@ impl PluginAdapter {
     }
 
     fn version_dir(&self, app_dir: &Path) -> Option<PathBuf> {
-        let digest = plugin_install_digest(self.granted_digest.as_deref()?);
+        let digest =
+            plugin_install_digest(self.granted_digest.as_deref()?, self.agent_cli.is_some());
         Some(self.parent(app_dir)?.join(&digest[..16]))
     }
 
     fn installed_bin(&self, app_dir: &Path) -> Option<PathBuf> {
         let dir = self.version_dir(app_dir)?;
-        let expected = plugin_install_digest(self.granted_digest.as_deref()?);
+        let expected =
+            plugin_install_digest(self.granted_digest.as_deref()?, self.agent_cli.is_some());
         let marker = std::fs::read_to_string(dir.join(DIGEST_FILE)).ok()?;
         (marker.trim() == expected).then_some(())?;
         self.package_bin(&dir).ok()
@@ -564,12 +570,16 @@ pub fn install_plugin(
         parent: adapter
             .parent(app_dir)
             .ok_or_else(|| AdapterError::UnknownAdapter(adapter.binary.clone()))?,
-        digest: plugin_install_digest(expected_digest),
+        digest: plugin_install_digest(expected_digest, adapter.agent_cli.is_some()),
         files: vec![
             ("package.json", &inputs.package_json[..]),
             ("package-lock.json", &inputs.package_lock[..]),
         ],
-        npm_flags: &["--ignore-scripts"],
+        npm_flags: if adapter.agent_cli.is_some() {
+            &["--ignore-scripts", OMIT_OPTIONAL][..]
+        } else {
+            &["--ignore-scripts"][..]
+        },
     };
     let final_dir = build.parent.join(&build.digest[..16]);
     build_version(
@@ -1101,7 +1111,11 @@ mod tests {
         std::fs::write(installed.join("dist/index.js"), "").unwrap();
         let manifest = serde_json::json!({"name": package, "version": "1.0.0", "bin": {binary: "dist/index.js"}});
         std::fs::write(installed.join("package.json"), manifest.to_string()).unwrap();
-        std::fs::write(version.join(DIGEST_FILE), plugin_install_digest(&granted)).unwrap();
+        std::fs::write(
+            version.join(DIGEST_FILE),
+            plugin_install_digest(&granted, plugin.agent_cli.is_some()),
+        )
+        .unwrap();
         assert!(plugin.installed_bin(app).is_some());
         assert!(
             core.installed_bin(app).is_none(),

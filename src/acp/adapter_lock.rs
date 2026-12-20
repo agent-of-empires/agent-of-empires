@@ -181,18 +181,20 @@ pub fn validate(
             .get("version")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if entry.get("inBundle").and_then(Value::as_bool) != Some(true) {
-            let integrity = entry.get("integrity").and_then(Value::as_str);
-            if !integrity.is_some_and(|i| i.starts_with("sha512-")) {
-                return mismatch(format!("{key} lacks a sha512 integrity"));
-            }
-            let base = tail.rsplit('/').next().unwrap_or(tail);
-            let expected = format!("{REGISTRY}/{tail}/-/{base}-{version}.tgz");
-            if entry.get("resolved").and_then(Value::as_str) != Some(expected.as_str()) {
-                return mismatch(format!(
-                    "{key} does not resolve to the npm registry tarball"
-                ));
-            }
+        // npm fetches a bundled entry missing from its parent without an integrity check.
+        if entry.contains_key("inBundle") {
+            return mismatch(format!("{key} is bundled"));
+        }
+        let integrity = entry.get("integrity").and_then(Value::as_str);
+        if !integrity.is_some_and(|i| i.starts_with("sha512-")) {
+            return mismatch(format!("{key} lacks a sha512 integrity"));
+        }
+        let base = tail.rsplit('/').next().unwrap_or(tail);
+        let expected = format!("{REGISTRY}/{tail}/-/{base}-{version}.tgz");
+        if entry.get("resolved").and_then(Value::as_str) != Some(expected.as_str()) {
+            return mismatch(format!(
+                "{key} does not resolve to the npm registry tarball"
+            ));
         }
         if key == &target_key {
             let has_bin = match entry.get("bin") {
@@ -235,7 +237,7 @@ mod tests {
     #[test]
     fn lock_validation() {
         type Tweak = fn(&mut Value);
-        let hostile: [(&str, Tweak); 8] = [
+        let hostile: [(&str, Tweak); 9] = [
             ("foreign host", |v| {
                 v["packages"]["node_modules/dep"]["resolved"] =
                     json!("https://evil.test/dep/-/dep-2.0.0.tgz")
@@ -249,6 +251,9 @@ mod tests {
             }),
             ("link", |v| {
                 v["packages"]["node_modules/dep"] = json!({"link": true, "resolved": "../x"})
+            }),
+            ("bundled", |v| {
+                v["packages"]["node_modules/dep"]["inBundle"] = json!(true)
             }),
             ("missing integrity", |v| {
                 v["packages"]["node_modules/dep"]
