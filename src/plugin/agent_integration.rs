@@ -1694,6 +1694,12 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
             profile.startup_error_hints.len()
         ));
     }
+    if let Some(wording) = profile.use_agent_wording {
+        lines.push(format!(
+            "    profile use agent wording: {}",
+            if wording { "on" } else { "off" }
+        ));
+    }
     if profile.declares_execution() {
         lines.extend(execution_consent_lines(profile));
     }
