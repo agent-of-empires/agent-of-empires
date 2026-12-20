@@ -35,6 +35,7 @@ import type { AgentExtensionOffer } from "../../lib/types";
 import { AgentExtensionDialog } from "./AgentExtensionDialog";
 import { VolumeIgnoresGlobDialog } from "./VolumeIgnoresGlobDialog";
 import { HooksTrustDialog } from "./HooksTrustDialog";
+import { MissingAgentNotice } from "./MissingAgentNotice";
 import { StructuredViewReason } from "./StructuredViewReason";
 import {
   acpAdapterMissing,
@@ -81,7 +82,15 @@ import { failureFields, failureView, type FailureAction } from "./createFailureV
 import { FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
 import { MCP_ACCESS_SUMMARY } from "../../lib/mcpAccess";
 import { LaunchFooter } from "./LaunchFooter";
-import { agentsView, applyEdits, initialData, PROFILE_FIELDS, reducer, type WizardData } from "./wizardReducer";
+import {
+  agentMissing,
+  agentsView,
+  applyEdits,
+  initialData,
+  PROFILE_FIELDS,
+  reducer,
+  type WizardData,
+} from "./wizardReducer";
 import { loadDraft, saveDraft, settleDraft } from "./sessionDraft";
 import { slugifyBranch } from "./sessionNames";
 import { buildCreateRequest, launchEligible } from "./createRequest";
@@ -1668,6 +1677,15 @@ export function SessionWizard({
   const viewPending = !nameOnly && (agentsStatus === "loading" || agentsStatus === "failed");
   const structuredOn = acpCapable && !adapterMissing && d.useStructuredView;
   const structuredBlocked = viewPending ? null : structuredBlock(selectedAgent, acpCapable, adapterMissing);
+  const missingAgent =
+    defaultsReady &&
+    !viewPending &&
+    agentMissing(selectedAgent, agents, {
+      sandboxEnabled: d.sandboxEnabled,
+      commandOverride: d.commandOverride || commandMaps.agentCommandOverride[d.tool],
+    })
+      ? selectedAgent
+      : null;
   const isHostOnly = selectedAgent?.host_only ?? false;
   const hostOnlyReason = `${d.tool} runs on the host only`;
   const worktreeBlocked = d.scratch
@@ -1861,6 +1879,7 @@ export function SessionWizard({
           value={`${d.tool}${agentCustomized ? " (customized)" : ""}`}
           onOpen={openPanel("agent")}
         />
+        {missingAgent && <MissingAgentNotice agent={missingAgent} agents={agents} onPickAgent={openPanel("agent")} />}
         {messageShown && (
           <textarea
             id="wizard-initial-prompt"
@@ -1948,6 +1967,7 @@ export function SessionWizard({
                     key={d.tool}
                     block={structuredBlocked}
                     name={selectedAgent?.display_name ?? d.tool}
+                    agentMissing={!!missingAgent}
                     installCommand={selectedAgent?.acp_install_command}
                     canFix={canFixStructuredView}
                     onOpenSettings={() => {
