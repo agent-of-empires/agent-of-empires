@@ -186,18 +186,16 @@ const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
            NOT IN (SELECT id FROM g)
      ORDER BY g.first ASC";
 
-/// The latest snapshot of every subagent recorded by `?2` (ms), by first
-/// announcement, after the last `AgentSwitched` recorded by `?2`.
+/// The latest snapshot of every subagent, by first announcement, after the
+/// last `AgentSwitched`.
 const LATEST_SUBAGENTS_SQL: &str = "WITH g AS (
        SELECT MIN(seq) AS first, MAX(seq) AS last
        FROM acp_events
        WHERE session_id = ?1
          AND discriminant = 'SubagentUpdated'
-         AND created_at <= ?2
          AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
                              WHERE session_id = ?1
-                               AND discriminant = 'AgentSwitched'
-                               AND created_at <= ?2), 0)
+                               AND discriminant = 'AgentSwitched'), 0)
        GROUP BY json_extract(event_json, '$.SubagentUpdated.subagent.session_id'))
      SELECT e.event_json
      FROM g JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
@@ -670,24 +668,22 @@ impl EventStore {
         .collect()
     }
 
-    /// Each subagent's latest snapshot recorded by `at_ms`, oldest first, for a fork to copy.
-    pub fn latest_subagents(&self, session_id: &str, at_ms: i64) -> Vec<SubagentRecord> {
-        let what = "latest_subagents";
-        let conn = self.conn();
-        let Some(mut stmt) = logged(conn.prepare_cached(LATEST_SUBAGENTS_SQL), what, session_id)
-        else {
-            return Vec::new();
-        };
-        let rows = stmt.query_map(params![session_id, at_ms], |row| row.get::<_, String>(0));
-        logged(rows, what, session_id)
-            .map(|rows| rows.filter_map(|row| row.ok()).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|json| match decode_logged(json, session_id, what)? {
+    /// Each subagent's latest snapshot, oldest first, for a fork to copy.
+    pub fn latest_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
+        query_strings(
+            &self.conn(),
+            LATEST_SUBAGENTS_SQL,
+            "latest_subagents",
+            session_id,
+        )
+        .iter()
+        .filter_map(
+            |json| match decode_logged(json, session_id, "latest_subagents")? {
                 Event::SubagentUpdated { subagent, .. } => Some(subagent),
                 _ => None,
-            })
-            .collect()
+            },
+        )
+        .collect()
     }
 
     /// Every subagent the log holds, so a `session/load` replay leaves them as logged.
@@ -1441,8 +1437,7 @@ mod tests {
         }
     }
 
-    /// A fork copies each child's latest snapshot, oldest first, from after the last
-    /// switch, and sees nothing recorded after the fork point.
+    /// A fork copies each child's latest snapshot, oldest first, from after the last switch.
     #[test]
     fn latest_subagents_are_one_snapshot_per_child_after_the_last_switch() {
         use crate::acp::state::SubagentState;
@@ -1469,22 +1464,20 @@ mod tests {
             to: "codex".into(),
             reason: "user".into(),
         };
-        let fork_at = 60;
-        let events = [
-            (10, child("old", SubagentState::Idle)),
-            (20, switched.clone()),
-            (30, child("a", SubagentState::Running)),
-            (40, child("b", SubagentState::Idle)),
-            (50, child("a", SubagentState::Idle)),
-            (70, child("c", SubagentState::Idle)),
-            (80, switched),
-            (90, child("b", SubagentState::Running)),
-        ];
-        for (i, (at, event)) in events.iter().enumerate() {
-            store.record_at("parent", i as u64 + 1, event, *at).unwrap();
-        }
+        record_from(
+            &store,
+            "parent",
+            1,
+            [
+                child("old", SubagentState::Idle),
+                switched,
+                child("a", SubagentState::Running),
+                child("b", SubagentState::Idle),
+                child("a", SubagentState::Idle),
+            ],
+        );
         let latest: Vec<_> = store
-            .latest_subagents("parent", fork_at)
+            .latest_subagents("parent")
             .into_iter()
             .map(|c| (c.session_id, c.state))
             .collect();
@@ -1495,7 +1488,7 @@ mod tests {
                 ("b".to_string(), SubagentState::Idle)
             ]
         );
-        assert!(store.latest_subagents("other", fork_at).is_empty());
+        assert!(store.latest_subagents("other").is_empty());
     }
 
     /// Only working children come back, in announcement order, without a

@@ -328,6 +328,7 @@ pub(super) async fn establish(
             fork_from,
             prior_conversation,
             logged_subagents,
+            fork_children,
         } => {
             *session
                 .shared
@@ -344,6 +345,7 @@ pub(super) async fn establish(
                     load_session_capable,
                     mcp_servers,
                     prior_conversation,
+                    fork_children,
                 )
                 .await?
         }
@@ -564,6 +566,7 @@ impl Session {
         load_session_capable: bool,
         mcp_servers: Vec<McpServer>,
         prior_conversation: bool,
+        fork_children: Vec<crate::acp::state::SubagentRecord>,
     ) -> Result<SessionId, agent_client_protocol::Error> {
         let label = self.shared.session_label.clone();
         // An import or fork seeds an empty store from the replay.
@@ -588,6 +591,7 @@ impl Session {
                 Ok(resp) => {
                     let new_id = resp.session_id.clone();
                     self.shared.commit_session(new_id.clone()).await?;
+                    self.shared.publish_fork_children(fork_children).await;
                     info!(
                         target: "acp.protocol",
                         session = %label,

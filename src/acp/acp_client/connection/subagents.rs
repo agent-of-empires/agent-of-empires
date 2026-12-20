@@ -315,6 +315,25 @@ impl Shared {
         }
     }
 
+    /// Show a fork the parent's children, idle and once each, after `session/fork` succeeds.
+    pub(super) async fn publish_fork_children(&self, children: Vec<SubagentRecord>) {
+        for mut subagent in children {
+            let new = self
+                .logged_subagents
+                .lock()
+                .expect("logged subagents mutex poisoned")
+                .insert(subagent.session_id.clone());
+            if new {
+                subagent.settle_without_adapter();
+                self.emit(Event::SubagentUpdated {
+                    subagent,
+                    at: crate::time::Timestamp::now(),
+                })
+                .await;
+            }
+        }
+    }
+
     /// An idle background child's answer, or its error, completes its card.
     /// A cancelled or orphaned one leaves it open for the turn's end to mark stopped.
     async fn finish_background_report(&self, child: &SessionId) {
@@ -797,6 +816,59 @@ mod tests {
                     Some("cancelled".into())
                 ),
             ]
+        );
+    }
+
+    /// A fork's copied children are published idle, once each, and a logged one is skipped.
+    #[tokio::test]
+    async fn fork_children_publish_idle_once_and_skip_logged() {
+        let (_ingress, shared, events) = harness();
+        shared
+            .logged_subagents
+            .lock()
+            .unwrap()
+            .insert("logged".into());
+        let child = |id: &str, state| SubagentRecord {
+            session_id: id.into(),
+            parent_session_id: "root".into(),
+            parent_tool_call_id: None,
+            title: None,
+            description: None,
+            state,
+            stop_reason: None,
+            error: None,
+            cancel_capable: true,
+            model: None,
+            background: false,
+            runs: 1,
+        };
+        let children = vec![
+            child("working", SubagentState::Running),
+            child("logged", SubagentState::Idle),
+            child("working", SubagentState::Idle),
+        ];
+        shared.publish_fork_children(children).await;
+        let rows: Vec<_> = drain_all(shared, events)
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::SubagentUpdated { subagent, .. } => Some((
+                    subagent.session_id,
+                    subagent.state,
+                    subagent.stop_reason,
+                    subagent.cancel_capable,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [(
+                "working".into(),
+                SubagentState::Idle,
+                Some("cancelled".into()),
+                false
+            )]
         );
     }
 

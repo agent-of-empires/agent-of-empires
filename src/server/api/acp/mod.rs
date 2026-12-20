@@ -282,10 +282,7 @@ pub(crate) fn spawn_request_for(
         model_config: instance.acp_model_config.clone(),
         stored_acp_session_id: instance.acp_session_id.clone(),
         fork_from: instance.fork_pending.clone(),
-        fork_parent: instance
-            .fork_parent_session_id
-            .clone()
-            .map(|id| (id, instance.created_at.as_millis())),
+        fork_parent_session_id: instance.fork_parent_session_id.clone(),
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Persisted,
         sandbox_info,
         workspace_info: instance.workspace_info.clone(),

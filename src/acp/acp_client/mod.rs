@@ -749,6 +749,7 @@ impl AcpClient {
                 fork_from: config.fork_from.clone(),
                 prior_conversation: config.prior_conversation,
                 logged_subagents: config.logged_subagents.clone(),
+                fork_children: config.fork_children.clone(),
             },
             session_id: session_id.clone(),
             cwd: config.cwd.clone(),

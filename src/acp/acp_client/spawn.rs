@@ -91,6 +91,8 @@ pub struct SpawnConfig {
     /// Subagents the event log holds, read before each launch: a
     /// `session/load` replay leaves them as logged.
     pub logged_subagents: std::collections::HashSet<String>,
+    /// A fork's parent's subagents, shown once `session/fork` succeeds.
+    pub fork_children: Vec<crate::acp::state::SubagentRecord>,
     /// Exported as `AOE_ARTIFACT_DIR` to host agents (#2587).
     pub artifact_dir: Option<PathBuf>,
     /// `(wrapper, base)` when an `agent_detect_as` wrapper runs its base

@@ -64,6 +64,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         seed_history_replay: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
+        fork_children: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,

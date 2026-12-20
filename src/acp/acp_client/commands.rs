@@ -160,6 +160,7 @@ pub(super) enum ConnectMode {
         /// A conversation existed before this launch, even without a stored id.
         prior_conversation: bool,
         logged_subagents: std::collections::HashSet<String>,
+        fork_children: Vec<crate::acp::state::SubagentRecord>,
     },
     Resume {
         acp_session_id: String,
