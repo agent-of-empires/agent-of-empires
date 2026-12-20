@@ -757,6 +757,13 @@ last_seen_version = "{}"
         bin
     }
 
+    /// Make a PATH-stubbed `codex` the default tool. For tests that need a
+    /// non-host-only agent, since `fake-agent` refuses worktrees and sandboxes.
+    pub fn use_codex_agent(&mut self) {
+        self.install_path_command("codex");
+        self.append_config("[session]\ndefault_tool = \"codex\"");
+    }
+
     /// Install a PATH stub that records the argv it was invoked with to
     /// `<home>/<name>.argv`, then exits 0. Returns that record path. Unlike
     /// `install_path_command`, this lets a test assert the command a launch
