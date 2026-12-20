@@ -89,7 +89,7 @@ describe("scheduleAttemptFor", () => {
 describe("ScheduledPromptRows", () => {
   afterEach(cleanup);
 
-  function renderRows(deliveryStarted: boolean) {
+  function renderRows(deliveryStarted: boolean, rateLimitParked = false) {
     const update = vi.fn(async () => "saved" as const);
     render(
       <ScheduledPromptRows
@@ -97,7 +97,7 @@ describe("ScheduledPromptRows", () => {
           {
             id: "p",
             text: "check",
-            due_at: null,
+            due_at: rateLimitParked ? new Date(START).toISOString() : null,
             delivery_started: deliveryStarted,
             delivery_attempt: deliveryStarted ? "attempt-1" : undefined,
           },
@@ -108,10 +108,16 @@ describe("ScheduledPromptRows", () => {
         update={update}
         turnActive={false}
         readOnly={false}
+        rateLimitParked={rateLimitParked}
       />,
     );
     return update;
   }
+
+  it("names the usage limit when an overdue message is parked", () => {
+    renderRows(false, true);
+    expect(screen.getByText("Due · waiting for usage limit reset")).toBeTruthy();
+  });
 
   it("sends the action matching the delivery state it shows", () => {
     for (const [started, label, action] of [

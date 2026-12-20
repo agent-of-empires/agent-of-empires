@@ -3,9 +3,9 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use super::{
-    evict_oldest_settled, prompt_receipt_key, PendingDrainGuard, PendingPromptOutcome,
-    PromptReceipt, PromptReceiptScope, QueuePersistFailed, SendTurnContext, SendTurnRequest,
-    SessionCaller, SessionService, Undo, MAX_QUEUED_PROMPTS_PER_SESSION, MAX_QUEUED_TEXT_BYTES,
+    evict_oldest_settled, prompt_receipt_key, PendingPromptOutcome, PromptReceipt,
+    PromptReceiptScope, QueuePersistFailed, SendTurnContext, SendTurnRequest, SessionCaller,
+    SessionService, Undo, MAX_QUEUED_PROMPTS_PER_SESSION, MAX_QUEUED_TEXT_BYTES,
     SCHEDULED_PROMPT_RECEIPT_PREFIX,
 };
 use crate::session::{Instance, ScheduledPrompt};
@@ -115,6 +115,20 @@ impl SessionService {
         .map_err(|_| QueuePersistFailed::Unconfirmed)
     }
 
+    pub(super) async fn claim_scheduled_delivery(
+        self: &Arc<Self>,
+        id: &str,
+        prompt_id: &str,
+    ) -> Result<(), ScheduledPromptError> {
+        self.persist_scheduled_prompts(id, |inst| {
+            let entry = find_with_delivery(&mut inst.scheduled_prompts, prompt_id, false)?;
+            entry.delivery_started = true;
+            entry.delivery_attempt = Some(uuid::Uuid::new_v4());
+            Ok(())
+        })
+        .await
+    }
+
     async fn persist_scheduled_prompts<T: Send + 'static>(
         self: &Arc<Self>,
         id: &str,
@@ -139,22 +153,15 @@ impl SessionService {
     }
 
     pub(crate) async fn drain_scheduled_prompt(self: &Arc<Self>, id: &str) {
-        {
-            let mut drains = self
-                .pending_drains
-                .lock()
-                .expect("pending_drains mutex poisoned");
-            if !drains.insert(id.to_string()) {
-                return;
-            }
-        }
-        let _claim = PendingDrainGuard {
-            service: Arc::clone(self),
-            id: id.to_string(),
+        let Some(_claim) = self.claim_pending_drain(id) else {
+            return;
         };
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
             return;
         };
+        if self.work.shutdown.is_cancelled() {
+            return;
+        }
         let (prompt, dormant) = {
             let instances = self.instances.read().await;
             let Some(inst) = instances
@@ -188,29 +195,13 @@ impl SessionService {
         let Some(classified) = self.agent_profile(id, None).await else {
             return;
         };
-        if classified.profile.is_clear_command(&prompt.text)
+        if classified.execution.is_clear_command(&prompt.text)
             && control.has_active_background_agent()
         {
             return;
         }
 
-        // The claim survives a crash between publishing and forwarding. An uncertain
-        // delivery stays visible for manual review instead of replaying automatically.
-        let claim_id = prompt.id.clone();
-        if self
-            .persist_scheduled_prompts(id, |inst| {
-                let entry = find_prompt(&mut inst.scheduled_prompts, &claim_id)?;
-                entry.delivery_started = true;
-                entry.delivery_attempt = Some(uuid::Uuid::new_v4());
-                Ok(())
-            })
-            .await
-            .is_err()
-        {
-            return;
-        }
-
-        let delivery = self
+        if let Err(error) = self
             .send_turn_inner(
                 &SessionCaller::User,
                 id,
@@ -232,22 +223,9 @@ impl SessionService {
                     ..Default::default()
                 },
             )
-            .await;
-
-        let Err(error) = delivery else { return };
-        if error.published() {
-            return;
-        }
-        if let Err(error) = self
-            .persist_scheduled_prompts(id, |inst| {
-                let entry = find_prompt(&mut inst.scheduled_prompts, &prompt.id)?;
-                entry.delivery_started = false;
-                entry.delivery_attempt = None;
-                Ok(())
-            })
             .await
         {
-            tracing::warn!(session = %id, prompt = %prompt.id, ?error, "could not release scheduled claim");
+            tracing::debug!(session = %id, prompt = %prompt.id, %error, "scheduled prompt handoff did not settle");
         }
     }
 }

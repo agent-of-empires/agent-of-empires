@@ -235,11 +235,16 @@ pub(crate) async fn reap_rate_limit_resumes(
     parked: &HashSet<String>,
 ) -> HashSet<String> {
     let mut released = HashSet::new();
+    let now = Timestamp::now();
     let candidates: Vec<crate::session::Instance> = {
         let instances = state.instances.read().await;
         instances
             .iter()
-            .filter(|i| is_resumable(i) && attempted.contains(&i.id))
+            .filter(|i| {
+                is_resumable(i)
+                    && (attempted.contains(&i.id)
+                        || crate::server::session_service::has_due_prompt(i, now))
+            })
             .cloned()
             .collect()
     };
@@ -261,10 +266,13 @@ pub(crate) async fn reap_rate_limit_resumes(
     )
     .await;
 
-    let now = Timestamp::now();
     for row in workerless {
         let id = row.id.clone();
         let has_queued_prompts = !row.queued_prompts.is_empty();
+        let scheduled_due = crate::server::session_service::has_due_prompt(&row, now);
+        if crate::process::worker_registry::stop_requested(&id) {
+            continue;
+        }
         let skip = |reason: &str| {
             tracing::trace!(target: "acp.supervisor", session = %id, "rate-limit auto-resume: skipped, {reason}");
         };
@@ -290,12 +298,12 @@ pub(crate) async fn reap_rate_limit_resumes(
             continue;
         };
         if park.cap_reached {
-            if !auto_resume {
+            if !auto_resume && !scheduled_due {
                 skip("not enabled for this profile");
                 continue;
             }
             // The held slot keeps the resume pass off; a queued prompt has no other route to a worker.
-            if has_queued_prompts {
+            if has_queued_prompts || scheduled_due {
                 tracing::info!(target: "acp.supervisor", session = %id, "rate-limit auto-resume: releasing the redelivery-cap park for a queued prompt");
                 attempted.remove(&id);
                 released.insert(id.clone());
@@ -431,7 +439,7 @@ pub(crate) async fn reap_rate_limit_resumes(
             skip("an account failover owns this park");
             continue;
         }
-        if !auto_resume {
+        if !auto_resume && !scheduled_due {
             skip("not enabled for this profile");
             continue;
         }
@@ -447,6 +455,41 @@ pub(crate) async fn reap_rate_limit_resumes(
         }
         if state.acp_supervisor.is_running(&id).await {
             skip("worker is already live");
+            continue;
+        }
+        if scheduled_due {
+            let Some(_submission) = state.session_service.try_prompt_submission(&id).await else {
+                continue;
+            };
+            let current = state
+                .instances
+                .read()
+                .await
+                .iter()
+                .find(|inst| {
+                    inst.id == id
+                        && is_resumable(inst)
+                        && crate::server::session_service::has_due_prompt(inst, now)
+                })
+                .map(|inst| {
+                    inst.pending_initial_turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.synthesized)
+                });
+            let Some(has_continuation) = current else {
+                continue;
+            };
+            if !crate::process::worker_registry::stop_requested(&id)
+                && state.acp_supervisor.settle_owed_stop(&id).await
+            {
+                // The scheduled submission authorizes a fresh turn after the reset,
+                // independent of the user's setting for replaying the interrupted turn.
+                if has_continuation {
+                    state.session_service.clear_pending_initial_turn(&id).await;
+                }
+                attempted.remove(&id);
+                released.insert(id);
+            }
             continue;
         }
         if streak >= RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES {
@@ -529,6 +572,23 @@ mod tests {
         Arc<AppState>,
         tempfile::TempDir,
     ) {
+        parked_with_reset(
+            id,
+            redeliveries,
+            Timestamp::now() - crate::time::Duration::hours(1),
+        )
+        .await
+    }
+
+    async fn parked_with_reset(
+        id: &str,
+        redeliveries: usize,
+        resets_at: Timestamp,
+    ) -> (
+        crate::session::test_support::AppDirGuard,
+        Arc<AppState>,
+        tempfile::TempDir,
+    ) {
         let (home, state, project) = test_state(id);
         enable_auto_resume(true);
         let store = &state.acp_event_store;
@@ -536,7 +596,7 @@ mod tests {
         let rate_limit = || Event::RateLimit {
             info: crate::acp::state::RateLimitInfo {
                 status: "limited".into(),
-                resets_at: Some(long_ago),
+                resets_at: Some(resets_at),
                 kind: "usage".into(),
             },
         };
@@ -623,6 +683,45 @@ mod tests {
 
     /// The resume loop holds a park even behind a newer startup error, so it
     /// never respawns into the same limit.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_due_schedule_resumes_after_reset_without_replaying_the_interrupted_turn() {
+        let id = "scheduled-after-usage-limit";
+        for reset_elapsed in [false, true] {
+            let now = Timestamp::now();
+            let reset = if reset_elapsed {
+                now - crate::time::Duration::hours(1)
+            } else {
+                now + crate::time::Duration::hours(1)
+            };
+            let (_home, state, _project) = parked_with_reset(id, 0, reset).await;
+            enable_auto_resume(false);
+            state.instances.write().await[0].scheduled_prompts.push(
+                crate::session::ScheduledPrompt {
+                    id: "follow-up".into(),
+                    text: "Start the next task".into(),
+                    due_at: Some(now),
+                    delivery_started: false,
+                    delivery_attempt: None,
+                },
+            );
+            let mut attempted = HashSet::from([id.to_string()]);
+            let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+            assert_eq!(released.contains(id), reset_elapsed);
+            assert_eq!(attempted.contains(id), !reset_elapsed);
+            assert_eq!(pending_turn(&state, id).await, None);
+            assert_eq!(
+                state
+                    .session_service
+                    .scheduled_prompts(id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn resume_loop_holds_a_parked_session_behind_a_startup_error() {

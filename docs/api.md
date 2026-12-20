@@ -1821,6 +1821,9 @@ and `id`. `retry_send` also takes the row's `delivery_attempt`, when present.
 Both send actions make the saved prompt due immediately, wait for an idle session
 and respect a durable Stop. A send or edit that conflicts with the current
 delivery state or attempt answers `409` with `aoe-error-code: stale_target`.
+A due message can resume a session after a usage-limit reset even when
+automatic replay of interrupted turns is off. Saved text goes to the session's
+active agent and provider at delivery time.
 
 Saved prompts live in the session store. Builds that predate the feature can
 drop them when rewriting that store. See [Downgrading](upgrading.md#downgrading).

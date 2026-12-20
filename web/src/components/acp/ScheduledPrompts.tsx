@@ -212,7 +212,8 @@ export function ScheduledPromptRows({
   update,
   turnActive,
   readOnly,
-}: ReturnType<typeof useScheduledPrompts> & { turnActive: boolean; readOnly: boolean }) {
+  rateLimitParked,
+}: ReturnType<typeof useScheduledPrompts> & { turnActive: boolean; readOnly: boolean; rateLimitParked: boolean }) {
   const [edit, setEdit] = useState<{ id: string; text: string; when: string; invalid?: string }>();
   if (!error && prompts.length === 0) return null;
   return (
@@ -225,7 +226,7 @@ export function ScheduledPromptRows({
       {prompts.length > 0 && (
         <ul
           aria-label="Held and scheduled messages"
-          className="mb-2 max-h-[min(12rem,25dvh)] overflow-y-auto divide-y divide-surface-700 rounded-lg border border-surface-700 bg-surface-850"
+          className="mb-2 max-h-[min(16rem,30dvh)] overflow-y-auto divide-y divide-surface-700 rounded-lg border border-surface-700 bg-surface-850"
         >
           {prompts.map((prompt) => {
             const date = prompt.due_at ? new Date(prompt.due_at) : null;
@@ -235,9 +236,11 @@ export function ScheduledPromptRows({
                 ? "Held for later"
                 : date.getTime() > readAt
                   ? `Scheduled for ${formatTime(date)}`
-                  : turnActive
-                    ? "Due · waiting for current turn"
-                    : "Due · waiting for session";
+                  : rateLimitParked
+                    ? "Due · waiting for usage limit reset"
+                    : turnActive
+                      ? "Due · waiting for current turn"
+                      : "Due · waiting for session";
             return (
               <li key={prompt.id} className="px-3 py-2">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">

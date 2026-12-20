@@ -1075,6 +1075,7 @@
       ],
       "scheduled_prompts": [
         {
+          "delivery_attempt": "string",
           "delivery_started": "boolean",
           "due_at": "string",
           "id": "string",

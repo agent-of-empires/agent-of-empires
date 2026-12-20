@@ -1737,6 +1737,16 @@ impl SessionService {
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
         }
+        if let Some(prompt_id) = scheduled_prompt_id {
+            if self.work.shutdown.is_cancelled() {
+                return Err(SendTurnError::WorkerNotReady);
+            }
+            // Claim only after the worker is ready. A crash after this point
+            // leaves an unconfirmed handoff for manual review.
+            self.claim_scheduled_delivery(id, prompt_id)
+                .await
+                .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
+        }
         // Establish the first-turn delivery identity before the turn can complete.
         {
             let mut instances = self.instances.write().await;

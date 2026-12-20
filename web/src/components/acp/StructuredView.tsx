@@ -717,7 +717,12 @@ function ComposerDock({
         onEmptiedWithFocus={onQueueEmptiedWithFocus}
       />
 
-      <ScheduledPromptRows {...scheduled} turnActive={state.turnActive} readOnly={!!blockedReason} />
+      <ScheduledPromptRows
+        {...scheduled}
+        turnActive={state.turnActive}
+        readOnly={!!blockedReason}
+        rateLimitParked={state.rateLimitParked}
+      />
 
       <RejectedPromptsStrip
         rejected={state.rejectedPrompts}
