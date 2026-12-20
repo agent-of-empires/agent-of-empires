@@ -1059,33 +1059,51 @@ pub(crate) fn applies_provider_secrets(
 }
 
 /// The providers a session of `tool` routes through: the active declaration's
-/// own, without `forward` and `mounts` unless they apply, else the bundled
-/// fallback's.
+/// [`applied_providers`], else the bundled fallback's.
 pub fn agent_providers(tool: &str) -> Vec<AgentProvider> {
-    if let Some(agent) = declared_agent(super::registry(), tool, std::iter::empty()) {
-        let entry = agent.contribution();
-        if !entry.providers.is_empty() {
-            let secrets = applies_provider_secrets(agent.plugin_id(), entry);
-            return entry
-                .providers
-                .iter()
-                .map(|provider| AgentProvider {
-                    forward: if secrets {
-                        provider.forward.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    mounts: if secrets {
-                        provider.mounts.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    ..provider.clone()
-                })
-                .collect();
-        }
+    registry_agent_providers(super::registry(), tool)
+}
+
+fn registry_agent_providers(
+    registry: std::sync::Arc<super::PluginRegistry>,
+    tool: &str,
+) -> Vec<AgentProvider> {
+    match declared_agent(registry, tool, std::iter::empty()) {
+        Some(agent) => applied_providers(agent.plugin_id(), agent.contribution()),
+        None => super::bundled_agents::providers(tool).to_vec(),
     }
-    super::bundled_agents::providers(tool).to_vec()
+}
+
+/// The providers `integration` routes its tool through once active, which is
+/// what consent lists: its own, without `forward` and `mounts` unless they
+/// apply; the bundled fallback's for a takeover that omits them or has no
+/// launch to replace them with; none when the entry can never be active.
+pub(crate) fn applied_providers(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+) -> Vec<AgentProvider> {
+    let tool = &integration.tool;
+    if super::bundled_agents::contains(tool) {
+        if !takes_over(plugin_id, integration) {
+            return Vec::new();
+        }
+        if integration.providers.is_empty() || !applies_provider_secrets(plugin_id, integration) {
+            return super::bundled_agents::providers(tool).to_vec();
+        }
+        return integration.providers.clone();
+    }
+    if reserved_builtin(tool).is_some() {
+        return Vec::new();
+    }
+    integration
+        .providers
+        .iter()
+        .map(|provider| AgentProvider {
+            forward: Vec::new(),
+            mounts: Vec::new(),
+            ..provider.clone()
+        })
+        .collect()
 }
 
 /// [`agent_providers`] for an ACP agent, through the native tool it runs.
@@ -1601,8 +1619,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             display_command(&integration.tool)
         ));
     }
-    let secrets = applies_provider_secrets(plugin_id, integration);
-    for provider in &integration.providers {
+    for provider in &applied_providers(plugin_id, integration) {
         let shown = |names: &mut dyn Iterator<Item = &String>| {
             names
                 .map(|name| display_command(name))
@@ -1610,13 +1627,13 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                 .join(", ")
         };
         let mut parts = vec![format!("sets {}", shown(&mut provider.env.keys()))];
-        if secrets && !provider.forward.is_empty() {
+        if !provider.forward.is_empty() {
             parts.push(format!(
                 "forwards host {} into the sandbox",
                 shown(&mut provider.forward.iter())
             ));
         }
-        for mount in provider.mounts.iter().filter(|_| secrets) {
+        for mount in &provider.mounts {
             let source = [
                 mount
                     .host_path_env
@@ -4937,10 +4954,30 @@ api_version = 36
             assert!(!lines.contains("sandbox mount"), "{id}: {lines}");
             assert_eq!(
                 lines.contains("forwards host"),
-                id.starts_with("aoe.") && integration.launch.is_some(),
+                id.starts_with("aoe."),
                 "{id}: {lines}"
             );
+            // Without a launch the takeover keeps the bundled providers, not its own.
+            if integration.launch.is_none() {
+                assert!(!lines.contains("provider cloud"), "{id}: {lines}");
+                assert!(
+                    lines.contains("  provider vertex (Vertex AI): "),
+                    "{id}: {lines}"
+                );
+            }
         }
+        // A takeover that omits the table discloses the fallback's secrets it inherits.
+        let inherited = shown(
+            "aoe.claude",
+            &AgentIntegrationContribution {
+                providers: Vec::new(),
+                ..integration("claude", ".claude")
+            },
+        );
+        assert!(
+            inherited.contains("mounts $GOOGLE_APPLICATION_CREDENTIALS, else ~/.config/gcloud/application_default_credentials.json read-only at /root/.config/gcloud/application_default_credentials.json"),
+            "{inherited}"
+        );
     }
 
     /// A launch applies `launch.env`, so the prompt has to show that map.

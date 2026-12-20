@@ -1373,12 +1373,7 @@ fn disclosure_integrations(
             if !super::agent_integration::applies_sandbox_mounts(plugin_id, integration) {
                 out.sandbox_mounts.clear();
             }
-            if !super::agent_integration::applies_provider_secrets(plugin_id, integration) {
-                for provider in &mut out.providers {
-                    provider.forward.clear();
-                    provider.mounts.clear();
-                }
-            }
+            out.providers = super::agent_integration::applied_providers(plugin_id, integration);
             if let Some(acp) = &mut out.acp {
                 if acp.env == AcpEnv::default()
                     && super::agent_integration::takes_over(plugin_id, integration)

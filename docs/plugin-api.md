@@ -406,7 +406,7 @@ A host launch takes the store the conversation recorded, else `session.agent_con
 
 ### Provider routing (API 64)
 
-`[[agent_integrations.providers]]` lists the LLM backends a session of the agent can be pinned to, with `aoe acp switch-provider` or the dashboard's provider picker. It requires `api_version >= 64` and a nonblank `command`. An agent that declares no providers cannot switch, and gets no routing flags, forwarded variables or provider mounts. A custom agent or wrapper with none of its own routes through the providers of the native agent it resolves to, such as its `agent_detect_as` base, for launch only: it cannot be switched. A takeover of a bundled tool that omits the table inherits the fallback's providers; a non-empty array replaces them. The bundled Claude fallback declares `api`, `bedrock` and `vertex`.
+`[[agent_integrations.providers]]` lists the LLM backends a session of the agent can be pinned to, with `aoe acp switch-provider` or the dashboard's provider picker. It requires `api_version >= 64` and a nonblank `command`. An agent that declares no providers cannot switch, and gets no routing flags, forwarded variables or provider mounts. A custom agent or wrapper with none of its own routes through the providers of the native agent it resolves to, such as its `agent_detect_as` base, for launch only: it cannot be switched. A takeover of a bundled tool that omits the table inherits the fallback's providers; a non-empty array replaces them only with a launch declaration, and any other entry for a bundled tool keeps the fallback's. The bundled Claude fallback declares `api`, `bedrock` and `vertex`.
 
 ```toml
 [[agent_integrations.providers]]
@@ -430,7 +430,7 @@ mounts = [{ host_path_env = "GOOGLE_APPLICATION_CREDENTIALS", host_path = ".conf
 - While a provider is in effect, a sandbox inherits each `forward` host variable that is set, and mounts each `mounts` file read-only: the file `host_path_env` names when that variable is set (a missing file then mounts nothing), else `host_path` under the home directory. `container_path` is under `/root`. Paths are ASCII and relative, with no `.` or `..` segment. At most 16 entries in each list.
 - Every variable name passes the same denylist as `acp.env`.
 
-`forward` and `mounts` pull host secrets into a container, unlike `sandbox_mounts`, which cannot name credentials. They apply only when a reserved-namespace plugin takes over a bundled tool with a launch declaration; for any other plugin the host drops them and keeps `env`. The consent prompt lists each provider's routing keys, and for a takeover the forwarded variable names and mounted paths. The host never logs or returns a forwarded value, and `/api/agents` reports only each provider's `id`, `label` and `description`.
+`forward` and `mounts` pull host secrets into a container, unlike `sandbox_mounts`, which cannot name credentials. They apply only when a reserved-namespace plugin takes over a bundled tool with a launch declaration; for any other plugin the host drops them and keeps `env`. The consent prompt lists the providers that apply: each one's routing keys, and for a takeover, inherited ones included, the forwarded variable names and mounted paths. The host never logs or returns a forwarded value, and `/api/agents` reports only each provider's `id`, `label` and `description`.
 
 ### Report and reply files
 
