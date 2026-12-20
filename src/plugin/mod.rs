@@ -47,7 +47,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 pub fn plugins_dir() -> anyhow::Result<PathBuf> {
-    Ok(crate::session::get_app_dir()?.join("plugins"))
+    Ok(plugins_dir_in(&crate::session::get_app_dir()?))
+}
+
+pub fn plugins_dir_in(app_dir: &std::path::Path) -> PathBuf {
+    app_dir.join("plugins")
 }
 
 static REMOTE_EXPOSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

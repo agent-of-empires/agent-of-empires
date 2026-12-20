@@ -987,9 +987,7 @@ pub fn remove_plugin_adapters(app_dir: &Path, plugin_id: &str) {
 /// Remove the adapter installs of plugins no longer installed, which an uninstall left
 /// because a runner leased them. Leased versions stay.
 fn sweep_orphaned_plugin_adapters(app_dir: &Path) {
-    let Ok(plugins) = crate::plugin::plugins_dir() else {
-        return;
-    };
+    let plugins = crate::plugin::plugins_dir_in(app_dir);
     let Ok(entries) = std::fs::read_dir(app_dir.join("acp-worker").join("plugin-adapters")) else {
         return;
     };
@@ -1260,6 +1258,8 @@ mod tests {
         let node_bin = root.join("bin").join("node");
         std::fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&pkg_dir).unwrap();
+        // Installed, so the orphan sweep leaves its versions to `remove_unused_versions`.
+        std::fs::create_dir_all(crate::plugin::plugins_dir_in(&app).join("acme")).unwrap();
         let fake_npm = "#!/bin/sh\nmkdir -p node_modules/up/dist\ntouch node_modules/up/dist/x.js\n\
             echo '{\"name\":\"up\",\"version\":\"1.0.0\",\"bin\":{\"up\":\"dist/x.js\"}}' > node_modules/up/package.json\n";
         std::fs::write(&node_bin, fake_npm).unwrap();
@@ -1462,11 +1462,12 @@ mod tests {
             let dir = parent.join("v");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(LEASE_FILE), b"").unwrap();
+            std::fs::write(dir.join(DIGEST_FILE), id).unwrap();
             std::fs::write(parent.join(".install.lock"), b"").unwrap();
             dir
         };
         let (orphan, kept) = (version("gone"), version("here"));
-        std::fs::create_dir_all(crate::plugin::plugins_dir().unwrap().join("here")).unwrap();
+        std::fs::create_dir_all(crate::plugin::plugins_dir_in(&app_dir).join("here")).unwrap();
         let lease = hold_version_lease(&orphan).unwrap();
 
         sweep_orphaned_plugin_adapters(&app_dir);
