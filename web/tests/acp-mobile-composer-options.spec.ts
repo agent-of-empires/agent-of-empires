@@ -281,6 +281,19 @@ test("an unanswered message opens the steps at the footer, and the Options sheet
   const sheet = page.getByRole("dialog", { name: "Run options" });
   await expect(sheet.getByRole("button", { name: "Not logged in" })).toBeVisible();
   await expect(steps).toHaveCount(0);
+
+  // The Agent restarts, still signed out: the steps closed for this message stay closed.
+  await page.keyboard.press("Escape");
+  await expect(sheet).toBeHidden();
+  const label = page.getByTestId("composer-footer").getByRole("button", { name: "Not logged in" });
+  mock.pushEvents([{ AuthStatusUpdated: { status: null } }]);
+  await expect(label).toHaveCount(0);
+  mock.pushEvents([
+    { AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } },
+    { AcpSessionAssigned: { acp_session_id: "acp-story" } },
+  ]);
+  await expect(label).toBeVisible();
+  await expect(steps).toHaveCount(0);
 });
 
 test("the sign-in panel stays inside the viewport over a one-row Options sheet", async ({ page }) => {

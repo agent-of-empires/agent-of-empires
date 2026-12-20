@@ -2,7 +2,6 @@ import { ShieldAlert } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
-import { useLatestRef } from "../../hooks/useLatestRef";
 import { restartSession } from "../../lib/api";
 import { dispatchFocusTerminal } from "../../lib/terminalFocus";
 import type { ShellMode } from "../PairedTerminal";
@@ -74,13 +73,11 @@ export function SignInButton({
   onClosedFor?: (promptId: string) => void;
 }) {
   const unanswered = onClosedFor ? (signIn?.unansweredPromptId ?? null) : null;
-  // useOutsideDismiss keeps the `leave` it got when the steps opened.
-  const unansweredRef = useLatestRef(unanswered);
   const [openedByUser, setOpenedByUser] = useState(false);
   const open = openedByUser || (unanswered !== null && unanswered !== closedFor);
   const leave = () => {
     setOpenedByUser(false);
-    if (unansweredRef.current !== null) onClosedFor?.(unansweredRef.current);
+    if (unanswered !== null) onClosedFor?.(unanswered);
   };
   const ref = useRef<HTMLSpanElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
