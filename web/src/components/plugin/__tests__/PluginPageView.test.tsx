@@ -542,6 +542,28 @@ describe("PluginPageView", () => {
     expect(pushes(channel.port, "context").map((c) => c.pageUpdated)).toEqual([false]);
   });
 
+  it("opens the page anew when an update adds or drops its link permission", async () => {
+    const granted = { ...board, capabilities: [...board.capabilities, "browser_open"] };
+    for (const [before, after] of [
+      [board, granted],
+      [granted, board],
+    ]) {
+      h.pages = [before];
+      h.mint.mockClear();
+      const { frame, port, rerender, unmount } = await readyFrame();
+      expect(h.mint).toHaveBeenCalledTimes(1);
+      h.pages = [after];
+      rerender(<Host />);
+      const next = (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
+      expect(h.mint).toHaveBeenCalledTimes(2);
+      expect(next).not.toBe(frame);
+      expect(next.src).not.toBe(frame.src);
+      expect(next.getAttribute("sandbox")!.includes("allow-popups")).toBe(after === granted);
+      expect(port.close).toHaveBeenCalled();
+      unmount();
+    }
+  });
+
   it("archives and trashes the target session, replying null or failed", async () => {
     h.pages = [{ ...board, capabilities: ["session.read", "session.write"] }];
     h.sessions.mockResolvedValue({ sessions: [{ id: "s" }] });

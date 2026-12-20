@@ -1215,7 +1215,7 @@ Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scrip
 
 ##### Page updates
 
-An open page keeps running its old code when its plugin is updated. Within a few seconds the dashboard pushes `context` with `pageUpdated: true`. The page then picks a moment, for example when no text is unsent, saves what it needs through its worker, and sends `reload`:
+An open page keeps running its old code when its plugin is updated. The exception is an update that adds or drops `browser_open`: the dashboard then opens the page anew at once, since its [link permission](#web-links) is fixed when it loads. Within a few seconds the dashboard pushes `context` with `pageUpdated: true`. The page then picks a moment, for example when no text is unsent, saves what it needs through its worker, and sends `reload`:
 
 ```ts
 let updated = false;

@@ -227,6 +227,8 @@ export function PluginPageView({
     nonce: string;
     /** The page's revision when the ticket was asked for; its frame shows this one or a newer one. */
     revision?: string | null;
+    /** A sandbox applies only to the next document, so a change of this needs a new ticket. */
+    webLinks: boolean;
     refused?: boolean;
   } | null>(null);
   const [lost, setLost] = useState(false);
@@ -248,7 +250,8 @@ export function PluginPageView({
   const roomForBeside = useMediaQuery(BESIDE_MEDIA_QUERY, true);
   const [besidePref, toggleBeside] = usePersistedFlag(`aoe-plugin-page-split-beside:${pluginId}/${pageId}`, false);
   const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
-  const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
+  const ticket =
+    page && minted?.url === page.url && minted.attempt === attempt && minted.webLinks === webLinks ? minted : null;
   const loaded = !!ticket && loadedNonce === ticket.nonce;
   const revision = page?.revision;
   // Without a revision the file could not be read, or the Daemon is an older one.
@@ -379,9 +382,9 @@ export function PluginPageView({
       menuResolve.current?.(null);
       setMenuRequest(null);
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision });
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision, webLinks });
     };
-  }, [pageUrl, attempt, revision]);
+  }, [pageUrl, attempt, revision, webLinks]);
   // The frame load authenticates with this ticket, so mint before rendering it.
   useEffect(() => {
     if (!pageUrl) return;
@@ -390,7 +393,7 @@ export function PluginPageView({
     void mintPluginPageTicket(pageUrl).then((src) => {
       if (cancelled) return;
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision });
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision, webLinks });
     });
     return () => {
       cancelled = true;
@@ -398,7 +401,7 @@ export function PluginPageView({
       setMinted(null);
       setStalledAttempt(null);
     };
-  }, [pageUrl, attempt]);
+  }, [pageUrl, attempt, webLinks]);
 
   useEffect(() => {
     if (!framing || loaded) return;
