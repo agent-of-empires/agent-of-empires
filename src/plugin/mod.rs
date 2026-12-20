@@ -29,6 +29,7 @@ pub mod host_api;
 pub mod mcp_rewrite;
 pub mod mcp_serve;
 pub mod message_keys;
+pub mod page_folder;
 pub mod page_terminal;
 pub mod phone_push;
 pub mod protocol;

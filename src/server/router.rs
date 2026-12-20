@@ -442,6 +442,11 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/plugins/{id}/pages/{page_id}/terminal",
             post(api::open_plugin_page_terminal).layer(read_only.clone()),
         )
+        // Without sign-in, see `access::CREDENTIAL_FREE_ROUTES`.
+        .route(
+            "/api/plugins/{id}/files/{key}/{*path}",
+            get(api::serve_plugin_page_file),
+        )
         .route("/api/suggestions", get(api::get_suggestions))
         .route(
             "/api/suggestions/refresh",
