@@ -465,7 +465,6 @@ async fn run_watchdog(
                 return;
             }
             RunnerRecordState::Missing => {
-                // `aoe acp restart` deletes the record right before it SIGTERMs us.
                 if crate::process::worker::read_restart_marker(&restart_marker)
                     == Some(own_generation)
                 {

@@ -2116,11 +2116,8 @@ pub struct Quiesced {
 /// container comes down last, because its bind mount is what makes `rename(2)`
 /// on the worktree fail `EBUSY`.
 ///
-/// No restart marker is written here, unlike `aoe acp restart`. The marker is
-/// what makes the daemon's reconciler respawn the worker, and a respawn between
-/// here and the persist would come up in the directory the conversion is about
-/// to move out from under it. [`resume_after_conversion`] writes it once the new
-/// path is durable, and the reconciler honours a marker that arrives that late.
+/// [`resume_after_conversion`] writes the restart marker only after the new path
+/// is durable, so the reconciler cannot respawn the worker in the old directory.
 ///
 /// BLOCKING: kills a tmux session and shells out to `docker rm`.
 pub fn quiesce_for_conversion(

@@ -715,8 +715,7 @@ pub(crate) async fn trigger_resume_observing(
     Ok(ResumeTrigger::Started)
 }
 
-/// Respawns adopted build-stale workers once their turn drains (#1754), like
-/// `aoe acp restart`: restart marker, then terminate the stale runner.
+/// Mark adopted, build-stale workers for respawn before retiring them once their turn drains.
 pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
     for id in state.acp_supervisor.respawn_pending_ids() {
         if state
