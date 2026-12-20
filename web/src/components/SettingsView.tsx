@@ -11,6 +11,7 @@ import { SandboxLoginStatusRow } from "./SandboxLoginDialog";
 import { ConnectedDevices } from "./ConnectedDevices";
 import { PasskeySettings } from "./PasskeySettings";
 import { McpServers } from "./McpServers";
+import { SpeechSetup } from "./SpeechSetup";
 import { SkillsManager } from "./SkillsManager";
 import { NotificationSettings } from "./NotificationSettings";
 import { SecuritySettings } from "./SecuritySettings";
@@ -629,6 +630,7 @@ export function SettingsView({
       "mcp-servers",
       "skills",
       "suggestions",
+      "speech",
       "plugins",
       "usage-data",
       "cityhall",
@@ -1094,6 +1096,8 @@ export function SettingsView({
         );
       case "skills":
         return <SkillsManager readOnly={readOnly || cityhall} />;
+      case "speech":
+        return <SpeechSetup readOnly={readOnly} />;
       case "suggestions":
         return (
           <SuggestionsSettings
