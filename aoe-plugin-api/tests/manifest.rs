@@ -2501,3 +2501,78 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
         );
     }
 }
+
+#[test]
+fn credential_declarations_are_pointers_under_one_subtree_from_api_63() {
+    let fields = [
+        ("mount", "\".agent\""),
+        ("file", "\"auth.json\""),
+        ("expires_at_pointer", "\"/oauth/expires\""),
+        ("expires_at_unit", "\"s\""),
+        ("required_nonblank_any", "[\"/oauth/token\"]"),
+        ("merge_pointer", "\"/oauth\""),
+        ("max_days", "400"),
+    ];
+    let body = |key: &str, value: &str| {
+        let credential: String = fields
+            .iter()
+            .map(|(k, v)| format!("{k} = {}\n", if *k == key { value } else { v }))
+            .collect();
+        let argv = if key == "argv" {
+            value
+        } else {
+            "[\"session-agent\", \"login\"]"
+        };
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
+             [[agent_integrations.sandbox_mounts]]\nhost_dir = \".agent\"\ncontainer_dir = \".agent\"\n\
+             rewrite_home_paths = {{ files = [\"plugins/a.json\"], keys = [\"installPath\"] }}\n\
+             [agent_integrations.credential]\n{credential}\
+             [agent_integrations.credential.login]\nargv = {argv}\n\
+             home_seed = \"claude_onboarding\"\noutput_parser = \"claude\"\n"
+        )
+    };
+    let valid = body("", "");
+    assert!(parse(63, &valid).agent_integrations[0].credential.is_some());
+    assert!(invalid(62, &valid)
+        .iter()
+        .any(|m| m.contains("rewrite_home_paths require api_version >= 63")));
+    for (key, value, want) in [
+        (
+            "expires_at_pointer",
+            "\"/oauth/~2\"",
+            "expires_at_pointer must be",
+        ),
+        (
+            "expires_at_pointer",
+            "\"/oauthX/expires\"",
+            "expires_at_pointer must be",
+        ),
+        (
+            "required_nonblank_any",
+            "[\"/other/token\"]",
+            "required_nonblank_any must",
+        ),
+        ("merge_pointer", "\"\"", "merge_pointer must be"),
+        ("max_days", "0", "max_days must be"),
+        ("max_days", "401", "max_days must be"),
+        ("file", "\"a/auth.json\"", "file must be a plain"),
+        ("file", "\"..\"", "file must be a plain"),
+        ("mount", "\".other\"", "mount must equal a sandbox_mounts"),
+        (
+            "argv",
+            "[\"sh\", \"-c\", \"x\"]",
+            "argv[0] must be the integration's command",
+        ),
+    ] {
+        let errors = invalid(63, &body(key, value));
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{key}={value}: {errors:?}"
+        );
+    }
+    let rewrites_credential = valid.replace("plugins/a.json", "auth.json");
+    assert!(invalid(63, &rewrites_credential)
+        .iter()
+        .any(|e| e.contains("not the credential file")));
+}

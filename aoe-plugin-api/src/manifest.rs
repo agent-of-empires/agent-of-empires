@@ -2171,6 +2171,128 @@ fn validate_agent_sandbox_mounts(
             mount.home_seed_files.len() <= AGENT_SANDBOX_LIST_MAX,
             format!("{at}.home_seed_files must hold at most {AGENT_SANDBOX_LIST_MAX} entries"),
         );
+        if let Some(rewrite) = &mount.rewrite_home_paths {
+            let credential_file = integration
+                .credential
+                .as_ref()
+                .filter(|credential| credential.mount == mount.container_dir)
+                .map(|credential| credential.file.as_str());
+            check(
+                rewrite.files.len() <= AGENT_SANDBOX_LIST_MAX
+                    && rewrite.files.iter().all(|file| {
+                        declaration_rel_path_ok(file)
+                            && file.is_ascii()
+                            && !file.contains('*')
+                            && credential_file.is_none_or(|name| !file.eq_ignore_ascii_case(name))
+                    }),
+                format!("{at}.rewrite_home_paths.files must hold at most {AGENT_SANDBOX_LIST_MAX} ASCII relative paths with no `.` or `..` segment or wildcard, and not the credential file"),
+            );
+            check(
+                rewrite.keys.len() <= AGENT_SANDBOX_LIST_MAX
+                    && rewrite
+                        .keys
+                        .iter()
+                        .all(|key| (1..=128).contains(&key.len()) && !key.contains(char::is_control)),
+                format!("{at}.rewrite_home_paths.keys must hold at most {AGENT_SANDBOX_LIST_MAX} non-empty keys of at most 128 bytes"),
+            );
+        }
+    }
+}
+
+/// The credential is read through pointers into one subtree, so a plugin
+/// names where its tokens live without supplying code or content.
+fn validate_agent_credential(
+    i: usize,
+    credential: &crate::agent_integration::AgentCredentialDeclaration,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{
+        json_pointer_tokens, AGENT_CREDENTIAL_LOGIN_ARGV_MAX, AGENT_CREDENTIAL_MAX_DAYS,
+        AGENT_CREDENTIAL_POINTER_MAX, AGENT_CREDENTIAL_REQUIRED_MAX, AGENT_SANDBOX_LIST_MAX,
+    };
+    let at = format!("agent_integrations[{i}].credential");
+    check(
+        integration
+            .sandbox_mounts
+            .iter()
+            .any(|mount| mount.container_dir == credential.mount),
+        format!("{at}.mount must equal a sandbox_mounts container_dir"),
+    );
+    check(
+        declaration_rel_path_ok(&credential.file)
+            && credential.file.is_ascii()
+            && !credential.file.contains(['/', '*']),
+        format!("{at}.file must be a plain ASCII file name"),
+    );
+    let tokens = |pointer: &str| {
+        (pointer.len() <= AGENT_CREDENTIAL_POINTER_MAX && !pointer.contains(char::is_control))
+            .then(|| json_pointer_tokens(pointer))
+            .flatten()
+    };
+    let merge = tokens(&credential.merge_pointer).filter(|merge| !merge.is_empty());
+    check(
+        merge.is_some(),
+        format!("{at}.merge_pointer must be a non-empty JSON pointer of at most {AGENT_CREDENTIAL_POINTER_MAX} bytes"),
+    );
+    let under_merge = |pointer: &str| {
+        tokens(pointer).is_some_and(|tokens| {
+            merge
+                .as_ref()
+                .is_some_and(|merge| tokens.len() > merge.len() && tokens.starts_with(merge))
+        })
+    };
+    check(
+        under_merge(&credential.expires_at_pointer),
+        format!("{at}.expires_at_pointer must be a JSON pointer under merge_pointer"),
+    );
+    check(
+        credential
+            .refresh_expires_at_pointer
+            .as_deref()
+            .is_none_or(under_merge),
+        format!("{at}.refresh_expires_at_pointer must be a JSON pointer under merge_pointer"),
+    );
+    check(
+        (1..=AGENT_CREDENTIAL_REQUIRED_MAX).contains(&credential.required_nonblank_any.len())
+            && credential
+                .required_nonblank_any
+                .iter()
+                .all(|pointer| under_merge(pointer)),
+        format!("{at}.required_nonblank_any must hold 1 to {AGENT_CREDENTIAL_REQUIRED_MAX} JSON pointers under merge_pointer"),
+    );
+    check(
+        (1..=AGENT_CREDENTIAL_MAX_DAYS).contains(&credential.max_days),
+        format!("{at}.max_days must be 1..={AGENT_CREDENTIAL_MAX_DAYS}"),
+    );
+    check(
+        credential.other_auth_env.len() <= AGENT_SANDBOX_LIST_MAX
+            && credential
+                .other_auth_env
+                .iter()
+                .all(|name| name.len() <= 64 && declaration_env_name_ok(name)),
+        format!("{at}.other_auth_env must hold at most {AGENT_SANDBOX_LIST_MAX} environment variable names"),
+    );
+    if let Some(keychain) = &credential.keychain {
+        check(
+            (1..=128).contains(&keychain.service.len())
+                && !keychain.service.contains(char::is_control),
+            format!("{at}.keychain.service must be 1 to 128 bytes with no control character"),
+        );
+    }
+    if let Some(login) = &credential.login {
+        check(
+            (1..=AGENT_CREDENTIAL_LOGIN_ARGV_MAX).contains(&login.argv.len())
+                && login
+                    .argv
+                    .iter()
+                    .all(|arg| (1..=256).contains(&arg.len()) && !arg.contains(char::is_control)),
+            format!("{at}.login.argv must hold 1 to {AGENT_CREDENTIAL_LOGIN_ARGV_MAX} non-empty arguments"),
+        );
+        check(
+            login.argv.first() == integration.command.as_ref(),
+            format!("{at}.login.argv[0] must be the integration's command"),
+        );
     }
 }
 
@@ -2222,6 +2344,7 @@ fn validate_agent_declaration(
         && integration.extension.is_none()
         && integration.sandbox_mounts.is_empty()
         && integration.store.is_none()
+        && integration.credential.is_none()
     {
         return;
     }
@@ -2244,6 +2367,9 @@ fn validate_agent_declaration(
     validate_agent_sandbox_mounts(i, integration, check);
     if let Some(store) = &integration.store {
         validate_agent_store(i, store, integration, check);
+    }
+    if let Some(credential) = &integration.credential {
+        validate_agent_credential(i, credential, integration, check);
     }
     check(
         !integration.hooks_and_trust_overlap(),
@@ -2942,7 +3068,8 @@ impl PluginManifest {
                         && integration.trust.is_none()
                         && integration.extension.is_none()
                         && integration.sandbox_mounts.is_empty()
-                        && integration.store.is_none()),
+                        && integration.store.is_none()
+                        && integration.credential.is_none()),
                 format!("agent_integrations[{i}] declarations require api_version >= 21"),
             );
             check(
@@ -3020,6 +3147,15 @@ impl PluginManifest {
             check(
                 self.api_version >= 68 || integration.store.is_none(),
                 format!("agent_integrations[{i}].store requires api_version >= 68"),
+            );
+            check(
+                self.api_version >= 63
+                    || (integration.credential.is_none()
+                        && integration
+                            .sandbox_mounts
+                            .iter()
+                            .all(|mount| mount.rewrite_home_paths.is_none())),
+                format!("agent_integrations[{i}].credential and sandbox_mounts rewrite_home_paths require api_version >= 63"),
             );
             if let Some(profile) = &integration.profile {
                 check(

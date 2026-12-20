@@ -62,6 +62,10 @@ pub struct AgentIntegrationContribution {
     /// only for a reserved-namespace takeover whose store equals the fallback's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<AgentStoreDeclaration>,
+    /// Requires API 63: the shared rotating credential every sandbox of the
+    /// agent mounts. Honoured only as the bundled fallback declares it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<AgentCredentialDeclaration>,
 }
 
 /// The agent's native conversation store. A launch uses the store its
@@ -968,8 +972,9 @@ pub struct AgentExtensionFileDeclaration {
     pub target: String,
 }
 
-/// One agent config directory the sandbox mounts from a seeded store.
-/// Credentials are not declarable: files and directories are plain relative names.
+/// One agent config directory the sandbox mounts from a seeded store. Files
+/// and directories are plain relative names; the credential is declared on
+/// [`AgentCredentialDeclaration`], never copied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSandboxMount {
@@ -1003,6 +1008,19 @@ pub struct AgentSandboxMount {
     /// Files written into the container home from a named host seed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home_seed_files: Vec<AgentHomeSeedFile>,
+    /// Requires API 63: JSON files in the store whose host-home paths are
+    /// rewritten to the container home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_home_paths: Option<AgentRewriteHomePaths>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRewriteHomePaths {
+    /// Files relative to the mount.
+    pub files: Vec<String>,
+    /// Object keys anywhere in a file whose string value under the host home is rewritten.
+    pub keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1033,6 +1051,99 @@ impl HomeSeed {
 
 pub const AGENT_SANDBOX_MOUNTS_MAX: usize = 4;
 pub const AGENT_SANDBOX_LIST_MAX: usize = 32;
+
+/// The shared rotating credential of an agent, read through JSON pointers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCredentialDeclaration {
+    /// The `container_dir` of the sandbox mount the file sits in.
+    pub mount: String,
+    /// A plain file name in that mount.
+    pub file: String,
+    /// An unsigned integer: when the credential expires.
+    pub expires_at_pointer: String,
+    pub expires_at_unit: CredentialTimeUnit,
+    /// A credential counts only when one of these is a non-blank string.
+    pub required_nonblank_any: Vec<String>,
+    /// The subtree a fresher credential replaces; the rest of the file is kept.
+    pub merge_pointer: String,
+    /// When the refresh token expires, in `expires_at_unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_expires_at_pointer: Option<String>,
+    /// An expiry further than this many days ahead is not a credential.
+    pub max_days: u32,
+    /// Variables whose non-empty value puts a launch on another auth route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_auth_env: Vec<String>,
+    /// The macOS Keychain item the host copy is read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain: Option<AgentCredentialKeychain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<AgentCredentialLogin>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CredentialTimeUnit {
+    #[serde(rename = "s")]
+    Seconds,
+    #[serde(rename = "ms")]
+    Milliseconds,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCredentialKeychain {
+    pub service: String,
+}
+
+/// The sandbox login: a command run with no shell in a helper container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCredentialLogin {
+    /// `argv[0]` is the integration's `command`.
+    pub argv: Vec<String>,
+    pub home_seed: HomeSeed,
+    pub output_parser: LoginOutputParser,
+}
+
+/// Host-owned readers of a login command's output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginOutputParser {
+    Claude,
+}
+
+pub const AGENT_CREDENTIAL_MAX_DAYS: u32 = 400;
+pub const AGENT_CREDENTIAL_POINTER_MAX: usize = 256;
+pub const AGENT_CREDENTIAL_REQUIRED_MAX: usize = 8;
+pub const AGENT_CREDENTIAL_LOGIN_ARGV_MAX: usize = 16;
+
+/// The decoded reference tokens of an RFC 6901 pointer, or `None` when it is
+/// malformed. `""` is the whole document.
+pub fn json_pointer_tokens(pointer: &str) -> Option<Vec<String>> {
+    if pointer.is_empty() {
+        return Some(Vec::new());
+    }
+    pointer
+        .strip_prefix('/')?
+        .split('/')
+        .map(|raw| {
+            let mut token = String::new();
+            let mut chars = raw.chars();
+            while let Some(c) = chars.next() {
+                token.push(match c {
+                    '~' => match chars.next()? {
+                        '0' => '~',
+                        '1' => '/',
+                        _ => return None,
+                    },
+                    c => c,
+                });
+            }
+            Some(token)
+        })
+        .collect()
+}
 
 pub const AGENT_EXTENSION_FILES_MAX: usize = 16;
 pub const AGENT_EXTENSION_PATH_MAX: usize = 256;
