@@ -1521,7 +1521,7 @@ impl Instance {
 /// The store route a terminal launch attested, read off the routing table the
 /// worker is about to be launched with (#4127).
 ///
-/// That table — not the configuration as it stands — is what says whether the
+/// That table, not the configuration as it stands, says whether the
 /// default store was exported explicitly, so it is the only thing consulted
 /// here: a launch that routed the store's variable at its default store
 /// attested `true`, one that left it implicit attested `false`, and a launch

@@ -552,11 +552,12 @@ impl DeclaredAgent {
         // A manifest declares no fork mechanism, so a declaration that takes
         // over a bundled tool keeps that fallback's: without it AoE reads a
         // `--fork` launch as one that honours a reserved child id, and adopts a
-        // placeholder the agent never learns. It inherits the store it omits.
+        // placeholder the agent never learns. The store stays the fallback's,
+        // which every route reads by native identity.
         if let Some(fallback) = super::bundled_agents::definition(&entry.tool) {
             definition.fork_strategy = fallback.fork_strategy;
             definition.fork_host_only = fallback.fork_host_only;
-            definition.native_store = definition.native_store.or(fallback.native_store);
+            definition.native_store = fallback.native_store;
         }
         Some(use_agent(&definition))
     }

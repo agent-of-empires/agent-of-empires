@@ -156,10 +156,10 @@ impl ConversationBinding {
 /// nothing. Stores are compared canonically because two spellings of one
 /// directory are one store.
 ///
-/// Nothing else about the binding moves — not the session id, the provenance,
-/// the transcript path, the store, the cwd — which is what keeps the
-/// conversation identity stable: `identity()` excludes the marker, so stamping
-/// it cannot reclassify the conversation it describes.
+/// Nothing else about the binding moves (session id, provenance, transcript
+/// path, store, cwd), which keeps the conversation identity stable:
+/// `identity()` excludes the marker, so stamping it cannot reclassify the
+/// conversation it describes.
 pub(crate) fn attest_observed_default_store(
     binding: &mut ConversationBinding,
     observed: Option<&ExecutionBinding>,
