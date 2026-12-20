@@ -162,6 +162,9 @@ pub enum ApiErrorCode {
     SpeechUnreachable,
     /// The Speech server answered, but not with a transcript.
     SpeechFailed,
+    /// The connection was replaced or forgotten while a new one was being tested.
+    SpeechChanged,
+    SpeechBusy,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -293,6 +296,8 @@ impl ApiErrorCode {
             Self::SpeechSignInRefused => "speech_sign_in_refused",
             Self::SpeechUnreachable => "speech_unreachable",
             Self::SpeechFailed => "speech_failed",
+            Self::SpeechChanged => "speech_changed",
+            Self::SpeechBusy => "speech_busy",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -352,6 +357,7 @@ impl ApiErrorCode {
             | Self::ReportChanged
             | Self::DaemonRestartUnavailable
             | Self::SpeechNotConfigured
+            | Self::SpeechChanged
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
             | Self::AttachBranchExists
@@ -398,7 +404,7 @@ impl ApiErrorCode {
             | Self::McpLoginNotFound
             | Self::PluginTerminalNotFound => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
-            Self::McpLoginRateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::McpLoginRateLimited | Self::SpeechBusy => StatusCode::TOO_MANY_REQUESTS,
             Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded => StatusCode::CONFLICT,
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
@@ -581,6 +587,8 @@ impl ApiErrorCode {
             b"speech_sign_in_refused" => Self::SpeechSignInRefused,
             b"speech_unreachable" => Self::SpeechUnreachable,
             b"speech_failed" => Self::SpeechFailed,
+            b"speech_changed" => Self::SpeechChanged,
+            b"speech_busy" => Self::SpeechBusy,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -1009,6 +1017,8 @@ mod tests {
             SpeechSignInRefused,
             SpeechUnreachable,
             SpeechFailed,
+            SpeechChanged,
+            SpeechBusy,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

@@ -3,9 +3,11 @@
 
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{header, multipart, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -26,6 +28,10 @@ const MAX_HINTS_CHARS: usize = 1000;
 
 /// A draft and a final text at a time; more would only queue up in the Speech server.
 static SLOTS: Semaphore = Semaphore::const_new(2);
+/// Those two and four that wait for them, since each holds its recording in memory.
+static ADMITTED: Semaphore = Semaphore::const_new(6);
+/// Counts changes to the stored connection, so one under test cannot undo a newer change.
+static CHANGES: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -155,11 +161,24 @@ pub fn load() -> anyhow::Result<Option<Connection>> {
     }
 }
 
-pub fn save(connection: &Connection) -> anyhow::Result<()> {
-    write_private(&store_path()?, &serde_json::to_vec_pretty(connection)?)
+pub fn changes() -> u64 {
+    *CHANGES.lock()
+}
+
+/// Saves unless the stored connection changed after `seen`. Returns whether it did save.
+pub fn save(connection: &Connection, seen: u64) -> anyhow::Result<bool> {
+    let mut changes = CHANGES.lock();
+    if *changes != seen {
+        return Ok(false);
+    }
+    write_private(&store_path()?, &serde_json::to_vec_pretty(connection)?)?;
+    *changes += 1;
+    Ok(true)
 }
 
 pub fn forget() -> anyhow::Result<()> {
+    let mut changes = CHANGES.lock();
+    *changes += 1;
     match std::fs::remove_file(store_path()?) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
@@ -187,7 +206,7 @@ pub async fn connect(
         Some(cloud) => Connection {
             provider: cloud.id,
             sign_in: sign_in_for(cloud.address),
-            model: cloud.model.into(),
+            model: request.model.unwrap_or_else(|| cloud.model.into()),
             address: cloud.address.into(),
         },
         None => find(&request.address, request.model, sign_in_for).await?,
@@ -241,11 +260,10 @@ fn pick(listed: Vec<String>) -> Option<String> {
 fn candidates(typed: &str) -> Result<Vec<String>, SpeechError> {
     let refused = |message: &str| SpeechError::new(ApiErrorCode::SpeechAddressRefused, message);
     let invalid = || refused("This is not an address");
-    let typed = typed.trim();
+    let typed = typed.trim().trim_end_matches('/');
     let typed = typed
         .strip_suffix("/v1/audio/transcriptions")
-        .unwrap_or(typed)
-        .trim_end_matches('/');
+        .unwrap_or(typed);
     let typed = typed.strip_suffix("/v1").unwrap_or(typed);
     let parse = |text: &str| {
         Url::parse(text)
@@ -279,7 +297,7 @@ fn candidates(typed: &str) -> Result<Vec<String>, SpeechError> {
 }
 
 /// Whether plain `http` may carry a key there: this computer, a private network or a tailnet.
-/// Judged by name, so a public domain that resolves to a private address still needs https.
+/// A name is judged as it is written, and [`PrivateOnly`] holds it to that when it resolves.
 fn is_private(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -289,13 +307,7 @@ fn is_private(url: &Url) -> bool {
         .trim_end_matches(']')
         .parse::<IpAddr>()
     {
-        Ok(ip) => match ip.to_canonical() {
-            IpAddr::V4(ip) => {
-                let [a, b, ..] = ip.octets();
-                ip.is_loopback() || ip.is_private() || (a == 100 && (64..128).contains(&b))
-            }
-            IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
-        },
+        Ok(ip) => is_private_ip(ip),
         Err(_) => {
             !host.contains('.')
                 || [".local", ".lan", ".internal", ".home.arpa", ".ts.net"]
@@ -305,12 +317,38 @@ fn is_private(url: &Url) -> bool {
     }
 }
 
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_loopback() || ip.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+    }
+}
+
+/// Leaves only private addresses to connect to, so plain `http` cannot reach the internet.
+pub(super) struct PrivateOnly;
+
+impl Resolve for PrivateOnly {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let mut found: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            found.retain(|address| is_private_ip(address.ip()));
+            Ok(Box::new(found.into_iter()) as Addrs)
+        })
+    }
+}
+
 fn client(address: &str) -> Result<reqwest::Client, SpeechError> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(PROBE_TIMEOUT);
     if Url::parse(address).is_ok_and(|url| is_private(&url)) {
         builder = builder.no_proxy();
+    }
+    if address.starts_with("http://") {
+        builder = builder.dns_resolver(Arc::new(PrivateOnly));
     }
     builder
         .build()
@@ -413,6 +451,12 @@ pub async fn transcribe(
     struct Transcript {
         text: String,
     }
+    let _admitted = ADMITTED.try_acquire().map_err(|_| {
+        SpeechError::new(
+            ApiErrorCode::SpeechBusy,
+            "The speech server is still busy with earlier recordings",
+        )
+    })?;
     let _slot = SLOTS
         .acquire()
         .await

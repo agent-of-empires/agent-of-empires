@@ -3,6 +3,9 @@ use crate::server::test_support::{build_router_for_test, build_test_app_state_wi
 use axum::body::Body;
 use axum::http::{Method, Request};
 use axum::routing::{get, post};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use reqwest::dns::Resolve;
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 const KEY: &str = "speech-test-key";
@@ -102,7 +105,9 @@ async fn a_recording_becomes_text_once_the_server_has_its_key() {
     let fixture = fixture();
 
     let (status, body) = fixture
-        .connect(json!({ "provider": "own", "address": server }))
+        .connect(
+            json!({ "provider": "own", "address": format!("{server}/v1/audio/transcriptions/") }),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
     assert!(body.contains("speech_sign_in_refused"), "{body}");
@@ -202,5 +207,72 @@ async fn a_key_never_travels_the_internet_in_the_clear() {
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{address}: {body}");
         assert!(body.contains("speech_address_refused"), "{address}: {body}");
+    }
+
+    // What a private looking name resolves to.
+    for (found, kept) in [("8.8.8.8", 0), ("127.0.0.1", 1)] {
+        let addresses = speech::PrivateOnly.resolve(found.parse().unwrap()).await;
+        assert_eq!(addresses.unwrap().count(), kept, "{found}");
+    }
+}
+
+/// A server that reports each recording as `arrived` and keeps it until a `release`.
+async fn slow_server() -> (Connection, &'static Semaphore, &'static Semaphore) {
+    let arrived: &Semaphore = Box::leak(Box::new(Semaphore::new(0)));
+    let release: &Semaphore = Box::leak(Box::new(Semaphore::new(0)));
+    let models = Json(json!({ "data": [{ "id": "asr" }] }));
+    let app = axum::Router::new()
+        .route("/v1/models", get(move || async move { models }))
+        .route(
+            "/v1/audio/transcriptions",
+            post(move || async move {
+                arrived.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                Json(json!({ "text": "done" }))
+            }),
+        );
+    let connection = Connection {
+        provider: Provider::Own,
+        address: format!("http://{}", serve(app).await),
+        model: "asr".into(),
+        sign_in: SignIn::None,
+    };
+    (connection, arrived, release)
+}
+
+#[tokio::test]
+async fn a_connection_under_test_does_not_undo_a_delete() {
+    let (connection, arrived, release) = slow_server().await;
+    let fixture = fixture();
+    let put = fixture.connect(json!({ "provider": "own", "address": connection.address }));
+    let delete = async {
+        let _tested = arrived.acquire().await.unwrap();
+        let (status, _) = fixture.call(Method::DELETE, "/api/speech", "", "").await;
+        release.add_permits(1);
+        status
+    };
+    let ((put, body), delete) = tokio::join!(put, delete);
+    assert_eq!(delete, StatusCode::NO_CONTENT);
+    assert_eq!(put, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("speech_changed"), "{body}");
+    assert!(speech::load().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_slow_server_does_not_collect_recordings_without_end() {
+    let (connection, _, release) = slow_server().await;
+    let fixture = fixture();
+    assert!(speech::save(&connection, speech::changes()).unwrap());
+    let path = "/api/speech/transcriptions";
+    let wav = "RIFF\0\0\0\0WAVEsound";
+    let mut calls: FuturesUnordered<_> = (0..7)
+        .map(|_| fixture.call(Method::POST, path, "", wav))
+        .collect();
+    let (status, body) = calls.next().await.unwrap();
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(body.contains("speech_busy"), "{body}");
+    release.add_permits(6);
+    while let Some((status, body)) = calls.next().await {
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 }

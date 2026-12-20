@@ -104,6 +104,7 @@ pub async fn put_speech(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
+    let seen = speech::changes();
     // A saved file that cannot be read must not block setting up a new one.
     let saved = stored(speech::load).await.unwrap_or_default();
     let (connection, seconds) = match speech::connect(request, saved).await {
@@ -111,8 +112,15 @@ pub async fn put_speech(
         Err(e) => return e.into_response(),
     };
     let described = describe(&connection);
-    if let Err(response) = stored(move || speech::save(&connection)).await {
-        return response;
+    match stored(move || speech::save(&connection, seen)).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return api_error_with_code_header(
+                ApiErrorCode::SpeechChanged,
+                "The speech connection was changed meanwhile. Try again",
+            )
+        }
+        Err(response) => return response,
     }
     tracing::info!(target: "http.api.speech", "speech connection saved");
     Json(json!({ "connection": described, "seconds": seconds })).into_response()
