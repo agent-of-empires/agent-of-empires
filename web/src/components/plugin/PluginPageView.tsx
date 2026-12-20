@@ -232,10 +232,9 @@ export function PluginPageView({
     refused?: boolean;
   } | null>(null);
   const [lost, setLost] = useState(false);
-  // Each keyed by its frame or attempt, so the next one starts hidden and unexpired.
+  // Each keyed by its frame, so the next one starts hidden and unexpired.
   const [loadedNonce, setLoadedNonce] = useState<string | null>(null);
-  const [stalledAttempt, setStalledAttempt] = useState<number | null>(null);
-  const stalled = stalledAttempt === attempt;
+  const [stalledNonce, setStalledNonce] = useState<string | null>(null);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   // A frame's second load is a new document behind the same window, so it no longer holds the handshake.
   const loads = useRef(0);
@@ -254,7 +253,9 @@ export function PluginPageView({
   const webLinks = ticket?.webLinks ?? false;
   // A withdrawn permission ends with its document; a new one waits for the page's own reload.
   if (webLinks && !opensLinks) setAttempt(attempt + 1);
-  const loaded = !!ticket && loadedNonce === ticket.nonce;
+  const frameNonce = ticket?.nonce ?? null;
+  const loaded = !!ticket && loadedNonce === frameNonce;
+  const stalled = !!ticket && stalledNonce === frameNonce;
   const revision = page?.revision;
   // Without a revision the file could not be read, or the Daemon is an older one.
   const newFile = !!ticket?.revision && !!revision && ticket.revision !== revision;
@@ -402,15 +403,14 @@ export function PluginPageView({
       cancelled = true;
       // The ticket may work only once, so a plugin that comes back starts over.
       setMinted(null);
-      setStalledAttempt(null);
     };
   }, [pageUrl, attempt]);
 
   useEffect(() => {
     if (!framing || loaded) return;
-    const timer = setTimeout(() => setStalledAttempt(attempt), FRAME_LOAD_TIMEOUT_MS);
+    const timer = setTimeout(() => setStalledNonce(frameNonce), FRAME_LOAD_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [framing, loaded, attempt]);
+  }, [framing, loaded, frameNonce]);
 
   // Installed before the frame exists, so a page's handshake cannot beat it.
   useEffect(() => {
