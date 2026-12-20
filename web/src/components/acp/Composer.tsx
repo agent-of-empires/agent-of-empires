@@ -2,10 +2,10 @@
 // `/` command trigger popovers, attachments, queue recall, and draft persistence.
 
 import { ComposerPrimitive } from "@assistant-ui/react";
-import { BUTTON_INLINE, MENU } from "../../lib/surfaces";
+import { BUTTON_INLINE, MENU, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useSyncExternalStore } from "react";
-import { AtSign, Mic, Paperclip, Pencil, Slash } from "lucide-react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { AtSign, Mic, Paperclip, Pencil, Plus, Slash } from "lucide-react";
 
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
@@ -25,7 +25,7 @@ import {
   getPendingSwitchAgent,
   subscribePendingSwitchAgent,
 } from "../../lib/switchAgentTrigger";
-import { PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
+import { PluginComposerActionRows, PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
 import { composerDraftOperation, type ComposerDraftOperation } from "../plugin/composerDraftOperation";
 import {
   AttachmentChips,
@@ -54,7 +54,7 @@ import {
   IOS_ACCESSORY_BAR_PX,
 } from "./composerInput";
 import { SessionConfigControls, type ModelDefaultTarget } from "./SessionConfigControls";
-import { MobileComposerControls } from "./MobileComposerControls";
+import { ComposerSheet, MobileComposerControls } from "./MobileComposerControls";
 import { buildMobileOptionRows } from "./mobileComposerOptions";
 import { SwitchAgentModal } from "./SwitchAgentModal";
 import {
@@ -176,6 +176,7 @@ export function Composer(props: Props) {
     (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
   const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
+  const [addSheetOpen, setAddSheetOpen] = useState(false);
   const phoneOptionsSheet =
     phoneLayout &&
     buildMobileOptionRows({
@@ -466,7 +467,7 @@ export function Composer(props: Props) {
               </div>
             )}
 
-            {/* The left cluster wraps rather than scrolls, which would clip the upward model dropdown. */}
+            {/* The left cluster wraps on desktop rather than scrolls, which would clip the upward model dropdown. */}
             <div
               data-testid="composer-footer"
               className={`flex flex-wrap items-end gap-y-1 border-t border-surface-800/60 pb-2 pt-1.5 ${
@@ -474,37 +475,47 @@ export function Composer(props: Props) {
               }`}
             >
               <div
-                className={`flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-y-1 ${
-                  phoneLayout ? "gap-x-px" : "gap-x-1"
-                }`}
+                className={
+                  phoneLayout
+                    ? "flex min-w-0 flex-1 basis-0 flex-nowrap items-center gap-x-px"
+                    : "flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-x-1 gap-y-1"
+                }
               >
-                <ToolbarButton
-                  icon={<AtSign className="h-3.5 w-3.5" />}
-                  label="Add file context (@)"
-                  hint={phoneLayout ? undefined : "@"}
-                  phone={phoneLayout}
-                  onClick={() => insertAtCaret(taRef, "@")}
-                />
-                <ToolbarButton
-                  icon={<Slash className="h-3.5 w-3.5" />}
-                  label="Slash command (/)"
-                  hint={phoneLayout ? undefined : "/"}
-                  phone={phoneLayout}
-                  onClick={() => insertAtCaret(taRef, "/")}
-                />
-                <ToolbarButton
-                  icon={<Paperclip className="h-3.5 w-3.5" />}
-                  phone={phoneLayout}
-                  label={
-                    attachments.enabled
-                      ? "Attach files (image / audio / resource)"
-                      : promptCapabilities
-                        ? "This agent does not accept attachments"
-                        : "Waiting for agent capabilities…"
-                  }
-                  disabled={!attachments.enabled}
-                  onClick={() => fileInputRef.current?.click()}
-                />
+                {phoneLayout ? (
+                  <ToolbarButton
+                    icon={<Plus className="h-3.5 w-3.5" />}
+                    label="Add to your message"
+                    phone
+                    onClick={() => setAddSheetOpen(true)}
+                  />
+                ) : (
+                  <>
+                    <ToolbarButton
+                      icon={<AtSign className="h-3.5 w-3.5" />}
+                      label="Add file context (@)"
+                      hint="@"
+                      onClick={() => insertAtCaret(taRef, "@")}
+                    />
+                    <ToolbarButton
+                      icon={<Slash className="h-3.5 w-3.5" />}
+                      label="Slash command (/)"
+                      hint="/"
+                      onClick={() => insertAtCaret(taRef, "/")}
+                    />
+                    <ToolbarButton
+                      icon={<Paperclip className="h-3.5 w-3.5" />}
+                      label={
+                        attachments.enabled
+                          ? "Attach files (image / audio / resource)"
+                          : promptCapabilities
+                            ? "This agent does not accept attachments"
+                            : "Waiting for agent capabilities…"
+                      }
+                      disabled={!attachments.enabled}
+                      onClick={() => fileInputRef.current?.click()}
+                    />
+                  </>
+                )}
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -585,7 +596,9 @@ export function Composer(props: Props) {
               </div>
 
               <div data-testid="composer-actions" className="ml-auto flex shrink-0 items-center gap-2">
-                <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
+                {!phoneLayout && (
+                  <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
+                )}
                 {turnActive ? (
                   <>
                     <StopButton />
@@ -636,7 +649,109 @@ export function Composer(props: Props) {
         onPrefill={loadText}
         trigger="manual"
       />
+      {phoneLayout && addSheetOpen && (
+        <AddToMessageSheet
+          attachAvailable={attachments.enabled}
+          attachDetail={attachDetail(promptCapabilities)}
+          onAttach={() => {
+            setAddSheetOpen(false);
+            fileInputRef.current?.click();
+          }}
+          onMention={() => {
+            setAddSheetOpen(false);
+            insertAtCaret(taRef, "@");
+          }}
+          onCommand={() => {
+            setAddSheetOpen(false);
+            insertAtCaret(taRef, "/");
+          }}
+          sessionId={sessionId}
+          getSnapshot={() => pluginSnapshot(client, taRef)}
+          onClose={() => setAddSheetOpen(false)}
+        />
+      )}
     </div>
+  );
+}
+
+function attachDetail(caps: PromptCapabilities | null): string {
+  if (!caps) return "Waiting for agent capabilities…";
+  const kinds: string[] = [];
+  if (caps.image) kinds.push("images");
+  if (caps.audio) kinds.push("audio");
+  if (caps.embeddedContext) kinds.push("files");
+  if (kinds.length === 0) return "This agent does not accept attachments";
+  return `Photo, camera or file · ${kinds.join(", ")}`;
+}
+
+function AddToMessageSheet({
+  attachAvailable,
+  attachDetail: detail,
+  onAttach,
+  onMention,
+  onCommand,
+  sessionId,
+  getSnapshot,
+  onClose,
+}: {
+  attachAvailable: boolean;
+  attachDetail: string;
+  onAttach: () => void;
+  onMention: () => void;
+  onCommand: () => void;
+  sessionId: string;
+  getSnapshot: () => { text: string; selectionStart: number; selectionEnd: number };
+  onClose: () => void;
+}) {
+  const rows = [
+    {
+      id: "attach",
+      icon: <Paperclip className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
+      label: "Attach",
+      detail,
+      disabled: !attachAvailable,
+      onClick: onAttach,
+    },
+    {
+      id: "mention",
+      icon: <AtSign className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
+      label: "Mention a file",
+      detail: "From the workspace · @",
+      disabled: false,
+      onClick: onMention,
+    },
+    {
+      id: "command",
+      icon: <Slash className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
+      label: "Run a command",
+      detail: "Slash commands · /",
+      disabled: false,
+      onClick: onCommand,
+    },
+  ];
+  return (
+    <ComposerSheet title="Add to your message" label="Add to your message" testId="add-sheet" onClose={onClose}>
+      <p className="px-1 pb-2 text-meta text-text-secondary">You can also type @ or / in the message.</p>
+      <div role="group" aria-label="Add to your message" className="flex flex-col gap-1">
+        {rows.map((row) => (
+          <button
+            key={row.id}
+            type="button"
+            data-testid={`mobile-add-${row.id}`}
+            disabled={row.disabled}
+            onClick={row.onClick}
+            className={`${MENU_OPTION_ROW} rounded-lg ${row.disabled ? "opacity-50" : ""}`}
+          >
+            {row.icon}
+            <span className="min-w-0 flex-1">
+              <span className="block font-medium text-text-primary">{row.label}</span>
+              <span className="block text-meta text-text-secondary">{row.detail}</span>
+            </span>
+          </button>
+        ))}
+      </div>
+      <PluginComposerActionRows sessionId={sessionId} getSnapshot={getSnapshot} />
+    </ComposerSheet>
   );
 }
 

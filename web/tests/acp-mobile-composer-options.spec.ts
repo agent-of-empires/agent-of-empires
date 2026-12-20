@@ -79,6 +79,8 @@ async function openPhoneComposer(
     title: "phone-composer-options",
     sessionFields: { acp_agent: "claude" },
     initialEvents: [
+      { AcpSessionAssigned: { acp_session_id: "acp-story" } },
+      { PromptCapabilities: { image: true, audio: false, embedded_context: true, steering: false } },
       snapshot(),
       { AuthStatusUpdated: { status: authStatus } },
       usageUpdated({ used: 100_000, size: 200_000, cost: null }),
@@ -127,10 +129,13 @@ test("the phone footer keeps mode and options in compact chips on one row", asyn
   expect(footerBox.height).toBeLessThan(60);
   expect(modeBox.height).toBeGreaterThanOrEqual(44);
   expect(optionsBox.height).toBeGreaterThanOrEqual(44);
-  for (const name of ["Add file context (@)", "Slash command (/)"]) {
+  for (const name of ["Add to your message", "Voice mode"]) {
     const box = (await page.getByRole("button", { name }).boundingBox())!;
     expect(box.height).toBeGreaterThanOrEqual(44);
     expect(box.width).toBeGreaterThanOrEqual(44);
+  }
+  for (const name of ["Add file context (@)", "Slash command (/)", /Attach files/]) {
+    await expect(page.getByRole("button", { name })).toHaveCount(0);
   }
   expect(Math.abs(modeBox.y - optionsBox.y)).toBeLessThan(6);
   expect(modeBox.y + modeBox.height).toBeGreaterThan(sendBox.y);
@@ -276,6 +281,109 @@ test("the sign-in panel stays inside the viewport over a one-row Options sheet",
     const box = (await locator.boundingBox())!;
     expect(box.y).toBeGreaterThanOrEqual(0);
     expect(box.y + box.height).toBeLessThanOrEqual(viewport.height);
+  }
+});
+
+test("the + sheet groups attach, mention and command, and puts the trigger at the caret", async ({ page }) => {
+  await openPhoneComposer(page);
+  const trigger = page.getByRole("button", { name: "Add to your message" });
+  await trigger.tap();
+  const sheet = page.getByRole("dialog", { name: "Add to your message" });
+  await expect(sheet).toBeVisible();
+  await expect(sheet).toContainText("You can also type @ or / in the message.");
+  await expect(sheet.getByTestId("mobile-add-attach")).toContainText("Photo, camera or file · images, files");
+  await expect(sheet.locator("select, input, textarea")).toHaveCount(0);
+
+  const chooser = page.waitForEvent("filechooser");
+  await sheet.getByTestId("mobile-add-attach").tap();
+  await (await chooser).setFiles({ name: "note.txt", mimeType: "text/plain", buffer: Buffer.from("hello") });
+  await expect(sheet).toBeHidden();
+  await expect(page.getByText("note.txt", { exact: true })).toBeVisible();
+
+  const box = page.getByRole("textbox", { name: /Send a message/i });
+  await trigger.tap();
+  await page.getByTestId("mobile-add-mention").tap();
+  await expect(sheet).toBeHidden();
+  await expect(box).toHaveValue("@");
+
+  await trigger.tap();
+  await page.getByTestId("mobile-add-command").tap();
+  await expect(box).toHaveValue("@ /");
+  await expect(box).toBeFocused();
+});
+
+test("an open sheet sits on body, so the composer collapse toggle cannot cover it", async ({ page }) => {
+  await openPhoneComposer(page);
+  const trigger = page.getByRole("button", { name: "Add to your message" });
+  await trigger.tap();
+  const sheet = page.getByRole("dialog", { name: "Add to your message" });
+  await expect(sheet).toBeVisible();
+  expect(
+    await sheet.evaluate((el) => el.parentElement?.parentElement === document.body && el.closest("[inert]") === null),
+  ).toBe(true);
+
+  const toggle = page.getByTestId("composer-collapse-toggle");
+  const box = (await toggle.boundingBox())!;
+  await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(sheet).toBeHidden();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await trigger.tap();
+  await expect(sheet).toBeVisible();
+});
+
+test("a long mode name and a running turn keep the phone footer on one row", async ({ page }) => {
+  const modeOptions = [
+    { value: "code", name: "Code" },
+    { value: "bypass", name: "Bypass Permissions" },
+  ];
+  let mode = "code";
+  const options = () => configOptionsUpdated([{ ...MODE, current_value: mode, options: modeOptions }]);
+  const mock = await mockAcpSession(page, {
+    title: "phone-footer-fit",
+    sessionFields: { acp_agent: "claude" },
+    initialEvents: [
+      { AcpSessionAssigned: { acp_session_id: "acp-story" } },
+      { PromptCapabilities: { image: true, audio: false, embedded_context: true, steering: false } },
+      options(),
+      { AuthStatusUpdated: { status: { kind: "account", label: "Claude Max", account: { plan: "max" } } } },
+    ],
+    onConfigOption: (body) => {
+      if (body.config_id === "mode") mode = body.value;
+      return [options()];
+    },
+  });
+  await page.route("**/api/sessions/*/acp-default-model", (r) =>
+    r.fulfill({ json: { profile: "default", agent_key: "claude", model: null, pinned: false } }),
+  );
+  await page.route("**/api/sessions/*/acp/prompt", () => {});
+  await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+
+  await page.getByTestId("composer-mode-chip").tap();
+  await page.getByTestId("mobile-mode-option-bypass").tap();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("composer-mode-chip")).toContainText("Bypass Permissions");
+
+  const box = page.getByRole("textbox", { name: /Send a message/i });
+  await box.fill("hello");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Queue follow-up message" })).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+
+  const footer = page.getByTestId("composer-footer");
+  expect((await footer.boundingBox())!.height).toBeLessThan(60);
+  expect(await footer.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+  for (const control of [
+    page.getByTestId("composer-mode-chip"),
+    page.getByTestId("composer-options-chip"),
+    page.getByRole("button", { name: "Add to your message" }),
+    page.getByRole("button", { name: "Stop", exact: true }),
+    page.getByRole("button", { name: "Queue follow-up message" }),
+  ]) {
+    const bounds = (await control.boundingBox())!;
+    expect(bounds.x).toBeGreaterThanOrEqual(0);
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(page.viewportSize()!.width);
   }
 });
 

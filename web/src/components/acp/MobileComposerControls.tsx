@@ -2,6 +2,7 @@
 // Options chip, each opening a bottom sheet sized for touch.
 
 import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { ChevronDown, ChevronUp, ShieldCheck } from "lucide-react";
 
 import { useFocusTrap } from "../../hooks/useFocusTrap";
@@ -42,7 +43,7 @@ interface Props {
   signIn?: SignInContext;
 }
 
-function ComposerSheet({
+export function ComposerSheet({
   title,
   label,
   testId,
@@ -73,7 +74,8 @@ function ComposerSheet({
   useLayoutEffect(() => {
     ref.current?.focus({ preventScroll: true });
   }, []);
-  return (
+  // On body, so the composer's sticky wrapper and its collapse tab neither stack over the sheet nor make it inert.
+  return createPortal(
     <div className="fixed inset-0 z-40 flex flex-col justify-end">
       <div
         className={`absolute inset-0 ${BACKDROP}`}
@@ -101,7 +103,8 @@ function ComposerSheet({
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-[max(12px,env(safe-area-inset-bottom))]">{children}</div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -440,7 +443,7 @@ export function MobileComposerControls({
           aria-label={`Mode: ${currentMode.name}`}
           onClick={() => open("mode")}
           className={[
-            "inline-flex min-h-11 min-w-11 max-w-[7rem] shrink-0 items-center gap-1 rounded-md border px-1.5 py-1 text-[11px] font-medium",
+            "inline-flex min-h-11 min-w-11 max-w-[7rem] shrink items-center gap-1 rounded-md border px-1.5 py-1 text-[11px] font-medium",
             "transition-colors",
             modeTone(channel.activeId).chip,
           ].join(" ")}
