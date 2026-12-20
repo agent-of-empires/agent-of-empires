@@ -87,7 +87,7 @@ describe("isQuickTunnelHost", () => {
 
 describe("ReplacedBinaryBanner content", () => {
   it.each<[string, Partial<ReplacedBinaryStatus>, boolean, RegExp[], boolean]>([
-    ["versions differ", {}, true, [/out of date/i, /1\.23\.0/, /1\.22\.1/, /sessions.*keep running/i], true],
+    ["versions differ", {}, true, [/out of date/i, /1\.23\.0/, /1\.22\.1/], true],
     [
       "same versions",
       { app_version: "1.22.1", schema_version: 41, daemon_schema_version: 40 },
@@ -102,6 +102,8 @@ describe("ReplacedBinaryBanner content", () => {
   ])("%s", (_name, overrides, restartable, texts, hasButton) => {
     const { container } = mount(overrides, restartable);
     for (const text of texts) expect(container.textContent).toMatch(text);
+    const text = container.textContent ?? "";
+    expect(/sessions keep running/i.test(text)).toBe(!text.includes("aoe serve --restart"));
     expect(restartButton() !== null).toBe(hasButton);
     expect(screen.queryByRole("button", { name: /dismiss|close/i })).toBeNull();
   });

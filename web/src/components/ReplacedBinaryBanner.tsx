@@ -81,6 +81,7 @@ export function ReplacedBinaryBanner({
   };
 
   const canRestartHere = restartable && status.can_restart;
+  const offersCommand = !status.restarting && !canRestartHere;
   const lineClass = "flex flex-wrap items-center gap-x-2 gap-y-1.5";
 
   return (
@@ -97,7 +98,7 @@ export function ReplacedBinaryBanner({
           <div data-banner-line className={lineClass}>
             <span>
               Out of date: <span className="font-mono">{versions(status, daemonVersion)}</span>. A newer aoe binary
-              replaced the one this Daemon runs. Sessions keep running.
+              replaced the one this Daemon runs.{!offersCommand && " Sessions keep running."}
             </span>
           </div>
           {status.restart_failure && (
@@ -118,7 +119,13 @@ export function ReplacedBinaryBanner({
             <div data-banner-line className={lineClass}>
               <span>Restarting…</span>
             </div>
-          ) : canRestartHere ? (
+          ) : offersCommand ? (
+            <div data-banner-line className={lineClass}>
+              <span>On the machine running AoE, restart it with the new binary:</span>
+              <CopyCommand command={RESTART_COMMAND} />
+              <span>or through its service manager.</span>
+            </div>
+          ) : (
             <div data-banner-line className={lineClass}>
               {asking ? (
                 <>
@@ -142,12 +149,6 @@ export function ReplacedBinaryBanner({
                   Restart
                 </button>
               )}
-            </div>
-          ) : (
-            <div data-banner-line className={lineClass}>
-              <span>On the machine running AoE, restart it with the new binary:</span>
-              <CopyCommand command={RESTART_COMMAND} />
-              <span>or through its service manager.</span>
             </div>
           )}
         </div>
