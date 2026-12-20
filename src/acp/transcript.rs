@@ -1280,8 +1280,12 @@ impl TranscriptModel {
         self.push(format!("notice-{seq}"), TranscriptRowKind::Notice, text)
     }
 
-    /// Every event but a chunk of its kind ends the open message or thought.
+    /// Every event but a chunk of its kind ends the open message or thought,
+    /// except a failed handoff, which only labels an earlier prompt.
     fn close_groups(&mut self, event: &Event) {
+        if matches!(event, Event::PromptHandoffFailed { .. }) {
+            return;
+        }
         if !matches!(event, Event::AgentMessageChunk { .. }) {
             self.open_message_group = None;
         }
@@ -2626,6 +2630,33 @@ mod tests {
         assert_eq!(msgs[0].text, "Hello");
         assert_eq!(msgs[0].group_id, msgs[1].group_id);
         assert_ne!(msgs[1].group_id, msgs[2].group_id);
+
+        // A failed handoff stored late labels its prompt without splitting the
+        // reply or thought it lands in, folded live or as a page's prefix.
+        let thought = |text: &str| Event::AgentThoughtChunk {
+            text: text.into(),
+            message_id: None,
+        };
+        for streamed in [
+            [chunk("one "), chunk("more")],
+            [thought("one "), thought("more")],
+        ] {
+            let log = [
+                prompt("lost"),
+                streamed[0].clone(),
+                crate::acp::state::test_support::handoff_failed(1),
+                streamed[1].clone(),
+            ];
+            let m = fold(log.clone());
+            assert!(m.rows()[0].handoff_failure.is_some());
+            assert_eq!(m.rows()[1].group_id, m.rows()[2].group_id);
+            let mut prefix = TranscriptModel::new();
+            for (seq, event) in (1..).zip(&log[..3]) {
+                prefix.observe_prior(seq, event);
+            }
+            prefix.apply_event(4, &log[3]);
+            assert_eq!(prefix.rows()[0].group_id, m.rows()[1].group_id);
+        }
 
         // A synthesized resume prompt (#3028, #4040) renders no row but still
         // opens the turn.

@@ -441,6 +441,9 @@ fn chunk_run_before(
     loop {
         let page = store.replay_page_before(session_id, cursor, Some(batch));
         for (seq, event) in page.events.into_iter().rev() {
+            if matches!(event, Event::PromptHandoffFailed { .. }) {
+                continue;
+            }
             if kind(&event) != kind(first) {
                 run.reverse();
                 return run;
@@ -1170,6 +1173,20 @@ done
                 row.id
             );
         }
+    }
+
+    /// A page without stored grouping reads the reply it continues from the log.
+    #[test]
+    fn a_failed_handoff_does_not_end_the_run_a_page_continues() {
+        let log = numbered(vec![
+            prompt("lost"),
+            agent_message("one ", None),
+            crate::acp::state::test_support::handoff_failed(1),
+            agent_message("reply", None),
+        ]);
+        let (state, id) = state_with_log(&log);
+        let run = chunk_run_before(&state.acp_event_store, &id, 4, &log[3].1, 1);
+        assert_eq!(run.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [2]);
     }
 
     #[tokio::test]
