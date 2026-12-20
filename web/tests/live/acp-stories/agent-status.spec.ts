@@ -69,6 +69,7 @@ test("a rate_limit primitive from a proxied agent parks the turn with its reset"
     _meta: {
       aoe: {
         v: 4,
+        key: "rate-limit-1",
         rate_limit: {
           status: "rejected",
           resets_at: new Date(reset * 1000).toISOString(),
@@ -85,6 +86,28 @@ test("a rate_limit primitive from a proxied agent parks the turn with its reset"
   await openStructuredView(page, serve, sessionId, "keep working on the task");
   await expect(page.getByTestId("usage-limit-banner")).toBeVisible({ timeout: 15_000 });
   await expectResetBanner(page, reset, 15_000);
+});
+
+test("a turn_error primitive from a proxied agent shows sign-in steps for an error that names no login", async ({
+  page,
+  spawnServe,
+}) => {
+  const authRequired = {
+    ...chunk("Checking credentials."),
+    _meta: {
+      aoe: { v: 4, key: "turn-error-1", ephemeral: true, turn_error: { kind: "auth_required", message: "Sign in" } },
+    },
+  };
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "auth-primitive",
+    fakeAcpScript: {
+      ...script({ updates: [authRequired], error: { code: -32603, message: "Internal error" } }),
+      proxy: { handles: ["turn_error"] },
+    },
+  });
+  await openStructuredView(page, serve, sessionId, "do the task");
+  // The profile's sign-in steps render in the banner; assert the wording, not the agent's command.
+  await expect(page.getByTestId("startup-error-banner")).toContainText("isn't signed in", { timeout: 15_000 });
 });
 
 const planItems = (planId: string, ...titles: string[]) => ({
