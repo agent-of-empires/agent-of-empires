@@ -2039,13 +2039,18 @@ impl AcpState {
             self.compaction_tool_id = Some(tool_call.id.clone());
         }
         match self.in_flight_tool.as_mut() {
-            // A repeated start frame for the same call keeps diffs an update already attached.
+            // A repeated start frame for the same call keeps the diffs, parent and memory
+            // recall an earlier frame attached.
             Some(existing) if existing.id == tool_call.id => {
                 let diffs = std::mem::take(&mut existing.diffs);
+                let parent = existing.parent_tool_call_id.take();
+                let recall = existing.memory_recall.take();
                 *existing = tool_call;
                 if existing.diffs.is_empty() {
                     existing.diffs = diffs;
                 }
+                existing.parent_tool_call_id = existing.parent_tool_call_id.take().or(parent);
+                existing.memory_recall = existing.memory_recall.take().or(recall);
             }
             _ => self.in_flight_tool = Some(tool_call),
         }

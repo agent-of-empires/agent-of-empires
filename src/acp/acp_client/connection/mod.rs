@@ -475,6 +475,7 @@ pub(super) async fn run_connection_task<W, R>(
                                 shared.event_tx.clone(),
                                 pending,
                                 profile,
+                                shared.aoe.handled(),
                                 shared.tool_context_cache.clone(),
                                 Some(guard),
                             )

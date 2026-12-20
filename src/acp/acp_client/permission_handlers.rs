@@ -2,6 +2,7 @@
 //! from the approval policy or by asking the user.
 
 use crate::acp::agent_profiles;
+use crate::acp::aoe_meta::{Handled, Primitive};
 use crate::acp::approvals::{
     is_choice_list, ApprovalDecision, ApprovalOption, ApprovalOptionKind, Nonce,
 };
@@ -146,6 +147,7 @@ pub(super) async fn handle_permission_request(
     event_tx: mpsc::Sender<Event>,
     pending: PendingResponders,
     profile: &'static agent_profiles::AgentProfile,
+    handled: Handled,
     tool_context_cache: ToolContextCache,
     admission: Option<RwLockReadGuard<'_, ()>>,
 ) -> Result<RequestPermissionResponse, agent_client_protocol::Error> {
@@ -189,7 +191,10 @@ pub(super) async fn handle_permission_request(
             .unwrap_or_else(|| "other".into()),
         args_preview,
         started_at: crate::time::Timestamp::now(),
-        parent_tool_call_id: profile.parent_tool_use_id_from_meta(&request.tool_call.meta),
+        // A claimed parent belongs to the proxy's start frame; the reducer keeps it.
+        parent_tool_call_id: (!handled.contains(Primitive::ParentToolCall))
+            .then(|| profile.parent_tool_use_id_from_meta(&request.tool_call.meta))
+            .flatten(),
         memory_recall: None,
         diffs: Vec::new(),
     };
@@ -531,6 +536,7 @@ mod tests {
             event_tx,
             pending.clone(),
             &crate::acp::agent_profiles::GEMINI,
+            Handled::default(),
             cache,
             None,
         ));
@@ -612,6 +618,7 @@ mod tests {
                 event_tx,
                 pending,
                 &crate::acp::agent_profiles::CLAUDE,
+                Handled::default(),
                 cache,
                 None,
             ));
