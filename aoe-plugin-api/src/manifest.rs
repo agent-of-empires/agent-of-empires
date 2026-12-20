@@ -1751,6 +1751,40 @@ fn validate_agent_extension(
     }
 }
 
+/// A store names a directory under the home and a variable that relocates it.
+fn validate_agent_store(
+    i: usize,
+    store: &crate::agent_integration::AgentStoreDeclaration,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    check: &mut impl FnMut(bool, String),
+) {
+    check(
+        declaration_config_dir_var_ok(&store.config_dir_env),
+        format!(
+            "agent_integrations[{i}].store.config_dir_env must be a non-credential environment variable name"
+        ),
+    );
+    check(
+        !integration
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.env.contains_key(&store.config_dir_env)),
+        format!("agent_integrations[{i}].store.config_dir_env must not also be a launch.env key"),
+    );
+    check(
+        declaration_rel_path_ok(&store.default_dir),
+        format!(
+            "agent_integrations[{i}].store.default_dir must be a relative directory inside the home directory"
+        ),
+    );
+    check(
+        store.pin_per_conversation,
+        format!(
+            "agent_integrations[{i}].store.pin_per_conversation must be true; the host has no unpinned store route"
+        ),
+    );
+}
+
 /// Sandbox mounts name plain relative paths and host-owned seeds, so a plugin
 /// cannot reach outside the home directory or plant credential content.
 fn validate_agent_sandbox_mounts(
@@ -1916,6 +1950,7 @@ fn validate_agent_declaration(
         && integration.trust.is_none()
         && integration.extension.is_none()
         && integration.sandbox_mounts.is_empty()
+        && integration.store.is_none()
     {
         return;
     }
@@ -1936,6 +1971,9 @@ fn validate_agent_declaration(
         validate_agent_extension(i, extension, integration, check);
     }
     validate_agent_sandbox_mounts(i, integration, check);
+    if let Some(store) = &integration.store {
+        validate_agent_store(i, store, integration, check);
+    }
     check(
         !integration.hooks_and_trust_overlap(),
         format!(
@@ -2632,7 +2670,8 @@ impl PluginManifest {
                         && integration.hooks.is_none()
                         && integration.trust.is_none()
                         && integration.extension.is_none()
-                        && integration.sandbox_mounts.is_empty()),
+                        && integration.sandbox_mounts.is_empty()
+                        && integration.store.is_none()),
                 format!("agent_integrations[{i}] declarations require api_version >= 21"),
             );
             check(
@@ -2706,6 +2745,10 @@ impl PluginManifest {
             check(
                 self.api_version >= 55 || integration.sandbox_mounts.is_empty(),
                 format!("agent_integrations[{i}].sandbox_mounts requires api_version >= 55"),
+            );
+            check(
+                self.api_version >= 63 || integration.store.is_none(),
+                format!("agent_integrations[{i}].store requires api_version >= 63"),
             );
             if let Some(profile) = &integration.profile {
                 check(
