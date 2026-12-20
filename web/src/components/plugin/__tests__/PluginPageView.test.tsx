@@ -383,6 +383,7 @@ describe("PluginPageView", () => {
       data: {
         readOnly: false,
         cityhall: false,
+        pageUpdated: false,
         pluginId: "acme.kit",
         pageId: "board",
         bridgeVersion: 1,
@@ -490,6 +491,45 @@ describe("PluginPageView", () => {
     rerender(<Host />);
     expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
     expect(h.mint).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells an open page of a new version, and swaps the frame with its session when the page asks", async () => {
+    h.pages = [{ ...board, revision: "one" }];
+    const { frame, port, request, rerender } = await readyFrame();
+    const updated = () => pushes(port, "context").map((c) => c.pageUpdated);
+    const reload = async () => {
+      await request({ aoeBridge: 1, id: "n", method: "reload" });
+      return port.postMessage.mock.calls.at(-1)![0].error?.code;
+    };
+    await request(openSession("s"));
+    expect(await reload()).toBe("failed");
+    expect(h.mint).toHaveBeenCalledTimes(1);
+
+    h.pages = [{ ...board, revision: "two" }];
+    rerender(<Host />);
+    expect(updated()).toEqual([false, true]);
+    h.mint.mockResolvedValueOnce(null);
+    expect(await reload()).toBe("failed");
+    expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
+
+    const session = screen.getByText("session s");
+    await reload();
+    const next = screen.getByTestId("plugin-page-frame") as HTMLIFrameElement;
+    expect(next).not.toBe(frame);
+    expect(next.src).not.toBe(frame.src);
+    expect(port.close).toHaveBeenCalled();
+    expect(screen.getByText("session s")).toBe(session);
+    fireEvent.load(next);
+    expect(next.classList).not.toContain("invisible");
+
+    const channel = fakePort();
+    const event = new MessageEvent("message", {
+      data: { aoeBridge: 1, id: "r", method: "ready", params: { nonce: new URL(next.src).hash.slice(1) } },
+      source: next.contentWindow,
+    });
+    Object.defineProperty(event, "ports", { value: [channel.port] });
+    act(() => void window.dispatchEvent(event));
+    expect(pushes(channel.port, "context").map((c) => c.pageUpdated)).toEqual([false]);
   });
 
   it("archives and trashes the target session, replying null or failed", async () => {

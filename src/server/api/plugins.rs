@@ -570,7 +570,10 @@ pub async fn plugin_ui_state(
     } else {
         crate::session::Config::default()
     };
-    let pages: Vec<_> = registry.active().flat_map(|p| p.pages(&config)).collect();
+    let pages: Vec<_> = registry
+        .active()
+        .flat_map(|p| p.pages(&config, &registry))
+        .collect();
     let terminal_pages = enabled().flat_map(|p| p.terminal_pages(&config)).collect();
     let terminal_pages = with_stopped_pages(&state, terminal_pages).await;
     let empty = || json!({ "entries": [], "notifications": [] });
@@ -3406,6 +3409,7 @@ id = "voice"
                 "placement": "header",
                 "split_view": false,
                 "hidden": false,
+                "revision": PluginManifest::hash_bytes(b"<p>acme.board</p>"),
             }])
         );
     }

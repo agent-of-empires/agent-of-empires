@@ -1,8 +1,9 @@
 //! Plugin registry: the compiled-in first-party plugins, the externally
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use aoe_plugin_api::{PluginManifest, TrustLevel};
+use aoe_plugin_api::{PluginManifest, TrustLevel, UiSlot};
 
 use super::featured::FeaturedIndex;
 use super::integrity;
@@ -106,6 +107,22 @@ pub(super) fn grant_covers(
 pub struct PluginRegistry {
     plugins: Vec<LoadedPlugin>,
     load_errors: Vec<String>,
+    /// The hash of each page's file, by page URL.
+    page_revisions: HashMap<String, String>,
+}
+
+fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
+    let pages = plugins.iter().flat_map(|p| {
+        let pages = p.manifest.ui.iter().filter(|u| u.slot == UiSlot::Page);
+        pages.map(move |u| (p, u))
+    });
+    pages
+        .filter_map(|(p, u)| {
+            let path = super::contributions::resolve_under_dir(p, u.entry.as_deref()?)?;
+            let hash = PluginManifest::hash_bytes(&std::fs::read(path).ok()?);
+            Some((super::view::page_url(p.id(), &u.id), hash))
+        })
+        .collect()
 }
 
 impl PluginRegistry {
@@ -114,6 +131,7 @@ impl PluginRegistry {
         Self {
             plugins,
             load_errors: Vec::new(),
+            page_revisions: HashMap::new(),
         }
     }
 
@@ -155,6 +173,7 @@ impl PluginRegistry {
         load_external(config, &featured, &mut plugins, &mut load_errors);
 
         Self {
+            page_revisions: page_revisions(&plugins),
             plugins,
             load_errors,
         }
@@ -174,6 +193,11 @@ impl PluginRegistry {
 
     pub fn load_errors(&self) -> &[String] {
         &self.load_errors
+    }
+
+    /// Changes when an update replaces the page's file; `None` when it could not be read.
+    pub fn page_revision(&self, page_url: &str) -> Option<&str> {
+        self.page_revisions.get(page_url).map(String::as_str)
     }
 }
 
