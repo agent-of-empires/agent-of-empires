@@ -709,7 +709,8 @@ const CAPTURE_EXISTS_API_VERSION: u32 = 64;
 /// Presence promotes the row's reserved binding so the conversation can be forked and
 /// resumed as known. Absence, for the launch the row last ran while it is stopped, makes the
 /// next launch start that id fresh instead of resuming it. Both need the row's reserved
-/// binding (reserved, or published by the sidecar) and the `launch_id` it last ran; a report that does not fit is refused with
+/// binding (reserved, or published by the sidecar) and the `launch_id` it last ran, and neither
+/// applies while a start is in progress; a report that does not fit is refused with
 /// `applied = false` and a reason.
 fn session_capture_exists(
     state: &HostApiState,
@@ -746,6 +747,9 @@ fn session_capture_exists(
             "this plugin does not own session-id capture for the session's tool",
         ));
     }
+    if !super::agent_integration::declares_preassign(&instance) {
+        return Ok(json!({ "applied": false, "reason": "unbound" }));
+    }
     let expected = instance.conversation_state();
     let reason = storage
         .update(|instances, _groups| {
@@ -776,6 +780,11 @@ fn session_capture_exists(
             }
             if super::agent_integration::active_launch(row) != Some(launch_id.as_str()) {
                 return Ok(Some("stale"));
+            }
+            if matches!(row.status, Status::Starting)
+                || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+            {
+                return Ok(Some("active"));
             }
             if exists {
                 row.unwritten_pin = None;
@@ -2367,6 +2376,22 @@ mod tests {
     }
 
     fn install_capture_plugin_at(plugin_id: &str, tool: &str, api_version: u32) {
+        let launch = |preassign: bool| {
+            if api_version < 62 {
+                return String::new();
+            }
+            format!(
+                "[agent_integrations.launch.resume]\nkind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"\n[agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\nhost = \"pane_scoped\"\nsandbox = \"unsupported\"\npreassign = {preassign}\n"
+            )
+        };
+        let plain = if api_version < 62 {
+            String::new()
+        } else {
+            format!(
+                "[[agent_integrations]]\ntool = \"plain-helper\"\ncommand = \"plain-helper\"\n[agent_integrations.session_id]\nmethod = \"plain-helper.session_id\"\n{}",
+                launch(false)
+            )
+        };
         let manifest = format!(
             r#"id = "{plugin_id}"
 name = "Capture"
@@ -2385,7 +2410,8 @@ command = "{tool}"
 
 [agent_integrations.session_id]
 method = "{tool}.session_id"
-"#
+{}{plain}"#,
+            launch(true)
         );
         let dir = crate::plugin::plugins_dir().unwrap().join(plugin_id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2680,6 +2706,12 @@ method = "{tool}.session_id"
             "capture-helper",
             crate::session::Status::Running,
         );
+        let starting = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Starting,
+        );
+        let plain = seed_reserved(tmp.path(), "plain-helper", crate::session::Status::Stopped);
         let other = seed_reserved(tmp.path(), "other-tool", crate::session::Status::Stopped);
         let unbound = seed_row(tmp.path(), "capture-helper", &|inst| {
             inst.status = crate::session::Status::Stopped;
@@ -2709,16 +2741,21 @@ method = "{tool}.session_id"
             crate::session::Status::Stopped,
         );
         storage_update_provenance(&asserted, crate::session::ConversationProvenance::Asserted);
-        for (id, launch, reason) in [
-            (&running, "launch-1", "active"),
-            (&stopped, "launch-0", "stale"),
+        for (id, launch, exists, reason) in [
+            (&running, "launch-1", false, "active"),
+            (&stopped, "launch-0", false, "stale"),
+            (&starting, "launch-1", true, "active"),
+            (&starting, "launch-1", false, "active"),
+            (&plain, "launch-1", true, "unbound"),
+            (&plain, "launch-1", false, "unbound"),
         ] {
             assert_eq!(
-                report(&state, id, launch, false).unwrap(),
+                report(&state, id, launch, exists).unwrap(),
                 json!({ "applied": false, "reason": reason })
             );
             assert!(row(id).unwritten_pin.is_none());
         }
+        assert!(!row(&starting).agent_session_binding.unwrap().is_known());
 
         assert_eq!(
             report(&state, &stopped, "launch-1", false).unwrap(),
