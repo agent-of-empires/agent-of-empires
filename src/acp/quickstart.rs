@@ -46,7 +46,7 @@ impl Detection {
         let mut present_agents: Vec<String> = registry
             .list()
             .into_iter()
-            .filter(|(_, spec)| crate::acp::command_lookup::command_present(&spec.command))
+            .filter(|(_, spec)| crate::acp::command_lookup::command_present(spec))
             .map(|(name, _)| name.clone())
             .collect();
         present_agents.sort();

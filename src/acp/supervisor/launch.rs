@@ -253,7 +253,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         }))
     }
 
-    async fn adapter_to_install(&self, config: &SpawnConfig) -> Option<&'static str> {
+    async fn adapter_to_install(
+        &self,
+        config: &SpawnConfig,
+    ) -> Option<crate::acp::adapters::AdapterRef> {
         if !self.installs_adapters {
             return None;
         }
@@ -347,7 +350,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             );
             // Dropping the install on Stop is safe: the blocking npm run finishes on its own
             // timeout, and the install lock serializes whatever starts next.
-            let install = crate::acp::acp_client::install_pinned_adapter(adapter);
+            let install = crate::acp::acp_client::install_pinned_adapter(&adapter);
             match await_resume(reservation.cancellation(), install).await {
                 Ok(Ok(())) => {
                     self.publish_next(

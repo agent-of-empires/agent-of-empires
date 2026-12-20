@@ -38,6 +38,7 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
             description: "test shim".into(),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         },
         config_path: cwd.clone(),
         cwd,

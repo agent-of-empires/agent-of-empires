@@ -1,6 +1,7 @@
 //! Host-normalized ACP agent: one shape for built-in rows and plugin declarations.
 
 use super::acp_client::{provider_env_denyreason, ProxyFailurePolicy, ProxySpec};
+use super::adapters::{AgentCli, PluginAdapter};
 use super::agent_compat::DeclaredCompat;
 use super::agent_registry::AgentSpec;
 use super::install_hints::env_allowlist_for;
@@ -100,6 +101,7 @@ impl ResolvedAcpAgent {
                 description: description.into(),
                 env_allowlist: (!allowlist.is_empty()).then(|| allowlist.clone()),
                 plugin_env: None,
+                plugin_adapter: None,
             },
             env: AcpEnv {
                 allowlist,
@@ -159,6 +161,25 @@ impl ResolvedAcpAgent {
             .map(|compat| DeclaredCompat::from_declared(Some(compat)))
             .transpose()?;
         let (command, args) = adapter_argv(tool, acp, bundled);
+        // Only a declared adapter is the plugin's own; without one the row keeps core's copy.
+        let plugin_adapter = acp.adapter.as_ref().map(|adapter| PluginAdapter {
+            plugin_id: plugin_id.to_string(),
+            plugin_dir: dir.to_path_buf(),
+            binary: command.clone(),
+            upstream_package: adapter.upstream_package.clone(),
+            upstream_pin: adapter.upstream_pin.clone(),
+            package_dir: adapter.package_dir.clone(),
+            agent_cli: adapter.agent_cli.as_ref().map(|cli| AgentCli {
+                binary: cli.binary.clone().into(),
+                env: cli.env.clone().into(),
+                display_name: cli
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| acp.display_name.clone())
+                    .into(),
+            }),
+            granted_digest: None,
+        });
         let failure_policy = match acp.failure_policy {
             AcpFailurePolicy::NeutralBoot => ProxyFailurePolicy::NeutralBoot,
             AcpFailurePolicy::Refuse => ProxyFailurePolicy::Refuse,
@@ -178,6 +199,7 @@ impl ResolvedAcpAgent {
                 description: format!("{} (plugin {plugin_id})", acp.display_name),
                 env_allowlist: (!env.allowlist.is_empty()).then(|| env.allowlist.clone()),
                 plugin_env: Some(env.clone()),
+                plugin_adapter,
             },
             env,
             compat: acp.compat.clone(),

@@ -38,6 +38,7 @@ fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> Spaw
             description: "session/delete shim".into(),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),

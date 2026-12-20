@@ -141,8 +141,10 @@ impl AcpError {
         reason: &super::resolve_command::Unresolved,
     ) -> Self {
         use super::resolve_command::Unresolved;
+        use crate::acp::adapters::AdapterRef;
         use crate::acp::state::AdapterUnavailable as Why;
         let command = config.spec.command.as_str();
+        let adapter = config.spec.adapter_ref();
         let unavailable = |reason: Why, message: String| AcpError::AdapterUnavailable {
             adapter: command.to_string(),
             reason,
@@ -164,19 +166,22 @@ impl AcpError {
                 ),
             ),
             Unresolved::NotInstalled => match crate::acp::adapters::prebuilt_dir() {
-                Some(dir) => unavailable(
+                Some(dir) if !matches!(adapter, Some(AdapterRef::Plugin(_))) => unavailable(
                     Why::NotInAdaptersDir,
                     format!(
                         "`{command}` isn't in AOE_ACP_ADAPTERS_DIR ({})",
                         dir.display()
                     ),
                 ),
-                None => unavailable(
+                _ => unavailable(
                     Why::AutoInstallOff,
                     format!(
                         "aoe's copy of `{command}` isn't installed, and \
-                         acp.auto_install_adapters is off. Install it with: aoe acp doctor \
-                         --fix --adapter {command}"
+                         acp.auto_install_adapters is off. Install it with: {}",
+                        adapter.map_or_else(
+                            || format!("aoe acp doctor --fix --adapter {command}"),
+                            |adapter| adapter.install_command()
+                        )
                     ),
                 ),
             },

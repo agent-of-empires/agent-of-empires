@@ -62,6 +62,7 @@ fn spawn_config(
             description: "provider-routing shim".into(),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),

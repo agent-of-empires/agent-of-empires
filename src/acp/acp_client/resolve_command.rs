@@ -7,6 +7,9 @@
 pub struct ResolvedAgentCommand {
     pub path: std::path::PathBuf,
     pub prepend_paths: Vec<std::path::PathBuf>,
+    /// The version dir of aoe's own install the binary runs from, which the
+    /// runner leases.
+    pub version_dir: Option<std::path::PathBuf>,
 }
 
 /// Why an agent command did not resolve to a binary.
@@ -21,56 +24,59 @@ pub enum Unresolved {
     NodeTooOld,
 }
 
-/// An adapter aoe pins runs only from its own installed copy, never from PATH,
-/// so the version aoe tested is the one that starts. Anything else resolves
-/// from PATH, then the node-version-manager dirs (#1048). Uncached, so an
-/// `nvm use` after daemon start takes effect immediately.
+/// An adapter aoe installs (core's pinned ones, a plugin's declared one) runs
+/// only from its own installed copy, never from PATH, so the version installed
+/// is the one that starts. Anything else resolves from PATH, then the
+/// node-version-manager dirs (#1048). Uncached, so an `nvm use` after daemon
+/// start takes effect immediately.
 pub fn resolve_agent_command(
-    command: &str,
+    spec: &crate::acp::AgentSpec,
     app_dir: Option<&std::path::Path>,
 ) -> Result<ResolvedAgentCommand, Unresolved> {
+    use crate::acp::adapters::AdapterRef;
+    let command = spec.command.as_str();
     if !is_bare_command(command) {
         return Err(Unresolved::NotBare);
     }
-    if crate::acp::adapters::is_bundled(command) {
-        if let Some(dir) = crate::acp::adapters::prebuilt_dir() {
-            let path = dir.join(command);
-            return match path.is_file() {
-                true => Ok(ResolvedAgentCommand {
-                    path,
-                    prepend_paths: vec![dir],
-                }),
-                false => Err(Unresolved::NotInstalled),
-            };
-        }
-        return match app_dir {
-            Some(dir) if crate::acp::adapters::installation_is_current(dir, command) => {
-                let path = crate::acp::adapters::bundled_adapter_bin(dir, command)
-                    .ok_or(Unresolved::NotInstalled)?;
-                bundled_resolution(path, dir, command)
-            }
-            _ => Err(Unresolved::NotInstalled),
+    let Some(adapter) = spec.adapter_ref() else {
+        let path = find_agent_binary(command).ok_or(Unresolved::NotFound)?;
+        let dir = path.parent().map(std::path::Path::to_path_buf);
+        return Ok(ResolvedAgentCommand {
+            path,
+            prepend_paths: dir.into_iter().collect(),
+            version_dir: None,
+        });
+    };
+    if let (AdapterRef::Core(_), Some(dir)) = (&adapter, crate::acp::adapters::prebuilt_dir()) {
+        let path = dir.join(command);
+        return match path.is_file() {
+            true => Ok(ResolvedAgentCommand {
+                path,
+                prepend_paths: vec![dir],
+                version_dir: None,
+            }),
+            false => Err(Unresolved::NotInstalled),
         };
     }
-    let path = find_agent_binary(command).ok_or(Unresolved::NotFound)?;
-    let dir = path.parent().map(std::path::Path::to_path_buf);
-    Ok(ResolvedAgentCommand {
-        path,
-        prepend_paths: dir.into_iter().collect(),
-    })
+    let dir = app_dir.ok_or(Unresolved::NotInstalled)?;
+    let path = adapter.installed_bin(dir).ok_or(Unresolved::NotInstalled)?;
+    bundled_resolution(path, dir, &adapter)
 }
 
-/// The pinned adapter a host Session runs from aoe's own install. A sandbox
-/// runs its image's copy, and a prebuilt dir replaces the install.
-fn host_pinned_adapter(config: &super::SpawnConfig) -> Option<&'static str> {
+/// The adapter a host Session runs from aoe's own install. A sandbox runs its
+/// image's copy, and a prebuilt dir replaces core's install.
+fn host_pinned_adapter(config: &super::SpawnConfig) -> Option<crate::acp::adapters::AdapterRef> {
     let sandboxed = config
         .sandbox_info
         .as_ref()
         .is_some_and(|info| info.enabled);
-    if sandboxed || crate::acp::adapters::prebuilt_dir().is_some() {
+    if sandboxed {
         return None;
     }
-    crate::acp::adapters::lookup(&config.spec.command).map(|adapter| adapter.binary)
+    config.spec.adapter_ref().filter(|adapter| {
+        matches!(adapter, crate::acp::adapters::AdapterRef::Plugin(_))
+            || crate::acp::adapters::prebuilt_dir().is_none()
+    })
 }
 
 fn setup_error(adapter: &str, error: impl std::fmt::Display) -> super::AcpError {
@@ -83,7 +89,10 @@ fn setup_error(adapter: &str, error: impl std::fmt::Display) -> super::AcpError 
 /// Point a pinned adapter at the user's agent CLI: aoe's install omits the
 /// copy the adapter would bundle.
 pub fn inject_agent_cli_env(config: &mut super::SpawnConfig) -> Result<(), super::AcpError> {
-    let Some(binary) = host_pinned_adapter(config) else {
+    let Some(adapter) = host_pinned_adapter(config) else {
+        return Ok(());
+    };
+    let Some(cli) = adapter.agent_cli() else {
         return Ok(());
     };
     // The inherited layer is applied before `host_environment`, which outranks it.
@@ -91,46 +100,49 @@ pub fn inject_agent_cli_env(config: &mut super::SpawnConfig) -> Result<(), super
         .into_iter()
         .chain(config.host_environment.iter().cloned())
         .collect();
-    let cli =
-        crate::acp::adapters::agent_cli_env(binary, &environment).map_err(|error| match error {
-            crate::acp::adapters::AdapterError::AgentCliMissing { display_name, .. } => {
-                super::AcpError::AgentCliMissing {
-                    agent: display_name.to_string(),
-                    message: error.to_string(),
-                }
-            }
-            error => setup_error(binary, error),
+    let (key, path) =
+        crate::acp::adapters::agent_cli_env(&cli, &environment).map_err(|error| match error {
+            crate::acp::adapters::AdapterError::AgentCliMissing {
+                ref display_name, ..
+            } => super::AcpError::AgentCliMissing {
+                agent: display_name.clone(),
+                message: error.to_string(),
+            },
+            error => setup_error(adapter.binary(), error),
         })?;
-    if let Some((key, path)) = cli {
-        if !environment.iter().any(|(k, _)| k == key) {
-            let value = path.to_string_lossy().into_owned();
-            config.host_environment.push((key.to_string(), value));
-        }
+    if !environment.iter().any(|(k, _)| *k == key) {
+        let value = path.to_string_lossy().into_owned();
+        config.host_environment.push((key, value));
     }
     Ok(())
 }
 
-/// The pinned adapter to install before this Session starts: missing or
-/// predating this build, with `acp.auto_install_adapters` on.
-pub async fn adapter_needing_setup(config: &super::SpawnConfig) -> Option<&'static str> {
-    let binary = host_pinned_adapter(config)?;
+/// The adapter to install before this Session starts: missing or predating
+/// this build, with `acp.auto_install_adapters` on.
+pub async fn adapter_needing_setup(
+    config: &super::SpawnConfig,
+) -> Option<crate::acp::adapters::AdapterRef> {
+    let adapter = host_pinned_adapter(config)?;
     tokio::task::spawn_blocking(move || {
         let app_dir = crate::session::get_app_dir().ok()?;
-        let wanted = !crate::acp::adapters::runtime_is_ready(&app_dir, binary)
+        let wanted = !adapter.runtime_is_ready(&app_dir)
             && crate::session::Config::load_or_warn()
                 .acp
                 .auto_install_adapters;
-        wanted.then_some(binary)
+        wanted.then_some(adapter)
     })
     .await
     .ok()
     .flatten()
 }
 
-pub async fn install_pinned_adapter(binary: &'static str) -> Result<(), super::AcpError> {
+pub async fn install_pinned_adapter(
+    adapter: &crate::acp::adapters::AdapterRef,
+) -> Result<(), super::AcpError> {
     const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+    let binary = adapter.binary();
     let app_dir = crate::session::get_app_dir().map_err(|e| setup_error(binary, e))?;
-    crate::acp::adapters::ensure(&app_dir, binary, Some(SETUP_TIMEOUT))
+    crate::acp::adapters::ensure(&app_dir, adapter, Some(SETUP_TIMEOUT))
         .await
         .map_err(|e| match e {
             // A retry or doctor keeps the same override, so name it as spawn does.
@@ -184,9 +196,10 @@ pub fn on_agent_path(
 fn bundled_resolution(
     path: std::path::PathBuf,
     app_dir: &std::path::Path,
-    command: &str,
+    adapter: &crate::acp::adapters::AdapterRef,
 ) -> Result<ResolvedAgentCommand, Unresolved> {
-    let sources = crate::acp::adapters::ships_sources(command);
+    let sources = adapter.ships_sources();
+    let version_dir = adapter.version_dir(app_dir);
     let node = crate::acp::node::resolve_for("", app_dir, sources);
     if sources
         && !node
@@ -199,13 +212,13 @@ fn bundled_resolution(
         .ok()
         .and_then(|node| node.path.parent().map(std::path::Path::to_path_buf));
     Ok(ResolvedAgentCommand {
-        prepend_paths: path
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .into_iter()
+        prepend_paths: version_dir
+            .iter()
+            .map(|dir| dir.join("node_modules").join(".bin"))
             .chain(node_bin)
             .collect(),
         path,
+        version_dir,
     })
 }
 
@@ -341,46 +354,54 @@ mod tests {
         let _path = crate::session::test_support::EnvGuard::set(&[("PATH", path_dir.path())]);
         let app = tempfile::TempDir::new().unwrap();
         let pinned = "claude-agent-acp";
+        let spec = |command: &str| crate::acp::AgentSpec {
+            command: command.into(),
+            args: Vec::new(),
+            description: String::new(),
+            env_allowlist: None,
+            plugin_env: None,
+            plugin_adapter: None,
+        };
 
-        let resolved = resolve_agent_command("aoe-test-resolver-fake", None).unwrap();
+        let resolved = resolve_agent_command(&spec("aoe-test-resolver-fake"), None).unwrap();
         assert_eq!(
             resolved.path,
             path_dir.path().join("aoe-test-resolver-fake")
         );
         assert_eq!(
-            resolve_agent_command("aoe-definitely-not-installed", None).err(),
+            resolve_agent_command(&spec("aoe-definitely-not-installed"), None).err(),
             Some(Unresolved::NotFound)
         );
         for command in ["/usr/local/bin/claude-agent-acp", "${aoe_data_dir}/x"] {
             assert_eq!(
-                resolve_agent_command(command, Some(app.path())).err(),
+                resolve_agent_command(&spec(command), Some(app.path())).err(),
                 Some(Unresolved::NotBare)
             );
         }
 
         assert_eq!(
-            resolve_agent_command(pinned, Some(app.path())).err(),
+            resolve_agent_command(&spec(pinned), Some(app.path())).err(),
             Some(Unresolved::NotInstalled),
             "a PATH copy never stands in for the pinned one"
         );
         touch_bin(app.path(), pinned);
         assert_eq!(
-            resolve_agent_command(pinned, Some(app.path())).err(),
+            resolve_agent_command(&spec(pinned), Some(app.path())).err(),
             Some(Unresolved::NotInstalled),
             "a copy without this build's digest is stale"
         );
         write_digest(app.path(), pinned);
-        let resolved = resolve_agent_command(pinned, Some(app.path())).unwrap();
+        let resolved = resolve_agent_command(&spec(pinned), Some(app.path())).unwrap();
         assert!(resolved.path.starts_with(app.path()));
 
         let _prebuilt = crate::session::test_support::EnvGuard::set(&[(
             "AOE_ACP_ADAPTERS_DIR",
             path_dir.path(),
         )]);
-        let resolved = resolve_agent_command(pinned, Some(app.path())).unwrap();
+        let resolved = resolve_agent_command(&spec(pinned), Some(app.path())).unwrap();
         assert_eq!(resolved.path, path_dir.path().join(pinned));
         assert_eq!(
-            resolve_agent_command("codex-acp", Some(app.path())).err(),
+            resolve_agent_command(&spec("codex-acp"), Some(app.path())).err(),
             Some(Unresolved::NotInstalled),
             "a prebuilt dir replaces aoe's install for every pinned adapter"
         );

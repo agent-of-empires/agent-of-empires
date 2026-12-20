@@ -565,7 +565,7 @@ pub(super) fn spawn_subprocess(
     // The daemon's PATH is frozen at launch, so resolve against known
     // node-manager dirs too (#1048).
     let app_dir = crate::session::get_app_dir().ok();
-    let resolved = resolve_agent_command(&config.spec.command, app_dir.as_deref());
+    let resolved = resolve_agent_command(&config.spec, app_dir.as_deref());
     let (spawn_command, extra_path_dirs) = match &resolved {
         Ok(r) => (
             r.path.to_string_lossy().into_owned(),
@@ -592,16 +592,13 @@ pub(super) fn spawn_subprocess(
     };
 
     // Keeps another aoe sharing the app dir from removing this version while it runs.
-    let adapter_lease = match &app_dir {
-        Some(dir) => crate::acp::adapters::hold_version_lease(
-            dir,
-            &std::iter::once(spawn_command.clone())
-                .chain(config.spec.args.iter().cloned())
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|e| AcpError::Spawn(format!("lease the adapter version: {e}")))?,
-        None => None,
-    };
+    let adapter_lease = resolved
+        .as_ref()
+        .ok()
+        .and_then(|r| r.version_dir.as_deref())
+        .map(crate::acp::adapters::hold_version_lease)
+        .transpose()
+        .map_err(|e| AcpError::Spawn(format!("lease the adapter version: {e}")))?;
 
     let mut cmd = tokio::process::Command::new(&spawn_command);
     cmd.args(&config.spec.args)

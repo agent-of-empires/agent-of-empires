@@ -26,6 +26,7 @@ fn spawn_config(env: Vec<(String, String)>) -> SpawnConfig {
             description: "import shim".into(),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),

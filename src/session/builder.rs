@@ -1466,9 +1466,10 @@ pub mod structured {
         if choice.sandboxed {
             return Ok(());
         }
-        let command = launched_adapter(choice, agent, config)?;
+        let spec = launched_adapter(choice, agent, config)?;
+        let command = spec.command.as_str();
         if adapter_reachable_with(
-            &command,
+            &spec,
             choice.project_path,
             config,
             host_environment,
@@ -1477,12 +1478,12 @@ pub mod structured {
         {
             return Ok(());
         }
-        if let Some(reason) = pinned_block(&command, config, host_environment) {
+        if let Some(reason) = pinned_block(&spec, config, host_environment) {
             return Err(StructuredChoiceError::AdapterMissing(format!(
                 "{reason}. Or turn Structured off for a terminal session."
             )));
         }
-        let hint = crate::acp::install_hints::install_hint_for(&command)
+        let hint = crate::acp::install_hints::install_hint_for(command)
             .unwrap_or("install via your package manager and retry");
         Err(StructuredChoiceError::AdapterMissing(format!(
             "Connector `{command}` is not installed or not on $PATH. Install: {hint}. \
@@ -1495,7 +1496,7 @@ pub mod structured {
         choice: &StructuredChoice<'_>,
         agent: &str,
         config: &crate::session::Config,
-    ) -> Result<String, StructuredChoiceError> {
+    ) -> Result<crate::acp::AgentSpec, StructuredChoiceError> {
         // Check the adapter a spawn runs: the picker's key, which `agent_acp_cmd` and
         // `agent_detect_as` can resolve to a different row than the tool's own name.
         let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
@@ -1536,7 +1537,7 @@ pub mod structured {
                 StructuredChoiceError::NotCapable(format!("invalid command for `{agent}`: {e}"))
             })?;
         }
-        Ok(spec.command)
+        Ok(spec)
     }
 
     /// Whether `agent` is ACP-capable and its adapter passes the create check, for the agent
@@ -1570,12 +1571,12 @@ pub mod structured {
     /// when that can't be known yet: any `before_session` hook may install it or set PATH at
     /// spawn, and a relative PATH entry resolves in a directory that hooks may still fill.
     pub fn adapter_reachable(
-        command: &str,
+        spec: &crate::acp::AgentSpec,
         project_path: Option<&std::path::Path>,
         config: &crate::session::Config,
     ) -> bool {
         adapter_reachable_with(
-            command,
+            spec,
             project_path,
             config,
             &crate::session::environment::resolve_host_environment_pairs(&config.environment),
@@ -1583,25 +1584,26 @@ pub mod structured {
         )
     }
 
-    /// Why a pinned adapter can't start here, `None` for one that can or isn't pinned.
+    /// Why an adapter aoe installs can't start here, `None` for one that can or that aoe
+    /// doesn't install.
     fn pinned_block(
-        command: &str,
+        spec: &crate::acp::AgentSpec,
         config: &crate::session::Config,
         host_environment: &[(String, String)],
     ) -> Option<String> {
-        crate::acp::adapters::is_bundled(command).then_some(())?;
+        let adapter = spec.adapter_ref()?;
         // As at spawn: an inherited CLI override counts, and the configured pairs win.
         let mut environment = crate::session::environment::inherited_host_env_for(config);
         environment.extend_from_slice(host_environment);
         crate::acp::adapters::pinned_launch_block(
-            command,
+            &adapter,
             &environment,
             config.acp.auto_install_adapters,
         )
     }
 
     fn adapter_reachable_with(
-        command: &str,
+        spec: &crate::acp::AgentSpec,
         project_path: Option<&std::path::Path>,
         config: &crate::session::Config,
         host_environment: &[(String, String)],
@@ -1611,21 +1613,22 @@ pub mod structured {
         if !config.host_hooks.before_session.is_empty() {
             return true;
         }
+        let command = spec.command.as_str();
         if !is_bare_command(command) {
             let path = std::path::Path::new(command);
             if command.contains("${aoe_data_dir}") || path.is_absolute() {
-                return crate::acp::command_lookup::command_present(command);
+                return crate::acp::command_lookup::command_present(spec);
             }
             // Spawned from the project, so a relative path resolves there; a launch
             // directory that doesn't exist yet may still gain it.
             return command.contains("${")
                 || project_path.is_none_or(|cwd| !cwd.is_dir() || cwd.join(path).exists());
         }
-        if crate::acp::adapters::is_bundled(command) {
-            return pinned_block(command, config, host_environment).is_none();
+        if spec.adapter_ref().is_some() {
+            return pinned_block(spec, config, host_environment).is_none();
         }
         let app_dir = crate::session::get_app_dir().ok();
-        if resolve_agent_command(command, app_dir.as_deref()).is_ok() {
+        if resolve_agent_command(spec, app_dir.as_deref()).is_ok() {
             return true;
         }
         match project_path {

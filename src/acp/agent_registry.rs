@@ -21,9 +21,24 @@ pub struct AgentSpec {
     /// defaults and its `host_only` keys stay out of a sandbox. `None` for a built-in or custom agent.
     #[serde(default)]
     pub plugin_env: Option<aoe_plugin_api::agent_integration::AcpEnv>,
+    /// The adapter a plugin declared, installed from its own lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_adapter: Option<crate::acp::adapters::PluginAdapter>,
 }
 
 impl AgentSpec {
+    /// Who installs the adapter `command` runs: the declaring plugin, else core for a
+    /// command core pins. `None` for a command looked up on PATH.
+    pub fn adapter_ref(&self) -> Option<crate::acp::adapters::AdapterRef> {
+        use crate::acp::adapters::{lookup, AdapterRef};
+        match &self.plugin_adapter {
+            Some(adapter) if adapter.binary == self.command => {
+                Some(AdapterRef::Plugin(Box::new(adapter.clone())))
+            }
+            _ => lookup(&self.command).map(|adapter| AdapterRef::Core(adapter.binary)),
+        }
+    }
+
     /// Allowlisted keys a plugin declared meaningless in a container.
     pub(crate) fn host_only_env(&self) -> &[String] {
         self.plugin_env
@@ -47,6 +62,7 @@ impl AgentSpec {
             description: format!("Custom Agent `{name}`"),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         })
     }
 }

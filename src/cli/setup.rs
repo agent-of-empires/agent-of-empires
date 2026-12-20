@@ -114,7 +114,11 @@ pub async fn run(args: SetupArgs) -> Result<()> {
     let mut adapter_ready = plan.adapter_ready;
     let mut install_failed = false;
     if let (Some(binary), Some(app_dir)) = (plan.install, app_dir.as_deref()) {
-        let installed = crate::cli::acp::install_adapters(app_dir, &[binary]).await;
+        let installed = crate::cli::acp::install_adapters(
+            app_dir,
+            &[crate::acp::adapters::AdapterRef::Core(binary)],
+        )
+        .await;
         adapter_ready = installed && quickstart::pi_adapter_ready(Some(app_dir));
         install_failed = !adapter_ready;
     }

@@ -438,15 +438,12 @@ struct FixPlan {
     hints: Vec<String>,
 }
 
-/// The bundled adapter aoe owns for `row`: its command is bundled and any declared adapter
-/// is the pinned package aoe installs, not a plugin's own build under the same name.
+/// The bundled adapter core owns for `row`, never a plugin's own copy under the same name.
 fn bundled_owner(row: &ResolvedAcpAgent) -> Option<&'static crate::acp::adapters::BundledAdapter> {
-    let bundled = crate::acp::adapters::lookup(&row.spec.command)?;
-    let pinned = crate::acp::adapters::pinned_npm_spec(bundled.binary);
-    row.adapter
-        .as_ref()
-        .is_none_or(|a| pinned == Some(format!("{}@{}", a.upstream_package, a.upstream_pin)))
-        .then_some(bundled)
+    match row.spec.adapter_ref()? {
+        crate::acp::adapters::AdapterRef::Core(binary) => crate::acp::adapters::lookup(binary),
+        crate::acp::adapters::AdapterRef::Plugin(_) => None,
+    }
 }
 
 /// What `--fix` does for each row. aoe installs the adapters it bundles; any other row
@@ -482,7 +479,7 @@ fn fix_plan<'a>(
         ));
     }
     for n in requested.iter().filter(|n| adapters::is_bundled(n)) {
-        if let Some(row) = resolve(n).filter(|r| !adapters::is_bundled(&r.spec.command)) {
+        if let Some(row) = resolve(n).filter(|r| bundled_owner(r).is_none()) {
             return Err(format!(
                 "`{n}` is a bundled adapter and also names agent {}, which runs `{}`. Use the agent id or run without ambiguity.",
                 row.id, row.spec.command
@@ -515,7 +512,7 @@ fn fix_plan<'a>(
             if !everything {
                 install.push(bundled.binary);
             }
-        } else if !command_present(&row.spec.command) {
+        } else if !command_present(&row.spec) {
             hints.push(match (&row.adapter, install_hint_for(&row.spec.command)) {
                 (Some(a), _) => format!(
                     "{}: install {}@{} manually, built from {}. aoe does not install it yet.",
@@ -546,21 +543,28 @@ fn source_label(row: &ResolvedAcpAgent) -> String {
 
 /// Install each named adapter into `app_dir`, downloading Node when none fits.
 /// Shared by `doctor --fix` and `aoe setup`. Returns whether every install succeeded.
-pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'static str]) -> bool {
-    if let Some(dir) = crate::acp::adapters::prebuilt_dir() {
+pub(crate) async fn install_adapters(
+    app_dir: &std::path::Path,
+    wanted: &[crate::acp::adapters::AdapterRef],
+) -> bool {
+    use crate::acp::adapters::AdapterRef;
+    let prebuilt = crate::acp::adapters::prebuilt_dir();
+    if let Some(dir) = &prebuilt {
         println!(
-            "AOE_ACP_ADAPTERS_DIR is set, so aoe runs adapters from {} and installs none.",
+            "AOE_ACP_ADAPTERS_DIR is set, so aoe runs its pinned adapters from {} and installs none of them.",
             dir.display()
         );
-        return true;
     }
     let mut all_installed = true;
-    for binary in wanted {
-        println!("Installing aoe's pinned {binary}...");
-        match crate::acp::adapters::ensure(app_dir, binary, None).await {
-            Ok(()) => println!("{binary} ready."),
+    for adapter in wanted {
+        if prebuilt.is_some() && matches!(adapter, AdapterRef::Core(_)) {
+            continue;
+        }
+        println!("Installing aoe's pinned {adapter}...");
+        match crate::acp::adapters::ensure(app_dir, adapter, None).await {
+            Ok(()) => println!("{adapter} ready."),
             Err(e) => {
-                println!("{binary} install failed: {e}");
+                println!("{adapter} install failed: {e}");
                 all_installed = false;
             }
         }
@@ -588,7 +592,12 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
                         "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
                     ),
                     Ok(app_dir) => {
-                        install_adapters(&app_dir, &plan.install).await;
+                        let wanted: Vec<_> = plan
+                            .install
+                            .iter()
+                            .map(|binary| crate::acp::adapters::AdapterRef::Core(binary))
+                            .collect();
+                        install_adapters(&app_dir, &wanted).await;
                     }
                 }
             }
@@ -605,7 +614,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
-        let command_present = command_present(&spec.command);
+        let command_present = command_present(spec);
         let version_issue = if command_present {
             let expected = crate::acp::agent_compat::ExpectedAgent::from_command(&spec.command);
             match crate::acp::agent_compat::version_gate_for(expected) {
@@ -698,12 +707,14 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
             if let Some(spec) = registry.get(&entry.name) {
                 let bin = spec.command.split('/').next_back().unwrap_or(&spec.command);
                 let config = crate::session::Config::load_or_warn();
-                if crate::acp::adapters::is_bundled(bin) {
+                if let Some(adapter) = spec.adapter_ref() {
                     let environment = doctor_environment();
                     let auto_install = config.acp.auto_install_adapters;
-                    if let Some(reason) =
-                        crate::acp::adapters::pinned_launch_block(bin, &environment, auto_install)
-                    {
+                    if let Some(reason) = crate::acp::adapters::pinned_launch_block(
+                        &adapter,
+                        &environment,
+                        auto_install,
+                    ) {
                         println!("    {reason}");
                     }
                 } else if let Some(hint) = install_hint_for(bin) {
@@ -780,7 +791,7 @@ fn agents() -> Result<()> {
     println!("Configured agents:");
     println!();
     for (name, spec) in registry.list() {
-        let present = command_present(&spec.command);
+        let present = command_present(spec);
         let mark = if present { "[OK]" } else { "[!! ]" };
         println!("{} {:<14}  {}", mark, name, spec.description);
         if let Some(notice) = registry_lifecycle(name).notice() {

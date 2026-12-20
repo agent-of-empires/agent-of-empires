@@ -334,10 +334,7 @@ pub(super) async fn spawn_runner_detached(
         // A get_app_dir failure only costs the bundled-adapter lookup; PATH
         // and the node-manager scan still run.
         let app_dir = crate::session::get_app_dir().ok();
-        Some(resolve_agent_command(
-            &config.spec.command,
-            app_dir.as_deref(),
-        ))
+        Some(resolve_agent_command(&config.spec, app_dir.as_deref()))
     };
     // Trusted `Config.environment`, then the provider pick that outranks it, for
     // the adapter only: they ride a carrier key the runner strips and applies to
@@ -455,6 +452,9 @@ pub(super) async fn spawn_runner_detached(
     }
     if let Some(path) = &launch_config {
         cmd.arg("--proxy-launch-config").arg(path);
+    }
+    if let Some(dir) = resolved.as_ref().and_then(|r| r.version_dir.as_ref()) {
+        cmd.arg("--adapter-version-dir").arg(dir);
     }
     cmd.arg("--");
     let (command, args) = match &sandbox_argv {

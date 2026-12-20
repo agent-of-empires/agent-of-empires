@@ -374,6 +374,7 @@ mod tests {
             description: "test".into(),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         }
     }
 
