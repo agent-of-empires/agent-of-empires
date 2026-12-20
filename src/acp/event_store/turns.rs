@@ -136,13 +136,18 @@ const UNRESOLVED_WORKFLOW_RUNS_SQL: &str =
        )
      ORDER BY started.seq ASC";
 
-const LATER_PLAN_DROP_SQL: &str = "SELECT EXISTS(
-     SELECT 1 FROM acp_events
-     WHERE session_id = ?1
-       AND seq > ?2
-       AND (discriminant IN ('SessionCleared', 'AgentSwitched')
-            OR (discriminant = 'PlanRemoved'
-                AND json_extract(event_json, '$.PlanRemoved.plan_id') = ?3)))";
+const LATER_PLAN_DROP_SQL: &str = "SELECT
+     EXISTS(
+         SELECT 1 FROM acp_events
+         WHERE session_id = ?1
+           AND discriminant IN ('SessionCleared', 'AgentSwitched')
+           AND seq > ?2)
+     OR EXISTS(
+         SELECT 1 FROM acp_events
+         WHERE session_id = ?1
+           AND discriminant = 'PlanRemoved'
+           AND seq > ?2
+           AND json_extract(event_json, '$.PlanRemoved.plan_id') = ?3)";
 
 /// Each subagent's latest snapshot, where it is still working. An
 /// `AgentSwitched` drops the children announced before it. SQLite takes the
@@ -1971,5 +1976,55 @@ mod tests {
             started_at: crate::time::Timestamp::now(),
             workflow: None,
         }
+    }
+
+    #[test]
+    fn latest_plan_checks_drops_by_discriminant_index() {
+        use crate::acp::state::{PlanStep, PlanStepStatus};
+        let (_tmp, store) = open_store(1000);
+        let plan = |plan_id: &str| Event::PlanUpdated {
+            plan: Plan {
+                plan_id: plan_id.into(),
+                version: 1,
+                steps: vec![PlanStep {
+                    id: "s-1".into(),
+                    title: "Step one".into(),
+                    detail: None,
+                    status: PlanStepStatus::Pending,
+                }],
+            },
+        };
+        let removed = |plan_id: &str| Event::PlanRemoved { plan_id: plan_id.into() };
+        let cleared = Event::SessionCleared;
+        let switched = Event::AgentSwitched {
+            from: "claude".into(),
+            to: "codex".into(),
+            reason: "user".into(),
+        };
+        record_from(&store, "kept", 1, [plan("p"), removed("other")]);
+        assert_eq!(store.latest_plan("kept").expect("plan").plan_id, "p");
+        record_from(&store, "removed", 1, [plan("p"), removed("p")]);
+        assert!(store.latest_plan("removed").is_none());
+        record_from(&store, "cleared", 1, [plan("p"), cleared]);
+        assert!(store.latest_plan("cleared").is_none());
+        record_from(&store, "switched", 1, [plan("p"), switched]);
+        assert!(store.latest_plan("switched").is_none());
+
+        let conn = store.conn();
+        let mut statement = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LATER_PLAN_DROP_SQL}"))
+            .unwrap();
+        let steps: Vec<String> = statement
+            .query_map(params!["kept", 1i64, "p"], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let scans: Vec<&String> = steps.iter().filter(|s| s.contains("acp_events")).collect();
+        let index = "idx_acp_events_session_discriminant_seq";
+        assert!(!scans.is_empty(), "no event scan in plan: {steps:?}");
+        assert!(
+            scans.iter().all(|step| step.starts_with("SEARCH") && step.contains(index)),
+            "expected indexed lookups, got plan: {steps:?}"
+        );
     }
 }
