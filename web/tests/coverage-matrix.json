@@ -2842,6 +2842,26 @@
       ]
     },
     {
+      "id": "sidebar.child-sessions",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/lib/__tests__/nestChildRows.test.ts",
+        "src/lib/__tests__/sidebarReorder.test.ts",
+        "src/hooks/__tests__/useSidebarModel.test.tsx",
+        "src/components/__tests__/WorkspaceSidebarView.test.tsx",
+        "tests/sidebar-reorder.spec.ts"
+      ],
+      "components": [
+        "web/src/lib/sidebarGroups.ts",
+        "web/src/lib/sidebarReorder.ts",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/Sortable.tsx",
+        "web/src/components/sidebar/filterGroups.ts"
+      ],
+      "notes": "A child Session sits indented under its parent at every level, under either grouping; it is top level when it or its parent is pinned, sunk or hidden, or when its parent is not shown under the same header. Under Newest first and Last activity a parent ranks by its best child; a filter keeps the sort order. Under Custom a drop is read in the order on screen, pinned rows aside; a row dropped among another row's children moves before or after that family; a child moves only among its siblings, and its indent rides on the row that moves."
+    },
+    {
       "id": "sidebar.label-contrast",
       "kind": "mocked-playwright",
       "risk": "medium",
