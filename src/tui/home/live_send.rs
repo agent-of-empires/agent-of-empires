@@ -351,15 +351,18 @@ pub(in crate::tui) enum LiveSendTarget {
     ContainerTerminal,
     /// A named tool's paired tmux pane.
     Tool(String),
+    /// A plugin page's terminal view, which belongs to no session.
+    Page(super::plugin_pages::PageKey),
 }
 
 impl LiveSendTarget {
-    /// The home view that previews this target's pane.
-    pub(in crate::tui) fn view_mode(&self) -> super::ViewMode {
+    /// The home view that previews this target's pane. A page shows in every view.
+    pub(in crate::tui) fn view_mode(&self) -> Option<super::ViewMode> {
         match self {
-            Self::Agent => super::ViewMode::Structured,
-            Self::Terminal | Self::ContainerTerminal => super::ViewMode::Terminal,
-            Self::Tool(name) => super::ViewMode::Tool(name.clone()),
+            Self::Agent => Some(super::ViewMode::Structured),
+            Self::Terminal | Self::ContainerTerminal => Some(super::ViewMode::Terminal),
+            Self::Tool(name) => Some(super::ViewMode::Tool(name.clone())),
+            Self::Page(_) => None,
         }
     }
 }
@@ -369,7 +372,7 @@ impl LiveSendTarget {
 /// naming the pane the keystrokes land on.
 pub(in crate::tui) fn format_target_label(title: &str, target: &LiveSendTarget) -> String {
     match target {
-        LiveSendTarget::Agent => title.to_string(),
+        LiveSendTarget::Agent | LiveSendTarget::Page(_) => title.to_string(),
         LiveSendTarget::Terminal => format!("{title} (terminal)"),
         LiveSendTarget::ContainerTerminal => format!("{title} (container)"),
         LiveSendTarget::Tool(name) => format!("{title} ({name})"),

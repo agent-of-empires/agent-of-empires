@@ -644,7 +644,7 @@ pub async fn plugin_ui_state(
         .into_response()
 }
 
-/// Marks the pages whose worker gave up or whose program ended.
+/// Marks the pages whose worker gave up or whose program ended, and names the running views.
 async fn with_stopped_pages(
     state: &AppState,
     mut pages: Vec<plugin::ui_state::TerminalPage>,
@@ -663,7 +663,7 @@ async fn with_stopped_pages(
     }
     let unmarked = pages.clone();
     tokio::task::spawn_blocking(move || {
-        plugin::page_terminal::mark_stopped(&mut pages);
+        plugin::page_terminal::mark_views(&mut pages);
         pages
     })
     .await
@@ -1314,7 +1314,8 @@ pub async fn set_plugin_enabled(
 }
 
 /// `POST /api/plugins/{id}/pages/{page_id}/terminal`: the tmux session of the page's terminal view,
-/// started if it isn't running. Only a local owner can use a tmux session, so only one may start it.
+/// started if it isn't running, or again with `restart`. Only a local owner can use a tmux session,
+/// so only one may start it.
 pub async fn open_plugin_page_terminal(
     State(state): State<std::sync::Arc<AppState>>,
     principal: Option<axum::Extension<Principal>>,
@@ -1322,7 +1323,7 @@ pub async fn open_plugin_page_terminal(
     Json(body): Json<PluginPageTerminalBody>,
 ) -> Response {
     use crate::daemon::ApiErrorCode;
-    use plugin::page_terminal::{open, OpenError};
+    use plugin::page_terminal::{input_pane, open, OpenError};
     if state.read_only {
         return super::read_only_response();
     }
@@ -1337,9 +1338,16 @@ pub async fn open_plugin_page_terminal(
     }
     let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
     let plugin = id.clone();
-    match tokio::task::spawn_blocking(move || open(&id, &page_id, size)).await {
-        Ok(Ok((tmux_session, created))) => Json(PluginPageTerminal {
+    let opened = tokio::task::spawn_blocking(move || {
+        open(&id, &page_id, size, body.restart).map(|(name, created)| {
+            let pane = input_pane(&name);
+            (name, created, pane)
+        })
+    });
+    match opened.await {
+        Ok(Ok((tmux_session, created, input_pane))) => Json(PluginPageTerminal {
             tmux_session,
+            input_pane,
             status: if created {
                 crate::daemon::TerminalTargetStatus::Created
             } else {
@@ -2546,7 +2554,10 @@ mod tests {
                 State(state.clone()),
                 principal.map(axum::Extension),
                 Path(("acme.board".into(), "board".into())),
-                Json(PluginPageTerminalBody { size: None }),
+                Json(PluginPageTerminalBody {
+                    size: None,
+                    restart: false,
+                }),
             )
             .await;
             assert_eq!(response.status().as_u16(), status, "{principal:?}");
