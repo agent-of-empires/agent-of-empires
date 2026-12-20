@@ -709,7 +709,7 @@ const CAPTURE_EXISTS_API_VERSION: u32 = 64;
 /// Presence promotes the row's reserved binding so the conversation can be forked and
 /// resumed as known. Absence, for the launch the row last ran while it is stopped, makes the
 /// next launch start that id fresh instead of resuming it. Both need the row's reserved
-/// binding and the `launch_id` it last ran; a report that does not fit is refused with
+/// binding (reserved, or published by the sidecar) and the `launch_id` it last ran; a report that does not fit is refused with
 /// `applied = false` and a reason.
 fn session_capture_exists(
     state: &HostApiState,
@@ -724,17 +724,12 @@ fn session_capture_exists(
         .get("exists")
         .and_then(Value::as_bool)
         .ok_or_else(|| DispatchError::invalid_params("missing boolean param \"exists\""))?;
-    let launch_id = optional_str_param(params, "launch_id")?.map(str::to_string);
+    let launch_id = str_param(params, "launch_id")?.to_string();
     if !crate::session::capture::is_valid_session_id(&sid) {
         return Err(DispatchError::invalid_params(
             "\"agent_session_id\" is not a session id",
         ));
     }
-    let Some(launch_id) = launch_id else {
-        return Err(DispatchError::invalid_params(
-            "missing string param \"launch_id\"",
-        ));
-    };
     let storage = state
         .storage()
         .map_err(|error| DispatchError::internal(error.to_string()))?;
@@ -760,20 +755,23 @@ fn session_capture_exists(
             if !expected.matches(row) || row.agent_session_id.as_deref() != Some(sid.as_str()) {
                 return Ok(Some("stale"));
             }
-            if exists
-                && row
-                    .agent_session_binding
-                    .as_ref()
-                    .is_some_and(|binding| binding.session_id == sid && binding.is_known())
-            {
-                return Ok(None);
-            }
-            let reserved = row.agent_session_binding.as_ref().is_some_and(|binding| {
-                binding.session_id == sid
-                    && binding.execution.is_some()
-                    && binding.provenance == ConversationProvenance::Preallocated
-            });
-            if !reserved {
+            let provenance = row
+                .agent_session_binding
+                .as_ref()
+                .filter(|binding| binding.session_id == sid && binding.execution.is_some())
+                .map(|binding| &binding.provenance);
+            // A sidecar poll can publish the minted id as Observed before any conversation
+            // exists, so absence must also apply to that.
+            let accepted = match provenance {
+                Some(&ConversationProvenance::Preallocated | &ConversationProvenance::Observed) => {
+                    true
+                }
+                Some(&ConversationProvenance::Asserted | &ConversationProvenance::Imported) => {
+                    exists
+                }
+                Some(&ConversationProvenance::Unknown) | None => false,
+            };
+            if !accepted {
                 return Ok(Some("unbound"));
             }
             if super::agent_integration::active_launch(row) != Some(launch_id.as_str()) {
@@ -782,7 +780,9 @@ fn session_capture_exists(
             if exists {
                 row.unwritten_pin = None;
                 if let Some(binding) = row.agent_session_binding.as_mut() {
-                    binding.provenance = ConversationProvenance::Observed;
+                    if binding.provenance == ConversationProvenance::Preallocated {
+                        binding.provenance = ConversationProvenance::Observed;
+                    }
                 }
                 return Ok(None);
             }
@@ -2631,6 +2631,18 @@ method = "{tool}.session_id"
         })
     }
 
+    fn storage_update_provenance(id: &str, provenance: crate::session::ConversationProvenance) {
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|instances, _groups| {
+                for inst in instances.iter_mut().filter(|inst| inst.id == id) {
+                    inst.agent_session_binding.as_mut().unwrap().provenance = provenance.clone();
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
     fn report(
         state: &HostApiState,
         id: &str,
@@ -2676,6 +2688,27 @@ method = "{tool}.session_id"
 
         let err = report(&state, &other, "launch-1", false).unwrap_err();
         assert_eq!(err.code, codes::FORBIDDEN, "not the tool's owner");
+        install_capture_plugin_at("acme.old", "old-tool", 22);
+        let old = dispatch(
+            &state,
+            &ctx_for("acme.old", &[CAP_SESSION_WRITE]),
+            "session.capture.exists",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(old.code, codes::METHOD_NOT_FOUND, "below API 64");
+        let observed = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        storage_update_provenance(&observed, crate::session::ConversationProvenance::Observed);
+        let asserted = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        storage_update_provenance(&asserted, crate::session::ConversationProvenance::Asserted);
         for (id, launch, reason) in [
             (&running, "launch-1", "active"),
             (&stopped, "launch-0", "stale"),
@@ -2690,6 +2723,15 @@ method = "{tool}.session_id"
         assert_eq!(
             report(&state, &stopped, "launch-1", false).unwrap(),
             json!({ "applied": true })
+        );
+        assert_eq!(
+            report(&state, &observed, "launch-1", false).unwrap(),
+            json!({ "applied": true }),
+            "a sidecar-published binding"
+        );
+        assert_eq!(
+            report(&state, &asserted, "launch-1", false).unwrap(),
+            json!({ "applied": false, "reason": "unbound" })
         );
         assert_eq!(
             report(&state, &unbound, "launch-1", false).unwrap(),
