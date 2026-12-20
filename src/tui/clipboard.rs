@@ -375,12 +375,7 @@ fn run_subprocess(
         .stdin(file.try_clone()?)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let status = crate::process::run_status_with_timeout_process_group(
-        &mut command,
-        timeout,
-        Some(cancel),
-        crate::process::ProcessGroupCleanup::OnFailure,
-    )?;
+    let status = crate::process::run_clipboard_transfer(&mut command, timeout, cancel)?;
     if cancel.is_cancelled() {
         return Err(io::ErrorKind::ConnectionAborted.into());
     }

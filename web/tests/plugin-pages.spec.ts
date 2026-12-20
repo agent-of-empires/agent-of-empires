@@ -1130,7 +1130,45 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
     }
   });
 
-  test("a notification toast with a link keeps its tone and opens the page on that item", async ({ page }) => {
+  test("tapping a second notification for the link a window was loaded with opens it again", async ({
+    page,
+    context,
+  }) => {
+    await mockApis(page, [{ ...PAGE, deep_link: true }]);
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: LINK_FIXTURE }),
+    );
+    await page.goto("/");
+    await page.evaluate(() => navigator.serviceWorker.ready);
+    const worker = context.serviceWorkers()[0]!;
+    const pushAndTap = (seq: number) =>
+      worker.evaluate(async (seq) => {
+        const sw = self as unknown as ServiceWorkerGlobalScope;
+        const done: Promise<unknown>[] = [];
+        const fire = (type: string, fields: object) =>
+          sw.dispatchEvent(
+            Object.assign(new Event(type), { waitUntil: (p: Promise<unknown>) => done.push(p) }, fields),
+          );
+        // Headless Chromium shows no notifications.
+        let data: unknown;
+        sw.registration.showNotification = async (_title, options) => void (data = options?.data);
+        const url = `${sw.location.origin}/plugins/acme.kit/board?link=ab12`;
+        fire("push", { data: { json: () => ({ title: "Approve?", url, tag: "ab12", seq, toast: false }) } });
+        await Promise.all(done);
+        fire("notificationclick", { notification: { data, close() {} } });
+        // Only a real tap may focus a window, so that part rejects.
+        await Promise.allSettled(done);
+      }, seq);
+
+    await pushAndTap(1);
+    await expect.poll(() => linkReports(page)).toEqual(["context:ab12"]);
+    // The plugin page moves on by itself, which the dashboard's URL does not show.
+    await page.evaluate(() => ((window as typeof window & { __frameReports: unknown[] }).__frameReports.length = 0));
+    await pushAndTap(2);
+    await expect.poll(() => linkReports(page)).toEqual(["context:ab12"]);
+  });
+
+  test("a danger notification with a link goes to the error bar and opens the page on that item", async ({ page }) => {
     const seed = { seq: 1, plugin_id: "acme.kit", tone: "info", title: "seed" };
     const alert = {
       seq: 2,
@@ -1155,9 +1193,8 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
     );
 
     await page.goto("/session/sess-a");
-    const toast = page.getByRole("alert").filter({ hasText: "Approve?" });
-    await expect(toast).toBeVisible({ timeout: 10_000 });
-    await toast.click();
+    const line = page.getByTestId("error-line").filter({ hasText: "Approve?" });
+    await line.getByRole("button", { name: "Open" }).click({ timeout: 10_000 });
     await expect(page).toHaveURL("/plugins/acme.kit/board?link=ab12");
     await expect.poll(() => linkReports(page)).toEqual(["context:ab12"]);
   });

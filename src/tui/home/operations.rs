@@ -614,6 +614,7 @@ impl HomeView {
                 group: new_group.map(str::to_owned),
                 profile: new_profile.map(str::to_owned),
                 rename_branch,
+                cli: None,
             }),
         )
     }

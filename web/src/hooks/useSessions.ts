@@ -464,7 +464,10 @@ export function useSessions() {
         applyResult(null);
         scheduleNext();
       }, POLL_DEADLINE_MS);
-      const data = await fetchSessions(request.signal);
+      let data = await fetchSessions(request.signal);
+      // Firefox reports a read whose connection was cut, where Chromium resends it: read once more, within the
+      // same deadline, before saying down.
+      if (data === null && controller === request) data = await fetchSessions(request.signal);
       if (controller !== request) return;
       clearTimeout(deadline);
       applyResult(data);

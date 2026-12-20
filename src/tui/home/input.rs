@@ -6,7 +6,6 @@ use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
 use super::bindings::{self, ActionId};
-use super::live_send::LiveKey;
 use super::{
     live_send, DragKind, HomeView, NamespaceIntent, PendingExtensionDecision,
     PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, RowClick, RowClickTarget,
@@ -91,8 +90,8 @@ impl HomeView {
     }
 }
 
-/// Whether two list rows name the same session, group or Suggested row.
-fn same_row(a: &Item, b: &Item) -> bool {
+/// Whether two list rows name the same session, group, plugin page or Suggested row.
+pub(super) fn same_row(a: &Item, b: &Item) -> bool {
     match (a, b) {
         (Item::Session { id: a, .. }, Item::Session { id: b, .. }) => a == b,
         (
@@ -108,6 +107,9 @@ fn same_row(a: &Item, b: &Item) -> bool {
             },
         ) => a == b && a_profile == b_profile,
         (Item::Suggested { .. }, Item::Suggested { .. }) => true,
+        (Item::PluginPage { page: a, .. }, Item::PluginPage { page: b, .. }) => {
+            a.plugin_id == b.plugin_id && a.id == b.id
+        }
         _ => false,
     }
 }
@@ -817,9 +819,6 @@ impl HomeView {
                 self.preview_scroll_offset = 0;
                 self.tool_preview_cache = super::PreviewCache::default();
             }
-            if let Some(action) = self.maybe_auto_start_live_send() {
-                return Some(action);
-            }
             if let Some(id) = self.selected_session.clone() {
                 if let Err(error) = self.prepare_native_attachment(
                     &id,
@@ -894,9 +893,8 @@ impl HomeView {
     /// Handle a left-click on the sidebar collapse/expand affordances: the button on the
     /// expanded list's top-right border, or anywhere in the collapsed strip. True when the
     /// click toggled one, so the caller stops before the row-click path. The button sits
-    /// inside `list_area`, so this MUST run before `hit_list` or the click falls through
-    /// to `handle_empty_list_click` and opens a new session. No-op while a non-live
-    /// overlay is open, so the sidebar can't toggle behind a modal.
+    /// inside `list_area`, so this MUST run before `hit_list`. No-op while a non-live overlay
+    /// is open, so the sidebar can't toggle behind a modal.
     pub fn handle_sidebar_collapse_click(&mut self, col: u16, row: u16) -> bool {
         if self.has_non_live_send_overlay() {
             return false;
@@ -952,14 +950,18 @@ impl HomeView {
     /// Open the web dashboard in the browser. The flash never names the URL, which can
     /// carry the token.
     pub(super) fn open_web_dashboard(&mut self) {
-        let Some(url) = self.web_dashboard_link().map(str::to_owned) else {
-            return;
-        };
-        let status = match crate::util::open_url::open_url(&url) {
-            Ok(()) => "opened the web dashboard".to_owned(),
+        if let Some(url) = self.web_dashboard_link().map(str::to_owned) {
+            self.open_dashboard_url(&url, "the web dashboard");
+        }
+    }
+
+    /// `what` names it in the flash, which must not show the URL.
+    pub(super) fn open_dashboard_url(&mut self, url: &str, what: &str) {
+        let status = match crate::util::open_url::open_url(url) {
+            Ok(()) => format!("opened {what}"),
             Err(e) => {
-                crate::tui::clipboard::copy_to_clipboard(&url);
-                format!("{e}; copied the web dashboard link")
+                crate::tui::clipboard::copy_to_clipboard(url);
+                format!("{e}; copied the link to {what}")
             }
         };
         self.flash_status(status);
@@ -1975,6 +1977,9 @@ impl HomeView {
             }
             return true;
         }
+        if self.new_dialog.is_some() && self.handle_info_dialog_click(col, row) {
+            return true;
+        }
         if let Some(dialog) = &mut self.new_dialog {
             if let Some(result) = dialog.handle_click(col, row) {
                 self.pending_dialog_click_action = self.apply_new_dialog_result(result);
@@ -2055,10 +2060,7 @@ impl HomeView {
             let _ = view.handle_click(col, row);
             return true;
         }
-        if let Some(dialog) = &self.info_dialog {
-            if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
-                self.dismiss_info_dialog();
-            }
+        if self.handle_info_dialog_click(col, row) {
             return true;
         }
         if let Some(view) = &mut self.connections_view {
@@ -2350,6 +2352,16 @@ impl HomeView {
         }
     }
 
+    fn handle_info_dialog_click(&mut self, col: u16, row: u16) -> bool {
+        let Some(dialog) = &self.info_dialog else {
+            return false;
+        };
+        if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
+            self.dismiss_info_dialog();
+        }
+        true
+    }
+
     /// Act on a new-session dialog result, from a key or a click.
     fn apply_new_dialog_result(&mut self, result: DialogResult<NewSessionData>) -> Option<Action> {
         match result {
@@ -2377,12 +2389,11 @@ impl HomeView {
             // The creation already continues once the sent answer is saved.
             DialogResult::Submit(_) if self.pending_extension_decision.is_some() => None,
             DialogResult::Submit(data) => {
+                if self.refuse_missing_creation_profile(&data.profile) {
+                    return None;
+                }
                 // Check if the tool uses hooks and user hasn't acknowledged yet
-                let tool_name = if data.tool.is_empty() {
-                    "claude".to_string()
-                } else {
-                    data.tool.clone()
-                };
+                let tool_name = self.tool_or_default(&data.tool, &data.profile);
 
                 let resolved_config = crate::session::host_hook_disclosure_config_with_repo(
                     &data.profile,
@@ -3342,6 +3353,13 @@ impl HomeView {
                         } else {
                             Some(name)
                         };
+                        if profile
+                            .as_deref()
+                            .is_some_and(|name| self.session_feed.applied_profile_missing(name))
+                        {
+                            self.show_profile_picker();
+                            return None;
+                        }
                         if let Err(e) = self.switch_profile(profile) {
                             tracing::error!(target: "tui.input", "Failed to switch profile: {}", e);
                         }
@@ -3865,7 +3883,7 @@ impl HomeView {
         match id {
             ActionId::Quit => return Some(Action::Quit),
             ActionId::Activate => {
-                if self.focus_suggestions_pane() {
+                if self.focus_suggestions_pane() || self.activate_plugin_page() {
                     return None;
                 }
                 if self.selected_session.is_some() {
@@ -3876,21 +3894,19 @@ impl HomeView {
                 }
             }
             ActionId::ActivateAlt => {
-                if self.focus_suggestions_pane() {
+                if self.focus_suggestions_pane() || self.activate_plugin_page() {
                     return None;
                 }
-                let live_key = self.selected_session.as_deref().map(|id| self.live_key(id));
-                // Neither meaning has a pane to reach in a structured view, so the press
-                // takes the session's native view through the same activation as
-                // `Activate`: that dismisses System Health, which would otherwise leave the
-                // composer it focuses behind a panel the next key cannot reach.
-                if live_key == Some(None) {
+                // A structured view has no pane to attach, so the press opens it the way
+                // `Activate` does, which also dismisses System Health over its composer.
+                if self
+                    .selected_session
+                    .as_deref()
+                    .is_some_and(|id| self.structured_view_selected(id))
+                {
                     return self.activate_selected_session();
                 }
-                if live_key == Some(Some(LiveKey::Enter)) {
-                    return self.tab_attach_action();
-                }
-                return self.start_live_send();
+                return self.tab_attach_action();
             }
             ActionId::ResolveIndeterminate => {
                 if self.pending_indeterminate_queue.is_empty()
@@ -3943,11 +3959,6 @@ impl HomeView {
                     ViewMode::Structured => ViewMode::Terminal,
                     ViewMode::Terminal | ViewMode::Tool(_) => ViewMode::Structured,
                 });
-                if matches!(self.view_mode, ViewMode::Terminal) {
-                    if let Some(action) = self.maybe_auto_start_live_send() {
-                        return Some(action);
-                    }
-                }
             }
             ActionId::SendMessage => {
                 if let Some(id) = self.selected_structured_session() {
@@ -4087,6 +4098,9 @@ impl HomeView {
     }
 
     fn open_new_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -4311,11 +4325,45 @@ impl HomeView {
         }
     }
 
+    /// Leave live mode, and drop an entry into it that is still being prepared: it would
+    /// arrive after the click that left.
+    fn leave_live(&mut self) -> bool {
+        let entering = self
+            .pending_native_attachment
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.intent, super::panes::PaneIntent::LiveSend(_)));
+        if entering {
+            self.cancel_native_attachment();
+        }
+        let live = self.live_send.is_some();
+        self.exit_live_send_if_active();
+        live || entering
+    }
+
+    /// A left press away from the live preview leaves live mode. The divider only resizes,
+    /// and [`Self::handle_click`] decides for the rows.
+    pub fn leave_live_on_click_away(&mut self, col: u16, row: u16) -> bool {
+        let at = Position::from((col, row));
+        if (!self.rows_presented()
+            && (self.list_inner_area.contains(at) || self.shelf_inner_area.contains(at)))
+            || self.has_non_live_send_overlay()
+            || self.preview_outer_area.contains(at)
+            || self.hit_divider(col, row)
+            || self.resolve_row_to_index(col, row).is_some()
+        {
+            return false;
+        }
+        self.leave_live()
+    }
+
     /// Open the new-session dialog seeded as a fork of the selection: the fork resumes
     /// the parent's captured conversation under a fresh session id, inheriting its repo
     /// path and group like "new from selection". Refuses with an info dialog when the
     /// agent can't fork or nothing is captured yet.
     pub(super) fn open_fork_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -5001,7 +5049,7 @@ impl HomeView {
                         },
                     });
                 }
-                Item::Suggested { .. } => {}
+                Item::Suggested { .. } | Item::PluginPage { .. } => {}
             }
         }
         entries.extend(self.selected_session_source_commands());
@@ -5156,9 +5204,8 @@ impl HomeView {
         self.update_selected();
     }
 
-    /// The action "activating" the selected session should produce (structured view
-    /// open, tmux attach, tool attach). `None` for in-flight sessions and when nothing is
-    /// selected. Shared by the `Enter` keybind and double-click so they cannot drift.
+    /// What `Enter` and a double-click do on the selected session: live mode, or the native
+    /// view of a structured session. `None` for in-flight sessions and with nothing selected.
     pub(super) fn activate_selected_session(&mut self) -> Option<Action> {
         self.system_health_open = false;
         let id = self.selected_session.clone()?;
@@ -5166,76 +5213,10 @@ impl HomeView {
             self.retained_focus = Some((id, inst.lifecycle_generation));
             return None;
         }
-        if let Some(inst) = self.get_instance(&id) {
-            if matches!(inst.status, Status::Deleting | Status::Creating) {
-                return None;
-            }
-            if inst.is_structured() && matches!(self.view_mode, ViewMode::Structured) {
-                // The embedded structured view takes over the preview pane, so leave
-                // live-send first (mirrors `exit_live_send_before_attach`).
-                self.exit_live_send_if_active();
-                return Some(Action::OpenStructuredView(id));
-            }
-        }
-        match self.view_mode {
-            ViewMode::Structured => {
-                // `default_attach_mode = LiveSend` swaps the historical tmux attach for
-                // live-send on Enter / double-click. Terminal view honors the same
-                // setting against the displayed auxiliary pane as well.
-                //
-                // Routing through `start_live_send` honors the same-target guard, so a
-                // double-click on the live row does not re-run ensure_pane_ready and
-                // respawn the worker. It returns `None` for that and for structured or
-                // creating rows, where activation is left alone.
-                if matches!(
-                    self.default_attach_mode(&id),
-                    Some(crate::session::AttachMode::LiveSend)
-                ) {
-                    self.start_live_send()
-                } else {
-                    self.exit_live_send_before_attach();
-                    Some(Action::AttachSession(id))
-                }
-            }
-            ViewMode::Terminal => {
-                // Mirror Structured view: under `default_attach_mode = LiveSend`, Enter
-                // on a terminal row enters live-send against the paired pane (host or
-                // container, whichever shows); otherwise fall back to tmux attach.
-                if matches!(
-                    self.default_attach_mode(&id),
-                    Some(crate::session::AttachMode::LiveSend)
-                ) {
-                    return self.start_live_send();
-                }
-                let terminal_mode = if let Some(inst) = self.get_instance(&id) {
-                    if inst.is_sandboxed() {
-                        self.get_terminal_mode(&id)
-                    } else {
-                        TerminalMode::Host
-                    }
-                } else {
-                    TerminalMode::Host
-                };
-                self.exit_live_send_before_attach();
-                Some(Action::AttachTerminal(id, terminal_mode))
-            }
-            ViewMode::Tool(ref tool_name) => {
-                if matches!(
-                    self.default_attach_mode(&id),
-                    Some(crate::session::AttachMode::LiveSend)
-                ) {
-                    return self.start_live_send();
-                }
-                let tool_name = tool_name.clone();
-                self.exit_live_send_before_attach();
-                Some(Action::AttachToolSession(id, tool_name))
-            }
-        }
+        self.start_live_send()
     }
 
-    /// The "Tab swap" action under `default_attach_mode = LiveSend`: Enter takes the
-    /// live-send slot, so Tab takes tmux attach. Mirrors the structured-view and
-    /// in-flight guards from `activate_selected_session`.
+    /// What `Tab` does on the selected session: attach the tmux pane on screen.
     pub(super) fn tab_attach_action(&mut self) -> Option<Action> {
         let id = self.selected_session.clone()?;
         if self.get_instance(&id).is_some_and(|inst| inst.is_trashed()) {
@@ -5299,6 +5280,12 @@ impl HomeView {
                     self.selected_group_profile = None;
                     self.system_health_open = false;
                     self.ensure_suggestions_view();
+                }
+                Item::PluginPage { .. } => {
+                    self.selected_session = None;
+                    self.selected_group = None;
+                    self.selected_group_profile = None;
+                    self.system_health_open = false;
                 }
             }
             if self.selected_session != prev_session {
@@ -5506,7 +5493,7 @@ impl HomeView {
             .filter_map(|item| match item {
                 Item::Group { path, profile, .. } => Some((true, profile.clone(), path.clone())),
                 Item::Session { id, .. } => Some((false, None, id.clone())),
-                Item::Suggested { .. } => None,
+                Item::Suggested { .. } | Item::PluginPage { .. } => None,
             })
             .collect()
     }
@@ -6060,6 +6047,10 @@ impl HomeView {
                     return true;
                 }
             }
+            if let super::Item::PluginPage { .. } = &self.flat_items[idx] {
+                self.context_menu = Some(ContextMenuDialog::for_plugin_page(anchor));
+                return true;
+            }
             // The Suggested row has no session or group actions to offer.
             if matches!(self.flat_items[idx], super::Item::Suggested { .. }) {
                 return true;
@@ -6137,8 +6128,7 @@ impl HomeView {
         // anyway (empty space below the last session, or an empty
         // list), surface the empty-sidebar menu so the mouse-only path
         // can reach the n/o/g entry points. Gated on no other overlay
-        // being open and the diff view not taking over the panel, same
-        // shape as `handle_empty_list_click`.
+        // being open and the diff view not taking over the panel.
         if self.has_non_live_send_overlay() || self.diff_view.is_some() {
             return false;
         }
@@ -6301,6 +6291,8 @@ impl HomeView {
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
             ContextMenuAction::AddProject => self.open_add_project_for_selected(),
             ContextMenuAction::OpenGroupPicker => self.show_group_picker(),
+            ContextMenuAction::OpenPluginPage => self.open_plugin_page_in_browser(),
+            ContextMenuAction::PluginSettings => self.open_plugin_settings_at_cursor(),
             ContextMenuAction::TogglePin => {
                 // The right-click already moved the cursor onto the project header, so
                 // the toggle acts on the project the menu was opened for.
@@ -6353,6 +6345,9 @@ impl HomeView {
     /// info dialog while a session is being created, the no-agents dialog when no tool is
     /// available, otherwise the full dialog. Shared by `'n'` and the empty-sidebar click.
     pub(super) fn open_new_session_dialog(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         self.open_new_session_dialog_with(self.dialog_tools());
     }
 
@@ -6597,33 +6592,6 @@ impl HomeView {
             self.strict_hotkeys,
         ));
         true
-    }
-
-    /// Left-click on the empty area of the sidebar: a quick "drop out of live mode"
-    /// gesture, and otherwise a no-op. The "open new session" entry moved to the
-    /// right-click menu so left-clicking empty space stays low-stakes.
-    ///
-    /// Fires only when no overlay is up and the diff view is closed, so a click on an
-    /// empty list under a modal doesn't punch through.
-    pub fn handle_empty_list_click(&mut self, col: u16, row: u16) -> bool {
-        if !self.rows_presented() {
-            return false;
-        }
-        if self.has_non_live_send_overlay() || self.diff_view.is_some() {
-            return false;
-        }
-        if !self.list_inner_area.contains(Position::from((col, row))) {
-            return false;
-        }
-        if self.resolve_row_to_index(col, row).is_some() {
-            // A real row resolved here; the regular click path owns it.
-            return false;
-        }
-        if let Some(state) = self.live_send.clone() {
-            self.exit_live_send_and_restore_sizing(&state);
-            return true;
-        }
-        false
     }
 
     /// Open the rename dialog for the sidebar's selection (a session row, or a
@@ -6919,13 +6887,14 @@ impl HomeView {
         }
     }
 
-    /// Route a left-click inside the session list. A single click on a session row
-    /// selects it and requests live-send for that row (the same `Action::EnterLiveSend`
-    /// Tab emits); a single click on a group row toggles its collapse; a second click on
-    /// the same session row within `DOUBLE_CLICK_THRESHOLD` activates it, as `Enter`
-    /// would, so a full tmux attach stays reachable. Returns the action to dispatch, or
-    /// `None` for no-op clicks. The caller redraws unconditionally so the moved cursor
-    /// paints before the action runs. Gated by `has_dialog()` through
+    /// Route a left-click inside the session list. A single click on a session row selects it
+    /// and enters live mode there, or leaves live mode when that row is already live. A second
+    /// click within `DOUBLE_CLICK_THRESHOLD` activates the row as `Enter` would, so a
+    /// double-click ends in live mode either way. A single click on a group row toggles its
+    /// collapse and leaves live mode.
+    ///
+    /// Returns the action to dispatch, or `None`. The caller redraws unconditionally so the
+    /// moved cursor paints before the action runs. Gated by `has_dialog()` through
     /// `resolve_row_to_index`, so clicks don't shift selection under an open modal.
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<Action> {
         self.handle_click_at(std::time::Instant::now(), col, row)
@@ -6948,6 +6917,10 @@ impl HomeView {
         let target = match &self.flat_items[abs_idx] {
             Item::Session { id, .. } => RowClickTarget::Session(id.clone()),
             Item::Suggested { .. } => RowClickTarget::Suggested,
+            Item::PluginPage { page, .. } => RowClickTarget::PluginPage {
+                plugin: page.plugin_id.clone(),
+                page: page.id.clone(),
+            },
             Item::Group { path, profile, .. } => RowClickTarget::Group {
                 path: path.clone(),
                 profile: profile.clone(),
@@ -6958,25 +6931,26 @@ impl HomeView {
                 && previous.target == target
                 && now.duration_since(previous.at) <= DOUBLE_CLICK_THRESHOLD
         });
+
         let action = match &target {
             RowClickTarget::Group { path, .. } => {
                 if !is_double_click {
                     self.toggle_group_collapsed(path);
+                    self.leave_live();
                 }
                 None
             }
-            RowClickTarget::Suggested => {
-                if let Some(state) = self.live_send.clone() {
-                    self.exit_live_send_and_restore_sizing(&state);
-                }
+            RowClickTarget::Suggested | RowClickTarget::PluginPage { .. } => {
+                self.leave_live();
                 self.cursor = abs_idx;
                 self.update_selected();
-                if is_double_click {
+                if is_double_click && !self.activate_plugin_page() {
                     self.focus_suggestions_pane();
                 }
                 None
             }
             RowClickTarget::Session(id) => {
+                self.system_health_open = false;
                 if self.cursor != abs_idx {
                     self.cursor = abs_idx;
                     self.update_selected();
@@ -6984,32 +6958,20 @@ impl HomeView {
                 if is_double_click {
                     self.activate_selected_session()
                 } else {
-                    self.system_health_open = false;
                     let shelved = self
                         .get_instance(id)
                         .is_some_and(|inst| inst.is_archived() || inst.is_trashed());
-                    if shelved
-                        || matches!(
-                            self.click_action(id),
-                            Some(crate::session::ClickAction::SelectOnly)
-                        )
-                    {
-                        if let Some(state) = self.live_send.clone() {
-                            self.exit_live_send_and_restore_sizing(&state);
-                        }
-                        None
-                    } else if self.structured_view_selected(id) {
-                        if self
-                            .live_send
-                            .as_ref()
-                            .is_some_and(|state| state.session_id != id.as_str())
-                        {
-                            self.exit_live_send_if_active();
-                        }
+                    let enter = if shelved || self.structured_view_selected(id) {
                         None
                     } else {
                         self.start_live_send()
+                    };
+                    if enter.is_some() {
+                        self.exit_live_send_if_active();
+                    } else {
+                        self.leave_live();
                     }
+                    enter
                 }
             }
         };
@@ -7543,9 +7505,6 @@ impl HomeView {
     /// Structured view has no pane to relay into, so this opens its view instead.
     pub(super) fn start_live_send(&mut self) -> Option<Action> {
         let id = self.selected_session.clone()?;
-        if self.live_send.as_ref().is_some_and(|s| s.session_id == id) {
-            return None;
-        }
         let inst = self.get_instance(&id)?;
         if inst.is_trashed() {
             return None;
@@ -7562,8 +7521,9 @@ impl HomeView {
             self.system_health_open = false;
             return Some(Action::OpenStructuredView(id));
         }
-        // A structured agent has no tmux target, but its auxiliary terminal/tool panes do.
-        self.live_key(&id)?;
+        if self.live_send.as_ref().is_some_and(|s| s.session_id == id) {
+            return None;
+        }
         // Pick the target from the pane being previewed: Structured view to the agent
         // pane, Terminal view to the paired host or container terminal so 'm'/Tab compose
         // against the shell on screen, Tool view to the named tool's pane.
@@ -7577,7 +7537,7 @@ impl HomeView {
 
     /// Whether `id` is a structured session with the native structured view on
     /// screen, where live send has no pane to relay into.
-    fn structured_view_selected(&self, id: &str) -> bool {
+    pub(super) fn structured_view_selected(&self, id: &str) -> bool {
         matches!(self.view_mode, ViewMode::Structured)
             && self
                 .get_instance(id)
@@ -7612,21 +7572,6 @@ impl HomeView {
         };
         self.pending_live_send_target = target;
         Some(Action::EnterLiveSend(state.session_id.clone()))
-    }
-
-    /// Auto-start live-send after an explicit view switch (`ToggleView`,
-    /// opening a tool session) when the `Live-send when switching view`
-    /// setting is on for the selected session's resolved config. `None`
-    /// when there's no selected session or the setting is off; the
-    /// caller then leaves the plain view switch alone. Deliberately not
-    /// wired into list navigation/selection: this only fires from the
-    /// explicit view-switch call sites that invoke it.
-    pub(super) fn maybe_auto_start_live_send(&mut self) -> Option<Action> {
-        let id = self.selected_session.clone()?;
-        if !self.live_send_on_view_switch(&id) {
-            return None;
-        }
-        self.start_live_send()
     }
 
     /// Translate one key event in live-send mode and hand the result to
@@ -7746,18 +7691,6 @@ impl HomeView {
             }
         }
         None
-    }
-
-    /// Exit live-send before an activation hands the terminal to a tmux attach. With
-    /// `click_action = LiveSend` the first click of a double-click already entered
-    /// live-send, and the second resolves to an attach. Without this teardown the
-    /// just-spawned worker keeps dispatching against a pane we are leaving, the attach
-    /// inherits the preview-pinned window size, and detaching drops the user back into
-    /// live mode rather than the home list (#2290). No-op when not live-sending.
-    fn exit_live_send_before_attach(&mut self) {
-        if let Some(state) = self.live_send.clone() {
-            self.exit_live_send_and_restore_sizing(&state);
-        }
     }
 
     /// End live-send when a rebuild has left its target hidden by a filter, whatever
@@ -7993,12 +7926,11 @@ impl HomeView {
     pub(super) fn note_live_takeover(&mut self, taken: live_send::TakenLive) {
         if !self.show_shortcut_bar {
             let label = taken.taker.label();
-            let id = match self.live_key(&taken.session_id) {
-                Some(LiveKey::Tab) => Some(ActionId::ActivateAlt),
-                Some(LiveKey::Enter) => Some(ActionId::Activate),
-                None => None,
+            let key = if self.structured_view_selected(&taken.session_id) {
+                String::new()
+            } else {
+                bindings::label(ActionId::Activate, self.strict_hotkeys)
             };
-            let key = id.map_or_else(String::new, |id| bindings::label(id, self.strict_hotkeys));
             self.flash_status(if key.is_empty() {
                 label.to_string()
             } else {
@@ -8006,27 +7938,6 @@ impl HomeView {
             });
         }
         self.live_takeover = Some(taken);
-    }
-
-    /// The key that enters live mode on this Session's row, shared by Tab, `start_live_send`
-    /// and the takeover footer. None for a structured Session in Structured view, which has
-    /// no pane there: `start_live_send` attaches its native view instead. Its Terminal and
-    /// Tool panes still go live.
-    pub(super) fn live_key(&self, id: &str) -> Option<LiveKey> {
-        if matches!(self.view_mode, ViewMode::Structured)
-            && self
-                .get_instance(id)
-                .is_some_and(|inst| inst.is_structured())
-        {
-            None
-        } else if matches!(
-            self.default_attach_mode(id),
-            Some(crate::session::AttachMode::LiveSend)
-        ) {
-            Some(LiveKey::Enter)
-        } else {
-            Some(LiveKey::Tab)
-        }
     }
 
     /// Open the shared permission-response dialog for the selected session.
@@ -8355,6 +8266,7 @@ impl HomeView {
                     format!("{} {}", name, path)
                 }
                 Item::Suggested { .. } => "Suggested".to_string(),
+                Item::PluginPage { page, .. } => page.title.clone(),
             };
 
             let haystack_utf32 = Utf32Str::new(&haystack, &mut buf);
@@ -8410,6 +8322,7 @@ impl HomeView {
                     format!("{} {}", name, path)
                 }
                 Item::Suggested { .. } => "Suggested".to_string(),
+                Item::PluginPage { page, .. } => page.title.clone(),
             };
 
             let haystack_utf32 = Utf32Str::new(&haystack, &mut buf);

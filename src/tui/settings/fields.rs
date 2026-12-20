@@ -216,6 +216,12 @@ impl SettingField {
         }
     }
 
+    /// The plugin that declares this setting.
+    pub fn plugin_id(&self) -> Option<&str> {
+        self.schema_section()
+            .and_then(crate::session::config::settings_schema::section_plugin_id)
+    }
+
     /// Stable identifier the search overlay jumps to and input handlers
     /// special-case.
     pub fn ident(&self) -> String {

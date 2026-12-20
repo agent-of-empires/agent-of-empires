@@ -444,7 +444,7 @@ fn ctrl_k() -> KeyEvent {
 
 /// Runs `body` with `AOE_OPEN_URL_TO` pointing at a fresh file and returns the
 /// URLs recorded there.
-fn recorded_opens(body: impl FnOnce()) -> Vec<String> {
+pub(super) fn recorded_opens(body: impl FnOnce()) -> Vec<String> {
     let file = tempfile::NamedTempFile::new().unwrap();
     {
         let _env = crate::session::test_support::EnvGuard::set(&[("AOE_OPEN_URL_TO", file.path())]);

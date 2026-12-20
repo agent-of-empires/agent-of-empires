@@ -13,6 +13,8 @@ import {
 import { workspaceIsHidden, workspaceIsListed, workspaceIsPinned } from "../../lib/sidebarSort";
 import { isSyntheticGroup, SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { dragEnded, dragStarted, typedClosestCenter, useReleaseDragOnUnmount, type DragClickGuard } from "./dnd";
+import { dropTargetAmongSiblings, type ListRow } from "../../lib/sidebarReorder";
+import { reportInfo } from "../../lib/toastBus";
 import { SessionRow } from "./SessionRow";
 import { SidebarGroupHeader } from "./SidebarGroupHeader";
 import type { SessionTest } from "./filterGroups";
@@ -136,7 +138,8 @@ export interface DragOptions {
   rowsDisabled: boolean;
   repoHeadersDisabled: boolean;
   groupHeadersDisabled: boolean;
-  onMoveWorkspace: (activeId: string, overId: string, after: boolean) => void;
+  /** `shown` lists the unpinned rows on screen in the dragged row's list, whose order the drop was made in. */
+  onMoveWorkspace: (activeId: string, overId: string, after: boolean, shown?: readonly string[]) => void;
   onMoveRepository: (activeId: string, overId: string, after: boolean) => void;
   /** Moves a Group header among its siblings, by path, under `repoId` when nested in a Repository. */
   onMoveGroup: (activePath: string, overPath: string, after: boolean, repoId?: string) => void;
@@ -148,6 +151,8 @@ interface SortableData {
   workspaceId?: string;
   groupPath?: string;
   repoId?: string;
+  parentKey?: string;
+  rows?: readonly ListRow[];
   sortable?: { containerId: string | number; index: number };
 }
 
@@ -171,7 +176,20 @@ function SidebarDnd({ drag, children }: { drag: DragOptions; children: ReactNode
       drag.onMoveGroup(from.groupPath, to.groupPath, after, from.repoId);
     }
     if (from.type === "workspace" && !drag.rowsDisabled && from.workspaceId && to.workspaceId) {
-      drag.onMoveWorkspace(from.workspaceId, to.workspaceId, after);
+      // Nesting puts a child back under its parent wherever the order lists it, so a row moves among its siblings:
+      // dropped inside another row's children it goes before or after that whole family, and a child dropped
+      // outside its parent's children is refused.
+      const rows = from.rows ?? [];
+      const target = rows.length ? dropTargetAmongSiblings(rows, String(over.id), from.parentKey) : undefined;
+      if (rows.length && !target) {
+        reportInfo("A child session moves only among its siblings");
+        return;
+      }
+      // A parent dropped among its own children, or a child among its own, lands where it already is.
+      if (target?.workspaceId === from.workspaceId) return;
+      // Pinned rows show above the rest whatever their saved place, so they take no part in reading the drop.
+      const shown = rows.filter((r) => !r.pinned).map((r) => r.workspaceId);
+      drag.onMoveWorkspace(from.workspaceId, target?.workspaceId ?? to.workspaceId, after, shown);
     }
   };
   return (
@@ -193,6 +211,12 @@ function SidebarDnd({ drag, children }: { drag: DragOptions; children: ReactNode
 /** One header's live rows, each its own drag handle. */
 function SortableRows({ ctx, group, drag }: { ctx: ListContext; group: SidebarGroup; drag: DragOptions }) {
   const live = liveViews(group);
+  const rows: ListRow[] = live.map((v) => ({
+    key: v.key,
+    workspaceId: v.workspace.id,
+    parentKey: v.parentKey,
+    pinned: workspaceIsPinned(v.workspace),
+  }));
   return (
     <SortableContext items={live.map((v) => v.key)} strategy={verticalListSortingStrategy}>
       {live.map((v) => (
@@ -202,6 +226,9 @@ function SortableRows({ ctx, group, drag }: { ctx: ListContext; group: SidebarGr
           onCreateSession={ctx.onCreateSession}
           // Pinned rows float to the top of their group, so dragging them is meaningless.
           dragDisabled={drag.rowsDisabled || workspaceIsPinned(v.workspace)}
+          depth={v.depth}
+          parentKey={v.parentKey}
+          rows={rows}
         />
       ))}
     </SortableContext>

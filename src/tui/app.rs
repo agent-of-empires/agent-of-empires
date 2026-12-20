@@ -1124,10 +1124,11 @@ impl App {
                                                 match mouse.kind {
                                                     MouseEventKind::ScrollUp if hit_scroll_target => { self.home.handle_scroll_up(mouse.column, mouse.row); }
                                                     MouseEventKind::ScrollDown if hit_scroll_target => { self.home.handle_scroll_down(mouse.column, mouse.row); }
-                                                    // Clicks only select mid-burst:
-                                                    // activation would reattach the
-                                                    // terminal while draining keys.
+                                                    // Mid-burst a click selects and enters or
+                                                    // leaves live mode; opening a structured
+                                                    // view would race the draining keys.
                                                     MouseEventKind::Down(MouseButton::Left) => {
+                                                        let _ = self.home.leave_live_on_click_away(mouse.column, mouse.row);
                                                         if self.home.handle_context_menu_click(mouse.column, mouse.row)
                                                             || self.handle_home_overlay_click(mouse.column, mouse.row)
                                                         {
@@ -1136,9 +1137,10 @@ impl App {
                                                         {
                                                             let _ = self.home.clear_preview_selection();
                                                         } else if hit_list {
-                                                            let action = self.home.handle_click(mouse.column, mouse.row);
-                                                            if action.is_none() {
-                                                                let _ = self.home.handle_empty_list_click(mouse.column, mouse.row);
+                                                            if let Some(action @ Action::EnterLiveSend(_)) =
+                                                                self.home.handle_click(mouse.column, mouse.row)
+                                                            {
+                                                                self.execute_action(action, terminal)?;
                                                             }
                                                         }
                                                     }
@@ -1245,6 +1247,13 @@ impl App {
                                     }
                                     continue;
                                 }
+                            // Not drawn before the press is routed: the Home footer would
+                            // put its buttons under the pointer.
+                            let left_live =
+                                matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                                    && self
+                                        .home
+                                        .leave_live_on_click_away(mouse.column, mouse.row);
                             // Footer buttons replay their shortcut. Returns None
                             // while an overlay is open.
                             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
@@ -1368,16 +1377,9 @@ impl App {
                                     let action = self
                                         .home
                                         .handle_click(mouse.column, mouse.row);
-                                    // Empty list space opens the new-session dialog, like `n`.
-                                    if action.is_none() {
-                                        let _ = self
-                                            .home
-                                            .handle_empty_list_click(mouse.column, mouse.row);
-                                    }
                                     self.draw(terminal)?;
                                     action
-
-                                } else if self.home.clear_preview_selection() {
+                                } else if self.home.clear_preview_selection() || left_live {
                                     self.draw(terminal)?;
                                     None
                                 } else {
@@ -3705,32 +3707,25 @@ impl App {
         Ok(())
     }
 
-    /// Apply the configured new-session attach mode to the canonical row.
+    /// Open the canonical row after creation.
     fn dispatch_new_session_attach(
         &mut self,
         session_id: &str,
         terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
-        if self
+        // The session can be deleted before its creation result lands.
+        let Some(structured) = self
             .home
             .get_instance(session_id)
-            .is_some_and(|inst| inst.is_structured())
-        {
+            .map(|inst| inst.is_structured())
+        else {
+            return Ok(());
+        };
+        if structured {
             self.pending_structured_view_open = Some(session_id.to_string());
             return Ok(());
         }
-        let mode = self.home.new_session_attach_mode(session_id);
-        tracing::debug!(target: "tui.input",
-            session_id = %session_id,
-            mode = ?mode,
-            "new session created; dispatching attach mode"
-        );
-        match mode {
-            Some(crate::session::AttachMode::LiveSend) => {
-                self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
-            }
-            Some(crate::session::AttachMode::Tmux) | None => self.attach_session(session_id),
-        }
+        self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
     }
 
     fn attach_session(&mut self, session_id: &str) -> Result<()> {
@@ -6958,8 +6953,8 @@ mod tests {
         crate::session::config::SettingNotice {
             key: "session.default_attach_mode".to_string(),
             from: "tmux".to_string(),
-            to: "live_send".to_string(),
-            version: "1.28.0".to_string(),
+            to: "fixed".to_string(),
+            version: "1.31.0".to_string(),
         }
     }
 
@@ -6974,18 +6969,18 @@ mod tests {
             "the changelog opens too"
         );
         let shown = draw_wide(&mut app);
-        assert!(shown.contains("Open a Session with"), "{shown}");
+        assert!(shown.contains("a click outside leaves"), "{shown}");
         app.home.handle_key(KeyEvent::from(KeyCode::Esc), None);
         assert!(app.home.changelog_dialog.is_none());
 
         app.home
             .handle_key(KeyEvent::from(KeyCode::Char('.')), None);
-        assert!(!draw_wide(&mut app).contains("Open a Session with"));
+        assert!(!draw_wide(&mut app).contains("a click outside leaves"));
         assert!(AppStateConfig::load().unwrap().setting_notices.is_empty());
 
         let mut relaunched = start_app_with_claude();
         assert!(relaunched.home.changelog_dialog.is_none());
-        assert!(!draw_wide(&mut relaunched).contains("Open a Session with"));
+        assert!(!draw_wide(&mut relaunched).contains("a click outside leaves"));
     }
 
     /// Read a signal's disposition; `sigaction` sets while reading, so restore it.

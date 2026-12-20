@@ -7,15 +7,15 @@ pub(super) struct RuntimeRemovedCleanupFailed;
 
 #[derive(Debug, thiserror::Error)]
 #[error("The captured pane changed state before removal was attempted")]
-pub(crate) struct RevivalStateChangedBeforeRemoval;
+pub struct RevivalStateChangedBeforeRemoval;
 
-pub(crate) struct PiSidecarUpdate {
+pub struct PiSidecarUpdate {
     session_id: Option<String>,
     path: Option<String>,
 }
 
 impl PiSidecarUpdate {
-    pub(crate) fn apply(self, instance: &mut Instance) {
+    pub fn apply(self, instance: &mut Instance) {
         if let Some(id) = self.session_id {
             instance.agent_session_id = Some(id);
         }
@@ -140,7 +140,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn read_pi_sidecar_update(&self) -> Option<PiSidecarUpdate> {
+    pub fn read_pi_sidecar_update(&self) -> Option<PiSidecarUpdate> {
         if !self.uses_pi_session_sidecar() {
             return None;
         }
@@ -371,7 +371,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn kill_locked(&self) -> Result<()> {
+    pub fn kill_locked(&self) -> Result<()> {
         self.capture_poller.stop();
         let pane = self.tmux_session().and_then(|session| session.kill());
         let native = self
@@ -500,7 +500,7 @@ impl Instance {
     }
 
     /// Caller holds the per-instance lifecycle lock through teardown and commit.
-    pub(crate) fn kill_all_tmux_sessions_locked(&self) -> Result<()> {
+    pub fn kill_all_tmux_sessions_locked(&self) -> Result<()> {
         self.kill_all_tmux_sessions_uncoordinated()
     }
 
@@ -533,7 +533,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn kill_ancillary_tmux_sessions_locked(&self) -> Result<()> {
+    pub fn kill_ancillary_tmux_sessions_locked(&self) -> Result<()> {
         crate::tmux::utils::kill_ancillary_sessions_for_id(&self.id)
     }
 
@@ -593,7 +593,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn stop_resources_locked(
+    pub fn stop_resources_locked(
         &self,
         publication_store: Option<&dyn crate::session::SessionStore>,
     ) -> Result<()> {
@@ -618,7 +618,7 @@ impl Instance {
 
     /// Stops the session's scope, sweeping processes that escaped the pane.
     /// Structured sessions are released by the ACP teardown.
-    pub(crate) fn release_scope(&self) -> Result<()> {
+    pub fn release_scope(&self) -> Result<()> {
         if self.is_structured() {
             return Ok(());
         }

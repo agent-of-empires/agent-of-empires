@@ -2226,6 +2226,17 @@ impl SessionFeed {
         self.applied.clone()
     }
 
+    pub(crate) fn applied_profile_missing(&self, name: &str) -> bool {
+        self.applied.as_ref().is_some_and(|snapshot| {
+            snapshot.contents.health == crate::daemon::RuntimeHealth::Healthy
+                && !snapshot
+                    .contents
+                    .profiles
+                    .iter()
+                    .any(|profile| profile.name == name)
+        })
+    }
+
     pub(crate) fn mark_snapshot_applied(&mut self, snapshot: Arc<RuntimeSnapshot>) -> bool {
         let permissions_changed = self.applied.as_ref().is_none_or(|previous| {
             previous.contents.health != snapshot.contents.health
@@ -3962,6 +3973,7 @@ mod tests {
                 group: None,
                 profile: None,
                 rename_branch: false,
+                cli: None,
             }),
         );
         let renamed = timeout(deadline, rename).await;

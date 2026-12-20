@@ -70,7 +70,7 @@ fn hide_repeated_repository_headers(items: Vec<Item>) -> Vec<Item> {
                     *depth -= 1;
                 }
                 Item::Session { depth, .. } => *depth -= 1,
-                Item::Suggested { .. } => {}
+                Item::Suggested { .. } | Item::PluginPage { .. } => {}
             }
         }
         out.push(item);
@@ -312,7 +312,7 @@ impl HomeView {
                     || crate::session::is_within_trash_section(path)
             }
             Item::Suggested { .. } => true,
-            Item::Session { .. } => false,
+            Item::Session { .. } | Item::PluginPage { .. } => false,
         })
     }
 
@@ -381,7 +381,13 @@ impl HomeView {
     }
 
     pub(in crate::tui) fn build_flat_items(&self) -> Vec<Item> {
-        self.build_flat_items_hiding(self.hide_stopped_in_groups, self.needs_you_only, true)
+        let mut items = self.plugin_page_rows();
+        items.extend(self.build_flat_items_hiding(
+            self.hide_stopped_in_groups,
+            self.needs_you_only,
+            true,
+        ));
+        items
     }
 
     /// Rebuild the rows and, while stopped sessions are hidden, every group header's full count.
@@ -398,7 +404,7 @@ impl HomeView {
                         session_count,
                         ..
                     } => Some(((path, profile), session_count)),
-                    Item::Session { .. } | Item::Suggested { .. } => None,
+                    Item::Session { .. } | Item::Suggested { .. } | Item::PluginPage { .. } => None,
                 })
                 .collect()
         } else {
@@ -839,7 +845,7 @@ impl HomeView {
         if let Some(paths) = listed_paths {
             items.retain(|item| match item {
                 Item::Group { path, .. } => paths.contains(path),
-                Item::Session { .. } | Item::Suggested { .. } => true,
+                Item::Session { .. } | Item::Suggested { .. } | Item::PluginPage { .. } => true,
             });
         }
         let hide_snoozed = self.hide_snoozed_with_stopped;

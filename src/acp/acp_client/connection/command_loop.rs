@@ -19,7 +19,7 @@ use super::notifications::{now_ms, Shared};
 use crate::acp::acp_client::between_prompt::{
     between_prompt_stop_reason, BETWEEN_PROMPT_IDLE_CHECK_INTERVAL,
 };
-use crate::acp::acp_client::commands::{ClientCmd, PromptInput};
+use crate::acp::acp_client::commands::{ClientCmd, ModeConfirmation, PromptInput};
 use crate::acp::acp_client::config_options::{
     config_option_failure_event, config_options_event, dispatch_set_config_option,
     dispatch_set_mode, mode_config_id, model_config_values, model_option, modes_available_event,
@@ -153,10 +153,16 @@ impl Session {
             value,
             ConfigOptionDispatchPurpose::Generic,
             self.shared.event_tx.clone(),
+            None,
         );
     }
 
-    pub(super) fn dispatch_mode(&self, mode_id: String, while_prompting: bool) {
+    pub(super) fn dispatch_mode(
+        &self,
+        mode_id: String,
+        while_prompting: bool,
+        confirmed: Option<ModeConfirmation>,
+    ) {
         dispatch_set_mode(
             &self.connection,
             &self.acp_session_id,
@@ -164,6 +170,7 @@ impl Session {
             &self.channels,
             self.shared.event_tx.clone(),
             while_prompting,
+            confirmed,
         );
     }
 
@@ -319,7 +326,9 @@ impl Session {
                         debug!(target: "acp.protocol", %error, "cancel notification failed");
                     }
                 }
-                Some(ClientCmd::SetMode(mode_id)) => self.dispatch_mode(mode_id, false),
+                Some(ClientCmd::SetMode { mode_id, confirmed }) => {
+                    self.dispatch_mode(mode_id, false, confirmed)
+                }
                 Some(ClientCmd::DeleteSession {
                     acp_session_id,
                     respond_to,
@@ -342,7 +351,7 @@ impl Session {
                     deadline,
                     respond_to,
                 }) => self.reset_session(text, deadline, respond_to).await?,
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 Some(ClientCmd::FlushForTest(done)) => {
                     let _ = done.send(());
                 }

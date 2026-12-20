@@ -4,7 +4,7 @@ use super::tool_session::ToolStopReceipt;
 use crate::session::{AnchoredDir, LockedDataFile};
 use anyhow::{Context, Result};
 
-pub(crate) const FILE_NAME: &str = "tool-retirements.json";
+pub const FILE_NAME: &str = "tool-retirements.json";
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,7 +166,7 @@ impl LockedJournal {
     }
 }
 
-pub(crate) fn restore_from_complete_backup(
+pub fn restore_from_complete_backup(
     source: &std::path::Path,
     _transaction: &crate::daemon::lifecycle::Transaction,
     _serve: &crate::daemon::serve_lock::ServeLock,
@@ -209,7 +209,7 @@ pub(crate) fn restore_from_complete_backup(
     file.replace_and_sync(&encoded)
 }
 /// Migration-only initialization. Existing malformed bytes are never replaced.
-pub(crate) fn initialize(root: &std::path::Path) -> Result<()> {
+pub fn initialize(root: &std::path::Path) -> Result<()> {
     let target = AnchoredDir::open(root)?.bind_file(FILE_NAME.as_ref())?;
     let file = LockedDataFile::lock(target)?;
     match file.read()? {

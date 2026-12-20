@@ -115,6 +115,7 @@ impl TerminalManager {
                     .kill_on_drop(true);
                 #[cfg(unix)]
                 cmd.process_group(0);
+                crate::process::close_descriptors_on_exec(cmd.as_std_mut());
                 for (k, v) in &env.inherit {
                     cmd.env(k, v);
                 }
@@ -133,6 +134,7 @@ impl TerminalManager {
                     .kill_on_drop(true);
                 #[cfg(unix)]
                 cmd.process_group(0);
+                crate::process::close_descriptors_on_exec(cmd.as_std_mut());
                 cmd.spawn()?
             }
         };

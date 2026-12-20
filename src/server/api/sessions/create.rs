@@ -613,6 +613,19 @@ pub(crate) enum ToolIdentity {
     Bundled,
 }
 
+/// The refusal text when only a featured plugin that is not installed provides `tool`.
+pub(super) fn missing_plugin_message(
+    registry: &crate::plugin::PluginRegistry,
+    tool: &str,
+) -> Option<String> {
+    let featured = crate::plugin::featured::FeaturedIndex::load().ok()?;
+    let hint = crate::plugin::agent_integration::agent_availability(registry, &featured, tool)
+        .install_hint()?;
+    Some(format!(
+        "Agent '{tool}' needs its plugin. Install it with: {hint}"
+    ))
+}
+
 /// What `tool` names for a create. A configured agent wins over the bundled one of the
 /// same name, since the agent list offers only the configured row then.
 pub(crate) fn session_tool_identity(
@@ -1745,6 +1758,18 @@ pub(crate) async fn create_session_with(
                 error.to_string(),
             );
         }
+        Err(error) if error.is::<super::cli_create::AgentUnavailable>() => {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::AgentUnavailable,
+                error.to_string(),
+            );
+        }
+        Err(error) if error.is::<super::cli_create::DefaultAgentUnresolved>() => {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::DefaultAgentUnresolved,
+                error.to_string(),
+            );
+        }
         Err(error) => {
             let code = error
                 .downcast_ref::<super::cli_create::CliParentRefused>()
@@ -2017,6 +2042,12 @@ pub(crate) async fn create_session_with(
     ) else {
         // A configured custom agent of that name would have resolved above.
         let registry = crate::plugin::registry();
+        if let Some(message) = missing_plugin_message(&registry, &body.tool) {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::AgentUnavailable,
+                message,
+            );
+        }
         // Create takes only a tool name, so match a held agent by tool alone.
         let message = crate::plugin::agent_integration::remote_held_catalog(
             &registry,
@@ -2435,6 +2466,7 @@ pub(crate) async fn create_session_with(
         mcp_access: body.mcp_access,
         cli: body.cli,
         acp_mode_id: None,
+        requested_mode_id: None,
         view: body.view.unwrap_or(crate::session::View::Terminal),
         agent_name: body.agent_name,
         agent_model: body.agent_model,

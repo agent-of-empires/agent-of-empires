@@ -7,15 +7,15 @@
 
 use crate::containers::EnvEntry;
 
-pub(crate) mod claude;
-pub(crate) mod code;
-pub(crate) mod helper;
-#[cfg(test)]
-pub(crate) mod test_fake;
+pub mod claude;
+pub mod code;
+pub mod helper;
+#[cfg(any(test, debug_assertions))]
+pub mod test_fake;
 
 /// What a credential file holds, as the agent's integration reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CredentialState {
+pub enum CredentialState {
     /// A login the sandboxes can use; `refresh_expires_at` (ms since the epoch) when the
     /// agent records one.
     Usable { refresh_expires_at: Option<u64> },
@@ -26,7 +26,7 @@ pub(crate) enum CredentialState {
 /// The auth route one launch runs with: the environment its sandbox starts with, which
 /// already carries the session's provider pick.
 #[derive(Debug, Default)]
-pub(crate) struct LaunchAuth {
+pub struct LaunchAuth {
     env: Vec<(String, String)>,
 }
 
@@ -52,14 +52,14 @@ impl LaunchAuth {
 
 /// A file the login helper sees in its `HOME`, rewritten before every run.
 #[derive(Debug)]
-pub(crate) struct HomeSeed {
+pub struct HomeSeed {
     /// Relative to the helper's `HOME`.
     pub path: &'static str,
     pub content: &'static str,
 }
 
 /// The login integration of one agent. Only the agent's own module builds one.
-pub(crate) struct AgentLogin {
+pub struct AgentLogin {
     /// The command run in the helper container.
     pub argv: &'static [&'static str],
     /// Mounted privately into the helper so the client skips its first-run flow.
@@ -124,7 +124,7 @@ pub(crate) mod fake {
         content.strip_prefix("TOKEN:")?.trim().parse().ok()
     }
 
-    pub(crate) static LOGIN: AgentLogin = AgentLogin {
+    pub static LOGIN: AgentLogin = AgentLogin {
         argv: &["fake-agent", "signin", "--device"],
         home_seed: HomeSeed {
             path: ".fake-agent/seed.txt",

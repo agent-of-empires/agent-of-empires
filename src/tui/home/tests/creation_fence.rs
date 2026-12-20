@@ -319,6 +319,7 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
             _guard,
             _temp,
         } = setup_creation_test_env();
+        let storage = Storage::new_unwatched(profile).unwrap();
         let mut receipt_driver = view.session_feed.creation_receipt_driver_for_test();
         view.session_feed
             .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -335,7 +336,6 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
         committed.idempotency_key = Some(key.clone());
         committed.status = Status::Idle;
         let row = crate::server::api::sessions::session_response_from_instance(&committed);
-        let storage = Storage::new_unwatched(profile).unwrap();
         storage
             .update(|rows, _| {
                 rows.push(committed.clone());
@@ -516,6 +516,7 @@ async fn unknown_creation_uses_current_canonical_authority_after_reconnection_no
         _guard,
         _temp,
     } = setup_creation_test_env();
+    let storage = Storage::new_unwatched("other").unwrap();
     let mut driver = view.session_feed.creation_driver_for_test();
     view.session_feed
         .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -530,7 +531,6 @@ async fn unknown_creation_uses_current_canonical_authority_after_reconnection_no
     committed.source_profile = "other".into();
     committed.idempotency_key = Some(key.clone());
     committed.status = Status::Idle;
-    let storage = Storage::new_unwatched("other").unwrap();
     storage
         .update(|rows, _| {
             rows.push(committed.clone());

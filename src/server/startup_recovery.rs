@@ -204,7 +204,7 @@ pub(super) async fn daemon_startup_recovery_mark(
     };
 
     let probe = tokio::task::spawn_blocking(|| {
-        crate::session::recovery::warm_tmux_server(&crate::tmux::TmuxCommandDeadline::new());
+        crate::session::recovery::warm_tmux_server(crate::tmux::TMUX_COMMAND_TIMEOUT);
         crate::tmux::refresh_session_cache();
         crate::tmux::batch_pane_metadata()
     });

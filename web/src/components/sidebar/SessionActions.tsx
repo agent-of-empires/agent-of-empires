@@ -22,7 +22,7 @@ import { ContextMenu } from "../ContextMenu";
 import { SessionGroupModal } from "../SessionGroupModal";
 import { SessionMcpAccessModal } from "../SessionMcpAccessModal";
 import { StatusGlyph } from "../StatusGlyph";
-import { refocusNearbyWhenRemoved } from "./keyboardNav";
+import { refocusNearbyWhenRemoved, type Section } from "./keyboardNav";
 import type { RowModel } from "./rowModel";
 import { BulkTriageMenuItems, SingleRowMenuItems, type SingleRowActions } from "./SessionRowMenu";
 import type { SessionAction } from "./sessionActionTargets";
@@ -109,17 +109,21 @@ export function SessionActionsMenu({
       if (model.firstSession) owner.openAttach(model.firstSession);
     },
   );
-  // Hide, Unhide and a pin that unhides list the Session in another section, which unmounts this row.
+  // These list the Session in another section, which unmounts this row.
   const moving =
-    <A extends unknown[]>(fn: (...args: A) => void) =>
+    <A extends unknown[]>(fn: (...args: A) => void, to?: Section, timeoutMs?: number) =>
     (...args: A) => {
       fn(...args);
-      if (returnFocusTo?.current) refocusNearbyWhenRemoved(returnFocusTo.current);
+      if (returnFocusTo?.current) refocusNearbyWhenRemoved(returnFocusTo.current, to, timeoutMs);
     };
   const pinUnhides = model.firstSession?.hidden_at != null;
   const actions = {
     ...rowActions,
-    hide: moving(rowActions.hide),
+    hide: moving(rowActions.hide, "hidden"),
+    archive: moving(rowActions.archive, "sunk"),
+    unsnooze: moving(rowActions.unsnooze),
+    // The row goes only once the delete dialog is answered.
+    remove: moving(rowActions.remove, "trash", 300_000),
     // This menu goes with the row, so it closes first and focus is back on the row by then.
     pin: pinUnhides
       ? moving(() => {
@@ -175,7 +179,7 @@ export function SessionActionsMenu({
           returnFocusTo={returnFocusTo}
         >
           {menu.scope.kind === "bulk" && bulkApi ? (
-            <BulkTriageMenuItems buckets={menu.scope.buckets} api={bulkApi} onDone={closeMenu} />
+            <BulkTriageMenuItems buckets={menu.scope.buckets} api={bulkApi} onDone={moving(closeMenu, "sunk")} />
           ) : (
             <SingleRowMenuItems
               model={model}
@@ -195,11 +199,11 @@ export function SessionActionsMenu({
         model={model}
         returnFocusTo={returnFocusTo}
         onSessionMutation={handlers.onSessionMutation}
-        onSnooze={(minutes) => {
+        onSnooze={moving((minutes: number) => {
           closeMenu();
           setModal(null);
           handlers.onSnooze(workspace, minutes);
-        }}
+        }, "sunk")}
       />
       {recreating &&
         createPortal(
@@ -360,7 +364,10 @@ function RowModals({
   const { label, sessionId } = model;
   const close = () => setModal(null);
   if (modal === "snooze") {
-    return createPortal(<SnoozeModal title={label} onCancel={close} onPick={onSnooze} />, document.body);
+    return createPortal(
+      <SnoozeModal title={label} returnFocusTo={returnFocusTo} onCancel={close} onPick={onSnooze} />,
+      document.body,
+    );
   }
   if (modal === "group") {
     return createPortal(
