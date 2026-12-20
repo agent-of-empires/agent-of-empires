@@ -142,12 +142,14 @@ async fn cancel_approval(event_tx: &mpsc::Sender<Event>, nonce: &Nonce, tool_cal
     emit_permission_denied(event_tx, tool_call_id, "permission cancelled").await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_permission_request(
     request: RequestPermissionRequest,
     event_tx: mpsc::Sender<Event>,
     pending: PendingResponders,
     profile: &'static agent_profiles::AgentProfile,
     handled: Handled,
+    proxied: bool,
     tool_context_cache: ToolContextCache,
     admission: Option<RwLockReadGuard<'_, ()>>,
 ) -> Result<RequestPermissionResponse, agent_client_protocol::Error> {
@@ -199,12 +201,14 @@ pub(super) async fn handle_permission_request(
         diffs: Vec::new(),
     };
     // Gemini sends no standalone `tool_call` start frame, so without this the
-    // approved tool would have no transcript card. A call the adapter already
-    // started keeps its own start and takes only what this request adds (#1713).
-    let already_started = tool_context_cache
-        .lock()
-        .expect("tool context cache mutex poisoned")
-        .is_started(&tool_call_id);
+    // approved tool would have no transcript card (#1713). On a proxied stream a
+    // call the adapter already started keeps its own start and takes only what
+    // this request adds; elsewhere the reducer merges a repeated start.
+    let already_started = proxied
+        && tool_context_cache
+            .lock()
+            .expect("tool context cache mutex poisoned")
+            .is_started(&tool_call_id);
     let start_event = if already_started {
         let title = request.tool_call.fields.title.clone();
         let args_preview = Some(tool_call.args_preview.clone()).filter(|a| !a.trim().is_empty());
@@ -555,6 +559,7 @@ mod tests {
             pending.clone(),
             &crate::acp::agent_profiles::GEMINI,
             Handled::default(),
+            false,
             cache,
             None,
         ));
@@ -637,6 +642,7 @@ mod tests {
                 pending,
                 &crate::acp::agent_profiles::CLAUDE,
                 Handled::default(),
+                false,
                 cache,
                 None,
             ));

@@ -2413,7 +2413,7 @@ async fn claimed_primitives_are_not_parsed_twice() {
     fake.connection.abort();
 }
 
-/// An approval request for a tool the proxy already started adds no second
+/// On a proxied stream an approval request for a tool the proxy already started adds no second
 /// start, so the proxy's parent survives, and its arguments arrive as an update.
 #[tokio::test]
 async fn approval_keeps_the_parent_a_proxy_claimed() {
@@ -2461,6 +2461,33 @@ async fn approval_keeps_the_parent_a_proxy_claimed() {
     assert_eq!(tool.parent_tool_call_id.as_deref(), Some("proxy-parent"));
     assert!(tool.args_preview.contains("ls"));
     assert_eq!((starts, updates), (1, 1));
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// Without a proxy the approval still sends its own start, which carries the
+/// request's kind for the reducer to merge.
+#[tokio::test]
+async fn approval_restarts_the_tool_on_an_unproxied_stream() {
+    let mut fake = spawn_fake_connection("s-u", None, false, |_| vec![]).await;
+    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-u","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Run"}}}"#;
+    let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-u","toolCall":{"toolCallId":"c1","kind":"execute","rawInput":{"command":"ls"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
+    write_line(&fake.agent_write, start).await;
+    write_line(&fake.agent_write, ask).await;
+    let mut kinds = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match fake.event_rx.recv().await.expect("connection remains open") {
+                Event::ToolCallStarted { tool_call } => kinds.push(tool_call.kind),
+                Event::ApprovalRequested { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("approval requested");
+    assert_eq!(kinds.len(), 2);
+    assert_eq!(kinds[1], "execute");
     fake.agent.abort();
     fake.connection.abort();
 }
