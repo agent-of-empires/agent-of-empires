@@ -195,7 +195,7 @@ impl<'a> DefinitionData<'a> {
                 },
             }),
             trust: entry.trust.as_ref(),
-            native_store: entry.store.as_ref(),
+            native_store: None,
             sidecar_hooks: None,
             session_support: support,
             fork_strategy: ForkStrategy::Unsupported,
