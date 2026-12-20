@@ -206,8 +206,8 @@ pub fn query_keyboard_enhancement_flags() -> io::Result<Option<KeyboardEnhanceme
 fn query_keyboard_enhancement_flags_nonraw() -> io::Result<Option<KeyboardEnhancementFlags>> {
     enable_raw_mode()?;
     let flags = query_keyboard_enhancement_flags_raw();
-    disable_raw_mode()?;
-    flags
+    let restored = disable_raw_mode();
+    flags.and_then(|flags| restored.map(|()| flags))
 }
 
 #[cfg(feature = "events")]
@@ -349,6 +349,65 @@ mod tests {
             stdout.contains("keyboard enhancement query checked"),
             "{stdout}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_query_poll_error_preserves_eof_after_raw_mode_cleanup() {
+        use rustix::pty::{ioctl_tiocgptpeer, openpt, unlockpt, OpenptFlags};
+        use std::io::Read;
+
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+        let master = openpt(flags).unwrap();
+        unlockpt(&master).unwrap();
+        let slave = ioctl_tiocgptpeer(&master, flags).unwrap();
+        let mut child = process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "--ignored", "--nocapture"])
+            .arg("terminal::sys::unix::tests::check_query_hangup")
+            .stdin(Stdio::from(slave))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: setsid does not access the parent terminal.
+        unsafe {
+            child.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = child.spawn().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut seen = Vec::new();
+        while !seen.ends_with(b"\x1B[?u\x1B[c") {
+            let mut byte = [0];
+            stdout.read_exact(&mut byte).unwrap();
+            seen.push(byte[0]);
+        }
+        drop(master);
+        stdout.read_to_end(&mut seen).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&seen),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "runs only in the detached child"]
+    fn check_query_hangup() {
+        assert!(!crate::event::poll(Duration::ZERO).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(supports_keyboard_enhancement()).unwrap());
+        let error = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("keyboard enhancement query did not return")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

@@ -73,14 +73,23 @@ def main():
         ("forced_batch_", EXPECTED_TESTS),
         ("event::read::tests::", 16),
         ("event::stream::tests::", 2),
-        ("terminal_query_poll_error_", 2),
+        ("terminal_query_poll_error_", 2 + int(sys.platform.startswith("linux"))),
     ]
     if sys.platform.startswith("linux"):
         suites.append(("event::source::unix::mio::tests::", 7))
-    for test_filter, expected_count in suites:
+    backend_suites = [("event-stream", test_filter, count) for test_filter, count in suites]
+    if sys.platform.startswith("linux"):
+        backend_suites.extend(
+            (features, "hangup::tests::", 2)
+            for features in ("event-stream", "event-stream,use-dev-tty")
+        )
+        backend_suites.append(
+            ("event-stream,use-dev-tty", "terminal_query_poll_error_preserves_eof", 1)
+        )
+    for features, test_filter, expected_count in backend_suites:
         command = [
             "cargo", "test", "--manifest-path", str(MANIFEST), "--locked", "--lib",
-            "--features", "event-stream", test_filter, "--",
+            "--features", features, test_filter, "--",
         ]
         listed = subprocess.run(
             command + ["--list"], check=True, text=True, stdout=subprocess.PIPE, cwd=ROOT,

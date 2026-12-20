@@ -123,6 +123,14 @@ impl AsRawFd for FileDesc<'_> {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "events", feature = "libc"))]
+impl std::os::fd::AsFd for FileDesc<'_> {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        // SAFETY: FileDesc holds a live descriptor for this borrow.
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.fd) }
+    }
+}
+
 #[cfg(not(feature = "libc"))]
 impl AsFd for FileDesc<'_> {
     fn as_fd(&self) -> BorrowedFd<'_> {
