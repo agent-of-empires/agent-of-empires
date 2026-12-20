@@ -874,6 +874,18 @@ fn declaration_word_ok(value: &str) -> bool {
         })
 }
 
+/// A command template with exactly one `{id}`; spaces are allowed, other
+/// whitespace, braces and shell metacharacters are not.
+fn resume_command_ok(value: &str) -> bool {
+    value.len() <= 128
+        && value == value.trim()
+        && value.matches("{id}").count() == 1
+        && value
+            .replacen("{id}", "", 1)
+            .split(' ')
+            .all(|word| word.is_empty() || declaration_word_ok(word))
+}
+
 fn declaration_flag_ok(value: &str) -> bool {
     value.len() <= 128 && value.starts_with('-') && declaration_word_ok(value)
 }
@@ -2879,6 +2891,20 @@ impl PluginManifest {
                         !set || self.api_version >= 52,
                         format!(
                             "agent_integrations[{i}].launch.{field} requires api_version >= 52"
+                        ),
+                    );
+                }
+                if let Some(command) = &launch.resume_command {
+                    check(
+                        self.api_version >= 63,
+                        format!(
+                            "agent_integrations[{i}].launch.resume_command requires api_version >= 63"
+                        ),
+                    );
+                    check(
+                        resume_command_ok(command),
+                        format!(
+                            "agent_integrations[{i}].launch.resume_command must be a shell-safe command of at most 128 bytes with exactly one {{id}} placeholder"
                         ),
                     );
                 }

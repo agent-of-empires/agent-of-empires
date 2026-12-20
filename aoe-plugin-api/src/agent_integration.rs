@@ -598,6 +598,10 @@ pub struct AgentLaunchDeclaration {
     /// Needs `model_flag` and `oneshot_flag`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oneshot_cheap_model: Option<String>,
+    /// Requires API 63: the agent's in-session command that reopens a prior
+    /// conversation, with one `{id}` placeholder, such as `/resume {id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
     /// Environment this provider's launch adds on the host and in a container.

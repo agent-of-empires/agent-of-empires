@@ -2093,6 +2093,44 @@ fn session_transcript_provide_is_gated_on_v47() {
 }
 
 #[test]
+fn resume_command_requires_api_63_and_one_id_placeholder() {
+    let declaration = |command: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch]\nresume_command = \"{command}\"\n"
+        )
+    };
+    let launch = parse(63, &declaration("/resume {id}")).agent_integrations[0]
+        .launch
+        .clone()
+        .unwrap();
+    assert_eq!(launch.resume_command.as_deref(), Some("/resume {id}"));
+
+    let errors = invalid(62, &declaration("/resume {id}"));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("resume_command requires api_version >= 63")),
+        "{errors:?}"
+    );
+    let long = format!("/{} {{id}}", "a".repeat(130));
+    for bad in [
+        "/resume",
+        "/resume {id} {id}",
+        "/resume {id}; ls",
+        "/resume {x}",
+        " /resume {id}",
+        &long,
+    ] {
+        let errors = invalid(63, &declaration(bad));
+        assert!(
+            errors.iter().any(|e| e.contains("resume_command must be")),
+            "{bad}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn session_name_flag_and_cheap_model_require_api_52() {
     let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
                        [agent_integrations.launch]\noneshot_flag = \"-p\"\nmodel_flag = \"--model\"\n\
