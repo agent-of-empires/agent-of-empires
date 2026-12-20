@@ -2537,8 +2537,8 @@ mod restored_shell_recovery {
                 args.extend(["sleep", "60"]);
             }
             tmux(&args)?;
-            let foreign = TmuxTestSession::from_name(destination.clone());
             let foreign_pane = only_pane_id(&destination);
+            let foreign = TmuxTestSession::from_name(pane_field(&foreign_pane, "#{session_id}"));
             if shell {
                 wait_for_pane_shell(&foreign_pane);
             }
@@ -2560,9 +2560,11 @@ mod restored_shell_recovery {
             legacy_tool: None,
         };
         let old_projection = fixture.state.runtime.publish(&fixture.state).await?;
-        let neighbor = TmuxTestSession::from_name(format!("{destination}-other"));
-        tmux(&["new-session", "-d", "-s", neighbor.name()])?;
-        let neighbor_pane = only_pane_id(neighbor.name());
+        let neighbor_name = format!("{destination}-other");
+        tmux(&["new-session", "-d", "-s", &neighbor_name])?;
+        let neighbor_pane = only_pane_id(&neighbor_name);
+        let _neighbor = TmuxTestSession::from_name(pane_field(&neighbor_pane, "#{session_id}"));
+        let aside = TmuxTestSession::from_name(pane_field(&fixture.pane, "#{session_id}"));
         for _ in 0..2 {
             let response = assert_response_status(
                 fixture.request_move(&witness, true).await,
@@ -2584,8 +2586,7 @@ mod restored_shell_recovery {
             assert_eq!(pane_field(&fixture.pane, "#{session_name}"), destination);
             assert_eq!(fixture.identity(), identity);
         }
-        let aside = TmuxTestSession::from_name(destination);
-        assert_eq!(only_pane_id(neighbor.name()), neighbor_pane);
+        assert_eq!(only_pane_id(&neighbor_name), neighbor_pane);
         assert!(crate::tmux::unique_agent_session_name(&fixture.row.id)?.is_none());
         assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
         drop(aside);

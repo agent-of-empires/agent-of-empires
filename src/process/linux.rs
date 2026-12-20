@@ -2592,14 +2592,26 @@ pub(super) fn process_group_executing(group: u32, except: Option<u32>) -> anyhow
                 return Err(error).context("runner group census unavailable");
             }
         };
-        let mut fields = stat_fields(&bytes[..size])?;
-        let state = fields.next().context("missing process state")?;
-        let process_group = parse_process_group(fields.nth(1).context("missing process group")?)?;
-        if process_group == Some(group) && state != "Z" {
+        if stat_group_executing(&bytes[..size], group)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn stat_group_executing(stat: &[u8], group: u32) -> anyhow::Result<bool> {
+    let mut fields = stat_fields(stat)?;
+    let state = fields.next().context("missing process state")?;
+    let process_group = parse_process_group(fields.nth(1).context("missing process group")?)?;
+    if process_group != Some(group) {
+        return Ok(false);
+    }
+    if state != "Z" {
+        return Ok(true);
+    }
+    // /proc lists thread-group leaders. The leader can exit before its threads.
+    let threads: u32 = fields.nth(14).context("missing thread count")?.parse()?;
+    Ok(threads > 1)
 }
 
 pub(super) fn launched_process_matches(
@@ -3401,6 +3413,16 @@ mod tests {
             );
         }
         assert!(stat_executing(b"7 aoe").is_err());
+    }
+
+    #[test]
+    fn process_group_counts_threads_behind_a_zombie_leader() {
+        for (threads, executing) in [(1, false), (2, true)] {
+            let stat = format!("7 (leader) Z 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 0 0 {threads}");
+            assert_eq!(stat_group_executing(stat.as_bytes(), 7).unwrap(), executing);
+            assert!(!stat_group_executing(stat.as_bytes(), 8).unwrap());
+        }
+        assert!(stat_group_executing(b"7 (leader) Z 1 7", 7).is_err());
     }
 
     #[test]
