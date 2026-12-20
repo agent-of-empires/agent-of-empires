@@ -330,6 +330,29 @@ describe("a labelled prompt whose row is gone", () => {
     expect(labels(run(held, { kind: "frames", frames: [failed(90, 4)], rows: [retried] }))).toEqual([]);
   });
 
+  it.each([
+    ["an older page", (rows: ActivityRow[]): Action => ({ kind: "prepend", rows, oldestSeq: 1 })],
+    ["a reloaded tail", (rows: ActivityRow[]): Action => ({ kind: "frames", frames: [], rows })],
+  ])("labels a prompt in %s read before its failure was stored, for its own attempt only", (_name, page) => {
+    const failure = { outcome: "refused" as const, reason: "worker gone", attempt: 4 };
+    const event = { PromptHandoffFailed: { row_id: "p1", failure } };
+    const failed = run(emptyAcpState(), { kind: "frame", frame: { session_id: "s", seq: 90, event } });
+    expect(labels(run(failed, page([row("p1", { promptSeq: 4 })])))).toEqual([["p1", "notSent"]]);
+    expect(labels(run(failed, page([row("p1", { promptSeq: 95 })])))).toEqual([]);
+  });
+
+  it("keeps one row for a prompt repeated across pages, so a later retry clears its label", () => {
+    const failedAt = (promptSeq: number) => row("p1", { text: "lost", promptSeq, notSent: true });
+    const paged = run(
+      emptyAcpState(),
+      { kind: "frames", frames: [], rows: [failedAt(40), row("later")], oldestSeq: 30 },
+      { kind: "prepend", rows: [row("first"), failedAt(40)], oldestSeq: 1 },
+    );
+    expect(paged.activity.map((r) => r.id)).toEqual(["first", "p1", "later"]);
+    const retried = run(paged, { kind: "transcript_patch", row: row("p1", { text: "lost", promptSeq: 60 }) });
+    expect(labels(retried)).toEqual([]);
+  });
+
   it("is added back after the last row, with its text", () => {
     const next = sent({ kind: "rollback_optimistic_prompt", id: "p1" }, refuse);
     expect(next.optimisticRows[0]).toMatchObject({ text: "lost", afterId: "a1", sendFailure: "403" });

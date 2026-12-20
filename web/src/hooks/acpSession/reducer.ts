@@ -20,6 +20,7 @@ import {
   webRendersServerRow,
   type AcpAttachment,
   type AcpFrame,
+  type FailedHandoff,
   type AcpState,
   type ActivityRow,
   type ElicitationResolution,
@@ -307,15 +308,24 @@ function labelledPrompt(
   };
 }
 
-function labelFailedHandoffs(state: AcpState, frames: readonly AcpFrame[]): AcpState {
-  const activity = frames.reduce((rows, frame) => labelFailedHandoff(rows, frame.event), state.activity);
+const failedHandoffsIn = (frames: readonly AcpFrame[]) =>
+  frames.flatMap(({ event }) =>
+    typeof event === "object" && "PromptHandoffFailed" in event ? [event.PromptHandoffFailed] : [],
+  );
+
+function labelFailedHandoffs(state: AcpState, received: FailedHandoff[]): AcpState {
+  if (received.length > 0) state = { ...state, failedHandoffs: state.failedHandoffs.concat(received) };
+  const activity = state.failedHandoffs.reduce(labelFailedHandoff, state.activity);
   return activity === state.activity ? state : settleLabels(pruneOptimisticRows({ ...state, activity }));
 }
 
 export function reducer(state: AcpState, action: Action): AcpState {
   switch (action.kind) {
-    case "frame":
-      return labelFailedHandoffs(applyEvent(state, action.frame), [action.frame]);
+    case "frame": {
+      const failed = failedHandoffsIn([action.frame]);
+      const next = applyEvent(state, action.frame);
+      return failed.length > 0 ? labelFailedHandoffs(next, failed) : next;
+    }
     case "reduced_state":
       return applyReducedState(state, action.state, action.unchanged, action.seq);
     case "frames": {
@@ -323,7 +333,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
       let next = action.frames.reduce(applyEvent, state);
       if (action.rows && action.rows.length > 0)
         next = withServerRows(next, mergeServerRows(next.activity, action.rows));
-      next = labelFailedHandoffs(next, action.frames);
+      next = labelFailedHandoffs(next, failedHandoffsIn(action.frames));
       if (action.oldestSeq != null && state.oldestSeq === 0) return { ...next, oldestSeq: action.oldestSeq };
       return next;
     }
@@ -331,7 +341,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
       // Older history only adds rows; control state is not a pure fold and must not be touched.
       const next = { ...state, oldestSeq: action.oldestSeq };
       if (action.rows.length === 0) return next;
-      return withServerRows(next, mergePrependedActivity(action.rows, state.activity));
+      return labelFailedHandoffs(withServerRows(next, mergePrependedActivity(action.rows, state.activity)), []);
     }
     case "reset":
       // A new history: a Not sent or Not confirmed row may be the only copy of its prompt, so it stays.

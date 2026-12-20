@@ -528,10 +528,15 @@ export type AcpEvent =
   | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
   | { WorkflowRunFinished: { run_id: string } }
   | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
-  | { PromptHandoffFailed: { row_id: string; failure: PromptHandoffFailure } }
+  | { PromptHandoffFailed: FailedHandoff }
   | { AgentSwitched: { from: string; to: string; reason: string } }
   | { ConversationSummary: { text: string; summarized_until_seq: number } }
   | { TurnStarted: { generation: number; ordinal: number } };
+
+export interface FailedHandoff {
+  row_id: string;
+  failure: PromptHandoffFailure;
+}
 
 /** Why a stored prompt has no confirmed handoff to the agent: it never got it, or may have acted on it. */
 export interface PromptHandoffFailure {
@@ -834,6 +839,8 @@ export interface AcpState {
   dismissedNoticeIds: string[];
   /** Failed handoffs (`handoffKey`) whose label was dismissed in this browser. */
   dismissedLabels: string[];
+  /** Failed handoffs received since this state was created. A page read before one was stored can arrive after it. */
+  failedHandoffs: FailedHandoff[];
 }
 
 /** Progress an agent reports for a `_meta.aoe` workflow run. */
@@ -1166,10 +1173,8 @@ export function landedNotSent(row: ActivityRow, server: ActivityRow, lastSeq: nu
 }
 
 /** Labels a held prompt whose failed handoff no row update brought: its row lay outside the replayed page. */
-export function labelFailedHandoff(rows: ActivityRow[], event: AcpEvent): ActivityRow[] {
-  if (typeof event !== "object" || !("PromptHandoffFailed" in event)) return rows;
-  const { row_id, failure } = event.PromptHandoffFailed;
-  const at = rows.findIndex((r) => r.id === row_id && r.promptSeq === failure.attempt);
+export function labelFailedHandoff(rows: ActivityRow[], { row_id, failure }: FailedHandoff): ActivityRow[] {
+  const at = rows.findIndex((r) => r.id === row_id && r.promptSeq === failure.attempt && !isLabelled(r));
   return at === -1 ? rows : rows.with(at, { ...rows[at]!, ...handoffLabel(failure) });
 }
 
@@ -1411,6 +1416,7 @@ export function emptyAcpState(): AcpState {
     sessionNotices: [],
     dismissedNoticeIds: [],
     dismissedLabels: [],
+    failedHandoffs: [],
   };
 }
 
@@ -2251,20 +2257,22 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
   };
 }
 
-/** Prepend an older page, merging a `tool_start` split across the page seam into the tail's synthesized placeholder. */
+/**
+ * Prepend an older page, merging a `tool_start` split across the page seam into the tail's synthesized placeholder.
+ * A row the tail already has stays there: a prompt sent again under its id is in both pages.
+ */
 export function mergePrependedActivity(olderRows: ActivityRow[], tailRows: ActivityRow[]): ActivityRow[] {
   const startIndexById = new Map<string, number>();
   tailRows.forEach((row, i) => {
     if (row.kind === "tool_start" && row.toolCallId) startIndexById.set(row.toolCallId, i);
   });
-  if (startIndexById.size === 0) return olderRows.concat(tailRows);
-
+  const held = new Set(tailRows.map((row) => row.id));
   let tail = tailRows;
   const prepended: ActivityRow[] = [];
   for (const row of olderRows) {
     const idx = row.kind === "tool_start" && row.toolCallId ? startIndexById.get(row.toolCallId) : undefined;
     if (idx === undefined) {
-      prepended.push(row);
+      if (!held.has(row.id)) prepended.push(row);
       continue;
     }
     const existing = tail[idx];
@@ -2394,6 +2402,8 @@ export function normaliseTurnState(
       : 0;
   return {
     ...state,
+    // Pages read after a reload have these failures.
+    failedHandoffs: [],
     oldestSeq,
     rejectedPrompts,
     agentUnresponsive,
