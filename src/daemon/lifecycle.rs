@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use fs2::FileExt;
 
-pub(crate) struct Transaction(File);
+pub struct Transaction(File);
 
 #[derive(Debug, thiserror::Error)]
 #[error("Daemon lifecycle is busy; retry after the current transition finishes")]
-pub(crate) struct TransactionBusy;
+pub struct TransactionBusy;
 
-pub(crate) struct Lifetime {
+pub struct Lifetime {
     _file: File,
 }
 
@@ -46,7 +46,7 @@ fn open_lock(name: &str) -> Result<File> {
 impl Transaction {
     /// Daemon mutations must not wait here: the transition may be waiting for
     /// that same daemon to exit.
-    pub(crate) fn try_acquire() -> Result<Self> {
+    pub fn try_acquire() -> Result<Self> {
         let file = open_lock("transaction.lock")?;
         match file.try_lock_exclusive() {
             Ok(()) => Ok(Self(file)),
@@ -77,7 +77,7 @@ impl Transaction {
         }
     }
 
-    pub(crate) async fn acquire() -> Result<Self> {
+    pub async fn acquire() -> Result<Self> {
         let file = open_lock("transaction.lock")?;
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -95,7 +95,7 @@ impl Transaction {
         }
     }
 
-    pub(crate) fn receive() -> Result<Self> {
+    pub fn receive() -> Result<Self> {
         let file = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
         let expected = open_lock("transaction.lock")?.metadata()?;
         let received = file.metadata()?;
@@ -109,16 +109,16 @@ impl Transaction {
         Ok(Self(file))
     }
 
-    pub(crate) fn handoff(&self) -> Result<std::process::Stdio> {
+    pub fn handoff(&self) -> Result<std::process::Stdio> {
         Ok(self.0.try_clone()?.into())
     }
 
-    pub(crate) fn lifetime(&self) -> Result<Lifetime> {
+    pub fn lifetime(&self) -> Result<Lifetime> {
         self.try_lifetime()?
             .context("A daemon already owns this namespace")
     }
 
-    pub(crate) fn try_lifetime(&self) -> Result<Option<Lifetime>> {
+    pub fn try_lifetime(&self) -> Result<Option<Lifetime>> {
         let file = open_lock("lifetime.lock")?;
         match file.try_lock_exclusive() {
             Ok(()) => Ok(Some(Lifetime { _file: file })),

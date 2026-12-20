@@ -113,7 +113,8 @@ const files = rustFiles(rust);
 const excluded = new Set();
 for (const file of files) {
   const source = readFileSync(file, "utf8");
-  const modules = /#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/g;
+  const modules =
+    /#\[cfg\((?:test|any\(test, debug_assertions\))\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/g;
   const base = ["lib.rs", "main.rs", "mod.rs"].includes(basename(file))
     ? dirname(file)
     : join(dirname(file), basename(file, ".rs"));
@@ -208,7 +209,7 @@ function inventorySource(source, includeTests) {
   const tokens = /r(#{0,})"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\\n])'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
   const spaces = (text) => text.replace(/[^\n]/g, " ");
   const masked = source.replace(tokens, spaces);
-  const test = /#\[cfg\(test\)\]/g;
+  const test = /#\[cfg\((?:test|any\(test, debug_assertions\))\)\]/g;
   const cuts = [];
   for (const match of includeTests ? [] : masked.matchAll(test)) {
     let position = match.index + match[0].length;

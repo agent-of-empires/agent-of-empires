@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 /// Why `prepare` refused an item.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PrepareRefusal {
+pub enum PrepareRefusal {
     PromptTooLong,
     /// The source closed or changed, so the item cannot start.
     Stale,
@@ -145,7 +145,7 @@ fn resolve_projects(
 /// The profile's project mappings, keyed by provider and mapping key.
 pub(crate) type Mappings = HashMap<(String, String), Vec<String>>;
 
-pub(crate) fn load_mappings(conn: &Connection, profile: &str) -> anyhow::Result<Mappings> {
+pub fn load_mappings(conn: &Connection, profile: &str) -> anyhow::Result<Mappings> {
     let rows: Vec<(String, String, String)> = conn
         .prepare(
             "SELECT provider_id, mapping_key, projects_json FROM suggestion_mappings
@@ -175,7 +175,7 @@ pub(crate) fn load_mappings(conn: &Connection, profile: &str) -> anyhow::Result<
 /// Sets `resolved_project` (`{ name, path }` or `null`) on every snapshot item,
 /// through the same rules `prepare` applies. Touches the filesystem, so call it
 /// without the store lock.
-pub(crate) fn attach_projects(mappings: &Mappings, snapshot: &mut Value, registered: &[Project]) {
+pub fn attach_projects(mappings: &Mappings, snapshot: &mut Value, registered: &[Project]) {
     let Some(items) = snapshot["items"].as_array_mut() else {
         return;
     };
@@ -201,7 +201,7 @@ pub(crate) fn attach_projects(mappings: &Mappings, snapshot: &mut Value, registe
 /// what Start would create with. Run after [`attach_projects`], whose
 /// `resolved_project` it reads. Touches the filesystem, so call it without the
 /// store lock.
-pub(crate) fn attach_presets(
+pub fn attach_presets(
     profile: &str,
     stored: &[(String, String, Preset)],
     registered: &[Project],
@@ -268,7 +268,7 @@ pub(crate) fn attach_presets(
 /// Separate from `find_item_with_mapping` for callers that want the source and
 /// nothing else: an undecodable stored mapping is a tolerated store state, and
 /// it must not cost a Session the source it was started for.
-pub(crate) fn item_source(
+pub fn item_source(
     conn: &Connection,
     profile: &str,
     provider: &Provider,
@@ -280,7 +280,7 @@ pub(crate) fn item_source(
 }
 
 /// The live item plus the mapping its `mapping_key` names, if any.
-pub(crate) fn find_item_with_mapping(
+pub fn find_item_with_mapping(
     conn: &Connection,
     profile: &str,
     provider: &Provider,
@@ -324,7 +324,7 @@ fn start_prompt(
 /// A mapping whose first path resolves supplies the project and the rest of
 /// its list as extras. Otherwise the provider's `project` hint applies; an
 /// extra is never promoted to primary.
-pub(crate) fn prepare(
+pub fn prepare(
     profile: &str,
     item: &Suggestion,
     preset: Option<&Preset>,
@@ -360,7 +360,7 @@ pub(crate) fn prepare(
 
 /// The preset fields whose default differs from `base` (the profile's) in at least
 /// one registered project: a per-kind editor cannot show one value for them.
-pub(crate) fn project_default_overrides(
+pub fn project_default_overrides(
     profile: &str,
     registered: &[Project],
     base: &Preset,

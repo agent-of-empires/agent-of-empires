@@ -1,7 +1,7 @@
 //! User configuration management: the app `Config` plus the profile, repo,
 //! container, and settings-schema layers that derive from it.
 
-pub(crate) mod container_config;
+pub mod container_config;
 #[cfg(test)]
 pub(crate) mod persisted_sample;
 pub mod profile_config;
@@ -2959,7 +2959,7 @@ impl Default for AuthConfig {
 
 /// Debug builds use 8081 so a `cargo run` daemon does not collide with an
 /// installed release `aoe` on 8080.
-pub(crate) const DEFAULT_SERVE_PORT: u16 = if cfg!(debug_assertions) { 8081 } else { 8080 };
+pub const DEFAULT_SERVE_PORT: u16 = if cfg!(debug_assertions) { 8081 } else { 8080 };
 
 const fn default_serve_port() -> u16 {
     DEFAULT_SERVE_PORT
@@ -3115,12 +3115,12 @@ impl FunnelPort {
 
 impl ServeConfig {
     /// Read only `[serve]`, so an error in another section cannot block `aoe serve`.
-    pub(crate) fn load() -> Result<Self> {
+    pub fn load() -> Result<Self> {
         Self::from_table(&Self::load_table())
     }
 
     /// Loads the configured port or calls the fallback when the key is absent.
-    pub(crate) fn load_port(fallback: impl FnOnce() -> u16) -> Result<u16> {
+    pub fn load_port(fallback: impl FnOnce() -> u16) -> Result<u16> {
         let table = Self::load_table();
         let config = Self::from_table(&table)?;
         let configured = table
@@ -3132,7 +3132,7 @@ impl ServeConfig {
 
     /// Like [`ServeConfig::load`], but propagates read and parse errors, for callers that act on
     /// the result destructively. An absent config.toml still yields the defaults.
-    pub(crate) fn load_strict() -> Result<Self> {
+    pub fn load_strict() -> Result<Self> {
         Self::from_table(&Config::load_raw_table()?)
     }
 
@@ -4538,7 +4538,7 @@ fn user_tmux_config_sets_any(options: &[&str]) -> bool {
     })
 }
 
-pub(crate) fn config_path() -> Result<PathBuf> {
+pub fn config_path() -> Result<PathBuf> {
     Ok(get_app_dir()?.join("config.toml"))
 }
 
@@ -4562,17 +4562,17 @@ fn config_save_lock() -> &'static Mutex<()> {
 
 /// One read of a config file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FileRead {
+pub struct FileRead {
     /// The file's canonical directory, so a retargeted directory link reads as a change.
     pub(crate) dir: Option<PathBuf>,
     /// On error, whether the path itself exists: a dangling link is not an absent file.
-    pub(crate) content: std::result::Result<std::sync::Arc<[u8]>, (std::io::ErrorKind, bool)>,
+    pub content: std::result::Result<std::sync::Arc<[u8]>, (std::io::ErrorKind, bool)>,
 }
 
 /// How config resolution reads its files, so a caller can resolve from bytes it already holds.
 pub(crate) type ReadFile<'a> = &'a dyn Fn(&Path) -> FileRead;
 
-pub(crate) fn read_file(path: &Path) -> FileRead {
+pub fn read_file(path: &Path) -> FileRead {
     FileRead {
         dir: path.parent().and_then(|dir| fs::canonicalize(dir).ok()),
         ..read_file_bytes(path)
@@ -4581,7 +4581,7 @@ pub(crate) fn read_file(path: &Path) -> FileRead {
 
 /// [`read_file`] without the directory identity, for a file whose location is compared
 /// only through its bytes.
-pub(crate) fn read_file_bytes(path: &Path) -> FileRead {
+pub fn read_file_bytes(path: &Path) -> FileRead {
     FileRead {
         dir: None,
         content: fs::read(path)
@@ -4771,7 +4771,7 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     Ok(result)
 }
 
-pub(crate) fn state_path() -> Result<PathBuf> {
+pub fn state_path() -> Result<PathBuf> {
     Ok(get_app_dir()?.join("state.toml"))
 }
 

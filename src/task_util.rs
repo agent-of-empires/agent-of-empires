@@ -33,7 +33,7 @@ where
     tokio::spawn(supervise(name, policy, fut))
 }
 
-pub(crate) async fn supervise<F>(name: &'static str, policy: PanicPolicy, fut: F)
+pub async fn supervise<F>(name: &'static str, policy: PanicPolicy, fut: F)
 where
     F: Future<Output = ()> + Send,
 {

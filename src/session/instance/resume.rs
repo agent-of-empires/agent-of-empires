@@ -19,11 +19,11 @@ pub(super) fn managed_resume_cause(error: &anyhow::Error) -> ManagedResumeCause 
 
 #[derive(Debug, thiserror::Error)]
 #[error("{}", .0.message())]
-pub(crate) struct ManagedResumeRefused(pub ManagedResumeCause);
+pub struct ManagedResumeRefused(pub ManagedResumeCause);
 
 #[derive(Debug, thiserror::Error)]
 #[error("agent exited immediately when pinned to session id {sid}{detail}")]
-pub(crate) struct PinnedLaunchExited {
+pub struct PinnedLaunchExited {
     sid: String,
     detail: String,
 }
@@ -32,47 +32,47 @@ pub(crate) struct PinnedLaunchExited {
 /// `Allow` permits resume for sends regardless of that setting. Both policies
 /// start fresh when the current ID already failed a native resume probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResumeAttemptPolicy {
+pub enum ResumeAttemptPolicy {
     HonorAutoResumeSetting,
     ExplicitTerminalStart,
     Allow,
 }
 
-pub(crate) struct LaunchReservation {
-    pub(crate) generation: u64,
-    pub(crate) revival: Option<RevivalTarget>,
-    pub(crate) title_lock: crate::session::storage::StorageFlock,
-    pub(crate) lifecycle_lock: crate::session::storage::StorageFlock,
+pub struct LaunchReservation {
+    pub generation: u64,
+    pub revival: Option<RevivalTarget>,
+    pub title_lock: crate::session::storage::StorageFlock,
+    pub lifecycle_lock: crate::session::storage::StorageFlock,
 }
 
-pub(crate) struct RevivalTarget {
+pub struct RevivalTarget {
     pub(super) pane: std::sync::Arc<LegacyToolObservation>,
-    pub(crate) state: crate::tmux::utils::PaneProbe,
+    pub state: crate::tmux::utils::PaneProbe,
 }
 
 impl RevivalTarget {
-    pub(crate) fn observation(&self) -> &LegacyToolObservation {
+    pub fn observation(&self) -> &LegacyToolObservation {
         &self.pane
     }
 }
 
-pub(crate) struct PreparedLaunchReservation {
-    pub(crate) generation: u64,
+pub struct PreparedLaunchReservation {
+    pub generation: u64,
     pub(super) revival: Option<RevivalTarget>,
     retired: Option<Option<PrimeRootPublication>>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("Indeterminate launch is pending durable finalization: {cause}")]
-pub(crate) struct LaunchFinalizationPending {
-    pub(crate) generation: u64,
-    pub(crate) cause: LaunchIndeterminateCause,
+pub struct LaunchFinalizationPending {
+    pub generation: u64,
+    pub cause: LaunchIndeterminateCause,
     evidence: std::sync::Arc<(Instance, LaunchProbe, Option<LaunchSandboxSnapshot>)>,
     restart_rollback: Option<std::sync::Arc<(Instance, Instance)>>,
 }
 
 impl LaunchFinalizationPending {
-    pub(crate) fn with_restart_rollback(mut self, before: Instance, admitted: Instance) -> Self {
+    pub fn with_restart_rollback(mut self, before: Instance, admitted: Instance) -> Self {
         self.restart_rollback = Some(std::sync::Arc::new((before, admitted)));
         self
     }
@@ -179,11 +179,11 @@ pub(super) struct LaunchSandboxSnapshot {
     pub(super) workdir: Option<String>,
 }
 
-pub(crate) struct ResumeLaunchOptions {
-    pub(crate) resume_policy: ResumeAttemptPolicy,
-    pub(crate) restart: bool,
-    pub(crate) discard_sandbox_container: bool,
-    pub(crate) conversation_carry: Option<ConversationCarry>,
+pub struct ResumeLaunchOptions {
+    pub resume_policy: ResumeAttemptPolicy,
+    pub restart: bool,
+    pub discard_sandbox_container: bool,
+    pub conversation_carry: Option<ConversationCarry>,
 }
 
 const RESUME_PROBE_MAX: std::time::Duration = std::time::Duration::from_millis(3000);
@@ -234,7 +234,7 @@ impl Instance {
         self.restart_with_retry_notice(size, skip_on_launch, resume_policy, || {})
     }
 
-    pub(crate) fn restart_with_retry_notice(
+    pub fn restart_with_retry_notice(
         &mut self,
         size: Option<(u16, u16)>,
         skip_on_launch: bool,
@@ -706,11 +706,11 @@ impl Instance {
         self.finish_reserved_launch(storage, size, options, reservation, hook_result)
     }
 
-    pub(crate) fn capture_revival_target(&self) -> Result<Option<RevivalTarget>> {
+    pub fn capture_revival_target(&self) -> Result<Option<RevivalTarget>> {
         self.capture_revival_target_in(false)
     }
 
-    pub(crate) fn capture_exclusive_revival_target(&self) -> Result<Option<RevivalTarget>> {
+    pub fn capture_exclusive_revival_target(&self) -> Result<Option<RevivalTarget>> {
         self.capture_revival_target_in(true)
     }
 
@@ -739,7 +739,7 @@ impl Instance {
     }
 
     /// The boolean marks a ready pane that needs no launch.
-    pub(crate) fn capture_terminal_start_target(&self) -> Result<(Option<RevivalTarget>, bool)> {
+    pub fn capture_terminal_start_target(&self) -> Result<(Option<RevivalTarget>, bool)> {
         use crate::tmux::utils::PaneProbe;
 
         anyhow::ensure!(
@@ -816,7 +816,7 @@ impl Instance {
             })?;
         Ok(StartOutcome::Indeterminate { cause })
     }
-    pub(crate) fn capture_before_restart_in(
+    pub fn capture_before_restart_in(
         &mut self,
         storage: &dyn crate::session::SessionStore,
     ) -> Result<()> {
@@ -836,7 +836,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn discard_reserved_restart_container(
+    pub fn discard_reserved_restart_container(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
@@ -853,7 +853,7 @@ impl Instance {
         Ok(())
     }
 
-    pub(crate) fn prepare_reserved_launch_hooks(
+    pub fn prepare_reserved_launch_hooks(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         restart: bool,
@@ -949,7 +949,7 @@ impl Instance {
             .flatten()
     }
 
-    pub(crate) fn finish_reserved_launch(
+    pub fn finish_reserved_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         size: Option<(u16, u16)>,
@@ -968,7 +968,7 @@ impl Instance {
         .map(|(outcome, _)| outcome)
     }
 
-    pub(crate) fn finish_reserved_terminal_start(
+    pub fn finish_reserved_terminal_start(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         size: Option<(u16, u16)>,
@@ -989,7 +989,7 @@ impl Instance {
         .map(|(outcome, _)| outcome)
     }
 
-    pub(crate) fn finish_reserved_launch_with_receipt(
+    pub fn finish_reserved_launch_with_receipt(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         size: Option<(u16, u16)>,

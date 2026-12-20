@@ -52,7 +52,7 @@ pub fn worktree_leaf_from_title(title: &str) -> String {
 /// The single source of truth for the sanitizer chain (git-ref sanitizer, then
 /// the path-safe one) so [`worktree_move_required`] cannot drift from the
 /// operation it gates.
-pub(crate) fn target_worktree_path(current_path: &Path, new_name: &str) -> Option<PathBuf> {
+pub fn target_worktree_path(current_path: &Path, new_name: &str) -> Option<PathBuf> {
     let parent = current_path.parent()?;
     let new_leaf = sanitize_branch_name(&git_sanitize_branch_name(new_name));
     Some(parent.join(new_leaf))
@@ -259,7 +259,7 @@ pub fn stop_sandbox_container(session_id: &str, is_sandboxed: bool) -> anyhow::R
 
 /// Stop, but retain, the container this row pinned. Unpinned or replaced containers are
 /// left running rather than guessed from the current runtime configuration.
-pub(crate) fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()> {
+pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()> {
     if !row.is_sandboxed() {
         return Ok(());
     }
@@ -344,7 +344,7 @@ pub fn edit_worktree_workdir(
     edit_worktree_workdir_in(req, None)
 }
 
-pub(crate) fn edit_worktree_workdir_in(
+pub fn edit_worktree_workdir_in(
     req: WorktreeEditRequest,
     verified_repo: Option<&GitWorktree>,
 ) -> Result<WorktreeEditOutcome, WorktreeEditError> {
@@ -432,7 +432,7 @@ pub(crate) fn edit_worktree_workdir_in(
     })
 }
 
-pub(crate) fn check_worktree_edit_target(
+pub fn check_worktree_edit_target(
     git: &GitWorktree,
     current: &Path,
     target: &Path,
@@ -453,7 +453,7 @@ pub(crate) fn check_worktree_edit_target(
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum BranchRenameRefused {
+pub enum BranchRenameRefused {
     #[error("{0}")]
     Conflict(&'static str),
     #[error("Target branch already exists")]
@@ -472,9 +472,9 @@ pub(crate) enum BranchRenameRefused {
 
 #[derive(Debug, thiserror::Error)]
 #[error("The result of the Git branch rename could not be verified")]
-pub(crate) struct BranchRenameUnconfirmed;
+pub struct BranchRenameUnconfirmed;
 
-pub(crate) struct ExplicitBranchEdit {
+pub struct ExplicitBranchEdit {
     checkout: PathBuf,
     new: String,
     old: String,
@@ -483,11 +483,7 @@ pub(crate) struct ExplicitBranchEdit {
 }
 
 impl ExplicitBranchEdit {
-    pub(crate) fn prepare(
-        info: &WorktreeInfo,
-        path: &Path,
-        branch: String,
-    ) -> anyhow::Result<Self> {
+    pub fn prepare(info: &WorktreeInfo, path: &Path, branch: String) -> anyhow::Result<Self> {
         anyhow::ensure!(info.managed_by_aoe, BranchRenameRefused::NotManaged);
         anyhow::ensure!(
             !branch.is_empty()
@@ -516,19 +512,19 @@ impl ExplicitBranchEdit {
         })
     }
 
-    pub(crate) fn common_dir(&self) -> &Path {
+    pub fn common_dir(&self) -> &Path {
         &self.git.repo_path
     }
 
-    pub(crate) fn branch(&self) -> &str {
+    pub fn branch(&self) -> &str {
         &self.new
     }
 
-    pub(crate) fn changes_branch(&self) -> bool {
+    pub fn changes_branch(&self) -> bool {
         self.old != self.new
     }
 
-    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> anyhow::Result<()> {
         self.require_checkout_branch(&self.old)?;
         if !self.changes_branch() {
             return Ok(());
@@ -553,7 +549,7 @@ impl ExplicitBranchEdit {
     }
 
     /// The caller holds identity and lifecycle exclusion and persists the result.
-    pub(crate) fn apply(&self) -> anyhow::Result<bool> {
+    pub fn apply(&self) -> anyhow::Result<bool> {
         self.validate()?;
         if !self.changes_branch() {
             return Ok(false);
@@ -572,7 +568,7 @@ impl ExplicitBranchEdit {
         Ok(true)
     }
 
-    pub(crate) fn rollback(&self) -> anyhow::Result<()> {
+    pub fn rollback(&self) -> anyhow::Result<()> {
         self.require_checkout_branch(&self.new)?;
         self.git.rename_branch(&self.new, &self.old)?;
         Ok(())

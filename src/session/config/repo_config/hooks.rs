@@ -185,7 +185,7 @@ impl ResolvedHooks {
     }
 
     /// Attach source metadata to hooks captured from the canonical config snapshot.
-    pub(crate) fn from_merged(
+    pub fn from_merged(
         profile: &str,
         repo_root: Option<&Path>,
         hooks: HooksConfig,
@@ -343,9 +343,7 @@ fn build_hook_command(
 /// Session env for lifecycle hooks; the key set is documented in
 /// docs/guides/repo-config.md. `AOE_SESSION_BRANCH` needs a worktree and
 /// `AOE_REPO_SLUG` a parseable `origin` remote.
-pub(crate) fn lifecycle_env_vars(
-    instance: &crate::session::Instance,
-) -> Vec<(&'static str, String)> {
+pub fn lifecycle_env_vars(instance: &crate::session::Instance) -> Vec<(&'static str, String)> {
     let mut env = vec![
         ("AOE_SESSION_ID", instance.id.clone()),
         ("AOE_SESSION_TITLE", instance.title.clone()),

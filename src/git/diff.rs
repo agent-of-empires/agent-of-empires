@@ -841,14 +841,14 @@ pub fn get_default_base_ref(repo_path: &Path) -> Result<String> {
 
 type CheckoutPathStamp = ((u64, u64), Option<std::time::SystemTime>);
 
-pub(crate) struct CheckoutProof {
+pub struct CheckoutProof {
     common_dir: (PathBuf, Option<CheckoutPathStamp>),
     paths: [(PathBuf, Option<CheckoutPathStamp>); 5],
     head: (PathBuf, Option<CheckoutPathStamp>),
 }
 
 impl CheckoutProof {
-    pub(crate) fn common_dir(&self) -> &Path {
+    pub fn common_dir(&self) -> &Path {
         &self.common_dir.0
     }
 
@@ -884,7 +884,7 @@ impl CheckoutProof {
     }
 
     /// `None` means the checkout changed, rather than the ref going missing.
-    pub(crate) fn recheck_ref(&self, repo_path: &Path, reference: &str) -> Option<bool> {
+    pub fn recheck_ref(&self, repo_path: &Path, reference: &str) -> Option<bool> {
         if !self.still_current() {
             return None;
         }
@@ -898,7 +898,7 @@ impl CheckoutProof {
 }
 
 /// Validate a ref in the recorded checkout. AoE-owned checkouts must be linked worktrees.
-pub(crate) fn validate_ref(
+pub fn validate_ref(
     repo_path: &Path,
     reference: &str,
     main_repo_path: Option<&Path>,

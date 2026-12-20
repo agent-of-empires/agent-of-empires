@@ -16,7 +16,7 @@ use crate::acp::state::TurnIdentity;
 /// receives, and refs to the stored attachments among them, which a refusal
 /// hands back so Retry resends the same payload.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PromptInput {
+pub struct PromptInput {
     pub(super) blocks: Vec<ContentBlock>,
     pub(super) attachments: Vec<PromptAttachmentRef>,
     /// What the user typed when `blocks` carry more (default instructions).
@@ -34,7 +34,7 @@ impl PromptInput {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl From<Vec<ContentBlock>> for PromptInput {
     fn from(blocks: Vec<ContentBlock>) -> Self {
         Self {
@@ -136,7 +136,7 @@ pub(super) enum ClientCmd {
     ResumeBackgroundTailing(Vec<(String, String)>),
     /// Re-tail the exact background task launches a previous daemon left open.
     ResumeTaskTailing(Vec<crate::acp::state::BackgroundTaskLaunch>),
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     FlushForTest(oneshot::Sender<()>),
     CloseSession(oneshot::Sender<super::close::CloseSessionOutcome>),
     Shutdown,

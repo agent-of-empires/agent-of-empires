@@ -351,7 +351,7 @@ impl Session {
                     deadline,
                     respond_to,
                 }) => self.reset_session(text, deadline, respond_to).await?,
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 Some(ClientCmd::FlushForTest(done)) => {
                     let _ = done.send(());
                 }

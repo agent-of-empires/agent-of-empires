@@ -42,10 +42,7 @@ pub(super) fn default_enabled(provider_id: &str) -> bool {
 
 /// Ids of the plugin providers switched on, the ones with a worker to notify.
 /// A provider with no stored switch is off.
-pub(crate) fn enabled_providers(
-    conn: &Connection,
-    profile: &str,
-) -> rusqlite::Result<HashSet<String>> {
+pub fn enabled_providers(conn: &Connection, profile: &str) -> rusqlite::Result<HashSet<String>> {
     conn.prepare(
         "SELECT provider_id FROM suggestion_provider_prefs WHERE profile = ?1 AND enabled = 1",
     )?
@@ -72,11 +69,11 @@ pub(crate) const DEFAULT_REFRESH_MINUTES: u32 = 15;
 
 /// `(homepage, sidebar, refresh_minutes, show_source_ref)`
 /// of a profile that never saved any.
-pub(crate) const DEFAULT_PREFS: Prefs = (true, false, DEFAULT_REFRESH_MINUTES, true);
+pub const DEFAULT_PREFS: Prefs = (true, false, DEFAULT_REFRESH_MINUTES, true);
 
 pub(crate) type Prefs = (bool, bool, u32, bool);
 
-pub(crate) fn prefs_json(prefs: Prefs, provider_order: &[&str]) -> Value {
+pub fn prefs_json(prefs: Prefs, provider_order: &[&str]) -> Value {
     json!({
         "homepage": prefs.0,
         "sidebar": prefs.1,
@@ -103,7 +100,7 @@ pub(crate) fn refresh_minutes(conn: &Connection, profile: &str) -> rusqlite::Res
 
 /// Applies `patch` atomically; the inner `Err` is a validation message and
 /// nothing is stored. The inner `Ok` says whether the stored refresh interval changed.
-pub(crate) fn apply_prefs(
+pub fn apply_prefs(
     conn: &Connection,
     profile: &str,
     known: &[String],
@@ -184,7 +181,7 @@ pub(crate) fn apply_prefs(
 }
 
 /// Sets `refreshing` on every snapshot provider: asked to refresh and not published since.
-pub(crate) fn attach_refreshing(snapshot: &mut Value, requested: &HashSet<String>) {
+pub fn attach_refreshing(snapshot: &mut Value, requested: &HashSet<String>) {
     let Some(providers) = snapshot["providers"].as_array_mut() else {
         return;
     };

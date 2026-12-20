@@ -374,7 +374,7 @@ impl AgentRegistry {
     }
 
     /// A built-in row named `name`, which no plugin or user config can shadow.
-    pub(crate) fn builtin_row(&self, name: &str) -> Option<&ResolvedAcpAgent> {
+    pub fn builtin_row(&self, name: &str) -> Option<&ResolvedAcpAgent> {
         self.agents
             .get(name)
             .filter(|agent| agent.source == AcpAgentSource::Builtin)
@@ -392,7 +392,7 @@ impl AgentRegistry {
 
     /// The registry row whose adapter a spawn of `name` runs, by the precedence of
     /// [`Self::resolve_spec`]; `None` when the user's own command or no row serves it.
-    pub(crate) fn launched_row(
+    pub fn launched_row(
         &self,
         name: &str,
         session: &crate::session::config::SessionConfig,

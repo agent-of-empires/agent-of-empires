@@ -82,7 +82,7 @@ impl Budget {
         let pid = child.id();
         let stdout = child.take_stdout();
         let stderr = child.take_stderr();
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(dir) = command.get_current_dir() {
             super::fetch::test_gate::reach(dir, "command-capture");
         }
@@ -124,7 +124,7 @@ impl Budget {
         let mut timed_out = false;
         let mut next_census = Instant::now() + Duration::from_secs(1);
         loop {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             if let Some(dir) = command.get_current_dir() {
                 super::fetch::test_gate::reach(dir, "command-observe");
             }
@@ -138,7 +138,7 @@ impl Budget {
                     ))
                     .into());
                 }
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 if let Some(dir) = command.get_current_dir() {
                     super::fetch::test_gate::reach(dir, "command-census");
                 }
@@ -148,7 +148,7 @@ impl Budget {
                 timed_out = true;
                 break;
             }
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             if let Some(dir) = command.get_current_dir() {
                 super::fetch::test_gate::reach(dir, "leader-exit-observe");
             }
