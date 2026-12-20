@@ -1774,6 +1774,17 @@ fn acp_env_name_ok(name: &str) -> bool {
         && !crate::agent_integration::acp_env_denied(name)
 }
 
+/// A command looked up on PATH: no path separator, placeholder, whitespace or leading `-`.
+fn acp_cli_binary_ok(binary: &str) -> bool {
+    (1..=128).contains(&binary.len())
+        && !binary.starts_with('-')
+        && !binary.contains(['/', '\\'])
+        && !binary.contains("${")
+        && binary
+            .chars()
+            .all(|c| !c.is_whitespace() && declaration_character_ok(c))
+}
+
 /// An npm package name: an optional `@scope/` then a name, each made of URL-safe characters
 /// and not starting with `.` or `_`.
 fn acp_package_name_ok(package: &str) -> bool {
@@ -1882,6 +1893,29 @@ fn validate_acp_declaration(
             declaration_rel_path_ok(&adapter.package_dir),
             format!("{at}.adapter.package_dir must be a plugin-relative path without `..`"),
         );
+        if let Some(cli) = &adapter.agent_cli {
+            check(
+                acp_cli_binary_ok(&cli.binary),
+                format!("{at}.adapter.agent_cli.binary must be a bare command name"),
+            );
+            check(
+                acp_env_name_ok(&cli.env),
+                format!(
+                    "{at}.adapter.agent_cli.env must be a valid variable name that the host does not reserve"
+                ),
+            );
+            check(
+                cli.display_name.as_deref().is_none_or(|n| {
+                    !n.is_empty()
+                        && n.chars().count() <= AGENT_DISPLAY_NAME_MAX
+                        && n.trim() == n
+                        && n.chars().all(declaration_character_ok)
+                }),
+                format!(
+                    "{at}.adapter.agent_cli.display_name must be 1..={AGENT_DISPLAY_NAME_MAX} printable characters without surrounding whitespace"
+                ),
+            );
+        }
         if let Some(binary) = &adapter.binary {
             check(
                 !binary.assets.is_empty()
@@ -3091,6 +3125,16 @@ impl PluginManifest {
                         .any(|capability| capability.as_str() == "acp.agent.provide"),
                     format!(
                         "agent_integrations[{i}].acp requires the acp.agent.provide capability"
+                    ),
+                );
+                check(
+                    self.api_version >= 63
+                        || acp
+                            .adapter
+                            .as_ref()
+                            .is_none_or(|adapter| adapter.agent_cli.is_none()),
+                    format!(
+                        "agent_integrations[{i}].acp.adapter.agent_cli requires api_version >= 63"
                     ),
                 );
                 check(

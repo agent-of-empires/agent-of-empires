@@ -4881,6 +4881,7 @@ api_version = 36
                     upstream_pin: "2.1.0".into(),
                     package_dir: "adapter".into(),
                     binary: None,
+                    agent_cli: None,
                 }),
                 adapter_args: vec!["--stdio".into(), "a\u{1b}b".into(), "c d".into()],
                 env: AcpEnv {

@@ -664,6 +664,7 @@ mod tests {
                 upstream_pin: "2.1.0".into(),
                 package_dir: "adapter".into(),
                 binary: None,
+                agent_cli: None,
             });
             loaded
         };

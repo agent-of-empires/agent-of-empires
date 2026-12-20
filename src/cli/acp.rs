@@ -1437,6 +1437,7 @@ mod tests {
             upstream_pin: "1.2.3".into(),
             package_dir: "adapter".into(),
             binary: None,
+            agent_cli: None,
         });
         let mut bare = plugin.clone();
         bare.id = "bare".into();
