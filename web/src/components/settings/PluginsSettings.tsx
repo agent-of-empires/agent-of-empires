@@ -69,6 +69,15 @@ export function PluginsSettings({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // The page on screen, for work that outlives it.
+  const shownPluginRef = useRef<string | null>(null);
+  useEffect(() => {
+    shownPluginRef.current = pluginId;
+    return () => {
+      shownPluginRef.current = null;
+    };
+  }, [pluginId]);
+
   useEffect(() => {
     if (!confirmUninstall) return;
     const onKey = (e: KeyboardEvent) => {
@@ -123,6 +132,11 @@ export function PluginsSettings({
         <PanelMessage tone="error" className="px-1">
           {error}
         </PanelMessage>
+      )}
+      {!data && (pluginId !== null || tab === "installed") && (
+        <button type="button" className={BUTTON_GHOST} onClick={() => void reload()}>
+          Retry
+        </button>
       )}
 
       {opened && (
@@ -330,7 +344,8 @@ export function PluginsSettings({
             onPluginsChanged?.();
             void reload().then((next) => {
               // An uninstalled plugin's page has nothing left to show.
-              if (opened && next && !next.plugins.some((p) => p.id === opened.id)) onClosePlugin();
+              const gone = opened && next && !next.plugins.some((p) => p.id === opened.id);
+              if (gone && shownPluginRef.current === opened.id) onClosePlugin();
             });
           }}
         />

@@ -2,7 +2,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import type {
   PluginInstallPreviewResult,
@@ -139,6 +139,7 @@ beforeEach(() => {
 const click = async (testId: string) => fireEvent.click(await screen.findByTestId(testId));
 
 const onPluginsChanged = vi.fn();
+const onClosePlugin = vi.fn();
 
 /** The Plugins page as Settings hosts it, with the open plugin in state in place of the URL. */
 function Host({ initial, settings }: { initial: string | null; settings?: string }) {
@@ -148,7 +149,10 @@ function Host({ initial, settings }: { initial: string | null; settings?: string
       list={usePluginList()}
       pluginId={open}
       onOpenPlugin={(p) => setOpen(p.id)}
-      onClosePlugin={() => setOpen(null)}
+      onClosePlugin={() => {
+        onClosePlugin();
+        setOpen(null);
+      }}
       onPluginsChanged={onPluginsChanged}
       renderSettings={(id) => (settings ? <p>{`${settings} of ${id}`}</p> : null)}
     />
@@ -167,6 +171,14 @@ describe("installed plugins", () => {
     expect(screen.getByText(/net, fs\.read/)).toBeTruthy();
     expect(screen.getByText(/not granted/)).toBeTruthy();
     expect(screen.getByText("Approve Example to see its settings.")).toBeTruthy();
+  });
+
+  it("a list that failed to load can be read again", async () => {
+    api.fetchPlugins.mockResolvedValueOnce(null);
+    renderWith();
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    await screen.findByTestId("plugin-aoe.status");
+    expect(screen.queryByText("Failed to load plugins.")).toBeNull();
   });
 
   it("a row opens the plugin's own page with only its settings", async () => {
@@ -485,5 +497,18 @@ describe("uninstall and job progress", () => {
     await waitFor(() => expect(screen.queryByTestId("plugin-job-modal")).toBeNull());
     // The page of a plugin that is gone gives way to the list.
     await screen.findByTestId("plugin-aoe.status");
+  });
+
+  it("leaves the user where they went while the list was still refreshing", async () => {
+    onClosePlugin.mockReset();
+    const { unmount } = renderWith([EXAMPLE], EXAMPLE.id);
+    await click("plugin-uninstall-example.plugin");
+    await click("plugin-uninstall-confirm-button");
+    let refreshed!: (value: PluginListResponse) => void;
+    api.fetchPlugins.mockReturnValue(new Promise((resolve) => (refreshed = resolve)));
+    await click("plugin-job-close");
+    unmount();
+    await act(async () => refreshed(list([STATUS])));
+    expect(onClosePlugin).not.toHaveBeenCalled();
   });
 });

@@ -484,7 +484,11 @@ export function SettingsView({
 
   // Quiet, so the page keeps what it shows until the new settings are in.
   const refreshSchema = useCallback(() => {
-    void refreshSettingsSchema().then((s) => s && setSchema(s.map(describePluginField)));
+    void refreshSettingsSchema().then((s) => {
+      if (!s) return;
+      setSchema(s.map(describePluginField));
+      setSchemaError(null);
+    });
   }, []);
 
   useEffect(() => {

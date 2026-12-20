@@ -1801,6 +1801,17 @@ describe("profile settings write guard", () => {
     expect([...writable].sort()).toEqual(["description", "session", "theme"]);
   });
 
+  it("a schema read overtaken by a refresh gives the refreshed schema", async () => {
+    let first!: (value: Response) => void;
+    fetchSpy.mockReturnValueOnce(new Promise<Response>((resolve) => (first = resolve)));
+    const before = api.getSettingsSchema();
+    const refreshed = [...schema, field("plugin:acme.kit")];
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(refreshed)));
+    expect(await api.refreshSettingsSchema()).toEqual(refreshed);
+    first(new Response(JSON.stringify(schema)));
+    expect(await before).toEqual(refreshed);
+  });
+
   it("a stalled setup read or save times out as a failure", { timeout: 1000 }, async () => {
     const stalls = new AbortController();
     const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);

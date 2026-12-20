@@ -802,13 +802,17 @@ const SETUP_REQUEST_TIMEOUT_MS = 15_000;
  *  hand-written per-field JSX. */
 export function getSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
   if (!schemaPromise) {
-    schemaPromise = fetchJson<SettingsFieldDescriptor[]>("/api/settings/schema", {
-      signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS),
-    }).then((s) => {
+    const read: Promise<SettingsFieldDescriptor[] | null> = fetchJson<SettingsFieldDescriptor[]>(
+      "/api/settings/schema",
+      { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) },
+    ).then((s) => {
+      // A refresh overtook this read, so its callers get the newer schema.
+      if (schemaPromise !== read) return schemaPromise ?? s;
       if (!s) schemaPromise = null;
       else for (const listener of schemaListeners) listener(s);
       return s;
     });
+    schemaPromise = read;
   }
   return schemaPromise;
 }

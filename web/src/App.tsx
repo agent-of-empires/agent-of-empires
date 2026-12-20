@@ -3170,19 +3170,16 @@ function AppContent({
   const closeLegend = useCallback(() => setLegend(null), []);
   const openPageSettings = openPluginPage && openPluginPage.plugin_id;
   // On a plugin's page the header's ⋯ leads to that plugin's settings.
-  const pageMenuItems = useMemo<OverflowItem[] | undefined>(
-    () =>
-      openPageSettings
-        ? [
-            {
-              label: "Plugin settings",
-              icon: SlidersHorizontal,
-              onClick: () => requestNavigate(pluginSettingsPath(openPageSettings)),
-            },
-          ]
-        : undefined,
-    [openPageSettings],
-  );
+  const headerMenuItems = useMemo<OverflowItem[]>(() => {
+    const items = [...(phoneSessionItems ?? [])];
+    if (openPageSettings)
+      items.push({
+        label: "Plugin settings",
+        icon: SlidersHorizontal,
+        onClick: () => requestNavigate(pluginSettingsPath(openPageSettings)),
+      });
+    return items;
+  }, [phoneSessionItems, openPageSettings]);
   const appMenu = useMemo(
     () =>
       appMenuItems({
@@ -3277,7 +3274,7 @@ function AppContent({
       page={headerPage}
       pageSlot={isMdUp && sidebarPluginPage}
       phonePageTitle={sidebarPluginPage ? openPluginPage?.title : undefined}
-      sessionItems={phoneSessionItems ?? pageMenuItems}
+      sessionItems={headerMenuItems}
       onOpenSessionMenu={
         singlePane && activeSession
           ? (x, y) =>
