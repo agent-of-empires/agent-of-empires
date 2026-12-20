@@ -403,6 +403,14 @@ pub struct ActiveExecution {
     pub container_cwd: Option<String>,
 }
 
+/// A plugin's report that the conversation a launch minted was never written, so
+/// the next launch of `launch_id` starts it fresh under the same id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnwrittenPin {
+    pub session_id: String,
+    pub launch_id: String,
+}
+
 /// A sandboxed launch that resolved no native execution: the launch id its exec exported as
 /// its marker, and the container it ran in, so a restart can stop what it left there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4296,6 +4304,32 @@ preassign = true
             inst.acquire_session_id_with(Some(&execution), &|_| None),
             (Some("stored-id".into()), true)
         );
+
+        // An absence report starts the id fresh only for the launch it names, and is spent either way.
+        for (pin, fresh) in [
+            (Some(("stored-id", "last")), true),
+            (Some(("stored-id", "earlier")), false),
+            (Some(("other-id", "last")), false),
+            (None, false),
+        ] {
+            inst.active_execution = Some(ActiveExecution {
+                launch_id: "last".into(),
+                binding: execution.binding.clone(),
+                capture: None,
+                container: None,
+                container_cwd: None,
+            });
+            inst.unwritten_pin = pin.map(|(session_id, launch_id)| super::UnwrittenPin {
+                session_id: session_id.into(),
+                launch_id: launch_id.into(),
+            });
+            assert_eq!(
+                inst.acquire_session_id_with(Some(&execution), &|_| None),
+                (Some("stored-id".into()), !fresh),
+                "{pin:?}"
+            );
+            assert!(inst.unwritten_pin.is_none(), "{pin:?}");
+        }
     }
 
     #[test]

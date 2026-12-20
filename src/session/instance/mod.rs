@@ -44,6 +44,7 @@ mod execution;
 pub use capture_slot::{Held, Unserved};
 pub use execution::{
     ActiveExecution, CaptureContext, ConversationKey, ConversationState, SandboxLaunch,
+    UnwrittenPin,
 };
 pub use execution::{
     ConversationBinding, ConversationProvenance, ExecutionBinding, ExecutionLocation,
@@ -1051,6 +1052,9 @@ pub struct Instance {
     /// without it is unmarked: a restart stops nothing in its container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sandbox_launch: Option<SandboxLaunch>,
+    /// Set by a capture owner's absence report; consumed by the next launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwritten_pin: Option<UnwrittenPin>,
     /// Poller observations must carry this through the storage CAS to update the sid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omp_capture_generation: Option<String>,

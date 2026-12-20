@@ -1797,6 +1797,10 @@
       "trashed_at": "string",
       "unproven_native_birth_generation": "number",
       "unread": "boolean",
+      "unwritten_pin": {
+        "launch_id": "string",
+        "session_id": "string"
+      },
       "view": "string",
       "workspace_info": {
         "branch": "string",

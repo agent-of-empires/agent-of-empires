@@ -2091,7 +2091,7 @@ pub fn snapshot(instance: &Instance) -> Option<AgentIntegrationSnapshot> {
 /// without an execution, such as a declared command it runs as a wrapper, mints
 /// an id into `sandbox_launch` and exports the same id as `AOE_SESSION_SOURCE`,
 /// so its reports bind to it rather than to the freshness bound alone.
-fn active_launch(instance: &Instance) -> Option<&str> {
+pub(crate) fn active_launch(instance: &Instance) -> Option<&str> {
     instance
         .active_execution
         .as_ref()

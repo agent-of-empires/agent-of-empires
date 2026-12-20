@@ -233,6 +233,12 @@ impl Instance {
                 }
                 None => stored,
             };
+            // A plugin's absence report for the last launch's minted id. The pin is spent either way.
+            let reported_unwritten = self.unwritten_pin.take().is_some_and(|pin| {
+                pin.session_id == stored
+                    && crate::plugin::agent_integration::active_launch(self)
+                        == Some(pin.launch_id.as_str())
+            });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
             // a container's store counts only when it is a host directory.
             let absent = backend == Some(crate::agents::SessionCaptureBackend::Claude)
@@ -277,12 +283,12 @@ impl Instance {
                         self.declared_agent_config_dir_for(&self.tool).as_deref(),
                     ),
                 };
-            if absent {
+            if absent || reported_unwritten {
                 tracing::info!(
                     target: "session.store",
                     sid = %stored,
-                    "stored Claude sid has no transcript on disk; launching fresh \
-                     with --session-id instead of --resume to avoid a certain \
+                    "stored sid has no conversation on disk; launching fresh \
+                     under the same id instead of resuming to avoid a certain \
                      resume failure"
                 );
                 return (Some(stored), false);
@@ -320,23 +326,34 @@ impl Instance {
         mint_fresh_id: &dyn Fn(&str) -> Option<String>,
     ) -> Option<String> {
         let backend = backend?;
-        if execution.is_none() && self.resolved_agent().is_none() {
+        if execution.is_none() && self.resolved_agent().is_none() && self.declared_agent().is_none()
+        {
             return None;
         }
         match backend {
             crate::agents::SessionCaptureBackend::Claude => Some(generate_session_uuid()),
             crate::agents::SessionCaptureBackend::OpenCode
             | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
-            _ if execution.is_some_and(|execution| {
-                execution.agent.capture_spec().is_some_and(|capture| {
-                    let context = if execution.inputs.container.is_some() {
-                        capture.sandbox
-                    } else {
-                        capture.host
-                    };
-                    capture.preassign && context == crate::agents::SessionCaptureContext::PaneScoped
-                })
-            }) =>
+            _ if execution.map_or_else(
+                || {
+                    self.resolved_session_support()
+                        .is_some_and(|(capture, context)| {
+                            capture.preassign
+                                && context == crate::agents::SessionCaptureContext::PaneScoped
+                        })
+                },
+                |execution| {
+                    execution.agent.capture_spec().is_some_and(|capture| {
+                        let context = if execution.inputs.container.is_some() {
+                            capture.sandbox
+                        } else {
+                            capture.host
+                        };
+                        capture.preassign
+                            && context == crate::agents::SessionCaptureContext::PaneScoped
+                    })
+                },
+            ) =>
             {
                 Some(generate_session_uuid())
             }
