@@ -36,7 +36,7 @@ fn is_live_send_capturing_tracks_state_and_overlays() {
     );
 
     env.view.live_send = Some(LiveSendState {
-        session_id: id.clone(),
+        session_id: Some(id.clone()),
         title: "session0".to_string(),
         tmux_name: "aoe_test_live".to_string(),
         target: LiveSendTarget::Agent,
@@ -75,7 +75,7 @@ fn ctrl_c_in_live_mode_forwards_to_agent_and_flashes() {
     let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
     crate::tmux::test_inject_session_into_cache(&tmux_name);
     env.view.live_send = Some(LiveSendState {
-        session_id: inst.id.clone(),
+        session_id: Some(inst.id.clone()),
         title: inst.title.clone(),
         tmux_name,
         target: LiveSendTarget::Agent,
