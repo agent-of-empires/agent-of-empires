@@ -25,10 +25,10 @@ export function adapterFix(detail: IncompatibleAgentDetail): string {
     case "invalid_proxy_hello":
       return "Update the agent plugin or aoe";
     case "mismatched_agent_name":
-      return "Install the expected adapter";
+      return "Install the expected connector";
     case "unsupported_protocol_version":
-      return protocolSide(detail) === "adapter_newer" ? "Update AoE" : "Update the adapter";
+      return protocolSide(detail) === "adapter_newer" ? "Update AoE" : "Update the connector";
     default:
-      return "Update the adapter";
+      return "Update the connector";
   }
 }
