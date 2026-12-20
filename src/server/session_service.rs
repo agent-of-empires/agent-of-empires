@@ -2401,16 +2401,7 @@ impl SessionService {
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
         origin: crate::daemon::PromptOrigin,
     ) {
-        let turn = crate::session::PendingInitialTurn {
-            text,
-            attachments,
-            synthesized: true,
-            error: None,
-            error_code: None,
-            id: crate::session::PendingInitialTurn::fresh_id(),
-            origin,
-            origin_session: None,
-        };
+        let turn = crate::session::PendingInitialTurn::continuation(text, attachments, origin);
         let profile = {
             let mut instances = self.instances.write().await;
             match instances.iter_mut().find(|i| i.id == id) {

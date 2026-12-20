@@ -100,8 +100,9 @@ fn assert_refused(output: &Output, code: &str) {
 #[parallel]
 async fn acp_restart_requires_the_selected_daemons_ack_without_replay() {
     use axum::{
+        body::Bytes,
         extract::Path,
-        http::StatusCode,
+        http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
         response::IntoResponse,
         routing::{get, post},
         Json, Router,
@@ -111,13 +112,31 @@ async fn acp_restart_requires_the_selected_daemons_ack_without_replay() {
 
     let fixture = Fixture::new();
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let legacy_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let app = Router::new()
         .route("/api/sessions", get(|| async { "[]" }))
+        .route(
+            "/api/sessions/legacy/acp/restart",
+            post({
+                let legacy_calls = legacy_calls.clone();
+                move |Json(_): Json<Value>| async move {
+                    legacy_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(json!({"session_id": "legacy", "status": "running"}))
+                }
+            }),
+        )
         .route(
             "/api/sessions/{id}/acp/{action}",
             post({
                 let requests = requests.clone();
-                move |Path((id, action)): Path<(String, String)>, Json(body): Json<Value>| {
+                move |Path((id, action)): Path<(String, String)>,
+                      headers: HeaderMap,
+                      body: Bytes| {
+                    assert_eq!(
+                        headers[CONTENT_TYPE],
+                        agent_of_empires::acp::protocol::ACP_RESTART_CONTENT_TYPE
+                    );
+                    let body: Value = serde_json::from_slice(&body).unwrap();
                     requests.lock().unwrap().push((id.clone(), action, body));
                     async move {
                         match id.as_str() {
@@ -173,10 +192,17 @@ async fn acp_restart_requires_the_selected_daemons_ack_without_replay() {
             "accepted" => {
                 assert!(output.status.success(), "{output:?}");
                 assert!(String::from_utf8_lossy(&output.stdout).contains("is running"));
+                assert!(String::from_utf8_lossy(&output.stderr).contains("Restarting agent worker"));
             }
-            "refused" => assert_refused(&output, "restart_in_progress"),
-            "missing" => assert_refused(&output, "session not found"),
-            "unsupported" => assert_refused(&output, "does not support this command"),
+            "refused" | "missing" | "unsupported" => {
+                let reason = match id {
+                    "refused" => "restart_in_progress",
+                    "missing" => "session not found",
+                    _ => "does not support this command",
+                };
+                assert_refused(&output, reason);
+                assert!(!String::from_utf8_lossy(&output.stderr).contains("could not confirm"));
+            }
             _ => assert_refused(&output, "could not confirm ACP restart"),
         }
     }
@@ -184,6 +210,13 @@ async fn acp_restart_requires_the_selected_daemons_ack_without_replay() {
         *requests.lock().unwrap(),
         ids.map(|id| (id.into(), "restart".into(), json!({}))),
     );
+    let command = fixture.command(&["--daemon-url", &url, "acp", "restart", "legacy"]);
+    let legacy = tokio::process::Command::from(command)
+        .output()
+        .await
+        .unwrap();
+    assert_refused(&legacy, "upgrade and restart it on its host");
+    assert_eq!(legacy_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     server.abort();
     let _ = server.await;
     let empty = fixture.run(&["--daemon-url", "", "acp", "restart", "daemon-only-row"]);
@@ -191,6 +224,14 @@ async fn acp_restart_requires_the_selected_daemons_ack_without_replay() {
         &empty,
         "invalid_endpoint: daemon endpoint must not be empty",
     );
+    for url in ["", " \t "] {
+        let blank = fixture
+            .command(&["acp", "restart", "daemon-only-row"])
+            .env("AOE_DAEMON_URL", url)
+            .output()
+            .unwrap();
+        assert_refused(&blank, "AOE_DAEMON_URL must not be empty");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;

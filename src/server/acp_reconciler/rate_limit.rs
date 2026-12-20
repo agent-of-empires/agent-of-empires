@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::time::Timestamp;
+use anyhow::Context as _;
 
 use super::{is_resumable, query_store, resolve_per_profile, AppState};
 use crate::acp::state::RATE_LIMIT_EXHAUSTED_RETRIES_REASON;
@@ -149,33 +150,8 @@ pub(crate) async fn install_rate_limit_continuation(
     {
         return ContinuationOutcome::Stands;
     }
-    let Some(interrupted) = query_store(
-        &state.acp_event_store,
-        id,
-        "rate-limit continuation",
-        |s, id| s.rate_limited_turn_prompt(id),
-    )
-    .await
-    else {
+    let Ok(Some((text, attachments))) = interrupted_turn(state, id).await else {
         return ContinuationOutcome::Stands;
-    };
-    let (text, attachments) = match interrupted {
-        Some(prompt) => prompt,
-        // Nothing to redeliver: an agent-initiated turn is continued the way
-        // a user would, with a bare prompt (#4373).
-        None => {
-            let agent_turn = query_store(
-                &state.acp_event_store,
-                id,
-                "rate-limit agent-turn continuation",
-                |s, id| s.rate_limit_interrupted_agent_turn(id),
-            )
-            .await;
-            if agent_turn != Some(true) {
-                return ContinuationOutcome::Stands;
-            }
-            (AGENT_TURN_CONTINUATION.to_string(), Vec::new())
-        }
     };
     #[cfg(test)]
     state.session_service.await_install_barrier(id).await;
@@ -222,6 +198,88 @@ pub(crate) async fn install_rate_limit_continuation(
         .set_pending_initial_turn(id, text, attachments, crate::daemon::PromptOrigin::Aoe)
         .await;
     ContinuationOutcome::Installed
+}
+
+async fn interrupted_turn(
+    state: &AppState,
+    id: &str,
+) -> anyhow::Result<Option<(String, Vec<crate::daemon::PromptAttachmentRef>)>> {
+    let store = &state.acp_event_store;
+    let interrupted = query_store(store, id, "rate-limit continuation", |s, id| {
+        s.rate_limited_turn_prompt(id)
+    })
+    .await
+    .context("could not read the interrupted prompt")?;
+    if interrupted.is_some() {
+        return Ok(interrupted);
+    }
+    let agent_turn = query_store(store, id, "rate-limit agent-turn continuation", |s, id| {
+        s.rate_limit_interrupted_agent_turn(id)
+    })
+    .await
+    .context("could not read the interrupted agent turn")?;
+    Ok(agent_turn.then(|| (AGENT_TURN_CONTINUATION.to_owned(), Vec::new())))
+}
+
+/// The caller holds launch and submission exclusion. Commit the next turn before
+/// the replacement can assign its ACP session and supersede the park.
+pub(crate) async fn prepare_restart_continuation(
+    state: &AppState,
+    id: &str,
+    store: Arc<crate::server::session_store::NativeSessionStore>,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
+    use crate::session::{LifecycleReservationError, PendingInitialTurn, SessionStore};
+
+    let Some((mut text, mut attachments)) = interrupted_turn(state, id).await? else {
+        return Ok(());
+    };
+    #[cfg(test)]
+    state.session_service.await_install_barrier(id).await;
+    let limit_at_ms = query_store(
+        &state.acp_event_store,
+        id,
+        "rate-limit supersession",
+        |s, id| s.latest_rate_limit_event(id).map(|(_, at)| at),
+    )
+    .await
+    .context("could not check for a newer queued prompt")?;
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&id)?;
+        store.commit_metadata(&mut |rows, _| {
+            anyhow::ensure!(
+                !cancellation.is_cancelled(),
+                LifecycleReservationError::Superseded
+            );
+            let row = rows
+                .iter_mut()
+                .find(|row| row.id == id)
+                .ok_or(crate::session::SessionGone)?;
+            let newest = row.queued_prompts.iter().filter_map(row_minted_at_ms).max();
+            if queue_supersedes(newest.as_slice(), limit_at_ms) {
+                if row.pending_initial_turn.as_ref().is_some_and(|pending| {
+                    pending.synthesized
+                        && pending.text == text
+                        && pending.attachments == attachments
+                }) {
+                    row.pending_initial_turn = None;
+                }
+            } else if row
+                .pending_initial_turn
+                .as_ref()
+                .is_none_or(|pending| pending.synthesized && pending.error.is_some())
+            {
+                row.pending_initial_turn = Some(PendingInitialTurn::continuation(
+                    std::mem::take(&mut text),
+                    std::mem::take(&mut attachments),
+                    crate::daemon::PromptOrigin::Aoe,
+                ));
+            }
+            Ok(())
+        })
+    })
+    .await?
 }
 
 /// Releases rate-limit parks whose window elapsed: install the interrupted
@@ -450,18 +508,18 @@ pub(crate) async fn reap_rate_limit_resumes(
             continue;
         }
         if streak >= RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES {
-            // `/acp/spawn` holds this lock through its continuation install, so
-            // the CAS plus clear cannot interleave with it. `try_lock` because
-            // blocking would stall the tick; contention is a refusal.
+            // Do not clear the pending turn of an explicit spawn or restart.
             let instance_lock = state.instance_lock(&id).await;
             let Ok(_guard) = instance_lock.try_lock() else {
                 continue;
             };
-            if state.acp_supervisor.publish_stopped_if_seq(
-                &id,
-                RATE_LIMIT_EXHAUSTED_RETRIES_REASON,
-                latest_seq,
-            ) {
+            if !state.acp_supervisor.restart_in_progress(&id)
+                && state.acp_supervisor.publish_stopped_if_seq(
+                    &id,
+                    RATE_LIMIT_EXHAUSTED_RETRIES_REASON,
+                    latest_seq,
+                )
+            {
                 state.session_service.clear_pending_initial_turn(&id).await;
                 tracing::warn!(
                     target: "acp.supervisor",

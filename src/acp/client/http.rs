@@ -128,6 +128,10 @@ pub enum HttpError {
     Transport,
     #[error("structured view session {0} not found on the daemon")]
     SessionNotFound(String),
+    #[error(
+        "the selected Daemon does not support safe ACP restart; upgrade and restart it on its host"
+    )]
+    AcpRestartUnsupported,
     #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
     NamedCancelNotFound(String),
     #[error("approval already resolved")]
@@ -925,9 +929,16 @@ impl HttpClient {
         let request = self
             .http
             .post(&url)
-            .json(&serde_json::json!({}))
+            .header(
+                header::CONTENT_TYPE,
+                crate::acp::protocol::ACP_RESTART_CONTENT_TYPE,
+            )
+            .body("{}")
             .timeout(ACP_RESTART_TIMEOUT);
         let res = self.execute(request).await?;
+        if res.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            return Err(HttpError::AcpRestartUnsupported);
+        }
         if res.status() != StatusCode::OK {
             let error = match status_error(&res, None, false) {
                 HttpError::Server { status, body } => {
@@ -1758,6 +1769,42 @@ mod tests {
 
     fn endpoint(base: &str, token: Option<&str>) -> DaemonEndpoint {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
+    }
+
+    #[tokio::test]
+    async fn acp_restart_waits_past_the_normal_request_deadline() {
+        use axum::{routing::post, Json, Router};
+        use tokio::sync::oneshot;
+
+        let (arrived, observed) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let exchange = std::sync::Arc::new(std::sync::Mutex::new(Some((arrived, proceed))));
+        let app = Router::new().route(
+            "/api/sessions/test/acp/restart",
+            post(move || {
+                let (arrived, proceed) = exchange.lock().unwrap().take().expect("one restart");
+                async move {
+                    arrived.send(()).unwrap();
+                    proceed.await.unwrap();
+                    Json(serde_json::json!({"session_id": "test", "status": "running"}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&url, None)).unwrap();
+        let pending = tokio::spawn(async move { client.restart_acp("test").await });
+        observed.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        release.send(()).unwrap();
+        pending
+            .await
+            .unwrap()
+            .expect("slow restart is acknowledged");
+        server.abort();
     }
 
     /// A named cancel goes to its own route, never the unconditional one, so a

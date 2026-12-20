@@ -359,6 +359,8 @@ pub struct Supervisor<S: BroadcastSink> {
 pub struct ResumeReservation {
     lease: Lease,
     pub expected_lifecycle_generation: Option<u64>,
+    /// Set only after the explicit restart has secured the next turn on disk.
+    pub manual_rate_limit_resume: Option<crate::time::Timestamp>,
     attach_record: Option<Box<crate::process::worker_registry::WorkerRecord>>,
     lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
     notify: Arc<tokio::sync::Notify>,
@@ -1281,6 +1283,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             carried,
             requests: Arc::clone(&self.restart_requests),
         })
+    }
+
+    pub fn restart_in_progress(&self, session_id: &str) -> bool {
+        lock_recover(&self.restart_requests).contains_key(session_id)
     }
 
     /// Serialize with resume admission, then cancel any restart that has not settled yet.

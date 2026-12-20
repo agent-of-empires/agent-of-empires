@@ -997,18 +997,26 @@ fn logs(session: Option<String>, follow: bool) -> Result<()> {
 }
 
 async fn restart(session: &str) -> Result<()> {
-    anyhow::ensure!(
-        !matches!(
-            std::env::var("AOE_DAEMON_URL"),
-            Err(std::env::VarError::NotUnicode(_))
-        ),
-        "AOE_DAEMON_URL must be valid UTF-8"
-    );
+    if let Some(raw) = std::env::var_os("AOE_DAEMON_URL") {
+        let url = raw.to_str().context("AOE_DAEMON_URL must be valid UTF-8")?;
+        anyhow::ensure!(!url.trim().is_empty(), "AOE_DAEMON_URL must not be empty");
+    }
     let client = HttpClient::new(require_daemon().await?)?;
-    client
-        .restart_acp(session)
-        .await
-        .with_context(|| format!("could not confirm ACP restart for {session}"))?;
+    eprintln!("Restarting agent worker for {session}…");
+    use crate::daemon::DaemonClientError;
+    match client.restart_acp(session).await {
+        Err(
+            err @ HttpError::Daemon(
+                DaemonClientError::InvalidMutationReceipt
+                | DaemonClientError::Decode(_)
+                | DaemonClientError::AuthenticatedDecode
+                | DaemonClientError::ResponseTooLarge { .. },
+            ),
+        ) => {
+            return Err(err).with_context(|| format!("could not confirm ACP restart for {session}"))
+        }
+        result => result?,
+    }
     println!("Agent worker for {session} is running.");
     Ok(())
 }

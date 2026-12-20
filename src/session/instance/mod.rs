@@ -334,6 +334,23 @@ pub struct PendingInitialTurn {
 }
 
 impl PendingInitialTurn {
+    pub fn continuation(
+        text: String,
+        attachments: Vec<crate::daemon::PromptAttachmentRef>,
+        origin: crate::daemon::PromptOrigin,
+    ) -> Self {
+        Self {
+            text,
+            attachments,
+            synthesized: true,
+            error: None,
+            error_code: None,
+            id: Self::fresh_id(),
+            origin,
+            origin_session: None,
+        }
+    }
+
     pub fn fresh_id() -> String {
         uuid::Uuid::new_v4().to_string()
     }

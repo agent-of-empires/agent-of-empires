@@ -21,13 +21,13 @@ use crate::acp::event_store::EventStore;
 use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
-pub(crate) use rate_limit::install_rate_limit_continuation;
 #[cfg(test)]
 pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes, ContinuationOutcome};
 pub(crate) use rate_limit::{
     failover_target, first_free_account_blocking, launch_account, note_failed_swap,
     preferred_account, FailoverSettings,
 };
+pub(crate) use rate_limit::{install_rate_limit_continuation, prepare_restart_continuation};
 pub(crate) use resume::{trigger_resume_background, trigger_resume_observing, ResumeTrigger};
 
 use resume::{resume_one, ResumeTarget};
@@ -934,24 +934,37 @@ mod tests {
         assert!(!record_and_check_respawn_budget(&mut history, "other", now));
     }
 
-    async fn restart_fixture(state: Arc<AppState>, id: &str) {
-        use axum::{body::Body, http::Request, routing::post, Router};
+    async fn restart_response(
+        state: Arc<AppState>,
+        id: &str,
+        content_type: &str,
+    ) -> axum::response::Response {
+        use axum::{body::Body, http::Request, middleware::from_fn, routing::post, Router};
         use tower::ServiceExt;
 
-        let response = Router::new()
+        Router::new()
             .route(
                 "/api/sessions/{id}/acp/restart",
-                post(crate::server::api::restart_acp),
+                post(crate::server::api::restart_acp)
+                    .layer(from_fn(crate::server::router::acp_restart_json)),
             )
             .with_state(state)
             .oneshot(
                 Request::post(format!("/api/sessions/{id}/acp/restart"))
-                    .header("content-type", "application/json")
+                    .header("content-type", content_type)
                     .body(Body::from("{}"))
                     .unwrap(),
             )
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn restart_fixture(state: Arc<AppState>, id: &str) {
+        let response = restart_response(state, id, "application/json").await;
+        assert_restart_running(response).await;
+    }
+
+    async fn assert_restart_running(response: axum::response::Response) {
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
@@ -968,17 +981,13 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn acp_restart_drains_the_queue_after_the_respawn_budget_parks_it() {
-        use crate::acp::{dispatch::PromptReceipt, Event};
+        use crate::acp::dispatch::PromptReceipt;
         use crate::server::{session_service::PromptAdmission, test_support as fixtures};
-        use crate::session::{Instance, Status, View};
 
         let home = crate::session::test_support::isolate_app_dir();
-        let mut row = Instance::new("queued retry", &home.path().to_string_lossy());
-        let id = row.id.clone();
+        let mut row = workerless_restart_row(home.path(), crate::session::Status::Error);
         row.source_profile = "work".into();
-        row.view = View::Structured;
-        row.agent_name = Some("claude".into());
-        row.status = Status::Error;
+        let id = row.id.clone();
         let queued = test_fixtures::queued_prompt();
         let prompt_id = queued.id.clone();
         row.queued_prompts.push(queued);
@@ -998,34 +1007,9 @@ mod tests {
             state.acp_supervisor.worker_state(&id).await,
             AcpWorkerState::Running
         );
-        assert_eq!(
-            state
-                .session_service
-                .queued_prompts_snapshot(&id)
-                .await
-                .len(),
-            1
-        );
-        // The fake launcher installs the handle, but doesn't write a runner record.
         let _record = crate::acp::supervisor::test_support::save_agent_record(&id, "claude", true);
-        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
         let sender = events.lock().unwrap()[0].clone();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while state.acp_events_tx.receiver_count() == 0 {
-                tokio::task::yield_now().await;
-            }
-            sender
-                .send(Event::AcpSessionAssigned {
-                    acp_session_id: "resumed".into(),
-                })
-                .await
-                .unwrap();
-            while state.instances.read().await[0].status != Status::Idle {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the replacement assigns its ACP session");
+        let listener = assign_restart_worker(&state, sender).await;
         tick.run(&state).await;
         assert!(!tick.parked.contains(&id));
         fixtures::drain_runtime_work_for_test(&state).await;
@@ -1040,66 +1024,188 @@ mod tests {
         listener.await.unwrap();
     }
 
+    #[cfg(unix)]
+    async fn assign_restart_worker(
+        state: &Arc<AppState>,
+        sender: tokio::sync::mpsc::Sender<crate::acp::Event>,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.acp_events_tx.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            sender
+                .send(crate::acp::Event::AcpSessionAssigned {
+                    acp_session_id: "resumed".into(),
+                })
+                .await
+                .unwrap();
+            while state.instances.read().await[0].status != crate::session::Status::Idle {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the replacement assigns its ACP session");
+        listener
+    }
+
+    const INTERRUPTED: &str = "finish the interrupted turn";
+
+    fn workerless_restart_row(
+        project: &std::path::Path,
+        status: crate::session::Status,
+    ) -> Instance {
+        let mut row = Instance::new("workerless restart", &project.to_string_lossy());
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.agent_name = Some("claude".into());
+        row.status = status;
+        row
+    }
+
+    fn seed_restart_park(state: &AppState, id: &str) {
+        use crate::acp::{state::RateLimitInfo, Event};
+        let now = crate::time::Timestamp::now();
+        let events = [
+            Event::UserPromptSent {
+                text: INTERRUPTED.into(),
+                attachments: Vec::new(),
+                merged_prompt_ids: Vec::new(),
+                prompt_id: None,
+                synthesized: false,
+                origin_plugin: None,
+                origin_session: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
+            },
+            Event::RateLimit {
+                info: RateLimitInfo {
+                    status: "limited".into(),
+                    resets_at: Some(now),
+                    kind: "usage".into(),
+                },
+            },
+            Event::Stopped {
+                reason: "rate_limited".into(),
+                initiator: None,
+            },
+        ];
+        for (index, event) in events.iter().enumerate() {
+            state
+                .acp_event_store
+                .record_at(id, index as u64 + 1, event, now.as_millis())
+                .unwrap();
+        }
+        state
+            .acp_supervisor
+            .hydrate_seqs([(id.to_owned(), events.len() as u64)]);
+    }
+
+    fn launcher_checking_restart_turn(
+        expected: Option<&'static str>,
+        newer_prompt: bool,
+    ) -> crate::acp::supervisor::Launcher {
+        use crate::server::test_support as fixtures;
+
+        let launcher = fixtures::succeeding_launcher();
+        Arc::new(move |config, id| {
+            let rows = fixtures::load_instances_from_disk_for_test("default");
+            let stored = rows.iter().find(|row| row.id == id.0).unwrap();
+            assert_eq!(
+                stored
+                    .pending_initial_turn
+                    .as_ref()
+                    .map(|turn| turn.text.as_str()),
+                expected
+            );
+            assert_eq!(
+                stored.queued_prompts.first().map(|row| row.id.as_str()),
+                newer_prompt.then_some("q-1")
+            );
+            launcher(config, id)
+        })
+    }
+
     #[tokio::test]
     #[serial_test::serial]
-    async fn acp_restart_resumes_stopped_and_rate_limited_sessions() {
-        use crate::acp::Event;
+    async fn acp_restart_resolves_the_durable_turn_before_launch() {
         use crate::server::test_support as fixtures;
-        use crate::session::{Instance, Status, View};
+        use crate::session::Status;
 
         let home = crate::session::test_support::isolate_app_dir();
-        for status in [Status::Stopped, Status::Error] {
-            let mut row = Instance::new("workerless restart", &home.path().to_string_lossy());
+        for (status, newer_prompt, expected) in [
+            (Status::Stopped, false, None),
+            (Status::Error, false, Some(INTERRUPTED)),
+            (Status::Error, true, None),
+        ] {
+            let mut row = workerless_restart_row(home.path(), status);
             let id = row.id.clone();
-            row.source_profile = "default".into();
-            row.view = View::Structured;
-            row.agent_name = Some("claude".into());
-            row.status = status;
+            if newer_prompt {
+                let mut stale = crate::session::PendingInitialTurn::for_test(INTERRUPTED);
+                stale.synthesized = true;
+                row.pending_initial_turn = Some(stale);
+                row.queued_prompts.push(crate::daemon::QueuedPromptEntry {
+                    created_at: (crate::time::Timestamp::now() + crate::time::Duration::hours(1))
+                        .to_rfc3339(),
+                    ..test_fixtures::queued_prompt()
+                });
+            }
             let state = fixtures::build_test_app_state_with_launcher(
                 vec![row],
-                fixtures::succeeding_launcher(),
+                launcher_checking_restart_turn(expected, newer_prompt),
             );
             fixtures::seed_native_rows_for_test(&state).await;
-            let interrupted = (status == Status::Error).then_some("finish the interrupted turn");
-            if let Some(text) = interrupted {
-                let prompt = Event::UserPromptSent {
-                    text: text.into(),
-                    attachments: Vec::new(),
-                    merged_prompt_ids: Vec::new(),
-                    prompt_id: None,
-                    synthesized: false,
-                    origin_plugin: None,
-                    origin_session: None,
-                    origin: crate::daemon::PromptOrigin::Unknown,
-                };
-                let store = &state.acp_event_store;
-                store.record(&id, 1, &prompt).unwrap();
-                store
-                    .record(
-                        &id,
-                        2,
-                        &Event::Stopped {
-                            reason: "rate_limited".into(),
-                            initiator: None,
-                        },
-                    )
-                    .unwrap();
-                state.acp_supervisor.hydrate_seqs([(id.clone(), 2)]);
+            if status == Status::Error {
+                seed_restart_park(&state, &id);
             }
-            restart_fixture(state.clone(), &id).await;
+            let response = restart_response(
+                state.clone(),
+                &id,
+                crate::acp::protocol::ACP_RESTART_CONTENT_TYPE,
+            )
+            .await;
+            assert_restart_running(response).await;
             assert_eq!(
                 state.acp_supervisor.worker_state(&id).await,
                 AcpWorkerState::Running
             );
-            let instances = state.instances.read().await;
-            assert_eq!(
-                instances[0]
-                    .pending_initial_turn
-                    .as_ref()
-                    .map(|turn| turn.text.as_str()),
-                interrupted
-            );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_restart_refuses_when_the_interrupted_turn_cannot_be_saved() {
+        use crate::server::test_support as fixtures;
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let row = workerless_restart_row(home.path(), crate::session::Status::Error);
+        let id = row.id.clone();
+        let (launcher, workers) = fixtures::succeeding_launcher_with_senders();
+        let state = fixtures::build_test_app_state_with_launcher(vec![row], launcher);
+        fixtures::seed_native_rows_for_test(&state).await;
+        seed_restart_park(&state, &id);
+        let mut installs = state.session_service.arm_install_barrier();
+        let pending = tokio::spawn({
+            let (state, id) = (state.clone(), id.clone());
+            async move {
+                restart_response(state, &id, crate::acp::protocol::ACP_RESTART_CONTENT_TYPE).await
+            }
+        });
+        let (installing, proceed) = tokio::time::timeout(Duration::from_secs(5), installs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(installing, id);
+        let _failure = fixtures::fail_session_writes_for_test("default");
+        proceed.send(()).unwrap();
+        assert!(pending.await.unwrap().status().is_server_error());
+        assert!(workers.lock().unwrap().is_empty());
+        state.acp_supervisor.flush_events();
+        let store = &state.acp_event_store;
+        assert!(store.rate_limit_park(&id).is_some());
+        assert!(!store
+            .replay_from(&id, 0)
+            .iter()
+            .any(|(_, event)| matches!(event, crate::acp::Event::RateLimitAutoResumed { .. })));
     }
 
     /// A late restart marker (#3103) re-arms and is consumed; without one an
