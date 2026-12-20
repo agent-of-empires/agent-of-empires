@@ -3215,7 +3215,7 @@ fn mount_hook_status_dir(
 
 /// The active plugin declaration that runs `tool` in a sandbox when no built-in or
 /// bundled agent covers it.
-fn declared_sandbox_agent(
+pub(crate) fn declared_sandbox_agent(
     tool: &str,
     command: Option<&str>,
     session_config: &super::SessionConfig,

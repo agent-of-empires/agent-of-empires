@@ -1138,14 +1138,18 @@ fn registry_acp_agent_providers(
 }
 
 /// The providers a session of `agent` run with `command` routes through: its own, else
-/// those of the native agent a custom agent or wrapper resolves to.
+/// those of the native agent a custom agent or wrapper resolves to. A plugin
+/// agent never inherits them, even when its command runs a native binary.
 pub fn session_agent_providers(
     agent: &str,
     command: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> Vec<AgentProvider> {
     let own = acp_agent_providers(agent, session);
-    if !own.is_empty() {
+    if !own.is_empty()
+        || crate::session::config::container_config::declared_sandbox_agent(agent, command, session)
+            .is_some()
+    {
         return own;
     }
     crate::session::config::container_config::resolve_active_agent(agent, command, session)
@@ -5883,6 +5887,32 @@ api_version = 36
             assert_eq!(provider.forward.is_empty(), !secrets, "{id}");
             assert_eq!(provider.mounts.is_empty(), !secrets, "{id}");
         }
+    }
+
+    /// A plugin agent whose command runs Claude gets none of Claude's providers,
+    /// which a custom agent running the same command inherits.
+    #[test]
+    fn a_plugin_agent_running_claude_inherits_no_providers() {
+        let manifest = "id = \"acme.x\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 64\n\
+             [[agent_integrations]]\ntool = \"xagent\"\ncommand = \"claude --model x\"\n\
+             [agent_integrations.launch]\noneshot_flag = \"-p\"\n";
+        let _registry = super::super::install_test_registry(vec![super::super::LoadedPlugin {
+            manifest: toml::from_str(manifest).unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let mut session = crate::session::config::SessionConfig::default();
+        session
+            .custom_agents
+            .insert("my-x".into(), "claude --model x".into());
+        let command = Some("claude --model x");
+        assert!(session_agent_providers("xagent", command, &session).is_empty());
+        assert!(!session_agent_providers("my-x", command, &session).is_empty());
     }
 
     /// A plugin's ACP id and aliases route through its tool's providers, which a
