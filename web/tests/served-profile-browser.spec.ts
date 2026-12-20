@@ -35,8 +35,8 @@ const profiles = [
   { name: "Beta", is_default: false },
 ];
 const settings = {
-  Alpha: { session: { default_tool: "claude", yolo_mode_default: false }, worktree: { enabled: false } },
-  Beta: { session: { default_tool: "claude", yolo_mode_default: true }, worktree: { enabled: true } },
+  Alpha: { session: { default_tool: "fake-agent", yolo_mode_default: false }, worktree: { enabled: false } },
+  Beta: { session: { default_tool: "fake-agent", yolo_mode_default: true }, worktree: { enabled: true } },
 };
 
 test("focus refresh retains the acknowledged registry on failure and closes writes on served-profile change", async ({
@@ -206,7 +206,7 @@ for (const origin of ["session", "profiles"] as const) {
       route.fulfill({
         json: {
           projects: [
-            { path: "/tmp/example", display_name: "example", tool: "claude", last_used_at: "2026-01-01T00:00:00Z" },
+            { path: "/tmp/example", display_name: "example", tool: "fake-agent", last_used_at: "2026-01-01T00:00:00Z" },
           ],
         },
       }),
