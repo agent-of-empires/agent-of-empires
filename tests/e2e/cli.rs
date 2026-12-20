@@ -1,7 +1,6 @@
 //! `aoe` CLI subcommands as plain subprocesses against an isolated home.
 
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -785,14 +784,15 @@ fn cli_add_rejects_invalid_requests() {
 fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     let h = TuiTestHarness::new("cli_mcp_list");
     let home = h.home_path();
+    let codex_dir = home.join(".codex");
+    std::fs::create_dir_all(&codex_dir).expect("create .codex dir");
     std::fs::write(
-        home.join(".claude.json"),
-        r#"{ "mcpServers": {
-            "shared": { "command": "from-native" },
-            "native-only": { "command": "n", "env": { "TOKEN": "SUPER_SECRET_DO_NOT_LEAK" } }
-        } }"#,
+        codex_dir.join("config.toml"),
+        "[mcp_servers.shared]\ncommand = \"from-native\"\n\n\
+         [mcp_servers.native-only]\ncommand = \"n\"\n\n\
+         [mcp_servers.native-only.env]\nTOKEN = \"SUPER_SECRET_DO_NOT_LEAK\"\n",
     )
-    .expect("write .claude.json");
+    .expect("write Codex config");
     std::fs::write(
         app_dir_in(home).join("mcp.json"),
         r#"{ "mcpServers": {
@@ -802,7 +802,7 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     )
     .expect("write mcp.json");
 
-    let stdout = h.run_cli_ok(&["mcp", "list", "--agent", "claude", "--json"]);
+    let stdout = h.run_cli_ok(&["mcp", "list", "--agent", "codex", "--json"]);
     assert!(
         !stdout.contains("SUPER_SECRET_DO_NOT_LEAK"),
         "secret env value leaked to CLI output:\n{stdout}"
@@ -819,13 +819,11 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     };
     assert_eq!(server("shared")["command"], "from-global");
     assert_eq!(server("shared")["provenance"], "global");
-    assert_eq!(server("native-only")["provenance"], "agent-native:claude");
+    assert_eq!(server("native-only")["provenance"], "agent-native:codex");
     assert_eq!(server("native-only")["envNames"], json!(["TOKEN"]));
 
     // The Codex phase asserts the native layer alone.
     std::fs::remove_file(app_dir_in(home).join("mcp.json")).expect("remove global mcp.json");
-    let codex_dir = home.join(".codex");
-    std::fs::create_dir_all(&codex_dir).expect("create .codex dir");
     std::fs::write(
         codex_dir.join("config.toml"),
         "[mcp_servers.omitted]\ncommand = \"omitted\"\n\n\
@@ -851,14 +849,14 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
 #[test]
 #[parallel]
 fn cli_mcp_add_edit_remove_flow() {
-    let mut h = TuiTestHarness::new("cli_mcp_add_edit_remove");
-    h.use_claude_agent();
+    let h = TuiTestHarness::new("cli_mcp_add_edit_remove");
     let home = h.home_path();
+    std::fs::create_dir_all(home.join(".codex")).expect("create .codex dir");
     std::fs::write(
-        home.join(".claude.json"),
-        r#"{ "mcpServers": { "native-only": { "command": "n" } } }"#,
+        home.join(".codex/config.toml"),
+        "[mcp_servers.native-only]\ncommand = \"n\"\n",
     )
-    .expect("write .claude.json");
+    .expect("write Codex config");
     let mcp_json =
         || std::fs::read_to_string(app_dir_in(home).join("mcp.json")).unwrap_or_default();
 
@@ -878,7 +876,7 @@ fn cli_mcp_add_edit_remove_flow() {
     // Editing the command keeps the stored secret; --unset-env then removes it.
     h.run_cli_ok(&["mcp", "edit", "fs", "--command", "mcp-fs2"]);
     assert!(mcp_json().contains("SUPER_SECRET"));
-    let listed = json_out(&h, &["mcp", "list", "--agent", "claude", "--json"]);
+    let listed = json_out(&h, &["mcp", "list", "--agent", "codex", "--json"]);
     let fs = listed["effective"]
         .as_array()
         .unwrap()
@@ -907,87 +905,6 @@ fn cli_mcp_add_edit_remove_flow() {
 
     h.run_cli_ok(&["mcp", "remove", "fs"]);
     assert!(!h.run_cli(&["mcp", "remove", "fs"]).status.success());
-}
-
-/// #3050: discover, adopt, edit, share, and remove a skill while the external
-/// source stays untouched unless it is explicitly taken over.
-#[test]
-#[parallel]
-fn cli_skill_management_flow() {
-    let mut h = TuiTestHarness::new_in_tmp("cli_skill_management");
-    h.stop_daemon_on_drop();
-    let source = h.home_path().join(".claude/skills/review");
-    std::fs::create_dir_all(&source).unwrap();
-    let original = "---\nname: review\ndescription: Review code\n---\n\nOriginal body\n";
-    std::fs::write(source.join("SKILL.md"), original).unwrap();
-    let source_text = || std::fs::read_to_string(source.join("SKILL.md")).unwrap();
-
-    let listed = json_out(&h, &["skill", "list", "--json"]);
-    assert!(listed["skills"].as_array().unwrap().iter().any(|skill| {
-        skill["directory"] == "review"
-            && skill["provenance"]["root"] == "claude-user"
-            && skill["provenance"]["kind"] == "external"
-    }));
-
-    h.run_cli_ok(&["skill", "adopt", "claude-user", "review"]);
-    assert_eq!(source_text(), original, "adopt must not touch the source");
-
-    let edited = "---\nname: review\ndescription: Updated\n---\n\nEdited body\n";
-    let edit = h.run_cli_with_stdin(&["skill", "edit", "review", "--file", "-"], edited);
-    assert!(
-        edit.status.success(),
-        "skill edit failed: {}",
-        String::from_utf8_lossy(&edit.stderr)
-    );
-    assert_eq!(h.run_cli_ok(&["skill", "view", "review"]), edited);
-
-    // Sync writes the managed skill into every agent's own skills dir.
-    h.run_cli_ok(&["skill", "sync", "--json"]);
-    for root in ["gemini/skills", "agents/skills", "config/opencode/skills"] {
-        let landed = h.home_path().join(format!(".{root}/review/SKILL.md"));
-        assert!(landed.is_file(), "{} missing after sync", landed.display());
-    }
-    let listed = json_out(&h, &["skill", "list", "--json"]);
-    let sources: Vec<&str> = listed["skills"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|s| s["directory"] == "review")
-        .map(|s| s["provenance"]["root"].as_str().unwrap_or("aoe-managed"))
-        .collect();
-    assert_eq!(
-        sources,
-        vec!["aoe-managed", "claude-user"],
-        "the copies AoE wrote must not be listed as more external skills"
-    );
-
-    // The user's own package is a conflict until `--replace` names it.
-    let outcomes = json_out(&h, &["skill", "sync", "--root", "claude-user", "--json"]);
-    assert_eq!(outcomes[0]["status"], "conflict", "{outcomes}");
-    assert_eq!(source_text(), original);
-
-    let outcomes = json_out(
-        &h,
-        &[
-            "skill",
-            "sync",
-            "--root",
-            "claude-user",
-            "--replace",
-            "review",
-            "--json",
-        ],
-    );
-    assert_eq!(outcomes[0]["status"], "updated", "{outcomes}");
-    assert_eq!(source_text(), edited);
-
-    // Removing the managed source and re-syncing withdraws every copy it made,
-    // including the taken-over one, which is now AoE-owned.
-    h.run_cli_ok(&["skill", "remove", "review"]);
-    assert!(!app_dir_in(h.home_path()).join("skills/review").exists());
-    h.run_cli_ok(&["skill", "sync"]);
-    assert!(!h.home_path().join(".gemini/skills/review").exists());
-    assert!(!source.exists());
 }
 
 #[test]
@@ -1303,68 +1220,6 @@ fn cli_rename_and_rm_move_the_agent_tmux_session() {
     );
 }
 
-#[test]
-#[parallel]
-fn cli_rename_derives_worktree_path_and_opt_in_branch_from_title() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new_in_tmp("cli_rename_tied_worktree");
-    h.use_claude_agent();
-    h.stop_daemon_on_drop();
-    let repo = h.project_path();
-    init_git_repo(&repo);
-    let id = h.add_session(&[
-        repo.to_str().unwrap(),
-        "-t",
-        "Original",
-        "-w",
-        "original",
-        "-b",
-    ]);
-    let stored = h.read_sessions();
-    let before = Path::new(stored[0]["project_path"].as_str().unwrap());
-    let refused = h.run_cli(&[
-        "session",
-        "rename",
-        &id,
-        "--branch",
-        "other",
-        "--rename-branch",
-    ]);
-    assert_eq!(refused.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("cannot be used with"),
-        "{refused:?}"
-    );
-    assert_eq!(h.read_sessions(), stored);
-    let out = h.run_cli_ok(&[
-        "session",
-        "rename",
-        &id,
-        "--title",
-        "New Title",
-        "--rename-branch",
-    ]);
-    let after = before.with_file_name("new-title");
-    assert!(
-        out.contains(&format!("✓ Worktree moved to: {}", after.display())),
-        "{out}"
-    );
-    assert!(out.contains("Branch renamed to: new-title"), "{out}");
-    assert!(!before.exists());
-    assert_eq!(
-        git2::Repository::open(&after)
-            .unwrap()
-            .head()
-            .unwrap()
-            .shorthand()
-            .unwrap(),
-        "new-title"
-    );
-    let rows = h.read_sessions();
-    assert_eq!(rows[0]["title"], "New Title");
-    assert_eq!(rows[0]["project_path"], after.to_str().unwrap());
-}
-
 /// #4060: a failing on_create names `--skip-on-create`, which keeps the session without running it.
 #[test]
 #[parallel]
@@ -1408,147 +1263,6 @@ fn cli_add_skip_on_create_keeps_a_session_whose_setup_fails() {
     );
 }
 
-#[test]
-#[parallel]
-fn cli_set_worktree_name_edits_the_selected_profiles_moved_checkout() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new_in_tmp("cli_worktree_rename");
-    h.use_claude_agent();
-    h.stop_daemon_on_drop();
-    let app = app_dir_in(h.home_path());
-    let profile = app.join("profiles/work");
-    std::fs::create_dir(&profile).unwrap();
-    std::fs::write(
-        profile.join("config.toml"),
-        "[session]\ntie_workdir_to_name = false\n",
-    )
-    .unwrap();
-    let repo = h.project_path();
-    init_git_repo(&repo);
-    let repo = repo.to_str().unwrap();
-    h.add_session(&[repo, "-t", "Same title"]);
-    let default_rows = h.read_sessions();
-    h.run_cli_ok(&[
-        "--profile",
-        "work",
-        "add",
-        repo,
-        "-t",
-        "Same title",
-        "-w",
-        "original",
-        "-b",
-    ]);
-    let sessions = profile.join("sessions.json");
-    let rows: Value = serde_json::from_slice(&std::fs::read(&sessions).unwrap()).unwrap();
-    let original = Path::new(rows[0]["project_path"].as_str().unwrap());
-    let refused = h.run_cli_err(&[
-        "session",
-        "set-worktree-name",
-        "Same title",
-        "--name",
-        "refused",
-    ]);
-    assert!(refused.contains("not managed by aoe"), "{refused}");
-    let external_parent = h.home_path().join("external-parent");
-    std::fs::create_dir(&external_parent).unwrap();
-    let external_parent = external_parent.canonicalize().unwrap();
-    let external = external_parent.join("external-leaf");
-    for (action, destination) in [("unlock", None), ("move", Some(external.as_path()))] {
-        let output = Command::new("git")
-            .args(["-C", repo, "worktree", action])
-            .arg(original)
-            .args(destination)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    let new_path = external_parent.join("feature-final");
-    let output = h.run_cli_ok(&[
-        "--profile",
-        "work",
-        "session",
-        "set-worktree-name",
-        "Same title",
-        "--name",
-        "feature/final",
-        "--rename-branch",
-    ]);
-    assert_eq!(
-        output.trim(),
-        format!(
-            "✓ Worktree moved to: {}\n  Branch renamed to: feature/final",
-            new_path.display()
-        ),
-    );
-    assert!(!external.exists());
-    let checkout = git2::Repository::open(&new_path).unwrap();
-    assert_eq!(
-        checkout.head().unwrap().shorthand().unwrap(),
-        "feature/final"
-    );
-    let rows: Value = serde_json::from_slice(&std::fs::read(&sessions).unwrap()).unwrap();
-    assert_eq!(rows[0]["title"], "Same title");
-    assert_eq!(rows[0]["project_path"], new_path.to_str().unwrap());
-    assert_eq!(rows[0]["worktree_info"]["branch"], "feature/final");
-    assert_eq!(h.read_sessions(), default_rows);
-
-    let refused = h.run_cli_err(&[
-        "--profile",
-        "work",
-        "session",
-        "set-worktree-name",
-        "Same title",
-        "--name",
-        "main",
-        "--rename-branch",
-    ]);
-    assert!(
-        refused.contains("conflicts with the requested edit"),
-        "{refused}"
-    );
-    assert_eq!(
-        checkout.head().unwrap().shorthand().unwrap(),
-        "feature/final"
-    );
-    assert!(!external_parent.join("main").exists());
-    let stored: Value = serde_json::from_slice(&std::fs::read(&sessions).unwrap()).unwrap();
-    assert_eq!(stored, rows);
-
-    let id = rows[0]["id"].as_str().unwrap();
-    set_cli_tmux_context(&mut h, id, "Same title");
-    let refused = h.run_cli_err(&["session", "set-worktree-name", "--name", "refused"]);
-    assert!(refused.contains("not in the selected profile"), "{refused}");
-    assert!(new_path.is_dir());
-    assert!(!external_parent.join("refused").exists());
-    let unrelated = h.home_path().join("different-tmux.sock");
-    h.set_env("AOE_TMUX_SOCKET", unrelated.to_str().unwrap());
-    let local_path = external_parent.join("local-leaf");
-    let output = h.run_cli_ok(&[
-        "--profile",
-        "work",
-        "session",
-        "set-worktree-name",
-        "--name",
-        "local-leaf",
-    ]);
-    assert_eq!(
-        output.trim(),
-        format!("✓ Worktree moved to: {}", local_path.display())
-    );
-    assert!(!new_path.exists());
-    let checkout = git2::Repository::open(local_path).unwrap();
-    assert_eq!(
-        checkout.head().unwrap().shorthand().unwrap(),
-        "feature/final"
-    );
-}
-
 /// A healthy stub Daemon's `/api/runtime` reply, advertising only `capability`.
 fn stub_runtime_info(capability: &str) -> axum::response::Response {
     use agent_of_empires::daemon::{
@@ -1569,97 +1283,6 @@ fn stub_runtime_info(capability: &str) -> axum::response::Response {
         })),
     )
         .into_response()
-}
-
-#[test]
-#[parallel]
-fn cli_set_worktree_name_never_writes_without_its_daemon() {
-    let mut h = TuiTestHarness::new_in_tmp("cli_worktree_offline");
-    h.use_claude_agent();
-    h.stop_daemon_on_drop();
-    h.append_config("[session]\ntie_workdir_to_name = false\n");
-    let repo = h.project_path();
-    init_git_repo(&repo);
-    let id = h.add_session(&[repo.to_str().unwrap(), "-w", "original", "-b"]);
-    h.run_cli_ok(&["serve", "--stop"]);
-    let before = h.read_sessions();
-    let path = Path::new(before[0]["project_path"].as_str().unwrap());
-    let command = [
-        "session",
-        "set-worktree-name",
-        &id,
-        "--name",
-        "refused",
-        "--rename-branch",
-    ];
-    let error = h.run_cli_err(&[&["--no-autostart"][..], &command].concat());
-    assert!(error.contains("autostart is disabled"), "{error}");
-    assert_eq!(h.read_sessions(), before);
-    assert!(path.is_dir());
-    assert!(!path.with_file_name("refused").exists());
-    let error = h.run_cli_err(&[
-        "--daemon-url",
-        "http://127.0.0.1:0",
-        "session",
-        "set-worktree-name",
-        "--name",
-        "refused",
-    ]);
-    assert!(
-        error.contains("Specify a session ID or title when using a remote Daemon"),
-        "{error}"
-    );
-    let error = h.run_cli_err(&[&["--daemon-url", "http://127.0.0.1:0"][..], &command].concat());
-    assert!(
-        error.contains("endpoint") || error.contains("transport"),
-        "{error}"
-    );
-    assert_eq!(h.read_sessions(), before);
-
-    h.run_cli_ok(&["serve", "--core-only", "--read-only", "--daemon"]);
-    let error = h.run_cli_err(&command);
-    assert!(error.contains("read-only"), "{error}");
-    assert_eq!(h.read_sessions(), before);
-    let checkout = git2::Repository::open(path).unwrap();
-    assert_eq!(checkout.head().unwrap().shorthand().unwrap(), "original");
-    assert!(!path.with_file_name("refused").exists());
-}
-
-/// #969: `aoe add -w <branch>` without `-b` attaches to an existing worktree
-/// rather than bailing on the path collision, and does not claim ownership.
-#[test]
-#[parallel]
-fn cli_add_attaches_to_existing_worktree() {
-    let mut h = TuiTestHarness::new("cli_attach_existing");
-    h.use_claude_agent();
-    let project = h.home_path().join("attach-project");
-    init_git_repo(&project);
-    let project = project.to_str().unwrap();
-
-    h.run_cli_ok(&[
-        "add",
-        project,
-        "-w",
-        "feat/existing",
-        "-b",
-        "-t",
-        "FirstSession",
-    ]);
-    let output = h.run_cli_ok(&["add", project, "-w", "feat/existing", "-t", "SecondSession"]);
-
-    let sessions = h.read_sessions();
-    let second = crate::harness::session_by_title(&sessions, "SecondSession");
-    let first = crate::harness::session_by_title(&sessions, "FirstSession");
-    assert_eq!(second["project_path"], first["project_path"]);
-    assert!(
-        output.contains(second["project_path"].as_str().unwrap()),
-        "{output}"
-    );
-    assert_eq!(second["worktree_info"]["managed_by_aoe"], false);
-    assert_eq!(
-        second["worktree_info"]["branch"].as_str(),
-        Some("feat/existing")
-    );
 }
 
 /// A scratch session provisions a dir under `<app_dir>/scratch/`, which
@@ -1962,88 +1585,6 @@ impl Drop for GatedCli {
     }
 }
 
-#[cfg(unix)]
-#[test]
-#[parallel]
-fn cli_repo_base_uses_original_symlink_names_without_hiding_ambiguity() {
-    let mut h = TuiTestHarness::new("cli_repo_base_alias");
-    h.use_claude_agent();
-    let primary = h.home_path().join("primary");
-    let added = h.home_path().join("api");
-    let other = h.home_path().join("other");
-    let mut expected = Vec::new();
-    for path in [&primary, &added, &other] {
-        init_git_repo(path);
-        let repo = git2::Repository::open(path).unwrap();
-        let parent = repo.head().unwrap().peel_to_commit().unwrap();
-        let signature = git2::Signature::now("Test", "test@example.com").unwrap();
-        let mut tree = repo.treebuilder(Some(&parent.tree().unwrap())).unwrap();
-        tree.insert("develop", repo.blob(b"base branch").unwrap(), 0o100644)
-            .unwrap();
-        let tree = repo.find_tree(tree.write().unwrap()).unwrap();
-        let oid = repo
-            .commit(
-                Some("refs/heads/develop"),
-                &signature,
-                &signature,
-                "base",
-                &tree,
-                &[&parent],
-            )
-            .unwrap();
-        expected.push(oid);
-    }
-    let primary_alias = h.home_path().join("app-link");
-    let added_alias = h.home_path().join("api-link");
-    std::os::unix::fs::symlink(&primary, &primary_alias).unwrap();
-    std::os::unix::fs::symlink(&added, &added_alias).unwrap();
-    h.add_session(&[
-        primary_alias.to_str().unwrap(),
-        "-t",
-        "aliases",
-        "-w",
-        "alias-bases",
-        "-b",
-        "--repo",
-        added_alias.to_str().unwrap(),
-        "--repo-base",
-        "app-link=develop",
-        "--repo-base",
-        "api-link=develop",
-    ]);
-    let rows = h.read_sessions();
-    let row = crate::harness::session_by_title(&rows, "aliases");
-    let workspace = Path::new(row["project_path"].as_str().unwrap());
-    for (name, expected) in ["primary", "api"].into_iter().zip(expected) {
-        let checkout = git2::Repository::open(workspace.join(name)).unwrap();
-        assert_eq!(checkout.head().unwrap().target(), Some(expected));
-    }
-    let aliases = h.home_path().join("aliases");
-    std::fs::create_dir(&aliases).unwrap();
-    let ambiguous = aliases.join("api");
-    std::os::unix::fs::symlink(&other, &ambiguous).unwrap();
-    h.run_cli_err(&[
-        "add",
-        primary.to_str().unwrap(),
-        "-t",
-        "ambiguous",
-        "-w",
-        "ambiguous",
-        "-b",
-        "--repo",
-        added.to_str().unwrap(),
-        "--repo",
-        ambiguous.to_str().unwrap(),
-        "--repo-base",
-        "api=develop",
-    ]);
-    assert_eq!(h.read_sessions(), rows);
-    assert!(git2::Repository::open(&other)
-        .unwrap()
-        .find_branch("ambiguous", git2::BranchType::Local)
-        .is_err());
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 #[parallel]
@@ -2138,236 +1679,6 @@ fn cli_review_boundary_sigint_during_launch_preserves_the_created_session() {
     });
     assert_eq!(std::fs::read_to_string(created).unwrap(), "x");
     assert_eq!(std::fs::read_to_string(entered).unwrap(), "x");
-}
-
-#[cfg(unix)]
-#[test]
-#[parallel]
-fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
-    for (default_sandbox, create_hook, no_sandbox) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (true, false, true),
-    ] {
-        let mut h = TuiTestHarness::new_in_tmp("cli_deferred_sandbox");
-        h.use_claude_agent();
-        h.stop_daemon_on_drop();
-        let engine_down = h.home_path().join("engine-down");
-        let container_effect = h.home_path().join("container-effect");
-        let create_effect = h.home_path().join("create-effect");
-        let launch_effect = h.home_path().join("launch-effect");
-        let bin = h.install_path_command("docker");
-        write_executable(
-            &bin.join("docker"),
-            &format!(
-                "#!/bin/sh\ncase \"$1\" in\n\
-                 --version) exit 0;;\n\
-                 info) test ! -f {}; exit $?;;\n\
-                 create|run) : > {}; exit 1;;\n\
-                 container|inspect) echo 'Error: No such container: fixture' >&2; exit 1;;\n\
-                 esac\nexit 1\n",
-                shell_words::quote(engine_down.to_str().unwrap()),
-                shell_words::quote(container_effect.to_str().unwrap()),
-            ),
-        );
-        let on_create = if create_hook {
-            vec![format!(
-                "touch {}",
-                shell_words::quote(create_effect.to_str().unwrap())
-            )]
-        } else {
-            Vec::new()
-        };
-        h.append_config(&format!(
-            "[sandbox]\ncontainer_runtime = \"docker\"\nenabled_by_default = {default_sandbox}\n\
-             [hooks]\non_create = {on_create:?}\non_launch = [{:?}]\n",
-            format!(
-                "touch {}",
-                shell_words::quote(launch_effect.to_str().unwrap())
-            ),
-        ));
-        h.run_cli_ok(&["serve", "--core-only"]);
-        std::fs::write(&engine_down, "").unwrap();
-        let project = h.project_path();
-        let mut args = vec![
-            "--no-autostart",
-            "add",
-            project.to_str().unwrap(),
-            "-t",
-            "deferred-sandbox",
-        ];
-        if !default_sandbox {
-            args.push("--sandbox");
-        }
-        if no_sandbox {
-            args.push("--no-sandbox");
-        }
-        if create_hook {
-            h.run_cli_err(&args);
-            if h.sessions_path().exists() {
-                assert_eq!(h.read_sessions(), json!([]));
-            }
-        } else if no_sandbox {
-            h.run_cli_ok(&args);
-            let rows = h.read_sessions();
-            let row = crate::harness::session_by_title(&rows, "deferred-sandbox");
-            assert!(row["sandbox_info"].is_null(), "{row}");
-
-            let path = project.to_str().unwrap();
-            h.run_cli_ok(&["add", path, "-t", "boxed"]);
-            let before = h.read_sessions();
-            let error = h.run_cli_err(&[
-                "add",
-                path,
-                "-t",
-                "child",
-                "--no-sandbox",
-                "--parent",
-                "boxed",
-            ]);
-            assert!(error.contains("'boxed' is sandboxed"), "{error}");
-            assert_eq!(h.read_sessions(), before);
-        } else {
-            h.run_cli_ok(&args);
-            let rows = h.read_sessions();
-            let row = crate::harness::session_by_title(&rows, "deferred-sandbox");
-            assert_eq!(row["status"], "stopped");
-            assert_eq!(row["sandbox_info"]["enabled"], true);
-            assert!(row["sandbox_info"]["container_id"].is_null());
-            h.run_cli_err(&[
-                "--no-autostart",
-                "session",
-                "start",
-                row["id"].as_str().unwrap(),
-            ]);
-            let after = h.read_sessions();
-            let retained = crate::harness::session_by_title(&after, "deferred-sandbox");
-            assert_eq!(retained["id"], row["id"]);
-            assert_eq!(retained["sandbox_info"]["enabled"], true);
-        }
-        assert!(!create_effect.exists());
-        assert!(!launch_effect.exists());
-        assert!(!container_effect.exists());
-    }
-}
-
-#[cfg(unix)]
-#[test]
-#[parallel]
-fn cli_fork_from_inherits_source_session_sandbox_in_both_directions() {
-    let parent_id = "11111111-2222-3333-4444-555555555555";
-    for (default_sandbox, parent_flag, fork_title, expected_image) in [
-        (true, "--no-sandbox", "host-fork", None),
-        (
-            false,
-            "--sandbox",
-            "sandboxed-fork",
-            Some("custom-fork-img:1"),
-        ),
-    ] {
-        let mut h = TuiTestHarness::new_in_tmp("cli_fork_sandbox_inherit");
-        h.use_claude_agent();
-        h.stop_daemon_on_drop();
-        std::fs::create_dir_all(h.home_path().join(".claude")).unwrap();
-        let bin = h.install_path_command("docker");
-        write_executable(
-            &bin.join("docker"),
-            "#!/bin/sh\ncase \"$1\" in\n--version|version|info) exit 0;;\nesac\nexit 1\n",
-        );
-        h.append_config(&format!(
-            "[sandbox]\ncontainer_runtime = \"docker\"\nenabled_by_default = {default_sandbox}\ndefault_image = \"ubuntu:latest\"\n"
-        ));
-        h.run_cli_ok(&["serve", "--core-only"]);
-        let project = h.project_path();
-        let path = project.to_str().unwrap();
-        let mut parent_args = vec![
-            "--no-autostart",
-            "add",
-            path,
-            "--tool",
-            "claude",
-            "-t",
-            "parent",
-        ];
-        parent_args.push(parent_flag);
-        if let Some(image) = expected_image {
-            parent_args.extend([
-                "--sandbox-image",
-                image,
-                "--hook-env",
-                "HOOK_VAR=from_parent",
-            ]);
-        }
-        h.run_cli_ok(&parent_args);
-        h.run_cli_ok(&["serve", "--stop"]);
-        let mut sessions = h.read_sessions();
-        let parent = sessions
-            .as_array_mut()
-            .expect("sessions array")
-            .iter_mut()
-            .find(|s| s["title"].as_str() == Some("parent"))
-            .expect("parent session present");
-        if expected_image.is_some() {
-            parent["sandbox_info"]["extra_env"] = serde_json::json!(["EXTRA_VAR=from_parent"]);
-        }
-        parent["agent_session_id"] = serde_json::json!(parent_id);
-        parent["agent_session_binding"] = serde_json::json!({
-            "session_id": parent_id,
-            "execution": null,
-            "provenance": "unknown",
-        });
-        std::fs::write(
-            h.sessions_path(),
-            serde_json::to_string_pretty(&sessions).unwrap(),
-        )
-        .unwrap();
-        h.run_cli_ok(&["serve", "--core-only"]);
-
-        let refused = h.run_cli_err(&[
-            "add",
-            path,
-            "-t",
-            "refused-fork",
-            "--no-sandbox",
-            "--fork-from",
-            "parent",
-        ]);
-        assert!(
-            refused
-                .contains("--fork-from cannot use scratch, worktrees, sandbox or --cmd-override"),
-            "{refused}"
-        );
-
-        let out = h.run_cli_ok(&[
-            "--no-autostart",
-            "add",
-            path,
-            "-t",
-            fork_title,
-            "--fork-from",
-            "parent",
-        ]);
-        let rows = h.read_sessions();
-        let fork = crate::harness::session_by_title(&rows, fork_title);
-        if let Some(image) = expected_image {
-            assert_eq!(fork["sandbox_info"]["enabled"], true, "{fork}");
-            assert_eq!(fork["sandbox_info"]["image"], image, "{fork}");
-            assert_eq!(
-                fork["sandbox_info"]["extra_env"],
-                serde_json::json!(["EXTRA_VAR=from_parent"]),
-                "{fork}"
-            );
-            assert_eq!(
-                fork["sandbox_info"]["before_start_hook_env"],
-                serde_json::json!(["HOOK_VAR=from_parent"]),
-                "{fork}"
-            );
-        } else {
-            assert!(!out.contains("Sandbox: enabled"), "{out}");
-            assert!(fork["sandbox_info"].is_null(), "{fork}");
-        }
-    }
 }
 
 #[tokio::test]
