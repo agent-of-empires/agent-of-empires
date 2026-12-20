@@ -3720,7 +3720,7 @@ pub(crate) fn build_container_config(
         let host_path = match from_env {
             Some((_, path)) if Path::new(&path).exists() => PathBuf::from(path),
             Some((key, _)) => {
-                tracing::warn!(target: "session.profile", "{key} names a file that does not exist; not mounting it");
+                tracing::warn!(target: "session.profile", key, "credential file named by the variable does not exist; not mounting it");
                 continue;
             }
             None => match mount.host_path.as_deref().map(|rel| home.join(rel)) {
