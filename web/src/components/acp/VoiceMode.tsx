@@ -108,6 +108,8 @@ export function VoiceMode({
   const landedLengthRef = useRef(0);
   const errorAtLandingRef = useRef<string | null>(null);
   const sameTurnIdsRef = useRef<Set<string>>(new Set());
+  /** Queue rows removed since the send, which can include this command before its id arrives. */
+  const droppedIdsRef = useRef<Set<string>>(new Set());
   const settledTextRef = useRef("");
   const sessionTextRef = useRef("");
   const chunksRef = useRef<string[]>([]);
@@ -255,14 +257,10 @@ export function VoiceMode({
         // nothing: taking its half-heard words as the phrase would send what the user
         // never finished. The finalized words above still survive for the next command.
         if (!wantListeningRef.current) return;
-        // The session can end before the engine finalizes its last words. Take what is on
-        // screen as the phrase instead of keeping a candidate that is only its prefix.
-        const pending = stateRef.current.heard;
-        if (pending && stateRef.current.phase === "listening" && pending !== stateRef.current.candidate) {
-          applyRef.current({ kind: "heard", text: pending, final: true });
-          armQuietTimer();
-          return;
-        }
+        // The session can end before the engine finalizes its last words. Offer what is on
+        // screen for review instead of keeping a candidate that is only its prefix.
+        const { heard, candidate } = stateRef.current;
+        if (heard && heard !== candidate) applyRef.current({ kind: "unfinished" });
         if (wantListeningRef.current && stateRef.current.phase === "listening") {
           try {
             recognition?.start();
@@ -297,6 +295,7 @@ export function VoiceMode({
         landedLengthRef.current = 0;
         errorAtLandingRef.current = null;
         sameTurnIdsRef.current.clear();
+        droppedIdsRef.current.clear();
         settledTextRef.current = "";
         sessionTextRef.current = "";
         // The id is the only way to tell this command's row from another client's, so the
@@ -475,11 +474,15 @@ export function VoiceMode({
   // The user can remove a confirmed command, or clear the queue, before it drains. Only a
   // confirmed removal is reported: a drain also takes the row away, and its echo follows.
   useEffect(() => {
-    if (state.phase !== "waiting" || !sent) return;
-    return subscribeQueueDrops(sessionId, (droppedIds) => {
-      if (!droppedIds.has(sent.promptId)) return;
-      if (landedRef.current) return;
+    if (state.phase !== "waiting") return;
+    const stopIfRemoved = () => {
+      if (!sent || landedRef.current || !droppedIdsRef.current.has(sent.promptId)) return;
       applyRef.current({ kind: "error", message: COMMAND_REMOVED });
+    };
+    stopIfRemoved();
+    return subscribeQueueDrops(sessionId, (droppedIds) => {
+      for (const id of droppedIds) droppedIdsRef.current.add(id);
+      stopIfRemoved();
     });
   }, [state.phase, sent, sessionId]);
 
