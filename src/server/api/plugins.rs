@@ -386,6 +386,17 @@ fn plugin_page_response_with(bytes: Vec<u8>, csp: &str) -> Response {
     response
 }
 
+/// The 401 of a page frame. Unlike the JSON one it may be framed, so the viewer sees more than
+/// a blank frame, and it tells the dashboard.
+pub(crate) fn page_sign_in_failed() -> Response {
+    let html =
+        "<!doctype html><p>This page could not sign in. Open it again from the dashboard.</p>\
+        <script>parent.postMessage({aoeBridge:1,id:0,method:'signInFailed'},'*')</script>";
+    let mut response = plugin_page_response_with(html.into(), PLUGIN_PAGE_CSP);
+    *response.status_mut() = StatusCode::UNAUTHORIZED;
+    response
+}
+
 /// `GET /api/plugins/{id}/pages/{page_id}`: the declared `entry` HTML of an
 /// active plugin's page. Anything undeclared, missing or escaping 404s.
 pub async fn serve_plugin_page(
@@ -405,12 +416,16 @@ pub async fn serve_plugin_page(
             "Plugin pages load only inside the dashboard frame",
         );
     }
-    // Page script can read its own URL, so a `?token=` must never reach it.
-    if uri.query().is_some() {
+    // Page script can read its own URL, so a `?token=` must never reach it. A page ticket may:
+    // it is spent by now.
+    if uri
+        .query()
+        .is_some_and(|q| !q.starts_with("ticket=") || q.contains('&'))
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             "query_not_allowed",
-            "Plugin page URLs take no query string",
+            "Plugin page URLs take no query string but the page ticket",
         );
     }
     let registry = plugin::registry();
@@ -441,8 +456,8 @@ pub async fn serve_plugin_page(
 
 /// `POST /api/plugins/{id}/pages/{page_id}/ticket`: before framing a page, the dashboard
 /// lets a device-bound session hand that frame load a short-lived, page-scoped cookie, since
-/// a frame navigation cannot carry the binding header. Without a login session the frame
-/// authenticates as any other request and no cookie is set.
+/// a frame navigation cannot carry the binding header. A token holder gets a one-time ticket
+/// for the frame's address instead, since the frame's cookie may be missing.
 pub async fn mint_plugin_page_ticket(
     State(state): State<std::sync::Arc<AppState>>,
     Path((id, page_id)): Path<(String, String)>,
@@ -462,7 +477,7 @@ pub async fn mint_plugin_page_ticket(
     if let Some(axum::Extension(AuthenticatedBrowserSession(session_id))) = session {
         let ticket = state
             .login_manager
-            .mint_page_ticket(&session_id, &id, &page_id)
+            .mint_page_ticket(Some(&session_id), &id, &page_id)
             .await;
         let cookie = crate::server::login::build_page_ticket_cookie(
             &ticket,
@@ -473,6 +488,16 @@ pub async fn mint_plugin_page_ticket(
             axum::http::header::SET_COOKIE,
             cookie.parse().expect("manifest ids are header-safe"),
         );
+    } else if !state.login_manager.is_enabled() && !state.token_manager.is_no_auth().await {
+        let ticket = state
+            .login_manager
+            .mint_page_ticket(None, &id, &page_id)
+            .await;
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(serde_json::json!({ "ticket": ticket })),
+        )
+            .into_response();
     }
     response
 }
@@ -2924,6 +2949,57 @@ id = "voice"
         login.invalidate_session(&session).await;
         let resp = send("GET", board, with_ticket, false).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "after logout");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_frame_without_the_token_cookie_loads_its_page_once_through_a_ticket() {
+        use crate::server::test_support::{
+            build_router_for_test, build_test_app_state_with_policy,
+        };
+        use tower::ServiceExt;
+        let _app_dir = AppDirEnvGuard::new();
+        install_page_plugins(&[("acme.board", true)], &["board", "notes"]);
+        let token = Some("secret-token".to_string());
+        let app = build_router_for_test(build_test_app_state_with_policy(
+            vec![],
+            vec![],
+            vec![],
+            token,
+        ));
+        let send = async |method: &str, path: &str, auth: &str| {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "127.0.0.1")
+                .header("authorization", auth)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (head, body) = app.clone().oneshot(req).await.unwrap().into_parts();
+            let body = axum::body::to_bytes(body, 64 * 1024).await.unwrap();
+            (head, String::from_utf8(body.to_vec()).unwrap())
+        };
+        let board = "/api/plugins/acme.board/pages/board";
+        let with_ticket = async |path: &str| {
+            let (_, body) = send("POST", &format!("{board}/ticket"), "Bearer secret-token").await;
+            let minted: serde_json::Value = serde_json::from_str(&body).expect("a ticket");
+            format!("{path}?ticket={}", minted["ticket"].as_str().unwrap())
+        };
+        let framed = with_ticket(board).await;
+        let (head, body) = send("GET", &framed, "").await;
+        assert_eq!(head.status, StatusCode::OK, "{body}");
+        for leak in ["set-cookie", "x-aoe-token"] {
+            assert!(!head.headers.contains_key(leak), "{leak}");
+        }
+        let (head, body) = send("GET", &framed, "").await;
+        assert_eq!(head.status, StatusCode::UNAUTHORIZED, "second use");
+        assert_eq!(head.headers["x-frame-options"], "SAMEORIGIN");
+        assert!(body.contains("signInFailed"), "{body}");
+        for other in ["acme.board/pages/notes", "ui-state"] {
+            let path = &format!("/api/plugins/{other}");
+            let (head, _) = send("GET", &with_ticket(path).await, "").await;
+            assert_eq!(head.status, StatusCode::UNAUTHORIZED, "{path}");
+        }
     }
 
     #[tokio::test]

@@ -217,8 +217,9 @@ export function PluginPageView({
   const [minted, setMinted] = useState<{
     url: string;
     attempt: number;
-    ok: boolean;
+    src: string | null;
     nonce: string;
+    refused?: boolean;
   } | null>(null);
   const [lost, setLost] = useState(false);
   // Each keyed by attempt, so a retry starts hidden and unexpired.
@@ -242,8 +243,8 @@ export function PluginPageView({
   const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
   // The split lives inside the framed page; an error in its place takes the session pane with it.
-  const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.ok !== false;
-  const framing = framed && !!ticket?.ok;
+  const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
+  const framing = framed && !!ticket?.src;
   // Whether the page's openSession opens the split instead of leaving the page. The page is full size until it does.
   const splitView = wide && !!page?.split_view && framed;
   const shown = splitView ? selectedSessionId : null;
@@ -345,17 +346,19 @@ export function PluginPageView({
     setTabs(null);
   }, []);
 
-  // The frame load authenticates with the ticket this sets, so mint before rendering it.
+  // The frame load authenticates with this ticket, so mint before rendering it.
   useEffect(() => {
     if (!pageUrl) return;
     let cancelled = false;
-    void mintPluginPageTicket(pageUrl).then((ok) => {
+    void mintPluginPageTicket(pageUrl).then((src) => {
       if (cancelled) return;
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, ok, nonce: nonce.current });
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current });
     });
     return () => {
       cancelled = true;
+      // The ticket may work only once, so a plugin that comes back must not reuse it.
+      setMinted(null);
     };
   }, [pageUrl, attempt]);
 
@@ -415,6 +418,11 @@ export function PluginPageView({
       const frame = frameRef.current?.contentWindow;
       if (!frame || event.source !== frame || loads.current > 1 || port.current) return;
       const req = parseRequest(event.data);
+      // Sent by the Daemon's 401 page, whose status the dashboard cannot read.
+      if (req?.method === "signInFailed") {
+        setMinted((m) => m && { ...m, refused: true });
+        return;
+      }
       const channel = event.ports[0];
       if (
         req?.method !== "ready" ||
@@ -465,11 +473,14 @@ export function PluginPageView({
   let body = null;
   if (pages !== null && !page) {
     body = <Empty title="Page not found" detail={`No active plugin ${pluginId} declares a page ${pageId}.`} />;
-  } else if (page && ticket?.ok === false) {
+  } else if (page && ticket?.src === null) {
     body = <Empty title="This page could not be opened" detail="Reload the dashboard to try again." />;
-  } else if (stalled) {
+  } else if (stalled || ticket?.refused) {
     body = (
-      <Empty title="This page did not load" detail="It took too long to answer.">
+      <Empty
+        title={stalled ? "This page did not load" : "This page could not sign in"}
+        detail={stalled ? "It took too long to answer." : "The server refused its sign-in."}
+      >
         <button onClick={reopen} className={`mt-3 ${BUTTON_SECONDARY}`}>
           Retry
         </button>
@@ -483,7 +494,7 @@ export function PluginPageView({
         </button>
       </Empty>
     );
-  } else if (page && ticket?.ok) {
+  } else if (page && ticket?.src) {
     body = (
       <SplitLayout
         side={side}
@@ -493,7 +504,7 @@ export function PluginPageView({
             key={attempt}
             ref={attachFrame}
             title={page.title}
-            src={`${page.url}#${ticket.nonce}`}
+            src={`${ticket.src}#${ticket.nonce}`}
             sandbox="allow-scripts allow-downloads"
             // For a video's full-screen button. Not `allow="fullscreen"`: WebKit ignores it on this sandboxed frame.
             allowFullScreen

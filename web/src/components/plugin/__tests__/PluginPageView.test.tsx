@@ -17,7 +17,7 @@ const h = vi.hoisted(() => ({
   wide: true,
   roomForBeside: true,
   pages: null as PluginPage[] | null,
-  mint: vi.fn<(url: string) => Promise<boolean>>(),
+  mint: vi.fn<(url: string) => Promise<string | null>>(),
   sessions: vi.fn(),
   uiState: vi.fn(),
   action: vi.fn(),
@@ -115,7 +115,7 @@ function fakePort() {
 }
 
 async function openFrame(ui: ReactNode = <Host />) {
-  h.mint.mockResolvedValue(true);
+  h.mint.mockResolvedValue(board.url);
   const utils = render(ui);
   const frame = (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
   const win = frame.contentWindow!;
@@ -175,24 +175,24 @@ const pushes = (port: ReturnType<typeof fakePort>["port"], event: string) =>
 
 describe("PluginPageView", () => {
   it("frames the page, sandboxed to scripts only, once its ticket is minted", async () => {
-    let resolve!: (ok: boolean) => void;
+    let resolve!: (src: string) => void;
     h.mint.mockReturnValue(new Promise((r) => (resolve = r)));
     view();
     expect(h.mint).toHaveBeenCalledWith(board.url);
     expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
-    resolve(true);
+    resolve(`${board.url}?ticket=t1`);
     const frame = await screen.findByTestId("plugin-page-frame");
     expect(frame.getAttribute("sandbox")).toBe("allow-scripts allow-downloads");
     expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
-    expect(frame.getAttribute("src")).toMatch(new RegExp(`^${board.url}#[0-9a-f]{32}$`));
+    expect(frame.getAttribute("src")).toMatch(new RegExp(`^${board.url}\\?ticket=t1#[0-9a-f]{32}$`));
   });
 
   it.each([
-    { name: "a page no active plugin declares", pages: [], mintOk: true, text: "Page not found" },
-    { name: "a failed ticket mint", pages: [board], mintOk: false, text: "This page could not be opened" },
-  ])("shows an empty state for $name", async ({ pages, mintOk, text }) => {
+    { name: "a page no active plugin declares", pages: [], src: board.url, text: "Page not found" },
+    { name: "a failed ticket mint", pages: [board], src: null, text: "This page could not be opened" },
+  ])("shows an empty state for $name", async ({ pages, src, text }) => {
     h.pages = pages;
-    h.mint.mockResolvedValue(mintOk);
+    h.mint.mockResolvedValue(src);
     view();
     expect(await screen.findByText(text)).toBeTruthy();
     expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
@@ -310,7 +310,7 @@ describe("PluginPageView", () => {
       act(() => window.dispatchEvent(event));
       return { ...utils, frame, port };
     };
-    h.mint.mockResolvedValue(true);
+    h.mint.mockResolvedValue(board.url);
     const cases = [
       { deepLink: true, link: "ab12-CD_3.~", want: "ab12-CD_3.~" },
       { deepLink: true, link: "a b", want: null },
@@ -329,7 +329,7 @@ describe("PluginPageView", () => {
 
   it("pushes a changed link to an open page without reloading it", async () => {
     h.pages = [{ ...board, deep_link: true }];
-    h.mint.mockResolvedValue(true);
+    h.mint.mockResolvedValue(board.url);
     const { rerender } = render(<Host link="one" />);
     const frame = (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
     const { port } = fakePort();
@@ -350,7 +350,7 @@ describe("PluginPageView", () => {
 
   it("pushes context again when the modes change on an open page, with its current link", async () => {
     h.pages = [{ ...board, deep_link: true }];
-    h.mint.mockResolvedValue(true);
+    h.mint.mockResolvedValue(board.url);
     // Opened before /api/about answered, so the page starts read-only.
     const { rerender } = render(<Host readOnly link="one" />);
     const frame = (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
@@ -422,7 +422,7 @@ describe("PluginPageView", () => {
   it("gives up on a frame that never loads, and Retry opens a fresh hidden one", async () => {
     vi.useFakeTimers();
     try {
-      h.mint.mockResolvedValue(true);
+      h.mint.mockResolvedValue(board.url);
       view();
       // Resolves the mint and commits the frame with its effects.
       await act(async () => {});
@@ -444,6 +444,26 @@ describe("PluginPageView", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("says so when the frame could not sign in, and Retry opens it with a new ticket", async () => {
+    const { send } = await openFrame();
+    await send({ aoeBridge: 1, id: 0, method: "signInFailed" });
+    expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
+    expect(screen.getByText("This page could not sign in")).toBeTruthy();
+    fireEvent.click(screen.getByText("Retry"));
+    expect(await screen.findByTestId("plugin-page-frame")).toBeTruthy();
+    expect(h.mint).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for a new ticket when its plugin goes and comes back", async () => {
+    const { rerender } = await openFrame();
+    h.pages = [];
+    rerender(<Host />);
+    h.mint.mockReturnValue(new Promise(() => {}));
+    h.pages = [board];
+    rerender(<Host />);
+    expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
   });
 
   it("keeps the frame and its ticket when a poll replaces the page object", async () => {
@@ -568,7 +588,7 @@ describe("PluginPageView", () => {
 
   it("publishes only the session the split pane shows, never a pending one it does not show", async () => {
     const paneSession = renderHook(() => useSplitPaneSession()).result;
-    h.mint.mockResolvedValue(true);
+    h.mint.mockResolvedValue(board.url);
     h.pages = [{ ...board, split_view: undefined }];
     const plain = render(<Host initial="s" />);
     await screen.findByTestId("plugin-page-frame");
