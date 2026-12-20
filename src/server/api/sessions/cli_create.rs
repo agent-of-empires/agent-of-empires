@@ -1,7 +1,7 @@
 //! Daemon-side selection for CLI creation requests.
 
 use anyhow::{bail, Context, Result};
-use aoe_daemon_client::{lookup_session, SessionLookupError};
+use aoe_daemon_client::lookup_session;
 
 use crate::daemon::CreateSessionBody;
 use crate::session::Instance;
@@ -17,41 +17,7 @@ pub(crate) fn resolve_cli_session<'a>(
         .collect();
     lookup_session(selector, rows.iter().copied().enumerate())
         .map(|(_, row)| row)
-        .map_err(|error| selection_error(error, selector))
-}
-
-fn selection_error(error: SessionLookupError, selector: &str) -> anyhow::Error {
-    let printable = |ch: char| !ch.is_control();
-    match error {
-        SessionLookupError::NotFound => {
-            let mut message = String::from("Session not found: ");
-            message.extend(selector.chars().filter(|ch| printable(*ch)));
-            anyhow::anyhow!(message)
-        }
-        SessionLookupError::Ambiguous { count, candidates } => {
-            let mut lines: Vec<_> = candidates
-                .into_iter()
-                .map(|(mut id, mut title)| {
-                    id.retain(printable);
-                    title.retain(printable);
-                    format!("  {id} ({title})")
-                })
-                .collect();
-            lines.sort_unstable();
-            if count > lines.len() {
-                lines.push(format!("  ({} more)", count - lines.len()));
-            }
-            anyhow::anyhow!(
-                "Ambiguous session identifier {:?} matches {} sessions:\n{}\nUse a longer prefix or the full ID.",
-                selector,
-                count,
-                lines.join("\n")
-            )
-        }
-        SessionLookupError::ProfileNotFound(_) => {
-            unreachable!("lookup_session searches only the supplied rows")
-        }
-    }
+        .map_err(|error| anyhow::anyhow!("{}", error.display_for(selector)))
 }
 
 /// A tool this Daemon cannot run: its featured plugin is missing, or `--remote` holds its dev plugin.
