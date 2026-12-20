@@ -20,6 +20,7 @@ import {
   type ServerQueuedPrompt,
 } from "../lib/api";
 import { RUNTIME_PROTOCOL_VERSION } from "../lib/generated/runtimeProtocol";
+import { onSendFailure } from "../lib/sendFailure";
 import { reportError } from "../lib/toastBus";
 import type { SessionResponse } from "../lib/types";
 import { cacheGet, cacheSet, loadPersistedState } from "./acpSession/stateCache";
@@ -975,6 +976,22 @@ describe("sendPrompt outcomes", () => {
       outcome = await result.current.sendPrompt("hello");
     });
     expect(outcome).toEqual({ kind: "refused", message: "This message was removed before it was sent." });
+    unmount();
+  });
+
+  it.each([
+    ["worker_not_ready", []],
+    ["boom", [["s-1", false]]],
+  ])("a 503 %s says the send failed only if it is not queued again", async (reason, said) => {
+    calls = installAcpFakes(({ url }) =>
+      url.includes("/acp/prompt") ? new Response(reason, { status: 503 }) : undefined,
+    );
+    const onFailure = vi.fn();
+    const stop = onSendFailure(onFailure);
+    const { result, unmount } = await openSession("s-1");
+    await act(() => result.current.sendPrompt("hello"));
+    expect(onFailure.mock.calls).toEqual(said);
+    stop();
     unmount();
   });
 
