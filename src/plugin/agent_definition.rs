@@ -211,6 +211,7 @@ impl<'a> DefinitionData<'a> {
                 hook_disabling: &self.hook_disabling,
                 hook_disabling_unless: &self.hook_disabling_unless,
             }),
+            argv_grammar: None,
             set_default_command: false,
             detect_status: if status || entry.detection.is_some() {
                 crate::tmux::status_detection::detect_native_only_status

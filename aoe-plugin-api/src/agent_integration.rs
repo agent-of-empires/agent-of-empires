@@ -603,7 +603,7 @@ pub struct AgentLaunchDeclaration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
     /// Requires API 63: the arguments a managed conversation may carry. Absent
-    /// means the host's generic table, not "accept anything".
+    /// means a bundled or the host's generic table, not "accept anything".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_argv: Option<ManagedArgvDeclaration>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

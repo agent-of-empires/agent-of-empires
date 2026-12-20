@@ -577,8 +577,8 @@ impl DeclaredAgent {
         let mut definition = data.definition(entry, status)?;
         definition.mounts_hook_dir =
             status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
-        // A manifest declares no fork mechanism, so a declaration that takes
-        // over a bundled tool keeps that fallback's: without it AoE reads a
+        // A manifest declares no fork mechanism or argv grammar, so a declaration
+        // that takes over a bundled tool keeps that fallback's: without it AoE reads a
         // `--fork` launch as one that honours a reserved child id, and adopts a
         // placeholder the agent never learns. The store stays the fallback's,
         // which every route reads by native identity.
@@ -586,11 +586,17 @@ impl DeclaredAgent {
             definition.fork_strategy = fallback.fork_strategy;
             definition.fork_host_only = fallback.fork_host_only;
             definition.native_store = fallback.native_store;
-            // A plugin never widens the accepted argv: an undeclared table stays the bundled one.
-            definition.managed_argv = definition.managed_argv.or(fallback.managed_argv);
+            definition.argv_grammar = fallback.argv_grammar();
         } else {
             definition.native_store = None;
         }
+        // An undeclared table stays the bundled one; a declared table replaces it wholesale.
+        let grammar = definition.argv_grammar();
+        definition.managed_argv = definition.managed_argv.or_else(|| {
+            super::bundled_agents::definitions()
+                .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar)
+                .and_then(|bundled| bundled.managed_argv)
+        });
         Some(use_agent(&definition))
     }
 

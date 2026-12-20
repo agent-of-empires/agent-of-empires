@@ -3057,18 +3057,11 @@ impl Instance {
     }
 }
 
-fn capture_backend(agent: &AgentDef<'_>) -> Option<crate::agents::SessionCaptureBackend> {
-    agent
-        .session_support
-        .and_then(|support| support.capture)
-        .map(|capture| capture.backend)
-}
-
-/// Whether a managed agent reads a bare word as a turn: its capture backend is OMP.
+/// Whether a managed agent reads a bare word as a turn: its argv grammar is OMP's.
 /// Session launch filtering and managed validation share this so a launch is validated under
 /// one grammar and rewritten under the same one.
 pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
-    capture_backend(agent) == Some(crate::agents::SessionCaptureBackend::Omp)
+    agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::Omp)
 }
 
 /// The resume contract a recorded binding answers to: whether its identity
@@ -3109,7 +3102,7 @@ pub(super) fn validate_managed_arguments(
     words: &[String],
 ) -> Result<Option<String>> {
     use crate::agents::SessionCaptureBackend as Backend;
-    let backend = capture_backend(agent);
+    let backend = agent.argv_grammar();
     let argv = agent.managed_argv_table();
     let mut index = 0;
     let mut session_dir = None;

@@ -531,7 +531,7 @@ fn declared_managed_argv_matches_the_legacy_policy() {
         "--remote",
         "--fork-session",
     ];
-    for agent in crate::agents::native_agents() {
+    let check = |agent: &crate::agents::AgentDef| {
         for args in corpus {
             let words = shell_words::split(args).unwrap();
             let mut argv = vec![agent.binary.to_owned()];
@@ -553,5 +553,42 @@ fn declared_managed_argv_matches_the_legacy_policy() {
                 "hooks: {case}"
             );
         }
+    };
+    crate::agents::native_agents().for_each(check);
+    // Takeovers and an OMP-capture plugin, none declaring managed_argv.
+    let cases = [
+        ("aoe.claude", "claude", "extension_sidecar"),
+        ("aoe.omp", "omp", "extension_sidecar"),
+        ("acme.helper", "helper", "omp"),
+    ];
+    let plugins = cases.map(|(id, tool, backend)| crate::plugin::LoadedPlugin {
+        manifest: toml::from_str(&format!(
+            "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 63\n\
+             [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}\"\n\
+             [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--resume\"\n\
+             [agent_integrations.launch.capture]\nbackend = \"{backend}\"\n\
+             host = \"pane_scoped\"\nsandbox = \"unsupported\"\n"
+        ))
+        .unwrap(),
+        enabled: true,
+        trust: aoe_plugin_api::TrustLevel::Community,
+        validation: crate::plugin::registry::ValidationState::Local,
+        source: None,
+        dir: None,
+        manifest_hash: String::new(),
+        granted: true,
+    });
+    let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(
+        plugins.into(),
+    ));
+    for (_, tool, _) in cases {
+        crate::plugin::agent_integration::declared_agent(
+            registry.clone(),
+            tool,
+            std::iter::empty(),
+        )
+        .unwrap()
+        .with_definition(check)
+        .unwrap();
     }
 }

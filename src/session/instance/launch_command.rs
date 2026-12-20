@@ -1412,7 +1412,7 @@ impl Instance {
             .map(use_agent)
     }
 
-    /// Whether this launch follows OMP's argv contract, keyed on its capture backend. Only
+    /// Whether this launch follows OMP's argv contract, keyed on its argv grammar. Only
     /// such a launch reads a positional word as a turn, so only it strips one or owes a
     /// replacement.
     pub fn launches_omp_argv(&self) -> bool {

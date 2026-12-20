@@ -512,6 +512,9 @@ pub struct AgentDef<'a> {
     pub resume_command: Option<&'a str>,
     /// The native argv a managed conversation may carry; `None` means [`GENERIC_MANAGED_ARGV`].
     pub managed_argv: Option<ManagedArgv<'a>>,
+    /// The capture backend whose argv rules managed validation applies; `None` means this
+    /// agent's own. A takeover carries its bundled fallback's.
+    pub argv_grammar: Option<SessionCaptureBackend>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
@@ -720,6 +723,7 @@ pub(crate) const fn agent(
         oneshot_cheap_model: None,
         resume_command: None,
         managed_argv: None,
+        argv_grammar: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
@@ -1236,6 +1240,15 @@ impl AgentDef<'_> {
     /// The declared managed argv, or the generic table.
     pub fn managed_argv_table(&self) -> ManagedArgv<'_> {
         self.managed_argv.unwrap_or(GENERIC_MANAGED_ARGV)
+    }
+
+    /// The backend whose argv rules managed validation applies.
+    pub fn argv_grammar(&self) -> Option<SessionCaptureBackend> {
+        self.argv_grammar.or_else(|| {
+            self.session_support
+                .and_then(|support| support.capture)
+                .map(|capture| capture.backend)
+        })
     }
 
     /// The declared resume command for `prior_session_id`, or `None` when the agent declares
