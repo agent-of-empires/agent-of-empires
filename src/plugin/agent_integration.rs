@@ -1652,7 +1652,10 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let mut parts = vec![format!("sets {}", shown(&mut provider.env.keys()))];
+        let mut parts = Vec::new();
+        if !provider.env.is_empty() {
+            parts.push(format!("sets {}", shown(&mut provider.env.keys())));
+        }
         if !provider.forward.is_empty() {
             parts.push(format!(
                 "forwards host {} into the sandbox",
@@ -1679,12 +1682,15 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                 display_command(&mount.container_path)
             ));
         }
-        lines.push(format!(
-            "  provider {} ({}): {}",
+        let mut line = format!(
+            "  provider {} ({})",
             display_command(&provider.id),
-            display_command(&provider.label),
-            parts.join("; ")
-        ));
+            display_command(&provider.label)
+        );
+        if !parts.is_empty() {
+            line.push_str(&format!(": {}", parts.join("; ")));
+        }
+        lines.push(line);
     }
     if let Some(acp) = &integration.acp {
         let inherited = takes_over
