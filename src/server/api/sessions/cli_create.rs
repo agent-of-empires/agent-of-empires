@@ -198,6 +198,28 @@ fn retired_agent_refusal(name: &str) -> anyhow::Error {
     )
 }
 
+/// Whether `command` launches the retired bundled agent, by its program's
+/// file name after any `NAME=value` prefix. Matches `agents::launched_agent`
+/// so arguments or a path cannot hide the name from the refusal.
+fn is_retired_agent_command(command: &str) -> bool {
+    let is_assignment = |word: &str| {
+        word.split_once('=').is_some_and(|(key, _)| {
+            let mut chars = key.chars();
+            matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    let Ok(words) = shell_words::split(command) else {
+        return command.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT;
+    };
+    words
+        .iter()
+        .find(|word| !is_assignment(word))
+        .and_then(|program| std::path::Path::new(program).file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
+}
+
 /// The configured default tool name, trimmed; a blank one is unset.
 fn configured_default(config: &crate::session::Config) -> Option<&str> {
     config
@@ -345,8 +367,16 @@ fn resolve_host_creation(
             std::path::Path::new(&body.path),
         )? {
             if let Some(tool) = project.overrides.default_tool {
-                config.session.default_tool = Some(tool);
-                default_source = format!("The default_tool of project '{}'", project.name);
+                if tool.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
+                    warnings.push(format!(
+                        "The default_tool of project '{}' names the retired agent 'aoe-agent'; \
+                         using the profile default instead.",
+                        project.name
+                    ));
+                } else {
+                    config.session.default_tool = Some(tool);
+                    default_source = format!("The default_tool of project '{}'", project.name);
+                }
             }
             if let Some(enabled) = project.overrides.sandbox_enabled {
                 config.sandbox.enabled_by_default = enabled;
@@ -537,7 +567,7 @@ fn resolve_host_creation(
     let normalize_tool = |name: &str| crate::agents::resolve_tool_name(name).map(str::to_owned);
     let explicit_tool = !body.tool.trim().is_empty() || options.command.is_some();
     if let Some(command) = options.command.as_deref() {
-        if command.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
+        if is_retired_agent_command(command) {
             body.tool = match plugin_tool(command) {
                 Ok(tool) => tool,
                 Err(Some(held)) => return Err(anyhow::Error::new(AgentUnavailable(held))),
@@ -940,16 +970,24 @@ provider_versions = ["^18"]
             .expect("retired tool is refused");
         assert!(err.to_string().contains("retired"), "{err}");
 
-        let body: CreateSessionBody =
-            serde_json::from_value(serde_json::json!({ "path": home.path(), "tool": "" })).unwrap();
-        let options = crate::daemon::CliCreationOptions {
-            command: Some("aoe-agent".into()),
-            ..Default::default()
-        };
-        let err = resolve_host_creation(body, options, None, None, "default")
-            .err()
-            .expect("retired command is refused");
-        assert!(err.to_string().contains("retired"), "{err}");
+        for command in [
+            "aoe-agent",
+            "aoe-agent --flag",
+            "/usr/local/bin/aoe-agent",
+            "FOO=1 aoe-agent --flag",
+        ] {
+            let body: CreateSessionBody =
+                serde_json::from_value(serde_json::json!({ "path": home.path(), "tool": "" }))
+                    .unwrap();
+            let options = crate::daemon::CliCreationOptions {
+                command: Some(command.into()),
+                ..Default::default()
+            };
+            let err = resolve_host_creation(body, options, None, None, "default")
+                .err()
+                .expect("retired command is refused");
+            assert!(err.to_string().contains("retired"), "{command}: {err}");
+        }
     }
 
     /// Sets the sandbox default and registers `repo` with a project setting.

@@ -39,8 +39,26 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
             .transpose()?;
         let mut registered = Ok(());
         config_file::rewrite(&path, |doc| {
+            let custom = |section: &str, field: &str| {
+                doc.get(section)
+                    .and_then(|s| s.get(field))
+                    .and_then(|t| t.get(RETIRED))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|command| !command.trim().is_empty())
+            };
+            let preserved = [
+                ("acp", "default_agent", custom("session", "agent_acp_cmd")),
+                (
+                    "session",
+                    "default_tool",
+                    custom("session", "custom_agents"),
+                ),
+            ];
             let mut rewrote = false;
-            for (section, key) in [("acp", "default_agent"), ("session", "default_tool")] {
+            for (section, key, keep) in preserved {
+                if keep {
+                    continue;
+                }
                 let Some(table) = doc.get_mut(section).and_then(|s| s.as_table_mut()) else {
                     continue;
                 };
@@ -132,5 +150,23 @@ mod tests {
             std::fs::read_to_string(&global).unwrap(),
             "this is not = = toml"
         );
+    }
+
+    #[test]
+    fn keeps_a_configured_custom_agent_named_aoe_agent() {
+        let app = tempfile::tempdir().unwrap();
+        let global = app.path().join("config.toml");
+        std::fs::write(
+            &global,
+            "[acp]\ndefault_agent = \"aoe-agent\"\n[session]\n\
+             default_tool = \"aoe-agent\"\n\
+             [session.custom_agents]\naoe-agent = \"true\"\n\
+             [session.agent_acp_cmd]\naoe-agent = \"my-acp --stdio\"\n",
+        )
+        .unwrap();
+        run_in(app.path()).unwrap();
+        let doc: toml::Table = std::fs::read_to_string(&global).unwrap().parse().unwrap();
+        assert_eq!(doc["acp"]["default_agent"].as_str(), Some("aoe-agent"));
+        assert_eq!(doc["session"]["default_tool"].as_str(), Some("aoe-agent"));
     }
 }

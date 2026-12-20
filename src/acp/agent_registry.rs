@@ -214,6 +214,7 @@ impl AgentRegistry {
             })
             .collect();
         // Every name the built-in rows answer to, taken before a takeover removes any row.
+        // The retired bundled name stays reserved so no plugin can claim a legacy session.
         let reserved: std::collections::HashSet<String> = self
             .agents
             .values()
@@ -223,6 +224,7 @@ impl AgentRegistry {
                     .chain(&builtin.paired_tool)
                     .cloned()
             })
+            .chain(std::iter::once(RETIRED_BUNDLED_AGENT.to_string()))
             .collect();
         // A reserved name is claimable only by a takeover of the tool that owns it; any other
         // claim cannot make that takeover ambiguous and collides with the built-in below.
@@ -534,7 +536,10 @@ pub(crate) fn pick_acp_agent_name_with_default(
     if let Some(name) = pick_own_acp_agent_name(registry, session, tool, explicit_override) {
         return name;
     }
-    let named = explicit_override.unwrap_or(tool).trim();
+    let named = explicit_override
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(tool)
+        .trim();
     if named == RETIRED_BUNDLED_AGENT {
         return named.to_string();
     }

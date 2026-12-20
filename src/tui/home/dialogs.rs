@@ -349,6 +349,12 @@ fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option
     }
     let (section, field) = notice.key.split_once('.')?;
     let descriptor = descriptor(section, field)?;
+    if notice.from == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
+        return Some(format!(
+            "{} ({}) was retired and is now {}. Pick another agent in Settings, {}.",
+            descriptor.label, notice.key, notice.to, descriptor.category
+        ));
+    }
     let shown = |value: &str| match &descriptor.widget {
         WidgetKind::Select { options } => options
             .iter()

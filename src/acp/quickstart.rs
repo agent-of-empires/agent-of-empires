@@ -41,7 +41,7 @@ pub struct Detection {
 impl Detection {
     /// Read the host as the doctor does. `app_dir` is only used for the bundled
     /// adapter's install state.
-    pub fn detect(app_dir: Option<&Path>, _env: &dyn Fn(&str) -> Option<String>) -> Self {
+    pub fn detect(app_dir: Option<&Path>) -> Self {
         let registry = AgentRegistry::with_defaults();
         let mut present_agents: Vec<String> = registry
             .list()
@@ -60,7 +60,7 @@ impl Detection {
     /// [`Detection::detect`] against the real environment and app dir.
     pub fn detect_env() -> Self {
         let app_dir = crate::session::get_app_dir().ok();
-        Self::detect(app_dir.as_deref(), &|name| std::env::var(name).ok())
+        Self::detect(app_dir.as_deref())
     }
 }
 
