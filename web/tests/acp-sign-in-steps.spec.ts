@@ -78,8 +78,7 @@ test("a message the signed-out Agent refuses opens the steps once, and typing go
   await page.keyboard.type(" one");
   await expect(composer).toHaveValue("next one");
 
-  // Beside the steps, which cover the middle of the field.
-  await composer.click({ position: { x: 8, y: 8 } });
+  await page.keyboard.press("Escape");
   await expect(steps).toHaveCount(0);
   mock.pushEvents([{ SessionNotice: { severity: "info", title: "Still here", description: null } }]);
   await expect(page.getByText("Still here").first()).toBeVisible();

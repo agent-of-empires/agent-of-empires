@@ -91,8 +91,15 @@ describe("AuthStatusHint signed out", () => {
     view.rerender(hint(null));
     view.rerender(hint("p-2"));
     expect(dialog()).not.toBeNull();
-    // Opened by the user, the steps take the focus.
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(dialog()).toBeNull();
+    // Opened by the user before the message turned out unanswered.
+    view.rerender(hint(null));
     fireEvent.click(trigger());
+    view.rerender(hint("p-3"));
+    fireEvent.mouseDown(document.body);
+    expect(dialog()).toBeNull();
+    // Opened by the user, the steps take the focus.
     fireEvent.click(trigger());
     expect(document.activeElement).toBe(dialog());
     expect(screen.queryByRole("alert")).toBeNull();
