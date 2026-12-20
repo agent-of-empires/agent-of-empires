@@ -22,9 +22,9 @@ use crate::acp::acp_client::lifecycle::{
 };
 use crate::acp::acp_client::pre_assignment::PreAssignment;
 use crate::acp::acp_client::rate_limit::{
-    captured_rate_limit_reset, classify_rate_limit_error, record_primitive_rate_limit,
-    record_rate_limit_report, take_rate_limit_from_captured_rejection, turn_error_limit,
-    AgentTurnText,
+    captured_rate_limit_reset, classify_rate_limit_error, is_unsupported_session_error,
+    record_primitive_rate_limit, record_rate_limit_report, take_rate_limit_from_captured_rejection,
+    turn_error_limit, AgentTurnText,
 };
 use crate::acp::acp_client::session_identity::{Admitted, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
@@ -876,7 +876,13 @@ impl Shared {
                     .lock()
                     .expect("turn error mutex poisoned")
                     .is_some();
-                if limit.is_some() || sent || cancelled || !self.aoe.handles(Handled::RateLimit) {
+                if limit.is_some()
+                    || sent
+                    || cancelled
+                    || !self.aoe.handles(Handled::RateLimit)
+                    || self.prompt_needs_auth(error)
+                    || is_unsupported_session_error(error)
+                {
                     return limit;
                 }
             }
@@ -1079,12 +1085,16 @@ mod tests {
                 message: None,
             })
         };
+        let mut auth_err = agent_client_protocol::Error::internal_error();
+        auth_err.message = "Authentication required".into();
+        auth_err.code = agent_client_protocol::ErrorCode::AUTH_REQUIRED;
         let rl = &[Handled::RateLimit][..];
-        for (handles, sent, cancelled, parks) in [
-            (rl, None, false, true),
-            (&[][..], None, false, false),
-            (rl, auth(), false, false),
-            (rl, None, true, false),
+        for (handles, sent, cancelled, error, parks) in [
+            (rl, None, false, &plain, true),
+            (&[][..], None, false, &plain, false),
+            (rl, auth(), false, &plain, false),
+            (rl, None, true, &plain, false),
+            (rl, None, false, &auth_err, false),
         ] {
             let (shared, _event_rx) = echo_shared(false);
             shared.aoe.begin_connection(true, handles);
@@ -1094,7 +1104,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert("seven_day".into(), 4_070_905_200);
-            let got = shared.completion_rate_limit(&Err(plain.clone()), cancelled);
+            let got = shared.completion_rate_limit(&Err(error.clone()), cancelled);
             assert_eq!(got.is_some(), parks, "{handles:?}");
         }
     }
