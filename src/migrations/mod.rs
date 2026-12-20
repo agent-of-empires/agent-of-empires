@@ -573,11 +573,13 @@ fn run_migrations_inner(
             });
             match (*version, transaction) {
                 (44, Some(transaction)) => {
-                    v044_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)?
+                    v044_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)
                 }
-                _ => run()?,
+                _ => run(),
             }
-            set_version(*version)?;
+            .and_then(|()| set_version(*version))
+            // Names the step a user must look at; the cause stays in the chain.
+            .with_context(|| format!("migration v{version:03} ({name}) failed"))?;
             progress::report(progress::Event::Finished {
                 version: *version,
                 elapsed: start.elapsed(),
