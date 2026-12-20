@@ -750,6 +750,14 @@ fn session_capture_exists(
     if !super::agent_integration::declares_preassign(&instance) {
         return Ok(json!({ "applied": false, "reason": "unbound" }));
     }
+    // A start holds this lock while it reloads the row, before it reserves; a write now would
+    // be lost to its older copy.
+    let Some(_lifecycle_lock) = storage
+        .try_acquire_instance_lifecycle_lock(&session_id)
+        .map_err(|error| DispatchError::internal(error.to_string()))?
+    else {
+        return Ok(json!({ "applied": false, "reason": "active" }));
+    };
     let expected = instance.conversation_state();
     let reason = storage
         .update(|instances, _groups| {
@@ -2627,6 +2635,7 @@ method = "{tool}.session_id"
         }
         assert_eq!(row(&id).agent_session_id, None);
     }
+
     /// A stopped row whose launch `launch-1` minted `minted` and left it reserved.
     fn seed_reserved(cwd: &std::path::Path, tool: &str, status: crate::session::Status) -> String {
         seed_row(cwd, tool, &|inst| {
@@ -2756,6 +2765,19 @@ method = "{tool}.session_id"
             assert!(row(id).unwritten_pin.is_none());
         }
         assert!(!row(&starting).agent_session_binding.unwrap().is_known());
+        {
+            let _start = state
+                .storage()
+                .unwrap()
+                .acquire_instance_lifecycle_lock(&stopped)
+                .unwrap();
+            assert_eq!(
+                report(&state, &stopped, "launch-1", false).unwrap(),
+                json!({ "applied": false, "reason": "active" }),
+                "a start holds the lifecycle lock"
+            );
+            assert!(row(&stopped).unwritten_pin.is_none());
+        }
 
         assert_eq!(
             report(&state, &stopped, "launch-1", false).unwrap(),
