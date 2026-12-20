@@ -202,8 +202,7 @@ impl HomeView {
             Ok(opened) => opened,
         };
         let pending = self.pending_plugin_page.take()?;
-        let outdated = (self.session_feed.version_mismatch().is_some())
-            .then_some("Restart the Daemon to use this view with this version of AoE.");
+        let outdated = self.session_feed.version_mismatch().map(|m| m.advice());
         let PreparedTerminal {
             tmux_name,
             input_pane,
@@ -211,7 +210,7 @@ impl HomeView {
         } = match opened {
             Ok(view) => view,
             Err(mut error) => {
-                if let Some(hint) = outdated {
+                if let Some(hint) = &outdated {
                     error = format!("{error}\n\n{hint}");
                 }
                 self.refuse_plugin_view(&pending.title, &error);
@@ -224,7 +223,7 @@ impl HomeView {
             return Some(PageOpened::Attach { tmux_name, lease });
         }
         let Some(input_pane) = input_pane else {
-            self.refuse_plugin_view(&pending.title, outdated.unwrap_or(PAGE_ENDED));
+            self.refuse_plugin_view(&pending.title, outdated.as_deref().unwrap_or(PAGE_ENDED));
             return Some(PageOpened::Redraw);
         };
         self.preview_scroll_offset = 0;

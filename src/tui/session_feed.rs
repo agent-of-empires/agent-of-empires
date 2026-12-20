@@ -54,6 +54,13 @@ pub(crate) struct VersionMismatch {
     pub detail: String,
 }
 
+impl VersionMismatch {
+    /// What a view that needs a matching Daemon tells the user to do.
+    pub(crate) fn advice(&self) -> String {
+        format!("The Daemon is {}. {}", self.detail, self.attention.detail())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum VersionOrder {
     Older,
