@@ -62,6 +62,10 @@ pub struct AgentIntegrationContribution {
     /// only for a reserved-namespace takeover whose store equals the fallback's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<AgentStoreDeclaration>,
+    /// Requires API 64: the LLM backends a session of this agent can be pinned to.
+    /// A takeover that omits it inherits the bundled fallback's list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<AgentProvider>,
 }
 
 /// The agent's native conversation store. A launch uses the store its
@@ -1030,6 +1034,49 @@ impl HomeSeed {
         }
     }
 }
+
+/// One LLM backend an agent can be routed to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentProvider {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Literal routing flags written when a session picks this provider; `""` is off.
+    /// Every provider of an agent declares the same keys, so a pick beats inherited values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// A host variable whose non-empty value selects this provider when none is picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_when: Option<String>,
+    /// Host variables inherited into a sandbox while this provider is in effect.
+    /// Honoured only for a reserved-namespace takeover of a bundled tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward: Vec<String>,
+    /// Host files mounted read-only into a sandbox while this provider is in effect.
+    /// Unlike `sandbox_mounts`, these may carry credentials, so they are honoured
+    /// only for a reserved-namespace takeover of a bundled tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<AgentProviderMount>,
+}
+
+/// A host file a provider mounts read-only: the file a host variable names when it
+/// is set, else `host_path` under the home directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentProviderMount {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_path_env: Option<String>,
+    /// Relative to the host home directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_path: Option<String>,
+    /// Relative to the container home directory.
+    pub container_path: String,
+}
+
+pub const AGENT_PROVIDERS_MAX: usize = 8;
+pub const AGENT_PROVIDER_LIST_MAX: usize = 16;
 
 pub const AGENT_SANDBOX_MOUNTS_MAX: usize = 4;
 pub const AGENT_SANDBOX_LIST_MAX: usize = 32;

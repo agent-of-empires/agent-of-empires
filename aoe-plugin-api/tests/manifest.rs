@@ -2501,3 +2501,45 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
         );
     }
 }
+
+#[test]
+fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_64() {
+    let body = |second: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
+             [[agent_integrations.providers]]\nid = \"api\"\nlabel = \"API\"\n\
+             env = {{ USE_CLOUD = \"\" }}\n\
+             [[agent_integrations.providers]]\nlabel = \"Cloud\"\n{second}"
+        )
+    };
+    let valid = body(
+        "id = \"cloud\"\nenv = { USE_CLOUD = \"1\" }\nactive_when = \"USE_CLOUD\"\n\
+         forward = [\"CLOUD_REGION\"]\nmounts = [{ host_path_env = \"CLOUD_CREDS\", \
+         host_path = \".cloud/creds.json\", container_path = \".cloud/creds.json\" }]\n",
+    );
+    assert_eq!(parse(64, &valid).agent_integrations[0].providers.len(), 2);
+    assert!(invalid(63, &valid)
+        .iter()
+        .any(|m| m.contains("providers requires api_version >= 64")));
+    for (second, want) in [
+        ("id = \"cloud\"\nenv = { OTHER = \"1\" }\n", "same keys"),
+        (
+            "id = \"api\"\nenv = { USE_CLOUD = \"1\" }\n",
+            "unique lowercase id",
+        ),
+        (
+            "id = \"cloud\"\nenv = { USE_CLOUD = \"1\" }\nforward = [\"LD_PRELOAD\"]\n",
+            "not an allowed",
+        ),
+        (
+            "id = \"cloud\"\nenv = { USE_CLOUD = \"1\" }\n\
+             mounts = [{ host_path = \"../creds\", container_path = \"c\" }]\n",
+            "mounts[0]",
+        ),
+    ] {
+        assert!(
+            invalid(64, &body(second)).iter().any(|m| m.contains(want)),
+            "{second}"
+        );
+    }
+}
