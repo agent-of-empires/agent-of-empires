@@ -62,27 +62,25 @@ impl SettingsView {
             return SettingsAction::Continue;
         }
 
-        // The Plugins category hosts the plugin manager above the active
-        // plugins' fields. Tab toggles sub-focus; the manager owns every key
-        // while it holds it, otherwise keys fall through to field handling.
+        // The plugin manager owns the keys on the list and in its popups; an
+        // open plugin's fields take them like any other page's.
         if self.current_category() == SettingsCategory::PLUGINS
             && self.focus == SettingsFocus::Fields
         {
-            // Scope keys still switch scope here, except while the manager
-            // captures input, where `[`/`{` are literal search text.
-            let scope_key = matches!(key.code, KeyCode::Char('[' | ']' | '{' | '}'))
-                && !self.plugin_manager.captures_input();
-            if !scope_key {
-                if key.code == KeyCode::Tab
-                    && !self.fields.is_empty()
-                    && !self.plugin_manager.captures_input()
-                {
-                    self.plugins_fields_focus = !self.plugins_fields_focus;
+            // Scope, search and help keys work on the list too, except while
+            // the manager captures input, where they are literal search text.
+            let captures = self.plugin_manager.captures_input();
+            let shared = matches!(key.code, KeyCode::Char('[' | ']' | '{' | '}' | '/' | '?'));
+            if captures || (self.open_plugin.is_none() && !shared) {
+                return self.handle_plugins_manager_key(key);
+            }
+            match key.code {
+                KeyCode::Esc => {
+                    self.close_plugin_settings();
                     return SettingsAction::Continue;
                 }
-                if !self.plugins_fields_focus {
-                    return self.handle_plugins_manager_key(key);
-                }
+                KeyCode::Char('i') => return self.handle_plugins_manager_key(key),
+                _ => {}
             }
         }
 
@@ -379,6 +377,15 @@ impl SettingsView {
 
     /// Route a key to the embedded plugin manager. Esc returns to categories.
     fn handle_plugins_manager_key(&mut self, key: KeyEvent) -> SettingsAction {
+        // A plugin without settings opens its details instead.
+        if key.code == KeyCode::Enter && !self.plugin_manager.captures_input() {
+            if let Some(id) = self.plugin_manager.selected().map(|p| p.id.clone()) {
+                self.open_plugin_settings(&id);
+                if self.open_plugin.is_some() {
+                    return SettingsAction::Continue;
+                }
+            }
+        }
         // Space stages enable/disable into this view's config so it saves
         // through Ctrl-s like any other row, unless the manager is itself
         // capturing input (consent popup, discovery search).
@@ -396,8 +403,7 @@ impl SettingsView {
             }
             return SettingsAction::Continue;
         }
-        let selected_before = self.plugin_manager.selected().map(|p| p.id.clone());
-        let result = match self.plugin_manager.handle_key(key) {
+        match self.plugin_manager.handle_key(key) {
             DialogResult::Continue | DialogResult::Submit(()) => {
                 if self.plugin_manager.take_mutated() {
                     self.resync_after_plugin_mutation();
@@ -408,12 +414,7 @@ impl SettingsView {
                 self.focus = SettingsFocus::Categories;
                 SettingsAction::Continue
             }
-        };
-        // Master-detail: a selection change rebuilds the filtered field list.
-        if self.plugin_manager.selected().map(|p| p.id.clone()) != selected_before {
-            self.rebuild_fields();
         }
-        result
     }
 
     /// Drive the settings-search popup: Enter jumps to the highlighted hit,
@@ -794,18 +795,25 @@ impl SettingsView {
                 self.selected_field = 0;
                 self.fields_scroll_offset = 0;
                 self.rebuild_fields();
+            } else if self.open_plugin.is_some() {
+                self.close_plugin_settings();
             }
             return Some(SettingsAction::Continue);
+        }
+
+        if self.current_category() == SettingsCategory::PLUGINS
+            && (self.open_plugin.is_none() || self.plugin_manager.captures_input())
+        {
+            self.focus = SettingsFocus::Fields;
+            return Some(match self.plugin_manager.handle_click(col, row) {
+                Some(key) => self.handle_plugins_manager_key(key),
+                None => SettingsAction::Continue,
+            });
         }
 
         if let Some(idx) = hit(&self.field_rects, col, row) {
             self.focus = SettingsFocus::Fields;
             self.selected_field = idx;
-            // On the Plugins tab the click must also move sub-focus, or the
-            // keyboard would keep driving the manager above.
-            if self.current_category() == SettingsCategory::PLUGINS {
-                self.plugins_fields_focus = true;
-            }
             // A checkbox row toggles on click; other types stay select-only,
             // since their editors open on Enter.
             if let FieldValue::Bool(ref mut value) = self.fields[idx].value {
@@ -1126,6 +1134,54 @@ mod tests {
             ));
             assert_eq!(view.global_config.session.snooze_duration_minutes, 45);
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_plugin_opens_alone_and_esc_returns_to_the_list() {
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let temp = tempfile::TempDir::new().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _ = crate::session::Storage::new_unwatched("test").unwrap();
+        let shared = "[[settings]]\nkey = \"shared\"\ntype = \"bool\"\n".to_string();
+        let rare = "[[settings]]\nkey = \"rare\"\ntype = \"bool\"\nadvanced = true\n";
+        for (id, settings) in [
+            ("acme.bare", String::new()),
+            ("acme.desks", shared.clone()),
+            ("acme.radar", shared + rare),
+        ] {
+            let manifest = format!(
+                "id = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\napi_version = 28\n{settings}"
+            );
+            crate::session::test_support::install_agent_plugin(id, &manifest);
+        }
+        let mut view = SettingsView::new("test", None).unwrap();
+        let press = |view: &mut SettingsView, code: KeyCode| {
+            view.handle_key(KeyEvent::from(code));
+        };
+
+        view.show_plugin("acme.desks");
+        assert_eq!(view.fields.len(), 1);
+        assert_eq!(view.fields[0].ident(), "plugin:acme.desks.shared");
+        press(&mut view, KeyCode::Char(' '));
+        let saved = &view.global_config.plugins["acme.desks"].settings["shared"];
+        assert_eq!(saved.as_bool(), Some(true));
+        press(&mut view, KeyCode::Esc);
+        assert!(view.open_plugin.is_none() && view.focus == SettingsFocus::Fields);
+
+        // Enter opens the selected row: its own fields, advanced ones under their heading.
+        view.plugin_manager.select_plugin("acme.radar");
+        press(&mut view, KeyCode::Enter);
+        assert_eq!(view.fields.len(), 3);
+        assert!(view.fields[1].is_section_header());
+        assert_eq!(view.fields[2].ident(), "plugin:acme.radar.rare");
+
+        // Without settings there is nothing to fill the pane: its details open.
+        view.show_plugin("acme.bare");
+        assert!(view.open_plugin.is_none());
+        press(&mut view, KeyCode::Enter);
+        assert!(view.open_plugin.is_none() && view.plugin_manager.captures_input());
     }
 
     mod mouse_routing {

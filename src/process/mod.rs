@@ -67,7 +67,7 @@ pub(crate) fn mount_points() -> std::io::Result<std::collections::HashSet<std::p
 
 /// Whether `name` is a TCC-protected folder directly under `home`, so opening
 /// it would prompt. Always false off macOS, where no such prompt exists.
-pub(crate) fn is_tcc_protected_home_dir(parent: &Path, name: &str, home: Option<&Path>) -> bool {
+pub fn is_tcc_protected_home_dir(parent: &Path, name: &str, home: Option<&Path>) -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::is_tcc_protected_home_dir(parent, name, home)
@@ -93,7 +93,7 @@ pub(super) struct SupervisorSignals {
 
 /// Whether reading stdin's terminal won't stop this process with SIGTTIN: it is in the
 /// terminal's foreground process group. False when stdin is no terminal.
-pub(crate) fn stdin_terminal_is_foreground() -> bool {
+pub fn stdin_terminal_is_foreground() -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         unix::stdin_terminal_is_foreground()
@@ -105,7 +105,7 @@ pub(crate) fn stdin_terminal_is_foreground() -> bool {
 }
 
 /// Whether stdin has input, or its end, within `timeout`, so one read then won't block.
-pub(crate) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Result<bool> {
+pub fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         unix::stdin_readable_within(timeout)
@@ -119,7 +119,7 @@ pub(crate) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Re
 
 /// One read of whatever stdin holds, without waiting for a full line; empty at end of
 /// input.
-pub(crate) fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
+pub fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         unix::read_stdin_chunk()
@@ -135,7 +135,7 @@ pub(crate) fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
 
 /// The service manager or container init that owns this process, if any, so a
 /// server must stay in the foreground rather than detach from it.
-pub(crate) fn supervisor() -> Option<&'static str> {
+pub fn supervisor() -> Option<&'static str> {
     let mut signals = platform::supervisor_signals();
     #[cfg(unix)]
     {
@@ -146,7 +146,7 @@ pub(crate) fn supervisor() -> Option<&'static str> {
 
 /// The inherited env [`supervisor`] reads, for a child the user started by hand that
 /// must not stay in the foreground on its account.
-pub(crate) const SUPERVISOR_ENV_MARKERS: &[&str] = &["NOTIFY_SOCKET", "XPC_SERVICE_NAME"];
+pub const SUPERVISOR_ENV_MARKERS: &[&str] = &["NOTIFY_SOCKET", "XPC_SERVICE_NAME"];
 
 fn supervised_by(signals: &SupervisorSignals) -> Option<&'static str> {
     let launchd_job = signals.xpc_service_name.as_deref().is_some_and(|name| {
@@ -207,7 +207,7 @@ mod platform {
     }
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+pub fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     platform::metadata_identity(metadata)
 }
 pub(crate) fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs::File> {
@@ -380,9 +380,9 @@ pub(crate) const LIVE_PANE_ENV_KEYS: [&str; 3] = ["TERM", "TMUX", "TMUX_PANE"];
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct NativeLaunchPayload<T, E> {
-    pub(crate) argv: Vec<String>,
+    pub argv: Vec<String>,
     pub(crate) cwd: T,
-    pub(crate) environment: Vec<(E, E)>,
+    pub environment: Vec<(E, E)>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -401,10 +401,12 @@ pub(crate) fn frozen_environment_value(
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     thread_local! { static EXECUTABLE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) }; }
+    #[cfg(test)]
     pub(crate) struct NativeLaunchExecutable;
+    #[cfg(test)]
     impl NativeLaunchExecutable {
         pub(crate) fn install(path: std::path::PathBuf) -> Self {
             EXECUTABLE.with(|slot| {
@@ -414,6 +416,7 @@ pub(crate) mod test_support {
             Self
         }
     }
+    #[cfg(test)]
     impl Drop for NativeLaunchExecutable {
         fn drop(&mut self) {
             EXECUTABLE.with(|slot| {
@@ -421,13 +424,14 @@ pub(crate) mod test_support {
             });
         }
     }
+    #[cfg(test)]
     pub(super) fn executable() -> Option<std::path::PathBuf> {
         EXECUTABLE.with(|slot| slot.borrow().clone())
     }
 
     /// Re-enter one libtest case in a private, killable process. Output stays off
     /// the terminal, including OSC52 sequences emitted by clipboard tests.
-    pub(crate) fn isolated_test_process(test: &str, timeout: std::time::Duration) -> bool {
+    pub fn isolated_test_process(test: &str, timeout: std::time::Duration) -> bool {
         use std::process::{Command, Stdio};
         let _env = crate::session::test_support::EnvGuard::read_lock();
         const CHILD: &str = "AOE_TUI_TEST_CHILD";
@@ -486,6 +490,7 @@ pub(crate) mod test_support {
 
     /// Opens a FIFO's write end once its reader is there, failing at `deadline` instead of
     /// blocking forever when the reader has gone.
+    #[cfg(test)]
     #[cfg(unix)]
     pub(crate) fn open_fifo_writer(
         path: &std::path::Path,
@@ -623,7 +628,7 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use platform::{unix_peer_pid, unix_peer_uid};
+pub use platform::{unix_peer_pid, unix_peer_uid};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unix::detach_daemon_stdin;
 
@@ -645,7 +650,7 @@ pub(crate) fn codex_managed_preferences_present() -> bool {
 }
 
 /// System memory + agent-count sampling for the TUI diagnostics strip.
-pub(crate) mod metrics;
+pub mod metrics;
 
 pub mod systemd;
 
@@ -732,7 +737,7 @@ impl OwnedProcessGroup {
         anyhow::bail!("owned group signalling unsupported: {signal}")
     }
 
-    pub(crate) fn settle(&mut self, grace: Duration) -> anyhow::Result<()> {
+    pub fn settle(&mut self, grace: Duration) -> anyhow::Result<()> {
         self.settle_with_signal(grace, Self::signal)
     }
 
@@ -808,7 +813,7 @@ pub(crate) struct OwnedProcessTree<'a> {
 }
 
 impl<'a> OwnedProcessTree<'a> {
-    pub(crate) fn capture(root: &'a OwnedProcessGroup) -> anyhow::Result<Self> {
+    pub fn capture(root: &'a OwnedProcessGroup) -> anyhow::Result<Self> {
         let mut tree = Self {
             root,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -865,7 +870,7 @@ impl<'a> OwnedProcessTree<'a> {
         anyhow::bail!("owned descendant custody unsupported on this platform")
     }
 
-    pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
+    pub fn settle(&self, grace: Duration) -> anyhow::Result<()> {
         self.root.exited()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -937,7 +942,7 @@ fn unreaped_group_settled(leader: u32) -> bool {
 /// Both names are relative to retained directory descriptors; there is no
 /// check-then-rename fallback on platforms without an exclusive rename syscall.
 #[cfg(unix)]
-pub(crate) fn rename_exclusive(
+pub fn rename_exclusive(
     source_dir: &std::os::fd::OwnedFd,
     source: &std::ffi::OsStr,
     destination_dir: &std::os::fd::OwnedFd,
@@ -965,7 +970,7 @@ pub(crate) fn rename_exchange(
     destination_dir: &std::os::fd::OwnedFd,
     destination: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if let Some(errno) = EXCHANGE_ERROR.get() {
         return Err(std::io::Error::from_raw_os_error(errno));
     }
@@ -984,16 +989,16 @@ pub(crate) fn rename_exchange(
 }
 
 #[cfg(unix)]
-pub(crate) fn exchange_unsupported(error: &std::io::Error) -> bool {
+pub fn exchange_unsupported(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::Unsupported
         || error.raw_os_error().is_some_and(|code| {
             [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
         })
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
-    pub(crate) static EXCHANGE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    pub static EXCHANGE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Wait for `child` to exit, killing and reaping it if it outlives `timeout`.
@@ -1126,7 +1131,7 @@ pub fn run_with_timeout_process_group(
 /// Run a command without capturing output; cancellation terminates and reaps
 /// its process group with the same bounded grace as a timeout.
 /// Remaining process-group members are killed before reaping an exited leader.
-pub(crate) fn run_status_with_timeout_process_group(
+pub fn run_status_with_timeout_process_group(
     cmd: &mut Command,
     timeout: Duration,
     cancel: Option<&CancellationToken>,
@@ -1327,6 +1332,19 @@ pub fn reset_signals_on_exec(cmd: &mut Command) {
     }
 }
 
+/// Keeps `cmd`'s child from inheriting this process's descriptors, apart from stdio and what a
+/// later `pre_exec` hands it. For children that live long.
+///
+/// macOS marks a new pipe close-on-exec in a second call (rust-lang/rust#95584). A child forked
+/// in between holds it open, and a `spawn` on another thread that reads it blocks until that
+/// child exits.
+pub(crate) fn close_descriptors_on_exec(cmd: &mut Command) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    unix::close_descriptors_on_exec(cmd);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = cmd;
+}
+
 /// Collect all descendant PIDs of `pid` using a pre-built parent -> children map.
 /// Shared by the per-OS `collect_pid_tree` implementations, which each build the map
 /// their own way (a `/proc` scan on Linux, a `ps` parse on macOS).
@@ -1365,15 +1383,14 @@ pub fn get_pane_pid(session_name: &str) -> Option<u32> {
     // The pane id must travel alone: `session:%id` reads as a window
     // spec and falls back to the window's active pane (tmux 3.7c). A client
     // without UTF-8 prints the tab as `_`, so the query passes `-u`.
-    let output = crate::tmux::tmux_query_command()
-        .args([
+    let output =
+        crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
             "display-message",
             "-t",
             &pane,
             "-p",
             "#{pane_dead}\t#{pane_pid}",
-        ])
-        .output()
+        ]))
         .ok()?;
 
     if !output.status.success() {
@@ -1585,9 +1602,7 @@ pub struct ProcessBirthFingerprint {
     process: [u8; 32],
 }
 
-pub(crate) fn process_birth_fingerprint(
-    identity: &ProcessBirthIdentity,
-) -> ProcessBirthFingerprint {
+pub fn process_birth_fingerprint(identity: &ProcessBirthIdentity) -> ProcessBirthFingerprint {
     use sha2::{Digest, Sha256};
     ProcessBirthFingerprint {
         boot: Sha256::digest(identity.boot_id.as_bytes()).into(),
@@ -1597,16 +1612,13 @@ pub(crate) fn process_birth_fingerprint(
 
 /// A handle to one physical process incarnation, never its process group.
 /// Callers must establish their own custody before sending any signal.
-pub(crate) struct CapturedProcess {
+pub struct CapturedProcess {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     handle: platform::ProcessHandle,
 }
 
 impl CapturedProcess {
-    pub(crate) fn capture(
-        pid: u32,
-        expected: &ProcessBirthIdentity,
-    ) -> anyhow::Result<Option<Self>> {
+    pub fn capture(pid: u32, expected: &ProcessBirthIdentity) -> anyhow::Result<Option<Self>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             if process_birth_identity(pid)?.as_ref() != Some(expected) {
@@ -1631,7 +1643,7 @@ impl CapturedProcess {
         }
     }
 
-    pub(crate) fn exited(&self) -> anyhow::Result<bool> {
+    pub fn exited(&self) -> anyhow::Result<bool> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.handle.exited()
@@ -1640,7 +1652,7 @@ impl CapturedProcess {
         anyhow::bail!("incarnation-bound process control unsupported on this platform")
     }
 
-    pub(crate) fn signal(&self, signal: i32) -> anyhow::Result<()> {
+    pub fn signal(&self, signal: i32) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.handle.signal(signal)
@@ -1845,10 +1857,7 @@ fn discovery_or_incomplete(
 }
 
 impl RunnerProcessGuard {
-    pub(crate) fn capture(
-        pid: u32,
-        fingerprint: Option<ProcessBirthFingerprint>,
-    ) -> anyhow::Result<Self> {
+    pub fn capture(pid: u32, fingerprint: Option<ProcessBirthFingerprint>) -> anyhow::Result<Self> {
         use sha2::{Digest, Sha256};
         anyhow::ensure!(pid != 0, "invalid runner PID");
         let obsolete_boot = if let Some(expected) = fingerprint {
@@ -2270,7 +2279,7 @@ impl RunnerProcessGuard {
         Ok((handles, unproven))
     }
 
-    pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
+    pub fn settle(&self, grace: Duration) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let reservation = HandleReservation::take(
             &RESERVED_HANDLES,
@@ -2424,7 +2433,7 @@ fn identity_from_ps(
     }
 }
 
-pub(crate) fn process_birth_identity(pid: u32) -> anyhow::Result<Option<ProcessBirthIdentity>> {
+pub fn process_birth_identity(pid: u32) -> anyhow::Result<Option<ProcessBirthIdentity>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let Some(start_id) = platform::process_start_id(pid)? else {
@@ -2481,10 +2490,7 @@ pub(crate) fn reservation_owner_is_gone(owner: &ReservationOwner) -> bool {
     }
 }
 
-pub(crate) fn process_birth_is_live(
-    pid: u32,
-    expected: &ProcessBirthIdentity,
-) -> anyhow::Result<bool> {
+pub fn process_birth_is_live(pid: u32, expected: &ProcessBirthIdentity) -> anyhow::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let Some(current) = process_birth_identity(pid)? else {
@@ -2564,14 +2570,14 @@ thread_local! {
     pub(crate) static FAIL_CAPTURED_TREE_AFTER_ROOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) struct CapturedProcessTree {
+pub struct CapturedProcessTree {
     receipt: CapturedProcessTreeReceipt,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     handles: Vec<Option<platform::ProcessHandle>>,
 }
 
 impl CapturedProcessTree {
-    pub(crate) fn capture(pid: u32) -> anyhow::Result<Self> {
+    pub fn capture(pid: u32) -> anyhow::Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let start_id = platform::process_start_id(pid)?
@@ -2657,8 +2663,11 @@ impl CapturedProcessTree {
         anyhow::bail!("incarnation-bound signalling unsupported on this platform")
     }
 
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-    pub(crate) fn all_exited(&self) -> anyhow::Result<bool> {
+    #[cfg(all(
+        any(test, debug_assertions),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub fn all_exited(&self) -> anyhow::Result<bool> {
         for handle in self.handles.iter().flatten() {
             if !handle.exited()? {
                 return Ok(false);
@@ -2667,7 +2676,7 @@ impl CapturedProcessTree {
         Ok(true)
     }
 
-    pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
+    pub fn settle(&self, grace: Duration) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             #[cfg(test)]
@@ -2992,7 +3001,7 @@ fn sleep_inhibit_unavailable() -> bool {
 /// no logind), and false on platforms with only `NoopInhibitor`. The latch is
 /// monotonic and never resets for the daemon's lifetime, so this stays false
 /// until restart even if the missing tool is later installed.
-pub(crate) fn sleep_inhibit_backend_available() -> bool {
+pub fn sleep_inhibit_backend_available() -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         !sleep_inhibit_unavailable()
@@ -3160,12 +3169,12 @@ pub(crate) mod tree_stop_test_hook {
     /// Clears the hook when dropped, run or not.
     pub(crate) struct Armed;
 
-    pub(crate) fn set(root: u32, hook: impl FnOnce() + Send + 'static) -> Armed {
+    pub fn set(root: u32, hook: impl FnOnce() + Send + 'static) -> Armed {
         *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some((root, Box::new(hook)));
         Armed
     }
 
-    pub(super) fn run(root: u32) {
+    pub fn run(root: u32) {
         let hook = {
             let mut slot = HOOK.lock().unwrap_or_else(|e| e.into_inner());
             match slot.take() {
@@ -3859,6 +3868,7 @@ mod tests {
         file.seek(std::io::SeekFrom::End(0)).unwrap();
         let mut reader = Command::new("cat");
         reader.arg("/dev/fd/9");
+        close_descriptors_on_exec(&mut reader);
         inherit_file_at_fd(&mut reader, file.try_clone().unwrap(), 9).unwrap();
         assert_eq!(reader.output().unwrap().stdout, b"payload");
 

@@ -38,7 +38,7 @@ fn purge_aside(inst: &Instance) -> Option<PathBuf> {
 
 /// A row is orphaned once its checkout is gone and no lifecycle operation, such as a purge that
 /// may restore it, has it reserved.
-pub(crate) fn is_orphaned_session(inst: &Instance, now: crate::time::Timestamp) -> bool {
+pub fn is_orphaned_session(inst: &Instance, now: crate::time::Timestamp) -> bool {
     if inst.has_fresh_lifecycle_reservation(now) || inst.has_pending_trash() {
         return false;
     }
@@ -51,7 +51,7 @@ pub(crate) fn is_orphaned_session(inst: &Instance, now: crate::time::Timestamp) 
     }
 }
 
-pub(crate) fn find_orphaned_sessions(instances: &[Instance]) -> Vec<Instance> {
+pub fn find_orphaned_sessions(instances: &[Instance]) -> Vec<Instance> {
     let now = crate::time::Timestamp::now();
     instances
         .iter()
@@ -61,7 +61,7 @@ pub(crate) fn find_orphaned_sessions(instances: &[Instance]) -> Vec<Instance> {
 }
 
 /// The removable and the protected orphaned worktrees of `git_wt`'s repository.
-pub(crate) fn find_orphaned_worktrees(
+pub fn find_orphaned_worktrees(
     instances: &[Instance],
     git_wt: &GitWorktree,
 ) -> Result<(Vec<WorktreeEntry>, Vec<WorktreeEntry>)> {

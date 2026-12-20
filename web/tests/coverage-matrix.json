@@ -105,7 +105,7 @@
         "web/src/components/settings/PluginInstallConsentModal.tsx",
         "web/src/components/settings/PluginUpdateConsentModal.tsx"
       ],
-      "notes": "Marketplace install and installed-plugin update previews display agent declarations and escape hostile text before approval."
+      "notes": "Marketplace install and installed-plugin update previews display agent declarations and terminal view commands, spaces included, and escape hostile text before approval."
     },
     {
       "id": "trash.unfinished-recovery",
@@ -1006,6 +1006,20 @@
       ]
     },
     {
+      "id": "settings.plugin-pages",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/plugin-settings.spec.ts", "src/components/settings/__tests__/PluginsSettings.test.tsx"],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/settings/PluginsSettings.tsx",
+        "web/src/components/settings/PluginRow.tsx",
+        "web/src/components/settings/PluginPage.tsx",
+        "web/src/components/settings/PluginBadges.tsx"
+      ],
+      "notes": "Browser: a plugin's own address, the way back on a wide screen and a phone, and a ?field= link."
+    },
+    {
       "id": "settings.structured-widgets",
       "kind": "vitest",
       "risk": "medium",
@@ -1683,7 +1697,20 @@
       "risk": "medium",
       "specs": ["src/components/__tests__/Toasts.test.tsx"],
       "components": ["web/src/components/Toasts.tsx"],
-      "notes": "A timed toast (plain, session or link) lasts 6 s but pauses while hovered or focused, including focus moving between its own controls. It resumes once both are released and stays at least 2 s more. Action toasts never time out. An info action toast (such as Undo) stays when its action returns false, and its caller can dismiss it."
+      "notes": "A timed toast (plain, session or link) lasts 6 s but pauses while hovered or focused, including focus moving between its own controls. It resumes once both are released and stays at least 2 s more. An info action toast (such as Undo) stays when its action returns false, and its caller can dismiss it."
+    },
+    {
+      "id": "notifications.error-bar",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/error-bar.spec.ts", "src/components/__tests__/BannerStack.test.tsx", "src/lib/errorLog.test.ts"],
+      "components": [
+        "web/src/components/ErrorBar.tsx",
+        "web/src/lib/errorLog.ts",
+        "web/src/components/BannerStack.tsx",
+        "web/src/components/TopBar.tsx"
+      ],
+      "notes": "Every error goes to one line under the header for 10 visible seconds, then to a number and a list. The browser spec covers reaching it over an open dialog; an iPhone's real keyboard is not covered."
     },
     {
       "id": "notifications.status-sounds",
@@ -1710,7 +1737,7 @@
       "risk": "medium",
       "specs": ["src/components/__tests__/Toasts.test.tsx"],
       "components": ["web/src/components/Toasts.tsx"],
-      "notes": "A toast that opens a session (in-app push) or a validated URL (plugin ui.open_url) renders its message as a native button before Dismiss in tab order, labeled \"Open link\" or \"Open session\" when the message is blank: activating it opens the target once and dismisses the toast, a click elsewhere on the toast still opens it, and Dismiss closes it without navigating. Plain toasts keep a non-interactive message; status and alert roles are unchanged."
+      "notes": "A toast that opens a session (in-app push) or a validated URL (plugin ui.open_url) renders its message as a native button before Dismiss in tab order, labeled \"Open link\" or \"Open session\" when the message is blank: activating it opens the target once and dismisses the toast, a click elsewhere on the toast still opens it, and Dismiss closes it without navigating. Plain toasts keep a non-interactive message."
     },
     {
       "id": "notifications.linked-toasts-keyboard",
@@ -1755,14 +1782,15 @@
       "specs": [
         "src/components/__tests__/SidebarGroupHeader.test.tsx",
         "src/lib/__tests__/sidebarSort.test.ts",
-        "src/hooks/useNeedsYouCount.test.tsx"
+        "src/hooks/useNeedsYouCount.test.tsx",
+        "tests/sidebar-waiting.spec.ts"
       ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/RowBadges.tsx",
         "web/src/lib/sidebarCounts.ts"
       ],
-      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. A per-browser switch in Layout hides the counts on the headers and the sidebar toggle."
+      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. `web.show_sidebar_counts` hides the counts on the headers and the sidebar toggle."
     },
     {
       "id": "sidebar.group-expand",
@@ -2827,6 +2855,26 @@
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/components/sidebar/GroupLists.tsx"
       ]
+    },
+    {
+      "id": "sidebar.child-sessions",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/lib/__tests__/nestChildRows.test.ts",
+        "src/lib/__tests__/sidebarReorder.test.ts",
+        "src/hooks/__tests__/useSidebarModel.test.tsx",
+        "src/components/__tests__/WorkspaceSidebarView.test.tsx",
+        "tests/sidebar-reorder.spec.ts"
+      ],
+      "components": [
+        "web/src/lib/sidebarGroups.ts",
+        "web/src/lib/sidebarReorder.ts",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/Sortable.tsx",
+        "web/src/components/sidebar/filterGroups.ts"
+      ],
+      "notes": "A child Session sits indented under its parent at every level, under either grouping; it is top level when it or its parent is pinned, sunk or hidden, or when its parent is not shown under the same header. Under Newest first and Last activity a parent ranks by its best child; a filter keeps the sort order. Under Custom a drop is read in the order on screen, pinned rows aside; a row dropped among another row's children moves before or after that family; a child moves only among its siblings, and its indent rides on the row that moves."
     },
     {
       "id": "sidebar.label-contrast",

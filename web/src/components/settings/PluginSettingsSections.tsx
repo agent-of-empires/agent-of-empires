@@ -34,40 +34,22 @@ function pluginValues(
   return Object.assign(values, plugins[id]?.settings);
 }
 
-/** One SchemaSection per active plugin; plugin settings are global, saved via `PATCH /api/settings`. */
-export function PluginSettingsSections({ schema, settings, onSaveField, focusRequest }: Props) {
-  const sections = useMemo(() => {
-    const seen = new Set<string>();
-    const ordered: string[] = [];
-    for (const d of schema) {
-      if (d.section.startsWith(PLUGIN_PREFIX) && !seen.has(d.section)) {
-        seen.add(d.section);
-        ordered.push(d.section);
-      }
-    }
-    return ordered;
-  }, [schema]);
-
-  if (sections.length === 0) return null;
-
+/** One active plugin's settings; they are global, saved via `PATCH /api/settings`. */
+export function PluginSettingsSection({
+  pluginId,
+  schema,
+  settings,
+  onSaveField,
+  focusRequest,
+}: Props & { pluginId: string }) {
   return (
-    <div className="space-y-6">
-      {sections.map((section) => {
-        const id = section.slice(PLUGIN_PREFIX.length);
-        const values = pluginValues(schema, settings, id);
-        return (
-          <SettingsGroup key={section} title={`${id} settings`}>
-            <SchemaSection
-              section={section}
-              schema={schema}
-              values={values}
-              onSaveField={onSaveField}
-              focusRequest={focusRequest}
-            />
-          </SettingsGroup>
-        );
-      })}
-    </div>
+    <SchemaSection
+      section={PLUGIN_PREFIX + pluginId}
+      schema={schema}
+      values={pluginValues(schema, settings, pluginId)}
+      onSaveField={onSaveField}
+      focusRequest={focusRequest}
+    />
   );
 }
 

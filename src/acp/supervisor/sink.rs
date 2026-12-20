@@ -170,7 +170,7 @@ pub struct ChannelSink {
     persister: Arc<Persister>,
     jobs: Option<mpsc::Sender<Job>>,
     writer: Option<std::thread::JoinHandle<()>>,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     topic_deletes: std::sync::atomic::AtomicUsize,
 }
 
@@ -210,7 +210,7 @@ enum Job {
         checked: bool,
         done: std::sync::mpsc::SyncSender<anyhow::Result<()>>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     Test(Box<dyn FnOnce() + Send>),
 }
 
@@ -342,7 +342,7 @@ impl ChannelSink {
             persister,
             jobs: writer.is_some().then_some(jobs),
             writer,
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             topic_deletes: Default::default(),
         }
     }
@@ -401,13 +401,13 @@ impl super::Supervisor<ChannelSink> {
 
     /// Wait until every queued worker event is in the store, before a probe that
     /// decides whether to stop or replace a worker.
-    pub(crate) fn flush_events(&self) {
+    pub fn flush_events(&self) {
         self.sink.flush();
     }
 
     /// Queue a gate or fault for deterministic writer tests.
-    #[cfg(test)]
-    pub(crate) fn test_run_on_writer(&self, run: impl FnOnce() + Send + 'static) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_run_on_writer(&self, run: impl FnOnce() + Send + 'static) {
         self.sink.submit(Job::Test(Box::new(run)));
     }
 
@@ -420,8 +420,8 @@ impl super::Supervisor<ChannelSink> {
     }
 
     /// Topic deletes queued so far, so a test can tell a purge is waiting on the writer.
-    #[cfg(test)]
-    pub(crate) fn test_topic_deletes(&self) -> usize {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_topic_deletes(&self) -> usize {
         self.sink
             .topic_deletes
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -523,7 +523,7 @@ impl BroadcastSink for ChannelSink {
         retired_life: Option<u64>,
         checked: bool,
     ) -> anyhow::Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.topic_deletes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (done, wait) = std::sync::mpsc::sync_channel(1);
@@ -718,7 +718,7 @@ impl Persister {
                     }
                     return;
                 }
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                     "{session_id}#accepted"
                 ));
@@ -779,7 +779,7 @@ impl Persister {
                 drop(retired);
                 let _ = done.send(deleted);
             }
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             Job::Test(run) => run(),
         }
     }

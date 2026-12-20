@@ -1,30 +1,14 @@
-import { useSyncExternalStore } from "react";
-import { safeGetItem, safeSetItem } from "./safeStorage";
+import { createContext, useContext } from "react";
 
-// Kept per browser: how much a number on the sidebar distracts depends on the screen, so a phone and a desk can differ.
-const KEY = "aoe-sidebar-counts";
+import type { SettingsResponse } from "./api";
 
-const listeners = new Set<() => void>();
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  // Another tab's choice, which its own writes never send back to it.
-  window.addEventListener("storage", listener);
-  return () => {
-    listeners.delete(listener);
-    window.removeEventListener("storage", listener);
-  };
+/** The Daemon's `web.show_sidebar_counts`: whether the sidebar's button and headers show how many Sessions need you. */
+export function parseSidebarCountsShown(settings: SettingsResponse | null | undefined): boolean {
+  return settings?.web?.show_sidebar_counts !== false;
 }
 
-/** A choice storage refused, which stands until the page reloads. */
-let unsaved: boolean | null = null;
+export const SidebarCountsShownContext = createContext(true);
 
-const shown = () => unsaved ?? safeGetItem(KEY) !== "false";
-
-export function setSidebarCountsShown(value: boolean): void {
-  unsaved = safeSetItem(KEY, String(value)) ? null : value;
-  for (const listener of listeners) listener();
+export function useSidebarCountsShown(): boolean {
+  return useContext(SidebarCountsShownContext);
 }
-
-/** Whether the sidebar's toggle and headers show how many Sessions need you. On by default. */
-export const useSidebarCountsShown = () => useSyncExternalStore(subscribe, shown);

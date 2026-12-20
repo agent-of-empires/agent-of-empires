@@ -499,6 +499,38 @@ describe("SessionWizard rows", () => {
     expect(payload()).toMatchObject({ view: "terminal" });
   });
 
+  it("preselects the agent the Daemon marks as default and shows a missing plugin's agent as unselectable", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([
+      agent("first"),
+      agent("daemon-pick", { default: true }),
+      agent("featured", {
+        installed: false,
+        unavailable: { plugin_id: "acme.featured", install_hint: "aoe plugin install acme.featured" },
+      }),
+    ]);
+    renderWizard({ path: "/tmp/proj" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("daemon-pick"));
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    expect(await screen.findByText("Install the acme.featured plugin")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Back", exact: true }));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload()).toMatchObject({ tool: "daemon-pick" });
+  });
+
+  it("does not adopt a settings default whose plugin is missing", async () => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { default_tool: "featured" } } as never);
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([
+      agent("first"),
+      agent("featured", { installed: false, unavailable: { plugin_id: "acme.featured", install_hint: "x" } }),
+    ]);
+    renderWizard({ path: "/tmp/proj" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("first"));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload()).toMatchObject({ tool: "first" });
+  });
+
   describe("profile", () => {
     const PROFILES = [
       { name: "default", is_default: true, description: "Stock setup" },
@@ -1762,6 +1794,13 @@ describe("SessionWizard served-profile authority", () => {
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ tool: "codex" });
+  });
+
+  it("says why Launch waits when the title-only form has no Agent and the list fails", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue(null);
+    render(<SessionWizard servedProfile="Alpha" onClose={vi.fn()} onCreated={vi.fn()} nameOnly />);
+    expect(await screen.findByText(/Couldn't load the agent list/)).toBeTruthy();
+    expect(screen.getByText(/Launch session/).closest("button")!.disabled).toBe(true);
   });
 });
 // #4517: only a sandboxed launch has to wait on the Docker probe.

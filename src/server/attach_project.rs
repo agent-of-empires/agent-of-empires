@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::session::attach_project::{
-    AttachMetadataUnconfirmed, AttachOutcome, AttachReplanRefused, AttachRollbackIncomplete,
-    AttachRolledBack, ExistingBranch,
+    AttachMetadataUnconfirmed, AttachOutcome, AttachPrimaryRecovered,
+    AttachPrimaryRecoveryRequired, AttachRefusedWithRetainedPaths, AttachReplanRefused,
+    AttachRollbackIncomplete, AttachRolledBack, ExistingBranch,
 };
 
 use super::AppState;
@@ -98,31 +99,40 @@ pub(crate) async fn attach_project(
     // workers or touching git; attach_planned repeats it under lifecycle exclusion.
     let plan_id = id.to_owned();
     let repo = repo_path.to_path_buf();
-    let (instance, plan, restarts) = run_blocking(state, &profile, id, move |storage| {
-        let instance = storage
-            .load()?
-            .into_iter()
-            .find(|row| row.id == plan_id)
-            .ok_or(crate::session::SessionGone)?;
-        let plan = crate::session::attach_project::plan(
-            &instance,
-            storage.storage().profile(),
-            &repo,
-            on_existing,
-        )?;
-        let restarts =
-            crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
-        plan.check_placement_filesystems()?;
-        Ok((instance, plan, restarts))
-    })
-    .await
-    .map_err(|error| {
-        if error.is::<crate::session::SessionGone>() {
-            AttachError::NotFound
-        } else {
-            AttachError::Rejected(error)
-        }
-    })?;
+    let (instance, plan, restarts, original_identity) =
+        run_blocking(state, &profile, id, move |storage| {
+            let instance = storage
+                .load()?
+                .into_iter()
+                .find(|row| row.id == plan_id)
+                .ok_or(crate::session::SessionGone)?;
+            let plan = crate::session::attach_project::plan(
+                &instance,
+                storage.storage().profile(),
+                &repo,
+                on_existing,
+            )?;
+            plan.check_placement_filesystems()?;
+            let restarts =
+                crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
+            let original_identity = if restarts {
+                Some(
+                    crate::session::AnchoredDir::open_traversal(Path::new(&instance.project_path))?
+                        .directory_identity()?,
+                )
+            } else {
+                None
+            };
+            Ok((instance, plan, restarts, original_identity))
+        })
+        .await
+        .map_err(|error| {
+            if error.is::<crate::session::SessionGone>() {
+                AttachError::NotFound
+            } else {
+                AttachError::Rejected(error)
+            }
+        })?;
     if restarts && was_running {
         state
             .acp_supervisor
@@ -149,7 +159,12 @@ pub(crate) async fn attach_project(
                     return Ok(None);
                 }
             }
-            crate::session::attach_project::quiesce_for_conversion(storage, &instance).map(Some)
+            crate::session::attach_project::quiesce_for_conversion(
+                storage,
+                &instance,
+                original_identity,
+            )
+            .map(Some)
         })
         .await
         .map_err(|error| {
@@ -166,7 +181,12 @@ pub(crate) async fn attach_project(
         crate::session::attach_project::Quiesced::default()
     };
     let attach_id = id.to_owned();
+    let original_path = PathBuf::from(&instance.project_path);
     let result = run_blocking(state, &profile, id, move |storage| {
+        if let Some(identity) = original_identity {
+            let path = Path::new(&instance.project_path);
+            crate::session::attach_project::verify_restore_target(path, path, Some(identity))?;
+        }
         crate::session::attach_project::attach_planned(
             storage,
             &attach_id,
@@ -182,18 +202,29 @@ pub(crate) async fn attach_project(
             if error.is::<AttachMetadataUnconfirmed>() {
                 return Err(unconfirmed(id, &error));
             }
+            if error.is::<AttachPrimaryRecoveryRequired>() || error.is::<AttachPrimaryRecovered>() {
+                return Err(AttachError::Rejected(error));
+            }
             // Only restore a rejected/precommit conversion. A durable write
             // whose canonical adoption failed must not be 'undone' on disk.
             if !error.is::<crate::session::SessionCommitApplied>()
                 && !error.is::<crate::session::NativeStoreUnavailable>()
                 && !error.is::<AttachRollbackIncomplete>()
             {
-                let warnings =
-                    restore_after_failure(state, id, &profile, quiesced, was_running && restarts)
-                        .await;
+                let warnings = restore_after_failure(
+                    state,
+                    id,
+                    &profile,
+                    quiesced,
+                    was_running && restarts,
+                    original_path,
+                )
+                .await;
                 if strict
                     && warnings.is_empty()
-                    && (error.is::<AttachRolledBack>() || error.is::<AttachReplanRefused>())
+                    && (error.is::<AttachRolledBack>()
+                        || error.is::<AttachReplanRefused>()
+                        || error.is::<AttachRefusedWithRetainedPaths>())
                 {
                     return Err(AttachError::Rejected(error));
                 }
@@ -217,7 +248,7 @@ pub(crate) async fn attach_project(
     let resume_id = id.to_owned();
     let (pane_warnings, pane_failure) = run_blocking(state, &profile, id, move |storage| {
         Ok(crate::session::attach_project::resume_after_conversion(
-            storage, &resume_id, quiesced,
+            storage, &resume_id, quiesced, None,
         ))
     })
     .await
@@ -227,13 +258,45 @@ pub(crate) async fn attach_project(
         return Ok((outcome, WorkerOutcome::RestartFailed(message)));
     }
     let worker = if was_running {
-        spawn_worker(state, id).await
+        spawn_worker(state, id, None).await
     } else if quiesced.pane_was_live {
         WorkerOutcome::Restarted
     } else {
         WorkerOutcome::NotRunning
     };
     Ok((outcome, worker))
+}
+
+pub(crate) async fn recover_pending_moves(state: &Arc<AppState>) {
+    if state.read_only {
+        return;
+    }
+    let _namespace = state.profile_namespace.read().await;
+    let pending = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter_map(|row| {
+            row.pending_attach_move.as_ref()?;
+            Some((row.id.clone(), row.source_profile.clone()))
+        })
+        .collect::<Vec<_>>();
+    for (id, profile) in pending {
+        let lock = state.instance_lock(&id).await;
+        let Ok(_guard) = lock.try_lock() else {
+            continue;
+        };
+        let recovering = id.clone();
+        if let Err(error) = run_blocking(state, &profile, &id, move |store| {
+            crate::session::attach_project::recover_pending_move(store, &recovering)
+        })
+        .await
+        {
+            tracing::warn!(target: "session.attach", session = %id,
+                error = %format_args!("{error:#}"), "attachment recovery retained");
+        }
+    }
 }
 
 fn unconfirmed(id: &str, error: &anyhow::Error) -> AttachError {
@@ -289,11 +352,16 @@ async fn restore_after_failure(
     profile: &str,
     quiesced: crate::session::attach_project::Quiesced,
     respawn_worker: bool,
+    original_path: PathBuf,
 ) -> Vec<String> {
     let resume_id = id.to_owned();
+    let verify_path = original_path.clone();
     let (mut warnings, pane_failure) = run_blocking(state, profile, id, move |storage| {
         Ok(crate::session::attach_project::resume_after_conversion(
-            storage, &resume_id, quiesced,
+            storage,
+            &resume_id,
+            quiesced,
+            Some(&verify_path),
         ))
     })
     .await
@@ -305,7 +373,13 @@ async fn restore_after_failure(
             "could not restore the session after a failed attach: {warning}");
     }
     if respawn_worker && can_respawn {
-        if let WorkerOutcome::RestartFailed(error) = spawn_worker(state, id).await {
+        if let WorkerOutcome::RestartFailed(error) = spawn_worker(
+            state,
+            id,
+            Some((&original_path, quiesced.original_identity)),
+        )
+        .await
+        {
             tracing::warn!(target: "session.attach", session = %id,
                 "could not restart the worker after a failed attach: {error}");
             warnings.push(error);
@@ -315,12 +389,25 @@ async fn restore_after_failure(
 }
 
 /// Start the session's worker again, in the workspace the conversion produced.
-async fn spawn_worker(state: &Arc<AppState>, id: &str) -> WorkerOutcome {
+async fn spawn_worker(
+    state: &Arc<AppState>,
+    id: &str,
+    restore: Option<(&std::path::Path, Option<crate::session::DirectoryIdentity>)>,
+) -> WorkerOutcome {
     let request = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return WorkerOutcome::RestartFailed("session disappeared mid-restart".to_string());
         };
+        if let Some((path, identity)) = restore {
+            if let Err(error) = crate::session::attach_project::verify_restore_target(
+                std::path::Path::new(&inst.project_path),
+                path,
+                identity,
+            ) {
+                return WorkerOutcome::RestartFailed(format!("{error:#}"));
+            }
+        }
         crate::acp::supervisor::SpawnRequest {
             launch_admission: None,
             expected_lifecycle_generation: inst.lifecycle_generation,
@@ -506,7 +593,7 @@ mod tests {
         let restart = tokio::spawn({
             let state = Arc::clone(&state);
             let id = id.clone();
-            async move { spawn_worker(&state, &id).await }
+            async move { spawn_worker(&state, &id, None).await }
         });
         let archived = support::archive_while_hook_waits(&hook, &profile, |row| row.id == id).await;
         let outcome = restart.await.unwrap();
@@ -536,7 +623,7 @@ mod tests {
         let (launcher, seen) = support::workspace_capturing_launcher();
         let state = support::build_test_app_state_with_launcher(vec![inst.clone()], launcher);
 
-        spawn_worker(&state, &id).await;
+        spawn_worker(&state, &id, None).await;
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "the worker was launched once");

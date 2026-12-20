@@ -506,7 +506,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn finished_execution_identity_is_due(
+    pub fn finished_execution_identity_is_due(
         &self,
         live: &crate::tmux::LiveSessionSnapshot,
         now: std::time::Instant,
@@ -516,7 +516,7 @@ impl Instance {
             && !self.has_live_agent_pane_in(live)
     }
 
-    pub(crate) fn repair_finished_execution_identity(
+    pub fn repair_finished_execution_identity(
         &mut self,
         live: &crate::tmux::LiveSessionSnapshot,
         contended: &HashSet<(String, String)>,
@@ -694,7 +694,7 @@ impl Instance {
 
     /// The cached terminal resume answer, with the profile config resolved by the caller so a
     /// projection resolves once per profile.
-    pub(crate) fn terminal_context_resume_cached_with<'a>(
+    pub fn terminal_context_resume_cached_with<'a>(
         &self,
         profile_config: impl FnOnce() -> &'a ResumeProfileConfig,
     ) -> TerminalContextResume {
@@ -746,7 +746,7 @@ impl Instance {
     /// The native session selector in this row's own command or arguments. An unmanaged
     /// launch then runs it instead of injecting AoE's own (see `apply_session_flags_in`).
     /// A selector fails `validate_managed_arguments`, so such a launch is never managed.
-    pub(crate) fn command_session_selector(&self) -> Option<String> {
+    pub fn command_session_selector(&self) -> Option<String> {
         let mut words = parse_launch_command(&self.get_launch_command())?.words;
         words.extend(shell_words::split(&self.extra_args).ok()?);
         // The same agent an unmanaged launch checks (`build_launch_command_in`).
@@ -760,7 +760,7 @@ impl Instance {
 
     /// Whether every Terminal launch refuses this row (`apply_session_flags_in`): its command or
     /// arguments pick a conversation with the agent's own session flag while AoE holds one.
-    pub(crate) fn command_selector_refuses_launch(&self) -> bool {
+    pub fn command_selector_refuses_launch(&self) -> bool {
         self.conversation_state().resumes() && self.command_session_selector().is_some()
     }
 

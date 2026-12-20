@@ -109,8 +109,8 @@ pub struct PluginRegistry {
 }
 
 impl PluginRegistry {
-    #[cfg(test)]
-    pub(crate) fn from_test_plugins(plugins: Vec<LoadedPlugin>) -> Self {
+    #[cfg(any(test, debug_assertions))]
+    pub fn from_test_plugins(plugins: Vec<LoadedPlugin>) -> Self {
         Self {
             plugins,
             load_errors: Vec::new(),

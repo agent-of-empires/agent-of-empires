@@ -20,29 +20,29 @@ pub mod mcp_oauth;
 pub mod migrations;
 pub mod plugin;
 pub mod process;
-pub(crate) mod runtime_work;
+pub mod runtime_work;
 pub mod server;
 pub mod session;
 pub mod sound;
-mod status_hooks;
+pub mod status_hooks;
 pub mod task_util;
 pub mod telemetry;
 pub mod terminal;
 /// Machine-state dump a test prints when it panics.
-#[cfg(test)]
-pub(crate) mod test_diag;
+#[cfg(any(test, debug_assertions))]
+pub mod test_diag;
 /// Shared exclusion for the participating server/session environment guards.
 #[cfg(any(test, debug_assertions))]
-pub(crate) mod test_env_lock;
+pub mod test_env_lock;
 #[doc(hidden)]
 pub mod test_mode;
 #[doc(hidden)]
 pub mod test_require;
-pub(crate) mod theme;
+pub mod theme;
 pub use aoe_daemon_client::time;
 pub mod tips;
 pub mod tmux;
 pub mod tui;
 pub mod update;
-mod util;
-mod yaml;
+pub mod util;
+pub mod yaml;

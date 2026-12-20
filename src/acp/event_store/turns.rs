@@ -293,7 +293,7 @@ impl EventStore {
                             json_extract(event_json, '$.UserPromptSent.prompt_id'))
                    IN (SELECT value FROM json_each(?3))
              ORDER BY seq";
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let sql = if self.handoffs_fail.load(std::sync::atomic::Ordering::SeqCst) {
             "SELECT injected"
         } else {
@@ -838,7 +838,7 @@ impl EventStore {
     /// (a Monitor or background finish woke it), which opens with no
     /// `UserPromptSent`. The between-prompt watchdog ends such a turn with a
     /// `Stopped` once it goes quiet.
-    pub(crate) fn has_open_agent_turn(&self, session_id: &str) -> Option<bool> {
+    pub fn has_open_agent_turn(&self, session_id: &str) -> Option<bool> {
         logged(
             self.conn().query_row(
                 "SELECT EXISTS (
@@ -938,7 +938,7 @@ impl EventStore {
     }
 
     /// [`Self::has_in_flight_turn`], or `None` when any constituent query failed.
-    pub(crate) fn try_in_flight_turn(&self, session_id: &str) -> Option<bool> {
+    pub fn try_in_flight_turn(&self, session_id: &str) -> Option<bool> {
         if self.try_has_unresolved_background_tasks(session_id)?
             || self.try_has_unresolved_workflow_runs(session_id)?
         {

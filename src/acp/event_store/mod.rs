@@ -7,7 +7,7 @@ mod checkpoint;
 mod corpus;
 pub(crate) mod identity;
 mod rate_limit;
-pub(crate) mod read_stats;
+pub mod read_stats;
 mod replay;
 mod search;
 mod transcript_checkpoint;
@@ -32,7 +32,7 @@ pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
 pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
 pub use rate_limit::{RateLimitPark, ResetProvenance};
-pub(crate) use replay::last_replay_gap_end;
+pub use replay::last_replay_gap_end;
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
 pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
@@ -136,18 +136,18 @@ pub struct EventStore {
     /// Bumped after every committed write a projection of the log can see.
     revision: AtomicU64,
     /// Event rows the replay pages have read.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     rows_read: AtomicU64,
     /// Most event rows one replay read returned.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     largest_read: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     floor_fails: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     through_fails: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     handoffs_fail: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
@@ -280,17 +280,17 @@ impl EventStore {
             schema,
             max_events_per_session,
             revision: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             rows_read: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             largest_read: AtomicU64::new(0),
             #[cfg(test)]
             retained_read_gate: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             floor_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             through_fails: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             handoffs_fail: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
             _temp_directory: None,
@@ -298,7 +298,7 @@ impl EventStore {
     }
 
     #[cfg(any(test, debug_assertions))]
-    pub(crate) fn temporary_for_test(max_events_per_session: usize) -> Result<Self> {
+    pub fn temporary_for_test(max_events_per_session: usize) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let mut store = Self::open(
             &directory.path().join("acp_events.db"),
@@ -313,8 +313,8 @@ impl EventStore {
         self.revision.load(Ordering::SeqCst)
     }
 
-    #[cfg(test)]
-    pub(crate) fn rows_read(&self) -> u64 {
+    #[cfg(any(test, debug_assertions))]
+    pub fn rows_read(&self) -> u64 {
         self.rows_read.load(Ordering::SeqCst)
     }
 
@@ -336,7 +336,7 @@ impl EventStore {
         self.largest_read.load(Ordering::SeqCst)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fn count_read(&self, rows: usize) {
         self.rows_read.fetch_add(rows as u64, Ordering::SeqCst);
         self.largest_read.fetch_max(rows as u64, Ordering::SeqCst);
@@ -388,8 +388,8 @@ impl EventStore {
     }
 
     /// Make every query on the event table fail, or restore it.
-    #[cfg(test)]
-    pub(crate) fn test_set_unavailable(&self, unavailable: bool) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_set_unavailable(&self, unavailable: bool) {
         let (from, to) = if unavailable {
             ("acp_events", "acp_events_offline")
         } else {
@@ -401,29 +401,29 @@ impl EventStore {
     }
 
     /// Make only the lookup of pending waits fail.
-    #[cfg(test)]
-    pub(crate) fn test_fail_wait_reads(&self) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_fail_wait_reads(&self) {
         self.conn()
             .execute_batch(&format!("DROP TABLE {}", wakeups::WAITS_TABLE))
             .unwrap();
     }
 
     /// Forget the waits and read them back from the log, as the update to their table does.
-    #[cfg(test)]
-    pub(crate) fn test_rebuild_waits(&self) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_rebuild_waits(&self) {
         rebuild_waits(&mut self.conn()).unwrap();
     }
 
     /// Make the replay floor read fail while the bounds and row scans keep working.
-    #[cfg(test)]
-    pub(crate) fn test_fail_floor_reads(&self) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_fail_floor_reads(&self) {
         self.floor_fails
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Make every append fail while reads keep working, or restore appends.
-    #[cfg(test)]
-    pub(crate) fn test_set_writes_failing(&self, failing: bool) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_set_writes_failing(&self, failing: bool) {
         let sql = if failing {
             "CREATE TRIGGER fail_writes BEFORE INSERT ON acp_events \
              BEGIN SELECT RAISE(ABORT, 'injected'); END"
@@ -441,8 +441,8 @@ impl EventStore {
     }
 
     /// Make `handoffs_after` fail while other reads keep working.
-    #[cfg(test)]
-    pub(crate) fn test_fail_handoff_reads(&self) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_fail_handoff_reads(&self) {
         self.handoffs_fail
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -465,8 +465,8 @@ impl EventStore {
     }
 
     /// Append `events` as seqs `1..` in one transaction, for seeding long logs.
-    #[cfg(test)]
-    pub(crate) fn test_record_all(&self, session_id: &str, events: &[Event]) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_record_all(&self, session_id: &str, events: &[Event]) {
         let now_ms = crate::time::Timestamp::now().as_millis();
         let mut conn = self.conn();
         let tx = conn.transaction().unwrap();
@@ -517,8 +517,8 @@ impl EventStore {
     }
 
     /// [`Self::record_inherited_rate_limit`] with the event's own recorded time.
-    #[cfg(test)]
-    pub(crate) fn record_inherited_rate_limit_at(
+    #[cfg(any(test, debug_assertions))]
+    pub fn record_inherited_rate_limit_at(
         &self,
         session_id: &str,
         seq: u64,
@@ -677,13 +677,13 @@ impl EventStore {
 
     /// Record with an explicit `created_at` (ms epoch) for recency-sensitive tests.
     /// Hold the writer connection, as a slow save does.
-    #[cfg(test)]
-    pub(crate) fn hold_writer(&self) -> MutexGuard<'_, Connection> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn hold_writer(&self) -> MutexGuard<'_, Connection> {
         self.conn()
     }
 
-    #[cfg(test)]
-    pub(crate) fn record_at(
+    #[cfg(any(test, debug_assertions))]
+    pub fn record_at(
         &self,
         session_id: &str,
         seq: u64,
@@ -732,7 +732,7 @@ impl EventStore {
         collected
     }
 
-    pub(crate) fn highest_seq_checked(&self, session_id: &str) -> Result<u64> {
+    pub fn highest_seq_checked(&self, session_id: &str) -> Result<u64> {
         let seq: i64 = self.conn().query_row(
             &format!(
                 "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE session_id = ?1",
@@ -744,7 +744,7 @@ impl EventStore {
         Ok(u64::try_from(seq)?)
     }
 
-    pub(crate) fn handoff_context_event(
+    pub fn handoff_context_event(
         &self,
         session_id: &str,
         after: u64,
@@ -761,7 +761,7 @@ impl EventStore {
             })
             .transpose()
     }
-    pub(crate) fn delete_session_checked(&self, session_id: &str) -> Result<()> {
+    pub fn delete_session_checked(&self, session_id: &str) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         for table in [
@@ -784,7 +784,7 @@ impl EventStore {
         Ok(())
     }
 
-    pub(crate) fn handoff_stopped_after(&self, session_id: &str, after: u64) -> Result<bool> {
+    pub fn handoff_stopped_after(&self, session_id: &str, after: u64) -> Result<bool> {
         let conn = self.conn();
         let mut statement = conn.prepare(&format!(
         "SELECT event_json FROM {} WHERE session_id = ?1 AND seq > ?2 AND discriminant = 'Stopped' ORDER BY seq DESC",
@@ -1243,7 +1243,7 @@ pub(super) mod test_support {
         events.iter().map(|(seq, _)| *seq).collect()
     }
 
-    pub(in crate::acp::event_store) use crate::acp::state::test_support::{
+    pub use crate::acp::state::test_support::{
         chunk as agent_chunk, prompt as user_prompt, stopped,
     };
 

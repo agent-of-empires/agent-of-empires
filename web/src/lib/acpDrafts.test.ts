@@ -127,14 +127,15 @@ describe("sweepOrphanDrafts", () => {
     setDraft("s-orphan", "gone");
     await setDraftAttachments("s-orphan", [img("gone")]);
     await setDraftAttachments("s-straddle", [img("old")]);
-    // Another tab saves "s-late" after the sweep found no marker for it: its newer record must stay.
-    clock.mockReturnValue(t + 2000);
+    // The page loaded at t + 1000. Another tab saves "s-late" after that, and its marker hasn't reached this tab when
+    // the sweep runs later: its record must stay.
+    clock.mockReturnValue(t + 1500);
     await setDraftAttachments("s-late", [img("late")]);
     localStorage.removeItem("acp:draft-attachments-v2:s-late");
-    clock.mockReturnValue(t + 1000);
+    clock.mockReturnValue(t + 2000);
     localStorage.setItem("aoe:other", "untouched");
-    // Another tab saves "s-straddle" with a revision from before the cutoff, its marker landing just after the
-    // sweep's first look and its record before the delete: the check inside the delete keeps it.
+    // Another tab saves "s-straddle" with a revision a clock set back put before the cutoff, its marker landing just
+    // after the sweep's first look and its record before the delete: the check inside the delete keeps it.
     const { saveAttachments } = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
     const key = "acp:draft-attachments-v2:s-straddle";
     const getItem = Storage.prototype.getItem;
@@ -147,7 +148,7 @@ describe("sweepOrphanDrafts", () => {
       }
       return value;
     });
-    sweepOrphanDrafts(new Set(["s-keep"]));
+    sweepOrphanDrafts(new Set(["s-keep"]), t + 1000);
     expect(getDraft("s-keep")).toBe("alive");
     expect(await getDraftAttachments("s-keep")).toEqual([img("keep")]);
     expect(localStorage.getItem("acp:draft:s-orphan")).toBeNull();

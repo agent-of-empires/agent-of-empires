@@ -294,7 +294,7 @@ pub fn repo_config_source_path(project_path: &Path) -> PathBuf {
 }
 
 /// [`repo_config_source_path`], or `None` when `.git` exists but its repo cannot be opened.
-pub(crate) fn discover_repo_config_source(project_path: &Path) -> Option<PathBuf> {
+pub fn discover_repo_config_source(project_path: &Path) -> Option<PathBuf> {
     // The empty (scratch) path would probe the launch directory.
     if project_path.as_os_str().is_empty() {
         return Some(PathBuf::new());
@@ -328,7 +328,7 @@ pub fn resolve_config_with_repo_or_warn(profile: &str, project_path: &Path) -> C
 
 /// [`resolve_config_with_repo_or_warn`] for an already discovered repo config
 /// source, reading every config file through `read`.
-pub(crate) fn resolve_config_with_repo_source_or_warn(
+pub fn resolve_config_with_repo_source_or_warn(
     profile: &str,
     source: &Path,
     read: super::ReadFile,

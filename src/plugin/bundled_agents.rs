@@ -64,7 +64,7 @@ static OMP: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
     definition
 });
 
-pub(crate) fn contains(tool: &str) -> bool {
+pub fn contains(tool: &str) -> bool {
     [&*CLAUDE_MANIFEST, &*OMP_MANIFEST]
         .iter()
         .flat_map(|manifest| &manifest.agent_integrations)

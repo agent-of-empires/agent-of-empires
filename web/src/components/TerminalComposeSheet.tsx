@@ -117,7 +117,7 @@ export function TerminalComposeSheet({
       dismiss();
     } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      deliver(true);
+      if (!e.repeat) deliver(true);
     }
   };
 

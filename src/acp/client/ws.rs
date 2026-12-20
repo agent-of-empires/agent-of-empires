@@ -129,8 +129,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 impl WsHandle {
     /// A handle fed by the test, with no socket behind it.
-    #[cfg(test)]
-    pub(crate) fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {
+    #[cfg(any(test, debug_assertions))]
+    pub fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {
         let shutdown = tokio_util::sync::CancellationToken::new();
         Self {
             rx,

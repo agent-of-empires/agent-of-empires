@@ -1,7 +1,7 @@
 // Structured view conversation surface. assistant-ui renders the thread shell;
 // state lives in AcpRuntime and is only fed to assistant-ui, never owned by it.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ThreadPrimitive } from "@assistant-ui/react";
 import { ChevronDown } from "lucide-react";
 
@@ -18,6 +18,7 @@ import type { AgentProfile } from "../../lib/agentProfile";
 import { queuedReason } from "./queuedReason";
 import { conversationFontSizeRem } from "../../lib/conversationFontSize";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
+import { openTranscript } from "../../lib/sendFailure";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
@@ -37,6 +38,7 @@ import { PlanStrip } from "./PlanStrip";
 import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, SessionNoticesStrip } from "./PromptStrips";
 import { ContainerGoneCard, type NewSessionLike } from "./ContainerGoneCard";
 import { SessionBanners } from "./SessionBanners";
+import { PromptBlockedNote } from "../PromptBlockedNote";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
 import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
@@ -132,6 +134,9 @@ interface Props {
   canRestartAgent?: boolean;
   /** Opens the wizard for a Session like this one; omitted on a read-only server. */
   newSessionLike?: NewSessionLike;
+  /** `SessionResponse.initial_prompt_error`: why the initial prompt was not sent. */
+  initialPromptError?: string | null;
+  initialPromptErrorCode?: string | null;
 }
 
 const STARTER_PROMPTS = [
@@ -151,6 +156,8 @@ export function StructuredView(props: Props) {
     onOpenFileRef,
     fileRefSession,
   } = props;
+  const inView = props.active ?? true;
+  useEffect(() => (inView ? openTranscript(sessionId) : undefined), [inView, sessionId]);
   const [showClearedTurns, setShowClearedTurns] = useState(false);
   const [toolDensity, toggleToolDensity] = useToolDensityPref();
   return (
@@ -373,6 +380,15 @@ function AcpChrome({
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
         />
+        {view.initialPromptError && (
+          <div className={`${TRANSCRIPT_COLUMN} px-4 py-2`}>
+            <PromptBlockedNote
+              label="Initial prompt not sent"
+              code={view.initialPromptErrorCode}
+              message={view.initialPromptError}
+            />
+          </div>
+        )}
       </div>
 
       <ThreadPrimitive.Root className="flex flex-1 flex-col min-h-0">

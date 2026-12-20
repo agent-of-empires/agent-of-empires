@@ -155,7 +155,7 @@ pub(super) type SystemReading = (
 );
 
 #[derive(Default)]
-pub(crate) struct MetricsSampler {
+pub struct MetricsSampler {
     last_at: Option<Instant>,
     last_host_cpu: Option<(u64, u64)>,
     last_process_cpu: HashMap<(u32, u64), f64>,
@@ -197,7 +197,7 @@ impl PaneRoots {
 }
 
 impl MetricsSampler {
-    pub(crate) fn sample(&mut self, instances: &[Instance]) -> MetricsSnapshot {
+    pub fn sample(&mut self, instances: &[Instance]) -> MetricsSnapshot {
         let now = Instant::now();
         let elapsed = self.last_at.map(|at| now.duration_since(at).as_secs_f64());
         let memory = sample_memory();

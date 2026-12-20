@@ -44,22 +44,14 @@ export function isLoginAttemptPath(path: string): boolean {
   );
 }
 
-/** GETs whose failure Home, /suggestions and the plugin views show inline; the sidebar group just hides. */
+/** GETs whose failure Home, /suggestions, the plugin views and the server settings banner show themselves; the
+ *  sidebar group just hides. */
 // `/api/sessions` is the poll that raises the Daemon unreachable banner, so its own failure is that banner.
-const SELF_REPORTED = new Set(["/api/sessions", "/api/suggestions", "/api/plugins/discover"]);
+const SELF_REPORTED = new Set(["/api/sessions", "/api/about", "/api/suggestions", "/api/plugins/discover"]);
 
-const ACP_PROMPT_PATH = /^\/api\/sessions\/[^/]+\/acp\/prompt$/;
-
-/** The retryable `worker_not_ready` 503 of a prompt POST to a resuming worker. Reads a clone. */
-async function isTransientWorkerNotReady(res: Response, path: string): Promise<boolean> {
-  if (res.status !== 503 || !ACP_PROMPT_PATH.test(path)) return false;
-  try {
-    const body = await res.clone().text();
-    return body.startsWith("worker_not_ready");
-  } catch {
-    return false;
-  }
-}
+/** Actions whose every caller says itself what failed, so the general message would be a second one. */
+const SELF_REPORTED_ACTIONS =
+  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt)|groups\/hide)$/;
 
 /** Install a global fetch wrapper (idempotent) that attaches same-origin auth headers (iOS PWA relaunch drops `?token=`), adopts rotated `X-Aoe-Token`, routes 401/403 auth failures, and toasts 5xx and network failures. 4xx stays silent since many endpoints use it for validation. */
 export function installFetchErrorToasts(): void {
@@ -77,7 +69,8 @@ export function installFetchErrorToasts(): void {
     const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-    const toastFailures = isApi && !(method === "GET" && SELF_REPORTED.has(path.split("?")[0]!));
+    const toastFailures =
+      isApi && !(method === "GET" ? SELF_REPORTED.has(path.split("?")[0]!) : SELF_REPORTED_ACTIONS.test(path));
 
     // `init.headers` replaces a Request's own headers, as in fetch.
     const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
@@ -130,10 +123,6 @@ export function installFetchErrorToasts(): void {
         }
       }
       if (toastFailures && res.status >= 500 && !isServerDown()) {
-        // The structured view treats this 503 as "queued, will retry", so don't toast it.
-        if (await isTransientWorkerNotReady(res, path)) {
-          return res;
-        }
         reportError(`Server error ${res.status} from ${path}`);
       }
       return res;

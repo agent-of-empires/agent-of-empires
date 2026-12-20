@@ -604,7 +604,7 @@ fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed
     show_pending_notices(&mut env, vec![attach_mode_notice(), sidebar]);
 
     let first = render_home_to_string(&mut env.view, 200, 24);
-    assert!(first.contains("Open a Session with"), "{first}");
+    assert!(first.contains("a click outside leaves"), "{first}");
     assert!(!first.contains("Sidebar position"));
 
     env.view.handle_key(key(KeyCode::Char('.')), None);
@@ -612,13 +612,13 @@ fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed
     assert_eq!(pending_notice_keys(), ["session.sidebar_position"]);
     let second = render_home_to_string(&mut env.view, 200, 24);
     assert!(second.contains("Sidebar position"), "{second}");
-    assert!(!second.contains("Open a Session with"));
+    assert!(!second.contains("a click outside leaves"));
 
     env.view.handle_key(key(KeyCode::Char('.')), None);
     assert!(pending_notice_keys().is_empty());
     let last = render_home_to_string(&mut env.view, 200, 24);
     assert!(!last.contains("Sidebar position"));
-    assert!(!last.contains("Open a Session with"));
+    assert!(!last.contains("a click outside leaves"));
 }
 
 #[test]
@@ -658,7 +658,7 @@ fn setting_notice_hides_while_live_send_captures_and_keys_do_not_dismiss_it_then
     env.view.live_send = Some(live_send_state("s1", "one", "aoe_one"));
 
     let live = render_home_to_string(&mut env.view, 200, 24);
-    assert!(!live.contains("Open a Session with"));
+    assert!(!live.contains("a click outside leaves"));
     assert!(dismiss_cell(&live).is_none());
     env.view.handle_key(key(KeyCode::Char('.')), None);
     assert_eq!(pending_notice_keys(), ["session.default_attach_mode"]);
@@ -672,7 +672,7 @@ fn setting_notice_hides_while_live_send_captures_and_keys_do_not_dismiss_it_then
     );
 
     let shown = render_home_to_string(&mut env.view, 200, 24);
-    assert!(shown.contains("Open a Session with"), "{shown}");
+    assert!(shown.contains("a click outside leaves"), "{shown}");
     env.view.handle_key(key(KeyCode::Char('.')), None);
     assert!(pending_notice_keys().is_empty());
 }

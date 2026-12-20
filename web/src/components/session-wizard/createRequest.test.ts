@@ -39,6 +39,7 @@ describe("buildCreateRequest pull_latest_image", () => {
 describe("buildCreateRequest body", () => {
   const worktreeSandbox: Partial<WizardData> = {
     path: "/repo",
+    tool: "claude",
     title: "T",
     group: "g",
     yoloMode: true,
