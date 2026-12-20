@@ -1,7 +1,7 @@
 // Structured view conversation surface. assistant-ui renders the thread shell;
 // state lives in AcpRuntime and is only fed to assistant-ui, never owned by it.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ThreadPrimitive } from "@assistant-ui/react";
 import { ChevronDown } from "lucide-react";
 
@@ -18,6 +18,7 @@ import type { AgentProfile } from "../../lib/agentProfile";
 import { queuedReason } from "./queuedReason";
 import { conversationFontSizeRem } from "../../lib/conversationFontSize";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
+import { openTranscript } from "../../lib/sendFailure";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
@@ -155,6 +156,8 @@ export function StructuredView(props: Props) {
     onOpenFileRef,
     fileRefSession,
   } = props;
+  const selected = props.selected ?? true;
+  useEffect(() => (selected ? openTranscript(sessionId) : undefined), [selected, sessionId]);
   const [showClearedTurns, setShowClearedTurns] = useState(false);
   const [toolDensity, toggleToolDensity] = useToolDensityPref();
   return (

@@ -175,13 +175,38 @@ describe("BannerStack", () => {
       addError("Failed to stop session");
       setServerDown(true);
     });
-    fireEvent.click(screen.getByRole("button", { name: "Failed to stop session" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show 2 errors" }));
     const rows = screen.getAllByRole("listitem").map((row) => row.textContent);
     expect(rows).toEqual([
       expect.stringMatching(/^Failed to stop session.*×2$/),
       expect.stringMatching(/^Network error in the nightly build/),
     ]);
+    // Each button says which error it is for, as its own name is the same in every row.
+    expect(
+      screen.getAllByRole("button", { name: "Dismiss error", description: "Failed to stop session" }),
+    ).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: "Open", description: "Network error in the nightly build" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "2 errors", expanded: true })).toBeTruthy();
     act(() => setServerDown(false));
+  });
+
+  it("leaves an error from before an outage as the number, and shows one that came during it", () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    render(page());
+    act(() => {
+      addError("Failed to stop session");
+      setServerDown(true);
+      setServerDown(false);
+    });
+    expect([line(), count()]).toEqual([null, "1"]);
+    act(() => {
+      setServerDown(true);
+      addError("Session was not created");
+      setServerDown(false);
+    });
+    expect(line()).toContain("Session was not created");
   });
 
   it("lifts the line over a sheet that opens, and reads the page again only for a change that holds a dim", async () => {

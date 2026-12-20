@@ -16,6 +16,9 @@ let remaining: { error: AppError | null; ms: number } = { error: null, ms: 0 };
 const LIFTED =
   "fixed inset-x-0 top-[calc(var(--vv-offset-top,0px)+env(safe-area-inset-top))] z-[95] bg-surface-850 shadow-xl max-md:inset-x-3 max-md:mt-2 max-md:overflow-hidden max-md:rounded-xl max-md:border max-md:border-surface-700/60";
 
+/** The element that shows an error's message, which tells the buttons of one error from another's. */
+const messageId = (error: AppError) => `error-message-${error.id}`;
+
 const countLabel = (n: number) => `${n} ${n === 1 ? "error" : "errors"}`;
 
 /** What opens the list: the line, else the number on screen, since a phone's own page header hides the app's. */
@@ -81,12 +84,13 @@ function useDimmed(): boolean {
   return dimmed;
 }
 
-function CloseButton({ onClick }: { onClick: MouseEventHandler<HTMLButtonElement> }) {
+function CloseButton({ error, onClick }: { error: AppError; onClick: MouseEventHandler<HTMLButtonElement> }) {
   return (
     <button
       type="button"
       data-error-close
       aria-label="Dismiss error"
+      aria-describedby={messageId(error)}
       onClick={onClick}
       className="flex h-8 w-8 max-md:h-11 max-md:w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-text-secondary hover:bg-surface-700/50 hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
     >
@@ -95,11 +99,13 @@ function CloseButton({ onClick }: { onClick: MouseEventHandler<HTMLButtonElement
   );
 }
 
-function ActionButton({ error: { id, action } }: { error: AppError }) {
+function ActionButton({ error }: { error: AppError }) {
+  const { id, action } = error;
   if (!action) return null;
   return (
     <button
       type="button"
+      aria-describedby={messageId(error)}
       className={BUTTON_INLINE}
       onClick={() => {
         if (action.run() === false) return;
@@ -173,6 +179,7 @@ function Line({ lifted = false }: { lifted?: boolean }) {
         {/* A cut message opens the list, which shows it whole. */}
         <button
           type="button"
+          id={open ? undefined : messageId(newest)}
           data-error-anchor
           aria-expanded={open}
           onClick={toggle}
@@ -194,6 +201,7 @@ function Line({ lifted = false }: { lifted?: boolean }) {
         )}
         {!open && (
           <CloseButton
+            error={newest}
             onClick={() => {
               dismissError(newest.id);
               shrinkErrors();
@@ -223,7 +231,7 @@ function CountButton({ count, open }: { count: number; open: boolean }) {
       data-error-anchor
       data-testid="error-count"
       aria-expanded={open}
-      aria-label={`Show ${countLabel(count)}`}
+      aria-label={open ? countLabel(count) : `Show ${countLabel(count)}`}
       onFocus={noteFocusBefore}
       onClick={() => setErrorsOpen(!open)}
       className="relative flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 text-meta font-semibold tabular-nums text-status-error-text hover:bg-surface-700/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 max-md:h-10 max-md:min-w-11 max-md:justify-center max-md:rounded-full max-md:float-control max-md:after:absolute max-md:after:-inset-0.5"
@@ -289,7 +297,9 @@ function List({ errors }: { errors: readonly AppError[] }) {
         {errors.map((e) => (
           <li key={e.id} className="flex items-start gap-2 py-1.5 pl-3 pr-1.5">
             <div className="min-w-0 flex-1 py-1">
-              <p className="break-words text-[13px] md:text-body leading-snug text-text-primary">{e.message}</p>
+              <p id={messageId(e)} className="break-words text-[13px] md:text-body leading-snug text-text-primary">
+                {e.message}
+              </p>
               <p className="mt-0.5 text-meta text-text-secondary">
                 {new Date(e.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                 {e.count > 1 && <span className="font-semibold text-status-error-text"> · ×{e.count}</span>}
@@ -297,6 +307,7 @@ function List({ errors }: { errors: readonly AppError[] }) {
             </div>
             <ActionButton error={e} />
             <CloseButton
+              error={e}
               onClick={(click) => {
                 const closes = Array.from(ref.current!.querySelectorAll<HTMLElement>("[data-error-close]"));
                 const at = closes.indexOf(click.currentTarget);

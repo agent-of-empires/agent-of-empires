@@ -63,7 +63,11 @@ export const shrinkErrors = () => update({ line: false, open: false });
 onServerDownChange((down) => {
   if (!down) return;
   const since = Date.now() - DISCONNECT_NOTICE_MS;
-  update({ errors: log.errors.filter((e) => e.action || e.at < since || !e.message.startsWith("Network error")) });
+  update({
+    errors: log.errors.filter((e) => e.action || e.at < since || !e.message.startsWith("Network error")),
+    // What is left is old by the time the bar goes.
+    line: false,
+  });
 });
 
 const subscribe = (listener: () => void) => {

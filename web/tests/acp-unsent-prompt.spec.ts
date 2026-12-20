@@ -11,9 +11,10 @@ import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped } fro
 
 // The first send waits for `fail`, then is answered with `status`; later sends go to the mock, which answers them.
 // `history` opens on an earlier exchange, for a story that checks where its rows land.
-async function openSession(page: Page, title: string, status = 400, history = false) {
+async function openSession(page: Page, title: string, status = 400, history = false, otherTitle?: string) {
   const mock = await mockAcpSession(page, {
     title,
+    otherTitle,
     initialEvents: [
       { AcpSessionAssigned: { acp_session_id: "acp-story" } },
       ...(history
@@ -103,4 +104,23 @@ test("a send that may have reached the Daemon stays in the transcript, not confi
   await expect(transcript.getByText("fix the flaky build")).toHaveCount(1);
   await expect(page.getByTestId("user-message-not-sent")).toHaveCount(0);
   await expect(composer).toHaveValue("");
+  await expect(page.getByTestId("error-line")).toHaveCount(0);
+});
+
+test("a send that fails after the user left the Session is named in the error bar, which leads back to it", async ({
+  page,
+}) => {
+  const { composer, sent, fail } = await openSession(page, "Fix the login page", 500, false, "Write the docs");
+  await composer.fill("fix the flaky build");
+  await composer.press("Enter");
+  await sent;
+  await page.getByRole("link", { name: /Write the docs/ }).click();
+  await expect(page).toHaveURL(/-other$/);
+  fail();
+  const line = page.getByTestId("error-line");
+  await expect(line).toContainText("Message to “Fix the login page” failed");
+  await line.getByRole("button", { name: "Open session" }).click();
+  await expect(page).toHaveURL(/\/session\/sess-1$/);
+  await expect(page.getByTestId("user-message-send-failure")).toHaveText("Error 500: the worker went away");
+  await expect(line).toHaveCount(0);
 });
