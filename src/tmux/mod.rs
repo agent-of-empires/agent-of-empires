@@ -216,6 +216,14 @@ fn socket_from_config_name(name: Option<String>) -> Option<TmuxSocket> {
     Some(TmuxSocket::Name(trimmed))
 }
 
+/// A directory that outlives any session worktree, used as the tmux client's
+/// cwd. The first tmux command starts the server, which inherits this cwd and
+/// keeps it; if it points into a worktree that is later purged, tmux silently
+/// ignores `-c` for every new pane on that server.
+fn tmux_client_cwd() -> Option<PathBuf> {
+    crate::session::get_app_dir().ok().or_else(dirs::home_dir)
+}
+
 /// A `tmux` [`Command`] preconfigured with this build's socket flag (`-S` for a
 /// path, `-L` for a name) when one applies. Every tmux invocation in aoe MUST
 /// go through this so all commands hit the same server; a raw
@@ -233,6 +241,9 @@ pub fn tmux_command() -> Command {
             cmd.arg("-L").arg(name);
         }
         None => {}
+    }
+    if let Some(cwd) = tmux_client_cwd() {
+        cmd.current_dir(cwd);
     }
     // The first command starts the server, which gives its environment to every pane and keeps
     // the descriptors it inherits.
@@ -5018,6 +5029,18 @@ pub(crate) mod tests {
         assert_eq!(args.first().map(|a| a.to_str().unwrap()), Some("-S"));
         assert!(args.get(1).is_some(), "socket path arg present");
         assert_eq!(cmd.get_program().to_str(), Some("tmux"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn tmux_command_pins_cwd_to_app_dir() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let expected = crate::session::get_app_dir().unwrap();
+        assert_eq!(
+            tmux_command().get_current_dir(),
+            Some(expected.as_path()),
+            "tmux server must not inherit the caller's cwd"
+        );
     }
 
     #[test]
