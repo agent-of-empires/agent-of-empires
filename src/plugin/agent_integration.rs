@@ -969,6 +969,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ("model", &launch.model_flag),
             ("session name", &launch.session_name_flag),
             ("cheap model", &launch.oneshot_cheap_model),
+            ("resume command", &launch.resume_command),
         ] {
             if let Some(flag) = flag {
                 flags.push(format!("{name} {}", display_command(flag)));
@@ -2556,7 +2557,7 @@ contains = "working"
 id = "acme.capture"
 name = "Capture"
 version = "1.0.0"
-api_version = 52
+api_version = 63
 [[agent_integrations]]
 tool = "example-helper"
 command = "TOKEN=local example-helper --flag"
@@ -2565,6 +2566,7 @@ oneshot_flag = "-p"
 model_flag = "--model"
 session_name_flag = "--label"
 oneshot_cheap_model = "tiny"
+resume_command = "/resume {id}"
 aliases = ["other-helper"]
 [agent_integrations.launch.yolo]
 kind = "flag"
@@ -2608,6 +2610,11 @@ deny = [{ kind = "literal", value = "n" }]
                 assert_eq!(definition.oneshot_model_flag(), Some("--model"));
                 assert_eq!(definition.session_name_flag, Some("--label"));
                 assert_eq!(definition.oneshot_cheap_model(), Some("tiny"));
+                assert_eq!(
+                    definition.resume_command_for("abc-1").as_deref(),
+                    Some("/resume abc-1")
+                );
+                assert_eq!(definition.resume_command_for("a b; rm"), None);
                 let capture = definition.session_support.unwrap().capture.unwrap();
                 assert_eq!(capture.backend, crate::agents::SessionCaptureBackend::Omp);
                 assert_eq!(

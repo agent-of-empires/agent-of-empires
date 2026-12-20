@@ -435,6 +435,8 @@ pub struct AgentDef<'a> {
     pub model_flag: Option<&'a str>,
     pub session_name_flag: Option<&'a str>,
     pub oneshot_cheap_model: Option<&'a str>,
+    /// In-session command template reopening a prior conversation, with one `{id}`.
+    pub resume_command: Option<&'a str>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
@@ -641,6 +643,7 @@ pub(crate) const fn agent(
         model_flag: None,
         session_name_flag: None,
         oneshot_cheap_model: None,
+        resume_command: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
@@ -748,6 +751,7 @@ static AGENTS: &[AgentDef<'static>] = &[
             deny: &[KeyToken::Literal("d")],
         }),
         display_name: "Codex",
+        resume_command: Some("/resume {id}"),
         ..agent("codex", "codex", "npm install -g @openai/codex")
     },
     AgentDef {
@@ -1066,6 +1070,18 @@ impl AgentDef<'_> {
     /// Stable, non-dated aliases only: AoE pins no CLI version.
     pub fn oneshot_cheap_model(&self) -> Option<&str> {
         self.oneshot_cheap_model
+    }
+
+    /// The declared resume command for `prior_session_id`, or `None` when the agent declares
+    /// none or the id is not safe to show as a command.
+    pub fn resume_command_for(&self, prior_session_id: &str) -> Option<String> {
+        let safe = !prior_session_id.is_empty()
+            && prior_session_id.len() <= 128
+            && prior_session_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'));
+        let template = self.resume_command.filter(|_| safe)?;
+        Some(template.replacen("{id}", prior_session_id, 1))
     }
 
     /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
@@ -1577,6 +1593,11 @@ pub fn labels_for(tool: &str) -> Option<(String, String)> {
         std::iter::empty(),
     )?
     .with_definition(|agent| (agent.display_name.to_owned(), agent.install_hint.to_owned()))
+}
+
+/// The resume command for `tool`'s prior conversation `sid`, when declared and safe to show.
+pub fn resume_command(tool: &str, sid: &str) -> Option<String> {
+    get_agent(tool)?.resume_command_for(sid)
 }
 
 pub fn get_agent(name: &str) -> Option<&'static AgentDef<'static>> {

@@ -14,6 +14,7 @@ oneshot_flag = "-p"
 model_flag = "--model"
 session_name_flag = "--name"
 oneshot_cheap_model = "haiku"
+resume_command = "/resume {id}"
 instruction_flag = "--append-system-prompt {}"
 install_hint = "npm install -g @anthropic-ai/claude-code"
 send_keys_enter_delay_ms = 150
