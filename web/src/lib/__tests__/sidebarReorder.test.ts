@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { dropTargetAmongSiblings, keepUnshown, moveInShown, type ListRow } from "../sidebarReorder";
+import { dropTargetAmongSiblings, keepUnshown, moveInShown, withShown, type ListRow } from "../sidebarReorder";
 
 it("keeps each saved id the screen lacks after its saved predecessor", () => {
   for (const [shown, saved, expected] of [
@@ -63,4 +63,11 @@ it("drops a row on the sibling that holds the row under it, and a child outside 
   expect(target("B", "P")).toBeUndefined();
   expect(target("P", "P")).toBeUndefined();
   expect(target("missing")).toBeUndefined();
+});
+
+it("puts the shown rows the saved order lacks before the first shown row it lists, leaving the rest in place", () => {
+  expect(withShown(["a", "b", "pin"], ["n", "a", "b"])).toEqual(["n", "a", "b", "pin"]);
+  expect(withShown(["pin", "a"], ["n", "m", "a"])).toEqual(["pin", "n", "m", "a"]);
+  expect(withShown(["pin"], ["n"])).toEqual(["pin", "n"]);
+  expect(withShown(["a", "b"], ["b", "a"])).toEqual(["a", "b"]);
 });

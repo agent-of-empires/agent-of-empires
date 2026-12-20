@@ -43,6 +43,17 @@ export function moveInShown(
   return saved.map((id) => (inShown.has(id) ? (moved[next++] ?? id) : id));
 }
 
+/** `saved` with each id of `shown` it lacks put just before the first one it lists, in their order on screen, so
+ *  `moveInShown` has a place for every shown row and every other row keeps its own. */
+export function withShown(saved: readonly string[], shown: readonly string[]): string[] {
+  const missing = shown.filter((id) => !saved.includes(id));
+  if (missing.length === 0) return [...saved];
+  const at = saved.findIndex((id) => shown.includes(id));
+  const out = [...saved];
+  out.splice(at < 0 ? out.length : at, 0, ...missing);
+  return out;
+}
+
 /** A row of one header's list as the drag sees it. */
 export interface ListRow {
   key: string;

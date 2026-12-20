@@ -190,6 +190,27 @@ test.describe("nested child rows", () => {
       .toEqual(["other", "parent", "first", "second"]);
   });
 
+  test("a parent dropped among its own children stays put", async ({ page }) => {
+    const sessions: MockSessionInput[] = [
+      { id: "s-a", title: "first", project_path: "/tmp/repo", branch: "a" },
+      { id: "s-p", title: "parent", project_path: "/tmp/repo", branch: "p" },
+      { id: "s-c", title: "child", project_path: "/tmp/repo", branch: "c", fields: { parent_session_id: "s-p" } },
+    ];
+    const handle = await openDesktop(page, sessions);
+    await expect.poll(() => readVisibleSessionTitles(page), { timeout: 8_000 }).toEqual(["first", "parent", "child"]);
+    const wrappers = page.locator(WRAPPERS);
+    const from = (await wrappers.nth(1).boundingBox())!;
+    const to = (await wrappers.nth(2).boundingBox())!;
+    const x = to.x + to.width - 4;
+    await page.mouse.move(x, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.waitForTimeout(250);
+    await page.mouse.move(x, to.y + to.height / 2, { steps: 12 });
+    await page.mouse.up();
+    await expectNoOrderingPut(page, handle, 300);
+    expect(await readVisibleSessionTitles(page)).toEqual(["first", "parent", "child"]);
+  });
+
   test("a child dropped beside a row that is not its sibling stays put and says why", async ({ page }) => {
     const handle = await openDesktop(page, nested());
     await expect.poll(() => readVisibleSessionTitles(page), { timeout: 8_000 }).toEqual(["other", "parent", "child"]);

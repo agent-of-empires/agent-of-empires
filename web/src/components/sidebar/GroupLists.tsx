@@ -185,6 +185,8 @@ function SidebarDnd({ drag, children }: { drag: DragOptions; children: ReactNode
         reportInfo("A child session moves only among its siblings");
         return;
       }
+      // A parent dropped among its own children, or a child among its own, lands where it already is.
+      if (target?.workspaceId === from.workspaceId) return;
       // Pinned rows show above the rest whatever their saved place, so they take no part in reading the drop.
       const shown = rows.filter((r) => !r.pinned).map((r) => r.workspaceId);
       drag.onMoveWorkspace(from.workspaceId, target?.workspaceId ?? to.workspaceId, after, shown);

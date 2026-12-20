@@ -100,4 +100,19 @@ describe("nestChildRows", () => {
       ["c", 0],
     ]);
   });
+  it("nests a row of several Sessions only when they all name the same parent", () => {
+    const row = (id: string, ...parents: (string | null)[]) =>
+      ({
+        key: id,
+        workspace: { id, sessions: parents.map((p, n) => ({ id: `${id}-${n}`, parent_session_id: p })) },
+      }) as unknown as SidebarWorkspaceView;
+    expect(
+      shape([row("p", null), row("mixed", null, "p-0"), row("reversed", "p-0", null), row("both", "p-0", "p-0")]),
+    ).toEqual([
+      ["p", 0],
+      ["both", 1],
+      ["mixed", 0],
+      ["reversed", 0],
+    ]);
+  });
 });

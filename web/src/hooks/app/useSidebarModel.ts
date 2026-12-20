@@ -26,7 +26,7 @@ import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../../lib/safeStorage";
 import { loadedFocusSessionId } from "../../lib/sessionRoute";
 import { reportInfo, toastBus } from "../../lib/toastBus";
-import { keepUnshown, moveId, moveInShown, orderStartingWith } from "../../lib/sidebarReorder";
+import { keepUnshown, moveId, moveInShown, orderStartingWith, withShown } from "../../lib/sidebarReorder";
 import { workspaceComparator, type PluginSortContext } from "../../lib/sidebarSort";
 import {
   GROUP_BY_FEATURE,
@@ -646,7 +646,7 @@ export function useSidebarModel({
    *  dragged row's list, in the order the drop was made in. */
   const moveWorkspace = useCallback(
     (activeId: string, overId: string, after: boolean, shown?: readonly string[]) => {
-      if (refuseWhileSaving()) return;
+      if (activeId === overId || refuseWhileSaving()) return;
       reportFeatureUse("row_reorder");
       // Moving next to a row the order does not list yet needs it listed.
       if (frozen) {
@@ -658,9 +658,7 @@ export function useSidebarModel({
       // direction on screen: move the row there, then give the rows back their saved places.
       const ids = [...new Set(shown ?? [])];
       if (ids.includes(activeId) && ids.includes(overId)) {
-        // A row the saved order does not list yet takes its place on screen.
-        const base = ids.every((id) => workspaceOrdering.includes(id)) ? workspaceOrdering : onScreenOrder().order;
-        commit({ order: moveInShown(base, ids, activeId, overId, after) });
+        commit({ order: moveInShown(withShown(workspaceOrdering, ids), ids, activeId, overId, after) });
         return;
       }
       const listed = workspaceOrdering.includes(activeId) && workspaceOrdering.includes(overId);

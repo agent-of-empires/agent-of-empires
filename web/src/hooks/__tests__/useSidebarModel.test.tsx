@@ -497,6 +497,34 @@ describe("the shared Custom order", () => {
     expect(writes).toEqual([{ method: "PUT", body: { order: ["/r/beta::y", "/r/beta::x", "/r/beta::pin"] } }]);
   });
 
+  it("keeps a pinned row's saved place when a row of the list is not saved yet", async () => {
+    const a = row("a", "/r/beta", "a");
+    const b = row("b", "/r/beta", "b");
+    const pin = { ...row("pin", "/r/beta", "pin"), pinned_at: "2026-12-17T00:00:00Z" };
+    const fresh = row("n", "/r/beta", "new");
+    daemon.sessions = [a, b, pin, fresh];
+    daemon.workspace_ordering = [a, b, pin].map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    const { result } = mount();
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::pin", "/r/beta::n", "/r/beta::a", "/r/beta::b"]));
+    await act(async () =>
+      result.current.model.moveWorkspace("/r/beta::b", "/r/beta::a", false, ["/r/beta::n", "/r/beta::a", "/r/beta::b"]),
+    );
+    expect(writes).toEqual([
+      { method: "PUT", body: { order: ["/r/beta::n", "/r/beta::b", "/r/beta::a", "/r/beta::pin"] } },
+    ]);
+  });
+
+  it("saves nothing when a drop lands on the dragged row itself", async () => {
+    const { result } = mount();
+    await waitFor(() => expect(rows(result)).toEqual(["/r/beta::b2", "/r/beta::b1", "/r/Alpha::a1"]));
+    await act(async () =>
+      result.current.model.moveWorkspace("/r/beta::b1", "/r/beta::b1", true, ["/r/beta::b2", "/r/beta::b1"]),
+    );
+    expect(writes).toEqual([]);
+  });
+
   it("a header drag keeps the place of a saved repository with no header", async () => {
     daemon.repository_order = ["/r/beta", "/r/gone", "/r/Alpha"];
     const { result } = mount();

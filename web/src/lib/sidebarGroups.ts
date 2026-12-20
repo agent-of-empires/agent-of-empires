@@ -47,7 +47,10 @@ export function nestChildRows(views: SidebarWorkspaceView[], rollUp = false): Si
   const children = new Map<SidebarWorkspaceView, SidebarWorkspaceView[]>();
   const roots: SidebarWorkspaceView[] = [];
   for (const v of views) {
-    const parentId = v.workspace.sessions[0]?.parent_session_id;
+    // Sessions of one worktree share a row: it nests only when they all name the same parent, so a row never brings
+    // an unrelated Session under a parent.
+    const parents = new Set(v.workspace.sessions.map((s) => s.parent_session_id ?? null));
+    const parentId = parents.size === 1 ? [...parents][0] : undefined;
     const parent = parentId ? bySession.get(parentId) : undefined;
     const nests = parent && parent !== v && nestable(v.workspace) && nestable(parent.workspace);
     if (nests) children.set(parent, [...(children.get(parent) ?? []), v]);
