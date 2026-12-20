@@ -9,14 +9,18 @@ Each moves independently.
 | Version | Where | Meaning |
 |---|---|---|
 | Manifest `api_version` | plugin manifest | What the plugin may declare. |
-| Proxy protocol version | `_meta.aoe.proxy.protocol_version` | The proxy process and hello contract. Core speaks `1`. |
+| Proxy protocol version | `_meta.aoe.proxy.protocol_version` | The proxy process and hello contract. Core speaks `2`. |
 | Primitive schema version | `_meta.aoe.v`, `_meta.aoe.proxy.primitive_schema_version` | The shape of the primitives below. Core speaks `3`. |
 
 A frame or hello naming a version core does not speak is rejected. Every primitive rejects unknown fields, so adding a primitive or a field to one bumps the primitive schema version. Core speaks only the current one.
 
 ## Hello
 
-A proxy adds `_meta.aoe.proxy = {plugin_id, protocol_version, primitive_schema_version}` to the `initialize` response, next to the adapter's own unchanged `agent_info`. No hello means a plain ACP agent: it is not held to this contract and a malformed `_meta.aoe` from it is ignored. A launched proxy that sends no hello, a different `plugin_id`, or an `agent_info` outside its declared compat is an invalid hello. Under the `refuse` failure policy that refuses the session with `StartupErrorDetail::InvalidProxyHello`; under `neutral_boot` the supervisor relaunches once without the proxy and posts a notice.
+A proxy adds `_meta.aoe.proxy = {plugin_id, protocol_version, primitive_schema_version, handles}` to the `initialize` response, next to the adapter's own unchanged `agent_info`. No hello means a plain ACP agent: it is not held to this contract and a malformed `_meta.aoe` from it is ignored. A launched proxy that sends no hello, a different `plugin_id`, or an `agent_info` outside its declared compat is an invalid hello. Under the `refuse` failure policy that refuses the session with `StartupErrorDetail::InvalidProxyHello`; under `neutral_boot` the supervisor relaunches once without the proxy and posts a notice.
+
+`handles` is required: the set of `parent_tool_call`, `memory_recall`, `ephemeral`, `wakeup`, `monitor` and `background_task` the proxy owns for the connection. An empty set is legal and hands everything to core. For each primitive in the set, core skips its own agent-specific parsing of that data, such as Claude's `_meta.claudeCode` fields or tool results, and the plugin owns the result, so a primitive it claims but does not emit is missing. A primitive left out keeps core's fallback.
+
+A proxy that claims a primitive on a `tool_call` must rewrite the adapter's frame in place with `_meta.aoe` and must not replay the `tool_call` body as a separate annotation, or the call starts twice. `wakeup`, `background_task` and `monitor` are known only after the call, so anchor them to a later frame with `after_adapter_sequence`. A proxy that claims `wakeup` covers the pending window with a `lease`, since core no longer arms its between-prompt watchdog from the tool call.
 
 ## Envelope
 
