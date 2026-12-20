@@ -5890,7 +5890,7 @@ api_version = 36
                  mounts = [{{ host_path = \".cloud/creds.json\", container_path = \".cloud/creds.json\" }}]\n"
             )
         };
-        for (id, tool, secrets) in [("acme.x", "xagent", false), ("aoe.claude", "claude", true)] {
+        for (id, tool, secrets) in [("acme.x", "helper", false), ("aoe.claude", "claude", true)] {
             let registry = test_registry(&[(manifest(id, tool), true)]);
             let providers = registry_agent_providers(registry, tool, std::iter::empty());
             let [provider] = providers.as_slice() else {
@@ -5925,7 +5925,7 @@ api_version = 36
             .insert("my-x".into(), "claude --model x".into());
         let command = Some("claude --model x");
         for stored in [command, Some("claude --model y")] {
-            assert!(session_agent_providers("xagent", stored, &session).is_empty());
+            assert!(session_agent_providers("helper", stored, &session).is_empty());
         }
         assert!(!session_agent_providers("my-x", command, &session).is_empty());
     }
