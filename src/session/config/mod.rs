@@ -2757,6 +2757,19 @@ pub struct WebConfig {
     )]
     pub auto_open_plugin_panes: bool,
 
+    /// Show how many Sessions need attention on the dashboard's sidebar button
+    /// and on the sidebar's headers.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Show counts in the sidebar",
+        widget = "toggle",
+        web_only,
+        web_tab = "layout",
+        global_only,
+        summary = "How many Sessions need you, on the sidebar button and headers. The Needs you chip and a folded Group's count stay."
+    )]
+    pub show_sidebar_counts: bool,
+
     /// When the phone key row shows in the live terminal: always, or only
     /// while the soft keyboard is open.
     #[serde(default)]
@@ -2793,6 +2806,7 @@ impl Default for WebConfig {
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
+            show_sidebar_counts: true,
             mobile_key_bar: MobileKeyBar::default(),
         }
     }

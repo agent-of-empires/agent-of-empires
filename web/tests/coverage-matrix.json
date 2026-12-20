@@ -1768,14 +1768,15 @@
       "specs": [
         "src/components/__tests__/SidebarGroupHeader.test.tsx",
         "src/lib/__tests__/sidebarSort.test.ts",
-        "src/hooks/useNeedsYouCount.test.tsx"
+        "src/hooks/useNeedsYouCount.test.tsx",
+        "tests/sidebar-waiting.spec.ts"
       ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/RowBadges.tsx",
         "web/src/lib/sidebarCounts.ts"
       ],
-      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. A per-browser switch in Layout hides the counts on the headers and the sidebar toggle."
+      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. `web.show_sidebar_counts` hides the counts on the headers and the sidebar toggle."
     },
     {
       "id": "sidebar.group-expand",

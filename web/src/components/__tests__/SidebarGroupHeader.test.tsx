@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { SidebarGroupHeader } from "../sidebar/SidebarGroupHeader";
-import { setSidebarCountsShown } from "../../lib/sidebarCounts";
 import type { SidebarGroup } from "../../lib/sidebarGroups";
 import type { SessionStatus, Workspace } from "../../lib/types";
 import { makeSession, makeWorkspace } from "./fixtures";
@@ -124,16 +123,6 @@ describe("SidebarGroupHeader", () => {
       fireEvent.mouseEnter(screen.getByTestId("sidebar-group-attention-badge").parentElement!);
       expect(screen.getByRole("tooltip").textContent).toBe(tooltip);
     }
-  });
-
-  it("keeps only a folded Group's plain count while sidebar counts are off", () => {
-    act(() => setSidebarCountsShown(false));
-    renderHeader({ group: group({ workspaces: views(workspace("a", ["Waiting", "Error"])), collapsed: true }) });
-    expect(screen.queryByTestId("sidebar-group-attention-badge")).toBeNull();
-    expect(screen.queryByTestId("sidebar-group-waiting-badge")).toBeNull();
-    expect(text("sidebar-group-session-count")).toBe("(2)");
-    act(() => setSidebarCountsShown(true));
-    expect(text("sidebar-group-attention-badge")).toBe("1");
   });
 
   it("offers 'Edit settings' for the synthetic Scratch group despite capabilities.create being 'generic'", () => {
