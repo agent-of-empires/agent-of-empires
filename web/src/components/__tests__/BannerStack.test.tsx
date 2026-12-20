@@ -64,7 +64,7 @@ import { BannerStack as Stack } from "../BannerStack";
 import { ErrorAnnouncer, ErrorCount } from "../ErrorBar";
 import { SandboxImageProvider } from "../SandboxImageProvider";
 import { setServerDown } from "../../lib/connectionState";
-import { addError, clearErrors } from "../../lib/errorLog";
+import { addError, clearErrors, setErrorsOpen } from "../../lib/errorLog";
 
 function BannerStack(props: Partial<Parameters<typeof Stack>[0]>) {
   return (
@@ -207,6 +207,11 @@ describe("BannerStack", () => {
       setServerDown(false);
     });
     expect(line()).toContain("Session was not created");
+    // Dismissing the newer one in the list leaves the older one as the number.
+    fireEvent.click(screen.getByRole("button", { name: "2 errors" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss error", description: "Session was not created" }));
+    act(() => setErrorsOpen(false));
+    expect([line(), count()]).toEqual([null, "1"]);
   });
 
   it("lifts the line over a sheet that opens, and reads the page again only for a change that holds a dim", async () => {

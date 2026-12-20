@@ -156,8 +156,8 @@ export function StructuredView(props: Props) {
     onOpenFileRef,
     fileRefSession,
   } = props;
-  const selected = props.selected ?? true;
-  useEffect(() => (selected ? openTranscript(sessionId) : undefined), [selected, sessionId]);
+  const inView = props.active ?? true;
+  useEffect(() => (inView ? openTranscript(sessionId) : undefined), [inView, sessionId]);
   const [showClearedTurns, setShowClearedTurns] = useState(false);
   const [toolDensity, toggleToolDensity] = useToolDensityPref();
   return (

@@ -7,7 +7,15 @@ import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
 import { composer as composerBox } from "./helpers/acp";
-import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMock";
+import {
+  agentMessageChunk,
+  mockAcpSession,
+  openStructuredSession,
+  stopped,
+  waitForComposerConnected,
+} from "./helpers/acpMock";
+import { pickPhoneView } from "./helpers/phoneViews";
+import { iPhone13 } from "./helpers/viewports";
 
 // The first send waits for `fail`, then is answered with `status`; later sends go to the mock, which answers them.
 // `history` opens on an earlier exchange, for a story that checks where its rows land.
@@ -118,9 +126,31 @@ test("a send that fails after the user left the Session is named in the error ba
   await expect(page).toHaveURL(/-other$/);
   fail();
   const line = page.getByTestId("error-line");
-  await expect(line).toContainText("Message to “Fix the login page” failed");
+  await expect(line).toContainText("Message to “Fix the login page” not confirmed");
   await line.getByRole("button", { name: "Open session" }).click();
   await expect(page).toHaveURL(/\/session\/sess-1$/);
   await expect(page.getByTestId("user-message-send-failure")).toHaveText("Error 500: the worker went away");
   await expect(line).toHaveCount(0);
+});
+
+test.describe("on a phone", () => {
+  test.use(iPhone13);
+
+  test("a send that fails behind the terminal is in the error bar until its transcript is back", async ({ page }) => {
+    const { composer, sent, fail, transcript } = await openSession(page, "Fix the login page", 400);
+    await page.route("**/api/sessions/*/terminal*", (r) => r.fulfill({ status: 200, body: "" }));
+    await waitForComposerConnected(page);
+    await composer.fill("fix the flaky build");
+    await page.getByRole("button", { name: "Send message" }).click();
+    await sent;
+    await pickPhoneView(page, "Terminal");
+    await expect(transcript).not.toBeVisible();
+    fail();
+    const line = page.getByTestId("error-line");
+    await expect(line).toContainText("Message to “Fix the login page” failed");
+    await expect(line.getByRole("button", { name: "Open session" })).toHaveCount(0);
+    await pickPhoneView(page, "Agent");
+    await expect(page.getByText(/Could not send prompt \(400\)/)).toBeVisible();
+    await expect(line).toHaveCount(0);
+  });
 });

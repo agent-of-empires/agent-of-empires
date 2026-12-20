@@ -689,7 +689,7 @@ function AppContent({
   // A failed Trash read leaves the opened session unread: not settled, and not gone either.
   const openedSessionUnread = !openedSessionSettled && trashError;
 
-  useSendFailures(sessions);
+  useSendFailures(sessions, activeSessionId);
 
   // What this window notices: a focus-mode window ignores every other session's attention and sounds.
   const windowSessions = useMemo(() => noticedSessions(sessions, focusSessionId), [sessions, focusSessionId]);
