@@ -1443,6 +1443,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | `404` | `{"error": "not_found"}` | No session with that id |
 | `409` | `{"error": "session_not_running"}` | Session exists but the tmux pane is gone |
 | `409` | `{"error": "resume_failed", "message": "...", "resume_session_id": "..."}` | Auto-revive tried to resume a stored conversation, but the pane exited during the probe. The ID and failure marker are preserved in this call; the next default revival can start fresh. |
+| `409` | `{"error": "restored_shell_collision", "message": "..."}` | Automatic recovery could not safely free the managed tmux name. No input was sent. |
 | `409` | `{"error": "session_transient", "status": "..."}` | Session is mid-lifecycle and cannot accept input yet |
 | `409` | `{"error": "input_line_busy", "message": "..."}` | Claude Code's or Antigravity CLI's input box held text a person typed and had not sent for the whole 3 s wait, so nothing was typed. See below. |
 | `409` | `{"error": "agent_blocked", "message": "..."}` | The agent's plugin integration declares a blocked marker and its screen matched one, so nothing was typed. Answer the dialog in the terminal, then send the prompt. |
@@ -1485,6 +1486,16 @@ curl -sS -X POST \
   -d '{"message":"summarize the failing test"}' \
   "http://localhost:8080/api/sessions/abc123/send"
 ```
+
+### Restored shells on Start, Ensure Agent and Send
+
+With tmux 3.5 or later, the Daemon can rename a verified idle shell in a
+single detached pane, then continue normal conversation resume and readiness
+checks. The original request needs no separate action. The shell keeps its
+process and scrollback. Send with `revive: false` does not request recovery.
+
+On `409` with `aoe-error-code: restored_shell_collision`, ask the user to
+inspect the pane before choosing Restart. Never restart automatically.
 
 ## GET /api/sessions/{id}/output
 
@@ -1605,17 +1616,6 @@ mutation or input fallback until explicit reconnection supplies a fresh
 snapshot. Retained state serves reconciliation fences, not stale display.
 An independent native tmux client attached before connection loss remains
 attached; stopping the Daemon does not revoke that client's tmux access.
-
-### Restored shells
-
-When Start, Ensure Agent, or Send needs to launch a managed agent, the Daemon
-can rename a verified, detached shell that occupies the managed tmux name.
-The original request continues through normal conversation resume and readiness
-checks. Clients do not need a separate request or receipt for the rename.
-The shell stays running and receives no input from the request. If the Daemon
-cannot safely identify or move the shell, it returns `409` with
-`aoe-error-code: restored_shell_collision`. Clients should ask the user to
-inspect the pane before choosing Restart, never restart automatically.
 
 ## Native mutation completion
 

@@ -664,17 +664,20 @@ fn observe_pane_target(
     pane: &str,
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> Result<(crate::session::LegacyToolObservation, PaneProbe, bool)> {
+    // A display-message probe would run after-display-message before hook admission.
+    anyhow::ensure!(is_pane_id(pane), crate::tmux::InputTargetChanged);
     command.args([
-        "display-message",
-        "-p",
+        "list-panes",
+        "-s",
         "-t",
-        &format!("={session_name}:.{pane}"),
-        PHYSICAL_PANE_FORMAT,
+        &format!("={session_name}:"),
+        "-F",
+        &format!("#{{?#{{==:#{{pane_id}},{pane}}},{PHYSICAL_PANE_FORMAT},}}"),
     ]);
     let output = deadline.run(&mut command)?;
     anyhow::ensure!(output.status.success(), "physical pane inspection failed");
     let (observed, state, command, protected) = parse_physical_pane(
-        std::str::from_utf8(&output.stdout)?,
+        std::str::from_utf8(&output.stdout)?.trim_start_matches(['\r', '\n']),
         session_name,
         Some(pane),
     )?;

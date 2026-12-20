@@ -38,11 +38,11 @@ the preview and input stay on that one pane, even in a split window.
 Agent clipboard writes are not forwarded until you leave pinned Live Send.
 
 If tmux restores a shell in place of the agent, **Open**, **Start**, and
-**Send** automatically move the shell to another tmux name when AoE can verify
-it is safe. The shell keeps running. AoE resumes the existing conversation
-and sends input only to the ready agent. If AoE cannot safely move the shell,
-inspect the pane before choosing **Restart**. Restart can discard work in the
-pane.
+**Send** can recover automatically on tmux 3.5 or later. AoE checks that the
+shell is idle, alone and detached, then renames its tmux session and resumes
+the agent normally. Find the preserved shell with `tmux list-sessions` on the
+same socket under `restored-shell-<server-pid>-<shell-pid>`. If AoE refuses,
+inspect the pane before choosing **Restart**. Restart can discard work in it.
 
 Mouse input is forwarded when the pane on screen is a full-screen app that asked for it, so clicks, drags, and the wheel reach tools like lazygit and yazi, and an agent that tracks the pointer receives hover motion. Hold `Shift` to bypass forwarding and use AoE's own selection and copy.
 

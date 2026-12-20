@@ -1586,7 +1586,14 @@ fn read_agent_pane_metadata(
     let mut command = match server {
         Some(server) => {
             let mut command = tmux_query_command_for_socket(&server.socket);
-            command.args(["display-message", "-p", "-t", &target, "#{pid}", ";"]);
+            command.args([
+                "list-panes",
+                "-t",
+                &target,
+                "-F",
+                "#{?pane_active,#{pid},}",
+                ";",
+            ]);
             command
         }
         None => tmux_query_command(),
@@ -1603,7 +1610,7 @@ fn read_agent_pane_metadata(
     anyhow::ensure!(output.status.success(), "agent pane inspection failed");
     let mut rows = std::str::from_utf8(&output.stdout)?;
     if let Some(server) = server {
-        let Some((pid, panes)) = rows.split_once('\n') else {
+        let Some((pid, panes)) = rows.trim_start_matches('\n').split_once('\n') else {
             return Ok(None);
         };
         if pid.trim().parse::<u32>().ok() != Some(server.pid)

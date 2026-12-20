@@ -143,7 +143,7 @@ fn assert_restored_shell_recovery(name: &str, action: impl FnOnce(&mut TuiTestHa
             .ok_or_else(|| format!("expected one relaunch: {launches}"))
     });
     wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
-        let screen = h.capture_session_screen(&target);
+        let screen = restored_shell_tmux(&h, &["capture-pane", "-p", "-t", &target]);
         screen
             .contains(RECOVERY_INPUT)
             .then_some(())
@@ -155,7 +155,7 @@ fn assert_restored_shell_recovery(name: &str, action: impl FnOnce(&mut TuiTestHa
     );
     assert!(aside.starts_with("restored-shell-"), "{aside}");
     assert_eq!(pane_identity(&h, &pane), identity);
-    let preserved = h.capture_session_screen(&pane);
+    let preserved = restored_shell_tmux(&h, &["capture-pane", "-p", "-t", &pane]);
     assert!(
         preserved.contains("Synthetic restored shell"),
         "{preserved}"
