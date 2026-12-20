@@ -26,6 +26,7 @@ mod sandbox_login;
 pub(crate) mod sessions;
 mod setup;
 mod skills;
+mod speech;
 mod suggestions;
 #[cfg(test)]
 pub(crate) mod suggestions_tests;
@@ -122,6 +123,7 @@ pub use suggestions::{
 };
 pub(crate) use suggestions::{push_agent_suggestion, spawn_auto_start};
 
+pub use speech::{delete_speech, get_speech, get_speech_models, put_speech, transcribe_speech};
 pub use system::{
     apply_cityhall_bundle, browse_filesystem, create_profile, default_profile, delete_profile,
     dismiss_update, docker_status, filesystem_home, get_about, get_agent_default_model,
@@ -808,6 +810,11 @@ mod tests {
                 "edit_skill",
                 "sync_skills",
             ],
+        ),
+        (
+            "speech.rs",
+            include_str!("speech.rs"),
+            &["delete_speech", "put_speech", "transcribe_speech"],
         ),
         (
             "groups.rs",

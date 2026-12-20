@@ -155,6 +155,16 @@ pub enum ApiErrorCode {
     ReportChanged,
     DaemonRestartUnavailable,
     DaemonRestartFailed,
+    SpeechNotConfigured,
+    /// Not an address, or one that would carry a key over the internet without TLS.
+    SpeechAddressRefused,
+    SpeechSignInRefused,
+    SpeechUnreachable,
+    /// The Speech server answered, but not with a transcript.
+    SpeechFailed,
+    /// The connection was replaced or forgotten while a new one was being tested.
+    SpeechChanged,
+    SpeechBusy,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -281,6 +291,13 @@ impl ApiErrorCode {
             Self::ReportChanged => "report_changed",
             Self::DaemonRestartUnavailable => "daemon_restart_unavailable",
             Self::DaemonRestartFailed => "daemon_restart_failed",
+            Self::SpeechNotConfigured => "speech_not_configured",
+            Self::SpeechAddressRefused => "speech_address_refused",
+            Self::SpeechSignInRefused => "speech_sign_in_refused",
+            Self::SpeechUnreachable => "speech_unreachable",
+            Self::SpeechFailed => "speech_failed",
+            Self::SpeechChanged => "speech_changed",
+            Self::SpeechBusy => "speech_busy",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -339,6 +356,8 @@ impl ApiErrorCode {
             | Self::ReplacedBinaryRejected
             | Self::ReportChanged
             | Self::DaemonRestartUnavailable
+            | Self::SpeechNotConfigured
+            | Self::SpeechChanged
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
             | Self::AttachBranchExists
@@ -376,7 +395,8 @@ impl ApiErrorCode {
             | Self::McpServerUnsupported
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
-            | Self::McpLoginInvalid => StatusCode::BAD_REQUEST,
+            | Self::McpLoginInvalid
+            | Self::SpeechAddressRefused => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
             | Self::ProjectNotFound
             | Self::ProfileNotFound
@@ -384,7 +404,7 @@ impl ApiErrorCode {
             | Self::McpLoginNotFound
             | Self::PluginTerminalNotFound => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
-            Self::McpLoginRateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::McpLoginRateLimited | Self::SpeechBusy => StatusCode::TOO_MANY_REQUESTS,
             Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded => StatusCode::CONFLICT,
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
@@ -392,7 +412,10 @@ impl ApiErrorCode {
             | Self::PluginVersionUnpinned
             | Self::PluginTreeHashMismatch
             | Self::BeforeStartHookFailed
-            | Self::McpAuthFailed => StatusCode::BAD_GATEWAY,
+            | Self::McpAuthFailed
+            | Self::SpeechSignInRefused
+            | Self::SpeechUnreachable
+            | Self::SpeechFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed
             | Self::SandboxMigrationFailed
@@ -559,6 +582,13 @@ impl ApiErrorCode {
             b"report_changed" => Self::ReportChanged,
             b"daemon_restart_unavailable" => Self::DaemonRestartUnavailable,
             b"daemon_restart_failed" => Self::DaemonRestartFailed,
+            b"speech_not_configured" => Self::SpeechNotConfigured,
+            b"speech_address_refused" => Self::SpeechAddressRefused,
+            b"speech_sign_in_refused" => Self::SpeechSignInRefused,
+            b"speech_unreachable" => Self::SpeechUnreachable,
+            b"speech_failed" => Self::SpeechFailed,
+            b"speech_changed" => Self::SpeechChanged,
+            b"speech_busy" => Self::SpeechBusy,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -982,6 +1012,13 @@ mod tests {
             ReportChanged,
             DaemonRestartUnavailable,
             DaemonRestartFailed,
+            SpeechNotConfigured,
+            SpeechAddressRefused,
+            SpeechSignInRefused,
+            SpeechUnreachable,
+            SpeechFailed,
+            SpeechChanged,
+            SpeechBusy,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

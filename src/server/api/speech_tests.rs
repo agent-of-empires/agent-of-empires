@@ -1,0 +1,278 @@
+use super::*;
+use crate::server::test_support::{build_router_for_test, build_test_app_state_with_policy};
+use axum::body::Body;
+use axum::http::{Method, Request};
+use axum::routing::{get, post};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use reqwest::dns::Resolve;
+use tokio::sync::Semaphore;
+use tower::ServiceExt;
+
+const KEY: &str = "speech-test-key";
+const AUTHORIZATION: &str = "authorization";
+
+/// A server that wants [`KEY`], lists a language model before its speech model and answers with
+/// the form it got.
+async fn speech_server() -> String {
+    fn signed_in(headers: &HeaderMap) -> bool {
+        headers
+            .get(AUTHORIZATION)
+            .is_some_and(|value| value == format!("Bearer {KEY}").as_str())
+    }
+    let app = axum::Router::new()
+        .route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                if !signed_in(&headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                Json(json!({ "data": [{ "id": "llama" }, { "id": "qwen3-asr" }] })).into_response()
+            }),
+        )
+        .route(
+            "/v1/audio/transcriptions",
+            post(|headers: HeaderMap, form: Bytes| async move {
+                if !signed_in(&headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                Json(json!({ "text": String::from_utf8_lossy(&form) })).into_response()
+            }),
+        );
+    serve(app).await
+}
+
+async fn serve(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    address
+}
+
+struct Fixture {
+    app: axum::Router,
+    _home: crate::session::test_support::AppDirGuard,
+    temp: tempfile::TempDir,
+}
+
+fn fixture() -> Fixture {
+    let temp = tempfile::tempdir().unwrap();
+    let home = crate::session::test_support::isolate_app_dir_at(temp.path());
+    let state =
+        build_test_app_state_with_policy(Vec::new(), vec!["localhost".into()], Vec::new(), None);
+    Fixture {
+        app: build_router_for_test(state),
+        _home: home,
+        temp,
+    }
+}
+
+impl Fixture {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        hints: &str,
+        body: impl Into<Body>,
+    ) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header(HINTS_HEADER, hints)
+            .extension(axum::extract::ConnectInfo(
+                crate::server::peer::ConnectionPeer::Tcp(([127, 0, 0, 1], 9).into()),
+            ))
+            .body(body.into())
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    async fn connect(&self, body: serde_json::Value) -> (StatusCode, String) {
+        self.call(Method::PUT, "/api/speech", "", body.to_string())
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_recording_becomes_text_once_the_server_has_its_key() {
+    let server = speech_server().await;
+    let fixture = fixture();
+
+    let (status, body) = fixture
+        .connect(
+            json!({ "provider": "own", "address": format!("{server}/v1/audio/transcriptions/") }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains("speech_sign_in_refused"), "{body}");
+
+    let (status, body) = fixture
+        .connect(json!({
+            "provider": "own",
+            "address": format!("http://{server}/v1/"),
+            "sign_in": { "kind": "key", "key": KEY },
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("qwen3-asr") && !body.contains(KEY), "{body}");
+    let (_, body) = fixture.call(Method::GET, "/api/speech", "", "").await;
+    assert!(
+        body.contains("\"signed_in\":true") && !body.contains(KEY),
+        "{body}"
+    );
+
+    let (status, body) = fixture
+        .call(
+            Method::POST,
+            "/api/speech/transcriptions",
+            "Ratatui%0A%3Cworktree%3E",
+            "RIFF\0\0\0\0WAVEsound",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for sent in ["qwen3-asr", "Ratatui, worktree", "WAVEsound"] {
+        assert!(body.contains(sent), "{sent} is missing in {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_saved_key_stays_with_its_address() {
+    let ours = speech_server().await;
+    let fixture = fixture();
+    let (status, body) = fixture
+        .connect(json!({
+            "provider": "own",
+            "address": format!("http://{ours}"),
+            "sign_in": { "kind": "key", "key": KEY },
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = crate::session::get_app_dir().unwrap().join("speech.json");
+        assert!(file.starts_with(fixture.temp.path()));
+        let mode = std::fs::metadata(file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // The same address may change its model without the key being typed again.
+    let (status, body) = fixture
+        .connect(
+            json!({ "provider": "own", "address": format!("http://{ours}"), "model": "other-asr" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A redirect to a server that would accept the key, and a new address, both go without it.
+    let target = format!("http://{ours}/v1/models");
+    let elsewhere = serve(axum::Router::new().route(
+        "/v1/models",
+        get(move |headers: HeaderMap| async move {
+            assert!(!headers.contains_key(AUTHORIZATION));
+            (StatusCode::TEMPORARY_REDIRECT, [("location", target)])
+        }),
+    ))
+    .await;
+    let (status, body) = fixture
+        .connect(json!({ "provider": "own", "address": format!("http://{elsewhere}") }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("speech_failed"), "{body}");
+    let (_, body) = fixture.call(Method::GET, "/api/speech", "", "").await;
+    assert!(
+        body.contains(&ours) && body.contains("other-asr"),
+        "a failed attempt replaced the connection: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_key_never_travels_the_internet_in_the_clear() {
+    let fixture = fixture();
+    for address in [
+        "http://speech.example.com",
+        "http://8.8.8.8:8090",
+        "http://169.254.169.254",
+        "http://user:word@localhost",
+        "ftp://localhost",
+    ] {
+        let (status, body) = fixture
+            .connect(json!({ "provider": "own", "address": address }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{address}: {body}");
+        assert!(body.contains("speech_address_refused"), "{address}: {body}");
+    }
+
+    // What a private looking name resolves to.
+    for (found, kept) in [("8.8.8.8", 0), ("127.0.0.1", 1)] {
+        let addresses = speech::PrivateOnly.resolve(found.parse().unwrap()).await;
+        assert_eq!(addresses.unwrap().count(), kept, "{found}");
+    }
+}
+
+/// A server that reports each recording as `arrived` and keeps it until a `release`.
+async fn slow_server() -> (Connection, &'static Semaphore, &'static Semaphore) {
+    let arrived: &Semaphore = Box::leak(Box::new(Semaphore::new(0)));
+    let release: &Semaphore = Box::leak(Box::new(Semaphore::new(0)));
+    let models = Json(json!({ "data": [{ "id": "asr" }] }));
+    let app = axum::Router::new()
+        .route("/v1/models", get(move || async move { models }))
+        .route(
+            "/v1/audio/transcriptions",
+            post(move || async move {
+                arrived.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                Json(json!({ "text": "done" }))
+            }),
+        );
+    let connection = Connection {
+        provider: Provider::Own,
+        address: format!("http://{}", serve(app).await),
+        model: "asr".into(),
+        sign_in: SignIn::None,
+    };
+    (connection, arrived, release)
+}
+
+#[tokio::test]
+async fn a_connection_under_test_does_not_undo_a_delete() {
+    let (connection, arrived, release) = slow_server().await;
+    let fixture = fixture();
+    let put = fixture.connect(json!({ "provider": "own", "address": connection.address }));
+    let delete = async {
+        let _tested = arrived.acquire().await.unwrap();
+        let (status, _) = fixture.call(Method::DELETE, "/api/speech", "", "").await;
+        release.add_permits(1);
+        status
+    };
+    let ((put, body), delete) = tokio::join!(put, delete);
+    assert_eq!(delete, StatusCode::NO_CONTENT);
+    assert_eq!(put, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("speech_changed"), "{body}");
+    assert!(speech::load().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_slow_server_does_not_collect_recordings_without_end() {
+    let (connection, _, release) = slow_server().await;
+    let fixture = fixture();
+    assert!(speech::save(&connection, speech::changes()).unwrap());
+    let path = "/api/speech/transcriptions";
+    let wav = "RIFF\0\0\0\0WAVEsound";
+    let mut calls: FuturesUnordered<_> = (0..7)
+        .map(|_| fixture.call(Method::POST, path, "", wav))
+        .collect();
+    let (status, body) = calls.next().await.unwrap();
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(body.contains("speech_busy"), "{body}");
+    release.add_permits(6);
+    while let Some((status, body)) = calls.next().await {
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
