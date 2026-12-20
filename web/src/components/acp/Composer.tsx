@@ -23,6 +23,7 @@ import {
 } from "../../lib/acpDrafts";
 import { newRandomId } from "../../lib/randomId";
 import { reportError } from "../../lib/toastBus";
+import { useAgentProviders } from "../../lib/agentDisplayName";
 import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
@@ -254,7 +255,8 @@ export function Composer(props: Props) {
     props.blockedReason ??
     (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
   const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
-  const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
+  const providers = useAgentProviders(props.currentAgent);
+  const provider = useProviderSwitch(sessionId, providers, props.currentProvider);
   const scheduleLifetime = useRef<AbortSignal | null>(null);
   useEffect(() => {
     const lifetime = new AbortController();
@@ -325,6 +327,7 @@ export function Composer(props: Props) {
     phoneLayout &&
     buildMobileOptionRows({
       configOptions: props.configOptions,
+      providers,
       provider: provider.current,
       includeProvider: !!provider.set,
     }).length > 0;
@@ -748,6 +751,7 @@ export function Composer(props: Props) {
                       configOptions={props.configOptions}
                       pendingConfigOption={props.pendingConfigOption}
                       setConfigOption={props.setConfigOption}
+                      providers={providers}
                       provider={provider.current}
                       providerPending={provider.pending}
                       onSetProvider={provider.set}
@@ -777,6 +781,7 @@ export function Composer(props: Props) {
                       configOptions={props.configOptions}
                       pendingConfigOption={props.pendingConfigOption}
                       onSetConfigOption={props.setConfigOption}
+                      providers={providers}
                       provider={provider.current}
                       providerPending={provider.pending}
                       onSetProvider={provider.set}

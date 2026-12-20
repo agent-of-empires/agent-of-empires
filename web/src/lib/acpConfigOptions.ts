@@ -1,15 +1,10 @@
 // Pure helpers over an agent's advertised ACP config options, shared by the desktop pickers and phone sheets.
 
 import type { ConfigOptionChoice, ConfigOptionDescriptor } from "./acpTypes";
+import type { AgentProviderInfo } from "./types";
 
 /** Synthetic id; aoe owns the provider pick, so it is not an agent config option. */
 export const PROVIDER_OPTION_ID = "aoe-provider";
-
-export const PROVIDERS: ConfigOptionChoice[] = [
-  { value: "api", name: "Anthropic API", description: "Direct api.anthropic.com" },
-  { value: "bedrock", name: "Bedrock", description: "AWS credentials from the host" },
-  { value: "vertex", name: "Vertex AI", description: "GCP credentials from the host" },
-];
 
 export function truncateLabel(s: string, max: number): string {
   if (s.length <= max) return s;
@@ -32,14 +27,22 @@ export function isModelConfigToggle(option: ConfigOptionDescriptor): boolean {
 /** Reuses the config-option dropdown shape so the provider pick gets placement,
  *  keyboard handling and pending state for free. While unpinned the list leads
  *  with a non-selectable entry naming that state. */
-export function providerDescriptor(provider: string | null | undefined): ConfigOptionDescriptor {
+export function providerDescriptor(
+  provider: string | null | undefined,
+  providers: AgentProviderInfo[],
+): ConfigOptionDescriptor {
+  const choices: ConfigOptionChoice[] = providers.map((p) => ({
+    value: p.id,
+    name: p.label,
+    description: p.description,
+  }));
   return {
     id: PROVIDER_OPTION_ID,
     name: "Provider",
     category: "provider",
     current_value: provider ?? "",
     options: provider
-      ? PROVIDERS
-      : [{ value: "", name: "Host default", description: "Set by the host environment" }, ...PROVIDERS],
+      ? choices
+      : [{ value: "", name: "Host default", description: "Set by the host environment" }, ...choices],
   };
 }

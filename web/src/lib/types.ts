@@ -420,6 +420,15 @@ export interface AgentInfo {
   lifecycle?: AgentLifecycleInfo;
   /** Installs the missing ACP adapter, when known. */
   acp_install_command?: string;
+  /** LLM backends a structured Session of this agent can switch between; absent when it declares none. */
+  providers?: AgentProviderInfo[];
+}
+
+/** A provider an agent declares, as `/api/agents` shows it. */
+export interface AgentProviderInfo {
+  id: string;
+  label: string;
+  description?: string;
 }
 
 export interface ProfileInfo {

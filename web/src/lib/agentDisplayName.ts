@@ -1,9 +1,11 @@
 import { useSyncExternalStore } from "react";
 import { fetchAgents } from "./api";
-import type { AgentInfo } from "./types";
+import type { AgentInfo, AgentProviderInfo } from "./types";
 
 const NONE: ReadonlyMap<string, string> = new Map();
 let names = NONE;
+const NO_PROVIDERS: AgentProviderInfo[] = [];
+let providers: ReadonlyMap<string, AgentProviderInfo[]> = new Map();
 let requested = false;
 const listeners = new Set<() => void>();
 
@@ -12,6 +14,7 @@ export function setAgentNames(agents: AgentInfo[]) {
   if (agents.length === 0) return;
   // A Map, so custom registry keys such as `constructor` never hit Object.prototype.
   names = new Map(agents.map((a) => [a.name, a.display_name]));
+  providers = new Map(agents.map((a) => [a.name, a.providers ?? NO_PROVIDERS]));
   listeners.forEach((l) => l());
 }
 
@@ -45,4 +48,10 @@ export function resolveAgentDisplayName(agent: string | null | undefined, known:
 export function useAgentDisplayNames(): (agent: string | null | undefined) => string {
   const known = useSyncExternalStore(subscribe, () => names);
   return (agent) => resolveAgentDisplayName(agent, known);
+}
+
+/** The providers `agent` declares, re-rendering once the server's list arrives. */
+export function useAgentProviders(agent: string | null | undefined): AgentProviderInfo[] {
+  const known = useSyncExternalStore(subscribe, () => providers);
+  return (agent && known.get(agent)) || NO_PROVIDERS;
 }
