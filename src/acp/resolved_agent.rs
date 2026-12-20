@@ -165,6 +165,7 @@ impl ResolvedAcpAgent {
         let plugin_adapter = acp.adapter.as_ref().map(|adapter| PluginAdapter {
             plugin_id: plugin_id.to_string(),
             plugin_dir: dir.to_path_buf(),
+            agent_id: acp.id.clone(),
             binary: command.clone(),
             upstream_package: adapter.upstream_package.clone(),
             upstream_pin: adapter.upstream_pin.clone(),

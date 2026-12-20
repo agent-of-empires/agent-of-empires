@@ -37,6 +37,8 @@ pub struct PluginAdapter {
     pub plugin_id: String,
     /// The plugin's install root, which holds `package_dir`.
     pub plugin_dir: PathBuf,
+    /// The declaring ACP agent, so two agents of one plugin never share versions.
+    pub agent_id: String,
     pub binary: String,
     pub upstream_package: String,
     pub upstream_pin: String,
@@ -306,12 +308,12 @@ fn plugin_install_digest(inputs_digest: &str, omit_optional: bool) -> String {
 }
 
 impl PluginAdapter {
-    /// Holds each version of this adapter and its install lock.
+    /// `<plugin>/<agent>/<binary>`: holds each version of this adapter and its install lock.
     fn parent(&self, app_dir: &Path) -> Option<PathBuf> {
-        one_component(&self.binary)
+        (one_component(&self.agent_id) && one_component(&self.binary))
             .then(|| plugin_adapters_dir(app_dir, &self.plugin_id))
             .flatten()
-            .map(|dir| dir.join(&self.binary))
+            .map(|dir| dir.join(&self.agent_id).join(&self.binary))
     }
 
     fn version_dir(&self, app_dir: &Path) -> Option<PathBuf> {
@@ -950,25 +952,32 @@ pub fn remove_plugin_adapters(app_dir: &Path, plugin_id: &str) {
     let Ok(entries) = std::fs::read_dir(&root) else {
         return;
     };
-    for entry in entries.flatten() {
-        let parent = entry.path();
-        let Ok(install_lock) = std::fs::OpenOptions::new()
-            .write(true)
-            .open(parent.join(".install.lock"))
-        else {
+    for agent in entries.flatten() {
+        let agent_dir = agent.path();
+        let Ok(binaries) = std::fs::read_dir(&agent_dir) else {
             continue;
         };
-        if install_lock.lock().is_err() {
-            continue;
+        for entry in binaries.flatten() {
+            let parent = entry.path();
+            let Ok(install_lock) = std::fs::OpenOptions::new()
+                .write(true)
+                .open(parent.join(".install.lock"))
+            else {
+                continue;
+            };
+            if install_lock.lock().is_err() {
+                continue;
+            }
+            sweep_stale(&parent);
+            remove_unused_versions(&parent, Path::new(""));
+            // Only the lock left: the binary has no version, so the dir goes with it.
+            let empty = std::fs::read_dir(&parent)
+                .is_ok_and(|rest| rest.flatten().all(|e| e.file_name() == ".install.lock"));
+            if empty {
+                let _ = std::fs::remove_dir_all(&parent);
+            }
         }
-        sweep_stale(&parent);
-        remove_unused_versions(&parent, Path::new(""));
-        // Only the lock left: the binary has no version, so the dir goes with it.
-        let empty = std::fs::read_dir(&parent)
-            .is_ok_and(|rest| rest.flatten().all(|e| e.file_name() == ".install.lock"));
-        if empty {
-            let _ = std::fs::remove_dir_all(&parent);
-        }
+        let _ = std::fs::remove_dir(&agent_dir);
     }
     let _ = std::fs::remove_dir(&root);
 }
@@ -1100,6 +1109,7 @@ mod tests {
         let adapter = PluginAdapter {
             plugin_id: "acme".into(),
             plugin_dir: app.join("plugin"),
+            agent_id: "acme-agent".into(),
             binary: binary.into(),
             upstream_package: package.into(),
             upstream_pin: "1.0.0".into(),
@@ -1107,11 +1117,16 @@ mod tests {
             agent_cli: None,
             granted_digest: Some(granted.clone()),
         };
+        let sibling = PluginAdapter {
+            agent_id: "acme-other".into(),
+            ..adapter.clone()
+        };
         let (core, plugin) = (
             AdapterRef::Core(binary),
             AdapterRef::Plugin(Box::new(adapter)),
         );
         let version = plugin.version_dir(app).unwrap();
+        assert_ne!(sibling.version_dir(app), Some(version.clone()));
         assert!(version.starts_with(plugin_adapters_dir(app, "acme").unwrap()));
         assert!(plugin_adapters_dir(app, "..").is_none());
 
@@ -1151,6 +1166,7 @@ mod tests {
         let adapter = PluginAdapter {
             plugin_id: "acme".into(),
             plugin_dir: plugin_dir.clone(),
+            agent_id: "acme-agent".into(),
             binary: "up".into(),
             upstream_package: "up".into(),
             upstream_pin: "1.0.0".into(),
@@ -1245,6 +1261,7 @@ mod tests {
         let mut adapter = PluginAdapter {
             plugin_id: "acme".into(),
             plugin_dir: plugin_dir.clone(),
+            agent_id: "acme-agent".into(),
             binary: "up".into(),
             upstream_package: "up".into(),
             upstream_pin: "1.0.0".into(),
@@ -1392,7 +1409,7 @@ mod tests {
         let _app = crate::session::test_support::isolate_app_dir();
         let app_dir = crate::session::get_app_dir().unwrap();
         let root = plugin_adapters_dir(&app_dir, "acme").unwrap();
-        let parent = root.join("zeta-acp");
+        let parent = root.join("acme-agent").join("zeta-acp");
         let version = |name: &str| {
             let dir = parent.join(name);
             std::fs::create_dir_all(&dir).unwrap();

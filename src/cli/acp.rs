@@ -1490,6 +1490,7 @@ mod tests {
         plugin.spec.plugin_adapter = Some(crate::acp::adapters::PluginAdapter {
             plugin_id: "acme".into(),
             plugin_dir: "/nonexistent".into(),
+            agent_id: "acme".into(),
             binary: plugin.spec.command.clone(),
             upstream_package: "@acme/acme-acp".into(),
             upstream_pin: "1.2.3".into(),
