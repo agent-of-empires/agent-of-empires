@@ -3555,6 +3555,53 @@ describe("server queue", () => {
     hook.unmount();
   });
 
+  it("keeps an edit made to a row that came back after its removal failed", async () => {
+    const post = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    queuePostHeld = post.promise;
+    queuePostStarted = started.resolve;
+    workerDown = true;
+    const hook = await openSession("sess-remove-then-edit");
+    let sending!: Promise<PromptSendOutcome>;
+    act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
+    await started.promise;
+    const shown = () => hook.result.current.state.queuedPrompts;
+    await waitFor(() => expect(shown()).toHaveLength(1));
+    const id = shown()[0]!.id;
+
+    queueRemovalReplies = [500, 500];
+    await act(async () => hook.result.current.removeQueuedPrompt(id));
+    await waitFor(() => expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED));
+    await act(async () => void hook.result.current.editQueuedPrompt(id, "run the lint"));
+    await act(async () => post.resolve());
+
+    expect(await sending).toMatchObject({ kind: "accepted" });
+    await flushAsync();
+    expect([...serverQueue.values()].map((r) => r.text)).toEqual(["run the lint"]);
+    expect(shown().map((q) => q.text)).toEqual(["run the lint"]);
+    hook.unmount();
+  });
+
+  it("reports a removal that gets no answer, and drops the row if the answer comes late", async () => {
+    vi.useFakeTimers();
+    serverQueue.set("q1", row("q1", "first"));
+    const hook = await openSession("sess-remove-late");
+    const release = Promise.withResolvers<void>();
+    queueRemovalHeld = release.promise;
+    const shown = () => hook.result.current.state.queuedPrompts.map((q) => q.id);
+    await act(async () => hook.result.current.removeQueuedPrompt("q1"));
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
+    expect(shown()).toEqual(["q1"]);
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
+
+    await act(async () => release.resolve());
+    await flushAsync();
+    expect(shown()).toEqual([]);
+    hook.unmount();
+  });
+
   // The caller would otherwise follow an id whose turn never comes.
   it.each(["before its POST starts", "and its POST reply is lost", "by the retry after its POST"])(
     "reports a queued send as refused when it is removed %s",

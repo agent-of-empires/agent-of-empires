@@ -678,6 +678,7 @@ function enqueueServer(
   });
 }
 
+// The ids stay marked when a removal fails: a POST that lands later must not queue the row again.
 function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
   const clearing = queueAdmissionOrder.get(sessionId)?.clear;
   const entry = queuePosts.get(sessionId);
@@ -690,6 +691,8 @@ function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
 async function markQueuedEdited(sessionId: string, id: string, text: string): Promise<boolean> {
   const entry = queuePosts.get(sessionId);
   if (!entry) return false;
+  // An edit of a row that came back after its removal failed means it is wanted again.
+  entry.removed.delete(id);
   return new Promise<boolean>((resolve) => {
     entry.edited.set(id, { text, confirm: () => resolve(true) });
     // A failed or skipped POST can finish without confirming the edit.
@@ -1193,22 +1196,29 @@ export function useAcpSession(
       }
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
+      const settle = (result: "removed" | "gone") => {
+        if (result === "removed") notifyQueueDrop(sessionId, [id]);
+        dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
+      };
       const remove = async () => {
-        const first = await removeServerQueuedPrompt(sessionId, id);
+        let request = removeServerQueuedPrompt(sessionId, id);
+        let result = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
         // The queue list omits a row during its handoff; a second DELETE waits for the outcome, and
         // answers "gone" when only the first response was lost.
-        const result =
-          first === "failed"
-            ? await beforeDeadline(removeServerQueuedPrompt(sessionId, id), WRITE_RECEIPT_DEADLINE_MS)
-            : first;
-        if (result === "removed") notifyQueueDrop(sessionId, [id]);
-        if (result === "removed" || result === "gone") {
-          if (held) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
-          return;
+        if (result === "failed") {
+          request = removeServerQueuedPrompt(sessionId, id);
+          result = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
         }
+        if (result === "removed" || result === "gone") return settle(result);
         if (row && !held) showServerQueued(sessionId, id, row.text, row.attachments);
         dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED });
         refreshQueue();
+        if (result === "failed") return;
+        void request.then((late) => {
+          if (late === "failed") return;
+          bumpQueueMutations();
+          settle(late);
+        });
       };
       trackQueueWrite(sessionId, remove());
     },
