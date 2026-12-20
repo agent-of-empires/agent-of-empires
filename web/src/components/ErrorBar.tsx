@@ -101,7 +101,8 @@ function CloseButton({ error, onClick }: { error: AppError; onClick: MouseEventH
 
 function ActionButton({ error }: { error: AppError }) {
   const { id, action } = error;
-  if (!action) return null;
+  const { sessionId } = useErrorLog();
+  if (!action || (action.sessionId && action.sessionId === sessionId)) return null;
   return (
     <button
       type="button"

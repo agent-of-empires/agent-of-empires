@@ -5,6 +5,8 @@ export interface ErrorAction {
   label: string;
   /** Returning false keeps the error for another try. */
   run: () => boolean | void;
+  /** The Session it opens. While that one is open, behind a file or the terminal, there is nowhere to go. */
+  sessionId?: string;
 }
 
 export interface AppError {
@@ -25,6 +27,8 @@ interface ErrorLog {
   open: boolean;
   /** What a screen reader was last told. Closing an error must not read out the one behind it. */
   announced: AppError | null;
+  /** The Session this window has open. */
+  sessionId: string | null;
 }
 
 // A dead Daemon is noticed by the next poll, which can take its whole deadline.
@@ -34,7 +38,7 @@ const DISCONNECT_NOTICE_MS = 20_000;
 // it: Reopen can be the only way back to a failed launch.
 const MAX_ERRORS = 50;
 
-let log: ErrorLog = { errors: [], line: false, open: false, announced: null };
+let log: ErrorLog = { errors: [], line: false, open: false, announced: null, sessionId: null };
 let nextId = 1;
 const listeners = new Set<() => void>();
 
@@ -60,6 +64,7 @@ export const dismissError = (id: number) =>
   update({ errors: log.errors.filter((e) => e.id !== id), line: log.line && log.errors[0]?.id !== id });
 export const clearErrors = () => update({ errors: [] });
 export const setErrorsOpen = (open: boolean) => update({ open });
+export const setErrorsSession = (sessionId: string | null) => update({ sessionId });
 /** Leaves only the header's number. */
 export const shrinkErrors = () => update({ line: false, open: false });
 

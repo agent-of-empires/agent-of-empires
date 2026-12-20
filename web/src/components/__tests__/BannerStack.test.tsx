@@ -64,7 +64,7 @@ import { BannerStack as Stack } from "../BannerStack";
 import { ErrorAnnouncer, ErrorCount } from "../ErrorBar";
 import { SandboxImageProvider } from "../SandboxImageProvider";
 import { setServerDown } from "../../lib/connectionState";
-import { addError, clearErrors, setErrorsOpen } from "../../lib/errorLog";
+import { addError, clearErrors, dismissError, setErrorsOpen, setErrorsSession } from "../../lib/errorLog";
 
 function BannerStack(props: Partial<Parameters<typeof Stack>[0]>) {
   return (
@@ -190,6 +190,25 @@ describe("BannerStack", () => {
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "2 errors", expanded: true })).toBeTruthy();
     act(() => setServerDown(false));
+  });
+
+  it("offers to open a session only while another one is open, and keeps two of the same name apart", () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    render(page());
+    const open = (sessionId: string) => ({ label: "Open session", run: vi.fn(), sessionId });
+    const buttons = () => screen.queryAllByRole("button", { name: "Open session" }).length;
+    let first = 0;
+    act(() => {
+      setErrorsSession("a");
+      first = addError("Message to “Docs” failed", open("a"));
+      addError("Message to “Docs” failed", open("b"));
+      setErrorsOpen(true);
+    });
+    expect([line(), buttons()]).toEqual([expect.stringContaining("2 errors"), 1]);
+    act(() => setErrorsSession("c"));
+    expect(buttons()).toBe(2);
+    act(() => dismissError(first));
+    expect(buttons()).toBe(1);
   });
 
   it("leaves an error from before an outage as the number, and shows one that came during it", () => {
