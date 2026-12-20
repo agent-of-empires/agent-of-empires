@@ -6,7 +6,7 @@ use super::*;
 /// The rule [`Instance::detect_pane_now`] reports when the pane could not be captured.
 pub const CAPTURE_FAILED_RULE: &str = "capture_failed";
 
-/// The rule [`Instance::detect_pane_for_input`] reports when an owned Session's visible rows
+/// The rule `Instance::detect_pane_for_input` reports when an owned Session's visible rows
 /// cannot be read, so its dialog check could not run.
 pub const PANE_UNREADABLE_RULE: &str = "pane_unreadable";
 
