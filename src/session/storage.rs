@@ -518,7 +518,7 @@ fn open_no_follow(
     // No `O_PATH` here, so a swap between the stat and the open can still open a
     // special file; the `fstat` below only rejects it afterwards.
     #[cfg(not(target_os = "linux"))]
-    let (before, mut file) = {
+    let (before, file) = {
         use nix::fcntl::AtFlags;
         use nix::sys::stat::fstatat;
         let Ok(before) = fstatat(&dir, file_name, AtFlags::AT_SYMLINK_NOFOLLOW) else {
@@ -5257,7 +5257,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         fs::write(tmp.path().join("big"), [b'x'; 64]).unwrap();
         let read = |max| read_file_no_follow_capped(tmp.path(), Path::new("big"), max);
-        assert_eq!(read(63).unwrap().unwrap().len(), 64, "over the cap");
+        assert_eq!(read(10).unwrap().unwrap().len(), 11, "over the cap");
         assert_eq!(read(64).unwrap().unwrap().len(), 64, "at the cap");
     }
 
