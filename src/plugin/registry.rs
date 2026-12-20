@@ -112,6 +112,18 @@ impl LoadedPlugin {
         self.enabled && self.granted && !(remote && self.validation == ValidationState::Dev)
     }
 
+    /// The revision of page `page_id` whose entry holds `bytes`.
+    pub fn page_revision_of(&self, page_id: &str, bytes: &[u8]) -> String {
+        let hash = PluginManifest::hash_bytes(bytes);
+        // An update may change only the folder's files, but it has a new version.
+        match self.manifest.page_files(page_id) {
+            Some(_) => {
+                PluginManifest::hash_bytes(format!("{hash} {}", self.manifest_hash).as_bytes())
+            }
+            None => hash,
+        }
+    }
+
     /// Whether page `page_id` may load `https:` images: only when it asks, in a release this build pins,
     /// since an image's address can carry data out and a release reviewed without it must not get it.
     pub fn loads_web_images(&self, page_id: &str) -> bool {
@@ -162,12 +174,8 @@ fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
     pages
         .filter_map(|(p, u)| {
             let path = super::contributions::resolve_under_dir(p, u.entry.as_deref()?)?;
-            let mut hash = PluginManifest::hash_bytes(&std::fs::read(path).ok()?);
-            // An update may change only the folder's files, but it has a new version.
-            if u.files.is_some() {
-                hash = PluginManifest::hash_bytes(format!("{hash} {}", p.manifest_hash).as_bytes());
-            }
-            Some((super::view::page_url(p.id(), &u.id), hash))
+            let revision = p.page_revision_of(&u.id, &std::fs::read(path).ok()?);
+            Some((super::view::page_url(p.id(), &u.id), revision))
         })
         .collect()
 }

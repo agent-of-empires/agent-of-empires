@@ -514,6 +514,7 @@ pub async fn serve_plugin_page(
         .map(str::to_string);
     let resolved = tokio::task::spawn_blocking({
         let registry = registry.clone();
+        let page_id = page_id.clone();
         move || {
             let path = resolve_plugin_file(&dir, &rel, aoe_plugin_api::page_entry_path_ok)?;
             let plugin = registry.get(&id)?;
@@ -535,7 +536,7 @@ pub async fn serve_plugin_page(
     match tokio::fs::read(&path).await {
         Ok(mut bytes) => {
             let web_images = vouched
-                .is_some_and(|hash| hash == aoe_plugin_api::PluginManifest::hash_bytes(&bytes));
+                .is_some_and(|revision| revision == plugin.page_revision_of(&page_id, &bytes));
             let csp = plugin_page_csp(opens_links, files_source.as_deref(), web_images);
             inline_page_bridge(&mut bytes);
             if let (Some(address), Ok(html)) = (files, std::str::from_utf8(&bytes)) {
@@ -3713,7 +3714,7 @@ id = "voice"
             };
         pinned("");
         assert!(!web_images().await, "a pinned release that does not ask");
-        pinned("web_images = true\n");
+        pinned("web_images = true\nfiles = \"dist\"\n");
         assert!(web_images().await);
         std::fs::write(
             dir.join("dist/board.html"),
