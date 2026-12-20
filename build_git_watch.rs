@@ -1,4 +1,4 @@
-// Shared by build.rs and tests/integration/build_version_rerun.rs; dependency-free.
+// Shared by aoe-core/build.rs and tests/integration/build_version_rerun.rs; dependency-free.
 
 /// Watching git would recompile the crate on every commit, so only release-based
 /// profiles (`release`, `dev-release`) stamp; others fall back in `build_info`.

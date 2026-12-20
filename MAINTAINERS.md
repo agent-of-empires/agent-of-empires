@@ -57,8 +57,9 @@ Required checks live in `main-ci-and-queue.json` because @Seluj78 bypasses
 Protected and release paths are owned by the `protected` and `release` teams, so
 changes there need those teams' approval. Dependency manifests and lockfiles
 (`web/`, `acp-worker/` and `website/` npm files, the root `Cargo.toml` and
-`Cargo.lock`, and `flake.lock`) belong to `maintainers`, so any maintainer can
-approve a Dependabot bump. Workspace member `Cargo.toml` files stay `protected`.
+`Cargo.lock`, `aoe-core/Cargo.toml`, and `flake.lock`) belong to `maintainers`, so
+any maintainer can approve a Dependabot bump. The `Cargo.toml` files of other
+workspace members stay `protected`.
 
 ## Reviewing
 
