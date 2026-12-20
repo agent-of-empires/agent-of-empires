@@ -54,3 +54,24 @@ it("asks an own server's key only after the server refused, and keeps the form u
     { provider: "own", address: "desk", sign_in: { kind: "key", key: "right" } },
   ]);
 });
+
+it("lets nothing else be changed while a connection is being saved", async () => {
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  const connection = { provider: "own", address: "http://desk:8090", model: "qwen3-asr", signed_in: false };
+  server.use(
+    http.get("*/api/speech", () => HttpResponse.json({ connection, local_server: null, cloud_providers: [] })),
+    http.put("*/api/speech", async () => {
+      await held;
+      return HttpResponse.json({ connection: { ...connection, address: "http://other:8090" }, seconds: 0.5 });
+    }),
+  );
+  render(<SpeechSetup />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Change" }));
+  fireEvent.change(screen.getByLabelText("Address"), { target: { value: "other" } });
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+  expect(screen.getByRole("button", { name: "Keep the old one" }).matches(":disabled")).toBe(true);
+  answer();
+  expect((await screen.findByRole("status")).textContent).toContain("other:8090");
+});

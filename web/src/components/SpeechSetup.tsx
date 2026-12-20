@@ -37,9 +37,10 @@ llama-server -hf ggml-org/Qwen3-ASR-1.7B-GGUF:Q8_0 \\
   linux: {
     label: "Linux with NVIDIA",
     note: "In a terminal on that computer. Only your Tailscale network can reach it. Then type its name above.",
-    command: `docker run -d --name speech --restart unless-stopped \\
+    command: `ip=$(tailscale ip -4)
+docker run -d --name speech --restart unless-stopped \\
   --gpus all -e HF_HOME=/models -v speech-models:/models \\
-  -p "$(tailscale ip -4)":8090:8080 \\
+  -p "\${ip:?}":8090:8080 \\
   ghcr.io/ggml-org/llama.cpp:server-cuda \\
   -hf ggml-org/Qwen3-ASR-1.7B-GGUF:Q8_0 \\
   --alias qwen3-asr --host 0.0.0.0 --port 8080`,
@@ -120,11 +121,7 @@ function RunGuide() {
       />
       <p className={FIELD_HINT}>{note}</p>
       <pre className={`${CODE_BLOCK} whitespace-pre-wrap break-words`}>{command}</pre>
-      <button
-        type="button"
-        className={BUTTON_SECONDARY}
-        onClick={() => void writeClipboard(command).then(() => setCopied(true))}
-      >
+      <button type="button" className={BUTTON_SECONDARY} onClick={() => void writeClipboard(command).then(setCopied)}>
         {copied ? "Copied" : "Copy"}
       </button>
     </div>
@@ -152,18 +149,21 @@ function Working({
   onForgotten: () => void;
 }) {
   const [models, setModels] = useState<string[] | null>(null);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const modelId = useId();
   const own = connection.provider === "own";
   const where = own ? `on ${shortAddress(connection.address)}` : `at ${cloudName ?? connection.provider}`;
   const pickModel = async (model: string) => {
     setError(null);
+    setBusy(true);
     const result = await connectSpeech({ provider: connection.provider, address: connection.address, model });
+    setBusy(false);
     if (result.ok) onSaved(result.connection, result.seconds);
     else setError(explain(result.code, result.message));
   };
   return (
-    <div className="space-y-2">
+    <fieldset disabled={busy} className="min-w-0 space-y-2">
       <div role="status" className={`${CARD} flex items-center gap-3 py-3`}>
         <Check size={16} aria-hidden className="shrink-0 text-status-running" />
         <div className="min-w-0 flex-1">
@@ -213,7 +213,7 @@ function Working({
         </Fold>
       )}
       <Problem text={error} />
-    </div>
+    </fieldset>
   );
 }
 
@@ -350,7 +350,7 @@ export function SpeechSetup({ readOnly = false }: { readOnly?: boolean }) {
 
   const local = needsSignIn || changing ? null : status.local_server;
   const connectButton = (ready: boolean, main = true) => (
-    <button type="submit" disabled={busy || !ready} className={main ? BUTTON_PRIMARY : BUTTON_SECONDARY}>
+    <button type="submit" disabled={!ready} className={main ? BUTTON_PRIMARY : BUTTON_SECONDARY}>
       {busy ? "Checking…" : "Connect"}
     </button>
   );
@@ -376,144 +376,145 @@ export function SpeechSetup({ readOnly = false }: { readOnly?: boolean }) {
   );
 
   return (
-    <form onSubmit={submit} className="space-y-4">
-      {heading}
-      <div className="grid gap-2 md:grid-cols-2">
-        {(
-          [
-            ["own", "My own server", "Private. Runs on one of your computers."],
-            ["cloud", "Cloud", "Quickest start. Needs an account; recordings go to the provider."],
-          ] as const
-        ).map(([id, title, text]) => (
-          <button
-            key={id}
-            type="button"
-            aria-pressed={where === id}
-            onClick={() => {
-              setWhere(id);
-              restart();
-            }}
-            className={`${where === id ? CHOICE_SELECTED : CHOICE} cursor-pointer`}
-          >
-            <span className="block text-[15px] md:text-sm font-medium text-text-primary">{title}</span>
-            <span className={`block ${FIELD_HINT}`}>{text}</span>
-          </button>
-        ))}
-      </div>
+    <form onSubmit={submit}>
+      <fieldset disabled={busy} className="min-w-0 space-y-4">
+        {heading}
+        <div className="grid gap-2 md:grid-cols-2">
+          {(
+            [
+              ["own", "My own server", "Private. Runs on one of your computers."],
+              ["cloud", "Cloud", "Quickest start. Needs an account; recordings go to the provider."],
+            ] as const
+          ).map(([id, title, text]) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={where === id}
+              onClick={() => {
+                setWhere(id);
+                restart();
+              }}
+              className={`${where === id ? CHOICE_SELECTED : CHOICE} cursor-pointer`}
+            >
+              <span className="block text-[15px] md:text-sm font-medium text-text-primary">{title}</span>
+              <span className={`block ${FIELD_HINT}`}>{text}</span>
+            </button>
+          ))}
+        </div>
 
-      {where === "cloud" && provider && (
-        <>
-          <Tabs
-            label="Provider"
-            options={status.cloud_providers.map((p) => [p.id, p.name] as const)}
-            value={provider.id}
-            onChange={(next) => {
-              setCloud(next);
-              restart();
-            }}
-          />
-          {keyField("Key")}
-          <p className={FIELD_HINT}>You get one at {provider.keys_at}. It stays on aoe&apos;s computer.</p>
-        </>
-      )}
+        {where === "cloud" && provider && (
+          <>
+            <Tabs
+              label="Provider"
+              options={status.cloud_providers.map((p) => [p.id, p.name] as const)}
+              value={provider.id}
+              onChange={(next) => {
+                setCloud(next);
+                restart();
+              }}
+            />
+            {keyField("Key")}
+            <p className={FIELD_HINT}>You get one at {provider.keys_at}. It stays on aoe&apos;s computer.</p>
+          </>
+        )}
 
-      {where === "own" && (
-        <>
-          {local && (
-            <div className={`${CARD} flex items-center justify-between gap-3 py-2.5`}>
-              <span className="text-[15px] md:text-sm text-text-primary">Found one on aoe&apos;s computer</span>
-              <button
-                type="button"
-                disabled={busy}
-                className={BUTTON_PRIMARY}
-                onClick={() => {
-                  setAddress(local);
-                  void connect({ provider: "own", address: local });
-                }}
-              >
-                {busy ? "Checking…" : "Use it"}
-              </button>
+        {where === "own" && (
+          <>
+            {local && (
+              <div className={`${CARD} flex items-center justify-between gap-3 py-2.5`}>
+                <span className="text-[15px] md:text-sm text-text-primary">Found one on aoe&apos;s computer</span>
+                <button
+                  type="button"
+                  className={BUTTON_PRIMARY}
+                  onClick={() => {
+                    setAddress(local);
+                    void connect({ provider: "own", address: local });
+                  }}
+                >
+                  {busy ? "Checking…" : "Use it"}
+                </button>
+              </div>
+            )}
+            <div>
+              <label htmlFor={addressId} className={FIELD_LABEL}>
+                {local ? "Or its address" : "Address"}
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id={addressId}
+                  className={INPUT}
+                  value={address}
+                  placeholder="my-desktop"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  onChange={(e) => {
+                    setAddress(e.target.value);
+                    restart();
+                  }}
+                />
+                {!needsSignIn && connectButton(!!address.trim(), !local)}
+              </div>
+              {!needsSignIn && <Problem text={error} />}
             </div>
-          )}
-          <div>
-            <label htmlFor={addressId} className={FIELD_LABEL}>
-              {local ? "Or its address" : "Address"}
-            </label>
-            <div className="flex gap-2">
-              <input
-                id={addressId}
-                className={INPUT}
-                value={address}
-                placeholder="my-desktop"
-                autoCapitalize="off"
-                autoCorrect="off"
-                spellCheck={false}
-                onChange={(e) => {
-                  setAddress(e.target.value);
-                  restart();
-                }}
-              />
-              {!needsSignIn && connectButton(!!address.trim(), !local)}
-            </div>
-            {!needsSignIn && <Problem text={error} />}
-          </div>
-          {needsSignIn ? (
-            <>
-              {!other && keyField("This server wants a key")}
-              <Fold
-                label="More ways to sign in"
-                onToggle={(open) => {
-                  setError(null);
-                  setOther(open ? { kind: "basic", name: "", secret: "" } : null);
-                }}
-              >
-                {other && (
-                  <div className="space-y-2">
-                    <Tabs
-                      label="Sign-in"
-                      options={[
-                        ["basic", "User name and password"],
-                        ["header", "Own header"],
-                      ]}
-                      value={other.kind}
-                      onChange={(kind) => setOther({ kind, name: "", secret: "" })}
-                    />
-                    <input
-                      className={INPUT}
-                      autoComplete="off"
-                      aria-label={other.kind === "basic" ? "User name" : "Header name"}
-                      placeholder={other.kind === "basic" ? "User name" : "Header name"}
-                      value={other.name}
-                      onChange={(e) => setOther({ ...other, name: e.target.value })}
-                    />
-                    <input
-                      className={INPUT}
-                      type="password"
-                      autoComplete="off"
-                      aria-label={other.kind === "basic" ? "Password" : "Header value"}
-                      placeholder={other.kind === "basic" ? "Password" : "Header value"}
-                      value={other.secret}
-                      onChange={(e) => setOther({ ...other, secret: e.target.value })}
-                    />
-                    <Problem text={error} />
-                    {connectButton(!!other.name.trim() && !!other.secret)}
-                  </div>
-                )}
+            {needsSignIn ? (
+              <>
+                {!other && keyField("This server wants a key")}
+                <Fold
+                  label="More ways to sign in"
+                  onToggle={(open) => {
+                    setError(null);
+                    setOther(open ? { kind: "basic", name: "", secret: "" } : null);
+                  }}
+                >
+                  {other && (
+                    <div className="space-y-2">
+                      <Tabs
+                        label="Sign-in"
+                        options={[
+                          ["basic", "User name and password"],
+                          ["header", "Own header"],
+                        ]}
+                        value={other.kind}
+                        onChange={(kind) => setOther({ kind, name: "", secret: "" })}
+                      />
+                      <input
+                        className={INPUT}
+                        autoComplete="off"
+                        aria-label={other.kind === "basic" ? "User name" : "Header name"}
+                        placeholder={other.kind === "basic" ? "User name" : "Header name"}
+                        value={other.name}
+                        onChange={(e) => setOther({ ...other, name: e.target.value })}
+                      />
+                      <input
+                        className={INPUT}
+                        type="password"
+                        autoComplete="off"
+                        aria-label={other.kind === "basic" ? "Password" : "Header value"}
+                        placeholder={other.kind === "basic" ? "Password" : "Header value"}
+                        value={other.secret}
+                        onChange={(e) => setOther({ ...other, secret: e.target.value })}
+                      />
+                      <Problem text={error} />
+                      {connectButton(!!other.name.trim() && !!other.secret)}
+                    </div>
+                  )}
+                </Fold>
+              </>
+            ) : (
+              <Fold label="How do I run one?">
+                <RunGuide />
               </Fold>
-            </>
-          ) : (
-            <Fold label="How do I run one?">
-              <RunGuide />
-            </Fold>
-          )}
-        </>
-      )}
+            )}
+          </>
+        )}
 
-      {changing && (
-        <button type="button" className={BUTTON_SECONDARY} onClick={() => setChanging(false)}>
-          Keep the old one
-        </button>
-      )}
+        {changing && (
+          <button type="button" className={BUTTON_SECONDARY} onClick={() => setChanging(false)}>
+            Keep the old one
+          </button>
+        )}
+      </fieldset>
     </form>
   );
 }
