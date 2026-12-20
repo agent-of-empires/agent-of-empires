@@ -2190,9 +2190,9 @@ Verify the structured view can start: Node runtime, configured agents, provider 
 ###### **Options:**
 
 * `--json` — Emit machine-readable JSON instead of a human report
-* `--fix` — Install aoe's pinned ACP adapter now rather than at a Session's first start, downloading Node if none fits (no global install, no sudo). Installs claude-agent-acp by default; pick others with --adapter
-* `--adapter <ADAPTER>` — Agent id or adapter binary to fix (repeatable). Defaults to claude-agent-acp
-* `--all-adapters` — Install every pinned adapter with --fix instead of just the default one
+* `--fix` — Install ACP adapters now rather than at a Session's first start, downloading Node if none fits (no global install, no sudo). Installs every declared adapter, including each plugin's own; pick others with --adapter
+* `--adapter <ADAPTER>` — Agent id or adapter binary to fix (repeatable). Defaults to every declared adapter
+* `--all-adapters` — Install every pinned adapter aoe bundles with --fix, whether or not an agent uses it, plus every plugin-declared one
 
 
 

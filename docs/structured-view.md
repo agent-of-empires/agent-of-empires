@@ -33,6 +33,8 @@ Gemini CLI is deprecated upstream for individual accounts since 2026-06-18. Ente
 
 aoe pins the Claude, Codex and Pi adapters and installs its own copy into the data directory the first time a Session needs one, downloading Node when none fits. It never runs a copy from your `PATH`; to run your own build, add a custom agent under `session.custom_agents` and point its `session.agent_acp_cmd` entry at the build. The Claude and Codex adapters drive the `claude` and `codex` CLIs you already have. Installing needs the network: on a host that will be offline, run `aoe acp doctor --fix --all-adapters` while it still has access, and set `acp.auto_install_adapters = false` so a Session start never tries to download. A package that ships the adapters prebuilt sets `AOE_ACP_ADAPTERS_DIR` to the directory holding their executables; aoe then runs those and installs nothing. See [Requirements](#requirements).
 
+A plugin-declared adapter (`acp.adapter` in the plugin manifest) installs per plugin under `acp-worker/plugin-adapters/<plugin_id>/<binary>/`, from the `package.json` and `package-lock.json` in the plugin's `package_dir`, never from core's copy of the same binary name. The install is refused when the lock does not match `upstream_pin` or when any entry does not resolve from `registry.npmjs.org`. A change to the lock needs re-approval of the plugin before aoe installs it. Install scripts never run.
+
 Tools outside the registry (cursor, copilot, droid, hermes, kiro, qwen and antigravity) use terminal view. Custom agents opt in with `agent_acp_cmd`, or inherit a supported base adapter through `agent_detect_as`. The inherited adapter does not execute the wrapper; pass account overrides explicitly. See [Configuration](guides/configuration.md#running-a-custom-agent-in-the-structured-view).
 
 ### Provider credentials
@@ -139,14 +141,14 @@ For the adapters aoe pins, a Session start downloads a Node when none fits. For 
 
 ```bash
 aoe acp doctor                                  # reports Node + each configured agent's reachability
-aoe acp doctor --fix                            # install claude-agent-acp now, not at the first Session
-aoe acp doctor --fix --adapter codex-acp        # install a specific adapter instead
-aoe acp doctor --fix --all-adapters            # install every bundled adapter
+aoe acp doctor --fix                            # install every declared adapter, plugins' included, now
+aoe acp doctor --fix --adapter codex-acp        # install one bundled adapter instead
+aoe acp doctor --fix --all-adapters             # install every bundled adapter and every plugin-declared one
 ```
 
-`--adapter` also takes an agent id, and `--fix` prints a manual-install hint for adapters aoe does not bundle.
+`--adapter` also takes an agent id. `--fix` prints a manual-install hint for adapters that neither aoe bundles nor a plugin declares. The report lists each plugin-declared adapter with its plugin id and whether it is installed.
 
-`--fix` installs a pinned adapter under `$AOE_DATA_DIR/acp-worker/adapter-versions/<adapter>/<version>/`, the same install a Session start runs, without sudo or a global npm install.
+`--fix` installs a pinned adapter under `$AOE_DATA_DIR/acp-worker/adapter-versions/<adapter>/<version>/`, and a plugin-declared one under `$AOE_DATA_DIR/acp-worker/plugin-adapters/<plugin_id>/<binary>/`, the same install a Session start runs, without sudo or a global npm install.
 
 It exits 0 when Node and at least one agent are usable, 1 when neither is, and 2 for anything in between, including an outdated or unavailable agent. Pass `--json` for machine-readable output; it uses the same exit codes. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
 

@@ -27,7 +27,7 @@ When a sandboxed session's container is removed while its agent runs, the agent 
 
 ### "Failed to start structured view agent" while the adapter is installed
 
-aoe runs Claude, Codex and Pi only from its own copy, so for those run `aoe acp doctor`, which names what is missing: the agent CLI, Node, or the copy itself. The start banner names the same cause and offers Retry, never a global npm install. For any other adapter, `aoe serve` captures the launching shell's `PATH` at startup. If the adapter lives under a node-version-manager directory (nvm, fnm, mise, asdf) and the node version on the daemon's `PATH` does not match, the spawn fails with `No such file or directory`. Restart `aoe serve` from a shell where `which <adapter>` resolves, or symlink the binary into `/usr/local/bin` or `~/.local/bin`.
+aoe runs Claude, Codex and Pi only from its own copy, and a plugin-declared adapter only from the plugin's own copy, so for those run `aoe acp doctor`, which names what is missing: the agent CLI, Node, or the copy itself. The start banner names the same cause and offers Retry, never a global npm install. For any other adapter, `aoe serve` captures the launching shell's `PATH` at startup. If the adapter lives under a node-version-manager directory (nvm, fnm, mise, asdf) and the node version on the daemon's `PATH` does not match, the spawn fails with `No such file or directory`. Restart `aoe serve` from a shell where `which <adapter>` resolves, or symlink the binary into `/usr/local/bin` or `~/.local/bin`.
 
 ### Native binary launch failure
 
