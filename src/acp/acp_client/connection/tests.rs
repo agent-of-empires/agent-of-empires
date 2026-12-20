@@ -2414,7 +2414,7 @@ async fn claimed_primitives_are_not_parsed_twice() {
 }
 
 /// An approval request for a tool the proxy already started adds no second
-/// start, so the proxy's parent survives.
+/// start, so the proxy's parent survives, and its arguments arrive as an update.
 #[tokio::test]
 async fn approval_keeps_the_parent_a_proxy_claimed() {
     const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":["parent_tool_call"]}}}"#;
@@ -2434,7 +2434,7 @@ async fn approval_keeps_the_parent_a_proxy_claimed() {
     .await;
     ready.expect("claimed hello accepted");
     let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":3,"key":"k1","parent_tool_call":"proxy-parent"}}}}}"#;
-    let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-a","toolCall":{"toolCallId":"c1","_meta":{"claudeCode":{"parentToolUseId":"claude-parent"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
+    let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-a","toolCall":{"toolCallId":"c1","rawInput":{"command":"ls"},"_meta":{"claudeCode":{"parentToolUseId":"claude-parent"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
     write_line(&fake.agent_write, start).await;
     write_line(&fake.agent_write, ask).await;
     let mut state = crate::acp::state::AcpState::new(
@@ -2442,12 +2442,13 @@ async fn approval_keeps_the_parent_a_proxy_claimed() {
         crate::acp::state::AgentName("claude".into()),
         None,
     );
-    let mut starts = 0;
+    let (mut starts, mut updates) = (0, 0);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let event = fake.event_rx.recv().await.expect("connection remains open");
             let done = matches!(event, Event::ApprovalRequested { .. });
             starts += usize::from(matches!(event, Event::ToolCallStarted { .. }));
+            updates += usize::from(matches!(event, Event::ToolCallUpdated { .. }));
             state.apply_event(state.last_seq + 1, event).unwrap();
             if done {
                 break;
@@ -2458,7 +2459,8 @@ async fn approval_keeps_the_parent_a_proxy_claimed() {
     .expect("approval requested");
     let tool = state.in_flight_tool.expect("tool in flight");
     assert_eq!(tool.parent_tool_call_id.as_deref(), Some("proxy-parent"));
-    assert_eq!(starts, 1);
+    assert!(tool.args_preview.contains("ls"));
+    assert_eq!((starts, updates), (1, 1));
     fake.agent.abort();
     fake.connection.abort();
 }

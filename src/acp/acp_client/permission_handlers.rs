@@ -200,17 +200,29 @@ pub(super) async fn handle_permission_request(
     };
     // Gemini sends no standalone `tool_call` start frame, so without this the
     // approved tool would have no transcript card. A call the adapter already
-    // started keeps its own start (#1713).
+    // started keeps its own start and takes only what this request adds (#1713).
     let already_started = tool_context_cache
         .lock()
         .expect("tool context cache mutex poisoned")
         .is_started(&tool_call_id);
-    if !already_started {
-        let _ = event_tx
-            .send(Event::ToolCallStarted {
-                tool_call: tool_call.clone(),
-            })
-            .await;
+    let start_event = if already_started {
+        let title = request.tool_call.fields.title.clone();
+        let args_preview = Some(tool_call.args_preview.clone()).filter(|a| !a.trim().is_empty());
+        (title.is_some() || args_preview.is_some()).then(|| Event::ToolCallUpdated {
+            tool_call_id: tool_call_id.clone(),
+            title,
+            args_preview,
+            prompt: tool_call.prompt.clone(),
+            started_at: None,
+            diffs: None,
+        })
+    } else {
+        Some(Event::ToolCallStarted {
+            tool_call: tool_call.clone(),
+        })
+    };
+    if let Some(event) = start_event {
+        let _ = event_tx.send(event).await;
     }
     let offered = approval_options(&request.options);
     // A choice list (N same-kind options) must never be answered by kind: a
