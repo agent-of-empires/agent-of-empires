@@ -1174,7 +1174,7 @@ A page whose plugin declares `browser_open` also gets `allow-popups allow-popups
 <a href="https://example.org/docs" target="_blank" rel="noopener noreferrer">docs</a>
 ```
 
-Do this when `context` has `webLinks: true`, and call [`openUrl`](#page-bridge) on an older host, which omits the field and blocks the link. Prefer the link: Safari forgets the click on its way over the bridge, so `openUrl` shows a toast there instead of opening the tab. Keep `rel="noopener"`, or the opened site can reach the page. A link to `/session/<id>` opens that session's page in a new tab the same way.
+Do this when `context` has `webLinks: true`, and call [`openUrl`](#page-bridge) on an older host, which omits the field and blocks the link. Prefer the link: Safari forgets the click on its way over the bridge, so `openUrl` shows a toast there instead of opening the tab. Keep `rel="noopener"`, or the opened site can reach the page. aoe checks a link's address only in `openUrl`: a plain link can also start another app on a click, with an address like `vscode:`, so let only `http:` and `https:` through when the address is not your own. A link to `/session/<id>` opens that session's page in a new tab the same way.
 
 #### Page bridge
 
