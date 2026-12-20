@@ -601,4 +601,44 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn a_fork_child_must_run_the_parent_agent() {
+        for (parent, launched, ok) in [
+            (Some("codex"), "codex", true),
+            (Some("codex"), "gemini", false),
+            (None, "gemini", true),
+        ] {
+            assert_eq!(
+                ensure_child_matches_parent_agent(parent, launched).is_ok(),
+                ok,
+                "{parent:?} -> {launched}"
+            );
+        }
+    }
+
+    /// A migration-left binding (`execution: null`, `unknown`) is admitted and
+    /// the seed records the parent's agent so the child launch can be held to it.
+    #[test]
+    fn an_unattributed_parent_is_admitted_and_seeds_a_fork() {
+        let mut binding = bound(ConversationProvenance::Unknown);
+        binding.execution = None;
+        assert!(binding.is_unattributed());
+        let seed = terminal_fork_seed(
+            Some(ForkParentRef::Unattributed {
+                binding: &binding,
+                agent: "codex",
+            }),
+            "child-uuid".into(),
+            false,
+        );
+        assert_eq!(
+            seed,
+            Ok(ForkSeed::Terminal {
+                parent: Box::new(binding),
+                child_session_id: "child-uuid".into(),
+                unattributed_parent_agent: Some("codex".into()),
+            })
+        );
+    }
 }
