@@ -437,6 +437,32 @@ impl ManagedArgv<'static> {
     };
 }
 
+/// Prime Agent options that take a value; its launch parser reads the same list.
+pub(crate) const PRIME_VALUE_OPTIONS: &[&str] = &[
+    "--model",
+    "--provider",
+    "--api-key",
+    "--models",
+    "--thinking",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--goal",
+    "--goal-token-budget",
+    "--autonomous-gate",
+    "--autonomous-gate-retries",
+    "--autonomous-gate-timeout-ms",
+    "--autonomous-max-continuations",
+    "--autonomous-max-turns",
+    "--autonomous-max-tokens",
+    "--autonomous-timeout-ms",
+    "--skill",
+    "--prompt-template",
+    "--theme",
+    "--session-dir",
+    "--cwd",
+    "--mode",
+];
+
 /// What an agent that declares no `managed_argv` may carry.
 pub const GENERIC_MANAGED_ARGV: ManagedArgv<'static> = ManagedArgv {
     value_options: &[
@@ -754,6 +780,16 @@ static AGENTS: &[AgentDef<'static>] = &[
                 KeyToken::Named("Enter"),
             ],
         }),
+        managed_argv: Some(ManagedArgv {
+            value_options: &["--model", "-m", "--agent", "--prompt"],
+            switches: &[
+                "--auto",
+                "--yolo",
+                "--dangerously-skip-permissions",
+                "--verbose",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "OpenCode",
         ..agent(
             "opencode",
@@ -799,6 +835,44 @@ static AGENTS: &[AgentDef<'static>] = &[
             allow: &[KeyToken::Literal("y")],
             allow_always: Some(&[KeyToken::Literal("a")]),
             deny: &[KeyToken::Literal("d")],
+        }),
+        managed_argv: Some(ManagedArgv {
+            value_options: &[
+                "--model",
+                "-m",
+                "--sandbox",
+                "-s",
+                "--ask-for-approval",
+                "-a",
+                "--config",
+                "-c",
+            ],
+            switches: &[
+                "--full-auto",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--yolo",
+                "--search",
+                "--no-alt-screen",
+                "--no-daemon",
+                "--verbose",
+            ],
+            forbidden_subcommands: &[
+                "resume",
+                "fork",
+                "exec",
+                "cloud",
+                "app-server",
+                "login",
+                "logout",
+                "mcp",
+                "mcp-server",
+                "completion",
+                "debug",
+                "apply",
+                "sandbox",
+                "review",
+            ],
+            ..ManagedArgv::EMPTY
         }),
         display_name: "Codex",
         resume_command: Some("/resume {id}"),
@@ -884,6 +958,25 @@ static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
         ),
         fork_strategy: ForkStrategy::PiFork,
+        managed_argv: Some(ManagedArgv {
+            value_options: &[
+                "--model",
+                "--thinking",
+                "-m",
+                "--system-prompt",
+                "--append-system-prompt",
+                "--agent",
+                "--session-dir",
+            ],
+            switches: &[
+                "--yolo",
+                "--dangerously-skip-permissions",
+                "--allow-all-tools",
+                "--trust-all-tools",
+                "--verbose",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Pi",
         ..agent(
             "pi",
@@ -1026,6 +1119,24 @@ static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::ManagedExclusiveStore,
         ),
         fork_strategy: ForkStrategy::ValueFlag("--fork"),
+        managed_argv: Some(ManagedArgv {
+            value_options: PRIME_VALUE_OPTIONS,
+            switches: &[
+                "--offline",
+                "--verbose",
+                "--print",
+                "-p",
+                "--autonomous",
+                "--no-skills",
+                "-ns",
+                "--no-prompt-templates",
+                "-np",
+                "--no-themes",
+                "--no-context-files",
+                "-nc",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Prime Agent",
         ..agent(
             "prime-agent",

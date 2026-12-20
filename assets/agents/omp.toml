@@ -1,8 +1,8 @@
-# Offline launch/reply contract; an approved API21 plugin declaration supersedes it.
+# Offline launch/reply contract; an approved plugin declaration supersedes it.
 id = "aoe.omp-fallback"
 name = "OMP offline fallback"
 version = "1.0.0"
-api_version = 21
+api_version = 63
 
 [[agent_integrations]]
 tool = "omp"
@@ -17,6 +17,10 @@ install_hint = "curl -fsSL https://omp.sh/install | sh"
 [agent_integrations.launch.yolo]
 kind = "flag"
 flag = "--auto-approve"
+
+[agent_integrations.launch.managed_argv]
+value_options = ["--model", "--thinking", "-m", "--system-prompt", "--append-system-prompt", "--agent", "--session-dir", "--profile", "--cwd"]
+switches = ["--yolo", "--dangerously-skip-permissions", "--verbose"]
 
 [agent_integrations.launch.container_env]
 PI_CODING_AGENT_DIR = "/root/.omp/agent"

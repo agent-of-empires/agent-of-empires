@@ -3228,7 +3228,7 @@ pub(super) fn validate_managed_arguments(
                 &["--yolo", "--dangerously-skip-permissions", "--verbose"],
             ),
             ManagedArgumentPolicy::Prime => (
-                super::prime_capture::PRIME_VALUE_OPTIONS,
+                crate::agents::PRIME_VALUE_OPTIONS,
                 &[
                     "--offline",
                     "--verbose",
