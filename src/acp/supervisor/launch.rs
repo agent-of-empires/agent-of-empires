@@ -337,7 +337,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 });
                 return Err(SupervisorError::Acp(error));
             }
-            let connector = crate::acp::adapters::connector_label(adapter);
+            let connector = crate::acp::adapters::connector_label(adapter.binary());
             let notice = |severity: &str, title: String| Event::SessionNotice {
                 severity: severity.into(),
                 title,
