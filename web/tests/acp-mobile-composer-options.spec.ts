@@ -253,6 +253,36 @@ test("an auth-only phone keeps sign-in and usage in the footer with no Options c
   await expect(page.getByRole("dialog", { name: /isn't signed in/ })).toBeVisible();
 });
 
+test("an unanswered message opens the steps at the footer, and the Options sheet doesn't open them again", async ({
+  page,
+}) => {
+  const mock = await mockAcpSession(page, {
+    title: "phone-unanswered",
+    acpSessionId: "acp-story",
+    initialEvents: [
+      configOptionsUpdated([MODEL]),
+      { UserPromptSent: { text: "Say hello", prompt_id: "p-1" } },
+      { AgentStartupError: { message: "ACP connection failed: Authentication required" } },
+      { AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } },
+      { AcpSessionAssigned: { acp_session_id: "acp-story" } },
+    ],
+  });
+  await openStructuredSession(page, mock);
+  const steps = page.getByRole("dialog", { name: /isn't signed in/ });
+  await expect(steps).toBeVisible();
+  const box = (await steps.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+  expect(box.y).toBeGreaterThanOrEqual(0);
+  const field = (await page.locator("[data-session-composer] textarea").boundingBox())!;
+  expect(box.y + box.height).toBeLessThanOrEqual(field.y);
+
+  await page.getByTestId("composer-options-chip").tap();
+  const sheet = page.getByRole("dialog", { name: "Run options" });
+  await expect(sheet.getByRole("button", { name: "Not logged in" })).toBeVisible();
+  await expect(steps).toHaveCount(0);
+});
+
 test("the sign-in panel stays inside the viewport over a one-row Options sheet", async ({ page }) => {
   const mock = await mockAcpSession(page, {
     title: "phone-one-row-sign-in",

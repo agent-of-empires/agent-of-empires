@@ -558,7 +558,7 @@ export function Composer(props: Props) {
                       signIn={props.signIn}
                     />
                     {(!phoneOptionsSheet || props.authStatus?.kind === "none") && (
-                      <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />
+                      <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} signInPlacement="composer" />
                     )}
                   </>
                 ) : (
