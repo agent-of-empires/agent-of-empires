@@ -880,7 +880,9 @@ must not select it. A create naming such an agent returns `400` with
 A row's `providers` lists the `id`, `label` and optional `description` of each
 LLM provider the agent declares; `POST /api/sessions/{id}/acp/switch-provider`
 accepts only those ids (`400 unknown_provider`), and refuses an agent that
-declares none (`409 provider_switch_unsupported`).
+declares none (`409 provider_switch_unsupported`). A plugin row's `acp_names`
+lists the ACP agent id and aliases its structured sessions run under, which
+share its `providers`.
 
 ## POST /api/sessions
 

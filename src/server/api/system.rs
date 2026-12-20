@@ -151,6 +151,10 @@ pub struct AgentInfo {
     /// The LLM backends a structured session of this agent can switch between.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<AgentProviderInfo>,
+    /// The ACP agent id and aliases a structured session of this plugin agent runs
+    /// under, which share its `providers`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub acp_names: Vec<String>,
 }
 
 /// What a client shows of a declared provider. Its routing env, forwarded keys
@@ -229,6 +233,7 @@ fn unavailable_agent_infos<'a>(
                 }),
                 default: false,
                 providers: Vec::new(),
+                acp_names: Vec::new(),
             })
         })
         .collect()
@@ -272,6 +277,7 @@ fn remote_held_agent_infos<'a>(
         unavailable: None,
         default: false,
         providers: Vec::new(),
+        acp_names: Vec::new(),
     })
     .collect()
 }
@@ -369,6 +375,7 @@ fn build_custom_agent_infos(
                 unavailable: None,
                 default: false,
                 providers: Vec::new(),
+                acp_names: Vec::new(),
             }
         })
         .collect();
@@ -468,6 +475,7 @@ pub async fn list_agents(
                     unavailable: None,
                     default: false,
                     providers: agent_provider_infos(a.name),
+                    acp_names: Vec::new(),
                 }
             })
             .collect::<Vec<_>>();
@@ -547,6 +555,13 @@ pub async fn list_agents(
                 unavailable: None,
                 default: false,
                 providers: agent_provider_infos(integration.tool),
+                acp_names: paired.map_or_else(Vec::new, |agent| {
+                    std::iter::once(&agent.id)
+                        .chain(&agent.aliases)
+                        .filter(|name| *name != integration.tool)
+                        .cloned()
+                        .collect()
+                }),
             });
         }
         agents.extend(build_custom_agent_infos(

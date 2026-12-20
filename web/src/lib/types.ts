@@ -422,6 +422,8 @@ export interface AgentInfo {
   acp_install_command?: string;
   /** LLM backends a structured Session of this agent can switch between; absent when it declares none. */
   providers?: AgentProviderInfo[];
+  /** A plugin agent's ACP id and aliases, which share its `providers`. */
+  acp_names?: string[];
 }
 
 /** A provider an agent declares, as `/api/agents` shows it. */

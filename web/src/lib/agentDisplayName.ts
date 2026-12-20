@@ -14,7 +14,11 @@ export function setAgentNames(agents: AgentInfo[]) {
   if (agents.length === 0) return;
   // A Map, so custom registry keys such as `constructor` never hit Object.prototype.
   names = new Map(agents.map((a) => [a.name, a.display_name]));
-  providers = new Map(agents.map((a) => [a.name, a.providers ?? NO_PROVIDERS]));
+  // A plugin agent's Sessions run under its ACP names; an agent's own name wins.
+  providers = new Map([
+    ...agents.flatMap((a) => (a.acp_names ?? []).map((n) => [n, a.providers ?? NO_PROVIDERS] as const)),
+    ...agents.map((a) => [a.name, a.providers ?? NO_PROVIDERS] as const),
+  ]);
   listeners.forEach((l) => l());
 }
 
