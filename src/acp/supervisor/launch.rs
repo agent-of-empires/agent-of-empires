@@ -31,6 +31,20 @@ use crate::session::SandboxInfo;
 use tokio_util::sync::CancellationToken;
 
 impl<S: BroadcastSink> Supervisor<S> {
+    /// Show a fork the parent's subagent children as idle rows, each once.
+    fn copy_parent_subagents(&self, session_id: &str, parent: Option<&str>) {
+        let Some(parent) = parent else { return };
+        let logged = self.sink.logged_subagent_ids(session_id);
+        for mut subagent in self.sink.latest_subagents(parent) {
+            if logged.contains(&subagent.session_id) {
+                continue;
+            }
+            subagent.settle_without_adapter();
+            let at = crate::time::Timestamp::now();
+            self.publish_next(session_id, &Event::SubagentUpdated { subagent, at });
+        }
+    }
+
     /// Spawn a structured view worker for the given session.
     pub async fn spawn(
         &self,
@@ -403,6 +417,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.publish_next(session_id, notice);
         }
 
+        if config.fork_from.is_some() {
+            self.copy_parent_subagents(session_id, req.fork_parent_session_id.as_deref());
+        }
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         // The client observes the Lease cancellation during its handshake.
         // Retain its result so retirement can still delete adapter-side state.
@@ -2464,6 +2481,83 @@ time.sleep(60)
         assert!(result.is_err());
         assert!(!worker_registry::is_pid_alive(pid));
         Ok(())
+    }
+
+    /// A fork shows the parent's children as idle rows, and skips one it already logs.
+    #[test]
+    fn a_fork_copies_idle_children_and_skips_logged_ones() {
+        use crate::acp::state::{SubagentRecord, SubagentState};
+        #[derive(Default)]
+        struct Sink(std::sync::Mutex<Vec<SubagentRecord>>);
+        impl BroadcastSink for Sink {
+            fn publish(&self, session_id: &str, _: u64, event: &Event) {
+                assert_eq!(session_id, "fork");
+                if let Event::SubagentUpdated { subagent, .. } = event {
+                    self.0.lock().unwrap().push(subagent.clone());
+                }
+            }
+            fn latest_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
+                assert_eq!(session_id, "parent");
+                let child = |id: &str, state, stop: &str| SubagentRecord {
+                    session_id: id.into(),
+                    parent_session_id: "root".into(),
+                    parent_tool_call_id: None,
+                    title: None,
+                    description: None,
+                    state,
+                    stop_reason: Some(stop.into()),
+                    error: None,
+                    cancel_capable: true,
+                    model: None,
+                    background: false,
+                    runs: 1,
+                };
+                vec![
+                    child("working", SubagentState::Running, "none"),
+                    child("done", SubagentState::Idle, "end_turn"),
+                    child("logged", SubagentState::Idle, "end_turn"),
+                ]
+            }
+            fn logged_subagent_ids(&self, _: &str) -> std::collections::HashSet<String> {
+                ["logged".to_string()].into()
+            }
+        }
+        let sink = std::sync::Arc::new(Sink::default());
+        let supervisor = Supervisor::new(sink.clone());
+        supervisor.copy_parent_subagents("fork", None);
+        assert!(sink.0.lock().unwrap().is_empty());
+        supervisor.copy_parent_subagents("fork", Some("parent"));
+        let copied: Vec<_> = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c.session_id.clone(),
+                    c.state,
+                    c.stop_reason.clone(),
+                    c.cancel_capable,
+                )
+            })
+            .collect();
+        assert_eq!(
+            copied,
+            [
+                (
+                    "working".into(),
+                    SubagentState::Idle,
+                    Some("cancelled".into()),
+                    false
+                ),
+                (
+                    "done".into(),
+                    SubagentState::Idle,
+                    Some("end_turn".into()),
+                    false
+                ),
+            ]
+        );
     }
 
     #[tokio::test]

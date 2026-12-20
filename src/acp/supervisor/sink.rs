@@ -117,6 +117,10 @@ pub trait BroadcastSink: Send + Sync + 'static {
     fn open_subagents(&self, _session_id: &str) -> Vec<SubagentRecord> {
         Vec::new()
     }
+    /// Each subagent's latest snapshot, oldest first, for a fork to copy.
+    fn latest_subagents(&self, _session_id: &str) -> Vec<SubagentRecord> {
+        Vec::new()
+    }
     /// Every subagent the log holds, read before each launch.
     fn logged_subagent_ids(&self, _session_id: &str) -> std::collections::HashSet<String> {
         Default::default()
@@ -614,6 +618,10 @@ impl BroadcastSink for ChannelSink {
 
     fn open_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
         self.flushed_store().open_subagents(session_id)
+    }
+
+    fn latest_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
+        self.flushed_store().latest_subagents(session_id)
     }
 
     fn logged_subagent_ids(&self, session_id: &str) -> std::collections::HashSet<String> {
