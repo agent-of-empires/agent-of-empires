@@ -188,7 +188,8 @@ scope is required) takes `overrides.mcp_toggles` as a map of key to a boolean or
 
 ## Speech input
 
-The Daemon turns a recording into text through one Speech server, the user's own or OpenAI.
+The Daemon turns a recording into text through one Speech server: the user's own, OpenAI, ElevenLabs
+or xAI.
 Address, model and sign-in are stored in `speech.json` in the app directory, readable by the
 owner only. Any Client can use these endpoints; nothing in them is particular to the dashboard. No
 response carries the sign-in. All of it answers `403` in CityHall mode.
@@ -197,7 +198,7 @@ response carries the sign-in. All of it answers `403` in CityHall mode.
 | --- | --- |
 | `GET /api/speech` | `{"connection", "local_server", "cloud_providers"}`. `connection` is `null` or `{"provider", "address", "model", "signed_in"}`. `local_server` is an address on the Daemon's computer where a server answered, looked for only while nothing is set up and never on a read-only Daemon. `cloud_providers` lists `{"id", "name", "keys_at"}`; `id` is the `provider` to connect with. |
 | `GET /api/speech/models` | `{"models": [...]}`, as the Speech server lists them. |
-| `PUT /api/speech` | Body `{"provider": "own" \| "openai", "address"?, "model"?, "sign_in"?}`. `sign_in` is `{"kind": "none"}`, `{"kind": "key", "key"}`, `{"kind": "basic", "user", "password"}` or `{"kind": "header", "name", "value"}`; without it the saved one is kept while provider and address stay the same. An address needs no scheme, port or `/v1`. The connection is tested and saved only when it works: `{"connection", "seconds"}`. Needs an elevated session and a read-write Daemon. |
+| `PUT /api/speech` | Body `{"provider": "own" \| "openai" \| "elevenlabs" \| "xai", "address"?, "model"?, "sign_in"?}`. `sign_in` is `{"kind": "none"}`, `{"kind": "key", "key"}`, `{"kind": "basic", "user", "password"}` or `{"kind": "header", "name", "value"}`; without it the saved one is kept while provider and address stay the same. An address needs no scheme, port or `/v1`. The connection is tested and saved only when it works: `{"connection", "seconds"}`. Needs an elevated session and a read-write Daemon. |
 | `DELETE /api/speech` | Forgets the connection and its sign-in (`204`). Same requirements as `PUT`. |
 | `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged. Refused on a read-only Daemon. |
 
