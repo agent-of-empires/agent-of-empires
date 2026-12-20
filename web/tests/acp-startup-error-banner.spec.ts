@@ -4,6 +4,7 @@ import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { FAKE_AGENT_PROFILE } from "../src/lib/__tests__/agentProfileFixtures";
 
 const MESSAGE =
   'Failed to start structured view agent "claude": acp client error: agent spawn failed: runner closed before Hello';
@@ -60,6 +61,22 @@ test("Use Terminal view confirms through the switch-view dialog, in keyboard ord
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(dialog).toBeHidden();
   expect(disables).toEqual([]);
+});
+
+test("a startup hint declared on the profile of an agent no code names, ignoring case", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    title: "story-startup-hint",
+    sessionFields: { tool: "fake-agent", agent_profile: FAKE_AGENT_PROFILE },
+    initialEvents: [{ AgentStartupError: { message: "agent spawn failed: the Fake Agent Exploded" } }],
+  });
+  await openStructuredSession(page, mock);
+  const banner = page.getByTestId("startup-error-banner");
+  await expect(banner).toContainText("The fake agent exploded Defuse it.");
+  await expect(banner.getByRole("link", { name: "the troubleshooting guide" })).toHaveAttribute(
+    "href",
+    "https://example.com/defuse",
+  );
+  await expect(banner).not.toContainText("Claude");
 });
 
 test.describe("Retry", () => {

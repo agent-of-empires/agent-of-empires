@@ -2,6 +2,7 @@
 import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 import { copiedBy } from "./helpers/clipboard";
+import { FAKE_AGENT_PROFILE } from "../src/lib/__tests__/agentProfileFixtures";
 
 test.use({ permissions: ["clipboard-read", "clipboard-write"] });
 
@@ -83,6 +84,21 @@ test("a message the signed-out Agent refuses opens the steps once, and typing go
   mock.pushEvents([{ SessionNotice: { severity: "info", title: "Still here", description: null } }]);
   await expect(page.getByText("Still here").first()).toBeVisible();
   await expect(steps).toHaveCount(0);
+});
+
+test("an agent no code names gets the sign-in steps its profile declares", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    title: "story-sign-in-declared",
+    initialEvents: [{ AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } }],
+    sessionFields: { tool: "fake-agent", agent_profile: FAKE_AGENT_PROFILE },
+    reducedState: { agent: "fake-agent" },
+  });
+  await openStructuredSession(page, mock);
+  await page.getByRole("button", { name: "Not logged in" }).click();
+  const steps = page.getByRole("dialog", { name: /isn't signed in/ });
+  await expect(steps.getByTestId("sign-in-command")).toHaveText("fake-agent login");
+  await expect(steps).toContainText("FAKE_AGENT_KEY");
+  await expect(steps).not.toContainText("claude");
 });
 
 for (const [server, about] of [

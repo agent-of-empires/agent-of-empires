@@ -2,6 +2,7 @@
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { FAKE_AGENT_PROFILE } from "../src/lib/__tests__/agentProfileFixtures";
 
 const agent = (name: string) => ({
   name,
@@ -63,3 +64,20 @@ test("a limited Session switches account in the background and reports a refusal
   await expect(page.getByTestId("usage-limit-switch-account")).toBeVisible();
   expect(restarts).toEqual([{ tool: "claude-b", require_account_carry: true }]);
 });
+
+// Claude's profile withholds the Agent's own wording; any other agent quotes it.
+for (const [agentId, profile, shown, hidden] of [
+  ["fake-agent", FAKE_AGENT_PROFILE, "fake-agent said: weekly cap hit", "No reset time"],
+  ["claude", undefined, "No reset time was reported.", "weekly cap hit"],
+] as const) {
+  test(`${agentId} without a reset time shows what its profile allows`, async ({ page }) => {
+    const mock = await mockAcpSession(page, {
+      title: `story-limit-wording-${agentId}`,
+      sessionFields: { tool: agentId, ...(profile && { agent_profile: profile }) },
+      reducedState: { agent: agentId, rate_limit: { status: "weekly cap hit", resets_at: null, kind: "usage" } },
+    });
+    await openStructuredSession(page, mock);
+    await expect(page.getByTestId("usage-limit-reset")).toContainText(shown);
+    await expect(page.getByTestId("usage-limit-reset")).not.toContainText(hidden);
+  });
+}
