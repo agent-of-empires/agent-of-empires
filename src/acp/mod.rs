@@ -1,6 +1,7 @@
 //! Acp: native rendering of structured agent state via ACP.
 
 pub mod acp_client;
+pub mod adapter_lock;
 pub mod adapters;
 pub mod agent_compat;
 pub mod agent_policy;

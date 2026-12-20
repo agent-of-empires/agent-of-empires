@@ -1,0 +1,281 @@
+//! Validation and hashing of a plugin adapter's `package.json` and
+//! `package-lock.json`, read once from the plugin tree.
+
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path};
+
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
+const REGISTRY: &str = "https://registry.npmjs.org";
+
+#[derive(Debug, thiserror::Error)]
+pub enum AdapterLockError {
+    #[error("adapter lock refused: {0}")]
+    Mismatch(String),
+    #[error("adapter inputs unreadable: {0}")]
+    Unreadable(String),
+}
+
+pub struct AdapterInputs {
+    pub package_json: Vec<u8>,
+    pub package_lock: Vec<u8>,
+}
+
+fn mismatch<T>(reason: impl Into<String>) -> Result<T, AdapterLockError> {
+    Err(AdapterLockError::Mismatch(reason.into()))
+}
+
+pub fn inputs_digest(inputs: &AdapterInputs) -> String {
+    let mut hasher = Sha256::new();
+    for part in [&inputs.package_json, &inputs.package_lock] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Reads both files once. `package_dir` must be relative and every component
+/// of the path below `plugin_dir` must be a real directory or regular file.
+pub fn read_inputs(
+    plugin_dir: &Path,
+    package_dir: &str,
+) -> Result<AdapterInputs, AdapterLockError> {
+    let unreadable = |what: &str| AdapterLockError::Unreadable(what.to_string());
+    let mut dir = plugin_dir.to_path_buf();
+    for component in Path::new(package_dir).components() {
+        let Component::Normal(name) = component else {
+            return Err(unreadable("package_dir must be a plain relative path"));
+        };
+        dir.push(name);
+        let meta = std::fs::symlink_metadata(&dir).map_err(|e| unreadable(&e.to_string()))?;
+        if !meta.is_dir() {
+            return Err(unreadable("package_dir component is not a real directory"));
+        }
+    }
+    let read = |name: &str| -> Result<Vec<u8>, AdapterLockError> {
+        let path = dir.join(name);
+        let meta =
+            std::fs::symlink_metadata(&path).map_err(|e| unreadable(&format!("{name}: {e}")))?;
+        if !meta.is_file() || meta.len() > MAX_INPUT_BYTES {
+            return Err(unreadable(&format!(
+                "{name} is not a regular file within the size cap"
+            )));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| unreadable(&format!("{name}: {e}")))?;
+        let mut buf = Vec::new();
+        file.take(MAX_INPUT_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| unreadable(&format!("{name}: {e}")))?;
+        if buf.len() as u64 > MAX_INPUT_BYTES {
+            return Err(unreadable(&format!("{name} exceeds the size cap")));
+        }
+        Ok(buf)
+    };
+    Ok(AdapterInputs {
+        package_json: read("package.json")?,
+        package_lock: read("package-lock.json")?,
+    })
+}
+
+fn parse(bytes: &[u8], what: &str) -> Result<Map<String, Value>, AdapterLockError> {
+    match serde_json::from_slice(bytes) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => mismatch(format!("{what} is not a JSON object")),
+    }
+}
+
+/// The manifest or lock root may only depend on `{upstream: pin}`.
+fn check_root(
+    root: &Map<String, Value>,
+    upstream: &str,
+    pin: &str,
+    what: &str,
+) -> Result<(), AdapterLockError> {
+    for key in [
+        "workspaces",
+        "overrides",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ] {
+        if root.contains_key(key) {
+            return mismatch(format!("{what} declares {key}"));
+        }
+    }
+    let deps = root.get("dependencies").and_then(Value::as_object);
+    match deps {
+        Some(d) if d.len() == 1 && d.get(upstream).and_then(Value::as_str) == Some(pin) => Ok(()),
+        _ => mismatch(format!(
+            "{what} dependencies must be exactly {upstream}@{pin}"
+        )),
+    }
+}
+
+pub fn validate(
+    inputs: &AdapterInputs,
+    upstream_package: &str,
+    upstream_pin: &str,
+    binary: &str,
+) -> Result<(), AdapterLockError> {
+    match semver::Version::parse(upstream_pin) {
+        Ok(v) if v.to_string() == upstream_pin => {}
+        _ => return mismatch("upstream_pin is not an exact version"),
+    }
+    check_root(
+        &parse(&inputs.package_json, "package.json")?,
+        upstream_package,
+        upstream_pin,
+        "package.json",
+    )?;
+    let lock = parse(&inputs.package_lock, "package-lock.json")?;
+    if !matches!(
+        lock.get("lockfileVersion").and_then(Value::as_u64),
+        Some(2 | 3)
+    ) {
+        return mismatch("lockfileVersion must be 2 or 3");
+    }
+    let Some(packages) = lock.get("packages").and_then(Value::as_object) else {
+        return mismatch("lock has no packages");
+    };
+    let Some(Value::Object(root)) = packages.get("") else {
+        return mismatch("lock has no root entry");
+    };
+    check_root(root, upstream_package, upstream_pin, "lock root")?;
+
+    let target_key = format!("node_modules/{upstream_package}");
+    let mut target_ok = false;
+    for (key, entry) in packages.iter().filter(|(k, _)| !k.is_empty()) {
+        let Some(entry) = entry.as_object() else {
+            return mismatch(format!("{key} is not an object"));
+        };
+        let Some(tail) = key
+            .rsplit_once("node_modules/")
+            .map(|(_, t)| t)
+            .filter(|_| key.starts_with("node_modules/"))
+        else {
+            return mismatch(format!("{key} is outside node_modules"));
+        };
+        if entry.contains_key("link") {
+            return mismatch(format!("{key} is a link"));
+        }
+        if entry
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n != tail)
+        {
+            return mismatch(format!("{key} is an alias"));
+        }
+        let version = entry
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if entry.get("inBundle").and_then(Value::as_bool) != Some(true) {
+            let integrity = entry.get("integrity").and_then(Value::as_str);
+            if !integrity.is_some_and(|i| i.starts_with("sha512-")) {
+                return mismatch(format!("{key} lacks a sha512 integrity"));
+            }
+            let base = tail.rsplit('/').next().unwrap_or(tail);
+            let expected = format!("{REGISTRY}/{tail}/-/{base}-{version}.tgz");
+            if entry.get("resolved").and_then(Value::as_str) != Some(expected.as_str()) {
+                return mismatch(format!(
+                    "{key} does not resolve to the npm registry tarball"
+                ));
+            }
+        }
+        if key == &target_key {
+            let has_bin = match entry.get("bin") {
+                Some(Value::Object(bins)) => bins.contains_key(binary),
+                Some(Value::String(_)) => tail.rsplit('/').next() == Some(binary),
+                _ => false,
+            };
+            if version != upstream_pin || !has_bin {
+                return mismatch(format!(
+                    "{key} must be {upstream_pin} and provide bin {binary}"
+                ));
+            }
+            target_ok = true;
+        }
+    }
+    if !target_ok {
+        return mismatch(format!("lock has no {target_key} entry"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn lock(tweak: impl FnOnce(&mut Value)) -> AdapterInputs {
+        let tgz = "https://registry.npmjs.org/up/-/up-1.0.0.tgz";
+        let mut v = json!({"lockfileVersion": 3, "packages": {
+            "": {"dependencies": {"up": "1.0.0"}},
+            "node_modules/up": {"version": "1.0.0", "resolved": tgz, "integrity": "sha512-a", "bin": {"cli": "x.js"}},
+            "node_modules/dep": {"version": "2.0.0", "resolved": "https://registry.npmjs.org/dep/-/dep-2.0.0.tgz", "integrity": "sha512-b"}}});
+        tweak(&mut v);
+        AdapterInputs {
+            package_json: br#"{"dependencies": {"up": "1.0.0"}}"#.to_vec(),
+            package_lock: serde_json::to_vec(&v).unwrap(),
+        }
+    }
+
+    #[test]
+    fn lock_validation() {
+        type Tweak = fn(&mut Value);
+        let hostile: [(&str, Tweak); 8] = [
+            ("foreign host", |v| {
+                v["packages"]["node_modules/dep"]["resolved"] =
+                    json!("https://evil.test/dep/-/dep-2.0.0.tgz")
+            }),
+            ("git url", |v| {
+                v["packages"]["node_modules/dep"]["resolved"] =
+                    json!("git+ssh://git@github.com/a/dep.git")
+            }),
+            ("alias", |v| {
+                v["packages"]["node_modules/dep"]["name"] = json!("other")
+            }),
+            ("link", |v| {
+                v["packages"]["node_modules/dep"] = json!({"link": true, "resolved": "../x"})
+            }),
+            ("missing integrity", |v| {
+                v["packages"]["node_modules/dep"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("integrity");
+            }),
+            ("bad pin", |v| {
+                v["packages"]["node_modules/up"]["version"] = json!("1.0.1")
+            }),
+            ("extra root dep", |v| {
+                v["packages"][""]["dependencies"]["dep"] = json!("2.0.0")
+            }),
+            ("missing bin", |v| {
+                v["packages"]["node_modules/up"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("bin");
+            }),
+        ];
+        assert!(validate(&lock(|_| {}), "up", "1.0.0", "cli").is_ok());
+        for (name, tweak) in hostile {
+            let err = validate(&lock(tweak), "up", "1.0.0", "cli");
+            assert!(
+                matches!(err, Err(AdapterLockError::Mismatch(_))),
+                "{name} accepted"
+            );
+        }
+    }
+}
