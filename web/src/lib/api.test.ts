@@ -1965,3 +1965,13 @@ describe("fetchTaskOutput", () => {
     expect(lastCall().url).toBe("/api/sessions/s%201/acp/tasks/t%2F2/output");
   });
 });
+
+it.each([
+  ["token sign-in's one-time ticket", () => json({ ticket: "t" }), "/api/plugins/a/pages/b?ticket=t"],
+  ["a ticket in a cookie", () => new Response(null, { status: 204 }), "/api/plugins/a/pages/b"],
+  ["a refusal", () => json({}, 401), null],
+])("mintPluginPageTicket turns %s into the address to frame", async (_name, reply, address) => {
+  fetchSpy.mockResolvedValueOnce(reply());
+  expect(await api.mintPluginPageTicket("/api/plugins/a/pages/b")).toBe(address);
+  expect(lastCall().url).toBe("/api/plugins/a/pages/b/ticket");
+});

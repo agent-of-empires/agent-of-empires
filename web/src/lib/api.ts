@@ -1461,10 +1461,12 @@ export function fetchPluginPane(
   });
 }
 
-/** Lets the next frame load of a page's `url` authenticate when device binding is on; the ticket rides an HttpOnly cookie. */
-export async function mintPluginPageTicket(url: string): Promise<boolean> {
+/** The address to frame a page's `url` at, or null when refused. With token sign-in it carries a one-time ticket; with device binding the ticket rides an HttpOnly cookie. */
+export async function mintPluginPageTicket(url: string): Promise<string | null> {
   const reply = await send(`${url}/ticket`, { method: "POST" }).catch(() => null);
-  return reply?.ok ?? false;
+  if (!reply?.ok) return null;
+  const ticket = stringField(reply.payload, "ticket");
+  return ticket ? `${url}?ticket=${ticket}` : url;
 }
 
 export async function setPluginEnabled(id: string, enabled: boolean): Promise<PluginToggleResult> {
