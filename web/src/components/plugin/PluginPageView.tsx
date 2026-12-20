@@ -98,15 +98,20 @@ function navigateToSession(id: string) {
   requestOpenSession(id, `/session/${encodeURIComponent(id)}`);
 }
 
-/** The `context` push: sent after `ready`, and again when `readOnly` or `cityhall` changes. */
-function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pageId: string, link: string | null) {
+interface PageContext {
+  readOnly: boolean;
+  cityhall: boolean;
+  pageUpdated: boolean;
+  pluginId: string;
+  pageId: string;
+  link: string | null;
+}
+
+/** The `context` push: sent after `ready`, and again when `readOnly`, `cityhall` or `pageUpdated` changes. */
+function contextPush(context: PageContext) {
   return bridgePush("context", {
-    readOnly,
-    cityhall,
-    pluginId,
-    pageId,
+    ...context,
     bridgeVersion: BRIDGE_VERSION,
-    link,
     inputBridge: true,
     headerTabs: true,
     inlineMedia: true,
@@ -118,19 +123,12 @@ function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pag
 function pushChangedModes(
   port: { current: MessagePort | null },
   pushed: { current: string | null },
-  context: {
-    readOnly: boolean;
-    cityhall: boolean;
-    pluginId: string;
-    pageId: string;
-    link: string | null;
-  },
+  context: PageContext,
 ) {
-  const modes = `${context.readOnly}:${context.cityhall}`;
+  const modes = `${context.readOnly}:${context.cityhall}:${context.pageUpdated}`;
   if (!port.current || pushed.current === modes) return;
   pushed.current = modes;
-  const { readOnly, cityhall, pluginId, pageId, link } = context;
-  port.current.postMessage(contextPush(readOnly, cityhall, pluginId, pageId, link));
+  port.current.postMessage(contextPush(context));
 }
 
 function closePort(port: { current: MessagePort | null }) {
@@ -219,13 +217,14 @@ export function PluginPageView({
     attempt: number;
     src: string | null;
     nonce: string;
+    /** The page's revision when the ticket was asked for; its frame shows this one or a newer one. */
+    revision?: string | null;
     refused?: boolean;
   } | null>(null);
   const [lost, setLost] = useState(false);
-  // Each keyed by attempt, so a retry starts hidden and unexpired.
-  const [loadedAttempt, setLoadedAttempt] = useState<number | null>(null);
+  // Each keyed by its frame or attempt, so the next one starts hidden and unexpired.
+  const [loadedNonce, setLoadedNonce] = useState<string | null>(null);
   const [stalledAttempt, setStalledAttempt] = useState<number | null>(null);
-  const loaded = loadedAttempt === attempt;
   const stalled = stalledAttempt === attempt;
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   // A frame's second load is a new document behind the same window, so it no longer holds the handshake.
@@ -242,6 +241,10 @@ export function PluginPageView({
   const [besidePref, toggleBeside] = usePersistedFlag(`aoe-plugin-page-split-beside:${pluginId}/${pageId}`, false);
   const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
+  const loaded = !!ticket && loadedNonce === ticket.nonce;
+  const revision = page?.revision;
+  // Without a revision the file could not be read, or the Daemon is an older one.
+  const pageUpdated = !!ticket?.revision && !!revision && ticket.revision !== revision;
   // The split lives inside the framed page; an error in its place takes the session pane with it.
   const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
   const framing = framed && !!ticket?.src;
@@ -288,8 +291,16 @@ export function PluginPageView({
   }, [splitOpen]);
   // A page opened while the modes were unsettled, such as before /api/about answered, learns the new ones.
   useEffect(
-    () => pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current }),
-    [readOnly, cityhall, pluginId, pageId],
+    () =>
+      pushChangedModes(port, pushedModes, {
+        readOnly,
+        cityhall,
+        pageUpdated,
+        pluginId,
+        pageId,
+        link: linkRef.current,
+      }),
+    [readOnly, cityhall, pageUpdated, pluginId, pageId],
   );
   // A second link while the page is open arrives here instead of remounting it.
   useEffect(() => {
@@ -346,20 +357,36 @@ export function PluginPageView({
     setTabs(null);
   }, []);
 
+  const revisionRef = useRef(revision);
+  useEffect(() => {
+    revisionRef.current = revision;
+  }, [revision]);
+  const reloadRef = useRef<(channel: MessagePort) => Promise<void>>(() => Promise.resolve());
+  useEffect(() => {
+    reloadRef.current = async (channel) => {
+      const src = pageUrl && (await mintPluginPageTicket(pageUrl));
+      if (!src) throw new BridgeRefusal("failed", "The page could not be opened again.");
+      if (port.current !== channel) return;
+      menuResolve.current?.(null);
+      setMenuRequest(null);
+      nonce.current = newNonce();
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision });
+    };
+  }, [pageUrl, attempt, revision]);
   // The frame load authenticates with this ticket, so mint before rendering it.
   useEffect(() => {
     if (!pageUrl) return;
     let cancelled = false;
+    const revision = revisionRef.current;
     void mintPluginPageTicket(pageUrl).then((src) => {
       if (cancelled) return;
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current });
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision });
     });
     return () => {
       cancelled = true;
       // The ticket may work only once, so a plugin that comes back starts over.
       setMinted(null);
-      setLoadedAttempt(null);
       setStalledAttempt(null);
     };
   }, [pageUrl, attempt]);
@@ -402,6 +429,8 @@ export function PluginPageView({
         setTabs: (list) => {
           if (port.current === channel) host.setTabs(list);
         },
+        pageUpdated,
+        reload: () => reloadRef.current(channel),
       };
       runCall(resolved.call, page.plugin_id, live).then(
         (result) => reply((id) => bridgeReply(id, result)),
@@ -438,13 +467,20 @@ export function PluginPageView({
       channel.onmessage = serve(channel);
       channel.postMessage(bridgeReply(req.id, null));
       pushedModes.current = null;
-      pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current });
+      pushChangedModes(port, pushedModes, {
+        readOnly,
+        cityhall,
+        pageUpdated,
+        pluginId,
+        pageId,
+        link: linkRef.current,
+      });
       if (theme) channel.postMessage(bridgePush("theme", themePayload(theme)));
       channel.postMessage(bridgePush("selection", selectionRef.current));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, theme, host]);
+  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host]);
 
   useEffect(
     () =>
@@ -457,7 +493,7 @@ export function PluginPageView({
 
   const onFrameLoad = () => {
     loads.current += 1;
-    if (loads.current === 1) setLoadedAttempt(attempt);
+    if (loads.current === 1) setLoadedNonce(nonce.current);
     if (loads.current > 1) {
       closePort(port);
       setTabs(null);
@@ -503,7 +539,7 @@ export function PluginPageView({
         maximized={maximized}
         page={(dragging) => (
           <iframe
-            key={attempt}
+            key={ticket.nonce}
             ref={attachFrame}
             title={page.title}
             src={`${ticket.src}#${ticket.nonce}`}

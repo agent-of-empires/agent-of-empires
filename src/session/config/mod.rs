@@ -6124,12 +6124,12 @@ mod tests {
 
     /// Missing Web entries mean enabled. Refuse effective state changes atomically,
     /// without blocking unrelated writes or writes that preserve that state.
-    #[cfg(feature = "web")]
     #[test]
     #[serial_test::serial]
     fn web_plugin_changes_do_not_cross_lifecycle_transactions() {
         let _home = crate::session::test_support::isolate_app_dir();
         let _registry = crate::plugin::ReloadRegistryOnDrop;
+        let _web = crate::plugin::registry::WebRegistered::register();
         crate::plugin::reload_registry();
         for initial in [None, Some(false)] {
             update_config(|config| match initial {

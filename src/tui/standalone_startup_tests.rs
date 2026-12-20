@@ -147,7 +147,7 @@ fn startup_case(test: &str, remote: bool, unwind: bool) {
 
     let home = tempfile::tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let (mut master, slave) = crate::process::test_pty::private_terminal();
+    let (mut master, slave) = crate::test_pty::private_terminal();
     let mut settings = modes(slave.as_raw_fd()).unwrap();
     settings.c_lflag |= libc::ICANON | libc::ECHO | libc::ISIG;
     settings.c_iflag |= libc::ICRNL | libc::IXON;

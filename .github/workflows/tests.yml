@@ -205,6 +205,8 @@ jobs:
           ./configure --prefix="$RUNNER_TEMP/tmux-vt"
           make -j2
           make install
+      # `-p`: aoe-core has no `web` feature, so core-rest covers its tests.
+      #
       # web-e2e: just the e2e binary, and the only leg that builds the
       # dashboard bundle. `test = false` keeps e2e out of the core-rest leg
       # below; this leg names it.
@@ -220,23 +222,23 @@ jobs:
           # The lib and its tests do not fit in a GitHub-hosted runner's memory
           # together, so the tests compile first there.
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
-            cargo test --features web --lib --no-run
+            cargo test -p agent-of-empires --features web --lib --no-run
           fi
-          cargo test --features web --test e2e --test integration --lib --no-run
+          cargo test -p agent-of-empires --features web --test e2e --test integration --lib --no-run
       - name: Cargo test (web, e2e only)
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         env:
           AOE_REQUIRE_LOCAL_NETWORK_TESTS: '1'
           E2E_THREADS: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && '3' || '6' }}
         run: |
-          cargo test --features web --test e2e -- \
+          cargo test -p agent-of-empires --features web --test e2e -- \
             --test-threads="$E2E_THREADS" --skip live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect
       - name: Test VT revocation with tmux 3.8
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         run: |
           export PATH="$RUNNER_TEMP/tmux-vt/bin:$PATH"
           test "$(tmux -V)" = 'tmux 3.8'
-          cargo nextest run --features web --test e2e --no-tests=fail \
+          cargo nextest run -p agent-of-empires --features web --test e2e --no-tests=fail \
             -E 'test(=live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect)'
       # Run Web-only regressions omitted by core-rest. Each term runs alone:
       # no-tests=fail only trips on an empty union, so a renamed term in an `|`
@@ -245,7 +247,7 @@ jobs:
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         run: |
           for term in daemon_core_web_optional plugin_install; do
-            cargo nextest run --features web --test integration --no-tests=fail \
+            cargo nextest run -p agent-of-empires --features web --test integration --no-tests=fail \
               -E "test($term)"
           done
       # Pull requests run the web-gated lib tests that core-rest cannot build.
@@ -255,16 +257,15 @@ jobs:
         run: |
           for term in 'server::assets::' \
             '=tui::dialogs::serve::tests::held_work_leaves_keys_clicks_ticks_and_render_usable' \
-            '=session::config::tests::web_plugin_changes_do_not_cross_lifecycle_transactions' \
             '=tui::dialogs::serve::render::tests::a_withdrawn_funnel_shows_why_instead_of_a_qr_code' \
             '=tui::dialogs::serve::render::tests::a_half_published_read_opens_active_with_the_unknown_notice'; do
-            cargo nextest run --features web --lib --no-tests=fail -E "test($term)"
+            cargo nextest run -p agent-of-empires --features web --lib --no-tests=fail -E "test($term)"
           done
       # The merge queue runs the whole web-featured lib suite, so a test gated
       # behind `web` cannot be dropped by a stale hand-written list.
       - name: Cargo test (web lib, full suite)
         if: matrix.leg == 'web-e2e' && github.event_name == 'merge_group'
-        run: cargo nextest run --features web --lib --no-tests=fail --no-fail-fast
+        run: cargo nextest run -p agent-of-empires --features web --lib --no-tests=fail --no-fail-fast
       # macOS reaches its per-user temp root through a symlink, so a test that
       # compares `TempDir::path()` against a path that has been through
       # `canonicalize()` or a reported cwd passes on Linux and fails there.
@@ -416,7 +417,7 @@ jobs:
                   select(
                     .reason == "compiler-artifact"
                     and .profile.test == true
-                    and .target.name == "agent_of_empires"
+                    and .target.name == "aoe_core"
                     and .executable != null
                   )
                   | .executable

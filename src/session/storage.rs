@@ -5392,7 +5392,7 @@ mod tests {
             let loaded = tracing::subscriber::with_default(subscriber, || storage.load())?;
             Ok((loaded, fs::read_to_string(output.path())?))
         };
-        let (loaded, logs) = load_with_filter("agent_of_empires=off,session.store=warn")?;
+        let (loaded, logs) = load_with_filter("aoe_core=off,session.store=warn")?;
         assert!(logs.contains("skipping corrupt stored row"));
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].title, "alpha");
@@ -5418,7 +5418,7 @@ mod tests {
         // A second read-only load must not duplicate the row: load() runs on
         // refresh paths that never rewrite sessions.json, so the sidecar is
         // overwritten with the current corrupt set rather than appended to.
-        let (again, logs) = load_with_filter("agent_of_empires=off,session.store=off")?;
+        let (again, logs) = load_with_filter("aoe_core=off,session.store=off")?;
         assert_eq!(again.len(), 2);
         assert!(!logs.contains("skipping corrupt stored row"));
         let q = fs::read_to_string(&quarantine)?;

@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(unix)]
-use crate::process::test_pty::{drain_terminal, private_terminal, read_terminal_until};
+use crate::test_pty::{drain_terminal, private_terminal, read_terminal_until};
 
 #[test]
 fn completed_terminal_write_survives_a_late_flush() {

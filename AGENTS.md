@@ -4,6 +4,7 @@
 
 ## Where to look
 
+- `src/core.rs`: modules of the `aoe-core` crate; `server`, `tui` and `cli` stay in the root crate.
 - `src/process/`: OS process handling plus reusable worker supervision.
 - `src/events/`: durable topic event log used by ACP and plugins.
 - `src/migrations/`: versioned migrations for persisted data.
@@ -30,12 +31,14 @@ installed app's namespace and port 8080. `AOE_TMUX_SOCKET` overrides the socket.
 For web commands and tests, read `web/AGENTS.md`.
 
 Stay on one feature set per worktree. Each distinct combination of features is a
-separate build hash, so cargo keeps a full extra copy of the crate in `target/`
+separate build hash, so cargo keeps a full extra copy of the root crate in `target/`
 for every one you run: plain `cargo nextest run` and `cargo nextest run --features web` cost
 roughly twice the disk of either alone. Pick the narrowest set that covers your
 change rather than running several to be thorough. `--all-targets` links all
 twenty-odd test binaries separately; keep it for a pre-push check, not routine
-iteration.
+iteration. To test only core, use the plain command with a test filter, not
+`-p aoe-core`: that resolves other features, links system libraries and compiles
+core again.
 
 Run cargo in the foreground. Do not detach it with `&`, `nohup`, or
 `sh -c '...' &`: if that cargo is killed, its `rustc` children keep running
