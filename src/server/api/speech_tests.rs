@@ -298,6 +298,7 @@ async fn cloud_server() -> String {
 
 #[tokio::test]
 async fn each_cloud_provider_gets_the_request_it_documents() {
+    let _fixture = fixture();
     let address = cloud_server().await;
     let connection = |provider, key: &str| Connection {
         provider,

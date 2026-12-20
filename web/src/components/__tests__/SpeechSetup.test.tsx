@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 
@@ -56,18 +56,20 @@ it("asks an own server's key only after the server refused, and keeps the form u
 });
 
 it("lets nothing else be changed while a connection is being saved or removed", async () => {
-  let answer = () => {};
-  const held = new Promise<void>((resolve) => (answer = resolve));
+  const saving = Promise.withResolvers<void>();
+  const removing = Promise.withResolvers<void>();
+  const removal = vi.fn();
   const connection = { provider: "own", address: "http://desk:8090", model: "qwen3-asr", signed_in: false };
   server.use(
     http.get("*/api/speech", () => HttpResponse.json({ connection, local_server: null, cloud_providers: [] })),
     http.put("*/api/speech", async () => {
-      await held;
+      await saving.promise;
       return HttpResponse.json({ connection: { ...connection, address: "http://other:8090" }, seconds: 0.5 });
     }),
     http.get("*/api/speech/models", () => HttpResponse.json({ models: ["qwen3-asr"] })),
     http.delete("*/api/speech", async () => {
-      await held;
+      removal();
+      await removing.promise;
       return HttpResponse.json({ error: "elevation_required" }, { status: 403 });
     }),
   );
@@ -80,12 +82,14 @@ it("lets nothing else be changed while a connection is being saved or removed", 
   expect(locked("Keep the old one")).toBe(true);
   expect(locked("Checking…")).toBe(true);
   expect(screen.getByLabelText("Address").matches(":disabled")).toBe(true);
-  answer();
+  saving.resolve();
   expect((await screen.findByRole("status")).textContent).toContain("other:8090");
 
   fireEvent.click(screen.getByRole("button", { name: "More" }));
   fireEvent.click(screen.getByRole("button", { name: "Remove this connection" }));
+  await waitFor(() => expect(removal).toHaveBeenCalled());
   expect(locked("Change")).toBe(true);
+  removing.resolve();
   expect((await screen.findByRole("alert")).textContent).toContain("passphrase");
   expect(locked("Change")).toBe(false);
 });
