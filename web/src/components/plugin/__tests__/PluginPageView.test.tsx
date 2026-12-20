@@ -373,6 +373,12 @@ describe("PluginPageView", () => {
     expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
   });
 
+  it("tells a featured page that it may load web images", async () => {
+    h.pages = [{ ...board, web_images: true }];
+    const { port } = await readyFrame();
+    expect(pushes(port, "context").map((c) => c.webImages)).toEqual([true]);
+  });
+
   it("pushes context and theme after ready, and every later theme change", async () => {
     const { send, nonce } = await openFrame();
     const { port } = fakePort();
@@ -389,6 +395,7 @@ describe("PluginPageView", () => {
         bridgeVersion: 1,
         link: null,
         webLinks: false,
+        webImages: false,
         inputBridge: true,
         headerTabs: true,
         inlineMedia: true,

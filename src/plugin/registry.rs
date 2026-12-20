@@ -112,6 +112,12 @@ impl LoadedPlugin {
         self.enabled && self.granted && !(remote && self.validation == ValidationState::Dev)
     }
 
+    /// Whether page `page_id` may load `https:` images: only when it asks, in a release this build pins,
+    /// since an image's address can carry data out and a release reviewed without it must not get it.
+    pub fn loads_web_images(&self, page_id: &str) -> bool {
+        self.validation == ValidationState::Featured && self.manifest.page_web_images(page_id)
+    }
+
     /// An enabled, approved dev plugin that `aoe serve --remote` keeps inactive.
     pub fn held_by_remote(&self) -> bool {
         self.active_under(false) && !self.active()

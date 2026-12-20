@@ -4364,6 +4364,7 @@ mod tests {
             icon: None,
             entry: None,
             files: None,
+            web_images: false,
             deep_link: false,
             placement: None,
             split_view: false,

@@ -206,7 +206,7 @@ const PLUGIN_PAGE_CSP: &str = "sandbox allow-scripts allow-downloads; default-sr
 /// Lets a link the user clicks open a normal tab. The dashboard gives its iframe the same tokens.
 const PLUGIN_PAGE_LINK_TOKENS: &str = "allow-popups allow-popups-to-escape-sandbox";
 
-fn plugin_page_csp(opens_links: bool, files: Option<&str>) -> Cow<'static, str> {
+fn plugin_page_csp(opens_links: bool, files: Option<&str>, web_images: bool) -> Cow<'static, str> {
     let mut csp = Cow::Borrowed(PLUGIN_PAGE_CSP);
     if opens_links {
         csp = Cow::Owned(csp.replacen(';', &format!(" {PLUGIN_PAGE_LINK_TOKENS};"), 1));
@@ -220,6 +220,9 @@ fn plugin_page_csp(opens_links: bool, files: Option<&str>) -> Cow<'static, str> 
                 1,
             );
         csp = Cow::Owned(csp_with_files);
+    }
+    if web_images {
+        csp = Cow::Owned(csp.replacen("img-src ", "img-src https: ", 1));
     }
     csp
 }
@@ -503,6 +506,12 @@ pub async fn serve_plugin_page(
         return StatusCode::NOT_FOUND.into_response();
     };
     let opens_links = declares_browser_open(&plugin.manifest);
+    // Featured vouches for the files hashed at load: a page changed in place since is not that release.
+    let vouched = plugin
+        .loads_web_images(&page_id)
+        .then(|| registry.page_revision(&plugin::view::page_url(&id, &page_id)))
+        .flatten()
+        .map(str::to_string);
     let resolved = tokio::task::spawn_blocking({
         let registry = registry.clone();
         move || {
@@ -523,9 +532,11 @@ pub async fn serve_plugin_page(
     let files_source = files
         .as_deref()
         .and_then(|address| page_files_source(&headers, &uri, address));
-    let csp = plugin_page_csp(opens_links, files_source.as_deref());
     match tokio::fs::read(&path).await {
         Ok(mut bytes) => {
+            let web_images = vouched
+                .is_some_and(|hash| hash == aoe_plugin_api::PluginManifest::hash_bytes(&bytes));
+            let csp = plugin_page_csp(opens_links, files_source.as_deref(), web_images);
             inline_page_bridge(&mut bytes);
             if let (Some(address), Ok(html)) = (files, std::str::from_utf8(&bytes)) {
                 bytes = html.replace(PAGE_FILES_PREFIX, &address).into_bytes();
@@ -2709,13 +2720,19 @@ mod tests {
             .route(
                 "/page",
                 axum::routing::get(|| async {
-                    plugin_page_response_with(b"<p>hi</p>".to_vec(), &plugin_page_csp(false, None))
+                    plugin_page_response_with(
+                        b"<p>hi</p>".to_vec(),
+                        &plugin_page_csp(false, None, false),
+                    )
                 }),
             )
             .route(
-                "/page-with-links",
+                "/page-with-both",
                 axum::routing::get(|| async {
-                    plugin_page_response_with(b"<p>hi</p>".to_vec(), &plugin_page_csp(true, None))
+                    plugin_page_response_with(
+                        b"<p>hi</p>".to_vec(),
+                        &plugin_page_csp(true, None, true),
+                    )
                 }),
             )
             .route("/other", axum::routing::get(|| async { "ok" }))
@@ -2731,10 +2748,10 @@ mod tests {
                 "SAMEORIGIN",
             ),
             (
-                "/page-with-links",
+                "/page-with-both",
                 "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox; \
                  default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-                 img-src data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; \
+                 img-src https: data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; \
                  base-uri 'none'; frame-ancestors 'self'",
                 "SAMEORIGIN",
             ),
@@ -3656,6 +3673,58 @@ id = "voice"
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_featured_page_gets_web_images_only_when_it_asks_and_while_unchanged() {
+        use tower::ServiceExt;
+        let _app_dir = AppDirEnvGuard::new();
+        let pins = tempfile::tempdir().unwrap();
+        let index = pins.path().join("featured.toml");
+        let _featured =
+            crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.board");
+        let pinned = |keys: &str| {
+            install_pages(&[("acme.board", true)], &["board"], 64, keys);
+            let hash = crate::plugin::integrity::tree_hash(&dir).unwrap();
+            let pin = format!("[plugins.\"acme.board\"]\nsource = \"gh:acme/board\"\nversions = {{ \"1.0.0\" = \"{hash}\" }}\n");
+            std::fs::write(&index, pin).unwrap();
+            crate::plugin::reload_registry();
+        };
+        let state = crate::server::test_support::build_test_app_state_with_policy(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some("secret-token".to_string()),
+        );
+        let app = crate::server::test_support::build_router_for_test(state);
+        let web_images =
+            async || {
+                let mut req = axum::http::Request::get("/api/plugins/acme.board/pages/board")
+                    .header("host", "127.0.0.1")
+                    .header("cookie", "aoe_token=secret-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    std::net::SocketAddr::from(([203, 0, 113, 7], 5555)),
+                ));
+                let resp = app.clone().oneshot(req).await.unwrap();
+                resp.headers()["content-security-policy"]
+                    .to_str()
+                    .unwrap()
+                    .contains("img-src https: ")
+            };
+        pinned("");
+        assert!(!web_images().await, "a pinned release that does not ask");
+        pinned("web_images = true\n");
+        assert!(web_images().await);
+        std::fs::write(
+            dir.join("dist/board.html"),
+            "<img src=\"https://x.example/a\">",
+        )
+        .unwrap();
+        assert!(!web_images().await, "a page file changed in place");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn an_active_plugins_page_is_delivered_through_the_real_route() {
         use tower::ServiceExt;
         let _app_dir = AppDirEnvGuard::new();
@@ -3721,6 +3790,7 @@ id = "voice"
                 "deep_link": false,
                 "placement": "header",
                 "split_view": false,
+                "web_images": false,
                 "hidden": false,
                 "revision": PluginManifest::hash_bytes(b"<p>acme.board</p>"),
             }])
