@@ -959,6 +959,7 @@ fn restored_shell_condition(name: &str) -> String {
             ("@aoe_tool_retirement", String::new()),
             ("after-display-message", String::new()),
             ("after-rename-session", String::new()),
+            ("command-error", String::new()),
             ("session-renamed", String::new()),
         ],
     )

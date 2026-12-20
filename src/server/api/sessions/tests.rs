@@ -2491,10 +2491,13 @@ mod restored_shell_recovery {
             Ok(())
         }
 
-        async fn background_child(&self) -> anyhow::Result<i32> {
-            let ack = self.home.path().join("restored-shell-child");
+        async fn background_child(&self, mode: &str) -> anyhow::Result<i32> {
+            let ack = self
+                .home
+                .path()
+                .join(format!("restored-shell-child-{mode}"));
             let start = format!(
-                "set +m; sleep 60 & eval 'printf \"%s\\n\" \"$!\"' > {}",
+                "set {mode}; sleep 60 & eval 'printf \"%s\\n\" \"$!\"' > {}",
                 shell_words::quote(ack.to_str().context("fixture path must be UTF-8")?)
             );
             self.send_command(&start)?;
@@ -2696,26 +2699,30 @@ mod restored_shell_recovery {
         let pid = pane_field(&fixture.pane, "#{pane_pid}").parse::<u32>()?;
 
         let identity = fixture.identity();
-        let child = fixture.background_child().await?;
-        assert_eq!(
-            nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(child)))?.as_raw(),
-            pid as i32
-        );
-        assert_eq!(crate::process::foreground_group_leader(pid)?, Some(pid));
-        assert!(captured
-            .move_aside(name, &destination)
-            .unwrap_err()
-            .is::<crate::tmux::InputTargetChanged>());
-        fixture.refuse_move(&witness).await;
-        fixture.send_command(&format!("kill {child}; wait {child}"))?;
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !crate::process::shell_owns_foreground_alone(pid)? {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await
-        .context("shell foreground group did not become idle")??;
+        for mode in ["+m", "-m"] {
+            let child = fixture.background_child(mode).await?;
+            let child_pid = nix::unistd::Pid::from_raw(child);
+            assert_eq!(
+                nix::unistd::getpgid(Some(child_pid))?.as_raw() == pid as i32,
+                mode == "+m"
+            );
+            assert_eq!(nix::unistd::getsid(Some(child_pid))?.as_raw(), pid as i32);
+            assert_eq!(crate::process::foreground_group_leader(pid)?, Some(pid));
+            assert!(captured
+                .move_aside(name, &destination)
+                .unwrap_err()
+                .is::<crate::tmux::InputTargetChanged>());
+            fixture.refuse_move(&witness).await;
+            fixture.send_command(&format!("kill {child}; wait {child}"))?;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !crate::process::shell_owns_foreground_alone(pid)? {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                anyhow::Ok(())
+            })
+            .await
+            .context("shell session did not become idle")??;
+        }
 
         let peer = TmuxTestSession::new("restore-sharing-peer");
         tmux(&["new-session", "-d", "-s", peer.name(), "-t", name])?;
@@ -2764,6 +2771,7 @@ mod restored_shell_recovery {
             "session-renamed[13]",
             "after-display-message[7]",
             "after-rename-session[9]",
+            "command-error[11]",
         ] {
             tmux(&[
                 "set-hook",

@@ -2559,10 +2559,11 @@ fn foreign_process_permission_error(error: &std::io::Error, owner: Option<u32>, 
 }
 
 pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
-    process_group_executing(group, None)
+    scope_executing(super::CensusScope::RunnerGroup(group))
 }
 
-pub(super) fn process_group_executing(group: u32, except: Option<u32>) -> anyhow::Result<bool> {
+pub(super) fn scope_executing(scope: super::CensusScope) -> anyhow::Result<bool> {
+    use super::CensusScope::*;
     use std::io::Read as _;
     let mut bytes = [0u8; 1024];
     for entry in fs::read_dir("/proc")? {
@@ -2570,7 +2571,7 @@ pub(super) fn process_group_executing(group: u32, except: Option<u32>) -> anyhow
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        if except == Some(pid) {
+        if matches!(scope, ShellSession(shell) if shell == pid) {
             continue;
         }
         let size = match fs::File::open(entry.path().join("stat"))
@@ -2582,9 +2583,19 @@ pub(super) fn process_group_executing(group: u32, except: Option<u32>) -> anyhow
                 use std::os::unix::fs::MetadataExt as _;
                 let owner = entry.metadata().ok().map(|metadata| metadata.uid());
                 if foreign_process_permission_error(&error, owner, unsafe { libc::geteuid() }) {
-                    // Unreadable stat (hidepid): getpgid needs no /proc access. State is
-                    // unknown, so a member counts as executing.
-                    if u32::try_from(unsafe { libc::getpgid(pid as i32) }).ok() == Some(group) {
+                    // With hidepid, conservatively count members whose state is unknown.
+                    let (member, group) = match scope {
+                        ShellSession(sid) => {
+                            match nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(pid as i32)))
+                            {
+                                Ok(member) => (member.as_raw(), sid),
+                                Err(nix::errno::Errno::ESRCH) => continue,
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                        RunnerGroup(pgid) => (unsafe { libc::getpgid(pid as i32) }, pgid),
+                    };
+                    if u32::try_from(member).ok() == Some(group) {
                         return Ok(true);
                     }
                     continue;
@@ -2592,25 +2603,30 @@ pub(super) fn process_group_executing(group: u32, except: Option<u32>) -> anyhow
                 return Err(error).context("runner group census unavailable");
             }
         };
-        if stat_group_executing(&bytes[..size], group)? {
+        if stat_group_executing(&bytes[..size], scope)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn stat_group_executing(stat: &[u8], group: u32) -> anyhow::Result<bool> {
+fn stat_group_executing(stat: &[u8], scope: super::CensusScope) -> anyhow::Result<bool> {
     let mut fields = stat_fields(stat)?;
     let state = fields.next().context("missing process state")?;
-    let process_group = parse_process_group(fields.nth(1).context("missing process group")?)?;
-    if process_group != Some(group) {
+    let pgid = fields.nth(1).context("missing process group")?;
+    let sid = fields.next().context("missing session ID")?;
+    let (field, group) = match scope {
+        super::CensusScope::RunnerGroup(group) => (pgid, group),
+        super::CensusScope::ShellSession(shell) => (sid, shell),
+    };
+    if parse_process_group(field)? != Some(group) {
         return Ok(false);
     }
     if state != "Z" {
         return Ok(true);
     }
     // /proc lists thread-group leaders. The leader can exit before its threads.
-    let threads: u32 = fields.nth(14).context("missing thread count")?.parse()?;
+    let threads: u32 = fields.nth(13).context("missing thread count")?.parse()?;
     Ok(threads > 1)
 }
 
@@ -3155,6 +3171,12 @@ pub(super) fn boot_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub(super) fn shell_leads_foreground_session(pid: u32) -> anyhow::Result<bool> {
+    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    let sid = stat_fields(&stat)?.nth(3).context("missing session ID")?;
+    Ok(parse_process_group(sid)? == Some(pid) && stat_foreground_group(&stat)? == Some(pid))
+}
+
 pub(super) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
     let stat = match fs::read(format!("/proc/{pane_pid}/stat")) {
         Ok(stat) => stat,
@@ -3417,12 +3439,19 @@ mod tests {
 
     #[test]
     fn process_group_counts_threads_behind_a_zombie_leader() {
+        use crate::process::CensusScope::*;
         for (threads, executing) in [(1, false), (2, true)] {
             let stat = format!("7 (leader) Z 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 0 0 {threads}");
-            assert_eq!(stat_group_executing(stat.as_bytes(), 7).unwrap(), executing);
-            assert!(!stat_group_executing(stat.as_bytes(), 8).unwrap());
+            assert_eq!(
+                stat_group_executing(stat.as_bytes(), RunnerGroup(7)).unwrap(),
+                executing
+            );
+            assert!(!stat_group_executing(stat.as_bytes(), RunnerGroup(8)).unwrap());
         }
-        assert!(stat_group_executing(b"7 (leader) Z 1 7", 7).is_err());
+        assert!(stat_group_executing(b"7 (leader) Z 1 7 7", RunnerGroup(7)).is_err());
+        let stopped = b"8 (job) T 7 8 7";
+        assert!(stat_group_executing(stopped, ShellSession(7)).unwrap());
+        assert!(!stat_group_executing(stopped, RunnerGroup(7)).unwrap());
     }
 
     #[test]
