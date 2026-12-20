@@ -9500,7 +9500,7 @@ async fn create_names_the_remote_hold_on_a_dev_plugin_agent() {
         let message = body["message"].as_str().unwrap();
         assert!(message.contains("comes from dev plugin"), "{body}");
         assert_eq!(
-            message.contains("pass -t <tool>"),
+            message.contains("pass --tool <tool>"),
             code == "default_agent_unresolved",
             "{body}"
         );

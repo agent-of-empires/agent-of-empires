@@ -475,7 +475,7 @@ fn resolve_host_creation(
             executable.as_deref().unwrap_or(name),
         )
     };
-    let default_fix = format!("\n{default_source} names it: change it, or pass -t <tool>.");
+    let default_fix = format!("\n{default_source} names it: change it, or pass --tool <tool>.");
     // `from_default` names the configured default the name came from, and the fix.
     let unresolved_tool = |name: &str, from_default: bool| {
         let fix = if from_default {
