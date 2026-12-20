@@ -177,6 +177,7 @@ impl LoadedPlugin {
                     id: u.id.clone(),
                     title: u.title.clone().unwrap_or_default(),
                     state,
+                    tmux_session: None,
                 })
         })
     }
