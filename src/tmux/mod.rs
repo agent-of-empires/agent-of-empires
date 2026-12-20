@@ -1562,14 +1562,14 @@ const PANE_METADATA_FORMAT: &str = concat!(
 );
 
 /// Read pane zero of the first window without querying unrelated sessions.
-pub(crate) fn agent_pane_metadata_by_name(
+pub fn agent_pane_metadata_by_name(
     name: &str,
     deadline: &TmuxCommandDeadline,
 ) -> anyhow::Result<Option<PaneMetadata>> {
     read_agent_pane_metadata(name, None, deadline)
 }
 
-pub(crate) fn agent_pane_metadata_on_server(
+pub fn agent_pane_metadata_on_server(
     name: &str,
     server: &crate::session::TmuxServerIdentity,
     deadline: &TmuxCommandDeadline,

@@ -143,7 +143,7 @@ impl Instance {
         Ok((title, lifecycle))
     }
 
-    pub(crate) fn try_acquire_auxiliary_locks_in(
+    pub fn try_acquire_auxiliary_locks_in(
         &mut self,
         store: &dyn crate::session::SessionStore,
     ) -> Result<Option<(crate::session::StorageFlock, crate::session::StorageFlock)>> {

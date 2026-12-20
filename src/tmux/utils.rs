@@ -921,7 +921,7 @@ pub(crate) fn probe_owned_pane(
     }))
 }
 
-pub(crate) struct RestoredShell {
+pub struct RestoredShell {
     observation: crate::session::LegacyToolObservation,
     birth: crate::process::ProcessBirthIdentity,
     command: String,
@@ -964,13 +964,13 @@ fn restored_shell_condition(name: &str) -> String {
     )
 }
 
-pub(crate) fn restored_shell_destination(witness: &str) -> Option<String> {
+pub fn restored_shell_destination(witness: &str) -> Option<String> {
     (witness.len() == 64 && witness.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| format!("restored-shell-{}", &witness[..32]))
 }
 
 impl RestoredShell {
-    pub(crate) fn observe(name: &str) -> Result<Option<Self>> {
+    pub fn observe(name: &str) -> Result<Option<Self>> {
         let target = format!("={name}:");
         let quote = crate::tmux::Session::tmux_command_format_string;
         let probe = format!(
@@ -1015,11 +1015,7 @@ impl RestoredShell {
         }))
     }
 
-    pub(crate) fn witness(
-        &self,
-        instance: &crate::session::Instance,
-        epoch: &str,
-    ) -> Result<String> {
+    pub fn witness(&self, instance: &crate::session::Instance, epoch: &str) -> Result<String> {
         use sha2::{Digest, Sha256};
 
         let proof = serde_json::to_vec(&(
@@ -1043,7 +1039,7 @@ impl RestoredShell {
         Ok(witness)
     }
 
-    pub(crate) fn move_aside(&self, name: &str, aside: &str) -> Result<()> {
+    pub fn move_aside(&self, name: &str, aside: &str) -> Result<()> {
         let pane = &self.observation;
         let pid = pane.identity.pane_pid.expect("live shell");
         anyhow::ensure!(
