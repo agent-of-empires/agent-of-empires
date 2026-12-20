@@ -5402,4 +5402,28 @@ api_version = 36
             .unwrap();
         }
     }
+
+    #[test]
+    fn a_takeover_keeps_the_fallbacks_store_and_a_plain_tool_has_none() {
+        let store = "[agent_integrations.store]\nconfig_dir_env = \"PLUGIN_OWN_DIR\"\ndefault_dir = \".own\"\n";
+        for (tool, id, expected) in [
+            ("claude", "aoe.x", Some("CLAUDE_CONFIG_DIR")),
+            ("example", "acme.x", None),
+        ] {
+            let manifest = format!(
+                "{}command = \"{tool}\"\n{store}",
+                bundled_manifest(id, 63, tool, "launch")
+            );
+            let registry = test_registry(&[(manifest, true)]);
+            let agent = declared_agent(registry, tool, std::iter::empty()).unwrap();
+            let env = agent
+                .with_definition(|definition| {
+                    definition
+                        .native_store
+                        .map(|store| store.config_dir_env.clone())
+                })
+                .unwrap();
+            assert_eq!(env.as_deref(), expected, "{tool}");
+        }
+    }
 }
