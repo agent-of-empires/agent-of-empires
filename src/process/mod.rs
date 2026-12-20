@@ -1327,6 +1327,19 @@ pub fn reset_signals_on_exec(cmd: &mut Command) {
     }
 }
 
+/// Keeps `cmd`'s child from inheriting this process's descriptors, apart from stdio and what a
+/// later `pre_exec` hands it. For children that live long.
+///
+/// macOS marks a new pipe close-on-exec in a second call (rust-lang/rust#95584). A child forked
+/// in between holds it open, and a `spawn` on another thread that reads it blocks until that
+/// child exits.
+pub(crate) fn close_descriptors_on_exec(cmd: &mut Command) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    unix::close_descriptors_on_exec(cmd);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = cmd;
+}
+
 /// Collect all descendant PIDs of `pid` using a pre-built parent -> children map.
 /// Shared by the per-OS `collect_pid_tree` implementations, which each build the map
 /// their own way (a `/proc` scan on Linux, a `ps` parse on macOS).
@@ -3858,6 +3871,7 @@ mod tests {
         file.seek(std::io::SeekFrom::End(0)).unwrap();
         let mut reader = Command::new("cat");
         reader.arg("/dev/fd/9");
+        close_descriptors_on_exec(&mut reader);
         inherit_file_at_fd(&mut reader, file.try_clone().unwrap(), 9).unwrap();
         assert_eq!(reader.output().unwrap().stdout, b"payload");
 
