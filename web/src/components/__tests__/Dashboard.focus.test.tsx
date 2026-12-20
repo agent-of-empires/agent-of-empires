@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { useLayoutEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Dashboard } from "../Dashboard";
 import { makeSession } from "./fixtures";
 
@@ -57,12 +57,12 @@ describe("Home action cards leaving under focus (#7059)", () => {
     expect(document.activeElement).toBe(screen.getByLabelText("elsewhere"));
   });
 
-  it("leaves focus on the page after a click on blank page", async () => {
+  it("leaves focus on the page after a click on blank page, even when a refresh follows at once", () => {
     home();
     const card = screen.getByRole("button", { name: /New session/ });
     card.focus();
+    fireEvent.pointerDown(document.body);
     card.blur();
-    await act(() => new Promise((resolve) => setTimeout(resolve)));
     act(() => {
       live.shows = true;
       live.rerender();

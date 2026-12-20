@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { SessionResponse } from "../lib/types";
 import { isSessionActive } from "../lib/session";
 import { useIdleDecayWindowMs } from "../lib/idleDecay";
@@ -81,7 +81,16 @@ export function Dashboard({
   // A live update can remove the action cards under keyboard focus. Focus then goes to the heading, whose next Tab
   // reaches what replaced the cards, unless the user has left the cards.
   const cardsHadFocus = useRef(false);
+  const cardsRef = useRef<HTMLDivElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  // A removal blurs with nowhere to go, as a click on blank page does; only the click presses a pointer.
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      if (!cardsRef.current?.contains(e.target as Node)) cardsHadFocus.current = false;
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, []);
   useLayoutEffect(() => {
     if (cardsShown || !cardsHadFocus.current) return;
     cardsHadFocus.current = false;
@@ -211,17 +220,10 @@ export function Dashboard({
       ) : !showsCards ? null : (
         <div
           className="grid grid-cols-1 md:grid-cols-3 gap-3 max-w-2xl w-full"
+          ref={cardsRef}
           onFocus={() => (cardsHadFocus.current = true)}
           onBlur={(e) => {
-            const cards = e.currentTarget;
-            if (e.relatedTarget) {
-              if (!cards.contains(e.relatedTarget)) cardsHadFocus.current = false;
-              return;
-            }
-            // Focus going nowhere is a click on blank page, or the cards being removed; only the first leaves them.
-            setTimeout(() => {
-              if (cards.isConnected && !cards.contains(document.activeElement)) cardsHadFocus.current = false;
-            });
+            if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) cardsHadFocus.current = false;
           }}
         >
           <ActionPane
