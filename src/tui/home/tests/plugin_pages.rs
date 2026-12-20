@@ -3,6 +3,7 @@
 use super::suggested_group::recorded_opens;
 use super::*;
 use crate::session::Item;
+use ratatui::layout::Rect;
 
 /// One session below two rows: Desks, with a count, and a plugin that needs approval.
 fn env_with_rows() -> TestEnv {
@@ -70,4 +71,26 @@ fn enter_opens_the_page_or_the_plugin_that_needs_approval() {
     let url = "http://127.0.0.1:8080/plugins/acme.desks/desks?token=secret";
     assert_eq!(enter_on("Desks"), (vec![url.to_owned()], false));
     assert_eq!(enter_on("Board"), (Vec::new(), true));
+}
+
+#[test]
+#[serial]
+fn a_click_only_selects_the_row_and_a_double_click_or_tab_opens_it() {
+    let mut env = env_with_rows();
+    let session = env.view.selected_session.clone().unwrap();
+    env.view.refresh_projection_presentation();
+    env.view.list_inner_area = Rect::new(1, 1, 28, 10);
+    env.view.live_send = Some(live_send_state(&session, "live", "aoe_test_plugin_row"));
+    let now = std::time::Instant::now();
+
+    assert_eq!(env.view.handle_click_at(now, 5, 1), None);
+    assert!(env.view.plugin_page_at_cursor().is_some());
+    assert!(env.view.live_send.is_none());
+    assert!(env.view.plugin_manager_dialog.is_none());
+
+    assert_eq!(env.view.handle_click_at(now, 5, 1), None);
+    assert!(env.view.plugin_manager_dialog.take().is_some());
+
+    env.view.handle_key(key(KeyCode::Tab), None);
+    assert!(env.view.plugin_manager_dialog.is_some());
 }

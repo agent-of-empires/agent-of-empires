@@ -1099,6 +1099,11 @@ pub struct SettingNotice {
     pub version: String,
 }
 
+impl SettingNotice {
+    /// The one notice about how a Session opens. The setting it is named after is gone.
+    pub const SESSION_OPENING: &str = "session.default_attach_mode";
+}
+
 /// Whether a scratch session (no repo, so never repo-config-overridden) follows the global
 /// `smart_rename` toggle or forces its own value, since scratch sessions have no stable path to
 /// key a per-project override on the way a registered repo does.
@@ -1865,60 +1870,6 @@ pub struct SessionConfig {
     )]
     pub live_send_leader: String,
 
-    /// How the TUI activates an existing terminal-mode session when you press
-    /// Enter or double-click its row; Tab does the other. `LiveSend` (default)
-    /// keeps the home list visible and sends keystrokes to the agent. `Tmux`
-    /// opens the tmux attach view. Acp sessions ignore this setting.
-    #[serde(default)]
-    #[setting(
-        label = "Open a Session with",
-        widget = "select",
-        options = "tmux:Tmux,live_send:Live mode",
-        category = "Interaction",
-        tui_only,
-        summary = "What Enter or a double-click does on a Terminal view Session."
-    )]
-    pub default_attach_mode: AttachMode,
-
-    /// How the TUI opens a terminal-mode session after it is created.
-    #[serde(default)]
-    #[setting(
-        label = "Open a new Session with",
-        widget = "select",
-        options = "match_default:Match default attach,tmux:Tmux,live_send:Live mode",
-        category = "Interaction",
-        tui_only
-    )]
-    pub new_session_mode: NewSessionMode,
-
-    /// Automatically start live-send when switching into Terminal or Tool
-    /// view, instead of requiring a separate Enter/Tab/click.
-    #[serde(default)]
-    #[setting(
-        label = "Live-send when switching view",
-        widget = "toggle",
-        category = "Interaction",
-        tui_only,
-        summary = "Start live-send as soon as you switch to Terminal view."
-    )]
-    pub live_send_on_view_switch: bool,
-
-    /// What a single mouse click on a session row does in the Agent view. Live
-    /// mode (default) enters live-send for the clicked row, the historical
-    /// behavior. Select only just moves the cursor so you can read the preview
-    /// without entering live-send. Double-click still activates via Default
-    /// Attach Mode regardless of this setting.
-    #[serde(default)]
-    #[setting(
-        label = "Clicking a row",
-        widget = "select",
-        options = "live_send:Live mode,select_only:Select only",
-        category = "Interaction",
-        tui_only,
-        summary = "Live mode types into the Session. Select opens the preview without typing into it."
-    )]
-    pub click_action: ClickAction,
-
     /// Warn before quitting aoe when you press `q` on the home screen (the
     /// dialog can also turn this off). Ctrl+C quits without asking, except
     /// while a session is being created.
@@ -2195,34 +2146,6 @@ pub fn resolve_spawn_model_effort(
     (model, effort)
 }
 
-/// What a single mouse click on a session row does in the Agent view.
-/// See `SessionConfig::click_action`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClickAction {
-    /// Single-click enters live-send mode for the clicked session
-    /// (the historical behavior on `main` before this setting landed).
-    #[default]
-    LiveSend,
-    /// Single-click only moves the cursor to the clicked row, so the
-    /// user can browse session previews without entering live-send.
-    /// Double-click still activates the session via the configured
-    /// `default_attach_mode`.
-    SelectOnly,
-}
-
-/// How the TUI opens a terminal-mode session after creation. `MatchDefault`
-/// preserves the historical behavior by using
-/// `SessionConfig::default_attach_mode`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NewSessionMode {
-    #[default]
-    MatchDefault,
-    Tmux,
-    LiveSend,
-}
-
 /// See `AcpConfig::structured_view`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2283,19 +2206,6 @@ impl NoticePolicy {
             }
         }
     }
-}
-
-/// How the TUI activates an existing terminal-mode session. See
-/// `SessionConfig::default_attach_mode`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttachMode {
-    /// Attach to the session's tmux pane; the user lands inside tmux.
-    Tmux,
-    /// Enter live-send mode against the session's pane: the TUI stays on the
-    /// home view and keystrokes pipe straight to the agent.
-    #[default]
-    LiveSend,
 }
 
 /// Side of the session list in the TUI's horizontal layout.
@@ -2398,10 +2308,6 @@ impl Default for SessionConfig {
             hide_snoozed_with_stopped: false,
             live_send_exit_chord: default_live_send_exit_chord(),
             live_send_leader: default_live_send_leader(),
-            default_attach_mode: AttachMode::default(),
-            new_session_mode: NewSessionMode::default(),
-            live_send_on_view_switch: false,
-            click_action: ClickAction::default(),
             confirm_before_quit: true,
             unread_indicator: true,
             show_tips: true,
@@ -5659,36 +5565,6 @@ mod tests {
                 modes(&round_tripped.tmux),
                 expected,
                 "roundtrip {toml_src:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_new_session_mode_in_settings_schema() {
-        // The single-source schema must expose the select so the TUI and
-        // web settings both render it (docs/development/adding-settings.md).
-        // The option values are hand-written in the `#[setting(...)]`
-        // attribute, so each one is round-tripped through `NewSessionMode`:
-        // a typo would offer a choice that the config layer rejects on save.
-        let schema = crate::session::config::settings_schema::schema();
-        let field = schema
-            .iter()
-            .find(|f| f.section == "session" && f.field == "new_session_mode")
-            .expect("new_session_mode field in session schema section");
-        let settings_schema::WidgetKind::Select { options } = &field.widget else {
-            panic!("new_session_mode must render as a select");
-        };
-        let values: Vec<&str> = options.iter().map(|o| o.value.as_str()).collect();
-        assert_eq!(values, ["match_default", "tmux", "live_send"]);
-        for value in values {
-            let parsed: NewSessionMode = serde_json::from_str(&format!("\"{value}\""))
-                .unwrap_or_else(|e| {
-                    panic!("select option {value:?} must deserialize into NewSessionMode: {e}")
-                });
-            assert_eq!(
-                serde_json::to_string(&parsed).unwrap(),
-                format!("\"{value}\""),
-                "select option {value:?} must round-trip"
             );
         }
     }

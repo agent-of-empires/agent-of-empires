@@ -95,6 +95,7 @@ mod v080_projects_more_options;
 mod v081_cursor_agent_command;
 mod v082_transcript_grouping_column;
 mod v083_acp_waits;
+mod v084_fixed_session_opening;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -129,7 +130,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 83;
+const CURRENT_VERSION: u32 = 84;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -391,6 +392,7 @@ const MIGRATIONS: &[Migration] = &[
         v082_transcript_grouping_column::run,
     ),
     (83, "acp_waits", v083_acp_waits::run),
+    (84, "fixed_session_opening", v084_fixed_session_opening::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install

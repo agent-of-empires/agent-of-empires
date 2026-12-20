@@ -174,7 +174,7 @@ pub fn save_profile_config(profile: &str, config: &ProfileConfig) -> Result<()> 
 }
 
 /// Sidecar lock in the profile directory serialising [`update_profile_config`].
-const PROFILE_CONFIG_LOCK_FILENAME: &str = ".config.toml.lock";
+pub(crate) const PROFILE_CONFIG_LOCK_FILENAME: &str = ".config.toml.lock";
 
 /// Read-modify-write a profile's overrides under a cross-process `flock`.
 ///
