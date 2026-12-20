@@ -5907,7 +5907,7 @@ api_version = 36
     #[test]
     fn a_plugin_agent_running_claude_inherits_no_providers() {
         let manifest = "id = \"acme.x\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 64\n\
-             [[agent_integrations]]\ntool = \"xagent\"\ncommand = \"claude --model x\"\n\
+             [[agent_integrations]]\ntool = \"helper\"\ncommand = \"claude --model x\"\n\
              [agent_integrations.launch]\noneshot_flag = \"-p\"\n";
         let _registry = super::super::install_test_registry(vec![super::super::LoadedPlugin {
             manifest: toml::from_str(manifest).unwrap(),
