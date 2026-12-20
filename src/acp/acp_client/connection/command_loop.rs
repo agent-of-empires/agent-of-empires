@@ -38,6 +38,7 @@ use crate::acp::acp_client::reset::{
 };
 use crate::acp::acp_client::session_identity::{ordered_session_request, SessionRequestError};
 use crate::acp::acp_client::turns::CancelOutcome;
+use crate::acp::aoe_meta::Primitive;
 
 pub(super) struct Session {
     pub(super) connection: ConnectionTo<Agent>,
@@ -474,7 +475,8 @@ impl Session {
             .agent_turn_text
             .lock()
             .expect("agent turn text mutex poisoned")
-            .take_rate_limit();
+            .take_rate_limit()
+            .filter(|_| !shared.aoe.handles(Primitive::RateLimit));
         let captured = take_rate_limit_from_captured_rejection(
             &shared.rate_limit_rejections,
             crate::time::Timestamp::now(),

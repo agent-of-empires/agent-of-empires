@@ -4,10 +4,10 @@
 use super::session_identity::Admitted;
 use crate::acp::aoe_meta::lease::{derived_op, LeaseNamespace, LeaseTable, LeaseTableFull};
 use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
-use crate::acp::aoe_meta::{self, Envelope, Handled};
+use crate::acp::aoe_meta::{self, Envelope, Handled, Primitive};
 use crate::acp::state::{Event, IntegrationLostReason};
 use agent_client_protocol::v1::schema::SessionUpdate;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A frame waiting in, or released by, the ordering gate.
@@ -57,7 +57,7 @@ pub(super) enum Ingested {
 pub(super) struct AoeIngress {
     pub(super) leases: Arc<LeaseTable>,
     proxied: AtomicBool,
-    handled: AtomicU8,
+    handled: AtomicU16,
     lost: AtomicBool,
     /// A `session/load` is replaying stored history, which holds no lease.
     loading_history: AtomicBool,
@@ -87,6 +87,11 @@ impl AoeIngress {
     /// The primitives this connection's proxy owns; empty when unproxied.
     pub(super) fn handled(&self) -> Handled {
         Handled::from_bits(self.handled.load(Ordering::Relaxed))
+    }
+
+    /// Whether the hello claims `primitive`, so core skips its own agent-specific reading.
+    pub(super) fn handles(&self, primitive: Primitive) -> bool {
+        self.handled().contains(primitive)
     }
 
     pub(super) fn set_loading_history(&self, loading: bool) {
@@ -328,7 +333,6 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::aoe_meta::Primitive;
     use agent_client_protocol::v1::schema::{SessionNotification, ToolCall, ToolCallUpdate};
     use serde_json::json;
 
@@ -367,6 +371,8 @@ mod tests {
             Primitive::Wakeup,
             Primitive::Monitor,
             Primitive::BackgroundTask,
+            Primitive::RateLimit,
+            Primitive::TurnError,
             Primitive::WorkflowRun,
         ];
         i.begin_connection(proxied, all.into_iter().collect());
@@ -377,7 +383,7 @@ mod tests {
     fn a_primitive_the_hello_does_not_claim_breaks_the_contract() {
         let i = AoeIngress::default();
         i.begin_connection(true, [Primitive::Wakeup].into_iter().collect());
-        let monitor = json!({"v":3,"key":"k1","monitor":{}});
+        let monitor = json!({"v":4,"key":"k1","monitor":{}});
         let Ingested::Lost(IntegrationLostReason::ContractViolation { detail }, _) =
             i.ingest(frame("a", monitor), true, 0, 0)
         else {
@@ -387,7 +393,7 @@ mod tests {
 
         let i = AoeIngress::default();
         i.begin_connection(true, [Primitive::Monitor].into_iter().collect());
-        let claimed = json!({"v":3,"key":"k1","monitor":{}});
+        let claimed = json!({"v":4,"key":"k1","monitor":{}});
         assert_eq!(ids(i.ingest(frame("a", claimed), true, 0, 0)), ["a"]);
     }
 

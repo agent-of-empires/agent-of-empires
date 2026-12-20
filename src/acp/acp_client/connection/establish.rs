@@ -931,7 +931,7 @@ mod tests {
     #[test]
     fn a_proxied_adapter_is_held_to_its_declared_compat_not_its_command_policy() {
         let init: InitializeResponse = serde_json::from_str(
-            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":[]}}}}"#,
+            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}}"#,
         )
         .unwrap();
         let spec = |min: Option<&str>| ProxySpec {

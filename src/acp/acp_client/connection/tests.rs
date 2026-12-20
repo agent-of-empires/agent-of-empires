@@ -300,7 +300,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
                             "protocolVersion": 1,
                             "agentCapabilities": {},
                             "_meta": {"aoe": {"proxy": {
-                                "plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": []
+                                "plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 4, "handles": []
                             }}},
                         }),
                     },
@@ -2177,10 +2177,10 @@ async fn child_approval_wait_does_not_stall_other_sessions() {
     let _ = tokio::join!(agent, connection);
 }
 
-const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":[]}}}"#;
-const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":3,"handles":[]}}}"#;
+const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}"#;
+const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":4,"handles":[]}}}"#;
 
-const HELLO_WITH_INFO: &str = r#","agentInfo":{"name":"claude-x","version":"1.2.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":[]}}}"#;
+const HELLO_WITH_INFO: &str = r#","agentInfo":{"name":"claude-x","version":"1.2.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}"#;
 
 fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
     ProxySpec {
@@ -2199,7 +2199,7 @@ fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
 /// proxy a hello is accepted as announced.
 #[tokio::test]
 async fn launched_proxy_hello_is_held_to_its_spec() {
-    let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":2,"primitive_schema_version":3,"handles":[]}}}"#;
+    let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}"#;
     let compat = |names: &[&str], req: Option<&str>| ProxyCompat {
         agent_names: names.iter().map(|n| n.to_string()).collect(),
         min_version: req.map(|r| r.parse().unwrap()),
@@ -3046,7 +3046,7 @@ async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
                         "protocolVersion": 1,
                         "agentCapabilities": {},
                         "_meta": {"aoe": {"proxy": {
-                            "plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": []
+                            "plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 4, "handles": []
                         }}},
                     });
                     control_protocol::write_frame(&mut peer, &ControlBody::Initialized { result })

@@ -73,11 +73,13 @@ pub enum Primitive {
     Wakeup,
     Monitor,
     BackgroundTask,
+    RateLimit,
+    TurnError,
     // Keep last: `Handled` holds one bit per variant.
     WorkflowRun,
 }
 
-const _: () = assert!((Primitive::WorkflowRun as u32) < u8::BITS);
+const _: () = assert!((Primitive::WorkflowRun as u32) < u16::BITS);
 
 impl Primitive {
     /// The wire name, as in `handles`.
@@ -89,6 +91,8 @@ impl Primitive {
             Self::Wakeup => "wakeup",
             Self::Monitor => "monitor",
             Self::BackgroundTask => "background_task",
+            Self::RateLimit => "rate_limit",
+            Self::TurnError => "turn_error",
             Self::WorkflowRun => "workflow_run",
         }
     }
@@ -96,25 +100,25 @@ impl Primitive {
 
 /// The primitives a connection's proxy claimed, as a cheap copy for the mapper.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Handled(u8);
+pub struct Handled(u16);
 
 impl Handled {
     pub fn contains(self, primitive: Primitive) -> bool {
-        self.0 & (1 << primitive as u8) != 0
+        self.0 & (1 << primitive as u16) != 0
     }
 
-    pub(crate) fn to_bits(self) -> u8 {
+    pub(crate) fn to_bits(self) -> u16 {
         self.0
     }
 
-    pub(crate) fn from_bits(bits: u8) -> Self {
+    pub(crate) fn from_bits(bits: u16) -> Self {
         Self(bits)
     }
 }
 
 impl FromIterator<Primitive> for Handled {
     fn from_iter<I: IntoIterator<Item = Primitive>>(iter: I) -> Self {
-        Self(iter.into_iter().fold(0, |bits, p| bits | 1 << p as u8))
+        Self(iter.into_iter().fold(0, |bits, p| bits | 1 << p as u16))
     }
 }
 
@@ -275,6 +279,55 @@ pub struct Wakeup {
     pub at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitStatus {
+    Allowed,
+    Warning,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OverageStatus {
+    Allowed,
+    Rejected,
+}
+
+/// One quota window's state. `resets_at` is an RFC 3339 time; overage `allowed` means extra
+/// usage keeps serving turns, so the window does not park one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimit {
+    pub status: RateLimitStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overage: Option<OverageStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnErrorKind {
+    RateLimit,
+    Billing,
+    AuthRequired,
+    Overloaded,
+    ServerError,
+    Other,
+}
+
+/// Why the current turn is about to fail, sent before the `session/prompt` error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TurnError {
+    pub kind: TurnErrorKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -439,6 +492,11 @@ pub struct Envelope {
     pub wakeup: Option<Wakeup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor: Option<Monitor>,
+    /// Read on any update kind, live only, and forbidden with `ephemeral: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_error: Option<TurnError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -463,7 +521,9 @@ pub enum EnvelopeError {
     BadProgress,
     #[error("wakeup.at {0:?} is not an RFC 3339 time")]
     BadWakeupAt(String),
-    #[error("background_task, workflow_run, wakeup and monitor are not allowed with ephemeral")]
+    #[error("rate_limit.resets_at {0:?} is not an RFC 3339 time")]
+    BadResetsAt(String),
+    #[error("background_task, workflow_run, wakeup, monitor, rate_limit and turn_error are not allowed with ephemeral")]
     EphemeralLifecycle,
     #[error("tool_presentation.{0} is over its limit")]
     ToolPresentationTooLong(&'static str),
@@ -505,6 +565,8 @@ impl Envelope {
             workflow_run,
             wakeup,
             monitor,
+            rate_limit,
+            turn_error,
         } = self;
         [
             (parent_tool_call.is_some(), Primitive::ParentToolCall),
@@ -513,6 +575,8 @@ impl Envelope {
             (wakeup.is_some(), Primitive::Wakeup),
             (monitor.is_some(), Primitive::Monitor),
             (background_task.is_some(), Primitive::BackgroundTask),
+            (rate_limit.is_some(), Primitive::RateLimit),
+            (turn_error.is_some(), Primitive::TurnError),
             (workflow_run.is_some(), Primitive::WorkflowRun),
         ]
         .into_iter()
@@ -574,11 +638,18 @@ impl Envelope {
                 return Err(EnvelopeError::BadWakeupAt(wakeup.at.clone()));
             }
         }
+        if let Some(at) = self.rate_limit.as_ref().and_then(|r| r.resets_at.as_ref()) {
+            if crate::time::Timestamp::parse_rfc3339(at).is_err() {
+                return Err(EnvelopeError::BadResetsAt(at.clone()));
+            }
+        }
         if self.ephemeral == Some(true)
             && (self.background_task.is_some()
                 || self.workflow_run.is_some()
                 || self.wakeup.is_some()
-                || self.monitor.is_some())
+                || self.monitor.is_some()
+                || self.rate_limit.is_some()
+                || self.turn_error.is_some())
         {
             return Err(EnvelopeError::EphemeralLifecycle);
         }
@@ -714,17 +785,22 @@ mod tests {
             ("absent", json!({}), Ok(None)),
             (
                 "valid",
-                json!({"aoe": {"proxy": {"plugin_id": "p.claude", "protocol_version": 2, "primitive_schema_version": 3, "handles": []}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p.claude", "protocol_version": 2, "primitive_schema_version": 4, "handles": []}}}),
+                Ok(Some("p.claude")),
+            ),
+            (
+                "handles",
+                json!({"aoe": {"proxy": {"plugin_id": "p.claude", "protocol_version": 2, "primitive_schema_version": 4, "handles": ["rate_limit", "turn_error"]}}}),
                 Ok(Some("p.claude")),
             ),
             (
                 "empty id",
-                json!({"aoe": {"proxy": {"plugin_id": " ", "protocol_version": 2, "primitive_schema_version": 3, "handles": []}}}),
+                json!({"aoe": {"proxy": {"plugin_id": " ", "protocol_version": 2, "primitive_schema_version": 4, "handles": []}}}),
                 Err("empty"),
             ),
             (
                 "future protocol",
-                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 3, "primitive_schema_version": 3, "handles": []}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 3, "primitive_schema_version": 4, "handles": []}}}),
                 Err("protocol_version"),
             ),
             (
@@ -734,22 +810,22 @@ mod tests {
             ),
             (
                 "unknown field",
-                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": [], "x": 1}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 4, "handles": [], "x": 1}}}),
                 Err("malformed"),
             ),
             (
                 "handles required",
-                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 4}}}),
                 Err("handles"),
             ),
             (
                 "monitor without background_task",
-                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": ["monitor"]}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 4, "handles": ["monitor"]}}}),
                 Err("without background_task"),
             ),
             (
                 "unknown primitive",
-                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": ["tool_name"]}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 4, "handles": ["tool_name"]}}}),
                 Err("malformed"),
             ),
         ];
@@ -776,7 +852,7 @@ mod tests {
             ("minimal", json!({"v": 4, "key": "k"}), None),
             (
                 "wrong version",
-                json!({"v": 2, "key": "k"}),
+                json!({"v": 3, "key": "k"}),
                 Some("version"),
             ),
             ("empty key", json!({"v": 4, "key": ""}), Some("key")),
@@ -881,6 +957,16 @@ mod tests {
                 Some("RFC 3339"),
             ),
             ("monitor", json!({"v": 4, "key": "k", "monitor": {}}), None),
+            (
+                "rate limit and turn error",
+                json!({"v": 4, "key": "k", "rate_limit": {"status": "rejected", "resets_at": "2026-01-01T00:00:00Z", "window": "five_hour", "overage": "rejected"}, "turn_error": {"kind": "auth_required"}}),
+                None,
+            ),
+            (
+                "rate limit reset that is not a time",
+                json!({"v": 4, "key": "k", "rate_limit": {"status": "rejected", "resets_at": "1700000000"}}),
+                Some("RFC 3339"),
+            ),
             (
                 "lifecycle primitive with ephemeral",
                 json!({"v": 4, "key": "k", "ephemeral": true, "monitor": {}}),

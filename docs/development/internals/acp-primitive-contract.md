@@ -18,13 +18,15 @@ A frame or hello naming a version core does not speak is rejected. Every primiti
 
 A proxy adds `_meta.aoe.proxy = {plugin_id, protocol_version, primitive_schema_version, handles}` to the `initialize` response, next to the adapter's own unchanged `agent_info`. No hello means a plain ACP agent: it is not held to this contract and a malformed `_meta.aoe` from it is ignored. A launched proxy that sends no hello, a different `plugin_id`, or an `agent_info` outside its declared compat is an invalid hello. Under the `refuse` failure policy that refuses the session with `StartupErrorDetail::InvalidProxyHello`; under `neutral_boot` the supervisor relaunches once without the proxy and posts a notice.
 
-`handles` is required: the set of `parent_tool_call`, `memory_recall`, `ephemeral`, `wakeup`, `monitor`, `background_task` and `workflow_run` the proxy owns for the connection. An empty set is legal and hands everything to core. For each primitive in the set, core skips its own agent-specific parsing of that data, such as Claude's `_meta.claudeCode` fields or tool results, and the plugin owns the result, so a primitive it claims but does not emit is missing. A primitive left out keeps core's fallback. `ephemeral` has no core parsing to skip: claiming it only permits emitting it.
+`handles` is required: the set of `parent_tool_call`, `memory_recall`, `ephemeral`, `wakeup`, `monitor`, `background_task`, `workflow_run`, `rate_limit` and `turn_error` the proxy owns for the connection. An empty set is legal and hands everything to core. For each primitive in the set, core skips its own agent-specific parsing of that data, such as Claude's `_meta.claudeCode` fields or tool results, and the plugin owns the result, so a primitive it claims but does not emit is missing. A primitive left out keeps core's fallback. `ephemeral` has no core parsing to skip: claiming it only permits emitting it.
 
 `monitor` requires `background_task` in the same set, since a `background_task` `ended` is the only thing that ends a claimed monitor; a hello with one but not the other is invalid. `background_task` covers Bash background commands; Claude's `Workflow` launch parsing, which starts the workflow journal tailer, is dropped only by claiming `workflow_run`. Claude's `TaskStop` result, the only end signal for a killed task, is parsed unless `background_task`, `workflow_run` and `monitor` are all claimed, since core still starts tasks for any it lacks.
 
 A proxy must claim every one of those primitives it emits: a frame carrying one outside `handles` is a contract violation and the connection is lost with `ContractViolation`.
 
 A proxy that claims a primitive on a `tool_call` must rewrite the adapter's frame in place with `_meta.aoe` and must not replay the `tool_call` body as a separate annotation, or the call starts twice. `wakeup`, `background_task` and `monitor` are known only after the call, so anchor them to a later frame with `after_adapter_sequence`. A proxy that claims `wakeup` covers the pending window with a `lease`, since core no longer arms its between-prompt watchdog from the tool call.
+
+`rate_limit` turns off the `_claude/rateLimit` usage meta and the limit sentence in agent text, and `turn_error` turns off the `errorKind` and message text of a `session/prompt` error, including the `Authentication required` check.
 
 ## Envelope
 
@@ -52,6 +54,13 @@ Without one, core builds the header from the agent profile's `tool_presentations
 ## Option previews
 
 `option_preview: {option_id, markdown}` previews one option of a `session/request_permission` (matched on the option's `optionId`) or a form `elicitation/create` (matched on the option's value). Core reads it from the request's `_meta.aoe` and from each option's own `_meta.aoe`, and carries it as `ApprovalOption.preview` or `ElicitationOption.preview`. Each envelope previews one option. In a form, a request-level preview applies only when exactly one option in the whole form has that value, and never replaces the option's own preview. Requests do not pass through the ordering and key checks above, so a malformed envelope on one is ignored.
+
+## Limits and turn errors
+
+Read on any update kind, on live frames only, and forbidden together with `ephemeral: true`. A plain ACP agent may send them too.
+
+- `rate_limit: {status: allowed|warning|rejected, resets_at, window, overage: allowed|rejected}`: one quota window's state. `resets_at` is an RFC 3339 time. A `rejected` window with a future `resets_at` and no `overage: allowed` is kept until the turn ends; any other status, or `overage: allowed`, drops the window again. Windows are kept by `window` (absent is its own window), so each has one reset. A turn that ends while one is kept parks the session until the latest reset, as a prompt error of kind `rate_limit` does.
+- `turn_error: {kind: rate_limit|billing|auth_required|overloaded|server_error|other, message}`: why the current turn is about to fail. Send it on a `session/update` before the `session/prompt` error response; it applies to that error and is cleared at the next prompt. `rate_limit` and `billing` park the session (`billing` with no reset), using `message` as the status when set. `auth_required` ends the turn as a missing login, so the respawn shows the sign-in steps. The other kinds end the turn as a plain error. When a turn error is present, core does not read the error's `errorKind` or text.
 
 ## Leases
 

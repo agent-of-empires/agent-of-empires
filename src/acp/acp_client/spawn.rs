@@ -1167,7 +1167,7 @@ mod tests {
             let acp: aoe_plugin_api::agent_integration::AcpDeclaration = toml::from_str(&format!(
                 "id = \"zzgrok\"\ndisplay_name = \"Grok\"\nfailure_policy = \"refuse\"\n\
                  adapter_args = {adapter_args}\n\
-                 [proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 3\n"
+                 [proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 4\n"
             ))
             .unwrap();
             let resolved = crate::acp::resolved_agent::ResolvedAcpAgent::from_plugin(

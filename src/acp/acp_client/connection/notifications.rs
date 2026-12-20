@@ -4,7 +4,7 @@
 use super::subagents::BackgroundReport;
 use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
-use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord, TurnIdentity};
+use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord, TurnIdentity};
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
 use agent_client_protocol::v1::schema::{ContentBlock, SessionId, SessionUpdate};
 use std::collections::HashMap;
@@ -19,7 +19,10 @@ use crate::acp::acp_client::lifecycle::{
     forward_lifecycle_signals, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
 };
 use crate::acp::acp_client::pre_assignment::PreAssignment;
-use crate::acp::acp_client::rate_limit::{record_rate_limit_report, AgentTurnText};
+use crate::acp::acp_client::rate_limit::{
+    captured_rate_limit_reset, classify_rate_limit_error, record_primitive_rate_limit,
+    record_rate_limit_report, turn_error_limit, AgentTurnText,
+};
 use crate::acp::acp_client::session_identity::{Admitted, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
 use crate::acp::acp_client::tool_context::{
@@ -34,6 +37,7 @@ use crate::acp::acp_client::update_events::{
 };
 use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
 use crate::acp::acp_client::SessionState;
+use crate::acp::aoe_meta::{Primitive, TurnError, TurnErrorKind};
 use crate::acp::control_protocol::PromptOutcome;
 
 /// Keyed, so repeated refusals replace the same notice.
@@ -96,6 +100,8 @@ pub(super) struct Shared {
     /// non-rejected status is removed (#3028, #3152).
     pub(super) rate_limit_rejections: Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    /// The `_meta.aoe.turn_error` sent for the current prompt; cleared at each prompt.
+    pub(super) turn_error: std::sync::Mutex<Option<TurnError>>,
     #[cfg(test)]
     pub(super) cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
     #[cfg(test)]
@@ -180,6 +186,7 @@ impl Shared {
             turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             cancel_deadline: state.cancel_deadline.clone(),
+            turn_error: Default::default(),
             #[cfg(test)]
             cancel_send_gate: state.cancel_send_gate.clone(),
             #[cfg(test)]
@@ -430,6 +437,9 @@ impl Shared {
             }
         };
         for frame in frames {
+            if let Some(lifecycle) = &frame.lifecycle {
+                self.capture_limits(&lifecycle.envelope);
+            }
             // Straight to the log: the `BackgroundTask*` interception in
             // `handle_adapter_notification` is for Claude's tool results. An end goes last, or
             // a wait that its own frame arms would outlive it.
@@ -803,12 +813,68 @@ impl Shared {
         }
     }
 
+    fn capture_limits(&self, envelope: &crate::acp::aoe_meta::Envelope) {
+        if let Some(report) = &envelope.rate_limit {
+            let retained = record_primitive_rate_limit(&self.rate_limit_rejections, report);
+            debug!(
+                target: "acp.protocol",
+                session = %self.session_label,
+                ?report,
+                retained,
+                "observed _meta.aoe rate_limit"
+            );
+        }
+        if let Some(turn_error) = &envelope.turn_error {
+            *self.turn_error.lock().expect("turn error mutex poisoned") = Some(turn_error.clone());
+        }
+    }
+
+    /// The limit a failed prompt hit: from the turn's `turn_error` when one came, else from
+    /// the error itself unless the proxy handles turn errors.
+    pub(super) fn prompt_error_limit(
+        &self,
+        error: &agent_client_protocol::Error,
+        now: crate::time::Timestamp,
+    ) -> Option<RateLimitInfo> {
+        let captured = captured_rate_limit_reset(&self.rate_limit_rejections, now);
+        match self
+            .turn_error
+            .lock()
+            .expect("turn error mutex poisoned")
+            .as_ref()
+        {
+            Some(turn_error) => turn_error_limit(turn_error, &error.message, captured.as_ref()),
+            None if self.aoe.handles(Primitive::TurnError) => None,
+            None => classify_rate_limit_error(error, captured.as_ref(), now),
+        }
+    }
+
+    /// Whether a failed prompt reports a missing login, by the same precedence.
+    pub(super) fn prompt_needs_auth(&self, error: &agent_client_protocol::Error) -> bool {
+        match self
+            .turn_error
+            .lock()
+            .expect("turn error mutex poisoned")
+            .as_ref()
+        {
+            Some(turn_error) => turn_error.kind == TurnErrorKind::AuthRequired,
+            None if self.aoe.handles(Primitive::TurnError) => false,
+            None => {
+                error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
+                    && crate::acp::acp_client::is_authentication_failure(&error.message)
+            }
+        }
+    }
+
     /// Only rejections are retained (#3152); every observation is logged as
     /// the breadcrumb for a wrong reset time.
     fn capture_rate_limit(&self, update: &SessionUpdate) {
         let SessionUpdate::UsageUpdate(u) = update else {
             return;
         };
+        if self.aoe.handles(Primitive::RateLimit) {
+            return;
+        }
         let Some(raw) = u.meta.as_ref().and_then(|m| m.get("_claude/rateLimit")) else {
             return;
         };
@@ -826,7 +892,6 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::aoe_meta::Primitive;
     use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {

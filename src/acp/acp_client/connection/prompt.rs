@@ -20,14 +20,13 @@ use crate::acp::acp_client::commands::{ClientCmd, PromptInput};
 use crate::acp::acp_client::control::{prompt_outcome_to_response, PromptStartError};
 use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::{
-    acp_internal_error, control_transport_closed_error, is_authentication_failure,
-    prompt_runtime_error, public_error_message,
+    acp_internal_error, control_transport_closed_error, prompt_runtime_error, public_error_message,
 };
 use crate::acp::acp_client::lifecycle::{LifecycleSignal, OffProtocolWorkKind};
 use crate::acp::acp_client::opencode::recover_opencode_prompt_error;
 use crate::acp::acp_client::rate_limit::{
-    captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
-    is_unsupported_session_error, take_rate_limit_from_captured_rejection,
+    clear_captured_rejections, is_unsupported_session_error,
+    take_rate_limit_from_captured_rejection,
 };
 use crate::acp::acp_client::reset::ResetSessionOutcome;
 use crate::acp::acp_client::steer::{SteerOutcome, SteerRequest};
@@ -234,6 +233,7 @@ impl Session {
         let _scope = LocalPromptScope(shared.clone());
         shared.between_prompt.reset_for_prompt();
         clear_captured_rejections(&shared.rate_limit_rejections);
+        *shared.turn_error.lock().expect("turn error mutex poisoned") = None;
         shared
             .agent_turn_text
             .lock()
@@ -452,8 +452,7 @@ impl Session {
         }
         // A login needs a fresh adapter, which the startup error's sign-in
         // steps and its Retry respawn provide.
-        let auth_required = e.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
-            && is_authentication_failure(&e.message);
+        let auth_required = self.shared.prompt_needs_auth(&e);
         if dropped_session || auth_required || !rejected {
             return Err(e);
         }
@@ -487,9 +486,7 @@ impl Session {
         let shared = &self.shared;
         match result {
             Err(error) => {
-                let now = crate::time::Timestamp::now();
-                let captured = captured_rate_limit_reset(&shared.rate_limit_rejections, now);
-                return classify_rate_limit_error(error, captured.as_ref(), now);
+                return shared.prompt_error_limit(error, crate::time::Timestamp::now());
             }
             Ok(response) if matches!(response.stop_reason, StopReason::Cancelled) => return None,
             Ok(_) => {}
