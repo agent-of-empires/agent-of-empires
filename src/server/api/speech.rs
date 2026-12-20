@@ -104,7 +104,10 @@ pub async fn put_speech(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
-    let seen = speech::changes();
+    let seen = match stored(|| Ok(speech::changes())).await {
+        Ok(seen) => seen,
+        Err(response) => return response,
+    };
     // A saved file that cannot be read must not block setting up a new one.
     let saved = stored(speech::load).await.unwrap_or_default();
     let (connection, seconds) = match speech::connect(request, saved).await {

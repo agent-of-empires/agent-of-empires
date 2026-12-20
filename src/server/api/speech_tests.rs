@@ -251,7 +251,10 @@ async fn a_connection_under_test_does_not_undo_a_delete() {
         release.add_permits(1);
         status
     };
-    let ((put, body), delete) = tokio::join!(put, delete);
+    let both = async { tokio::join!(put, delete) };
+    let ((put, body), delete) = tokio::time::timeout(std::time::Duration::from_secs(10), both)
+        .await
+        .expect("the connection was never tested");
     assert_eq!(delete, StatusCode::NO_CONTENT);
     assert_eq!(put, StatusCode::CONFLICT, "{body}");
     assert!(body.contains("speech_changed"), "{body}");
