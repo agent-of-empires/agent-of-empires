@@ -2418,6 +2418,7 @@ impl HomeView {
         // coords, so once the user does anything else the cells underneath can change and
         // it would point at unrelated content. Covers the live-send branch below too.
         self.clear_preview_selection();
+        self.end_hover_preview();
         self.enforce_trash_read_only();
         if self.retained_reader_focused() && !self.has_non_live_send_overlay() {
             match key.code {
@@ -5121,6 +5122,7 @@ impl HomeView {
         // painted alongside the keyboard-selected row. handle_hover only clears
         // `mouse_pos` on an off-list Moved, so a keyboard transition must clear it here.
         self.mouse_pos = None;
+        self.end_hover_preview();
         self.update_selected();
     }
 
@@ -7169,6 +7171,9 @@ impl HomeView {
         let prev_idx = self.hovered_index();
         self.mouse_pos = new_pos;
         let new_idx = self.hovered_index();
+        let hovered = self.hovered_session();
+        let preview_changed =
+            self.hover_preview_moved(over_sidebar, hovered, std::time::Instant::now());
 
         // Footer tips badge: highlight on hover like a session row, gated to no overlay
         // being open (the badge isn't clickable then), matching `handle_tips_badge_click`.
@@ -7191,6 +7196,7 @@ impl HomeView {
             || diagnostics_changed
             || badge_changed
             || web_link_changed
+            || preview_changed
             || prev_idx != new_idx
     }
 
@@ -7287,6 +7293,7 @@ impl HomeView {
         // underneath can change. Doing it here covers the drag-select -> right-click ->
         // paste-into-dialog sequence, which never goes through `handle_key`.
         self.clear_preview_selection();
+        self.end_hover_preview();
         if self.selected_is_trashed() {
             self.exit_live_send_if_active();
             if !self.has_non_live_send_overlay() || self.send_message_dialog.is_some() {

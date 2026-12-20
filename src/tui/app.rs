@@ -1070,6 +1070,11 @@ impl App {
                             if !matches!(mouse.kind, MouseEventKind::Moved) {
                                 crate::session::write_tui_activity();
                             }
+                            if matches!(mouse.kind, MouseEventKind::Down(_))
+                                && self.home.end_hover_preview()
+                            {
+                                self.draw(terminal)?;
+                            }
                             // Only the wheel and clicks that enter or leave the
                             // pane are claimed; drags and double-clicks go through
                             // home like terminal previews.
@@ -1438,6 +1443,7 @@ impl App {
 
             // Drag scrolling uses diffed repaint, not a full terminal clear.
             needs_full_refresh |= self.home.tick_preview_autoscroll();
+            needs_full_refresh |= self.home.tick_hover_preview(std::time::Instant::now());
             if self.home.tick_unread_dwell(std::time::Instant::now()) {
                 refresh_needed = true;
             }
@@ -2429,6 +2435,8 @@ impl App {
             e2e_render_ack(false)?;
             return Ok(());
         }
+        // Some keys never reach Home, which ends it too.
+        self.home.end_hover_preview();
         // Taken before any key is routed, so every key ends the cancel prompt; only the
         // confirming key, reaching the pull below, can still act on it.
         let cancel_armed = self.pull.take_cancel_arm();
@@ -5209,6 +5217,28 @@ mod tests {
         app.handle_key(CTRL_X, &mut terminal).await.unwrap();
         assert!(app.update_info.is_none());
         assert_eq!(dismissed(), Some("1.1.0".into()));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_key_the_update_bar_takes_ends_the_pointer_preview() {
+        let (mut app, _guard, _) = app_on_two_structured_rows();
+        let (_, mut terminal) = key_app();
+        hold_dismiss_requests(&mut app);
+        app.update_info = Some(app_update());
+        draw(&mut app);
+        let rested = (0..30).any(|row| {
+            app.home.handle_hover(3, row);
+            app.home
+                .tick_hover_preview(std::time::Instant::now() + Duration::from_secs(1))
+        });
+        assert!(rested);
+        let shown = draw(&mut app);
+        assert!(shown.contains("pointer preview"), "{shown}");
+
+        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
+        assert!(app.update_info.is_none(), "the bar took the key");
+        assert!(!draw(&mut app).contains("pointer preview"));
     }
 
     /// Records each pull request instead of sending it.
