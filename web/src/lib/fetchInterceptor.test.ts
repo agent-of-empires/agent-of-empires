@@ -324,6 +324,7 @@ describe("installFetchErrorToasts", () => {
     // Every view that loads suggestions shows its own error.
     ["the suggestions snapshot", json(500, {}), "/api/suggestions", undefined, false, null],
     ["plugin discovery", json(503, {}), "/api/plugins/discover?q=x", undefined, false, null],
+    ["the speech server's models", json(502, {}), "/api/speech/models", undefined, false, null],
     [
       "a suggestions mutation",
       json(500, {}),

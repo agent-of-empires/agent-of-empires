@@ -251,7 +251,10 @@ async fn a_connection_under_test_does_not_undo_a_delete() {
         release.add_permits(1);
         status
     };
-    let ((put, body), delete) = tokio::join!(put, delete);
+    let both = async { tokio::join!(put, delete) };
+    let ((put, body), delete) = tokio::time::timeout(std::time::Duration::from_secs(10), both)
+        .await
+        .expect("the connection was never tested");
     assert_eq!(delete, StatusCode::NO_CONTENT);
     assert_eq!(put, StatusCode::CONFLICT, "{body}");
     assert!(body.contains("speech_changed"), "{body}");
@@ -274,5 +277,78 @@ async fn a_slow_server_does_not_collect_recordings_without_end() {
     release.add_permits(6);
     while let Some((status, body)) = calls.next().await {
         assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
+/// Answers with path, headers and form as it got them, or like xAI when the key is wrong.
+async fn cloud_server() -> String {
+    let app = axum::Router::new().fallback(
+        |uri: axum::http::Uri, headers: HeaderMap, form: Bytes| async move {
+            let headers = format!("{headers:?}");
+            if !headers.contains(KEY) {
+                let body = json!({ "error": "Incorrect API key provided." });
+                return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+            }
+            let form = String::from_utf8_lossy(&form).into_owned();
+            Json(json!({ "text": format!("{uri} {headers} {form}") })).into_response()
+        },
+    );
+    format!("http://{}", serve(app).await)
+}
+
+#[tokio::test]
+async fn each_cloud_provider_gets_the_request_it_documents() {
+    let _fixture = fixture();
+    let address = cloud_server().await;
+    let connection = |provider, key: &str| Connection {
+        provider,
+        address: address.clone(),
+        model: "the-model".into(),
+        sign_in: SignIn::Key { key: key.into() },
+    };
+    let hints = ["one two three four five six".to_string()];
+    for (provider, wanted) in [
+        (
+            Provider::Openai,
+            [
+                "/v1/audio/transcriptions ",
+                "\"authorization\"",
+                "\"model\"",
+                "\"keywords[]\"",
+            ],
+        ),
+        (
+            Provider::Elevenlabs,
+            [
+                "/v1/speech-to-text ",
+                "\"xi-api-key\"",
+                "\"model_id\"",
+                "\"keyterms\"",
+            ],
+        ),
+        (
+            Provider::Xai,
+            ["/v1/stt ", "\"authorization\"", "\"model\"", "\"keyterm\""],
+        ),
+    ] {
+        let sent = speech::transcribe(&connection(provider, KEY), b"sound".to_vec(), &hints)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        for part in wanted {
+            assert!(sent.contains(part), "{part} is missing in {sent}");
+        }
+        assert!(
+            sent.rfind("; name=") == sent.find("; name=\"file\""),
+            "{sent}"
+        );
+        assert_eq!(sent.contains("five six"), provider != Provider::Elevenlabs);
+    }
+    // Only xAI says with a 400 that the key is wrong.
+    for (provider, code) in [
+        (Provider::Xai, ApiErrorCode::SpeechSignInRefused),
+        (Provider::Own, ApiErrorCode::SpeechFailed),
+    ] {
+        let refused = speech::transcribe(&connection(provider, "wrong"), vec![], &[]).await;
+        assert!(refused.is_err_and(|e| e.code == code));
     }
 }
