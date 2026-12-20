@@ -21,7 +21,8 @@ export class PaneApprovalError extends Error {
 
   /** Nothing is pending under that nonce any more, so the card can leave. */
   get gone(): boolean {
-    return this.code === "pending_target_gone" || this.status === 404;
+    // Only the Daemon's code settles the card; a proxy or route 404 must keep it answerable.
+    return this.code === "pending_target_gone";
   }
 
   /** The decision was recorded but the pane was not woken, so only it can be retried. */
