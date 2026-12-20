@@ -1436,19 +1436,27 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             .filter(|name| !mount.preserve_files.contains(name))
             .cloned()
             .collect();
+        // A takeover that omits the table inherits the fallback's, as the host applies it.
+        let rewrite_files = mount.rewrite_home_paths.as_ref().map_or_else(
+            || {
+                crate::plugin::bundled_agents::sandbox_mounts()
+                    .find(|(tool, fallback)| {
+                        *tool == integration.tool
+                            && fallback.host_dir == mount.host_dir
+                            && fallback.container_dir == mount.container_dir
+                    })
+                    .and_then(|(_, fallback)| fallback.rewrite_home_paths.as_ref())
+                    .map_or_else(Vec::new, |rewrite| rewrite.files.clone())
+            },
+            |rewrite| rewrite.files.clone(),
+        );
         let parts: Vec<String> = [
             list("refreshed each launch", &refreshed),
             list("seeded when absent", &mount.copy_dirs),
             list("kept once present", &mount.preserve_files),
             list("imports followed in", &mount.follow_imports_in),
             list("home files", &home),
-            list(
-                "home paths rewritten in",
-                mount
-                    .rewrite_home_paths
-                    .as_ref()
-                    .map_or(&[][..], |rewrite| &rewrite.files[..]),
-            ),
+            list("home paths rewritten in", &rewrite_files),
         ]
         .into_iter()
         .flatten()
