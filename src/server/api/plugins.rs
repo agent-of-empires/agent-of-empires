@@ -404,6 +404,40 @@ fn plugin_page_response_with(bytes: Vec<u8>, csp: &str) -> Response {
     response
 }
 
+/// The page for a browser that may keep a copy and asks before each use. The tag covers the policy, so a copy never
+/// outlives it, and a 304 repeats the headers, since a browser stores those of the 304.
+fn revalidated_page_response(
+    bytes: Vec<u8>,
+    csp: &str,
+    request: &axum::http::HeaderMap,
+) -> Response {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(csp)
+        .chain_update([0u8])
+        .chain_update(&bytes)
+        .finalize();
+    let tag: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let etag = format!("\"{tag}\"");
+    let mut response = if crate::server::runtime::if_none_match(request, &etag) {
+        let mut unchanged = plugin_page_response_with(Vec::new(), csp);
+        *unchanged.status_mut() = StatusCode::NOT_MODIFIED;
+        unchanged
+    } else {
+        plugin_page_response_with(bytes, csp)
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-cache"),
+    );
+    headers.insert(
+        axum::http::header::ETAG,
+        etag.parse().expect("hex is header-safe"),
+    );
+    response
+}
+
 /// The 401 of a page frame. Unlike the JSON one it may be framed, so the viewer sees more than
 /// a blank frame, and it tells the dashboard.
 pub(crate) fn page_sign_in_failed() -> Response {
@@ -467,7 +501,12 @@ pub async fn serve_plugin_page(
     match tokio::fs::read(&path).await {
         Ok(mut bytes) => {
             inline_page_bridge(&mut bytes);
-            plugin_page_response_with(bytes, &csp)
+            // With a ticket every address is new, so a copy would never be used again.
+            if uri.query().is_some() {
+                plugin_page_response_with(bytes, &csp)
+            } else {
+                revalidated_page_response(bytes, &csp, &headers)
+            }
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
@@ -3386,6 +3425,49 @@ id = "voice"
             "a changed snapshot is resent"
         );
         assert_ne!(after.headers()[header::ETAG], etag);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_page_opened_again_is_resent_only_when_its_file_or_policy_changed() {
+        use axum::http::{header, HeaderMap};
+        let _app_dir = AppDirEnvGuard::new();
+        install_page_plugins(&[("acme.board", true)], &["board"]);
+        let get = async |query: &str, headers: &HeaderMap| {
+            let uri = format!("/api/plugins/acme.board/pages/board{query}");
+            let ids = ("acme.board".to_string(), "board".to_string());
+            let resp = serve_plugin_page(Path(ids), uri.parse().unwrap(), headers.clone()).await;
+            let (parts, body) = resp.into_parts();
+            let body = axum::body::to_bytes(body, 1024).await.unwrap();
+            (parts.status, parts.headers, body)
+        };
+
+        let (status, first, _) = get("", &HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first[header::CACHE_CONTROL], "private, no-cache");
+        let mut again = HeaderMap::new();
+        again.insert(header::IF_NONE_MATCH, first[header::ETAG].clone());
+        let (status, unchanged, body) = get("", &again).await;
+        assert_eq!((status, body.len()), (StatusCode::NOT_MODIFIED, 0));
+        assert_eq!(unchanged, first, "a browser stores the headers of a 304");
+
+        let page = b"<p>acme.board</p>".to_vec();
+        for (csp, status) in [
+            (PLUGIN_PAGE_CSP, StatusCode::NOT_MODIFIED),
+            ("sandbox", StatusCode::OK),
+        ] {
+            assert_eq!(
+                revalidated_page_response(page.clone(), csp, &again).status(),
+                status,
+                "{csp}"
+            );
+        }
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.board");
+        std::fs::write(dir.join("dist/board.html"), "<p>new</p>").unwrap();
+        assert_eq!(&get("", &again).await.2[..], b"<p>new</p>");
+
+        let (_, ticketed, _) = get("?ticket=spent", &again).await;
+        assert_eq!(ticketed[header::CACHE_CONTROL], "private, no-store");
     }
 
     #[tokio::test]
