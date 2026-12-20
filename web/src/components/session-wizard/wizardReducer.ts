@@ -372,6 +372,32 @@ export function isSelectableAgent(agent: AgentInfo): boolean {
   return !agent.unavailable && (agent.kind === "custom" || agent.installed);
 }
 
+/** Whether a launch would find no program to run. An Agent that can start in Structured view, a command override and a
+ *  sandbox each bring their own, and the project's hooks may install one. */
+export function agentMissing(
+  agent: AgentInfo | undefined,
+  agents: AgentInfo[],
+  launch: { sandboxEnabled: boolean; commandOverride: string | undefined },
+): agent is AgentInfo {
+  return (
+    !!agent &&
+    // Its plugin is what's missing, and the picker says so.
+    !agent.unavailable &&
+    agent.kind !== "custom" &&
+    !agent.installed &&
+    // Unknown until the list for this project answers.
+    agent.acp_create_ready === false &&
+    !hooksMayInstall(agents) &&
+    !launch.sandboxEnabled &&
+    !launch.commandOverride?.trim()
+  );
+}
+
+/** Hooks run for every Agent of a project, but the list shows them only where one makes a missing connector ready. */
+function hooksMayInstall(agents: AgentInfo[]): boolean {
+  return agents.some((a) => a.acp_capable && !a.acp_installed && a.acp_create_ready);
+}
+
 /** `installed` describes the host, but a sandbox runs the agent from its image, so only a missing plugin rules one out. */
 function isLaunchable(agent: AgentInfo): boolean {
   return !agent.unavailable;

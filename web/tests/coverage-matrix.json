@@ -2445,6 +2445,18 @@
       "components": ["web/src/components/session-wizard/steps/ProjectStep.tsx"]
     },
     {
+      "id": "wizard.missing-agent",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/session-wizard/__tests__/SessionWizard.test.tsx"],
+      "components": [
+        "web/src/components/session-wizard/MissingAgentNotice.tsx",
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/session-wizard/StructuredViewReason.tsx"
+      ],
+      "notes": "The form names an Agent that isn't installed where aoe runs, with its install command, before Launch; a sandbox, a command override, a custom Agent and a hook that may install it show no notice. Launch stays available, since detection can miss a program."
+    },
+    {
       "id": "wizard.volume-ignores-globs",
       "kind": "mocked-playwright",
       "risk": "medium",
