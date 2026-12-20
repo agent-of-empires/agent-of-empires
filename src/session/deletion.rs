@@ -1356,7 +1356,7 @@ fn relocated_checkouts(instance: &Instance) -> impl Iterator<Item = PathBuf> {
 /// the mount ignores it.
 fn same_directory(left: &Path, right: &Path) -> bool {
     left == right
-        || left.as_os_str().eq_ignore_ascii_case(right)
+        || left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
             && left
                 .metadata()
                 .and_then(|left| Ok((left, right.metadata()?)))
@@ -1391,8 +1391,9 @@ impl PathsInUse {
     }
 
     /// [`Self::covers`], or a session works in the folder that holds `checkout`. A session opened at
-    /// a workspace folder may not record its repos. A repository is no workspace folder.
-    pub(crate) fn covers_checkout(&self, checkout: &Path) -> bool {
+    /// a workspace folder may not record its repos, and an attach creates the checkout before it
+    /// records it. A repository is no workspace folder.
+    pub fn covers_checkout(&self, checkout: &Path) -> bool {
         if self.covers(checkout) {
             return true;
         }
@@ -1400,7 +1401,7 @@ impl PathsInUse {
             return false;
         };
         let folder = canonicalize_or_raw(folder);
-        !folder.join(".git").exists()
+        !GitWorktree::is_git_repo(&folder)
             && paths
                 .iter()
                 .any(|path| same_directory(&canonicalize_or_raw(path), &folder))
@@ -1434,7 +1435,7 @@ fn all_profile_storages() -> std::result::Result<(Vec<String>, Vec<Storage>), St
     Ok((profiles, storages))
 }
 
-pub(crate) fn scan_paths_in_use(storages: &[Storage], except_ids: &[&str]) -> PathsInUse {
+pub fn scan_paths_in_use(storages: &[Storage], except_ids: &[&str]) -> PathsInUse {
     let mut paths = Vec::new();
     for storage in storages {
         match storage.load_instances_complete() {

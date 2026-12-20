@@ -1,6 +1,6 @@
 //! `agent-of-empires worktree` command implementation
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::Subcommand;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -280,7 +280,7 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
     let orphaned_sessions = find_orphaned_sessions(&instances);
     let mut orphaned_worktrees = Vec::new();
     let mut protected_worktrees = Vec::new();
-    let mut worktrees_checked = true;
+    let mut checked = Ok(());
     let current_dir = std::env::current_dir()?;
     if GitWorktree::is_git_repo(&current_dir) {
         let main_repo = GitWorktree::find_main_repo(&current_dir)?;
@@ -291,7 +291,7 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
             }
             Err(error) => {
                 eprintln!("✗ Worktrees not checked: {error:#}");
-                worktrees_checked = false;
+                checked = Err(anyhow!("No worktree was checked or removed"));
             }
         }
     }
@@ -309,9 +309,8 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
     }
 
     if orphaned_sessions.is_empty() && orphaned_worktrees.is_empty() {
-        if worktrees_checked {
-            println!("✓ No orphaned worktrees or sessions found");
-        }
+        checked?;
+        println!("✓ No orphaned worktrees or sessions found");
         return Ok(());
     }
 
@@ -341,7 +340,7 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         println!("What would be cleaned up:");
         println!("  - {} orphaned sessions", orphaned_sessions.len());
         println!("  - {} orphaned worktrees", orphaned_worktrees.len());
-        return Ok(());
+        return checked;
     }
 
     use std::io::{self, Write};
@@ -380,6 +379,7 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         removed_count += remove_confirmed_worktrees(&git_wt, &orphaned_worktrees, &purging)?;
     }
 
+    checked?;
     println!("\n✓ Cleanup complete: {} items removed", removed_count);
 
     Ok(())
@@ -567,6 +567,8 @@ mod tests {
             rows.push(Instance::new(branch, folder.to_str().unwrap()));
             checkouts.push(checkout);
         }
+        // An empty `.git` does not make the folder a repository.
+        std::fs::create_dir(folders[1].join(".git")).unwrap();
         rows[0].workspace_info = Some(crate::session::WorkspaceInfo {
             branch: "recorded".into(),
             workspace_dir: rows[0].project_path.clone(),
