@@ -43,11 +43,12 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
   const [setupOpen, setSetupOpen] = useState(false);
   const [offered, setOffered] = useState(true);
   // The cloud bills every answer, so there it writes only at pauses, not every second.
-  const [live, setLive] = useState(false);
+  const live = useRef(false);
   const [silent, setSilent] = useState(false);
   const [text, setText] = useState<LiveText | null>(null);
   const recorder = useRef<Recorder | null>(null);
   const levels = useRef<readonly number[]>([]);
+  const opening = useRef<AbortController | null>(null);
   const transcribe = useRef<(() => Promise<SpeechText>) | null>(null);
   const placed = useRef<Placed>({ before: "", draft: "", after: "" });
   // The recording or final text still waited for. Anything that answers for an earlier one is dropped.
@@ -59,7 +60,7 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     if (status === "refused") return setOffered(false);
     if (!status) return;
     setConfigured(!!status.connection);
-    setLive(status.connection?.provider === "own");
+    live.current = status.connection?.provider === "own";
   };
 
   useEffect(() => {
@@ -67,6 +68,7 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     void fetchSpeech().then(learn);
     return () => {
       attempt.current = null;
+      opening.current?.abort();
       recorder.current?.cancel();
       recorder.current = null;
       setPhase("idle");
@@ -133,6 +135,7 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
 
   const cancel = () => {
     attempt.current = null;
+    opening.current?.abort();
     recorder.current?.cancel();
     recorder.current = null;
     transcribe.current = null;
@@ -158,9 +161,10 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     original.current = { text: whole(placed.current), caret: placed.current.before.length };
     setText({ ...placed.current, settled: placed.current.draft.length });
     const mine = (attempt.current = {});
+    const abort = (opening.current = new AbortController());
     try {
       const opened = await startRecorder(
-        { hints: [...hints, ...COMMON_HINTS], live },
+        { hints: [...hints, ...COMMON_HINTS], live: () => live.current, signal: abort.signal },
         { onDraft: put, onSilent: setSilent, onEnded: stop },
       );
       if (attempt.current !== mine) return opened.cancel();

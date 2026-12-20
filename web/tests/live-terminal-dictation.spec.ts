@@ -25,8 +25,9 @@ function speakInPieces() {
   };
 }
 
-const useProvider = (page: Page, provider: string) =>
-  page.route("**/api/speech", (r) => {
+const useProvider = (page: Page, provider: string, held?: Promise<void>) =>
+  page.route("**/api/speech", async (r) => {
+    await held;
     const connection = { provider, address: "http://localhost:8090", model: "asr", signed_in: false };
     return r.fulfill({ json: { connection, local_server: null, cloud_providers: [] } });
   });
@@ -82,7 +83,9 @@ test("an own server writes along without a pause, and cancel brings the old text
       return out.stream;
     };
   });
-  await useProvider(page, "own");
+  // The status arrives only after the tap, and still makes the recording write along.
+  const tapped = Promise.withResolvers<void>();
+  await useProvider(page, "own", tapped.promise);
   const drafts = ["run.", "run clippy on"];
   await page.route("**/api/speech/transcriptions", (r) =>
     r.fulfill({ json: { text: drafts.shift() ?? "run clippy" } }),
@@ -93,6 +96,7 @@ test("an own server writes along without a pause, and cancel brings the old text
   const message = page.getByRole("textbox", { name: "Message" });
   await message.fill("Please");
   await page.getByRole("button", { name: "Dictate" }).tap();
+  tapped.resolve();
   await expect(message).toHaveValue("Please run clippy");
   await page.getByRole("button", { name: "Cancel dictation" }).tap();
   await expect(message).toHaveValue("Please");

@@ -128,23 +128,38 @@ const REFUSED: Record<string, string> = {
  * Opens the microphone. Call it inside the tap: iOS starts sound only from one. Rejects with a message for the user.
  */
 export async function startRecorder(
-  { hints, live }: { hints: string[]; /** Draft the running piece too, not only at a pause. */ live: boolean },
+  {
+    hints,
+    live,
+    signal,
+  }: {
+    hints: string[];
+    /** Whether to draft the running piece too, not only at a pause. Read anew for each draft. */
+    live: () => boolean;
+    /** Aborting it while the microphone opens closes it at once. */
+    signal: AbortSignal;
+  },
   { onDraft, onSilent, onEnded }: RecorderEvents,
 ): Promise<Recorder> {
   if (!navigator.mediaDevices) throw new Error("The microphone needs https. Open aoe over its https address.");
   const context = new AudioContext();
   let stream: MediaStream | undefined;
   let limit: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
   const close = () => {
     stream?.getTracks().forEach((track) => track.stop());
-    void context.close();
+    if (!closed) void context.close();
+    closed = true;
   };
+  signal.addEventListener("abort", close);
   try {
     context.resume().catch(() => {});
     stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
+    signal.throwIfAborted();
     await context.audioWorklet.addModule(workletUrl);
+    signal.throwIfAborted();
     // Asked again, since the permission prompt can take the first one away.
     await Promise.race([
       context.resume(),
@@ -157,6 +172,7 @@ export async function startRecorder(
     throw new Error(REFUSED[(e as Error).name] ?? "The microphone did not open.", { cause: e });
   } finally {
     clearTimeout(limit);
+    signal.removeEventListener("abort", close);
   }
 
   const { sampleRate: rate } = context;
@@ -178,7 +194,7 @@ export async function startRecorder(
   const draft = async () => {
     if (sending) return;
     sending = true;
-    while (open && (cut !== null || (live && cutter.spoke && blocks.length >= next))) {
+    while (open && (cut !== null || (live() && cutter.spoke && blocks.length >= next))) {
       const end = cut;
       const piece = blocks.slice(from, end ?? undefined);
       if (end !== null) from = end;

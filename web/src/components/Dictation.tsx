@@ -94,8 +94,8 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
   const inside = useRef(false);
   // Its buttons change places; a keyboard user stays on the main one.
   useEffect(() => {
-    if (inside.current && !root.current!.contains(document.activeElement))
-      root.current!.querySelector<HTMLElement>("[data-main]")?.focus();
+    if (inside.current && root.current && !root.current.contains(document.activeElement))
+      root.current.querySelector<HTMLElement>("[data-main]")?.focus();
   }, [phase]);
   if (!offered && phase === "idle") return null;
   return (

@@ -434,8 +434,8 @@ export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: bool
             />
             {keyField("Key")}
             <p className={FIELD_HINT}>
-              You get one at {provider.keys_at}. It stays on aoe&apos;s computer. Each recording is billed twice: in
-              pieces while you speak, then whole at Stop for a better text.
+              You get one at {provider.keys_at}. It stays on aoe&apos;s computer. Speech before a pause is billed twice:
+              in pieces while you speak, then whole at Stop for a better text.
               {provider.id === "elevenlabs" &&
                 " ElevenLabs charges about a quarter more, since aoe also sends it words to expect."}
             </p>

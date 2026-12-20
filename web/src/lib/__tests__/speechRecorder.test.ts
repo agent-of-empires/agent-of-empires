@@ -20,11 +20,42 @@ it("gives up on a sound input that never starts, and closes the microphone", asy
     },
   );
   const started = expect(
-    startRecorder({ hints: [], live: false }, { onDraft: () => {}, onEnded: () => {} }),
+    startRecorder(
+      { hints: [], live: () => false, signal: new AbortController().signal },
+      { onDraft: () => {}, onEnded: () => {} },
+    ),
   ).rejects.toThrow("The sound did not start.");
   await vi.advanceTimersByTimeAsync(3000);
   await started;
   expect(track.stop).toHaveBeenCalledOnce();
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it("closes the microphone at once when cancelled while it opens", async () => {
+  const track = { stop: vi.fn() };
+  const close = vi.fn(async () => {});
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track] }) } });
+  const loading = Promise.withResolvers<void>();
+  const addModule = vi.fn(() => loading.promise);
+  vi.stubGlobal(
+    "AudioContext",
+    class {
+      audioWorklet = { addModule };
+      resume = async () => {};
+      close = close;
+    },
+  );
+  const abort = new AbortController();
+  const started = startRecorder(
+    { hints: [], live: () => false, signal: abort.signal },
+    { onDraft: () => {}, onEnded: () => {} },
+  );
+  await vi.waitFor(() => expect(addModule).toHaveBeenCalled());
+  abort.abort();
+  expect(track.stop).toHaveBeenCalledOnce();
+  expect(close).toHaveBeenCalledOnce();
+  loading.resolve();
+  await expect(started).rejects.toThrow();
   expect(close).toHaveBeenCalledOnce();
 });
 
