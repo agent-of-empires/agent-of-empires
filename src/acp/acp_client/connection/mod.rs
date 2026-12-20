@@ -54,7 +54,7 @@ use notifications::Shared;
 
 /// After a cancel, declare the adapter unresponsive if no prompt response
 /// arrives. A transport-wedge defense even for adapters that cancel promptly.
-pub(crate) const CANCEL_ESCALATION_GRACE: Duration = Duration::from_secs(10);
+pub const CANCEL_ESCALATION_GRACE: Duration = Duration::from_secs(10);
 
 /// A detached runner's control channel, which owns the ACP handshake and the
 /// turn; everything else is relayed through the crate transport.
@@ -71,7 +71,7 @@ pub(super) struct ConnectionParams {
     pub(super) cmd_rx: mpsc::Receiver<ClientCmd>,
     /// Killed when the task ends. `None` for a runner, which owns its agent
     /// and outlives this connection.
-    pub(super) child: Option<Arc<Mutex<tokio::process::Child>>>,
+    pub child: Option<Arc<Mutex<tokio::process::Child>>>,
     pub(super) pending_responders: PendingResponders,
     pub(super) resources: SessionResources,
     pub(super) mode: ConnectMode,

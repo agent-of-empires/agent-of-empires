@@ -4,7 +4,7 @@ use anyhow::bail;
 use std::collections::{HashMap, HashSet};
 
 /// Credentials no agent may inherit. The last two are for Clients only.
-pub(crate) const SECRET_ENV: [&str; 4] = [
+pub const SECRET_ENV: [&str; 4] = [
     "AOE_SERVE_PASSPHRASE",
     "AOE_CITYHALL_BUNDLE_TOKEN",
     "AOE_DAEMON_TOKEN",
@@ -76,7 +76,7 @@ pub fn remove_hidden_env(session_name: &str, key: &str) -> anyhow::Result<()> {
 
 /// Remove `keys` from the environment a running server gives to new panes.
 /// Without tmux or a server there is nothing to remove.
-pub(crate) fn unset_global_env(keys: &[&str]) -> anyhow::Result<()> {
+pub fn unset_global_env(keys: &[&str]) -> anyhow::Result<()> {
     let args = chain_segments(keys, |_, key| strings(["set-environment", "-g", "-u", key]));
     match crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args(args)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

@@ -2359,11 +2359,11 @@ pub(super) fn connect_systemd_socket(
     }
 }
 
-pub(crate) fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
+pub fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
     Ok(stream.peer_cred()?.uid())
 }
 
-pub(crate) fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+pub fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
     stream
         .peer_cred()
         .ok()?
@@ -3685,7 +3685,7 @@ mod tests {
     }
 }
 
-pub(super) fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+pub fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (metadata.dev(), metadata.ino())
 }

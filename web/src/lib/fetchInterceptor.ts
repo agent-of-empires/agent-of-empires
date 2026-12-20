@@ -52,20 +52,7 @@ const SELF_REPORTED = new Set(["/api/sessions", "/api/about", "/api/suggestions"
 /** Actions whose every caller says itself what failed, so the general message would be a second one. A restart
  *  that stops the Daemon fails its own request, and the banner shows a refusal. */
 const SELF_REPORTED_ACTIONS =
-  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership)|groups\/hide|daemon\/restart)$/;
-
-const ACP_PROMPT_PATH = /^\/api\/sessions\/[^/]+\/acp\/prompt$/;
-
-/** The retryable `worker_not_ready` 503 of a prompt POST to a resuming worker. Reads a clone. */
-async function isTransientWorkerNotReady(res: Response, path: string): Promise<boolean> {
-  if (res.status !== 503 || !ACP_PROMPT_PATH.test(path)) return false;
-  try {
-    const body = await res.clone().text();
-    return body.startsWith("worker_not_ready");
-  } catch {
-    return false;
-  }
-}
+  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt)|groups\/hide|daemon\/restart)$/;
 
 /** Install a global fetch wrapper (idempotent) that attaches same-origin auth headers (iOS PWA relaunch drops `?token=`), adopts rotated `X-Aoe-Token`, routes 401/403 auth failures, and toasts 5xx and network failures. 4xx stays silent since many endpoints use it for validation. */
 export function installFetchErrorToasts(): void {
@@ -137,17 +124,7 @@ export function installFetchErrorToasts(): void {
         }
       }
       if (toastFailures && res.status >= 500 && !isServerDown()) {
-        // The structured view treats this 503 as "queued, will retry", so don't toast it.
-        if (await isTransientWorkerNotReady(res, path)) {
-          return res;
-        }
-        // The bar cuts a long line, so the one everyone can hit names what failed first.
-        const prompt = ACP_PROMPT_PATH.test(path);
-        reportError(
-          prompt
-            ? `Could not send your message (server error ${res.status})`
-            : `Server error ${res.status} from ${path}`,
-        );
+        reportError(`Server error ${res.status} from ${path}`);
       }
       return res;
     } catch (err) {

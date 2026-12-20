@@ -191,7 +191,7 @@ struct BranchPlan {
      Re-run with --attach-existing-branch to check it out as-is, and note that aoe will then \
      leave it alone when the session is deleted."
 )]
-pub(crate) struct AttachBranchExists(String);
+pub struct AttachBranchExists(String);
 
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -200,7 +200,7 @@ pub(crate) struct AttachBranchExists(String);
      Keep its current directory, or explicitly clear the resume target before attaching \
      to start a new conversation."
 )]
-pub(crate) struct AttachResumeBound {
+pub struct AttachResumeBound {
     title: String,
     workspace: PathBuf,
 }
@@ -582,7 +582,7 @@ impl AttachPlan {
         &self.workspace_dir
     }
 
-    pub(crate) fn check_placement_filesystems(&self) -> Result<()> {
+    pub fn check_placement_filesystems(&self) -> Result<()> {
         placement(&self.workspace_dir, &self.conversion).map(|_| ())
     }
 }
@@ -1541,21 +1541,21 @@ impl Undo {
 
 #[derive(Debug, thiserror::Error)]
 #[error("attachment filesystem cleanup was incomplete: {0}")]
-pub(crate) struct AttachRollbackIncomplete(String);
+pub struct AttachRollbackIncomplete(String);
 
 #[derive(Debug, thiserror::Error)]
 #[error("no project was attached; before retrying, inspect the primary checkout at {} or its original path {}", moved.display(), old.display())]
-pub(crate) struct AttachPrimaryRecoveryRequired {
+pub struct AttachPrimaryRecoveryRequired {
     moved: PathBuf,
     old: PathBuf,
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("no project was attached; the original checkout is ready at {}", .0.display())]
-pub(crate) struct AttachPrimaryRecovered(PathBuf);
+pub struct AttachPrimaryRecovered(PathBuf);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PendingAttachMove {
+pub struct PendingAttachMove {
     from: PathBuf,
     to: PathBuf,
     primary: super::DirectoryIdentity,
@@ -1566,7 +1566,7 @@ pub(crate) struct PendingAttachMove {
 }
 
 impl PendingAttachMove {
-    pub(crate) fn paths(&self) -> (&Path, &Path) {
+    pub fn paths(&self) -> (&Path, &Path) {
         (&self.from, &self.to)
     }
 
@@ -1765,7 +1765,7 @@ fn portable_refusal(
 }
 
 /// Drop the selected session without interpreting either checkout path as a cleanup target.
-pub(crate) fn abandon_pending_move(
+pub fn abandon_pending_move(
     storage: &dyn super::SessionStore,
     selected: &super::Instance,
 ) -> Result<super::Instance> {
@@ -1795,7 +1795,7 @@ pub(crate) fn abandon_pending_move(
     })
 }
 
-pub(crate) fn recover_pending_move(storage: &dyn super::SessionStore, id: &str) -> Result<()> {
+pub fn recover_pending_move(storage: &dyn super::SessionStore, id: &str) -> Result<()> {
     let _identity = super::storage::acquire_session_identity_lock()?;
     let _lifecycle = storage.storage().acquire_instance_lifecycle_lock(id)?;
     recover_pending_move_locked(storage, id, None)?;
@@ -1804,15 +1804,15 @@ pub(crate) fn recover_pending_move(storage: &dyn super::SessionStore, id: &str) 
 
 #[derive(Debug, thiserror::Error)]
 #[error("attachment rolled back; no project was attached")]
-pub(crate) struct AttachRolledBack;
+pub struct AttachRolledBack;
 
 #[derive(Debug, thiserror::Error)]
 #[error("no project was attached; reserved paths were retained")]
-pub(crate) struct AttachRefusedWithRetainedPaths;
+pub struct AttachRefusedWithRetainedPaths;
 
 #[derive(Debug, thiserror::Error)]
 #[error("attachment refused during revalidation; no project was attached")]
-pub(crate) struct AttachReplanRefused;
+pub struct AttachReplanRefused;
 
 fn rollback_error(error: anyhow::Error, warnings: Vec<String>, confirm: bool) -> anyhow::Error {
     if !warnings.is_empty() {
@@ -1876,11 +1876,11 @@ pub fn attach(
 /// precommit attempts filesystem cleanup. A committed adoption failure does not.
 #[derive(Debug, thiserror::Error)]
 #[error("project attachment metadata could not be persisted")]
-pub(crate) struct AttachPersistFailed;
+pub struct AttachPersistFailed;
 
 #[derive(Debug, thiserror::Error)]
 #[error("could not confirm attachment metadata; filesystem effects were not rolled back")]
-pub(crate) struct AttachMetadataUnconfirmed;
+pub struct AttachMetadataUnconfirmed;
 
 type DiffBaseState<'a> = (Option<&'a str>, u64, Vec<(&'a str, Option<&'a str>, u64)>);
 
@@ -1902,7 +1902,7 @@ fn diff_base_state(inst: &super::Instance) -> DiffBaseState<'_> {
     )
 }
 
-pub(crate) fn attach_planned(
+pub fn attach_planned(
     storage: &dyn super::SessionStore,
     session_id: &str,
     instance: &super::Instance,
@@ -2119,7 +2119,7 @@ pub struct Quiesced {
 /// path is durable, and the reconciler honours a marker that arrives that late.
 ///
 /// BLOCKING: kills a tmux session and shells out to `docker rm`.
-pub(crate) fn quiesce_for_conversion(
+pub fn quiesce_for_conversion(
     storage: &dyn super::SessionStore,
     instance: &super::Instance,
     original_identity: Option<super::DirectoryIdentity>,
@@ -2168,7 +2168,7 @@ pub(crate) fn quiesce_for_conversion(
 /// Reads the instance back from disk rather than taking one from the caller: by
 /// this point the persist has moved `project_path`, and the start cascade has to
 /// use the new one. Report restart failures separately from non-fatal warnings.
-pub(crate) fn resume_after_conversion(
+pub fn resume_after_conversion(
     storage: &dyn super::SessionStore,
     session_id: &str,
     quiesced: Quiesced,
@@ -2268,7 +2268,7 @@ pub(crate) fn resume_after_conversion(
     (warnings, failure)
 }
 
-pub(crate) fn verify_restore_target(
+pub fn verify_restore_target(
     current: &Path,
     original: &Path,
     identity: Option<super::DirectoryIdentity>,

@@ -1,7 +1,7 @@
 /* eslint-disable react-refresh/only-export-components */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { NavigationType } from "react-router-dom";
-import { Users } from "lucide-react";
+import { ChevronRight, Users } from "lucide-react";
 import { CARD, PHONE_BANNER_CARD } from "../lib/surfaces";
 import { restartForAll, visibleFields } from "../lib/settingRow";
 
@@ -21,6 +21,7 @@ import {
   fetchProfiles,
   fetchThemes,
   getSettingsSchema,
+  refreshSettingsSchema,
   setDefaultProfile,
   updateProfileSettings,
   updateSettings,
@@ -49,7 +50,7 @@ import {
   isSettingsIntroId,
   type SettingsIntroId,
 } from "../lib/settingsIntros";
-import { PluginSettingsSections } from "./settings/PluginSettingsSections";
+import { PluginSettingsSection } from "./settings/PluginSettingsSections";
 import { LogsSettings } from "./settings/LogsSettings";
 import { LiveDebugSetting } from "./settings/LiveDebugSetting";
 import { SuggestionsSettings } from "./settings/SuggestionsSettings";
@@ -79,7 +80,10 @@ import {
   showsEveryProfile,
   tabOf,
   type TabId,
+  describePluginField,
+  pluginIdOf,
 } from "./settings/settingsRoutes";
+import { usePluginList } from "./settings/pluginFlows";
 
 function page(id: TabId, icon?: ReactNode): SidebarTab {
   const { label, blurb, keywords } = settingsPage(id);
@@ -142,7 +146,7 @@ export function curateCityhallSchema(schema: SettingsFieldDescriptor[]): Setting
   return schema.filter((d) => {
     const tab = tabOf(d);
     if (!tab || !CITYHALL_TAB_IDS.includes(tab)) return false;
-    // CityHall mounts no PluginSettingsSections or MCP schema section, so those fields have no control to land on.
+    // CityHall mounts no PluginSettingsSection or MCP schema section, so those fields have no control to land on.
     if (d.section === "mcp" || d.section.startsWith("plugin:")) return false;
     return d.section !== "theme" || !CITYHALL_THEME_HIDDEN.includes(d.field);
   });
@@ -153,7 +157,13 @@ interface Props {
   banner?: ReactNode;
   onClose: () => void;
   tab: string | null;
-  onSelectTab: (tab: TabId | string) => void;
+  onSelectTab: (tab: TabId | string, plugin?: string) => void;
+  /** The plugin whose page is open under Plugins. */
+  plugin?: string | null;
+  /** Opens a plugin's page from the list, so that leaving it returns there. */
+  onOpenPlugin?: (id: string, name: string) => void;
+  /** Leaves a plugin's page for the list. */
+  onClosePlugin?: () => void;
   /** Leaves a tab for the mobile section list (`/settings`). */
   onShowList?: () => void;
   onServerAboutRefresh: () => Promise<void> | void;
@@ -220,6 +230,31 @@ export function resolveSelectedProfile(current: string, profiles: ProfileInfo[])
   return profiles.find((p) => p.is_default)?.name ?? "default";
 }
 
+/** A plugin page's heading on a wide screen, where Plugins leads back to the list. It takes focus and the scroll
+ *  position on entry; a phone's header does the same with its title. */
+function PluginHeading({ name, onClose }: { name: string; onClose?: () => void }) {
+  const ref = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    ref.current?.focus();
+    ref.current?.scrollIntoView?.({ block: "end" });
+  }, []);
+  return (
+    <div className="max-md:hidden flex min-w-0 items-center gap-1.5 text-lg font-semibold">
+      <button
+        type="button"
+        onClick={onClose}
+        className="cursor-pointer text-text-secondary transition-colors hover:text-text-primary"
+      >
+        Plugins
+      </button>
+      <ChevronRight className="size-4 shrink-0 text-text-dim" strokeWidth={1.75} aria-hidden />
+      <h2 ref={ref} tabIndex={-1} className="truncate text-text-primary focus:outline-none">
+        {name}
+      </h2>
+    </div>
+  );
+}
+
 const storedIntroFolds = () => new Set(SETTINGS_INTRO_IDS.filter(isSettingsIntroFolded));
 
 export function SettingsView({
@@ -227,6 +262,9 @@ export function SettingsView({
   onClose,
   tab,
   onSelectTab: selectTabRoute,
+  plugin: routePlugin = null,
+  onOpenPlugin,
+  onClosePlugin,
   onShowList,
   onServerAboutRefresh,
   profile,
@@ -312,10 +350,11 @@ export function SettingsView({
   const activeTab: TabId = usable ? tab : fallback;
   const showList = !usable;
   const onSelectTab = useCallback(
-    (next: TabId) => {
+    (next: TabId, nextPlugin?: string) => {
       setAnchorRequest(null);
       safeSetItem(LAST_TAB_KEY, next);
-      selectTabRoute(next);
+      if (nextPlugin === undefined) selectTabRoute(next);
+      else selectTabRoute(next, nextPlugin);
     },
     [selectTabRoute],
   );
@@ -327,6 +366,12 @@ export function SettingsView({
     setRevealView(shownView);
     if (anchorRequest && anchorRequest.tab !== shownView) setAnchorRequest(null);
   }
+  const pluginList = usePluginList();
+  const plugins = pluginList.data?.plugins;
+  const pluginId = activeTab === "plugins" ? routePlugin : null;
+  const openPlugin = pluginId === null ? undefined : plugins?.find((p) => p.id === pluginId);
+  // Empty until the list loads, unless the list this page was opened from named it.
+  const pluginName = openPlugin?.name ?? subPage?.label ?? (plugins ? pluginId : "");
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   // The phone's section list shows a short value on some rows; each loads only while that list is on screen.
   const wideViewport = useIsWideViewport();
@@ -379,7 +424,7 @@ export function SettingsView({
   const [focusRequest, setFocusRequest] = useState<{ section: string; field: string; nonce: number } | null>(null);
   const handleSearchJump = useCallback(
     (hit: SettingsSearchHit) => {
-      onSelectTab(hit.tab);
+      onSelectTab(hit.tab, hit.plugin);
       if (hit.kind === "setting") {
         setFocusRequest((prev) => ({ section: hit.section, field: hit.field, nonce: (prev?.nonce ?? 0) + 1 }));
       } else if (hit.kind === "row") {
@@ -401,7 +446,11 @@ export function SettingsView({
   // Recorded only once found here: a redirect that keeps this page mounted brings the field's page later.
   if (field && field !== deepLinked && !schemaLoading && !schemaError) {
     const d = searchSchema.find(
-      (x) => `${x.section}.${x.field}` === field && x.web_write.policy !== "local_only" && tabOf(x) === activeTab,
+      (x) =>
+        `${x.section}.${x.field}` === field &&
+        x.web_write.policy !== "local_only" &&
+        tabOf(x) === activeTab &&
+        (pluginIdOf(x.section) ?? null) === pluginId,
     );
     if (d) {
       setDeepLinked(field);
@@ -425,12 +474,21 @@ export function SettingsView({
         setSchemaError("Failed to load settings schema.");
         return;
       }
-      setSchema(s);
+      setSchema(s.map(describePluginField));
     } catch {
       setSchemaError("Failed to load settings schema.");
     } finally {
       setSchemaLoading(false);
     }
+  }, []);
+
+  // Quiet, so the page keeps what it shows until the new settings are in.
+  const refreshSchema = useCallback(() => {
+    void refreshSettingsSchema().then((s) => {
+      if (!s) return;
+      setSchema(s.map(describePluginField));
+      setSchemaError(null);
+    });
   }, []);
 
   useEffect(() => {
@@ -934,25 +992,34 @@ export function SettingsView({
 
       case "plugins":
         return (
-          <div className="space-y-6">
-            <PluginsSettings
-              readOnly={cityhall}
-              initialMarketplaceFilter={
-                new URLSearchParams(window.location.search).get("marketplace") === "suggestions"
-                  ? "suggestions"
-                  : undefined
-              }
-            />
-            {!cityhall &&
-              (schemaGuard() ?? (
-                <PluginSettingsSections
-                  schema={schema}
-                  settings={settings}
-                  onSaveField={sendSave}
-                  focusRequest={focusRequest}
-                />
-              ))}
-          </div>
+          <PluginsSettings
+            list={pluginList}
+            readOnly={cityhall}
+            initialMarketplaceFilter={
+              new URLSearchParams(window.location.search).get("marketplace") === "suggestions"
+                ? "suggestions"
+                : undefined
+            }
+            pluginId={pluginId}
+            onOpenPlugin={(p) => onOpenPlugin?.(p.id, p.name)}
+            onClosePlugin={() => onClosePlugin?.()}
+            onPluginsChanged={refreshSchema}
+            renderSettings={
+              cityhall
+                ? undefined
+                : (id) =>
+                    schemaGuard() ??
+                    (schema.some((d) => pluginIdOf(d.section) === id) ? (
+                      <PluginSettingsSection
+                        pluginId={id}
+                        schema={schema}
+                        settings={settings}
+                        onSaveField={sendSave}
+                        focusRequest={focusRequest}
+                      />
+                    ) : null)
+            }
+          />
         );
 
       case "notifications": {
@@ -1054,7 +1121,7 @@ export function SettingsView({
     activeTab
   ];
   const introCandidate = introTab ?? activeTab;
-  const introId = introsKnown && isSettingsIntroId(introCandidate) ? introCandidate : null;
+  const introId = introsKnown && pluginId === null && isSettingsIntroId(introCandidate) ? introCandidate : null;
   const introFolded = introId !== null && foldedIntros.has(introId);
   const showProfilePicker = !cityhall && profileScopedTabs.includes(activeTab);
   const showEveryProfile = !cityhall && showsEveryProfile(schema, activeTab);
@@ -1076,11 +1143,12 @@ export function SettingsView({
         saveError={saveError}
         schema={searchSchema}
         sidebar={sidebar}
+        plugins={plugins}
         schemaLoading={schemaLoading}
         onSearchJump={handleSearchJump}
-        onBackToList={showList ? undefined : onShowList}
-        sectionLabel={(!showList && subPage?.label) || currentTabLabel}
-        backLabel={!showList && subPage ? `Back to ${subPage.back}` : undefined}
+        onBackToList={showList ? undefined : pluginId !== null ? onClosePlugin : onShowList}
+        sectionLabel={pluginId !== null ? (pluginName ?? "") : (!showList && subPage?.label) || currentTabLabel}
+        backLabel={pluginId !== null ? "Back to Plugins" : !showList && subPage ? `Back to ${subPage.back}` : undefined}
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
 
@@ -1178,7 +1246,11 @@ export function SettingsView({
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
               <div className="flex items-center gap-3">
                 {/* A phone's header carries the section's name. */}
-                <h2 className="max-md:hidden text-lg font-semibold text-text-primary">{currentTabLabel}</h2>
+                {pluginId !== null ? (
+                  <PluginHeading key={pluginId} name={pluginName ?? ""} onClose={onClosePlugin} />
+                ) : (
+                  <h2 className="max-md:hidden text-lg font-semibold text-text-primary">{currentTabLabel}</h2>
+                )}
                 {introId && introFolded && <SettingsIntroReopen onReopen={() => reopenIntro(introId)} />}
               </div>
               {showProfilePicker && (

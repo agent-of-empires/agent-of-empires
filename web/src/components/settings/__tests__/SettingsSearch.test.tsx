@@ -16,13 +16,22 @@ const SCHEMA: SettingsFieldDescriptor[] = [
     summary: "How long each tool call took",
     category: "Structured view",
   }),
+  descriptor({ section: "plugin:acme.kit", field: "retries", label: "Retries" }),
 ];
 
 afterEach(cleanup);
 
 function search(query: string) {
   const onJump = vi.fn();
-  render(<SettingsSearch schema={SCHEMA} sidebar={buildSidebar()} loading={false} onJump={onJump} />);
+  render(
+    <SettingsSearch
+      schema={SCHEMA}
+      sidebar={buildSidebar()}
+      plugins={[{ id: "acme.kit", name: "Kit" }]}
+      loading={false}
+      onJump={onJump}
+    />,
+  );
   fireEvent.change(screen.getByPlaceholderText("Search settings..."), { target: { value: query } });
   return { onJump };
 }
@@ -45,5 +54,16 @@ describe("SettingsSearch", () => {
         tab: "defaults",
       }),
     );
+  });
+
+  it("a plugin's name finds its page first, then its settings, which name it", () => {
+    const { onJump } = search("kit");
+
+    const hits = screen.getAllByRole("option");
+    expect(hits[0]!.textContent).toContain("KitPage");
+    expect(hits[1]!.textContent).toContain("Agents & tools › Plugins › Kit");
+
+    fireEvent.click(hits[0]!);
+    expect(onJump).toHaveBeenCalledWith(expect.objectContaining({ kind: "page", tab: "plugins", plugin: "acme.kit" }));
   });
 });

@@ -34,7 +34,6 @@ last_seen_version = "{version}"
 has_acknowledged_agent_hooks = true
 
 [session]
-default_attach_mode = "live_send"
 default_tool = "fake-agent"
 
 {systemd_off}"#,

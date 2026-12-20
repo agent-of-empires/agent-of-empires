@@ -173,7 +173,7 @@ impl GitWorktree {
     }
 
     /// The canonical gitdir a `.git` file at `dir` with `content` points to.
-    pub(crate) fn gitfile_target(dir: &Path, content: &str) -> Option<PathBuf> {
+    pub fn gitfile_target(dir: &Path, content: &str) -> Option<PathBuf> {
         let gitdir = content
             .lines()
             .find_map(|line| line.strip_prefix("gitdir:").map(str::trim))?;
@@ -209,7 +209,7 @@ impl GitWorktree {
     }
 
     /// The main repo of a linked worktree's canonical `gitdir`, or `None` if it is not one.
-    pub(crate) fn find_main_repo_from_worktree_gitdir(gitdir: &Path) -> Option<PathBuf> {
+    pub fn find_main_repo_from_worktree_gitdir(gitdir: &Path) -> Option<PathBuf> {
         let worktrees_dir = gitdir.parent()?;
         if worktrees_dir.file_name() != Some(OsStr::new("worktrees")) {
             return None;
@@ -281,8 +281,8 @@ impl GitWorktree {
     }
 
     /// A child forked by a concurrent test can hold a dropped claim's descriptor until it execs.
-    #[cfg(test)]
-    pub(crate) fn await_purge_released(path: &Path) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn await_purge_released(path: &Path) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while Self::claim_purge(path).is_err() {
             assert!(
@@ -308,11 +308,11 @@ impl GitWorktree {
     }
 
     /// Whether `path` is in or under a checkout marked for purging, including through a nested repo.
-    pub(crate) fn is_within_purging(path: &Path) -> bool {
+    pub fn is_within_purging(path: &Path) -> bool {
         path.ancestors().any(Self::is_purging)
     }
 
-    pub(crate) fn is_purging(path: &Path) -> bool {
+    pub fn is_purging(path: &Path) -> bool {
         Self::purge_marker(path).is_ok_and(|marker| marker.exists())
     }
 

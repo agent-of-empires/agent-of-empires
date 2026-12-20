@@ -27,7 +27,7 @@ pub(crate) fn lifecycle_busy_reason(operation: LifecycleOperation) -> String {
     format!("busy with lifecycle operation {operation:?}")
 }
 
-pub(crate) fn lifecycle_in_progress_reason(operation: LifecycleOperation) -> String {
+pub fn lifecycle_in_progress_reason(operation: LifecycleOperation) -> String {
     if operation == LifecycleOperation::Trash {
         return "Trash is in progress or unfinished; if interrupted, retry Trash before another lifecycle action".into();
     }
@@ -171,7 +171,7 @@ impl Instance {
                 .is_none_or(|reservation| reservation.generation == generation)
     }
 
-    pub(crate) fn has_pending_trash(&self) -> bool {
+    pub fn has_pending_trash(&self) -> bool {
         self.is_trashed()
             && self.lifecycle_reservation_is_owned(
                 LifecycleOperation::Trash,
@@ -180,11 +180,7 @@ impl Instance {
     }
 
     /// A returned attempt no longer owns a live lease, but unconfirmed paths remain fenced.
-    pub(crate) fn retire_trash_reservation_if_owned(
-        &mut self,
-        generation: u64,
-        now: Timestamp,
-    ) -> bool {
+    pub fn retire_trash_reservation_if_owned(&mut self, generation: u64, now: Timestamp) -> bool {
         if !self.has_pending_trash()
             || !self.lifecycle_reservation_is_owned(LifecycleOperation::Trash, generation)
         {
@@ -204,7 +200,7 @@ impl Instance {
             })
     }
 
-    pub(crate) fn has_fresh_launch_reservation(&self, now: Timestamp) -> bool {
+    pub fn has_fresh_launch_reservation(&self, now: Timestamp) -> bool {
         self.has_fresh_lifecycle_reservation(now)
             && self
                 .lifecycle_reservation
@@ -227,7 +223,7 @@ impl Instance {
 
     /// Consume an exact native stop observation after original execution retirement.
     /// The caller validates the structured target and compares its observed registry stop token.
-    pub(crate) fn resume_structured_after_retirement(
+    pub fn resume_structured_after_retirement(
         &mut self,
         observed_generation: u64,
     ) -> Result<u64, LifecycleReservationError> {
@@ -359,7 +355,7 @@ impl Instance {
         Ok(())
     }
 
-    pub(crate) fn restore_refused_restart_fields(
+    pub fn restore_refused_restart_fields(
         &mut self,
         before: &Instance,
         admitted: &Instance,
@@ -459,7 +455,7 @@ impl Instance {
 
     /// Settle a created launch only while its generation remains current.
     /// Readiness must not replace runtime activity admitted during the handshake.
-    pub(crate) fn commit_created_launch(
+    pub fn commit_created_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
@@ -529,7 +525,7 @@ impl Instance {
 
     /// Invalidate old auxiliary continuations without claiming whole-session ownership.
     /// The caller retains title and lifecycle flocks through the resource effect.
-    pub(crate) fn advance_auxiliary_generation_in(
+    pub fn advance_auxiliary_generation_in(
         &mut self,
         storage: &dyn crate::session::SessionStore,
     ) -> Result<u64> {
@@ -565,7 +561,7 @@ impl Instance {
         Ok(generation)
     }
 
-    pub(crate) fn acquire_lifecycle_reservation(
+    pub fn acquire_lifecycle_reservation(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         operation: LifecycleOperation,
@@ -611,7 +607,7 @@ impl Instance {
         Ok(generation)
     }
 
-    pub(crate) fn finish_lifecycle_status(
+    pub fn finish_lifecycle_status(
         &mut self,
         operation: LifecycleOperation,
         generation: u64,
@@ -649,7 +645,7 @@ impl Instance {
         Ok(())
     }
 
-    pub(crate) fn release_lifecycle_reservation(
+    pub fn release_lifecycle_reservation(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         operation: LifecycleOperation,
@@ -672,7 +668,7 @@ impl Instance {
 
     /// Reacquire launch locks after user hooks, preserving the global
     /// title-before-lifecycle order and failing the reservation consistently.
-    pub(crate) fn reacquire_launch_locks_after_hooks(
+    pub fn reacquire_launch_locks_after_hooks(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
@@ -771,7 +767,7 @@ impl Instance {
     /// this adds is the settle, which must not stamp a status onto a row a
     /// peer now owns, hence the generation the creation published in place of
     /// the reservation it gave up.
-    pub(crate) fn reacquire_created_launch_locks_after_handshake(
+    pub fn reacquire_created_launch_locks_after_handshake(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,

@@ -647,8 +647,8 @@ fn switching_profile_changes_the_agents_new_session_and_the_project_form_offer()
 }
 
 /// `t` toggles Structured/Terminal view. Shift+T attaches the paired terminal from either
-/// view without changing the view mode, so it stays the one-key path to the shell; in
-/// Terminal view Enter attaches the terminal and `d` explains instead of deleting.
+/// view without changing the view mode, so it stays the one-key path to the shell. In
+/// Terminal view `d` explains instead of deleting.
 #[test]
 #[serial]
 fn test_terminal_view_keys() {
@@ -664,11 +664,8 @@ fn test_terminal_view_keys() {
     }
 
     let env = create_test_env_with_sessions(1);
-    pin_tmux_attach();
     let mut view = env.view;
     assert_eq!(view.view_mode, ViewMode::Structured);
-    let action = view.handle_key(key(KeyCode::Enter), None);
-    assert!(matches!(action, Some(Action::AttachSession(_))));
     let action = view.handle_key(key(KeyCode::Char('T')), None);
     assert!(matches!(action, Some(Action::AttachTerminal(_, _))));
     assert_eq!(view.view_mode, ViewMode::Structured);
@@ -678,8 +675,6 @@ fn test_terminal_view_keys() {
     let action = view.handle_key(key(KeyCode::Char('T')), None);
     assert!(matches!(action, Some(Action::AttachTerminal(_, _))));
     assert_eq!(view.view_mode, ViewMode::Terminal);
-    let action = view.handle_key(key(KeyCode::Enter), None);
-    assert!(matches!(action, Some(Action::AttachTerminal(_, _))));
 
     assert!(view.info_dialog.is_none());
     view.handle_key(key(KeyCode::Char('d')), None);

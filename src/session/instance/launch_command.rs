@@ -974,7 +974,7 @@ impl Instance {
     }
 
     /// As [`Self::expects_shell`], with the caller's declaration lookup.
-    pub(crate) fn expects_shell_with(
+    pub fn expects_shell_with(
         &self,
         declared: Option<&crate::plugin::agent_integration::DeclaredAgent>,
     ) -> bool {
@@ -1053,9 +1053,9 @@ impl Instance {
     }
 
     /// Whether a Terminal launch resolves a command of its own, rather than the bare-shell
-    /// fallback [`Self::get_launch_command`] takes when nothing names one. A blank command
+    /// fallback `Self::get_launch_command` takes when nothing names one. A blank command
     /// resolves nothing.
-    pub(crate) fn terminal_launch_resolves_command(&self) -> bool {
+    pub fn terminal_launch_resolves_command(&self) -> bool {
         self.resolved_launch_command()
             .is_some_and(|command| !command.trim().is_empty())
     }
@@ -1078,7 +1078,7 @@ impl Instance {
 
     /// Whether a Terminal launch can attest the conversation this row stores. The launch
     /// refuses to replace one it cannot, so a switch checks this before it retires anything.
-    pub(crate) fn terminal_resume_attested(&self) -> bool {
+    pub fn terminal_resume_attested(&self) -> bool {
         let Ok((execution, _)) = self.resolve_launch_routing() else {
             return false;
         };
@@ -1415,7 +1415,7 @@ impl Instance {
     /// Whether this launch follows OMP's argv contract, by the predicate
     /// `managed_argument_policy` is keyed on. Only such a launch reads a positional
     /// word as a turn, so only it strips one or owes a replacement.
-    pub(crate) fn launches_omp_argv(&self) -> bool {
+    pub fn launches_omp_argv(&self) -> bool {
         self.effective_agent(super::execution::follows_omp_argv_contract)
             .unwrap_or(false)
     }
