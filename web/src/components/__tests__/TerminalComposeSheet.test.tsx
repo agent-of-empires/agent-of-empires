@@ -3,7 +3,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
+import { startRecorder, type Recorder } from "../../lib/speechRecorder";
 import { getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
+
+vi.mock("../../lib/speechRecorder");
+// jsdom draws nothing and complains about it.
+HTMLCanvasElement.prototype.getContext = () => null;
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -179,5 +184,75 @@ describe("TerminalComposeSheet", () => {
     sheet.type("still here");
     sheet.unmount();
     expect(renderSheet("undelivered").text.value).toBe("still here");
+  });
+
+  it("a failed final text keeps the draft, holds Send back meanwhile, and Try again puts the text in its place", async () => {
+    const results = [
+      { ok: false as const, code: "speech_unreachable", message: "The speech server does not answer." },
+      { ok: true as const, text: "fix the worktree" },
+    ];
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => async () => results.shift()!, cancel: () => {} };
+    });
+    const { text, onSubmit, unmount } = renderSheet("dictated");
+    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    expect(send.disabled).toBe(true);
+    fireEvent.keyDown(text, { key: "Enter", metaKey: true });
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    expect((await screen.findByRole("alert")).textContent).toContain("The speech server does not answer.");
+    expect(text.value).toBe("fix the work tree");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await vi.waitFor(() => expect(text.value).toBe("fix the worktree"));
+    expect(send.disabled).toBe(false);
+    unmount();
+    expect(getComposeDraft("dictated")).toBe("fix the worktree");
+  });
+
+  it("after an edit around the draft Try again replaces only the draft, and an edit of the draft takes it away", async () => {
+    const results = [
+      { ok: false as const, code: "speech_unreachable", message: "No answer." },
+      { ok: false as const, code: "speech_unreachable", message: "No answer." },
+      { ok: true as const, text: "fix the worktree" },
+      { ok: false as const, code: "speech_unreachable", message: "No answer." },
+    ];
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => async () => results.shift()!, cancel: () => {} };
+    });
+    const { text, type } = renderSheet("edited");
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    type("typed while it works");
+    expect(text.value).toBe("fix the work tree");
+
+    await screen.findByRole("button", { name: "Try again" });
+    type("fix the work tree, then rebase");
+    type("Please fix the work tree, then rebase");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await vi.waitFor(() => expect(text.value).toBe("Please fix the worktree, then rebase"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    await screen.findByRole("button", { name: "Try again" });
+    type(text.value.replace("work tree", "tree"));
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("a tap while the microphone opens cancels, and one that opens later is closed", async () => {
+    const opening = Promise.withResolvers<Recorder>();
+    vi.mocked(startRecorder).mockReturnValue(opening.promise);
+    const cancel = vi.fn();
+    renderSheet("cancelled");
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel dictation" }));
+    expect(screen.getByRole("button", { name: "Dictate" })).toBeTruthy();
+    opening.resolve({ levels: [], stop: () => null, cancel });
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
   });
 });

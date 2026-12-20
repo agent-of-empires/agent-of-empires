@@ -112,7 +112,8 @@ content. It is denser and quieter than the marketing site.
   does not reach it, so the row uses the `session-active` token, which the
   projection lifts from the theme accent until it clears that floor.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
-  to existing fade, slide, and terminal-cursor behavior.
+  to existing fade, slide, and terminal-cursor behavior, and to the dictation
+  waveform, which shows the microphone's level.
 - Fixed palette colors are allowed only when hue carries meaning, such as
   status, severity, syntax, user content, third-party visualizations, and the
   brand mark.

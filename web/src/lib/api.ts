@@ -4822,16 +4822,27 @@ export async function fetchSpeechModels(): Promise<string[] | null> {
 
 /** Tests the connection; the Daemon saves it only when it works. */
 export function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConnectResult> {
-  return changeSpeech(jsonInit("PUT", request));
+  return askSpeech("/api/speech", jsonInit("PUT", request));
 }
 
 export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
-  return changeSpeech({ method: "DELETE" });
+  return askSpeech("/api/speech", { method: "DELETE" });
 }
 
-async function changeSpeech<T>(init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
+export type SpeechText = { ok: true; text: string } | SpeechRefusal;
+
+/** `hints` are words to expect, such as names. */
+export function transcribeSpeech(wav: Blob, hints: string[]): Promise<SpeechText> {
+  return askSpeech("/api/speech/transcriptions", {
+    method: "POST",
+    headers: { "Content-Type": "audio/wav", "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")) },
+    body: wav,
+  });
+}
+
+async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
   try {
-    const reply = await fetch("/api/speech", init);
+    const reply = await fetch(url, init);
     const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
     if (reply.ok) return { ok: true, ...(payload as unknown as T) };
     const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;

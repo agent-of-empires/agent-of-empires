@@ -250,7 +250,7 @@ function explain(code: string | null, message: string | null): string {
 }
 
 /** Connects aoe to a Speech server: own or cloud, then one field. The Daemon finds out the rest. */
-export function SpeechSetup({ readOnly = false }: { readOnly?: boolean }) {
+export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: boolean; onConnected?: () => void }) {
   const [status, setStatus] = useState<SpeechStatus | null>(null);
   const [failed, setFailed] = useState(false);
   const [seconds, setSeconds] = useState<number | null>(null);
@@ -289,6 +289,7 @@ export function SpeechSetup({ readOnly = false }: { readOnly?: boolean }) {
     setKey("");
     setOther(null);
     setNeedsSignIn(false);
+    onConnected?.();
   };
   const restart = () => {
     setError(null);

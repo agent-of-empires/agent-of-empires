@@ -1,0 +1,210 @@
+import { useEffect, useRef, useState } from "react";
+import { fetchSpeech, type SpeechStatus, type SpeechText } from "../lib/api";
+import { startRecorder, type Recorder } from "../lib/speechRecorder";
+
+/** The text box the words go into. */
+export interface DictationBox {
+  read: () => { text: string; start: number; end: number };
+  write: (text: string, caret: number) => void;
+}
+
+const STATUS = {
+  idle: null,
+  opening: "Opening the microphone",
+  listening: "Listening",
+  finishing: "Finishing the text",
+} as const;
+
+const NOTHING_HEARD = "Nothing heard. Is the right microphone chosen?";
+/** Words of any Session that Speech servers tend to miss. */
+const COMMON_HINTS = ["aoe", "worktree", "rebase", "tmux"];
+
+/** The box's text, split around the words dictation put there. */
+interface Placed {
+  before: string;
+  draft: string;
+  after: string;
+}
+/** The same for the eye: so much of the draft will hardly change any more. */
+export interface LiveText extends Placed {
+  settled: number;
+}
+const whole = ({ before, draft, after }: Placed) => before + draft + after;
+
+/**
+ * Writes what the user says into `box` at the caret, and never sends it. While `busy` the box must not be sent, since
+ * the final text still replaces the draft.
+ */
+export function useDictation(box: DictationBox, { hints, enabled }: { hints: string[]; enabled: boolean }) {
+  const [phase, setPhase] = useState<keyof typeof STATUS>("idle");
+  const [problem, setProblem] = useState<{ text: string; retry: boolean } | null>(null);
+  // Unknown counts as set up, so the first tap records at once; the Daemon's refusal then opens the form.
+  const [configured, setConfigured] = useState(true);
+  const [setupOpen, setSetupOpen] = useState(false);
+  // A second answer for the same sound costs money in the cloud, so only an own server writes along.
+  const [live, setLive] = useState(false);
+  const [silent, setSilent] = useState(false);
+  const [text, setText] = useState<LiveText | null>(null);
+  const recorder = useRef<Recorder | null>(null);
+  const levels = useRef<readonly number[]>([]);
+  const transcribe = useRef<(() => Promise<SpeechText>) | null>(null);
+  const placed = useRef<Placed>({ before: "", draft: "", after: "" });
+  // The recording or final text still waited for. Anything that answers for an earlier one is dropped.
+  const attempt = useRef<object | null>(null);
+  /** What cancel brings back. */
+  const original = useRef({ text: "", caret: 0 });
+
+  const learn = (status: SpeechStatus | null) => {
+    if (!status) return;
+    setConfigured(!!status.connection);
+    setLive(status.connection?.provider === "own");
+  };
+
+  useEffect(() => {
+    if (!enabled) return;
+    void fetchSpeech().then(learn);
+    return () => {
+      attempt.current = null;
+      recorder.current?.cancel();
+      recorder.current = null;
+      setPhase("idle");
+    };
+  }, [enabled]);
+
+  const anchor = () => {
+    const { text, start, end } = box.read();
+    placed.current = { before: text.slice(0, start), draft: text.slice(start, end), after: text.slice(end) };
+  };
+  const show = (settled = placed.current.draft.length) => {
+    const { before, draft } = placed.current;
+    box.write(whole(placed.current), before.length + draft.length);
+    setText({ ...placed.current, settled });
+  };
+  const put = (spoken: string, settled?: number) => {
+    // Changed by someone else meanwhile: the words go to the caret instead of undoing that.
+    if (box.read().text !== whole(placed.current)) anchor();
+    const { before, after } = placed.current;
+    placed.current = {
+      before: before && !/\s$/.test(before) ? `${before} ` : before,
+      draft: spoken,
+      after: /^[\p{L}\p{N}]/u.test(after) ? ` ${after}` : after,
+    };
+    show(settled);
+  };
+  const accepts = (text: string) => {
+    const { before, draft, after } = placed.current;
+    if (text === whole(placed.current)) return true;
+    if (phase !== "idle") {
+      show();
+      return false;
+    }
+    if (!problem?.retry || !draft) return true;
+    if (text.startsWith(before + draft)) placed.current.after = text.slice(before.length + draft.length);
+    else if (text.endsWith(draft + after)) placed.current.before = text.slice(0, -(draft + after).length);
+    else {
+      transcribe.current = null;
+      setProblem(null);
+    }
+    return true;
+  };
+
+  const finish = async () => {
+    if (!transcribe.current) return;
+    setProblem(null);
+    setPhase("finishing");
+    const mine = (attempt.current = {});
+    const result = await transcribe.current();
+    if (attempt.current !== mine) return;
+    setPhase("idle");
+    if (!result.ok) {
+      if (result.code === "speech_not_configured") {
+        setConfigured(false);
+        setSetupOpen(true);
+      }
+      setProblem({ text: result.message ?? "Could not reach the Daemon.", retry: true });
+      return;
+    }
+    transcribe.current = null;
+    if (!result.text) return setProblem({ text: NOTHING_HEARD, retry: false });
+    put(result.text);
+  };
+
+  const cancel = () => {
+    attempt.current = null;
+    recorder.current?.cancel();
+    recorder.current = null;
+    transcribe.current = null;
+    if (box.read().text === whole(placed.current)) box.write(original.current.text, original.current.caret);
+    setPhase("idle");
+  };
+
+  const stop = () => {
+    transcribe.current = recorder.current?.stop() ?? null;
+    recorder.current = null;
+    if (transcribe.current) return void finish();
+    setPhase("idle");
+    setProblem({ text: NOTHING_HEARD, retry: false });
+  };
+
+  const start = async () => {
+    setProblem(null);
+    setPhase("opening");
+    setSilent(false);
+    levels.current = [];
+    transcribe.current = null;
+    anchor();
+    original.current = { text: whole(placed.current), caret: placed.current.before.length };
+    setText({ ...placed.current, settled: placed.current.draft.length });
+    const mine = (attempt.current = {});
+    try {
+      const opened = await startRecorder(
+        { hints: [...hints, ...COMMON_HINTS], live },
+        { onDraft: put, onSilent: setSilent, onEnded: stop },
+      );
+      if (attempt.current !== mine) return opened.cancel();
+      recorder.current = opened;
+      levels.current = opened.levels;
+      setPhase("listening");
+    } catch (e) {
+      if (attempt.current !== mine) return;
+      setPhase("idle");
+      setProblem({ text: (e as Error).message, retry: false });
+    }
+  };
+
+  return {
+    phase,
+    busy: phase !== "idle",
+    /** What it is doing, in words. */
+    status: STATUS[phase],
+    problem,
+    setupOpen,
+    /** The text as it grows, while `busy`. */
+    text,
+    /** Read on every frame, so it is no state. */
+    levels,
+    /** Nothing at all was heard for the first seconds. */
+    silent,
+    start: () => {
+      if (configured) void start();
+      else setSetupOpen(true);
+    },
+    stop,
+    /** Ends it and puts the text back as it was before. */
+    cancel,
+    retry: () => void finish(),
+    /**
+     * Call it with the text after each edit. False while busy, when the edit was taken back. `readOnly` would do that
+     * too, but iOS can close the keyboard for it. After a failure it follows the draft, and Try again goes away once
+     * the draft itself is edited.
+     */
+    accepts,
+    closeSetup: (connected: boolean) => {
+      setSetupOpen(false);
+      if (connected) setConfigured(true);
+      void fetchSpeech().then(learn);
+    },
+  };
+}
+
+export type Dictation = ReturnType<typeof useDictation>;
