@@ -6,6 +6,7 @@ mod creation;
 mod dialogs;
 #[cfg(test)]
 mod file_watch_tests;
+mod hover_preview;
 pub(crate) use icons::get_indent;
 pub(in crate::tui) mod icons;
 mod input;
@@ -566,6 +567,7 @@ pub struct HomeView {
     pub(super) passive_fleet_armed: Option<Vec<(String, u16, u16)>>,
     /// Resize only when geometry repeats on two refreshes, so a one-frame toast can't resize the agent twice.
     pub(super) preview_pane_pending: Option<(String, u16, u16)>,
+    hover_preview: hover_preview::HoverPreview,
     pub(super) pending_paste: Option<String>,
     /// Input for a row whose mount is still connecting, split at each Enter.
     pub(super) pending_paste_for_structured_view: HashMap<String, PendingStructuredInput>,

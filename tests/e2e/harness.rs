@@ -1342,6 +1342,16 @@ last_seen_version = "{}"
         self.synchronize_input();
     }
 
+    /// Move the pointer to a 1-indexed terminal cell (SGR 1006).
+    pub fn send_mouse_move(&self, col: u16, row: u16) {
+        let seq = format!("\x1b[<35;{col};{row}M");
+        self.tmux_ok(
+            &["send-keys", "-t", &self.session_name, "-l", &seq],
+            "send_mouse_move",
+        );
+        self.synchronize_input();
+    }
+
     /// Drag the left button between 1-indexed terminal cells (SGR 1006).
     pub fn send_mouse_drag(&self, start: (u16, u16), end: (u16, u16)) {
         let seq = format!(

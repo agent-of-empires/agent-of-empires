@@ -209,6 +209,7 @@ mod divider_drag;
 mod footer_toolbar;
 mod fork_rename_dialogs;
 mod hide_stopped;
+mod hover_preview;
 mod keys_and_nav;
 mod live_send_boot_size_tests;
 mod live_send_mode;

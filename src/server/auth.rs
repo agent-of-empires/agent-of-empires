@@ -1027,6 +1027,27 @@ pub async fn auth_middleware(
         return handle_session_authenticated(&state, client_ip, request, next, session_id).await;
     }
 
+    // A browser can drop the token cookie, a frame load's only credential, so the dashboard puts
+    // a one-time ticket in the frame's address. It opens that page alone: the request gets no
+    // principal and the response no token.
+    let page_frame = match unbound_claim(&request) {
+        Some(UnboundClaim::PageTicket(claim)) if !login_enabled => Some(claim),
+        _ => None,
+    };
+    let ticket = request
+        .uri()
+        .query()
+        .and_then(|q| q.strip_prefix("ticket="));
+    if let (Some(claim), Some(ticket)) = (&page_frame, ticket) {
+        let redeemed = state
+            .login_manager
+            .redeem_page_ticket(ticket, &claim.plugin_id, &claim.page_id)
+            .await;
+        if redeemed {
+            return next.run(request).await;
+        }
+    }
+
     // Token-check path.
     let mut matched_source = None;
     let mut needs_upgrade = false;
@@ -1113,14 +1134,18 @@ pub async fn auth_middleware(
             reason = %reason,
             "auth rejected"
         );
-        let mut response = (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({
-                "error": "unauthorized",
-                "message": "Invalid or missing auth token"
-            })),
-        )
-            .into_response();
+        let mut response = if page_frame.is_some() {
+            super::api::plugins::page_sign_in_failed()
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "unauthorized",
+                    "message": "Invalid or missing auth token"
+                })),
+            )
+                .into_response()
+        };
         if tokens
             .iter()
             .any(|(_, source)| matches!(source, TokenSource::Cookie))

@@ -3103,17 +3103,27 @@ pub enum ColorMode {
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "theme", category = "Theme")]
 pub struct ThemeConfig {
-    /// Color theme for the TUI. A global preference: one theme paints every
-    /// surface regardless of the active session profile, so it is not
-    /// profile-overridable.
+    /// Color theme for the TUI, and for the dashboard unless it has its own.
+    /// A global preference: it ignores the active session profile, so it is
+    /// not profile-overridable.
     #[serde(default)]
     #[setting(
         label = "Theme",
         widget = "custom:theme-name",
         global_only,
-        summary = "Used by the Web dashboard and the terminal app."
+        summary = "Used by the terminal app, and by the Web dashboard unless it has its own."
     )]
     pub name: String,
+    /// The dashboard's own theme. Empty follows Theme.
+    #[serde(default)]
+    #[setting(
+        label = "Use a different theme on the web",
+        widget = "custom:web-theme",
+        web_only,
+        global_only,
+        summary = "The Web dashboard gets its own theme, in every browser. The terminal app keeps the one above."
+    )]
+    pub web_name: String,
     /// Truecolor (24-bit RGB) or palette (xterm-256). Use palette if your
     /// terminal mangles RGB escapes. Global, like the theme itself.
     #[serde(default)]
@@ -3146,6 +3156,7 @@ impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
             name: String::new(),
+            web_name: String::new(),
             color_mode: ColorMode::default(),
             idle_decay_minutes: default_idle_decay_minutes(),
         }
@@ -4629,6 +4640,15 @@ impl Config {
             "zinc".to_string()
         } else {
             self.theme.name.clone()
+        }
+    }
+
+    /// The theme the dashboard paints: its own, else the TUI's.
+    pub fn effective_web_theme_name(&self) -> String {
+        if self.theme.web_name.is_empty() {
+            self.effective_theme_name()
+        } else {
+            self.theme.web_name.clone()
         }
     }
 

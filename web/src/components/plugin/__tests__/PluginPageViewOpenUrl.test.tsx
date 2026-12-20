@@ -7,7 +7,7 @@ import { PluginPageView } from "../PluginPageView";
 
 const h = vi.hoisted(() => ({
   pages: null as PluginPage[] | null,
-  mint: vi.fn<(url: string) => Promise<boolean>>(),
+  mint: vi.fn<(url: string) => Promise<string | null>>(),
   openLink: vi.fn(),
 }));
 vi.mock("../../../hooks/useIsWideViewport", () => ({ useIsWideViewport: () => true }));
@@ -53,7 +53,7 @@ function Host() {
 }
 
 async function readyFrame() {
-  h.mint.mockResolvedValue(true);
+  h.mint.mockResolvedValue(board.url);
   const utils = render(<Host />);
   const frame = (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
   const port = { postMessage: vi.fn(), close: vi.fn(), onmessage: null as ((e: { data: unknown }) => void) | null };

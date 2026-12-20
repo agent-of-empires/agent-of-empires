@@ -89,7 +89,7 @@ vi.mock("../../lib/api", () => ({
 
 const dispatchThemePickerChanged = vi.fn();
 vi.mock("../../hooks/useResolvedTheme", () => ({
-  dispatchThemePickerChanged: (name?: string) => dispatchThemePickerChanged(name),
+  dispatchThemePickerChanged: () => dispatchThemePickerChanged(),
   useCurrentTheme: () => null,
 }));
 
