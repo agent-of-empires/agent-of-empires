@@ -143,6 +143,14 @@ fn a_hover_preview_paints_the_row_and_touches_nothing_else() {
 
     assert!(rest_on(view, &ids[1]));
     render_home_to_string(view, 120, 30);
+    // No such pane runs, so the worker's one frame is empty. It counts, or a pane that
+    // went away would keep its last output.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while view.hover_preview.cache.is_pending_for(&ids[1]) {
+        assert!(Instant::now() < deadline, "the empty frame was dropped");
+        std::thread::sleep(Duration::from_millis(10));
+        render_home_to_string(view, 120, 30);
+    }
     view.hover_preview.cache.store_capture(
         "from the hovered pane\n".into(),
         ids[1].clone(),

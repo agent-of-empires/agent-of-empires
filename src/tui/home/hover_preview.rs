@@ -172,7 +172,7 @@ impl HomeView {
         }
         worker.set_capture_lines(super::render::capture_lines_for(output.height, 0));
         if let Some(frame) = worker.take_latest() {
-            if worker.frame_is_current(&frame) && !frame.content.is_empty() {
+            if worker.frame_is_current(&frame) {
                 hover.cache.store_capture(
                     frame.content,
                     id.to_owned(),
