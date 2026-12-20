@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { NavigationType } from "react-router-dom";
 import { SettingsView } from "../SettingsView";
-import { fetchSettings } from "../../lib/api";
+import { fetchPlugins, fetchSettings, type PluginView } from "../../lib/api";
 
 const { SETTINGS } = vi.hoisted(() => ({
   SETTINGS: { sandbox: {}, updates: {}, acp: {}, session: {}, systemd: {}, logging: {}, theme: { name: "zinc" } },
@@ -113,6 +113,29 @@ describe("SettingsView navigation", () => {
     await waitFor(() => expect(scroll.mock.contexts).toContain(row));
     expect(row.classList.contains("animate-settings-highlight")).toBe(true);
     scroll.mockRestore();
+  });
+
+  it("reads the installed plugins again on return to their page, and not for another page", async () => {
+    const plugin = { id: "acme.kit", name: "Acme Kit", version: "1.0.0", enabled: true, granted: true };
+    vi.mocked(fetchPlugins).mockClear();
+    vi.mocked(fetchPlugins).mockResolvedValueOnce({
+      plugins: [{ ...plugin, capabilities: [], ui_contributions: [] } as unknown as PluginView],
+      load_errors: [],
+    });
+    const view = (tab: string) => (
+      <SettingsView onClose={() => {}} tab={tab} onSelectTab={() => {}} onServerAboutRefresh={() => {}} />
+    );
+    const { rerender } = render(view("plugins"));
+    await screen.findByText("Acme Kit");
+    expect(fetchPlugins).toHaveBeenCalledTimes(1);
+
+    vi.mocked(fetchPlugins).mockResolvedValueOnce({ plugins: [], load_errors: [] });
+    rerender(view("layout"));
+    await act(() => new Promise((resolve) => setTimeout(resolve)));
+    expect(fetchPlugins).toHaveBeenCalledTimes(1);
+    rerender(view("plugins"));
+    await waitFor(() => expect(screen.queryByText("Acme Kit")).toBeNull());
+    expect(fetchPlugins).toHaveBeenCalledTimes(2);
   });
 
   // #6408: a reveal waiting on its row belongs to the jump's entry; Back to an earlier one drops it.

@@ -34,10 +34,11 @@ interface UpdateReview {
   fingerprint: string;
 }
 
-/** The installed plugins; `data` is null until they load. */
-export function usePluginList() {
+/** The installed plugins; `data` is null until they load. Read once at mount, and again each time `shown` turns true. */
+export function usePluginList(shown = true) {
   const [data, setData] = useState<PluginListResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const asked = useRef(false);
 
   const reload = useCallback(async () => {
     const next = await fetchPlugins();
@@ -47,12 +48,14 @@ export function usePluginList() {
   }, []);
 
   useEffect(() => {
+    if (asked.current && !shown) return;
     // Deferred so the effect body does not set state synchronously.
     const timer = setTimeout(() => {
+      asked.current = true;
       void reload();
     }, 0);
     return () => clearTimeout(timer);
-  }, [reload]);
+  }, [reload, shown]);
 
   return { data, setData, error, setError, reload };
 }

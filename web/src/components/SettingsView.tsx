@@ -367,7 +367,7 @@ export function SettingsView({
     setRevealView(shownView);
     if (anchorRequest && anchorRequest.tab !== shownView) setAnchorRequest(null);
   }
-  const pluginList = usePluginList();
+  const pluginList = usePluginList(shownView === "plugins");
   const plugins = pluginList.data?.plugins;
   const pluginId = activeTab === "plugins" ? routePlugin : null;
   const openPlugin = pluginId === null ? undefined : plugins?.find((p) => p.id === pluginId);
