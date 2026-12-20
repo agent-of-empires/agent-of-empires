@@ -21,7 +21,10 @@ test.describe("Live terminal mobile controls", () => {
   }) => {
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: { bottom: 34 } } as never);
-    const handle = await openLiveTerminal(page, { mobile: true });
+    const handle = await openLiveTerminal(page, {
+      mobile: true,
+      settings: { mobileFontSize: 14, autoOpenKeyboard: false },
+    });
     const typedBefore = handle.liveInput.length;
 
     await page.getByRole("button", { name: "Compose" }).tap();
@@ -43,7 +46,10 @@ test.describe("Live terminal mobile controls", () => {
 
   for (const chord of ["Control+Enter", "Meta+Enter"]) {
     test(`${chord} pastes once and hands focus to the terminal`, async ({ page }) => {
-      const handle = await openLiveTerminal(page, { mobile: true });
+      const handle = await openLiveTerminal(page, {
+        mobile: true,
+        settings: { mobileFontSize: 14, autoOpenKeyboard: false },
+      });
       const typedBefore = handle.liveInput.length;
 
       await page.getByRole("button", { name: "Compose" }).tap();
@@ -61,7 +67,10 @@ test.describe("Live terminal mobile controls", () => {
   test("Tab and Shift+Tab from the terminal input go to the pane, keep focus there and leave a latched Ctrl for the next key", async ({
     page,
   }) => {
-    const handle = await openLiveTerminal(page, { mobile: true });
+    const handle = await openLiveTerminal(page, {
+      mobile: true,
+      settings: { mobileFontSize: 14, autoOpenKeyboard: false },
+    });
     const input = page.getByLabel("Live terminal input");
     const ctrl = page.getByRole("button", { name: "Ctrl", exact: true });
     await page.getByRole("button", { name: /^Type in terminal/ }).tap();
@@ -88,7 +97,10 @@ test.describe("Live terminal mobile controls", () => {
   });
 
   test("dragging the joystick sends arrows and never opens the sidebar", async ({ page }) => {
-    const handle = await openLiveTerminal(page, { mobile: true });
+    const handle = await openLiveTerminal(page, {
+      mobile: true,
+      settings: { mobileFontSize: 14, autoOpenKeyboard: false },
+    });
     const pad = page.locator("[data-arrow-joystick]");
     const box = (await pad.boundingBox())!;
     const cx = box.x + box.width / 2;
@@ -111,7 +123,12 @@ test.describe("Live terminal mobile controls", () => {
       page.evaluate((selector) => {
         const target = document.querySelector<HTMLElement>(selector)!;
         const fire = (type: string, x: number) => {
-          const t = new Touch({ identifier: 7, target, clientX: x, clientY: 400 });
+          const t = new Touch({
+            identifier: 7,
+            target,
+            clientX: x,
+            clientY: 400,
+          });
           const lifted = type === "touchend";
           target.dispatchEvent(
             new TouchEvent(type, {

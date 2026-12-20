@@ -17,8 +17,19 @@ async function openGoneSession(page: Page, { readOnly = false, line = RECREATE_L
     about: readOnly ? { read_only: true } : {},
     workerState: "absent",
     acpSessionId: "acp-1",
-    sessionFields: { is_sandboxed: true, group_path: "infra" },
-    initialEvents: [{ AgentStartupError: { message: MESSAGE, cause: { kind: "container_missing" } } }],
+    sessionFields: {
+      is_sandboxed: true,
+      group_path: "infra",
+      acp_agent: "fake-agent",
+    },
+    initialEvents: [
+      {
+        AgentStartupError: {
+          message: MESSAGE,
+          cause: { kind: "container_missing" },
+        },
+      },
+    ],
   });
   const recreates: string[] = [];
   await page.route("**/api/sessions/*/recreate-container", (r) => {
@@ -26,14 +37,24 @@ async function openGoneSession(page: Page, { readOnly = false, line = RECREATE_L
     return r.fulfill({ json: {} });
   });
   await page.route("**/api/sessions/*/acp/install-info", (r) =>
-    r.fulfill({ json: { agent: "fake-agent", display_name: "Fake Agent", sandboxed: true } }),
+    r.fulfill({
+      json: {
+        agent: "fake-agent",
+        display_name: "Fake Agent",
+        sandboxed: true,
+      },
+    }),
   );
   // The profile defaults to Terminal view, so a Structured view prefill has to survive it.
   await page.route(/\/api\/settings(\?.*)?$/, (r) => r.fulfill({ json: { acp: { structured_view: "terminal" } } }));
   await openStructuredSession(page, mock);
   // At the end of the transcript, not above it.
   const card = page.getByTestId("acp-viewport").locator('[data-testid="state-card"][data-state="container-gone"]');
-  await expect(card.getByRole("heading", { name: "Fake Agent couldn't start in Structured view" })).toBeVisible();
+  await expect(
+    card.getByRole("heading", {
+      name: "Fake Agent couldn't start in Structured view",
+    }),
+  ).toBeVisible();
   await expect(card.getByTestId("container-gone-line")).toHaveText(line);
   return { card, recreates };
 }

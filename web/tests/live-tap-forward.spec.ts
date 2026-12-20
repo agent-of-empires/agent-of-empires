@@ -13,7 +13,10 @@ test.describe("Live terminal tap-to-click (mobile)", () => {
   const sgrReports = (h: MockHandle) => liveTexts(h).filter((s) => s.startsWith("\x1b[<"));
 
   async function mount(page: Page, lines: string[], mouseSgr = true) {
-    const handle = await openLiveTerminal(page, { mobile: true });
+    const handle = await openLiveTerminal(page, {
+      mobile: true,
+      settings: { mobileFontSize: 14, autoOpenKeyboard: false },
+    });
     await handle.pushLiveFrame({
       content: `${[...lines, ...Array<string>(24 - lines.length).fill("")].join("\n")}\n`,
       rows: 24,
