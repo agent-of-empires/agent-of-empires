@@ -289,6 +289,19 @@ impl Instance {
             crate::agents::SessionCaptureBackend::Claude => Some(generate_session_uuid()),
             crate::agents::SessionCaptureBackend::OpenCode
             | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
+            _ if execution.is_some_and(|execution| {
+                execution.agent.capture_spec().is_some_and(|capture| {
+                    let context = if execution.inputs.container.is_some() {
+                        capture.sandbox
+                    } else {
+                        capture.host
+                    };
+                    capture.preassign && context == crate::agents::SessionCaptureContext::PaneScoped
+                })
+            }) =>
+            {
+                Some(generate_session_uuid())
+            }
             _ => None,
         }
     }

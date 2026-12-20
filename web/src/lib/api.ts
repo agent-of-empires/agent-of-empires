@@ -1461,10 +1461,12 @@ export function fetchPluginPane(
   });
 }
 
-/** Lets the next frame load of a page's `url` authenticate when device binding is on; the ticket rides an HttpOnly cookie. */
-export async function mintPluginPageTicket(url: string): Promise<boolean> {
+/** The address to frame a page's `url` at, or null when refused. With token sign-in it carries a one-time ticket; with device binding the ticket rides an HttpOnly cookie. */
+export async function mintPluginPageTicket(url: string): Promise<string | null> {
   const reply = await send(`${url}/ticket`, { method: "POST" }).catch(() => null);
-  return reply?.ok ?? false;
+  if (!reply?.ok) return null;
+  const ticket = stringField(reply.payload, "ticket");
+  return ticket ? `${url}?ticket=${ticket}` : url;
 }
 
 export async function setPluginEnabled(id: string, enabled: boolean): Promise<PluginToggleResult> {
@@ -1615,13 +1617,13 @@ export function updateMachineSettings(updates: Record<string, unknown>): Promise
 }
 
 /**
- * Sets the global theme (name and/or color mode). Dedicated endpoint, not
+ * Sets the global theme, the web's own theme and/or the color mode. Dedicated endpoint, not
  * `PATCH /api/settings`: the theme is a global preference but cosmetic, so it
  * must not trip the passphrase/elevation wall the general settings surface
  * carries. `rejected` on read-only servers (403); `uncertain` on a network
  * failure or 5xx, where the write may still have landed.
  */
-export function updateTheme(patch: { name?: string; color_mode?: string }): Promise<SaveOutcome> {
+export function updateTheme(patch: { name?: string; web_name?: string; color_mode?: string }): Promise<SaveOutcome> {
   return announceOutcome(sendSave("/api/theme", jsonInit("PATCH", patch)));
 }
 
@@ -1831,9 +1833,7 @@ export function fetchResolvedTheme(name: string): Promise<ResolvedTheme | null> 
   return fetchJson<ResolvedTheme>(`/api/themes/${encodeURIComponent(name)}`);
 }
 
-/** Fetch the resolved theme for the active profile's current
- *  selection. Server reads from profile_config so per-profile overrides
- *  land in the right place. */
+/** The theme the dashboard paints: its own (`theme.web_name`), else the one it shares with the terminal app. */
 export function fetchCurrentTheme(): Promise<ResolvedTheme | null> {
   return fetchJson<ResolvedTheme>("/api/theme/current");
 }
@@ -2486,8 +2486,17 @@ export async function editServerQueuedPrompt(
 }
 
 /** Remove one queued prompt (DELETE /queue/{id}). */
-export async function removeServerQueuedPrompt(sessionId: string, promptId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), { method: "DELETE" });
+export async function removeServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+): Promise<"removed" | "gone" | "failed"> {
+  try {
+    const response = await fetch(queuePath(sessionId, promptId), { method: "DELETE" });
+    if (response.ok) return "removed";
+    return response.status === 404 ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Retry an unconfirmed Clear once with its original scope. */

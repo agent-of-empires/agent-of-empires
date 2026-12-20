@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 
 import { beforeEach, expect, it, vi } from "vitest";
-import { fireEvent, render, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 import {
   DefaultToolWidget,
   LoggingTargetsWidget,
   SmartRenameModelWidget,
+  ThemeNameWidget,
+  WebThemeWidget,
   type CustomWidgetProps,
 } from "../customWidgets";
 
@@ -35,14 +37,19 @@ const fetchAgents = vi.fn(() =>
 
 vi.mock("../../../lib/api", () => ({
   fetchAgents: () => fetchAgents(),
+  fetchThemes: () => Promise.resolve(["zinc", "light"].map((name) => ({ name, label: name }))),
+  fetchResolvedTheme: () => Promise.resolve(null),
 }));
+const repaint = vi.hoisted(() => vi.fn());
+const painted = vi.hoisted(() => ({ theme: null as { name: string } | null }));
 vi.mock("../../../hooks/useResolvedTheme", () => ({
-  dispatchThemePickerChanged: () => {},
-  useCurrentTheme: () => null,
+  dispatchThemePickerChanged: repaint,
+  useCurrentTheme: () => painted.theme,
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  painted.theme = { name: "zinc" };
 });
 
 function mount(Widget: (p: CustomWidgetProps) => React.ReactElement, label: string, value: unknown) {
@@ -110,4 +117,38 @@ it("DefaultToolWidget clears to null when emptied", () => {
   const { save, container } = mount(DefaultToolWidget, "Default agent", "claude");
   commitText(container.querySelector<HTMLInputElement>('input[type="text"]')!, "");
   expect(save).toHaveBeenCalledWith(null);
+});
+
+it("a web theme starts from the painted one, is picked under its switch, and turns off by clearing", async () => {
+  const { save, rerender, container } = mount(WebThemeWidget, "Use a different theme on the web", "");
+  const page = within(container);
+  const toggle = () => page.getByRole("switch", { name: "Use a different theme on the web" });
+  expect(page.queryByRole("radiogroup")).toBeNull();
+  fireEvent.click(toggle());
+  expect(save).toHaveBeenLastCalledWith("zinc");
+  rerender("zinc");
+  expect(page.getByRole("radiogroup", { name: "Web theme" })).toBeTruthy();
+  fireEvent.click(await page.findByRole("radio", { name: "light" }));
+  expect(save).toHaveBeenLastCalledWith("light");
+  rerender("light");
+  fireEvent.click(toggle());
+  expect(save).toHaveBeenLastCalledWith("");
+  await waitFor(() => expect(repaint).toHaveBeenCalledTimes(3));
+});
+
+it("an unset terminal theme shows the default as checked, not the web's own theme", async () => {
+  painted.theme = { name: "light" };
+  mount(ThemeNameWidget, "Theme", "");
+  expect((await screen.findByRole("radio", { name: "zinc" })).getAttribute("aria-checked")).toBe("true");
+  expect(screen.getByRole("radio", { name: "light" }).getAttribute("aria-checked")).toBe("false");
+});
+
+it("the web theme's switch waits for the painted theme it starts from, but can always be turned off", () => {
+  painted.theme = null;
+  const { save, rerender } = mount(WebThemeWidget, "Use a different theme on the web", "");
+  fireEvent.click(screen.getByRole("switch"));
+  expect(save).not.toHaveBeenCalled();
+  rerender("light");
+  fireEvent.click(screen.getByRole("switch"));
+  expect(save).toHaveBeenLastCalledWith("");
 });

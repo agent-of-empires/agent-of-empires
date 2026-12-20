@@ -334,24 +334,19 @@ describe("installFetchErrorToasts", () => {
     ],
     // Its caller says "Failed to stop session".
     ["a session action", json(500, {}), "/api/sessions/abc/stop", { method: "POST" }, false, null],
+    // The session that sent it says so, or the bar does with the session's name.
+    ["a prompt", json(500, {}), "/api/sessions/abc/acp/prompt", { method: "POST" }, false, null],
+    ["a queued message's removal", json(500, {}), "/api/sessions/abc/queue/q1", { method: "DELETE" }, false, null],
     [
-      "worker_not_ready on /acp/prompt",
-      new Response("worker_not_ready", { status: 503 }),
-      "/api/sessions/abc/acp/prompt",
+      "queueing a message",
+      json(500, {}),
+      "/api/sessions/abc/queue",
       { method: "POST" },
       false,
-      null,
+      "Server error 500 from /api/sessions/abc/queue",
     ],
     [
-      "worker_capacity_full on /acp/prompt",
-      new Response("worker_capacity_full (4/4)", { status: 503 }),
-      "/api/sessions/abc/acp/prompt",
-      { method: "POST" },
-      false,
-      "Could not send your message (server error 503)",
-    ],
-    [
-      "worker_not_ready off the prompt route",
+      "another agent route",
       new Response("worker_not_ready", { status: 503 }),
       "/api/sessions/abc/acp/cancel",
       { method: "POST" },

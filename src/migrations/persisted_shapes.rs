@@ -6,7 +6,7 @@ use serde_json::json;
 
 const SNAPSHOT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/persisted-shapes.json"
+    "/../tests/fixtures/persisted-shapes.json"
 );
 
 #[test]

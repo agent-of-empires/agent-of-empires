@@ -14,6 +14,8 @@ activate-alt = ["Enter"]
 
 Leave with `Ctrl+Q`, in a single press, independent of the leader below, or by clicking anywhere outside the live preview. A click on another session moves live mode there, and a click on the live session's own row leaves it. Clicks, drags and links inside the preview, the paired terminal split included, keep you live, and so does dragging the divider. The status bar shows a `● LIVE → <session>` banner with the exit chord while you are relayed.
 
+Outside live mode, resting the pointer on a session's row shows its preview without selecting the session, marking it read, or starting or resizing its pane. A structured session shows a note instead of its transcript. Leaving the list or pressing a key brings the selected session back.
+
 Control chords reach the agent: `Ctrl+C` interrupts it rather than quitting AoE, and the banner flashes a brief reminder on each press. To quit AoE, leave live mode first.
 
 Live send works for the Terminal and Tool views too, not just the agent pane: whichever pane is on screen is what your keystrokes reach.

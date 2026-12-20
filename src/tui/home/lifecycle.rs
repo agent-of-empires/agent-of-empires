@@ -333,6 +333,7 @@ impl HomeView {
             list_inner_area: Rect::default(),
             shelf_inner_area: Rect::default(),
             mouse_pos: None,
+            hover_preview: Default::default(),
             last_click: None,
             last_preview_click: None,
             unread_dwell: None,

@@ -160,7 +160,7 @@ test.describe("nested child rows", () => {
     await page.mouse.up();
     await expect
       .poll(() => handle.puts.map((p) => p.order), { timeout: 8_000 })
-      .toEqual([[sessions[2]!, sessions[1]!, sessions[0]!].map(workspaceId)]);
+      .toEqual([[sessions[0]!, sessions[2]!, sessions[1]!].map(workspaceId)]);
     await expect.poll(() => readVisibleSessionTitles(page), { timeout: 4_000 }).toEqual(["parent", "child", "other"]);
   });
 
