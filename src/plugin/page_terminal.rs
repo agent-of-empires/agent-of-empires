@@ -126,6 +126,7 @@ pub fn open(
         .chain(&command[1..])
         .map(|word| shell_escape(word))
         .collect();
+    // Accepted: a tmux error in `start` after this still leaves the page with no view.
     if pane != PaneProbe::Missing {
         stop(&name)?;
     }
