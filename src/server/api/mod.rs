@@ -16,6 +16,7 @@ mod logs;
 mod mcp;
 mod mcp_auth;
 mod mutation_guard;
+pub(crate) mod plugin_files;
 pub(crate) mod plugin_settings;
 pub mod plugins;
 mod projects;
@@ -63,6 +64,7 @@ pub use mcp_auth::{
     cancel_mcp_login_attempt, complete_mcp_login, delete_mcp_login, list_mcp_logins,
     mcp_login_attempt, mcp_login_callback, start_mcp_login,
 };
+pub use plugin_files::serve_plugin_page_file;
 pub use plugin_settings::resolve_options;
 pub use plugins::{
     apply_plugin_update, dismiss_plugin_update, invoke_plugin_action, invoke_plugin_command,

@@ -4363,6 +4363,7 @@ mod tests {
             title: None,
             icon: None,
             entry: None,
+            files: None,
             deep_link: false,
             placement: None,
             split_view: false,

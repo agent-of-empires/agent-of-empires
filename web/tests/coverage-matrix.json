@@ -3502,6 +3502,7 @@
         "tests/plugin-pages.spec.ts",
         "tests/plugin-page-gestures.spec.ts",
         "tests/plugin-page-links.spec.ts",
+        "tests/live/plugin-page-files.spec.ts",
         "src/lib/legacySessionRedirect.test.ts",
         "src/components/plugin/__tests__/PluginPageButtons.test.tsx",
         "src/lib/__tests__/pluginPages.test.tsx"
