@@ -4110,6 +4110,8 @@ pub(crate) enum TerminalPromptBlocker {
     /// The agent drew a dialog of its own over the input box; the declaration's
     /// `blocked_markers` name it.
     DeclaredBlock,
+    /// An owned Session's visible rows could not be read, so no dialog check ran.
+    PaneUnreadable,
 }
 
 impl TerminalPromptBlocker {
@@ -4158,6 +4160,7 @@ impl TerminalPromptBlocker {
             Self::AgentWaiting => ApiErrorCode::AgentWaiting,
             Self::InputLineBusy => ApiErrorCode::InputLineBusy,
             Self::DeclaredBlock => ApiErrorCode::AgentBlocked,
+            Self::PaneUnreadable => ApiErrorCode::AgentBlocked,
         }
     }
 }
@@ -4193,6 +4196,10 @@ impl std::fmt::Display for TerminalPromptBlocker {
                 "The agent is showing a dialog of its own, so the prompt was not typed. Answer it \
                  in the terminal and send the task yourself once the input box is back.",
             ),
+            Self::PaneUnreadable => f.write_str(
+                "The agent's terminal rows could not be read, so the prompt was not typed in case a \
+                 dialog is open. Send the task yourself once the session is readable.",
+            ),
         }
     }
 }
@@ -4226,10 +4233,14 @@ fn pane_accepts_automatic_input(
     if markers.is_empty() {
         // No marker says the box is drawn, but a status rule can still show the
         // agent parked on a question for a person: never type into that.
-        if let Some((Some(crate::session::Status::Waiting), _)) =
-            instance.detect_pane_for_input(&instance.source_profile, tmux, (&capture, 0), pane)
-        {
-            return Err(TerminalPromptBlocker::AgentWaiting.into());
+        match instance.detect_pane_for_input(&instance.source_profile, tmux, (&capture, 0), pane) {
+            Some((Some(crate::session::Status::Waiting), _)) => {
+                return Err(TerminalPromptBlocker::AgentWaiting.into());
+            }
+            Some((None, crate::session::PANE_UNREADABLE_RULE)) => {
+                return Err(TerminalPromptBlocker::PaneUnreadable.into());
+            }
+            _ => {}
         }
         // No marker says the box is drawn, so the caller's own wait stood in for it.
         return Ok(true);

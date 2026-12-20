@@ -6,6 +6,10 @@ use super::*;
 /// The rule [`Instance::detect_pane_now`] reports when the pane could not be captured.
 pub const CAPTURE_FAILED_RULE: &str = "capture_failed";
 
+/// The rule [`Instance::detect_pane_for_input`] reports when an owned Session's visible rows
+/// cannot be read, so its dialog check could not run.
+pub const PANE_UNREADABLE_RULE: &str = "pane_unreadable";
+
 /// The pane text to detect on: the fresh capture, else the caller's. `None` when neither
 /// exists, so a failed capture decides nothing rather than reading as an empty screen.
 fn detection_content<'a>(
@@ -1054,7 +1058,7 @@ impl Instance {
         let Some(rows) = visible else {
             // No visible rows to hand core: an owned Session's dialog check cannot run.
             return if plan.is_owned() {
-                Some((None, CAPTURE_FAILED_RULE))
+                Some((None, PANE_UNREADABLE_RULE))
             } else {
                 status
             };

@@ -134,7 +134,7 @@ pub use instance::{
     OperationErrorEvidence, RuntimeEvidence,
 };
 pub use instance::{Held, SandboxPin, Unserved};
-pub use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
+pub use instance::{ModeEvidence, CAPTURE_FAILED_RULE, PANE_UNREADABLE_RULE};
 pub use instance::{
     TerminalHandoffContext, TerminalHandoffIntent, TerminalHandoffKey, TerminalHandoffOutcome,
     TerminalHandoffStage, TerminalHandoffUnbornFence,
