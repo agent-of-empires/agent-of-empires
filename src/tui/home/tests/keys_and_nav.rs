@@ -612,6 +612,10 @@ fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed
     assert_eq!(pending_notice_keys(), ["session.sidebar_position"]);
     let second = render_home_to_string(&mut env.view, 200, 24);
     assert!(second.contains("Sidebar position"), "{second}");
+    assert!(
+        second.contains("Set it back in Settings > Defaults."),
+        "{second}"
+    );
     assert!(!second.contains("a click outside leaves"));
 
     env.view.handle_key(key(KeyCode::Char('.')), None);

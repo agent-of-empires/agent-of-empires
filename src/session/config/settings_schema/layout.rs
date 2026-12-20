@@ -123,9 +123,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             SettingsPage {
                 blurb: Some("Browsers and phones signed in to the Web dashboard."),
                 keywords: &["phone", "browser", "sign out", "passkey"],
-                web_notice: Some(
-                    "Connected Devices and passkeys must be managed in the Web dashboard.",
-                ),
+                tui: false,
                 ..page("devices", "Devices & passkeys")
             },
             SettingsPage {
@@ -158,14 +156,16 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
                 replaces: &["mcp"],
                 sections: &["mcp"],
                 web_notice: Some(
-                    "Individual MCP server connections must be managed in the Web dashboard.",
+                    "Add, edit, remove and turn MCP servers on or off with `aoe mcp`, or in the Web dashboard.",
                 ),
                 ..page("mcp-servers", "MCP servers")
             },
             SettingsPage {
                 blurb: Some("Reusable instructions shared with your Agents."),
                 tui_sections: &["skills"],
-                web_notice: Some("The skills library must be managed in the Web dashboard."),
+                web_notice: Some(
+                    "Add, edit, adopt and sync skills with `aoe skill`, or in the Web dashboard.",
+                ),
                 ..page("skills", "Skills")
             },
             SettingsPage {
@@ -176,14 +176,12 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             SettingsPage {
                 blurb: Some("Who turns your speech into text."),
                 keywords: &["microphone", "voice", "dictation", "transcribe", "whisper"],
-                web_notice: Some("Speech recognition must be set up in the Web dashboard."),
+                tui: false,
                 ..page("speech", "Speech")
             },
             SettingsPage {
                 blurb: Some("Sessions your suggestion plugins propose."),
-                web_notice: Some(
-                    "Suggested Sessions and their provider presets must be managed in the Web dashboard.",
-                ),
+                tui: false,
                 ..page("suggestions", "Suggestions")
             },
         ],
@@ -219,7 +217,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             SettingsPage {
                 blurb: Some("Separate sets of Sessions, Projects and settings."),
                 web_notice: Some(
-                    "Profiles must be created, renamed, and deleted in the Web dashboard. Profile descriptions can be edited here in Profile scope.",
+                    "Create or delete a Profile in the Profiles picker (P), rename one with `aoe profile rename`, or use the Web dashboard. Its description can be edited here.",
                 ),
                 ..page("profiles", "Profiles")
             },
@@ -292,7 +290,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             },
             SettingsPage {
                 blurb: Some("Export your setup as one file that CityHall sets up each workspace from."),
-                web_notice: Some("CityHall exports must be created in the Web dashboard."),
+                tui: false,
                 ..page("cityhall", "CityHall")
             },
         ],
