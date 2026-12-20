@@ -562,6 +562,8 @@ export function PluginPageView({
             sandbox={webLinks ? `${SANDBOX} ${LINK_TOKENS}` : SANDBOX}
             // For a video's full-screen button. Not `allow="fullscreen"`: WebKit ignores it on this sandboxed frame.
             allowFullScreen
+            // Only Chromium needs this for `navigator.clipboard.writeText` on a click.
+            allow="clipboard-write"
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
             referrerPolicy="no-referrer"
             onLoad={onFrameLoad}
