@@ -52,7 +52,7 @@ impl Detection {
         present_agents.sort();
         Self {
             present_agents,
-            pi_installed: crate::acp::command_lookup::command_present(DEFAULT_AGENT),
+            pi_installed: crate::acp::command_lookup::find_in_path(DEFAULT_AGENT).is_some(),
             pi_adapter_ready: pi_adapter_ready(app_dir),
         }
     }
