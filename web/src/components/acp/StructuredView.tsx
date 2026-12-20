@@ -722,6 +722,7 @@ function ComposerDock({
         turnActive={state.turnActive}
         readOnly={!!blockedReason}
         rateLimitParked={state.rateLimitParked}
+        sendingPaused={clearPaused}
       />
 
       <RejectedPromptsStrip

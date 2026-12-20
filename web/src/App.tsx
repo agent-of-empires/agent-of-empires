@@ -58,7 +58,7 @@ import { createToasts, focusNavigation, noticedSessions, withFocusMode } from ".
 import { FocusModeNote } from "./components/FocusModeNote";
 import { FocusSessionGone } from "./components/FocusSessionGone";
 import { clearAcpCache } from "./hooks/useAcpSession";
-import { clearDraft } from "./lib/acpDrafts";
+import { clearSessionDraft } from "./lib/acpDrafts";
 import { useOrphanSweep } from "./hooks/useOrphanSweep";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
 import { SessionActionProvider } from "./components/sidebar/SessionActionProvider";
@@ -1593,7 +1593,7 @@ function AppContent({
       // Clear local state only after the daemon confirms deletion.
       purgeLocal: (id) => {
         clearAcpCache(id);
-        clearDraft(id);
+        clearSessionDraft(id);
         clearStoredComments(id);
       },
       navigateHome: leaveActiveSession,
@@ -1626,7 +1626,7 @@ function AppContent({
               clearDeleting: clearDeletingStatus,
               purgeLocal: (id) => {
                 clearAcpCache(id);
-                clearDraft(id);
+                clearSessionDraft(id);
                 clearStoredComments(id);
               },
               navigateHome: leaveActiveSession,

@@ -150,8 +150,12 @@ export function saveOwnDraft(sessionId: string, text: string): void {
 }
 
 export function clearDraft(sessionId: string): void {
-  safeRemoveItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`);
   setDraft(sessionId, "");
+}
+
+export function clearSessionDraft(sessionId: string): void {
+  safeRemoveItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`);
+  clearDraft(sessionId);
 }
 
 export interface ScheduleAttempt {

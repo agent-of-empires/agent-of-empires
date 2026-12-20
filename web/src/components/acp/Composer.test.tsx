@@ -533,6 +533,8 @@ it("retries an unconfirmed scheduled draft with its original ID and time after r
     .mockResolvedValueOnce("saved");
   const props = {
     sessionId: "scheduled-draft",
+    isRunning: false,
+    enqueuePrompt: vi.fn(),
     scheduled: { prompts: [], readAt: 0, pending: false, error: "", update },
   };
   const first = mount(props);
@@ -546,10 +548,13 @@ it("retries an unconfirmed scheduled draft with its original ID and time after r
 
   const second = mount(props);
   await waitFor(() => expect(second.textarea().value).toBe("Pick up here later"));
+  expect(second.getByRole<HTMLButtonElement>("button", { name: "Send message" }).disabled).toBe(true);
+  expect(fireEvent.keyDown(second.textarea(), { key: "Enter" })).toBe(false);
+  expect(props.enqueuePrompt).not.toHaveBeenCalled();
   fireEvent.click(second.getByRole("button", { name: "Send options" }));
   fireEvent.click(second.getByRole("button", { name: /Retry saving/ }));
   await waitFor(() => expect(second.textarea().value).toBe(""));
-  expect(update.mock.calls).toEqual([[attempt], [attempt]]);
+  expect(update.mock.calls).toEqual([[attempt], [{ ...attempt, retry: true }]]);
 });
 
 describe("draft persistence", () => {

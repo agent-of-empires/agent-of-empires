@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { ScheduleAttempt } from "../../lib/acpDrafts";
 
 interface ScheduledPrompt {
   id: string;
@@ -12,7 +11,8 @@ interface ScheduledPrompt {
 type UpdateResult = "saved" | "refused" | "unknown";
 
 type ScheduledPromptAction =
-  | { action: "create" | "edit"; id: string; text: string; due_at: string | null }
+  | { action: "create"; id: string; text: string; due_at: string | null; retry?: boolean }
+  | { action: "edit"; id: string; text: string; due_at: string | null }
   | { action: "retry_send"; id: string; delivery_attempt?: string }
   | { action: "send_now" | "cancel"; id: string };
 
@@ -89,19 +89,6 @@ export function useScheduledPrompts(sessionId: string, active: boolean) {
     error,
     update,
   };
-}
-
-/**
- * The create to send for a save. An unresolved save of the same text keeps its ID and
- * original deadline, so a retry after a lost response cannot create a second message.
- */
-export function scheduleAttemptFor(
-  previous: ScheduleAttempt | undefined,
-  next: Omit<ScheduleAttempt, "id">,
-  mintId: () => string,
-): ScheduleAttempt {
-  if (previous?.text === next.text && previous.sessionId === next.sessionId) return previous;
-  return { ...next, id: mintId() };
 }
 
 /** The deadline for a picked local time, or an error when it is not in the future. */

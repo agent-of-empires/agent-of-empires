@@ -18,6 +18,8 @@ pub(crate) enum ScheduledPromptAction {
         id: String,
         text: String,
         due_at: Option<Timestamp>,
+        #[serde(default)]
+        retry: bool,
     },
     Edit {
         id: String,
@@ -46,6 +48,7 @@ pub(crate) enum ScheduledPromptError {
     TooLarge,
     Full,
     Conflict,
+    UnknownSave,
     /// The prompt's delivery state no longer matches the action.
     Stale,
     NotPersisted,
@@ -170,7 +173,14 @@ impl SessionService {
             else {
                 return;
             };
-            if inst.is_archived() || inst.is_snoozed() {
+            if inst.is_archived()
+                || inst.is_snoozed()
+                || inst.status == crate::session::Status::Stopped
+                || inst
+                    .pending_initial_turn
+                    .as_ref()
+                    .is_some_and(|turn| self.turn_is_deliverable(id, turn))
+            {
                 return;
             }
             (
@@ -186,11 +196,13 @@ impl SessionService {
         if !control.accepts_queue_drain() {
             return;
         }
-        if !self.acp_supervisor.is_running(id).await {
-            if dormant {
+        match self.acp_supervisor.worker_state(id).await {
+            crate::daemon::AcpWorkerState::Running => {}
+            crate::daemon::AcpWorkerState::Absent if dormant => {
                 self.wake_dormant_for_queue_drain(id).await;
+                return;
             }
-            return;
+            _ => return,
         }
         let Some(classified) = self.agent_profile(id, None).await else {
             return;
@@ -289,7 +301,12 @@ fn apply_action(
 ) -> Result<(), ScheduledPromptError> {
     let prompts = &mut inst.scheduled_prompts;
     match action {
-        ScheduledPromptAction::Create { id, text, due_at } => {
+        ScheduledPromptAction::Create {
+            id,
+            text,
+            due_at,
+            retry,
+        } => {
             validate_text(&text)?;
             if id.is_empty()
                 || id.len() > 80
@@ -309,6 +326,9 @@ fn apply_action(
             if scheduled_receipt(inst, &id).is_some() {
                 return Ok(());
             }
+            if retry {
+                return Err(ScheduledPromptError::UnknownSave);
+            }
             if inst.scheduled_prompts.len() >= MAX_QUEUED_PROMPTS_PER_SESSION {
                 return Err(ScheduledPromptError::Full);
             }
@@ -327,7 +347,9 @@ fn apply_action(
             entry.due_at = due_at;
         }
         ScheduledPromptAction::SendNow { id } => {
-            find_with_delivery(prompts, &id, false)?.due_at = Some(Timestamp::now());
+            let entry = find_with_delivery(prompts, &id, false)?;
+            let now = Timestamp::now();
+            entry.due_at = Some(entry.due_at.map_or(now, |due| due.min(now)));
         }
         ScheduledPromptAction::RetrySend {
             id,
@@ -367,6 +389,7 @@ mod tests {
             id: uuid::Uuid::from_u128(id).to_string(),
             text: format!("prompt {id}"),
             due_at,
+            retry: false,
         };
         let mut inst = Instance::new("scheduled", "/tmp");
         apply_action(&mut inst, create(1, None)).unwrap();
@@ -399,6 +422,57 @@ mod tests {
             .text,
             "prompt 2"
         );
+    }
+
+    #[test]
+    fn retry_create_requires_the_saved_row_or_its_receipt() {
+        let mut inst = Instance::new("scheduled", "/tmp");
+        let create = |retry| ScheduledPromptAction::Create {
+            id: "p".into(),
+            text: "check".into(),
+            due_at: None,
+            retry,
+        };
+        assert_eq!(
+            apply_action(&mut inst, create(true)),
+            Err(ScheduledPromptError::UnknownSave)
+        );
+        assert!(inst.scheduled_prompts.is_empty());
+        apply_action(&mut inst, create(false)).unwrap();
+        apply_action(&mut inst, create(true)).unwrap();
+        assert_eq!(inst.scheduled_prompts.len(), 1);
+        apply_action(&mut inst, ScheduledPromptAction::Cancel { id: "p".into() }).unwrap();
+        apply_action(&mut inst, create(true)).unwrap();
+        inst.prompt_receipts = None; // The receipt could have been evicted by later sends.
+        assert_eq!(
+            apply_action(&mut inst, create(true)),
+            Err(ScheduledPromptError::UnknownSave)
+        );
+        assert!(inst.scheduled_prompts.is_empty());
+    }
+
+    #[test]
+    fn send_now_keeps_the_order_of_overdue_prompts() {
+        let mut inst = Instance::new("scheduled", "/tmp");
+        let now = Timestamp::now();
+        for (id, minutes) in [("first", 2), ("second", 1)] {
+            apply_action(
+                &mut inst,
+                ScheduledPromptAction::Create {
+                    id: id.into(),
+                    text: id.into(),
+                    due_at: Some(now - crate::time::Duration::minutes(minutes)),
+                    retry: false,
+                },
+            )
+            .unwrap();
+        }
+        apply_action(
+            &mut inst,
+            ScheduledPromptAction::SendNow { id: "first".into() },
+        )
+        .unwrap();
+        assert_eq!(next_due(&inst.scheduled_prompts, now).unwrap().id, "first");
     }
 
     #[test]
@@ -474,6 +548,7 @@ mod tests {
                     id: "p".into(),
                     text: "check".into(),
                     due_at: Some(Timestamp::now()),
+                    retry: false,
                 },
             )
             .await

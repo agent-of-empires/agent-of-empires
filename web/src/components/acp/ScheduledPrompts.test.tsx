@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { ScheduledPromptRows, SendLaterMenu } from "./ScheduledPrompts";
-import { scheduleAttemptFor } from "./useScheduledPrompts";
 
 const START = new Date("2026-03-01T10:00:00Z").getTime();
 const MINUTE = 60_000;
@@ -65,31 +64,10 @@ describe("SendLaterMenu", () => {
   });
 });
 
-describe("scheduleAttemptFor", () => {
-  it("keeps the ID and deadline of an unresolved save of the same text", () => {
-    const mint = vi.fn(() => "fresh");
-    const previous = { id: "first", text: "check", dueAt: "2026-03-01T10:15:00.000Z", sessionId: "s" };
-    const cases = [
-      { next: { text: "check", dueAt: "2026-03-01T11:00:00.000Z", sessionId: "s" }, expected: previous },
-      {
-        next: { text: "changed", dueAt: null, sessionId: "s" },
-        expected: { id: "fresh", text: "changed", dueAt: null, sessionId: "s" },
-      },
-      {
-        next: { text: "check", dueAt: null, sessionId: "other" },
-        expected: { id: "fresh", text: "check", dueAt: null, sessionId: "other" },
-      },
-    ];
-    for (const { next, expected } of cases) {
-      expect(scheduleAttemptFor(previous, next, mint)).toEqual(expected);
-    }
-  });
-});
-
 describe("ScheduledPromptRows", () => {
   afterEach(cleanup);
 
-  function renderRows(deliveryStarted: boolean, rateLimitParked = false) {
+  function renderRows(deliveryStarted: boolean, rateLimitParked = false, sendingPaused = false) {
     const update = vi.fn(async () => "saved" as const);
     render(
       <ScheduledPromptRows
@@ -109,6 +87,7 @@ describe("ScheduledPromptRows", () => {
         turnActive={false}
         readOnly={false}
         rateLimitParked={rateLimitParked}
+        sendingPaused={sendingPaused}
       />,
     );
     return update;
@@ -133,6 +112,18 @@ describe("ScheduledPromptRows", () => {
       });
       cleanup();
     }
+  });
+
+  it.each([
+    [false, "Send now"],
+    [true, "Retry send"],
+  ] as const)("pauses delivery while an ordinary Clear is unconfirmed", (started, label) => {
+    const update = renderRows(started, false, true);
+    const send = screen.getByRole<HTMLButtonElement>("button", { name: label });
+    expect(send.disabled).toBe(true);
+    fireEvent.click(send);
+    expect(update).not.toHaveBeenCalled();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Cancel" }).disabled).toBe(false);
   });
 
   it("refuses an edited time in the past", () => {

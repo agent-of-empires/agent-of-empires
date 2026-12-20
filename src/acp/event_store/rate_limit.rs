@@ -24,6 +24,8 @@ pub struct RateLimitPark {
     pub cap_reached: bool,
     /// When auto-resume last fired for this park, so a failed resume retries on a schedule.
     pub last_resume_attempt_ms: Option<i64>,
+    /// Automatic attempts since this park began, including failed worker starts.
+    pub resume_attempts: i64,
     /// The account the limit was hit on, `None` for a `RateLimit` recorded without one.
     pub account: Option<String>,
 }
@@ -227,15 +229,19 @@ impl EventStore {
         if superseded {
             return None;
         }
-        let last_resume_attempt_ms: Option<i64> = conn
+        let (last_resume_attempt_ms, resume_attempts) = conn
             .query_row(
-                "SELECT MAX(created_at) FROM acp_events
+                "SELECT MAX(created_at),
+                        COUNT(CASE WHEN seq > ?3
+                          AND COALESCE(json_extract(event_json, '$.RateLimitAutoResumed.manual'), 0) = 0
+                          THEN 1 END)
+                 FROM acp_events
                  WHERE session_id = ?1 AND seq > ?2
                    AND discriminant = 'RateLimitAutoResumed'",
-                params![session_id, anchor_seq],
-                |row| row.get::<_, Option<i64>>(0),
+                params![session_id, anchor_seq, park_seq],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .unwrap_or(None);
+            .unwrap_or((None, 0));
         let provenance = latest_reset_provenance(&conn, session_id);
         let observed_at_ms = provenance
             .as_ref()
@@ -247,6 +253,7 @@ impl EventStore {
             inherited_window: provenance.and_then(|p| p.source_window),
             cap_reached: cap_seq.is_some(),
             last_resume_attempt_ms,
+            resume_attempts,
             account,
         })
     }

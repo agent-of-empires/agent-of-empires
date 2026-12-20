@@ -51,6 +51,10 @@ pub(crate) async fn scheduled_prompts_update(
         Err(ScheduledPromptError::Conflict) => {
             (StatusCode::CONFLICT, "Message ID is already in use")
         }
+        Err(ScheduledPromptError::UnknownSave) => (
+            StatusCode::CONFLICT,
+            "Could not verify the original save. Check the saved messages and conversation before scheduling it again.",
+        ),
         Err(ScheduledPromptError::Stale) => {
             return crate::server::api::text_error_with_code_header(
                 crate::daemon::ApiErrorCode::StaleTarget,

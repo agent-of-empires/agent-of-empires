@@ -86,7 +86,7 @@ test("an overdue message respects a durable Stop and sends after an explicit sta
   await expect.poll(async () => (await fetch(`${acp}/scheduled-prompts`)).json()).toEqual([]);
 
   await serve.restart();
-  const replayedSave = await postAcp(serve.baseUrl, sessionId, "/scheduled-prompts", create);
+  const replayedSave = await postAcp(serve.baseUrl, sessionId, "/scheduled-prompts", { ...create, retry: true });
   expect(replayedSave.ok).toBe(true);
   expect(await replayedSave.json()).toEqual([]);
   const frames = (await replayFrames(serve.baseUrl, sessionId)) as {

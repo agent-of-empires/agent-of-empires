@@ -293,7 +293,7 @@ pub async fn reconcile_acp_workers(
 
     // Triaged sessions are excluded so an archive/snooze teardown is not undone (#1581).
     let now = crate::time::Timestamp::now();
-    let (targets, with_pending_prompts, pending_not_stopped): (
+    let (targets, with_queued_prompts, pending_not_stopped): (
         Vec<ResumeTarget>,
         HashSet<String>,
         HashSet<String>,
@@ -314,17 +314,15 @@ pub async fn reconcile_acp_workers(
                 .collect(),
             instances
                 .iter()
-                .filter(|i| {
-                    !i.queued_prompts.is_empty()
-                        || crate::server::session_service::has_due_prompt(i, now)
-                })
+                .filter(|i| !i.queued_prompts.is_empty())
                 .map(|i| i.id.clone())
                 .collect(),
             instances
                 .iter()
                 .filter(|i| {
-                    (!i.queued_prompts.is_empty() && i.status != crate::session::Status::Stopped)
-                        || crate::server::session_service::has_due_prompt(i, now)
+                    i.status != crate::session::Status::Stopped
+                        && (!i.queued_prompts.is_empty()
+                            || crate::server::session_service::has_due_prompt(i, now))
                 })
                 .map(|i| i.id.clone())
                 .collect(),
@@ -352,7 +350,7 @@ pub async fn reconcile_acp_workers(
         login.release(&id);
         forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
         // A turn kept for the login waits on this resume; a rate-limit park must not strand it.
-        if with_pending_prompts.contains(&id) {
+        if with_queued_prompts.contains(&id) {
             released_from_park.insert(id);
         }
     }
@@ -432,7 +430,7 @@ pub async fn reconcile_acp_workers(
         }
         // A stop fences automatic resumes, but is not a crash-loop park.
         if crate::process::worker_registry::stop_requested(&id) {
-            let owes_notice = with_pending_prompts.contains(&id) && !stop_notified.contains(&id);
+            let owes_notice = with_queued_prompts.contains(&id) && !stop_notified.contains(&id);
             let waiting = missing_container.get(&id).copied();
             if owes_notice && waiting.is_none() {
                 continue;
@@ -483,7 +481,7 @@ pub async fn reconcile_acp_workers(
             .await
             .flatten();
             if let Some(park) =
-                park.filter(|p| !p.cap_reached || !with_pending_prompts.contains(&id))
+                park.filter(|p| !p.cap_reached || !with_queued_prompts.contains(&id))
             {
                 tracing::debug!(
                     target: "acp.supervisor",
@@ -801,24 +799,30 @@ async fn drain_queued_prompts(state: &Arc<AppState>) {
 
 async fn drain_scheduled_prompts(state: &Arc<AppState>) {
     let now = crate::time::Timestamp::now();
-    let ids: Vec<_> = state
+    let candidates: Vec<_> = state
         .instances
         .read()
         .await
         .iter()
         .filter(|inst| {
             is_untriaged_structured(inst)
+                && inst.status != crate::session::Status::Stopped
                 && crate::server::session_service::has_due_prompt(inst, now)
         })
-        .map(|inst| inst.id.clone())
+        .map(|inst| (inst.id.clone(), inst.is_idle_dormant()))
         .collect();
-    for id in ids {
+    for (id, dormant) in candidates {
         if crate::process::worker_registry::stop_requested(&id) {
             continue;
         }
         let service = Arc::clone(&state.session_service);
         if !service.fold_control_state(&id).await.accepts_queue_drain() {
             continue;
+        }
+        match state.acp_supervisor.worker_state(&id).await {
+            AcpWorkerState::Running => {}
+            AcpWorkerState::Absent if dormant => {}
+            _ => continue,
         }
         state
             .runtime

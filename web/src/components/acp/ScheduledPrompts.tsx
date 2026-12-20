@@ -33,7 +33,7 @@ export function SendLaterMenu({
   pending: boolean;
   save: (dueAt: string | null) => Promise<boolean>;
   attachments: boolean;
-  /** An earlier save of this text whose outcome is unknown; only it can be retried. */
+  /** An earlier save whose outcome is unknown; only it can be retried. */
   retry?: { dueAt: string | null };
 }) {
   const [open, setOpen] = useState(false);
@@ -213,7 +213,13 @@ export function ScheduledPromptRows({
   turnActive,
   readOnly,
   rateLimitParked,
-}: ReturnType<typeof useScheduledPrompts> & { turnActive: boolean; readOnly: boolean; rateLimitParked: boolean }) {
+  sendingPaused,
+}: ReturnType<typeof useScheduledPrompts> & {
+  turnActive: boolean;
+  readOnly: boolean;
+  rateLimitParked: boolean;
+  sendingPaused: boolean;
+}) {
   const [edit, setEdit] = useState<{ id: string; text: string; when: string; invalid?: string }>();
   if (!error && prompts.length === 0) return null;
   return (
@@ -253,7 +259,7 @@ export function ScheduledPromptRows({
                       <button
                         type="button"
                         className={BUTTON_GHOST_SM}
-                        disabled={pending}
+                        disabled={pending || sendingPaused}
                         title={prompt.delivery_started ? "Check the conversation before retrying delivery" : undefined}
                         onClick={() =>
                           void update(
@@ -293,6 +299,7 @@ export function ScheduledPromptRows({
                     <textarea
                       className={INPUT}
                       aria-label="Saved message"
+                      disabled={pending}
                       value={edit.text}
                       onChange={(event) => setEdit({ ...edit, text: event.target.value })}
                     />
@@ -300,6 +307,7 @@ export function ScheduledPromptRows({
                       type="datetime-local"
                       className={INPUT}
                       aria-label="Send date and time"
+                      disabled={pending}
                       value={edit.when}
                       onChange={(event) => setEdit({ ...edit, when: event.target.value, invalid: undefined })}
                     />
