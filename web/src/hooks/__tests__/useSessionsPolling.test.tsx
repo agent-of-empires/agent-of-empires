@@ -6,7 +6,14 @@ vi.mock("../../lib/api", () => ({ fetchSessions: vi.fn() }));
 
 import { useSessions } from "../useSessions";
 import { fetchSessions, type SessionsEnvelope, type RuntimeCursor } from "../../lib/api";
-import { isServerDown, noteAuthRejection, onServerDownChange, setServerDown } from "../../lib/connectionState";
+import {
+  isServerDown,
+  noteAuthRejection,
+  onServerDownChange,
+  setAuthLockout,
+  setServerDown,
+  useAuthLockout,
+} from "../../lib/connectionState";
 import { RESUME_HIDDEN_MIN_MS } from "../domEvents";
 
 const GAP = 3000;
@@ -27,6 +34,7 @@ async function settle(ms = 0) {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.mocked(fetchSessions).mockReset();
+  setAuthLockout(null);
   setServerDown(false);
 });
 afterEach(() => {
@@ -34,6 +42,7 @@ afterEach(() => {
   Reflect.deleteProperty(document, "visibilityState");
   vi.clearAllTimers();
   vi.useRealTimers();
+  setAuthLockout(null);
   setServerDown(false);
 });
 
@@ -250,14 +259,35 @@ describe("useSessions polling", () => {
   });
 
   it("does not mark the Daemon down when a failed read was an auth rejection (401/429)", async () => {
-    vi.mocked(fetchSessions).mockImplementation(async () => {
-      noteAuthRejection();
+    vi.mocked(fetchSessions).mockImplementation(async (signal) => {
+      noteAuthRejection(signal);
       return null;
     });
     const { result } = renderHook(() => useSessions());
     await settle();
     expect(result.current.error).toBe(true);
     expect(isServerDown()).toBe(false);
+  });
+
+  it("does not treat an unrelated request's 401 as an auth rejection for the list read", async () => {
+    const other = new AbortController();
+    vi.mocked(fetchSessions).mockImplementation(async () => {
+      noteAuthRejection(other.signal);
+      return null;
+    });
+    renderHook(() => useSessions());
+    await settle();
+    expect(isServerDown()).toBe(true);
+  });
+
+  it("clears an auth lockout when a connectivity failure marks the Daemon down", async () => {
+    vi.mocked(fetchSessions).mockResolvedValue(null);
+    setAuthLockout({ message: "Too many failed attempts.", retryAfterSecs: 60 });
+    const { result: lockout } = renderHook(() => useAuthLockout());
+    renderHook(() => useSessions());
+    await settle();
+    expect(isServerDown()).toBe(true);
+    expect(lockout.current).toBeNull();
   });
 
   it("marks the Daemon down at the first read's deadline when its repeat hangs", async () => {

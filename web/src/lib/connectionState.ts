@@ -11,16 +11,29 @@ export interface AuthLockout {
   retryAfterSecs: number | null;
 }
 
-export let authRejectionCount = 0;
+const authRejectedSignals = new WeakSet<AbortSignal>();
 let authLockout: AuthLockout | null = null;
+let authLockoutTimer: ReturnType<typeof setTimeout> | undefined;
 const authLockoutListeners = new Set<() => void>();
 
-/** Marks that an API response failed authentication or auth rate limiting rather than connectivity. */
-export function noteAuthRejection(): void {
-  authRejectionCount += 1;
+/** Marks that an API request's signal failed authentication or auth rate limiting rather than connectivity. */
+export function noteAuthRejection(signal?: AbortSignal | null): void {
+  if (signal) authRejectedSignals.add(signal);
+}
+
+/** Whether this request's signal was marked by `noteAuthRejection`. */
+export function wasAuthRejected(signal?: AbortSignal | null): boolean {
+  return !!signal && authRejectedSignals.has(signal);
 }
 
 export function setAuthLockout(next: AuthLockout | null): void {
+  if (authLockoutTimer !== undefined) {
+    clearTimeout(authLockoutTimer);
+    authLockoutTimer = undefined;
+  }
+  if (next?.retryAfterSecs != null) {
+    authLockoutTimer = setTimeout(() => setAuthLockout(null), next.retryAfterSecs * 1000);
+  }
   const same =
     authLockout === next ||
     (authLockout !== null &&
