@@ -3722,13 +3722,13 @@ pub(crate) fn build_container_config(
             .as_deref()
             .and_then(|key| Some((key, std::env::var(key).ok()?)));
         let host_path = match from_env {
-            Some((_, path)) if Path::new(&path).exists() => PathBuf::from(path),
+            Some((_, path)) if Path::new(&path).is_file() => PathBuf::from(path),
             Some((key, _)) => {
                 tracing::warn!(target: "session.profile", key, "credential file named by the variable does not exist; not mounting it");
                 continue;
             }
             None => match mount.host_path.as_deref().map(|rel| home.join(rel)) {
-                Some(path) if path.exists() => path,
+                Some(path) if path.is_file() => path,
                 _ => continue,
             },
         };
