@@ -124,7 +124,7 @@ impl LaunchIndeterminateCause {
             Self::CommandTimedOut => "Agent readiness is unknown because a tmux command timed out. Runtime and conversation preserved. Inspect the existing pane and restore tmux access before retrying; no input was sent.",
             Self::ObservationFailed => "Agent readiness is unknown because tmux observation failed. Runtime and conversation preserved. Inspect the existing pane and restore tmux access before retrying; no input was sent.",
             Self::StabilizationExpired => "Agent readiness was not established within the observation window. Runtime and conversation preserved. Inspect the existing pane before retrying; no input was sent.",
-            Self::OwnershipUnproven => "Agent readiness is unknown because launch ownership changed or could not be proved. Runtime and conversation preserved. Refresh and inspect the current pane before retrying; no input was sent.",
+            Self::OwnershipUnproven => "Agent readiness is unknown because launch ownership changed or could not be proved. Runtime and conversation preserved. Inspect the current pane. Use Restart only if you intend to replace it; no input was sent.",
             Self::NonExclusivePane => "This tmux session has extra windows or panes, or shares a linked window. Revival left it untouched. Inspect the session; use Stop, then Start if you intend to stop it.",
         }
     }
@@ -739,10 +739,7 @@ impl Instance {
     }
 
     /// The boolean marks a ready pane that needs no launch.
-    pub fn capture_terminal_start_target(
-        &self,
-        trust_hook_status: bool,
-    ) -> Result<(Option<RevivalTarget>, bool)> {
+    pub fn capture_terminal_start_target(&self) -> Result<(Option<RevivalTarget>, bool)> {
         use crate::tmux::utils::PaneProbe;
 
         anyhow::ensure!(
@@ -754,27 +751,31 @@ impl Instance {
         };
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let metadata = crate::tmux::agent_pane_metadata_by_name(&name, &deadline)
-            .map_err(|error| self.probe_failure_cause(error))?
-            .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
-        if !metadata.pane_dead {
+            .map_err(|error| self.probe_failure_cause(error))?;
+        if let Some(metadata) = metadata.as_ref().filter(|pane| !pane.pane_dead) {
             anyhow::ensure!(
-                metadata.pane_pid.is_some()
-                    && metadata.pane_current_command.is_some()
-                    && self.pane_is_ready(&metadata, trust_hook_status)?,
+                metadata.pane_pid.is_some() && metadata.pane_current_command.is_some(),
                 LaunchIndeterminateCause::StabilizationExpired
             );
-            return Ok((None, true));
+            if self.pane_is_ready(metadata, false)? {
+                return Ok((None, true));
+            }
         }
 
-        // Retiring a corpse needs a physical receipt, not just its pane metadata.
+        // Moving a shell or retiring a corpse needs physical identity, not just metadata.
         let (pane, state, _) = crate::tmux::utils::observe_pane(&name, &deadline)
             .map_err(|error| self.probe_failure_cause(error))?
             .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
         anyhow::ensure!(
-            state == PaneProbe::Dead
-                && pane.identity.session_id == metadata.session_id
-                && pane.identity.pane_id == metadata.pane_id
-                && pane.identity.pane_pid == metadata.pane_pid,
+            // A restore may have no pane zero. Only inspect a live candidate in that case.
+            metadata
+                .as_ref()
+                .map_or(state == PaneProbe::Alive, |metadata| {
+                    (state == PaneProbe::Dead) == metadata.pane_dead
+                        && pane.identity.session_id == metadata.session_id
+                        && pane.identity.pane_id == metadata.pane_id
+                        && pane.identity.pane_pid == metadata.pane_pid
+                }),
             LaunchIndeterminateCause::OwnershipUnproven
         );
         Ok((

@@ -1606,21 +1606,16 @@ snapshot. Retained state serves reconciliation fences, not stale display.
 An independent native tmux client attached before connection loss remains
 attached; stopping the Daemon does not revoke that client's tmux access.
 
-### Move aside a restored shell
+### Restored shells
 
-Start and Ensure Agent return `409` with `aoe-error-code: restored_shell_collision`
-when an eligible unowned tmux shell blocks the managed session name. The JSON
-body contains `error`, `message`, `witness`, and `destination`. This response
-does not include mutation receipt headers.
-
-To authorize the rename, send `POST /api/sessions/{id}/move-restored-shell`
-with the current `aoe-runtime-epoch` header and the witness as a JSON string.
-The Daemon rechecks the shell and row before changing the tmux name. Success
-returns the destination as a JSON string with the runtime receipt headers.
-If the response is lost, inspect the advertised destination before retrying.
-A repeat can confirm the move only while the same witnessed shell is verifiable.
-Moving the shell does not send input, launch an agent, or change its conversation.
-Start the agent separately.
+When Start, Ensure Agent, or Send needs to launch a managed agent, the Daemon
+can rename a verified, detached shell that occupies the managed tmux name.
+The original request continues through normal conversation resume and readiness
+checks. Clients do not need a separate request or receipt for the rename.
+The shell stays running and receives no input from the request. If the Daemon
+cannot safely identify or move the shell, it returns `409` with
+`aoe-error-code: restored_shell_collision`. Clients should ask the user to
+inspect the pane before choosing Restart, never restart automatically.
 
 ## Native mutation completion
 

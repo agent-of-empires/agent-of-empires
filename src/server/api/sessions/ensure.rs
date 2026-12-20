@@ -192,43 +192,8 @@ pub async fn ensure_tool(
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("An unowned shell occupies the managed tmux name")]
-pub(super) struct RestoredShellCollision(String);
-
-impl RestoredShellCollision {
-    pub(super) fn response(&self) -> axum::response::Response {
-        let code = crate::daemon::ApiErrorCode::RestoredShellCollision;
-        (
-            StatusCode::CONFLICT,
-            code.header(),
-            Json(serde_json::json!({
-                "error": code.as_str(),
-                "message": self.to_string(),
-                "witness": self.0,
-                "destination": crate::tmux::utils::restored_shell_destination(&self.0),
-            })),
-        )
-            .into_response()
-    }
-}
-
-fn restored_shell(
-    row: &Instance,
-) -> anyhow::Result<Option<(String, crate::tmux::utils::RestoredShell)>> {
-    if row.is_structured()
-        || row.is_sandboxed()
-        || row.terminal_handoff.is_some()
-        || !row.terminal_launch_resolves_command()
-        || row.expects_shell()
-        || !row.launches_agent_itself()
-    {
-        return Ok(None);
-    }
-    let Some(name) = crate::tmux::unique_agent_session_name(&row.id)? else {
-        return Ok(None);
-    };
-    Ok(crate::tmux::utils::RestoredShell::observe(&name)?.map(|shell| (name, shell)))
-}
+#[error("AoE could not safely move the shell occupying the agent pane. Inspect it first. Use Restart only if you intend to replace it.")]
+pub(super) struct RestoredShellCollision;
 
 fn unique_shell_row_identity(state: &AppState, row: &Instance) -> anyhow::Result<bool> {
     let short = crate::util::truncate_id(&row.id, 8);
@@ -243,128 +208,37 @@ fn unique_shell_row_identity(state: &AppState, row: &Instance) -> anyhow::Result
         && matches.next().is_none())
 }
 
-pub(super) fn check_restored_shell(row: &Instance, state: &AppState) -> anyhow::Result<()> {
-    if let Some((_, shell)) = restored_shell(row)
-        .map_err(|_| crate::session::LaunchIndeterminateCause::ObservationFailed)?
+/// Called under the session title and lifecycle locks, before reserving a launch.
+pub(super) fn move_restored_shell_aside(
+    row: &Instance,
+    state: &AppState,
+    pane: &crate::daemon::LegacyToolObservation,
+) -> anyhow::Result<bool> {
+    if row.is_structured()
+        || row.is_sandboxed()
+        || row.terminal_handoff.is_some()
+        || row.unproven_native_birth_generation.is_some()
+        || !row.terminal_launch_resolves_command()
+        || row.expects_shell()
+        || !row.launches_agent_itself()
     {
-        anyhow::ensure!(
-            unique_shell_row_identity(state, row)?,
-            crate::session::LaunchIndeterminateCause::OwnershipUnproven
-        );
-        return Err(RestoredShellCollision(shell.witness(row, state.runtime.epoch())?).into());
+        return Ok(false);
     }
-    Ok(())
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("The shell may have moved but its updated projection is not available")]
-struct RestoredShellPublicationPending;
-
-pub async fn move_restored_shell(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
-    Json(witness): Json<String>,
-) -> impl IntoResponse {
-    if state.read_only {
-        return crate::server::api::read_only_response();
-    }
-    if let Some(response) = crate::server::api::cityhall_block(&state) {
-        return response;
-    }
-    if !headers
-        .get(crate::daemon::RUNTIME_EPOCH_HEADER)
-        .is_some_and(|epoch| epoch.as_bytes() == state.runtime.epoch().as_bytes())
-    {
-        return crate::server::api::api_error_with_code_header(
-            crate::daemon::ApiErrorCode::RuntimeEpochMismatch,
-            "Reconnect before moving the shell.",
-        );
-    }
-    let namespace = state.profile_namespace.read().await;
-    if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    let lock = state.instance_lock(&id).await;
-    let Ok(guard) = lock.try_lock() else {
-        return lifecycle_rejection(&state, &super::lifecycle::LifecycleTargetError::Busy.into())
-            .expect("known lifecycle rejection");
-    };
-    let Some(mut row) = state
-        .instances
-        .read()
-        .await
-        .iter()
-        .find(|row| row.id == id)
-        .cloned()
+    let name = crate::tmux::unique_agent_session_name(&row.id)?
+        .ok_or(crate::session::LaunchIndeterminateCause::OwnershipUnproven)?;
+    let Some(shell) =
+        crate::tmux::utils::RestoredShell::observe(&name).map_err(|_| RestoredShellCollision)?
     else {
-        return crate::server::api::session_not_found();
+        return Ok(false);
     };
-    let worker_state = state.clone();
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        let store = crate::server::session_store::NativeSessionStore::open(
-            worker_state.clone(),
-            &row.source_profile,
-            None,
-        )?;
-        let _ownership = row
-            .try_acquire_auxiliary_locks_in(&store)?
-            .ok_or(super::lifecycle::LifecycleTargetError::Busy)?;
-        anyhow::ensure!(
-            unique_shell_row_identity(&worker_state, &row)?,
-            crate::tmux::InputTargetChanged
-        );
-        let aside = crate::tmux::utils::restored_shell_destination(&witness)
-            .ok_or(crate::tmux::InputTargetChanged)?;
-        let epoch = worker_state.runtime.epoch();
-        if let Some(shell) = crate::tmux::utils::RestoredShell::observe(&aside)? {
-            anyhow::ensure!(
-                shell.witness(&row, epoch)? == witness,
-                crate::tmux::InputTargetChanged
-            );
-        } else {
-            let (name, shell) = restored_shell(&row)?.ok_or(crate::tmux::InputTargetChanged)?;
-            anyhow::ensure!(
-                shell.witness(&row, epoch)? == witness,
-                crate::tmux::InputTargetChanged
-            );
-            shell.move_aside(&name, &aside)?;
-        }
-        store
-            .refresh_pane_observations(&row)
-            .map_err(|error| error.context(RestoredShellPublicationPending))?;
-        Ok(aside)
-    })
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|result| result);
-    drop(guard);
-    drop(namespace);
-    match result {
-        Ok(name) => match state.runtime.publish(&state).await {
-            Ok(snapshot) => {
-                crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(name))
-            }
-            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        },
-        Err(error) => {
-            if error.is::<RestoredShellPublicationPending>() {
-                tracing::warn!(target: "http.api.sessions", %error, "restored shell receipt unavailable");
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            if let Some(response) = lifecycle_rejection(&state, &error) {
-                return response;
-            }
-            if error.is::<crate::tmux::InputTargetChanged>() {
-                return crate::server::api::api_error_with_code_header(
-                    crate::daemon::ApiErrorCode::StaleTarget,
-                    "The shell or its ownership changed; inspect it again.",
-                );
-            }
-            tracing::warn!(target: "http.api.sessions", %error, "restored shell recovery not confirmed");
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
-    }
+    anyhow::ensure!(
+        shell.observation() == pane && unique_shell_row_identity(state, row)?,
+        RestoredShellCollision
+    );
+    shell
+        .move_aside(&name, &shell.destination())
+        .map_err(|_| RestoredShellCollision)?;
+    Ok(true)
 }
 
 pub async fn ensure_session(

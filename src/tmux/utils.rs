@@ -965,11 +965,6 @@ fn restored_shell_condition(name: &str) -> String {
     )
 }
 
-pub fn restored_shell_destination(witness: &str) -> Option<String> {
-    (witness.len() == 64 && witness.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| format!("restored-shell-{}", &witness[..32]))
-}
-
 impl RestoredShell {
     pub fn observe(name: &str) -> Result<Option<Self>> {
         let target = format!("={name}:");
@@ -1016,28 +1011,16 @@ impl RestoredShell {
         }))
     }
 
-    pub fn witness(&self, instance: &crate::session::Instance, epoch: &str) -> Result<String> {
-        use sha2::{Digest, Sha256};
+    pub fn observation(&self) -> &crate::session::LegacyToolObservation {
+        &self.observation
+    }
 
-        let proof = serde_json::to_vec(&(
-            epoch,
-            &instance.id,
-            &instance.source_profile,
-            &instance.title,
-            instance.lifecycle_generation,
-            &instance.tool,
-            &instance.command,
-            &self.observation,
-            &self.birth,
-            &self.command,
-            &self.image,
-        ))?;
-        use std::fmt::Write;
-        let mut witness = String::with_capacity(64);
-        for byte in Sha256::digest(proof) {
-            write!(witness, "{byte:02x}")?;
-        }
-        Ok(witness)
+    pub fn destination(&self) -> String {
+        format!(
+            "restored-shell-{}-{}",
+            self.observation.server.pid,
+            self.observation.identity.pane_pid.expect("live shell")
+        )
     }
 
     pub fn move_aside(&self, name: &str, aside: &str) -> Result<()> {

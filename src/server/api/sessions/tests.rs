@@ -2279,8 +2279,10 @@ async fn terminal_start_refuses_an_unproven_agent_pane_without_effect() -> anyho
     .await;
     assert_eq!(
         response.headers()[crate::daemon::ERROR_CODE_HEADER],
-        "launch_indeterminate"
+        "restored_shell_collision"
     );
+    let body = start_response_json(response).await;
+    assert!(body.to_string().contains("Restart"), "{body}");
     assert_eq!(pane_field(pane.name(), "#{pane_id}:#{pane_pid}"), identity);
 
     assert!(crate::tmux::tmux_command()
@@ -2313,8 +2315,10 @@ async fn terminal_start_refuses_an_unproven_agent_pane_without_effect() -> anyho
     .await;
     assert_eq!(
         response.headers()[crate::daemon::ERROR_CODE_HEADER],
-        "launch_indeterminate"
+        "restored_shell_collision"
     );
+    let body = start_response_json(response).await;
+    assert!(body.to_string().contains("Restart"), "{body}");
     assert_eq!(pane_field(&pane_id, "#{pane_id}:#{pane_pid}"), identity);
     drop(no_write);
     let saved = storage.load()?.remove(0);
@@ -2420,12 +2424,16 @@ mod restored_shell_recovery {
             pane_field(&self.pane, "#{session_id}|#{pane_id}|#{pane_pid}")
         }
 
-        async fn witness(&self) -> anyhow::Result<String> {
+        async fn observe(&self) -> anyhow::Result<crate::tmux::utils::RestoredShell> {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while crate::tmux::utils::RestoredShell::observe(self.target.name())?.is_none() {
+                loop {
+                    if let Some(shell) =
+                        crate::tmux::utils::RestoredShell::observe(self.target.name())?
+                    {
+                        return anyhow::Ok(shell);
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                anyhow::Ok(())
             })
             .await
             .with_context(|| {
@@ -2433,7 +2441,10 @@ mod restored_shell_recovery {
                     "shell not ready for observation: {:?}",
                     tmux(&["capture-pane", "-pt", &self.pane])
                 )
-            })??;
+            })?
+        }
+
+        async fn refuse_ensure(&self, code: &str) {
             let response = ensure_session(
                 State(self.state.clone()),
                 Path(self.row.id.clone()),
@@ -2447,42 +2458,11 @@ mod restored_shell_recovery {
                 "ensure with restored shell",
             )
             .await;
-            let code = response.headers()[crate::daemon::ERROR_CODE_HEADER].clone();
-            let body = start_response_json(response).await;
-            assert_eq!(code, "restored_shell_collision", "{body}");
-            let witness = body["witness"].as_str().unwrap();
-            assert_eq!(
-                body["destination"].as_str(),
-                crate::tmux::utils::restored_shell_destination(witness).as_deref()
-            );
-            Ok(witness.into())
-        }
-
-        async fn request_move(&self, witness: &str, with_epoch: bool) -> axum::response::Response {
-            let mut headers = HeaderMap::new();
-            if with_epoch {
-                headers.insert(
-                    crate::daemon::RUNTIME_EPOCH_HEADER,
-                    self.state.runtime.epoch().parse().unwrap(),
-                );
+            assert_eq!(response.headers()[crate::daemon::ERROR_CODE_HEADER], code);
+            if code == "restored_shell_collision" {
+                let body = start_response_json(response).await;
+                assert!(body.to_string().contains("Restart"), "{body}");
             }
-            move_restored_shell(
-                State(self.state.clone()),
-                Path(self.row.id.clone()),
-                headers,
-                Json(witness.into()),
-            )
-            .await
-            .into_response()
-        }
-
-        async fn refuse_move(&self, witness: &str) -> axum::response::Response {
-            assert_response_status(
-                self.request_move(witness, true).await,
-                StatusCode::CONFLICT,
-                "refuse shell move",
-            )
-            .await
         }
 
         fn send_command(&self, command: &str) -> anyhow::Result<()> {
@@ -2525,14 +2505,14 @@ mod restored_shell_recovery {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn moves_renamed_row_shell_and_replays_its_receipt() -> anyhow::Result<()> {
+    async fn moves_renamed_row_shell_only_to_a_free_destination() -> anyhow::Result<()> {
         let Some(fixture) = Fixture::new().await? else {
             return Ok(());
         };
         let identity = fixture.identity();
         let before = std::fs::read(fixture.storage.sessions_path())?;
-        let witness = fixture.witness().await?;
-        let destination = crate::tmux::utils::restored_shell_destination(&witness).unwrap();
+        let captured = fixture.observe().await?;
+        let destination = captured.destination();
 
         for shell in [true, false] {
             let mut args = vec!["new-session", "-d", "-s", &destination];
@@ -2546,7 +2526,7 @@ mod restored_shell_recovery {
                 wait_for_pane_shell(&foreign_pane);
             }
             let foreign_pid = pane_field(&foreign_pane, "#{pane_pid}");
-            fixture.refuse_move(&witness).await;
+            fixture.refuse_ensure("restored_shell_collision").await;
             assert_eq!(pane_field(&foreign_pane, "#{pane_pid}"), foreign_pid);
             assert_eq!(pane_field(&foreign_pane, "#{session_name}"), destination);
             drop(foreign);
@@ -2557,86 +2537,48 @@ mod restored_shell_recovery {
             fixture.target.name()
         );
 
-        fixture.state.instances.write().await[0].agent_pane = crate::session::PaneObservation {
-            state: crate::session::PanePresence::Alive,
-            tmux_session: Some(fixture.target.name().into()),
-            legacy_tool: None,
-        };
-        let old_projection = fixture.state.runtime.publish(&fixture.state).await?;
         let neighbor_name = format!("{destination}-other");
         tmux(&["new-session", "-d", "-s", &neighbor_name])?;
         let neighbor_pane = only_pane_id(&neighbor_name);
         let _neighbor = TmuxTestSession::from_name(pane_field(&neighbor_pane, "#{session_id}"));
-        let aside = TmuxTestSession::from_name(pane_field(&fixture.pane, "#{session_id}"));
-        for _ in 0..2 {
-            let response = assert_response_status(
-                fixture.request_move(&witness, true).await,
-                StatusCode::OK,
-                "move or recover its receipt",
-            )
-            .await;
-            let revision: u64 = response.headers()[crate::daemon::RUNTIME_REVISION_HEADER]
-                .to_str()?
-                .parse()?;
-            let projection = fixture.state.runtime.snapshot(&fixture.state).await?;
-            assert!(revision > old_projection.value.cursor.revision);
-            assert_eq!(revision, projection.value.cursor.revision);
-            assert_eq!(
-                projection.value.contents.sessions[0].agent_pane.state,
-                crate::session::PanePresence::Absent
-            );
-            assert_eq!(start_response_json(response).await, destination);
-            assert_eq!(pane_field(&fixture.pane, "#{session_name}"), destination);
-            assert_eq!(fixture.identity(), identity);
-        }
+        let _aside = TmuxTestSession::from_name(pane_field(&fixture.pane, "#{session_id}"));
+        assert!(ensure::move_restored_shell_aside(
+            &fixture.row,
+            &fixture.state,
+            captured.observation(),
+        )?);
+        assert_eq!(pane_field(&fixture.pane, "#{session_name}"), destination);
+        assert_eq!(fixture.identity(), identity);
         assert_eq!(only_pane_id(&neighbor_name), neighbor_pane);
         assert!(crate::tmux::unique_agent_session_name(&fixture.row.id)?.is_none());
         assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
-        drop(aside);
-        fixture.refuse_move(&witness).await;
         Ok(())
     }
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn refuses_missing_epoch_stale_shell_and_contention() -> anyhow::Result<()> {
+    async fn refuses_stale_shell_ambiguous_rows_and_contention() -> anyhow::Result<()> {
         let Some(fixture) = Fixture::new().await? else {
             return Ok(());
         };
-        let witness = fixture.witness().await?;
-        let refusal = fixture.request_move(&witness, false).await;
-        assert_eq!(
-            refusal.headers()[crate::daemon::ERROR_CODE_HEADER],
-            "runtime_epoch_mismatch"
-        );
-
+        let captured = fixture.observe().await?;
         let original = fixture.identity();
         tmux(&["respawn-pane", "-k", "-t", &fixture.pane])?;
         wait_for_pane_shell(&fixture.pane);
         let replacement = fixture.identity();
         assert_ne!(replacement, original);
-        let current = fixture.witness().await?;
-        fixture.refuse_move(&witness).await;
-
-        // A second row with the same tmux suffix makes the witness ambiguous.
+        fixture.observe().await?;
+        assert!(captured
+            .move_aside(fixture.target.name(), &captured.destination())
+            .unwrap_err()
+            .is::<crate::tmux::InputTargetChanged>());
         let mut peer = fixture.row.clone();
         peer.id = format!("{}-other-row", crate::util::truncate_id(&fixture.row.id, 8));
         fixture.storage.update(|rows, _| {
             rows.push(peer.clone());
             Ok(())
         })?;
-        let collision = ensure_session(
-            State(fixture.state.clone()),
-            Path(fixture.row.id.clone()),
-            Ok(None),
-        )
-        .await
-        .into_response();
-        assert_eq!(
-            collision.headers()[crate::daemon::ERROR_CODE_HEADER],
-            "launch_indeterminate"
-        );
-        fixture.refuse_move(&current).await;
+        fixture.refuse_ensure("restored_shell_collision").await;
         fixture.storage.update(|rows, _| {
             rows.retain(|row| row.id != peer.id);
             Ok(())
@@ -2647,37 +2589,21 @@ mod restored_shell_recovery {
             rows.push(fixture.row.clone());
             Ok(())
         })?;
-        let ambiguous = fixture.refuse_move(&current).await;
-        assert_eq!(
-            ambiguous.headers()[crate::daemon::ERROR_CODE_HEADER],
-            "stale_target"
-        );
+        fixture.refuse_ensure("restored_shell_collision").await;
         peer_store.update(|rows, _| {
             rows.clear();
             Ok(())
         })?;
 
-        let lock = fixture.state.instance_lock(&fixture.row.id).await;
-        let guard = lock.lock().await;
-        let refusal = fixture.refuse_move(&current).await;
-        assert_eq!(
-            refusal.headers()[crate::daemon::ERROR_CODE_HEADER],
-            "lifecycle_locked"
-        );
-        drop(guard);
-
-        let title = crate::session::acquire_session_title_lock(&fixture.row.id)?;
-        let lifecycle = fixture
-            .storage
-            .acquire_instance_lifecycle_lock(&fixture.row.id)?;
-        for held in [title, lifecycle] {
-            let refusal = fixture.refuse_move(&current).await;
-            assert_eq!(
-                refusal.headers()[crate::daemon::ERROR_CODE_HEADER],
-                "lifecycle_locked"
-            );
-            drop(held);
-        }
+        fixture.storage.update(|rows, _| {
+            rows[0].try_acquire_lifecycle_reservation(
+                crate::session::LifecycleOperation::Stop,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                crate::time::Timestamp::now(),
+            )?;
+            Ok(())
+        })?;
+        fixture.refuse_ensure("lifecycle_locked").await;
         assert_eq!(fixture.identity(), replacement);
         assert_eq!(
             pane_field(&fixture.pane, "#{session_name}"),
@@ -2692,10 +2618,9 @@ mod restored_shell_recovery {
         let Some(fixture) = Fixture::new().await? else {
             return Ok(());
         };
-        let witness = fixture.witness().await?;
-        let destination = crate::tmux::utils::restored_shell_destination(&witness).unwrap();
+        let captured = fixture.observe().await?;
+        let destination = captured.destination();
         let name = fixture.target.name();
-        let captured = crate::tmux::utils::RestoredShell::observe(name)?.expect("exclusive shell");
         let pid = pane_field(&fixture.pane, "#{pane_pid}").parse::<u32>()?;
 
         let identity = fixture.identity();
@@ -2712,7 +2637,7 @@ mod restored_shell_recovery {
                 .move_aside(name, &destination)
                 .unwrap_err()
                 .is::<crate::tmux::InputTargetChanged>());
-            fixture.refuse_move(&witness).await;
+            fixture.refuse_ensure("restored_shell_collision").await;
             fixture.send_command(&format!("kill {child}; wait {child}"))?;
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while !crate::process::shell_owns_foreground_alone(pid)? {
@@ -2730,7 +2655,7 @@ mod restored_shell_recovery {
             .move_aside(name, &destination)
             .unwrap_err()
             .is::<crate::tmux::InputTargetChanged>());
-        fixture.refuse_move(&witness).await;
+        fixture.refuse_ensure("restored_shell_collision").await;
         assert_eq!(
             tmux(&[
                 "display-message",
@@ -2753,19 +2678,23 @@ mod restored_shell_recovery {
         let Some(fixture) = Fixture::new().await? else {
             return Ok(());
         };
-        let witness = fixture.witness().await?;
+        let captured = fixture.observe().await?;
         let mut configured = fixture.row.clone();
         for command in ["sh", "env omp", ""] {
             configured.command = command.into();
             if command.is_empty() {
                 configured.tool = "fixture-no-agent".into();
             }
-            ensure::check_restored_shell(&configured, &fixture.state)?;
+            assert!(!ensure::move_restored_shell_aside(
+                &configured,
+                &fixture.state,
+                captured.observation(),
+            )?);
         }
 
         let name = fixture.target.name();
         tmux(&["set-option", "-t", name, "@aoe_kind", "unknown-owner"])?;
-        fixture.refuse_move(&witness).await;
+        fixture.refuse_ensure("restored_shell_collision").await;
         tmux(&["set-option", "-u", "-t", name, "@aoe_kind"])?;
         for hook in [
             "session-renamed[13]",
@@ -2780,7 +2709,7 @@ mod restored_shell_recovery {
                 hook,
                 "set-option @unexpected-restore-hook fired",
             ])?;
-            fixture.refuse_move(&witness).await;
+            fixture.refuse_ensure("restored_shell_collision").await;
             tmux(&["set-hook", "-u", "-t", name, hook])?;
             assert!(
                 pane_field(&fixture.pane, "#{@unexpected-restore-hook}").is_empty(),

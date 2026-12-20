@@ -1382,12 +1382,6 @@ impl HomeView {
                         crate::daemon::AttachedWorkerOutcome::RestartFailed { message } => format!("{id}: Project attachment committed, but the agent restart failed: {message}"),
                     });
                 }
-                SessionCommandOutcome::RestoredShellMoved(receipt) => {
-                    self.record_runtime_message(format!(
-                        "Restored shell moved to tmux session {}. Start the agent separately when ready.",
-                        receipt.outcome
-                    ));
-                }
                 SessionCommandOutcome::Restored(receipt) => match receipt.outcome {
                     crate::daemon::RestoreOutcome::Restored { warning } => {
                         if let Some(warning) = warning {

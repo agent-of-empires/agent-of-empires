@@ -199,10 +199,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/sessions/{id}/ensure", post(api::ensure_session))
         .route(
-            "/api/sessions/{id}/move-restored-shell",
-            post(api::move_restored_shell).layer(read_only.clone()),
-        )
-        .route(
             "/api/sessions/{id}/send",
             post(api::send_message).layer(read_only.clone()),
         )

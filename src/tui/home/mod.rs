@@ -540,7 +540,6 @@ pub struct HomeView {
     /// Target captured when the auxiliary stop confirmation opens.
     pub(super) pending_stop_auxiliary: Option<(String, crate::daemon::StopAuxiliaryBody)>,
     pending_legacy_tool_preparation: Option<panes::PendingLegacyToolPreparation>,
-    pending_restored_shell: Option<panes::PendingRestoredShell>,
     pub(super) pending_image_pull: Option<String>,
     /// A running sandbox image pull whose line Ctrl+X hid; the key line keeps its progress.
     pub(crate) hidden_pull: Option<crate::containers::pull_progress::ProgressSnapshot>,

@@ -56,12 +56,6 @@ pub(super) struct PendingLegacyToolPreparation {
     terminal_mode: TerminalMode,
 }
 
-pub(super) struct PendingRestoredShell {
-    id: String,
-    witness: String,
-    authority: crate::tui::session_feed::NativeLease,
-}
-
 pub(super) struct PendingNativeAttachment {
     id: String,
     pane: NativePane,
@@ -414,60 +408,10 @@ impl HomeView {
                 self.drop_pending(pending, why);
                 return None;
             }
-            Ok(Err(crate::tui::session_feed::NativePreparationError::RestoredShell(witness)))
-                if pending.preparation.lease.is_valid() && self.confirm_dialog.is_none() =>
-            {
-                let Some(destination) = crate::tmux::utils::restored_shell_destination(&witness)
-                else {
-                    return self
-                        .refuse_native_attachment(pending, "The shell destination is invalid.");
-                };
-                if matches!(&pending.intent, PaneIntent::Send { .. }) {
-                    return self.refuse_native_attachment(
-                        pending,
-                        "A restored shell occupies the agent's tmux session. Close the composer and open Live Send to move the shell aside.",
-                    );
-                }
-                self.pending_restored_shell = Some(PendingRestoredShell {
-                    id: pending.id,
-                    witness,
-                    authority: pending.preparation.lease,
-                });
-                self.confirm_dialog = Some(
-                    ConfirmDialog::new(
-                        "Move Restored Shell?",
-                        &format!("Keep the shell running as {destination}. If interrupted, inspect that tmux name. This does not start the agent or send input."),
-                        "move_restored_shell",
-                    )
-                    .neutral()
-                    .buttons("Move Aside", "Cancel"),
-                );
-                return None;
-            }
-            Ok(Err(error)) => error.to_string(),
+            Ok(Err(error)) => error,
             Err(_) => "Runtime preparation interrupted".into(),
         };
         self.refuse_native_attachment(pending, &error)
-    }
-
-    pub(super) fn confirm_restored_shell(&mut self) {
-        let Some(PendingRestoredShell {
-            id,
-            witness,
-            authority,
-        }) = self.pending_restored_shell.take()
-        else {
-            return;
-        };
-        if self.selected_session.as_deref() != Some(&id) {
-            return;
-        }
-        if let Err(error) = self
-            .session_feed
-            .move_restored_shell(id, witness, authority)
-        {
-            self.info_dialog = Some(InfoDialog::new("Could Not Move Shell", &error.to_string()));
-        }
     }
 
     fn refuse_native_attachment(

@@ -57,7 +57,12 @@ fn restore_shell_fixture(h: &mut TuiTestHarness) -> (String, String, String, std
     install_path_preserving_test_shell(h, &bin);
     write_executable(
         &bin.join("omp"),
-        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> \"$HOME/launches\"\nexec cat\n",
+        r#"#!/bin/sh
+stty -echo icanon icrnl || exit 1
+printf '%s\n' "$$" >> "$HOME/launches"
+printf '%s\n' ' pi > model' '╰─'
+exec cat -v
+"#,
     );
     h.append_config(
         r#"[session]
@@ -114,9 +119,7 @@ default_tool = "omp""#,
     (id, target, pane, launch_log)
 }
 
-#[test]
-#[parallel]
-fn restored_tmux_shell_moves_aside_only_after_confirmation() {
+fn assert_restored_shell_recovery(name: &str, action: impl FnOnce(&mut TuiTestHarness, &str)) {
     require_tmux!();
     let version = std::process::Command::new("tmux")
         .arg("-V")
@@ -129,33 +132,35 @@ fn restored_tmux_shell_moves_aside_only_after_confirmation() {
         return;
     }
 
-    let mut h = TuiTestHarness::new_in_tmp("restored_tmux_shell");
+    let mut h = TuiTestHarness::new_in_tmp(name);
     let (id, target, pane, launch_log) = restore_shell_fixture(&mut h);
     let identity = pane_identity(&h, &pane);
-    h.spawn_tui();
-    h.wait_for_runtime_ready();
-    h.wait_for_timeout(RESTORED_SHELL_TITLE, Duration::from_secs(10));
-    h.send_keys("Enter");
-    h.wait_for_timeout("Move Restored Shell?", Duration::from_secs(10));
-    h.send_keys("Escape");
-    h.wait_for_absent("Move Restored Shell?", Duration::from_secs(10));
-    assert_eq!(pane_identity(&h, &target), identity);
-    assert_eq!(fs::read_to_string(&launch_log).unwrap().lines().count(), 1);
-    h.send_keys("Enter");
-    h.wait_for_timeout("Move Restored Shell?", Duration::from_secs(10));
-    h.send_keys("y");
-    h.wait_for_timeout("Restored shell moved", Duration::from_secs(10));
+    action(&mut h, &id);
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        let launches = fs::read_to_string(&launch_log).unwrap();
+        (launches.lines().count() == 2)
+            .then_some(())
+            .ok_or_else(|| format!("expected one relaunch: {launches}"))
+    });
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        let screen = h.capture_session_screen(&target);
+        screen
+            .contains(RECOVERY_INPUT)
+            .then_some(())
+            .ok_or_else(|| format!("replacement agent did not receive input: {screen}"))
+    });
     let aside = restored_shell_tmux(
         &h,
         &["display-message", "-p", "-t", &pane, "#{session_name}"],
     );
     assert!(aside.starts_with("restored-shell-"), "{aside}");
     assert_eq!(pane_identity(&h, &pane), identity);
-    assert!(h
-        .capture_session_screen(&pane)
-        .contains("Synthetic restored shell"));
-    assert_eq!(fs::read_to_string(&launch_log).unwrap().lines().count(), 1);
-    h.run_cli_ok(&["session", "start", &id]);
+    let preserved = h.capture_session_screen(&pane);
+    assert!(
+        preserved.contains("Synthetic restored shell"),
+        "{preserved}"
+    );
+    assert!(!preserved.contains(RECOVERY_INPUT), "{preserved}");
     assert_eq!(
         restored_shell_tmux(
             &h,
@@ -164,7 +169,42 @@ fn restored_tmux_shell_moves_aside_only_after_confirmation() {
         "0"
     );
     assert_ne!(pane_identity(&h, &target), identity);
-    assert_eq!(pane_identity(&h, &pane), identity);
+}
+
+const RECOVERY_INPUT: &str = "E2E_REPLACEMENT_AGENT_INPUT";
+
+#[test]
+#[parallel]
+fn restored_tmux_shell_open_enters_live_send() {
+    assert_restored_shell_recovery("restored_shell_open", |h, _| {
+        h.spawn_tui();
+        h.wait_for_runtime_ready();
+        h.wait_for_timeout(RESTORED_SHELL_TITLE, Duration::from_secs(10));
+        h.send_keys("Enter");
+        h.wait_for_timeout("LIVE", Duration::from_secs(10));
+        h.type_text(RECOVERY_INPUT);
+        h.send_keys("Enter");
+    });
+}
+
+#[test]
+#[parallel]
+fn restored_tmux_shell_start_relaunches_once() {
+    assert_restored_shell_recovery("restored_shell_start", |h, id| {
+        h.run_cli_ok(&["session", "start", id]);
+        let name = agent_of_empires::tmux::Session::generate_name(id, RESTORED_SHELL_TITLE);
+        let replacement = pane_identity(h, &name);
+        h.run_cli_ok(&["send", id, RECOVERY_INPUT]);
+        assert_eq!(pane_identity(h, &name), replacement);
+    });
+}
+
+#[test]
+#[parallel]
+fn restored_tmux_shell_send_reaches_only_replacement_agent() {
+    assert_restored_shell_recovery("restored_shell_send", |h, id| {
+        h.run_cli_ok(&["send", id, RECOVERY_INPUT]);
+    });
 }
 
 #[test]
