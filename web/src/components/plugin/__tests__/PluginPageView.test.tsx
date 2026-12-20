@@ -388,6 +388,7 @@ describe("PluginPageView", () => {
         pageId: "board",
         bridgeVersion: 1,
         link: null,
+        webLinks: false,
         inputBridge: true,
         headerTabs: true,
         inlineMedia: true,
@@ -539,6 +540,42 @@ describe("PluginPageView", () => {
     Object.defineProperty(event, "ports", { value: [channel.port] });
     act(() => void window.dispatchEvent(event));
     expect(pushes(channel.port, "context").map((c) => c.pageUpdated)).toEqual([false]);
+  });
+
+  it("opens the page anew when an update drops its link permission, and offers a new one for its next reload", async () => {
+    const granted = { ...board, capabilities: [...board.capabilities, "browser_open"] };
+    const frameNow = async () => (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
+    const popups = (f: HTMLIFrameElement) => f.getAttribute("sandbox")!.includes("allow-popups");
+    h.sessions.mockResolvedValue({ sessions: [{ id: "s" }] });
+    h.renderSessionMenu.mockReturnValue(<div data-testid="host-menu" />);
+    h.pages = [board];
+    const { frame, port, request, rerender, unmount } = await readyFrame();
+    h.pages = [granted];
+    rerender(<Host />);
+    expect(await frameNow()).toBe(frame);
+    expect(popups(frame)).toBe(false);
+    expect(pushes(port, "context").map((c) => [c.pageUpdated, c.webLinks])).toEqual([
+      [false, false],
+      [true, false],
+    ]);
+    await request({ aoeBridge: 1, id: "n", method: "reload" });
+    expect(await frameNow()).not.toBe(frame);
+    expect(popups(await frameNow())).toBe(true);
+    unmount();
+
+    h.mint.mockClear();
+    const open = await readyFrame();
+    await open.request({ aoeBridge: 1, id: "m", method: "session.contextMenu", params: { id: "s", x: 0, y: 0 } });
+    await screen.findByTestId("host-menu");
+    h.pages = [board];
+    open.rerender(<Host />);
+    const next = await frameNow();
+    expect(next).not.toBe(open.frame);
+    expect(next.src).not.toBe(open.frame.src);
+    expect(popups(next)).toBe(false);
+    expect(h.mint).toHaveBeenCalledTimes(2);
+    expect(open.port.close).toHaveBeenCalled();
+    expect(screen.queryByTestId("host-menu")).toBeNull();
   });
 
   it("archives and trashes the target session, replying null or failed", async () => {

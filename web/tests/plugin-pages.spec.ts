@@ -575,6 +575,7 @@ test.describe("Plugin pages (#4460)", () => {
           pageId: "board",
           bridgeVersion: 1,
           link: null,
+          webLinks: false,
           inputBridge: true,
           headerTabs: true,
           inlineMedia: true,

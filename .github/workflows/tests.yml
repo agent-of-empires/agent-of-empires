@@ -781,22 +781,24 @@ jobs:
       - name: Validate coverage matrix
         working-directory: web
         run: node tests/validate-coverage-matrix.mjs
-      # The Playwright browser cache (~150MB chromium) is keyed on the
-      # web/package-lock.json hash so it invalidates when @playwright/test
-      # bumps. --with-deps is omitted: the ubuntu-latest runner image
-      # already ships the apt packages Chromium needs.
+      # Keyed on the web/package-lock.json hash so it invalidates when
+      # @playwright/test bumps. Firefox and WebKit run plugin-page-links.spec.ts
+      # only; their apt packages are not in the cache, Chromium's are in the image.
       - name: Cache Playwright browsers
         id: playwright-cache
         uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+          key: playwright-engines-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
           restore-keys: |
-            playwright-${{ runner.os }}-
+            playwright-engines-${{ runner.os }}-
       - name: Install Playwright browsers
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         working-directory: web
-        run: npx playwright install chromium
+        run: npx playwright install chromium firefox webkit
+      - name: Install Firefox and WebKit system packages
+        working-directory: web
+        run: npx playwright install-deps firefox webkit
       - name: Run Playwright (mocked) with coverage
         working-directory: web
         env:

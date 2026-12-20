@@ -5,6 +5,7 @@
 //! requires read-write mode AND an elevated session when login is enabled,
 //! mirroring the requires-elevation settings fields.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -200,6 +201,23 @@ const PLUGIN_PAGE_CSP: &str = "sandbox allow-scripts allow-downloads; default-sr
     script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; \
     media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; \
     frame-ancestors 'self'";
+
+/// Lets a link the user clicks open a normal tab. The dashboard gives its iframe the same tokens.
+const PLUGIN_PAGE_LINK_TOKENS: &str = "allow-popups allow-popups-to-escape-sandbox";
+
+fn plugin_page_csp(opens_links: bool) -> Cow<'static, str> {
+    if !opens_links {
+        return Cow::Borrowed(PLUGIN_PAGE_CSP);
+    }
+    Cow::Owned(PLUGIN_PAGE_CSP.replacen(';', &format!(" {PLUGIN_PAGE_LINK_TOKENS};"), 1))
+}
+
+fn declares_browser_open(manifest: &aoe_plugin_api::PluginManifest) -> bool {
+    manifest
+        .capabilities
+        .iter()
+        .any(|capability| capability.as_str() == "browser_open")
+}
 
 const BRIDGE_SCRIPT_PATH: &str = "/plugin-page-bridge.js";
 
@@ -438,6 +456,7 @@ pub async fn serve_plugin_page(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let csp = plugin_page_csp(declares_browser_open(&plugin.manifest));
     let resolved = tokio::task::spawn_blocking(move || {
         resolve_plugin_file(&dir, &rel, aoe_plugin_api::page_entry_path_ok)
     })
@@ -448,7 +467,7 @@ pub async fn serve_plugin_page(
     match tokio::fs::read(&path).await {
         Ok(mut bytes) => {
             inline_page_bridge(&mut bytes);
-            plugin_page_response_with(bytes, PLUGIN_PAGE_CSP)
+            plugin_page_response_with(bytes, &csp)
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
@@ -685,13 +704,8 @@ fn annotate_entry_plugin_names(body: &mut serde_json::Value) {
             .map(|p| p.manifest.name.as_str())
             .filter(|name| !name.is_empty())
             .unwrap_or(id);
-        let links_openable = plugin.is_some_and(|p| {
-            p.active()
-                && p.manifest
-                    .capabilities
-                    .iter()
-                    .any(|capability| capability.as_str() == "browser_open")
-        });
+        let links_openable =
+            plugin.is_some_and(|p| p.active() && declares_browser_open(&p.manifest));
         entry["plugin_name"] = json!(name);
         entry["links_openable"] = json!(links_openable);
     }
@@ -2616,7 +2630,13 @@ mod tests {
             .route(
                 "/page",
                 axum::routing::get(|| async {
-                    plugin_page_response_with(b"<p>hi</p>".to_vec(), PLUGIN_PAGE_CSP)
+                    plugin_page_response_with(b"<p>hi</p>".to_vec(), &plugin_page_csp(false))
+                }),
+            )
+            .route(
+                "/page-with-links",
+                axum::routing::get(|| async {
+                    plugin_page_response_with(b"<p>hi</p>".to_vec(), &plugin_page_csp(true))
                 }),
             )
             .route("/other", axum::routing::get(|| async { "ok" }))
@@ -2629,6 +2649,14 @@ mod tests {
                 "sandbox allow-scripts allow-downloads; default-src 'none'; script-src 'unsafe-inline'; \
                  style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; \
                  connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
+                "SAMEORIGIN",
+            ),
+            (
+                "/page-with-links",
+                "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox; \
+                 default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+                 img-src data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; \
+                 base-uri 'none'; frame-ancestors 'self'",
                 "SAMEORIGIN",
             ),
             ("/other", crate::server::access::CSP, "DENY"),
