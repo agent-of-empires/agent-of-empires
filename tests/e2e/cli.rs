@@ -785,15 +785,16 @@ fn cli_add_rejects_invalid_requests() {
 fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     let h = TuiTestHarness::new("cli_mcp_list");
     let home = h.home_path();
-    let codex_dir = home.join(".codex");
-    std::fs::create_dir_all(&codex_dir).expect("create .codex dir");
+    let gemini_dir = home.join(".gemini");
+    std::fs::create_dir_all(&gemini_dir).expect("create .gemini dir");
     std::fs::write(
-        codex_dir.join("config.toml"),
-        "[mcp_servers.shared]\ncommand = \"from-native\"\n\n\
-         [mcp_servers.native-only]\ncommand = \"n\"\n\n\
-         [mcp_servers.native-only.env]\nTOKEN = \"SUPER_SECRET_DO_NOT_LEAK\"\n",
+        gemini_dir.join("settings.json"),
+        r#"{ "mcpServers": {
+            "shared": { "command": "from-native" },
+            "native-only": { "command": "n", "env": { "TOKEN": "SUPER_SECRET_DO_NOT_LEAK" } }
+        } }"#,
     )
-    .expect("write Codex config");
+    .expect("write Gemini settings");
     std::fs::write(
         app_dir_in(home).join("mcp.json"),
         r#"{ "mcpServers": {
@@ -803,7 +804,7 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     )
     .expect("write mcp.json");
 
-    let stdout = h.run_cli_ok(&["mcp", "list", "--agent", "codex", "--json"]);
+    let stdout = h.run_cli_ok(&["mcp", "list", "--agent", "gemini", "--json"]);
     assert!(
         !stdout.contains("SUPER_SECRET_DO_NOT_LEAK"),
         "secret env value leaked to CLI output:\n{stdout}"
@@ -820,11 +821,13 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     };
     assert_eq!(server("shared")["command"], "from-global");
     assert_eq!(server("shared")["provenance"], "global");
-    assert_eq!(server("native-only")["provenance"], "agent-native:codex");
+    assert_eq!(server("native-only")["provenance"], "agent-native:gemini");
     assert_eq!(server("native-only")["envNames"], json!(["TOKEN"]));
 
     // The Codex phase asserts the native layer alone.
     std::fs::remove_file(app_dir_in(home).join("mcp.json")).expect("remove global mcp.json");
+    let codex_dir = home.join(".codex");
+    std::fs::create_dir_all(&codex_dir).expect("create .codex dir");
     std::fs::write(
         codex_dir.join("config.toml"),
         "[mcp_servers.omitted]\ncommand = \"omitted\"\n\n\
@@ -850,7 +853,8 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
 #[test]
 #[parallel]
 fn cli_mcp_add_edit_remove_flow() {
-    let h = TuiTestHarness::new("cli_mcp_add_edit_remove");
+    let mut h = TuiTestHarness::new("cli_mcp_add_edit_remove");
+    h.use_codex_agent();
     let home = h.home_path();
     std::fs::create_dir_all(home.join(".codex")).expect("create .codex dir");
     std::fs::write(
