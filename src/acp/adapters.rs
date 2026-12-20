@@ -564,6 +564,7 @@ pub fn install_plugin(
     expected_digest: &str,
     timeout: Option<std::time::Duration>,
 ) -> Result<(), AdapterError> {
+    sweep_orphaned_plugin_adapters(app_dir);
     let inputs = adapter_lock::read_inputs(&adapter.plugin_dir, &adapter.package_dir)?;
     adapter_lock::validate(
         &inputs,
@@ -981,6 +982,23 @@ pub fn remove_plugin_adapters(app_dir: &Path, plugin_id: &str) {
         let _ = std::fs::remove_dir(&agent_dir);
     }
     let _ = std::fs::remove_dir(&root);
+}
+
+/// Remove the adapter installs of plugins no longer installed, which an uninstall left
+/// because a runner leased them. Leased versions stay.
+fn sweep_orphaned_plugin_adapters(app_dir: &Path) {
+    let Ok(plugins) = crate::plugin::plugins_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(app_dir.join("acp-worker").join("plugin-adapters")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let id = entry.file_name();
+        if let Some(id) = id.to_str().filter(|id| !plugins.join(id).exists()) {
+            remove_plugin_adapters(app_dir, id);
+        }
+    }
 }
 
 /// Remove the unversioned copy of `binary`, once no worker runs that adapter.
@@ -1428,6 +1446,35 @@ mod tests {
         drop(lease);
         remove_plugin_adapters(&app_dir, "acme");
         assert!(!root.exists());
+    }
+
+    /// The sweep clears an uninstalled plugin's leftover install and keeps an installed one's.
+    #[test]
+    #[serial_test::serial]
+    fn sweep_removes_adapters_of_uninstalled_plugins_only() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let version = |id: &str| {
+            let parent = plugin_adapters_dir(&app_dir, id)
+                .unwrap()
+                .join("a")
+                .join("b");
+            let dir = parent.join("v");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(LEASE_FILE), b"").unwrap();
+            std::fs::write(parent.join(".install.lock"), b"").unwrap();
+            dir
+        };
+        let (orphan, kept) = (version("gone"), version("here"));
+        std::fs::create_dir_all(crate::plugin::plugins_dir().unwrap().join("here")).unwrap();
+        let lease = hold_version_lease(&orphan).unwrap();
+
+        sweep_orphaned_plugin_adapters(&app_dir);
+        assert!(orphan.exists(), "a leased orphan stays");
+
+        drop(lease);
+        sweep_orphaned_plugin_adapters(&app_dir);
+        assert!(!orphan.exists() && kept.exists());
     }
 
     /// Every relative import reachable from an in-tree adapter's entry must be
