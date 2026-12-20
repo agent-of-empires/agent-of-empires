@@ -374,6 +374,10 @@ describe("a labelled prompt whose row is gone", () => {
       expect(next.activity.map((r) => [r.id, r.promptSeq])).toEqual([["p1", 60]]);
       expect(labels(next)).toEqual([]);
     });
+
+    it("holds a failure once, however often it is replayed", () => {
+      expect(run(emptyAcpState(), failed, failed).failedHandoffs).toEqual([{ row_id: "p1", failure }]);
+    });
   });
 
   it("is added back after the last row, with its text", () => {

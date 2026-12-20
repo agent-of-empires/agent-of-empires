@@ -314,7 +314,12 @@ const failedHandoffsIn = (frames: readonly AcpFrame[]) =>
   );
 
 function labelFailedHandoffs(state: AcpState, received: FailedHandoff[]): AcpState {
-  if (received.length > 0) state = { ...state, failedHandoffs: state.failedHandoffs.concat(received) };
+  // A reconnect replays the last events again.
+  const unseen = received.filter(
+    ({ row_id, failure }) =>
+      !state.failedHandoffs.some((f) => f.row_id === row_id && f.failure.attempt === failure.attempt),
+  );
+  if (unseen.length > 0) state = { ...state, failedHandoffs: state.failedHandoffs.concat(unseen) };
   const activity = state.failedHandoffs.reduce(labelFailedHandoff, state.activity);
   return activity === state.activity ? state : settleLabels(pruneOptimisticRows({ ...state, activity }));
 }
