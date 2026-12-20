@@ -362,7 +362,7 @@ The install and update consent prompt lists each row a launch applies: its sourc
 
 ### Native conversation store (API 63)
 
-`[agent_integrations.store]` declares where the agent keeps its conversations, so a resumed conversation runs on the store it was recorded in. It requires `api_version >= 63` and a nonblank `command`. A reserved-namespace takeover of a bundled tool keeps the fallback's store; its own `store` is not applied yet. An agent with `omp` or `extension_sidecar` capture is not routed through its store.
+`[agent_integrations.store]` declares where the agent keeps its conversations, so a resumed conversation runs on the store it was recorded in. It requires `api_version >= 63` and a nonblank `command`. The host applies only the store the bundled fallbacks declare today: a plugin's own `store`, for a takeover or for any other tool, is validated but not applied yet. An agent with `omp` or `extension_sidecar` capture is not routed through its store.
 
 ```toml
 [agent_integrations.store]
