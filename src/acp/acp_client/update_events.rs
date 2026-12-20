@@ -730,7 +730,16 @@ pub(super) fn map_update_to_events(
                 if !handled.contains(Primitive::Monitor) {
                     events.extend(monitor_task_started_from_value(&result));
                 }
-                if !handled.contains(Primitive::BackgroundTask) {
+                // Core still starts the tasks of an unclaimed primitive, and
+                // this is the only end signal for a killed one.
+                if ![
+                    Primitive::BackgroundTask,
+                    Primitive::WorkflowRun,
+                    Primitive::Monitor,
+                ]
+                .iter()
+                .all(|p| handled.contains(*p))
+                {
                     events.extend(background_task_stopped_from_value(&result));
                 }
             }
@@ -960,9 +969,9 @@ mod tests {
             ),
             (
                 Primitive::BackgroundTask,
-                private("TaskStop", stop),
+                private("TaskStop", stop.clone()),
                 |e| matches!(e, Event::BackgroundTaskFinished { .. }),
-                [1, 0],
+                [1, 1],
             ),
         ];
         for (primitive, update, pick, want) in cases {
@@ -973,6 +982,17 @@ mod tests {
             });
             assert_eq!(counts, want, "{primitive:?}: {update}");
         }
+        // Only a stream that claims everything core could start drops the fallback.
+        let all = Handled::from_iter([
+            Primitive::BackgroundTask,
+            Primitive::WorkflowRun,
+            Primitive::Monitor,
+        ]);
+        let update = serde_json::from_value(private("TaskStop", stop)).unwrap();
+        let events = map_update_to_events(update, &agent_profiles::CLAUDE, all);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::BackgroundTaskFinished { .. })));
     }
 
     fn tool_update(id: &'static str, fields: ToolCallUpdateFields) -> SessionUpdate {

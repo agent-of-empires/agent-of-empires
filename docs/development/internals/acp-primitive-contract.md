@@ -20,7 +20,7 @@ A proxy adds `_meta.aoe.proxy = {plugin_id, protocol_version, primitive_schema_v
 
 `handles` is required: the set of `parent_tool_call`, `memory_recall`, `ephemeral`, `wakeup`, `monitor`, `background_task` and `workflow_run` the proxy owns for the connection. An empty set is legal and hands everything to core. For each primitive in the set, core skips its own agent-specific parsing of that data, such as Claude's `_meta.claudeCode` fields or tool results, and the plugin owns the result, so a primitive it claims but does not emit is missing. A primitive left out keeps core's fallback. `ephemeral` has no core parsing to skip: claiming it only permits emitting it.
 
-`monitor` requires `background_task` in the same set, since a `background_task` `ended` is the only thing that ends a claimed monitor; a hello with one but not the other is invalid. `background_task` covers Bash background commands; Claude's `Workflow` launch parsing, which starts the workflow journal tailer, is dropped only by claiming `workflow_run`.
+`monitor` requires `background_task` in the same set, since a `background_task` `ended` is the only thing that ends a claimed monitor; a hello with one but not the other is invalid. `background_task` covers Bash background commands; Claude's `Workflow` launch parsing, which starts the workflow journal tailer, is dropped only by claiming `workflow_run`. Claude's `TaskStop` result, the only end signal for a killed task, is parsed unless `background_task`, `workflow_run` and `monitor` are all claimed, since core still starts tasks for any it lacks.
 
 A proxy must claim every one of those primitives it emits: a frame carrying one outside `handles` is a contract violation and the connection is lost with `ContractViolation`.
 
