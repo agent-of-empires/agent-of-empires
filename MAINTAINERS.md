@@ -27,8 +27,8 @@ once the `Self-merge guard` check passes: the title is `fix:`, `test:` or
 `docs:` (optionally scoped, never with `!`), CodeRabbit has reviewed the head,
 no review thread is open, no human has requested changes, and no changed path
 belongs to the `protected` or `release` team, is the root `Cargo.toml`,
-`Cargo.lock` or `flake.lock`, or configures CI, the guard or a review bot. For a
-labeled PR the check lists what is missing. CodeRabbit posts no review when an
+`aoe-core/Cargo.toml`, `Cargo.lock` or `flake.lock`, or configures CI, the guard
+or a review bot. For a labeled PR the check lists what is missing. CodeRabbit posts no review when an
 incremental review finds nothing, so its own summary comment naming the head
 counts as its review; past its follow-up commit cap, comment
 `@coderabbitai review`. Tessl is advisory: only its open threads block.
